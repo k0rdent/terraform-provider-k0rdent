@@ -41,7 +41,8 @@ jobs:
     outputs:
       tag: ${{ steps.validate.outputs.tag }}
       tag_commit: ${{ steps.validate.outputs.tag_commit }}
-      binary_sha256: ${{ steps.scan.outputs.binary_sha256 }}
+      hardware_notes: ${{ steps.proof.outputs.hardware_notes }}
+      registry_manifest_sha256: ${{ steps.registry-manifest.outputs.sha256 }}
     steps:
       # fetch-depth: 0 fetches every branch into refs/remotes/origin and every
       # tag, so the step below reads main, the release branch and the tag from
@@ -70,21 +71,25 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
           ALLOW_MAJOR: ${{ inputs.allow_major && '1' || '0' }}
         run: go run ./internal/tools/release tag
-      # The tagged commit's ci/real-api/record.json has to name all of its
-      # code, not only its fake. main's copy of the check reads the tagged
-      # tree, so the dispatcher still runs only main's code.
+      # The tagged commit's records must cover all of its code and the resource
+      # kinds missing from kind. The dispatcher runs main's check on that tree.
       # main's check is Go, so the release Go builds it. No cache, as below.
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: .go-release-version
           cache: false
       - name: Check the tagged code ran against the real API
+        id: tagged-proof
         shell: bash
         env:
           TAG_COMMIT: ${{ steps.validate.outputs.tag_commit }}
         run: |
           set -euo pipefail
           git worktree add --detach "$RUNNER_TEMP/tagged" "$TAG_COMMIT"
+          if [ ! -s "$RUNNER_TEMP/tagged/.go-release-version" ]; then
+            echo '::error title=Missing release Go version::Backport .go-release-version to the tagged source.'
+            exit 1
+          fi
           go run ./internal/tools/realapi verify-release "$RUNNER_TEMP/tagged"
       - name: Check tagged Go dependencies for published repository advisories
         env:
@@ -92,62 +97,425 @@ jobs:
         run: go run ./internal/tools/repoaudit repo-advisories "$RUNNER_TEMP/tagged"
       # The checkout already fetched the branch holding the receipt commit.
       # Read its two receipts and the tagged CLI matrix as blobs.
-      - name: Check signed kind and hardware receipts for the tag
+      - id: proof
+        name: Check signed kind and hardware receipts for the tag
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.validate.outputs.tag }}
           TAG_COMMIT: ${{ steps.validate.outputs.tag_commit }}
           PROOF_COMMIT: ${{ inputs.proof_commit }}
           ACCEPT_TIER_3_HARDWARE_WAIT: ${{ inputs.accept_tier_3_hardware_wait && '1' || '0' }}
         run: go run ./internal/tools/release proof-commit "$TAG_COMMIT" "$PROOF_COMMIT"
-      # Build and scan the validated tag here, where no signing key exists.
-      # The signing job rebuilds these targets and accepts only identical bytes.
-      # Go records unignored untracked files in its VCS stamp, so both source
-      # trees have to be clean before their builds can be compared.
-      - id: scan
-        name: Scan tagged release binaries and record their hashes
+      - name: Record the tagged registry manifest digest
+        id: registry-manifest
         env:
-          RELEASE_TAG: ${{ steps.validate.outputs.tag }}
+          TAG_COMMIT: ${{ steps.validate.outputs.tag_commit }}
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/tagged"
-          source_status="$(git status --porcelain --untracked-files=all)"
-          if [ -n "$source_status" ]; then
-            git status --short --untracked-files=all
-            echo "::error title=Release source isn't clean::Remove generated and untracked files before scanning."
+          if ! sum="$(git show "$TAG_COMMIT:terraform-registry-manifest.json" | sha256sum)"; then
+            echo '::error title=Missing registry manifest::Backport terraform-registry-manifest.json to the tagged source.'
             exit 1
           fi
-          make VERSION="${RELEASE_TAG#v}" \
-            BINARY_SHA256_MANIFEST="$RUNNER_TEMP/release-binaries.sha256" \
-            vulncheck-binary
-          {
-            printf 'binary_sha256<<RELEASE_BINARY_SHA256\n'
-            cat "$RUNNER_TEMP/release-binaries.sha256"
-            printf 'RELEASE_BINARY_SHA256\n'
-          } >> "$GITHUB_OUTPUT"
+          echo "sha256=${sum%% *}" >> "$GITHUB_OUTPUT"
 
-  build-signed-artifacts:
-    name: "health: Build signed provider artifacts"
+  full-ci:
+    name: "health: Run full CI for the release commit"
+    needs: validate-release-tag
+    # GitHub refuses the run at startup if a job in ci.yml asks for more.
+    permissions:
+      contents: read
+      pull-requests: read
+    # Resolve the workflow from this dispatcher's commit. Pass the validated
+    # tag commit separately so CI can check out and test the release code.
+    uses: $/.github/workflows/ci.yml
+    with:
+      release_sha: ${{ needs.validate-release-tag.outputs.tag_commit }}
+
+  build-release-artifacts:
+    name: "health: Build unsigned provider artifacts"
+    needs: [validate-release-tag]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      GORELEASER_VERSION: v2.18.2
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.validate-release-tag.outputs.tag_commit }}
+          persist-credentials: false
+      - name: Require tagged build settings
+        id: require-tagged-config
+        run: |
+          set -euo pipefail
+          if ! go_version="$(cat .go-release-version 2>/dev/null)" || ! [[ "$go_version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+            echo '::error title=Missing or invalid release Go version::Backport .go-release-version with an exact Go version to the tagged source.'
+            exit 1
+          fi
+          if [ ! -s .goreleaser.yaml ]; then
+            echo '::error title=Missing release configuration::Backport .goreleaser.yaml to the tagged source.'
+            exit 1
+          fi
+          if [ ! -x scripts/run-goreleaser.sh ] || [ ! -x scripts/place-manifest.sh ]; then
+            echo '::error title=Missing release build scripts::Backport scripts/run-goreleaser.sh and scripts/place-manifest.sh to the tagged source.'
+            exit 1
+          fi
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version-file: .go-release-version
+          cache: false
+      - name: Verify tagged API deprecations
+        id: api-deprecation-checks
+        shell: bash
+        run: |
+          (
+            set -euo pipefail
+            checks=$(mktemp)
+            trap 'rm -f "$checks"' EXIT
+            go_status=0
+            GOENV=off GOFLAGS='' GOTOOLCHAIN=local GOWORK=off go test -count=1 -json \
+              -run '^Test(DeprecationInventory(DetectsChanges)?|DeprecatedAPIUses(DetectsNewConsumers|RequireMappingDecisions|TrackPagingByOperation)?)$' \
+              ./internal/k0rdent/spec ./internal/repocheck >"$checks" || go_status=$?
+            cat "$checks" >&2
+            if (( go_status != 0 )); then exit "$go_status"; fi
+            jq -ers --arg module github.com/k0rdent/terraform-provider-k0rdent '
+              map(select(.Action == "pass" and .Test != null) | [.Package, .Test]) as $passed
+              | [
+                  [$module + "/internal/k0rdent/spec", "TestDeprecationInventory"],
+                  [$module + "/internal/k0rdent/spec", "TestDeprecationInventoryDetectsChanges"],
+                  [$module + "/internal/repocheck", "TestDeprecatedAPIUses"],
+                  [$module + "/internal/repocheck", "TestDeprecatedAPIUsesDetectsNewConsumers"],
+                  [$module + "/internal/repocheck", "TestDeprecatedAPIUsesRequireMappingDecisions"],
+                  [$module + "/internal/repocheck", "TestDeprecatedAPIUsesTrackPagingByOperation"]
+                ] - $passed
+              | if length == 0 then true
+                else error("Required API deprecation checks did not pass: \(.)")
+                end
+            ' "$checks"
+          )
+      - name: Build scan inputs and unsigned archives
+        id: build
+        env:
+          GORELEASER_CURRENT_TAG: ${{ needs.validate-release-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git tag --force "$GORELEASER_CURRENT_TAG" HEAD
+          git worktree add --detach "$RUNNER_TEMP/tagged" HEAD
+          cd "$RUNNER_TEMP/tagged"
+          require_clean_source() {
+            local source_status
+            source_status="$(git status --porcelain --untracked-files=all)"
+            if [ -n "$source_status" ]; then
+              echo '::error title=Release source is dirty::Remove generated and untracked files before building.'
+              exit 1
+            fi
+          }
+          require_clean_source
+          export GOTOOLCHAIN=local
+          if [ "$(go env GOVERSION)" != "go$(cat .go-release-version)" ]; then
+            echo '::error title=Go toolchain mismatch::Use the version pinned in the tagged .go-release-version.'
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/handoff"
+          go run "github.com/goreleaser/goreleaser/v2@$GORELEASER_VERSION" build --clean
+          mv dist "$RUNNER_TEMP/handoff/scan"
+          # Rebuild in the same source path. Some older tags omit -trimpath.
+          require_clean_source
+          ./scripts/run-goreleaser.sh release --clean --skip=sign,publish,announce
+          ./scripts/place-manifest.sh dist
+          mv dist "$RUNNER_TEMP/handoff/release"
+          cd "$RUNNER_TEMP/handoff"
+          find scan release -type f -exec sha256sum {} + | LC_ALL=C sort > build.sha256
+          test -s build.sha256
+      - name: Upload unsigned build outputs
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: unsigned-release-build-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/handoff/
+          if-no-files-found: error
+
+  verify-release-artifacts:
+    name: "health: Verify unsigned provider artifacts"
+    needs: [validate-release-tag, build-release-artifacts]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      payload_sha256: ${{ steps.verify.outputs.payload_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0  # Read document blobs from the validated commit.
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version-file: .go-release-version
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-release-artifacts.outputs.artifact_id }}
+          path: ${{ runner.temp }}/handoff
+      - name: Verify the binaries and archive layout
+        id: verify
+        env:
+          RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
+          TAG_COMMIT: ${{ needs.validate-release-tag.outputs.tag_commit }}
+          REGISTRY_MANIFEST_SHA256: ${{ needs.validate-release-tag.outputs.registry_manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          : "${TAG_COMMIT:?Missing validated tag commit}"
+          : "${REGISTRY_MANIFEST_SHA256:?Missing tagged registry manifest digest}"
+          if [ ! -x scripts/check-release-binaries.sh ]; then
+            echo '::error title=Missing trusted release checker::Restore scripts/check-release-binaries.sh in the workflow checkout.'
+            exit 1
+          fi
+          handoff="$RUNNER_TEMP/handoff"
+          (
+            cd "$handoff"
+            test -z "$(find scan release ! -type f ! -type d -print -quit)"
+            find scan release -type f -exec sha256sum {} + | LC_ALL=C sort > "$RUNNER_TEMP/actual.sha256"
+            test -s "$RUNNER_TEMP/actual.sha256"
+            cmp build.sha256 "$RUNNER_TEMP/actual.sha256"
+          )
+          export EXPECTED_VERSION="${RELEASE_TAG#v}"
+          hashes="$RUNNER_TEMP/release-binaries.sha256"
+          if ! go run ./internal/tools/release record-binaries "$handoff/scan" "$EXPECTED_VERSION" "$hashes"; then
+            echo '::error title=Unsupported release layout::Backport supported provider binary names and platforms in .goreleaser.yaml.'
+            exit 1
+          fi
+          scripts/check-release-binaries.sh "$handoff/scan" "$hashes"
+          make --no-print-directory vulncheck-binary DIST="$handoff/scan" BINARY_SHA256_MANIFEST=
+          if ! scripts/check-release-binaries.sh "$handoff/release" "$hashes"; then
+            echo '::error title=Release binary check failed::Backport reproducible build flags to .goreleaser.yaml if the tagged builds differ.'
+            exit 1
+          fi
+          REQUIRE_SIGNATURE=false COMPARE_RELEASE_BINARIES=true go run ./internal/tools/release artifacts "$handoff/release"
+
+          approved="$RUNNER_TEMP/approved/dist"
+          mkdir -p "$approved"
+          prefix="terraform-provider-k0rdent_$EXPECTED_VERSION"
+          cd "$handoff/release"
+          for platform in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
+            archive="${prefix}_${platform}.zip"
+            cp "$archive" "$archive.sbom.json" "$approved/"
+          done
+          cp "${prefix}_SHA256SUMS" "${prefix}_manifest.json" "$approved/"
+          cd "$approved"
+          sum="$(sha256sum -- ./* | LC_ALL=C sort | sha256sum)"
+          echo "payload_sha256=${sum%% *}" >> "$GITHUB_OUTPUT"
+      - name: Upload verified release payload
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: verified-release-payload-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/approved/dist/
+          if-no-files-found: error
+
+  # A stopped create_before_destroy replacement with a fixed create_token
+  # must keep its object. The next three jobs run that test on the validated
+  # tag commit, under the hardware Terraform pin and the newer OpenTofu pin,
+  # and nothing is signed unless its five cases pass. They run this
+  # workflow's steps, from main, so the tag's CI and Makefile have no say.
+  #
+  # Each CLI's cases get a runner of their own, and the decision a third
+  # that never runs tag code. Tag code can change the runner it runs on,
+  # through GITHUB_PATH, GITHUB_ENV or the files there, so it never shares
+  # one with the checker or with the other CLI. What it can still do is
+  # write the log it's judged by, since it runs before the upload. Code
+  # review guards against that, as it does against deleting the test.
+  #
+  # Repocheck holds all three jobs' shape and keeps the pins equal to
+  # ci.yml's cbd-recovery jobs. The one-entry matrix is how a job outside
+  # the acceptance matrix may run the older Terraform pin.
+  cbd-cases-terraform:
+    name: "health: Run CBD recovery cases under Terraform ${{ matrix.terraform }}"
     needs: validate-release-tag
     runs-on: ubuntu-latest
-    # Environment secrets are unavailable until the secret-free validation job
-    # succeeds and required reviewers approve this protected environment.
+    timeout-minutes: 30
+    # Read-only, and no secrets: it runs the tag's tests.
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        terraform: ["1.15.5"]
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      # The install-cli target from main checks the archive's pinned SHA-256.
+      # The test calls that binary by absolute path from the tag checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      # No cache, as in the other release jobs: a restored cache another job
+      # wrote could shape what the cases build.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version-file: .go-release-version
+          cache: false
+      - name: Install the pinned Terraform
+        env:
+          TERRAFORM_VERSION: ${{ matrix.terraform }}
+        run: make install-cli
+      # Only now does anything from the tag reach the runner.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.validate-release-tag.outputs.tag_commit }}
+          path: tagged
+          fetch-depth: 1
+          persist-credentials: false
+      # The whole parent test, so a case Go renamed because an earlier
+      # subtest took its name still runs, and the checker refuses it.
+      - name: Run the CBD recovery cases under Terraform
+        shell: bash
+        working-directory: tagged
+        run: |
+          set -euo pipefail
+          cli="$GITHUB_WORKSPACE/.tools/cli/terraform-1.15.5/terraform"
+          TF_ACC=1 TF_ACC_TERRAFORM_PATH="$cli" go test -tags=testmatrix ./internal/acceptance/ -run '^TestAccCreateBeforeDestroy_UnchangedReplacementKeepsTheObject$' -v -count=1 2>&1 | tee "$RUNNER_TEMP/cbd-recovery-terraform.log"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: cbd-recovery-terraform-log
+          path: ${{ runner.temp }}/cbd-recovery-terraform.log
+          if-no-files-found: error
+
+  cbd-cases-tofu:
+    name: "health: Run CBD recovery cases under OpenTofu"
+    needs: validate-release-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Read-only, and no secrets: it runs the tag's tests.
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version-file: .go-release-version
+          cache: false
+      - name: Install the pinned OpenTofu
+        env:
+          TOFU_VERSION: "1.13.11"
+        run: make install-cli
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.validate-release-tag.outputs.tag_commit }}
+          path: tagged
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Run the CBD recovery cases under OpenTofu
+        shell: bash
+        working-directory: tagged
+        run: |
+          set -euo pipefail
+          cli="$GITHUB_WORKSPACE/.tools/cli/tofu-1.13.11/tofu"
+          TF_ACC=1 TF_ACC_TERRAFORM_PATH="$cli" go test -tags=testmatrix ./internal/acceptance/ -run '^TestAccCreateBeforeDestroy_UnchangedReplacementKeepsTheObject$' -v -count=1 2>&1 | tee "$RUNNER_TEMP/cbd-recovery-tofu.log"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: cbd-recovery-tofu-log
+          path: ${{ runner.temp }}/cbd-recovery-tofu.log
+          if-no-files-found: error
+
+  # The decision. It checks out only main, builds the checker there, and
+  # fetches each log's artifact by the id its upload reported. The checker
+  # refuses an artifact whose sha256 isn't the one the upload reported, and
+  # then needs the five cases to pass under their own names. actions: read
+  # is for the artifact download. It runs no code from the tag.
+  verify-cbd-recovery:
+    name: "health: Verify CBD recovery under Terraform and OpenTofu"
+    needs: [cbd-cases-terraform, cbd-cases-tofu]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version-file: .go-release-version
+          cache: false
+      - name: Build the CBD recovery checker from main
+        shell: bash
+        run: go build -o "$RUNNER_TEMP/cbdgate" ./internal/tools/release/cbdgate
+      - name: Check the CBD recovery cases under Terraform
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.cbd-cases-terraform.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ needs.cbd-cases-terraform.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/cbd-recovery-terraform.zip"
+          "$RUNNER_TEMP/cbdgate" "$RUNNER_TEMP/cbd-recovery-terraform.zip" "$ARTIFACT_DIGEST"
+      - name: Check the CBD recovery cases under OpenTofu
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.cbd-cases-tofu.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ needs.cbd-cases-tofu.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/cbd-recovery-tofu.zip"
+          "$RUNNER_TEMP/cbdgate" "$RUNNER_TEMP/cbd-recovery-tofu.zip" "$ARTIFACT_DIGEST"
+
+  build-signed-artifacts:
+    name: "health: Sign verified provider artifacts"
+    needs: [validate-release-tag, full-ci, verify-release-artifacts, verify-cbd-recovery]
+    runs-on: ubuntu-latest
     environment: release-signing
-    # goreleaser creates the GitHub Release draft and uploads its files, and
-    # the last step publishes it. Both are writes to the repository's
-    # contents. No other job in any workflow gets more than read.
+    concurrency:
+      group: provider-release-${{ needs.validate-release-tag.outputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ needs.validate-release-tag.outputs.tag_commit }}
-          fetch-depth: 1
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0  # Read document blobs from the validated commit.
           persist-credentials: false
-      - name: Recreate the validated tag locally
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version-file: .go-release-version
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify-release-artifacts.outputs.artifact_id }}
+          path: ${{ runner.temp }}/approved/dist
+      - name: Bind signing to the verified payload
+        id: verify-payload
         env:
-          RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
-          RELEASE_COMMIT: ${{ needs.validate-release-tag.outputs.tag_commit }}
-        run: git tag --force "$RELEASE_TAG" "$RELEASE_COMMIT"
+          EXPECTED_SHA256: ${{ needs.verify-release-artifacts.outputs.payload_sha256 }}
+        run: |
+          set -euo pipefail
+          : "${EXPECTED_SHA256:?Missing verified payload digest}"
+          (
+            cd "$RUNNER_TEMP/approved/dist"
+            sum="$(sha256sum -- ./* | LC_ALL=C sort | sha256sum)"
+            if [ "${sum%% *}" != "$EXPECTED_SHA256" ]; then
+              echo '::error title=Verified release payload changed::The downloaded files do not match verification.'
+              exit 1
+            fi
+          )
+          go build -o "$RUNNER_TEMP/release-check" ./internal/tools/release
       - name: Require release secrets
         env:
           GPG_PRIVATE_KEY: ${{ secrets.TERRAFORM_PROVIDER_GPG_PRIVATE_KEY }}
@@ -160,20 +528,6 @@ jobs:
               exit 1
             fi
           done
-      # The file is read from the tag's commit, so a tag records the Go it was
-      # built with. make vulncheck in CI scans the same version.
-      #
-      # No cache. Other jobs on main write the module and build caches, and
-      # Go trusts a build cache entry without rebuilding it, so a restored
-      # cache would let a job that never held this key shape what it signs.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
-        with:
-          go-version-file: .go-release-version
-          cache: false
-      # goreleaser shells out to syft for the SBOMs. make release fetches the
-      # pinned release with scripts/install-syft.sh, which checks its checksum:
-      # an SBOM generator that changes underneath a release changes the
-      # release, and it runs beside the signing key.
       - name: Import the organization signing key
         env:
           GPG_PRIVATE_KEY: ${{ secrets.TERRAFORM_PROVIDER_GPG_PRIVATE_KEY }}
@@ -201,24 +555,17 @@ jobs:
             1|2|3|17) echo "signing key algorithm $algo is accepted by the registry" ;;
             *) echo "::error title=Unsupported signing key algorithm::The registry accepts RSA (1, 2, 3) and DSA (17). This key reports $algo." >&2; exit 1 ;;
           esac
-      - name: Require a clean release source tree
-        run: |
-          set -euo pipefail
-          source_status="$(git status --porcelain --untracked-files=all)"
-          if [ -n "$source_status" ]; then
-            git status --short --untracked-files=all
-            echo "::error title=Release source isn't clean::Remove generated and untracked files before building."
-            exit 1
-          fi
-      # The secret-free job already scanned identical source builds. The next
-      # step compares this build's bytes with its hashes before anything publishes.
-      - name: Build and sign release artifacts
+      - name: Sign verified release files
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GNUPGHOME: ${{ runner.temp }}/gnupg
           GPG_KEY_FINGERPRINT: ${{ secrets.TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT }}
-          GPG_PASSPHRASE_FILE: ${{ runner.temp }}/gpg-passphrase
-        run: make release
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/approved/dist"
+          for file in *_SHA256SUMS *.sbom.json; do
+            gpg --batch --yes --pinentry-mode loopback --passphrase-file "$RUNNER_TEMP/gpg-passphrase" \
+              --local-user "$GPG_KEY_FINGERPRINT" --output "$file.sig" --detach-sign "$file"
+          done
       - name: Remove the passphrase file
         if: always()
         run: rm -f "$RUNNER_TEMP/gpg-passphrase"
@@ -233,33 +580,48 @@ jobs:
             gpgconf --homedir "$RUNNER_TEMP/gnupg" --kill all || true
           fi
           rm -rf "$RUNNER_TEMP/gnupg"
-      - name: Check the binaries match the scanned builds
+      - name: Validate signed release artifacts
+        id: validate-signed
         env:
           RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
-          SCANNED_BINARY_SHA256: ${{ needs.validate-release-tag.outputs.binary_sha256 }}
-        run: |
-          set -euo pipefail
-          printf '%s\n' "$SCANNED_BINARY_SHA256" > "$RUNNER_TEMP/release-binaries.sha256"
-          EXPECTED_VERSION="${RELEASE_TAG#v}" \
-            scripts/check-release-binaries.sh dist "$RUNNER_TEMP/release-binaries.sha256"
-      - name: Validate release artifact layout
-        env:
-          RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
-          # Only the committed public key enters this keyring. The secret
-          # keyring and its agent are gone before the Go validator builds.
+          TAG_COMMIT: ${{ needs.validate-release-tag.outputs.tag_commit }}
+          REGISTRY_MANIFEST_SHA256: ${{ needs.validate-release-tag.outputs.registry_manifest_sha256 }}
           GNUPGHOME: ${{ runner.temp }}/gnupg-public
           GPG_KEY_FINGERPRINT: ${{ secrets.TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT }}
         run: |
+          set -euo pipefail
+          if [ ! -x "$RUNNER_TEMP/release-check" ]; then
+            echo '::error title=Missing trusted release checker::Build the signed artifact verifier from the workflow checkout.'
+            exit 1
+          fi
+          : "${TAG_COMMIT:?Missing validated tag commit}"
+          : "${REGISTRY_MANIFEST_SHA256:?Missing tagged registry manifest digest}"
           install -d -m 700 "$GNUPGHOME"
           gpg --batch --homedir "$GNUPGHOME" --import docs/signing-key.asc
           EXPECTED_VERSION="${RELEASE_TAG#v}" REQUIRE_SIGNATURE=true \
-            go run ./internal/tools/release artifacts dist
+            "$RUNNER_TEMP/release-check" artifacts "$RUNNER_TEMP/approved/dist"
       - name: Retain signed artifacts for distribution publishing
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: terraform-provider-k0rdent-${{ needs.validate-release-tag.outputs.tag }}
-          path: dist/*
+          path: ${{ runner.temp }}/approved/dist/*
           if-no-files-found: error
+      - name: Upload the validated files to a draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The script leaves the checkout, where gh would find the repository.
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/approved"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .draft" > "$RUNNER_TEMP/draft-status"
+          case "$(cat "$RUNNER_TEMP/draft-status")" in
+            '') gh release create "$RELEASE_TAG" dist/* --verify-tag --draft --title "$RELEASE_TAG" --notes '' ;;
+            true) gh release upload "$RELEASE_TAG" dist/* --clobber ;;
+            *) echo '::error title=Release already exists::Expected at most one draft release for the tag.'; exit 1 ;;
+          esac
       # Validation above read dist/, and the registries read the release. So
       # before publishing, every file on the draft has to be a dist/ file
       # with the same SHA-256, and every file the registry needs has to be
@@ -271,6 +633,7 @@ jobs:
           RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
         run: |
           set -euo pipefail
+          cd "$RUNNER_TEMP/approved"
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq ".[] | select(.draft and .tag_name == \"$RELEASE_TAG\")" > "$RUNNER_TEMP/draft.json"
           count="$(jq -s length "$RUNNER_TEMP/draft.json")"
@@ -281,7 +644,7 @@ jobs:
           # An asset without a digest reads as null, which --strict refuses.
           jq -r '.assets[] | "\(.digest | ltrimstr("sha256:"))  \(.name)"' "$RUNNER_TEMP/draft.json" > "$RUNNER_TEMP/draft.sha256"
           ( cd dist && sha256sum --check --strict "$RUNNER_TEMP/draft.sha256" )
-          for f in dist/*.zip dist/*_SHA256SUMS dist/*_SHA256SUMS.sig dist/*_manifest.json; do
+          for f in dist/*; do
             [ -f "$f" ] || { echo "::error title=Release file missing::No $f in dist."; exit 1; }
             grep -qxF "$(basename "$f")" <(jq -r '.assets[].name' "$RUNNER_TEMP/draft.json") ||
               { echo "::error title=Release file missing::The draft has no $(basename "$f")."; exit 1; }
@@ -300,6 +663,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ steps.draft.outputs.id }}
           RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
+          HARDWARE_NOTES: ${{ needs.validate-release-tag.outputs.hardware_notes }}
         run: |
           set -euo pipefail
           latest=false
@@ -310,4 +674,11 @@ jobs:
             newest="$(printf '%s\n' "$published" "$RELEASE_TAG" | grep -v -e '-' | sort -V | tail -n 1)"
             if [[ "$newest" == "$RELEASE_TAG" ]]; then latest=true; fi
           fi
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -F prerelease=false -f make_latest="$latest" --jq .html_url
+          release="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+          notes="$(jq -nr --argjson notes "$HARDWARE_NOTES" '$notes | if type == "string" then . else error("invalid hardware notes") end')"
+          publish_fields=(-F draft=false -F prerelease=false -f make_latest="$latest")
+          if [[ -n "$notes" ]]; then
+            body="$(gh api "$release" --jq '.body // ""')"
+            publish_fields+=(-f body="$body"$'\n\n'"$notes")
+          fi
+          gh api --method PATCH "$release" "${publish_fields[@]}" --jq .html_url

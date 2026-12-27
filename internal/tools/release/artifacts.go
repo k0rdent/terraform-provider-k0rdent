@@ -12,7 +12,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -46,14 +45,23 @@ func validateArtifacts(root, dir string, e env, stdout *cliout.Writer) error {
 		return errors.New("REQUIRE_SIGNATURE must be true or false")
 	}
 
-	version, expected, err := verifyArchives(dist)
+	commit := e["TAG_COMMIT"]
+	if commit != "" && !proofCommit.MatchString(commit) {
+		return errors.New("expected a full tag commit SHA")
+	}
+	tree, err := releaseTree(root, cmp.Or(commit, "HEAD"))
+	if err != nil {
+		return err
+	}
+	docs := releaseDocuments{root: root, tree: tree, files: make(map[string][]byte)}
+	version, expected, err := verifyArchives(dist, e["COMPARE_RELEASE_BINARIES"] == "true", docs)
 	if err != nil {
 		return err
 	}
 	if want := e["EXPECTED_VERSION"]; want != "" && version != want {
 		return fmt.Errorf("archives have version %s, expected %s", version, want)
 	}
-	checksums, data, err := verifyReleaseFiles(root, dist, version, expected, stdout)
+	checksums, data, err := verifyReleaseFiles(root, dist, version, e["REGISTRY_MANIFEST_SHA256"], expected, stdout)
 	if err != nil {
 		return err
 	}
@@ -67,7 +75,7 @@ func validateArtifacts(root, dir string, e env, stdout *cliout.Writer) error {
 	return nil
 }
 
-func verifyArchives(dist *os.Root) (string, []string, error) {
+func verifyArchives(dist *os.Root, compareBinaries bool, docs releaseDocuments) (string, []string, error) {
 	archives, err := fs.Glob(dist.FS(), providerName+"_*.zip")
 	if err != nil {
 		return "", nil, err
@@ -79,7 +87,7 @@ func verifyArchives(dist *os.Root) (string, []string, error) {
 	var version string
 	var expected []string
 	for _, platform := range releasePlatforms {
-		name, resolved, err := verifyPlatformArchive(dist, archives, platform, version)
+		name, resolved, err := verifyPlatformArchive(dist, archives, platform, version, compareBinaries, docs)
 		if err != nil {
 			return "", nil, err
 		}
@@ -105,7 +113,7 @@ func platformArchive(archives []string, platform string) (name, version string, 
 	return name, version, nil
 }
 
-func verifyPlatformArchive(dist *os.Root, archives []string, platform releasePlatform, version string) (string, string, error) {
+func verifyPlatformArchive(dist *os.Root, archives []string, platform releasePlatform, version string, compareBinary bool, docs releaseDocuments) (string, string, error) {
 	name, resolved, err := platformArchive(archives, platform.name)
 	if err != nil {
 		return "", "", err
@@ -114,16 +122,21 @@ func verifyPlatformArchive(dist *os.Root, archives []string, platform releasePla
 		return "", "", fmt.Errorf("%s has version %s, expected %s", name, resolved, expected)
 	}
 	sbom := name + ".sbom.json"
-	if info, err := dist.Stat(sbom); err != nil || !info.Mode().IsRegular() {
+	if info, statErr := dist.Stat(sbom); statErr != nil || !info.Mode().IsRegular() {
 		return "", "", fmt.Errorf("missing %s", sbom)
 	}
 	binary := providerName + "_v" + resolved + platform.binarySuffix
-	return name, resolved, verifyArchive(dist, name, binary)
+	var digest string
+	if compareBinary {
+		digest, err = platformBinaryDigest(dist, platform.name, binary)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	return name, resolved, verifyArchive(dist, name, binary, digest, docs)
 }
 
-var providerBinary = regexp.MustCompile(`^` + regexp.QuoteMeta(providerName) + `_v.+(\.exe)?$`)
-
-func verifyArchive(dist *os.Root, name, binary string) error {
+func verifyArchive(dist *os.Root, name, binary, expectedDigest string, docs releaseDocuments) error {
 	archive, err := dist.Open(name)
 	if err != nil {
 		return err
@@ -133,44 +146,109 @@ func verifyArchive(dist *os.Root, name, binary string) error {
 	if err != nil {
 		return err
 	}
+	if err = verifyZIPLayout(archive, info.Size()); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
 	zr, err := zip.NewReader(archive, info.Size())
 	if err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
-	var binaries []string
+	var foundBinary bool
 	for _, f := range zr.File {
-		if !providerBinary.MatchString(f.Name) {
+		if f.Name != binary {
+			if err = verifyDocumentMember(name, f, docs); err != nil {
+				return err
+			}
 			continue
 		}
-		if !f.Mode().IsRegular() || f.UncompressedSize64 == 0 {
-			return fmt.Errorf("%s: %s is not a regular nonempty file", name, f.Name)
+		if err = verifyProviderBinary(name, f, expectedDigest); err != nil {
+			return err
 		}
-		if f.UncompressedSize64 > maxProviderBinarySize {
-			return fmt.Errorf("%s: %s declares %d uncompressed bytes, over the %d-byte limit", name, f.Name, f.UncompressedSize64, maxProviderBinarySize)
-		}
-		provider, err := f.Open()
-		if err != nil {
-			return fmt.Errorf("%s: open %s: %w", name, f.Name, err)
-		}
-		read, readErr := io.Copy(io.Discard, io.LimitReader(provider, maxProviderBinarySize+1))
-		closeErr := provider.Close()
-		if read > maxProviderBinarySize {
-			readErr = fmt.Errorf("provider exceeds the %d-byte limit", maxProviderBinarySize)
-		}
-		if err := errors.Join(readErr, closeErr); err != nil {
-			return fmt.Errorf("%s: read %s: %w", name, f.Name, err)
-		}
-		binaries = append(binaries, f.Name)
+		foundBinary = true
 	}
-	if !slices.Equal(binaries, []string{binary}) {
+	if !foundBinary {
 		return fmt.Errorf("%s does not contain %s", name, binary)
 	}
 	return nil
 }
 
-func verifyReleaseFiles(root string, dist *os.Root, version string, expected []string, stdout *cliout.Writer) (string, []byte, error) {
+// The workflow checkout can differ from the tag. Read each document once
+// from the pinned tree and reuse its bytes across platforms.
+type releaseDocuments struct {
+	root, tree string
+	files      map[string][]byte
+}
+
+func (d releaseDocuments) read(name string) ([]byte, error) {
+	if data, ok := d.files[name]; ok {
+		return data, nil
+	}
+	data, err := proofBlob(d.root, d.tree, name)
+	if err != nil {
+		return nil, fmt.Errorf("read %s from release tree %s: %w", name, d.tree, err)
+	}
+	d.files[name] = data
+	return data, nil
+}
+
+func verifyDocumentMember(archive string, f *zip.File, docs releaseDocuments) error {
+	switch f.Name {
+	case "CHANGELOG.md", "LICENSE", "README.md":
+	default:
+		return fmt.Errorf("%s: unexpected archive member %q", archive, f.Name)
+	}
+	if mode := f.Mode(); !mode.IsRegular() || mode.Perm()&0o111 != 0 {
+		return fmt.Errorf("%s: %s is not a non-executable regular file", archive, f.Name)
+	}
+	want, err := docs.read(f.Name)
+	if err != nil {
+		return fmt.Errorf("%s: %w", archive, err)
+	}
+	member, err := f.Open()
+	if err != nil {
+		return fmt.Errorf("%s: open %s: %w", archive, f.Name, err)
+	}
+	got, readErr := io.ReadAll(io.LimitReader(member, int64(len(want))+1))
+	if err = errors.Join(readErr, member.Close()); err != nil {
+		return fmt.Errorf("%s: read %s: %w", archive, f.Name, err)
+	}
+	if !bytes.Equal(got, want) {
+		return fmt.Errorf("%s: %s differs from the release tree", archive, f.Name)
+	}
+	return nil
+}
+
+// verifyProviderBinary reads the provider within the size limit and, when
+// expectedDigest is set, requires the scanned binary's SHA-256.
+func verifyProviderBinary(archive string, f *zip.File, expectedDigest string) error {
+	if !f.Mode().IsRegular() || f.UncompressedSize64 == 0 {
+		return fmt.Errorf("%s: %s is not a regular nonempty file", archive, f.Name)
+	}
+	if f.UncompressedSize64 > maxProviderBinarySize {
+		return fmt.Errorf("%s: %s declares %d uncompressed bytes, over the %d-byte limit", archive, f.Name, f.UncompressedSize64, maxProviderBinarySize)
+	}
+	provider, err := f.Open()
+	if err != nil {
+		return fmt.Errorf("%s: open %s: %w", archive, f.Name, err)
+	}
+	digest := sha256.New()
+	read, readErr := io.Copy(digest, io.LimitReader(provider, maxProviderBinarySize+1))
+	closeErr := provider.Close()
+	if read > maxProviderBinarySize {
+		readErr = fmt.Errorf("provider exceeds the %d-byte limit", maxProviderBinarySize)
+	}
+	if err = errors.Join(readErr, closeErr); err != nil {
+		return fmt.Errorf("%s: read %s: %w", archive, f.Name, err)
+	}
+	if expectedDigest != "" && hex.EncodeToString(digest.Sum(nil)) != expectedDigest {
+		return fmt.Errorf("%s: %s differs from the scanned binary", archive, f.Name)
+	}
+	return nil
+}
+
+func verifyReleaseFiles(root string, dist *os.Root, version, registryDigest string, expected []string, stdout *cliout.Writer) (string, []byte, error) {
 	manifest := providerName + "_" + version + "_manifest.json"
-	if err := verifyRegistryManifest(root, dist, manifest); err != nil {
+	if err := verifyRegistryManifest(root, dist, manifest, registryDigest); err != nil {
 		return "", nil, err
 	}
 
@@ -193,15 +271,24 @@ func verifyReleaseFiles(root string, dist *os.Root, version string, expected []s
 	return checksums, raw, verifyChecksums(dist, checksums, entries, stdout)
 }
 
-func verifyRegistryManifest(root string, dist *os.Root, manifest string) error {
+func verifyRegistryManifest(root string, dist *os.Root, manifest, wantDigest string) error {
+	got, err := dist.ReadFile(manifest)
+	if err != nil {
+		return err
+	}
+	if wantDigest != "" {
+		if fmt.Sprintf("%x", sha256.Sum256(got)) != wantDigest {
+			return fmt.Errorf("%s differs from the tagged terraform-registry-manifest.json", manifest)
+		}
+		return nil
+	}
 	repo, err := os.OpenRoot(root)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = repo.Close() }()
-	got, err := dist.ReadFile(manifest)
-	committed, cerr := repo.ReadFile("terraform-registry-manifest.json")
-	if errors.Join(err, cerr) != nil || !bytes.Equal(got, committed) {
+	committed, err := repo.ReadFile("terraform-registry-manifest.json")
+	if err != nil || !bytes.Equal(got, committed) {
 		return fmt.Errorf("%s is missing or differs from terraform-registry-manifest.json", manifest)
 	}
 	return nil
@@ -216,46 +303,9 @@ func verifyReleaseSignature(dist *os.Root, checksums string, data []byte, e env)
 	if e["GPG_KEY_FINGERPRINT"] == "" {
 		return errors.New("GPG_KEY_FINGERPRINT is not set, so the signature cannot be bound to the release key")
 	}
-	// A bare --verify accepts any key, so match VALIDSIG to the release subkey or primary.
 	fingerprint := strings.ToUpper(strings.ReplaceAll(e["GPG_KEY_FINGERPRINT"], " ", ""))
-	status, err := verifyDetachedSignature(signed, data, e)
-	if err != nil || !validSig(status, fingerprint) {
+	if err := verifyDetachedSignature(signed, data, fingerprint, e); err != nil {
 		return fmt.Errorf("%s does not carry a valid signature from %s", signature, fingerprint)
-	}
-	return nil
-}
-
-func verifyDetachedSignature(signature, data []byte, e env) ([]byte, error) {
-	dir, err := os.MkdirTemp("", "k0rdent-release-signature-")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
-	stage, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = stage.Close() }()
-	if err := stage.WriteFile("signature", signature, 0o600); err != nil {
-		return nil, err
-	}
-
-	cmd := exec.Command("gpg", "--batch", "--status-fd=1", "--verify", "signature", "-")
-	cmd.Dir, cmd.Env = dir, e.List()
-	cmd.Stdin = bytes.NewReader(data)
-	return cmd.Output()
-}
-
-func validSig(status []byte, fingerprint string) bool {
-	return validSigFields(status, func(f []string) bool { return f[2] == fingerprint || f[len(f)-1] == fingerprint }) != nil
-}
-
-func validSigFields(status []byte, ok func(f []string) bool) []string {
-	for _, line := range strings.Split(string(status), "\n") {
-		f := strings.Fields(line)
-		if len(f) > 2 && f[0] == "[GNUPG:]" && f[1] == "VALIDSIG" && ok(f) {
-			return f
-		}
 	}
 	return nil
 }
@@ -264,18 +314,20 @@ type releaseChecksum struct {
 	name, digest string
 }
 
+var releaseChecksumLine = regexp.MustCompile(`^([0-9A-Fa-f]{64}) ([ *])(.+)$`)
+
 func releaseChecksumEntries(raw []byte, name string, expected []string) ([]releaseChecksum, error) {
 	var entries []releaseChecksum
 	var listed []string
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) != 2 {
-			continue
+	for line := 1; scanner.Scan(); line++ {
+		fields := releaseChecksumLine.FindStringSubmatch(scanner.Text())
+		if fields == nil {
+			return nil, fmt.Errorf("%s:%d: improperly formatted", name, line)
 		}
-		file := strings.TrimPrefix(fields[1], "*")
+		file := fields[3]
 		listed = append(listed, file)
-		entries = append(entries, releaseChecksum{name: file, digest: strings.ToLower(fields[0])})
+		entries = append(entries, releaseChecksum{name: file, digest: strings.ToLower(fields[1])})
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err

@@ -19,7 +19,8 @@ terraform {
 
   required_providers {
     k0rdent = {
-      source = "k0rdent/k0rdent"
+      source  = "k0rdent/k0rdent"
+      version = "~> 0.2.0"
     }
   }
 }

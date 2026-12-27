@@ -262,7 +262,7 @@ test: ## Unit tests
 	go test -tags=testmatrix -race -count=1 -timeout 15m $(TEST_PACKAGES)
 
 .PHONY: test-unit test-linear test-fake-lifecycle test-fake-pipeline test-fake-drift test-fake-configuration
-.PHONY: test-fake-walkthrough test-fake-walkthrough-api test-fake-plan-quality test-fake-upgrade
+.PHONY: test-fake-walkthrough test-fake-walkthrough-api test-fake-plan-quality test-fake-upgrade test-fake-cbd-recovery
 .PHONY: test-kind-stack test-kind-verify test-kind-upgrade test-kind-pipeline test-kind-release test-hardware-release
 
 test-unit: ## Run Go unit tests with the race detector
@@ -304,6 +304,22 @@ test-fake-upgrade: ## Replan prior-release state against the local fake
 # also counts the passing cases.
 CBD_RECOVERY_RUN   := ^TestAccCreateBeforeDestroy_UnchangedReplacementKeepsTheObject$$/^(cluster|network)$$/^fixed-token$$/^(dependent-fails|sigint|interrupted-claim)$$
 CBD_RECOVERY_CASES := 5
+test-fake-cbd-recovery: ## A stopped create_before_destroy replacement with a fixed create_token keeps its object. TF_BIN=tofu for OpenTofu
+	@tf="$$(command -v $(TF_BIN))" || { echo "test-fake-cbd-recovery: $(TF_BIN) is not on PATH" >&2; exit 1; }; \
+	echo "test-fake-cbd-recovery: $$("$$tf" version | head -1) at $$tf"; \
+	work=$$(mktemp -d "$${TMPDIR:-/tmp}/cbd-recovery.XXXXXX") || exit 1; \
+	trap 'rm -rf "$$work"' EXIT HUP INT TERM; \
+	{ ACC_REAL_CONFIRM= TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ -tags=testmatrix $(TESTACC_FLAGS) -v -run '$(CBD_RECOVERY_RUN)'; \
+	  echo $$? > "$$work/status"; } 2>&1 | tee "$$work/log"; \
+	[ "$$(cat "$$work/status")" = 0 ] || exit 1; \
+	go run ./internal/tools/release/cbdgate "$$work/log" || exit 1; \
+	passed=$$(grep -cE -- '--- PASS: TestAccCreateBeforeDestroy_UnchangedReplacementKeepsTheObject/[^/ ]+/fixed-token/[^/ ]+ ' "$$work/log"); \
+	if [ "$$passed" != $(CBD_RECOVERY_CASES) ]; then \
+		echo "test-fake-cbd-recovery: $$passed cases passed, want $(CBD_RECOVERY_CASES)" >&2; \
+		exit 1; \
+	fi; \
+	echo "test-fake-cbd-recovery: $$passed of $(CBD_RECOVERY_CASES) cases passed"
+
 test-kind-stack: real-api-stack ## Set up the local kind stack and its mock API
 
 test-kind-verify: real-api-check ## Compare the fake and local kind API, then exercise the walkthroughs

@@ -32,7 +32,9 @@ const releaseValidation = "release-validation"
 const formalJob = "formal"
 const release = "release"
 
-const behavior = acceptance + " real-api-hardware against-fake formal plan-quality upgrade upgrade-tofu"
+// Recovery checks run for changes that can affect provider behavior.
+const cbdRecovery = "cbd-recovery cbd-recovery-opentofu"
+const behavior = acceptance + " " + cbdRecovery + " real-api-hardware against-fake formal plan-quality upgrade upgrade-tofu"
 
 // A rule can add jobs to those selected by another rule for the same path.
 // The release flag also enables both unsigned release builds.

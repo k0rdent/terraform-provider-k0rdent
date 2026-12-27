@@ -27,7 +27,7 @@ func selectedJobs(s selection) []string {
 
 const wholeTreeJobs = "tracked-ignored records public-text secrets fixture-quality"
 const goJobs = "testacc testacc-opentofu build sonar-quality lint vulncheck vulncheck-binary gosec-budget test code-size"
-const lifecycleJobs = "real-api-hardware against-fake formal plan-quality upgrade upgrade-tofu"
+const lifecycleJobs = "cbd-recovery cbd-recovery-opentofu real-api-hardware against-fake formal plan-quality upgrade upgrade-tofu"
 const productJobs = goJobs + " " + lifecycleJobs + " real-api-record docs release-validation test-slow"
 const everyPRJob = wholeTreeJobs + " " + productJobs + " workflow-audit osv release-checkout test-sdk"
 const everyJob = everyPRJob
@@ -155,7 +155,7 @@ func TestDependencyPathsSelectRootJobs(t *testing.T) {
 		release bool
 	}{
 		{pattern: ".", jobs: productJobs, release: true},
-		{pattern: "./internal/acceptance", jobs: "testacc testacc-opentofu against-fake plan-quality upgrade upgrade-tofu docs"},
+		{pattern: "./internal/acceptance", jobs: "testacc testacc-opentofu cbd-recovery cbd-recovery-opentofu against-fake plan-quality upgrade upgrade-tofu docs"},
 		{pattern: "./internal/realapi", jobs: "real-api-hardware real-api-record"},
 		{pattern: "./formal/...", jobs: "formal"},
 		{pattern: "./internal/tools/release/...", jobs: "release-validation"},

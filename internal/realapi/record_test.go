@@ -619,10 +619,9 @@ func TestRecordKeepsItsStepOrder(t *testing.T) {
 	}
 }
 
-// codeOnly are the files of this package the fake hash leaves to the code
-// hash: make live and make live-storage, which a pull request isn't held to,
-// only a release. Every other file is the check itself.
-var codeOnly = []string{"live.go", "storage.go"}
+// codeOnly lists standalone live commands and release fixtures. The code
+// hash covers those files. The real API comparison also uses the fake hash.
+var codeOnly = []string{"live.go", "scope_permissions.go", "scope_project.go", "storage.go"}
 
 // Every file of the check is in the fake hash, so a new one can't land in
 // the code hash alone by default.
@@ -641,7 +640,7 @@ func TestEveryFileOfTheCheckIsHashed(t *testing.T) {
 		switch {
 		case strings.HasSuffix(f, "_test.go"):
 		case slices.Contains(codeOnly, f) && listed:
-			t.Errorf("%s is make live's or make live-storage's, and %s puts it in the fake hash", f, pathsFile)
+			t.Errorf("%s belongs to a standalone live command or a release fixture, and %s puts it in the fake hash", f, pathsFile)
 		case !slices.Contains(codeOnly, f) && !listed:
 			t.Errorf("%s is part of the check, and %s doesn't put it in the fake hash. Add \"fake internal/realapi/%s\"", f, pathsFile, f)
 		}

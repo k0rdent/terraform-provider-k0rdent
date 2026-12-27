@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -34,79 +32,20 @@ func TestHardwareWalkthroughCountsConcurrentNodes(t *testing.T) {
 	}
 }
 
-func hardwareWalkthroughSizeFailure(t *testing.T) (releaseProofRow, error) {
-	t.Helper()
-	token := hardwareQuotaHTTP(t, "3")
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/regions/region-a/compute/cluster-types/too-large" {
-			token.ServeHTTP(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, `{"status":"available","nodePools":[
-			{"id":"control-plane","role":"control-plane","nodeCountDefault":1},
-			{"id":"worker","role":"worker","nodeCountMin":1,"nodeCountDefault":1}]}`)
-	}))
-	t.Cleanup(api.Close)
-	e := hardwarePreflightEnv(api.URL, api.URL)
-	e["REAL_API_CLUSTER_TYPE"] = "too-large"
-
-	return performHardwareStep(t.Context(), releaseStep{hardwareTerraform, stepRest}, func(ctx context.Context, _ releaseStep) error {
-		return checkHardwareWalkthroughSize(ctx, e)
-	})
-}
-
-func TestHardwareWalkthroughSizeIsNotAHardwareWait(t *testing.T) {
-	t.Parallel()
-	row, err := hardwareWalkthroughSizeFailure(t)
-	if err == nil || !strings.Contains(err.Error(), "above the 3-node release budget") {
-		t.Fatalf("walkthrough size error = %v", err)
-	}
-	if !errors.Is(err, errHardwareWalkthroughSize) || errors.Is(err, errHardwareCapacityInsufficient) {
-		t.Fatalf("walkthrough size error has the wrong classification: %v", err)
-	}
-	if row.WaitingForHardware || qualifiesForHardwareWait(row) {
-		t.Fatalf("walkthrough configuration was accepted as a hardware wait: %+v", row)
-	}
-}
-
-func TestHardwareWalkthroughSizeJournalNamesConfiguration(t *testing.T) {
-	row, failure := hardwareWalkthroughSizeFailure(t)
-	bin := t.TempDir()
-	kubectl := filepath.Join(bin, "kubectl")
-	if err := os.WriteFile(kubectl, []byte("#!/bin/sh\nprintf '{\"items\":[]}'\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin)
-	driver := hardwareReleaseDriver{directory: t.TempDir()}
-	if err := driver.record(row, failure); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(filepath.Join(driver.directory, "hardware-results.jsonl")) //nolint:gosec // the test's journal
-	if err != nil {
-		t.Fatal(err)
-	}
-	var entry hardwareJournalEntry
-	if err := json.Unmarshal(raw, &entry); err != nil {
-		t.Fatal(err)
-	}
-	if entry.Failure != "walkthrough configuration" {
-		t.Fatalf("journal failure source = %q, want walkthrough configuration", entry.Failure)
-	}
-}
-
 func TestHardwareStorageRequiresCompleteEvidenceOfUnavailableStorage(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, body  string
-		unavailable bool
+		name, body, reason string
 	}{
-		{"empty catalog", `{"shareTypes":[],"totalCount":0}`, true},
-		{"inactive class", `{"shareTypes":[{"state":"creating"}],"totalCount":1}`, true},
-		{"active class", `{"shareTypes":[{"state":"active"}],"totalCount":1}`, false},
-		{"state absent", `{"shareTypes":[{}],"totalCount":1}`, false},
-		{"count absent", `{"shareTypes":[]}`, false},
-		{"truncated catalog", `{"shareTypes":[],"totalCount":1}`, false},
+		{"empty catalog", platformEmptyShareTypePage, "zero share types"},
+		{"omitted empty list", `{"totalCount":0}`, "zero share types"},
+		{"contradictory zero", `{"shareTypes":[{"state":"active"}],"totalCount":0}`, ""},
+		{"next page", `{"shareTypes":[],"totalCount":0,"nextPageToken":"more"}`, ""},
+		{"inactive class", `{"shareTypes":[{"state":"creating"}],"totalCount":1}`, "no active storage share type"},
+		{"active class", `{"shareTypes":[{"state":"active"}],"totalCount":1}`, ""},
+		{"state absent", `{"shareTypes":[{}],"totalCount":1}`, ""},
+		{"no-parameter reply", `{"shareTypes":[]}`, ""},
+		{"truncated catalog", `{"shareTypes":[],"totalCount":1}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -120,9 +59,17 @@ func TestHardwareStorageRequiresCompleteEvidenceOfUnavailableStorage(t *testing.
 				token.ServeHTTP(w, r)
 			}))
 			t.Cleanup(api.Close)
-			err := checkHardwareStorage(t.Context(), hardwarePreflightEnv(api.URL, api.URL))
-			if tc.unavailable && !errors.Is(err, errHardwareStorageUnavailable) || !tc.unavailable && err != nil {
-				t.Fatalf("storage catalog returned %v, want unavailable = %t", err, tc.unavailable)
+			step := releaseStep{CLI: hardwareTerraform, Step: stepStorage}
+			settings := hardwarePreflightEnv(api.URL, api.URL)
+			row, err := performHardwareStep(t.Context(), step, func(ctx context.Context, _ releaseStep) error {
+				return checkHardwareStorage(ctx, settings)
+			})
+			if tc.reason == "" {
+				if err != nil {
+					t.Fatalf("unexpected storage wait: %v", err)
+				}
+			} else if !errors.Is(err, errHardwareStorageUnavailable) || !qualifiesForHardwareWait(row) || !strings.Contains(row.Reason, tc.reason) {
+				t.Fatalf("storage catalog returned %+v, %v, want hardware wait for %q", row, err, tc.reason)
 			}
 		})
 	}
@@ -175,7 +122,8 @@ func TestHardwareCapacityPreflight(t *testing.T) {
 		wantFree     []int64
 	}{
 		{name: "enough", headroom: "3", gpus: []int{3}, wantFree: []int64{3}},
-		{name: "quota_short", headroom: "2", gpus: []int{3}, wantErr: "headroom is 2, need 3", insufficient: true, wantFree: []int64{3}},
+		{name: "quota_floor", headroom: "2", gpus: []int{3}, wantFree: []int64{3}},
+		{name: "quota_zero", headroom: "0", gpus: []int{3}, wantErr: "0-node release budget, need at least 2", insufficient: true, wantFree: []int64{3}},
 		{name: "free_short", headroom: "8", gpus: []int{2}, wantErr: "has 2 free, need 3", insufficient: true, wantFree: []int64{2}},
 		{name: "zero_is_measured", headroom: "8", gpus: []int{0}, wantErr: "has 0 free, need 3", insufficient: true, wantFree: []int64{0}},
 		{name: "stale_source", headroom: "8", gpus: []int{8}, sourceAge: 181, wantErr: "stale or future source timestamp"},
@@ -210,8 +158,10 @@ func TestHardwareCapacityPreflight(t *testing.T) {
 			if errors.Is(err, errHardwareCapacityInsufficient) != tt.insufficient {
 				t.Fatalf("capacity check error = %v, want measured shortage %t", err, tt.insufficient)
 			}
-			if wantHeadroom, parseErr := strconv.ParseInt(tt.headroom, 10, 64); parseErr == nil && capacity.QuotaHeadroom != wantHeadroom {
-				t.Errorf("quota headroom = %d, want %d", capacity.QuotaHeadroom, wantHeadroom)
+			if wantHeadroom, parseErr := strconv.ParseInt(tt.headroom, 10, 64); parseErr == nil {
+				if capacity.QuotaHeadroom == nil || *capacity.QuotaHeadroom != wantHeadroom {
+					t.Errorf("want quota headroom %d, got %+v", wantHeadroom, capacity)
+				}
 			}
 			if len(capacity.Pools) != len(tt.wantFree) {
 				t.Fatalf("pools = %+v, want free counts %v", capacity.Pools, tt.wantFree)
@@ -225,6 +175,102 @@ func TestHardwareCapacityPreflight(t *testing.T) {
 	}
 }
 
+const hardwareEmptyQuotaView = `{"dimensions":[]}`
+
+func TestHardwareCapacityBudgetFromProjectQuota(t *testing.T) {
+	const noMeasuredHeadroom = "project quota has no unambiguous measured node_count headroom"
+	for _, tc := range []struct {
+		name, quotaView, cap, wantErr string
+		wantBudget                    int64
+	}{
+		{name: "empty dimensions with budget", quotaView: hardwareEmptyQuotaView, cap: "3", wantBudget: 3},
+		{name: "empty dimensions without budget", quotaView: hardwareEmptyQuotaView,
+			wantErr: "set REAL_API_NODE_BUDGET to the node count the project owner agreed to"},
+		{name: "empty dimensions with two-node budget", quotaView: hardwareEmptyQuotaView, cap: "2", wantBudget: 2},
+		{name: "only other dimensions", cap: "3", wantBudget: 3,
+			quotaView: `{"dimensions":[{"dimension":"storage","enforced":true,"headroom":1,"scopes":[{"scope":"tenant","targetId":"org-a","headroom":1}]}]}`},
+		{name: "unenforced node quota", cap: "3", wantBudget: 3,
+			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":false,"scopes":[{"scope":"tenant","targetId":"org-a"}]}]}`},
+		{name: "enforced quota caps budget", cap: "5", wantBudget: 3,
+			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":3,"scopes":[{"scope":"tenant","targetId":"org-a","headroom":3}]}]}`},
+		{name: "enforced quota with nil headroom", cap: "3", wantErr: noMeasuredHeadroom,
+			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":null,"scopes":[{"scope":"tenant","targetId":"org-a"}]}]}`},
+		{name: "over-limit quota with nonzero headroom", cap: "3", wantErr: noMeasuredHeadroom,
+			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":true,"overLimit":true,"headroom":1,"scopes":[{"scope":"tenant","targetId":"org-a","headroom":1}]}]}`},
+		{name: "invalid view missing dimensions array", quotaView: `{}`, cap: "3",
+			wantErr: "invalid project quota response: response has no quota dimensions array"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := httptest.NewServer(hardwareQuotaViewHTTP(t, tc.quotaView))
+			t.Cleanup(api.Close)
+			prom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.wantErr != "" {
+					t.Error("refused quota reached the capacity pool check")
+				}
+				hardwareCapacityHTTP(t, []int{3}, 0, "").ServeHTTP(w, r)
+			}))
+			t.Cleanup(prom.Close)
+			e := hardwarePreflightEnv(api.URL, prom.URL)
+			e[hardwareNodeBudget] = tc.cap
+			capacity, err := checkHardwareCapacity(t.Context(), e)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("preflight error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || capacity.Budget != tc.wantBudget {
+				t.Fatalf("preflight budget = %d, error = %v, want budget %d", capacity.Budget, err, tc.wantBudget)
+			}
+			if len(capacity.Pools) != 1 || capacity.Pools[0].Free != 3 {
+				t.Fatalf("preflight pools = %+v, want one checked pool with 3 free nodes", capacity.Pools)
+			}
+		})
+	}
+}
+
+func TestHardwareQuotaHeadroomRejectsContradictoryScopes(t *testing.T) {
+	const quotaReply = `{"dimensions":[{"dimension":"node_count","unit":"count","enforced":true,
+		"overLimit":false,"headroom":3,"bindingScope":"tenant","scopes":[
+		{"scope":"tenant","targetId":%q,"limit":7,"used":4,"headroom":3,"overLimit":false},
+		{"scope":"project","targetId":%q,"limit":4,"used":%d,"headroom":%d,"overLimit":false}]}]}`
+	for _, tc := range []struct {
+		name, org, project, wantErr string
+		projectHeadroom             int
+	}{
+		{name: "project_has_no_headroom", org: "org-a", project: "project-a", projectHeadroom: 0,
+			wantErr: "quota dimension headroom exceeds a reported scope's headroom"},
+		{name: "wrong_organization", org: "org-b", project: "project-a", projectHeadroom: 4,
+			wantErr: "response identifies a different quota target"},
+		{name: "wrong_project", org: "org-a", project: "project-b", projectHeadroom: 4,
+			wantErr: "response identifies a different quota target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doer := hardwareQuotaDoer(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodGet || req.URL.Path != "/v1/regions/global/organizations/org-a/projects/project-a/quota" {
+					t.Fatalf("unexpected quota request %s %s", req.Method, req.URL.Path)
+				}
+				w := httptest.NewRecorder()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, quotaReply, tc.org, tc.project, 4-tc.projectHeadroom, tc.projectHeadroom)
+				return w.Result(), nil
+			})
+			api, err := k0rdent.NewClientWithResponses("https://quota.example.test", k0rdent.WithHTTPClient(doer))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := hardwareQuotaHeadroom(t.Context(), api, "org-a", "project-a")
+			if got != nil || err == nil || !strings.Contains(err.Error(), tc.wantErr) || errors.Is(err, errHardwareCapacityInsufficient) {
+				t.Fatalf("hardwareQuotaHeadroom = (%v, %v), want invalid quota response containing %q", got, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+type hardwareQuotaDoer func(*http.Request) (*http.Response, error)
+
+func (do hardwareQuotaDoer) Do(req *http.Request) (*http.Response, error) { return do(req) }
+
 func TestHardwareCapacityPreflightRejectsInvalidScope(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -233,7 +279,8 @@ func TestHardwareCapacityPreflightRejectsInvalidScope(t *testing.T) {
 	}{
 		{name: "organization", key: "REAL_API_ORGANIZATION_ID", value: "../org"},
 		{name: "region", key: "K0RDENT_REGION", value: ""},
-		{name: "wrong_node_total", key: "REAL_API_CAPACITY_POOLS", value: "bmaas/gpu=2"},
+		{name: "empty_pools", key: "REAL_API_CAPACITY_POOLS", value: ""},
+		{name: "invalid_budget", key: hardwareNodeBudget, value: "three"},
 		{name: "repeated_pool", key: "REAL_API_CAPACITY_POOLS", value: "bmaas/gpu=2 bmaas/gpu=1"},
 		{name: "url_userinfo", key: "REAL_API_PROMETHEUS_URL", value: "https://user:fixture-secret@example.com/api/v1/query"},
 		{name: "url_cleartext", key: "REAL_API_PROMETHEUS_URL", value: "http://example.com/api/v1/query"},
@@ -317,9 +364,18 @@ func hardwarePreflightEnv(apiURL, prometheusURL string) env {
 
 func hardwareQuotaHTTP(t *testing.T, headroom string) http.Handler {
 	t.Helper()
+	binding := `"tenant"`
 	if headroom == "" {
 		headroom = "null"
+		binding = "null"
 	}
+	body := fmt.Sprintf(`{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":%s,"bindingScope":%s,"remaining":99,
+		"scopes":[{"scope":"tenant","targetId":"org-a","limit":%s,"used":0,"headroom":%s}]}]}`, headroom, binding, headroom, headroom)
+	return hardwareQuotaViewHTTP(t, body)
+}
+
+func hardwareQuotaViewHTTP(t *testing.T, body string) http.Handler {
+	t.Helper()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method + " " + r.URL.Path {
@@ -342,7 +398,7 @@ func hardwareQuotaHTTP(t *testing.T, headroom string) http.Handler {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			_, _ = fmt.Fprintf(w, `{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":%s,"remaining":99}]}`, headroom)
+			_, _ = fmt.Fprint(w, body)
 		default:
 			t.Errorf("unexpected quota request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)

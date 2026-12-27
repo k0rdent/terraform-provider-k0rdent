@@ -19,6 +19,7 @@ import (
 )
 
 type inventoryRow struct {
+	OrganizationID string                 `json:"organizationId"`
 	ID             string                 `json:"id"`
 	Kind           string                 `json:"kind"`
 	ClusterID      string                 `json:"clusterId"`
@@ -95,23 +96,31 @@ func (l inventoryList) rows(ctx context.Context) ([]inventoryRow, error) {
 			tokens[next], query.token = true, &next
 			continue
 		}
-		count := len(rows)
-		if count > math.MaxInt32 || int64(offset)+int64(count) > math.MaxInt32 {
-			return all, fail("reading %s exceeded the maximum API page offset", l.path)
-		}
-		offset += int32(count)
-		var total *int64
-		if raw := page["totalCount"]; raw != nil && json.Unmarshal(raw, &total) != nil {
-			return all, fail("reading %s returned an invalid totalCount", l.path)
-		}
-		switch {
-		case total != nil && int64(offset) == *total, total == nil && len(rows) == 0:
-			return all, nil
-		case len(rows) == 0, total != nil && int64(offset) > *total:
-			return all, fail("reading %s returned pages that disagree with totalCount", l.path)
+		done, err := l.advanceOffset(page, &offset, rows)
+		if err != nil || done {
+			return all, err
 		}
 	}
 	return all, fail("reading %s exceeded 1000 pages", l.path)
+}
+
+func (l inventoryList) advanceOffset(page map[string]json.RawMessage, offset *int32, rows []inventoryRow) (bool, error) {
+	count := len(rows)
+	if count > math.MaxInt32 || int64(*offset)+int64(count) > math.MaxInt32 {
+		return false, fail("reading %s exceeded the maximum API page offset", l.path)
+	}
+	*offset += int32(count)
+	var total *int64
+	if raw := page["totalCount"]; raw != nil && json.Unmarshal(raw, &total) != nil {
+		return false, fail("reading %s returned an invalid totalCount", l.path)
+	}
+	switch {
+	case total != nil && int64(*offset) == *total, total == nil && count == 0:
+		return true, nil
+	case count == 0, total != nil && int64(*offset) > *total:
+		return false, fail("reading %s returned pages that disagree with totalCount", l.path)
+	}
+	return false, nil
 }
 
 func (l inventoryList) decodeRows(page map[string]json.RawMessage) ([]inventoryRow, error) {

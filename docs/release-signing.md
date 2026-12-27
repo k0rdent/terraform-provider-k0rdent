@@ -149,7 +149,7 @@ The release builds the client generated in `internal/k0rdent`, from the
 pinned API contract in the [support matrix](guides/support-matrix.md). It's
 committed, so rebuilding a tag uses the same client. To upgrade it:
 
-1. Regenerate it with `make client-sync`, as `internal/k0rdent/README.md`
-   says.
+1. Prepare the public contract from the verified API release asset and
+   regenerate the provider client as described in [the client README](../internal/k0rdent/README.md).
 2. Run the tests, `make docs-check` and `make release-validate`.
 3. Merge through `main` before tagging.

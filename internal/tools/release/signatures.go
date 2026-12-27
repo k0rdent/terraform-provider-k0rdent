@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 )
 
 func signatureRepo(e env) string {
@@ -25,13 +26,15 @@ func verifySignatures(dir, revisions, repo string, query gh, out, errOut *cliout
 		errOut.Printf("signatures: invalid revision range %q\n", revisions)
 		return 2
 	}
-	path, err := exec.LookPath("git")
+	path, err := execpath.Resolve("git")
 	if err != nil {
 		errOut.Printf("signatures: find git: %v\n", err)
 		return 2
 	}
 	commitRange := from + "^{commit}.." + to + "^{commit}"
-	cmd := &exec.Cmd{Path: path, Args: []string{"git", "log", "-z", "--format=%H%x00%an%x00%s", "--end-of-options", commitRange, "--"}}
+	// #nosec G204 -- Resolve makes the selected Git path absolute and checks it is a regular file. The range is one operand after --end-of-options and the formatting flags are fixed.
+	cmd := exec.Command(path, "log", "-z", "--no-show-signature", "--format=%H%x00%an%x00%s", "--end-of-options", commitRange, "--")
+	cmd.Args[0] = "git"
 	cmd.Dir = dir
 	raw, err := cmd.Output()
 	if err != nil {
@@ -74,7 +77,7 @@ func (c signatureCommit) verify(repo string, query gh, out, errOut *cliout.Write
 	answer, err := query("api", "repos/"+repo+"/commits/"+c.sha,
 		"--jq", `"\(.commit.verification.verified) \(.commit.verification.reason)"`)
 	if err != nil {
-		errOut.Printf("  %s  not-on-remote  %s  %s\n", c.sha, c.author, c.subject)
+		errOut.Printf("  %s  verification lookup failed: %v  %s  %s\n", c.sha, err, c.author, c.subject)
 		return false
 	}
 	verified, reason, _ := strings.Cut(strings.TrimSpace(string(answer)), " ")

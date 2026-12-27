@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -76,17 +75,18 @@ func (v tagValidation) refuse(title, format string, args ...any) int {
 	return 1
 }
 
-func (v tagValidation) git(args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = v.dir
-	cmd.Stderr = io.Discard
-	out, err := cmd.Output()
-	return strings.TrimSpace(string(out)), err
+var errAmbiguousRef = errors.New("git found more than one ref by that name")
+
+func (v tagValidation) onOwnHistory(commit, ref string) (bool, error) {
+	history, err := v.firstParentHistory(ref)
+	if errors.Is(err, errAmbiguousRef) {
+		return false, err
+	}
+	return err == nil && slices.Contains(strings.Split(history, "\n"), commit), nil
 }
 
-func (v tagValidation) onOwnHistory(commit, ref string) bool {
-	history, err := v.git("rev-list", "--first-parent", ref)
-	return err == nil && slices.Contains(strings.Split(history, "\n"), commit)
+func (v tagValidation) refuseAmbiguous(err error) int {
+	return v.refuse("Ambiguous git ref", "%v. Delete the tag or branch that shares the name, then dispatch again.", err)
 }
 
 // With pagination, gh prints a separate JSON value for each repos/repo/ result page.
@@ -113,12 +113,19 @@ func decodePages(out []byte, into any) error {
 	dec := json.NewDecoder(bytes.NewReader(out))
 	var all []json.RawMessage
 	for {
-		var page []json.RawMessage
-		err := dec.Decode(&page)
+		var raw json.RawMessage
+		err := dec.Decode(&raw)
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
+			return fmt.Errorf("reading GitHub's answer: %w", err)
+		}
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return fmt.Errorf("reading GitHub's answer: null page, want an array")
+		}
+		var page []json.RawMessage
+		if err := json.Unmarshal(raw, &page); err != nil {
 			return fmt.Errorf("reading GitHub's answer: %w", err)
 		}
 		all = append(all, page...)
@@ -130,10 +137,12 @@ func decodePages(out []byte, into any) error {
 	return json.Unmarshal(raw, into)
 }
 
-const mainRef = "origin/main"
+const (
+	remoteBranch = "refs/remotes/origin/"
+	mainRef      = remoteBranch + "main"
+)
 
 func validateTag(v tagValidation) int {
-	v.reviewerPermissions = map[string]repositoryPermission{}
 	if v.env["GITHUB_REF"] != "refs/heads/main" {
 		return v.refuse("Dispatcher must run from main", "Start this workflow from the default branch.")
 	}
@@ -142,13 +151,20 @@ func validateTag(v tagValidation) int {
 	if m == nil {
 		return v.refuse("Invalid release tag", "Expected vMAJOR.MINOR.PATCH, optionally followed by a SemVer prerelease. Build metadata is not accepted.")
 	}
-	tagCommit, err := v.git("rev-parse", "--verify", "--quiet", "refs/tags/"+tag+"^{commit}")
+	tagCommit, err := v.tagCommit(tag)
+	if errors.Is(err, errAmbiguousRef) {
+		return v.refuseAmbiguous(err)
+	}
 	if err != nil || tagCommit == "" {
 		return v.refuse("Release tag not found", "%s isn't a tag in this repository. Push the tag before dispatching.", tag)
 	}
 	repo := v.env["GITHUB_REPOSITORY"]
 
-	if !v.onOwnHistory(tagCommit, mainRef) {
+	onMain, err := v.onOwnHistory(tagCommit, mainRef)
+	if err != nil {
+		return v.refuseAmbiguous(err)
+	}
+	if !onMain {
 		if code := v.validateReleaseBranch(repo, tag, tagCommit, fmt.Sprintf("release-v%s.%s.x", m[1], m[2])); code != 0 {
 			return code
 		}
@@ -175,32 +191,39 @@ func validateTag(v tagValidation) int {
 		return 1
 	}
 
-	f, err := os.OpenFile(v.env["GITHUB_OUTPUT"], os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		v.out.Println("GITHUB_OUTPUT:", err)
-		return 1
-	}
-	_, err = fmt.Fprintf(f, "tag=%s\ntag_commit=%s\n", tag, tagCommit)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
+	if err := writeReleaseOutputs(v.env, "tag=%s\ntag_commit=%s\n", tag, tagCommit); err != nil {
 		v.out.Println("GITHUB_OUTPUT:", err)
 		return 1
 	}
 	return 0
 }
 
+func writeReleaseOutputs(e env, format string, values ...any) error {
+	f, err := os.OpenFile(e["GITHUB_OUTPUT"], os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(f, format, values...)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
 func (v tagValidation) validateReleaseBranch(repo, tag, tagCommit, branch string) int {
-	remote := "origin/" + branch
-	if _, rerr := v.git("rev-parse", "--verify", "--quiet", "refs/remotes/"+remote); rerr != nil || !v.onOwnHistory(tagCommit, remote) {
+	v.reviewerPermissions = map[string]repositoryPermission{}
+	onBranch, err := v.onOwnHistory(tagCommit, remoteBranch+branch)
+	if err != nil {
+		return v.refuseAmbiguous(err)
+	}
+	if !onBranch {
 		return v.refuse("Release tag is not a commit of a release branch",
 			"%s resolves to %s, which is on the own history of neither origin/main nor origin/%s. Tag a commit made on one of them, such as a pull request's merge.",
 			tag, tagCommit, branch)
 	}
 
 	var rules []branchRule
-	if err := v.api(repo, "rules/branches/"+branch, false, &rules); err != nil {
+	if err = v.api(repo, "rules/branches/"+branch, false, &rules); err != nil {
 		v.out.Println(err)
 		return 1
 	}
@@ -208,16 +231,38 @@ func (v tagValidation) validateReleaseBranch(repo, tag, tagCommit, branch string
 		return v.refuse("Release branch is not protected", "%s %s", branch, gap)
 	}
 
-	branchPoint, err := v.git("merge-base", mainRef, remote)
-	if err != nil || !v.onOwnHistory(branchPoint, mainRef) {
-		return v.refuse("Release branch doesn't start from main", "%s leaves main at %s, which is not a commit of main's own history.", branch, branchPoint)
+	mainHistory, err := v.firstParentHistory(mainRef)
+	if errors.Is(err, errAmbiguousRef) {
+		return v.refuseAmbiguous(err)
 	}
-	commits, err := v.git("rev-list", "--first-parent", tagCommit, "^"+branchPoint)
 	if err != nil {
 		v.out.Println("git rev-list:", err)
 		return 1
 	}
-	for i, commit := range strings.Fields(commits) {
+	onMain := map[string]bool{}
+	for _, commit := range strings.Fields(mainHistory) {
+		onMain[commit] = true
+	}
+	commits, err := v.firstParentFromHash(tagCommit)
+	if err != nil {
+		v.out.Println("git rev-list:", err)
+		return 1
+	}
+	firstParent := strings.Fields(commits)
+	tagBranchPoint := ""
+	for _, commit := range firstParent {
+		if onMain[commit] {
+			tagBranchPoint = commit
+			break
+		}
+	}
+	if tagBranchPoint == "" {
+		return v.refuse("Release branch doesn't start from main", "%s has no commit shared by its first-parent history and main's first-parent history.", branch)
+	}
+	for i, commit := range firstParent {
+		if onMain[commit] {
+			break
+		}
 		if code := v.reviewed(repo, branch, commit, i == 0); code != 0 {
 			return code
 		}
@@ -256,6 +301,9 @@ func (v tagValidation) reviewed(repo, branch, commit string, tagged bool) int {
 	if i < 0 {
 		var err error
 		if i, err = v.fastForwarded(repo, branch, commit, pulls, tagged); err != nil {
+			if errors.Is(err, errAmbiguousRef) {
+				return v.refuseAmbiguous(err)
+			}
 			v.out.Println(err)
 			return 1
 		}
@@ -358,7 +406,11 @@ func (v tagValidation) reviewerRole(repo, login string) (string, error) {
 
 func (v tagValidation) fastForwarded(repo, branch, commit string, pulls []pullRequest, tagged bool) (int, error) {
 	for i, p := range pulls {
-		if !v.fastForwardCandidate(branch, commit, p, tagged) {
+		candidate, err := v.fastForwardCandidate(branch, commit, p, tagged)
+		if err != nil {
+			return -1, err
+		}
+		if !candidate {
 			continue
 		}
 		var commits []struct {
@@ -376,15 +428,15 @@ func (v tagValidation) fastForwarded(repo, branch, commit string, pulls []pullRe
 	return -1, nil
 }
 
-func (v tagValidation) fastForwardCandidate(branch, commit string, p pullRequest, tagged bool) bool {
-	if p.MergedAt == nil || p.Base.Ref != branch || p.Head.SHA == "" || !v.onOwnHistory(p.Head.SHA, "origin/"+branch) {
-		return false
+func (v tagValidation) fastForwardCandidate(branch, commit string, p pullRequest, tagged bool) (bool, error) {
+	if p.MergedAt == nil || p.Base.Ref != branch || p.Head.SHA == "" || (tagged && commit != p.Head.SHA) {
+		return false, nil
 	}
-	if tagged && commit != p.Head.SHA {
-		return false
+	if onBranch, err := v.onOwnHistory(p.Head.SHA, remoteBranch+branch); !onBranch || err != nil {
+		return false, err
 	}
-	_, err := v.git("merge-base", "--is-ancestor", commit, p.Head.SHA)
-	return err == nil
+	// The pull request head matched a line of rev-list, so it is a full hash.
+	return v.tagAncestor(commit, p.Head.SHA), nil
 }
 
 func majorGate(tag string, published []string, allow bool, stdout, stderr *cliout.Writer) bool {

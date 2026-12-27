@@ -15,7 +15,12 @@ import (
 const hardwareJournalNoFollow = syscall.O_NOFOLLOW
 
 func lockHardwareDirectory(dir string) (*os.File, error) {
-	file, err := os.OpenFile(dir+"/hardware.lock", os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // in the operator's local proof directory
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	file, err := root.OpenFile("hardware.lock", os.O_CREATE|os.O_RDWR|hardwareJournalNoFollow, 0o600)
 	if err != nil {
 		return nil, err
 	}

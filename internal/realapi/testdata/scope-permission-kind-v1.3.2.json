@@ -1,0 +1,17 @@
+{
+  "method": "POST",
+  "path": "/v1/regions/global/auth/check",
+  "response": {
+    "results": [
+      {
+        "allowed": true
+      },
+      {
+        "allowed": true
+      },
+      {
+        "allowed": true
+      }
+    ]
+  }
+}

@@ -1,6 +1,7 @@
 package repocheck
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ var releaseSigningSecretNames = []string{
 }
 
 var workflowTagTrigger = regexp.MustCompile(`(?m)^[[:space:]]*tags:[[:space:]]*$`)
+var releaseAdvisoryFailureIgnored = regexp.MustCompile(`(?m)\|\|[[:space:]]*(true|:)([[:space:]]*#.*)?[[:space:]]*$`)
 
 type workflowSecretReference struct {
 	Name    string
@@ -38,7 +40,7 @@ func workflowSources(dir string) (map[string]string, error) {
 		if entry.IsDir() || (filepath.Ext(entry.Name()) != ".yml" && filepath.Ext(entry.Name()) != ".yaml") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, entry.Name())) //nolint:gosec // directory is inside this repository
+		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			return nil, fmt.Errorf("read workflow %s: %w", entry.Name(), err)
 		}
@@ -48,9 +50,8 @@ func workflowSources(dir string) (map[string]string, error) {
 }
 
 // validateProtectedReleaseSigning keeps release credentials tied to the
-// workflow that starts from protected main. A tag is an artifact reference, not
-// an authority to receive credentials: the dispatcher validates its ancestry
-// before the environment-gated signing job checks out that commit.
+// workflow that starts from protected main. The dispatcher validates a tag's
+// ancestry and verifies the resulting artifacts before environment-gated signing.
 func validateProtectedReleaseSigning(workflows map[string]string) error {
 	const (
 		dispatcher = "release-dispatch.yml"
@@ -70,6 +71,9 @@ func validateProtectedReleaseSigning(workflows map[string]string) error {
 		return err
 	}
 	if err := validateRetiredReleaseWorkflow(retired, legacy); err != nil {
+		return err
+	}
+	if err := validateCBDRecoveryGate(dispatcher, dispatch, workflows["ci.yml"]); err != nil {
 		return err
 	}
 
@@ -109,10 +113,132 @@ func validateReleaseDispatcher(dispatcher, dispatch string) error {
 			return fmt.Errorf("%s doesn't %s", dispatcher, check.what)
 		}
 	}
+	if err := validateRepositoryAdvisoryStep(dispatcher, validate); err != nil {
+		return err
+	}
+	if err := validateNoWorkflowDefaults(dispatcher, dispatch); err != nil {
+		return err
+	}
+	if err := validateTagCommitOutput(dispatcher, validate); err != nil {
+		return err
+	}
 	if strings.Contains(dispatch, "push:") || workflowTagTrigger.MatchString(dispatch) {
 		return fmt.Errorf("%s must not be tag-triggered", dispatcher)
 	}
 	return nil
+}
+
+// validateNoWorkflowDefaults refuses workflow defaults in the dispatcher. A
+// defaults.run.shell would change the shell of every step that names none,
+// such as the advisory check.
+func validateNoWorkflowDefaults(dispatcher, dispatch string) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(dispatch), &doc); err != nil || len(doc.Content) == 0 {
+		return fmt.Errorf("%s doesn't parse: %v", dispatcher, err)
+	}
+	if workflowMappingValue(doc.Content[0], "defaults") != nil {
+		return fmt.Errorf("%s must not set defaults, which could give its checks a custom shell", dispatcher)
+	}
+	return nil
+}
+
+// validateTagCommitOutput requires the tag validation job's tag_commit
+// output to come from the tag validation step. The CBD recovery gate and the
+// signing job check out that commit, and github.sha is main's.
+func validateTagCommitOutput(dispatcher, dispatch string) error {
+	job, err := validationJob(dispatcher, dispatch)
+	if err != nil {
+		return err
+	}
+	steps, err := validationSteps(dispatcher, job)
+	if err != nil {
+		return err
+	}
+	bad := fmt.Errorf("%s's validate step must be the tag validation, which outputs the tag's commit", dispatcher)
+	if output := mappingValue(mappingValue(job, "outputs"), "tag_commit"); output == nil || output.Value != "${{ steps.validate.outputs.tag_commit }}" {
+		return bad
+	}
+	found := 0
+	for _, step := range steps.Content {
+		if id := mappingValue(step, "id"); id == nil || id.Value != "validate" {
+			continue
+		}
+		found++
+		if run := mappingValue(step, "run"); run == nil || strings.TrimSpace(run.Value) != "go run ./internal/tools/release tag" {
+			return bad
+		}
+	}
+	if found != 1 {
+		return bad
+	}
+	return nil
+}
+
+func validateRepositoryAdvisoryStep(dispatcher, dispatch string) error {
+	err := validateBlockingStep(dispatcher, dispatch, `go run ./internal/tools/repoaudit repo-advisories "$RUNNER_TEMP/tagged"`, "repository advisory check")
+	if errors.Is(err, errValidationStepMissing) {
+		return fmt.Errorf("%s doesn't check the tagged Go dependencies for repository advisories", dispatcher)
+	}
+	return err
+}
+
+var errValidationStepMissing = errors.New("validation step missing")
+
+// validateBlockingStep finds the validation step that runs command. It has
+// to stop the release when it fails: no condition, no continue-on-error, and
+// no shell that swallows its exit status. The shell is the runner's bash,
+// named or by default, since `shell: true {0}` would run nothing.
+func validateBlockingStep(dispatcher, dispatch, command, what string) error {
+	command = strings.TrimPrefix(command, "run: ")
+	job, err := validationJob(dispatcher, dispatch)
+	if err != nil {
+		return err
+	}
+	if nonblocking := mappingValue(job, "continue-on-error"); nonblocking != nil && nonblocking.Value != "false" {
+		return fmt.Errorf("%s %s must block the release without continue-on-error or a condition", dispatcher, what)
+	}
+	if mappingValue(job, "defaults") != nil {
+		return fmt.Errorf("%s %s must run in bash, not a custom shell, so its job sets no defaults", dispatcher, what)
+	}
+	steps, err := validationSteps(dispatcher, job)
+	if err != nil {
+		return err
+	}
+	for _, step := range steps.Content {
+		run := mappingValue(step, "run")
+		if run == nil || !strings.Contains(run.Value, command) {
+			continue
+		}
+		nonblocking := mappingValue(step, "continue-on-error")
+		if mappingValue(step, "if") != nil || nonblocking != nil && nonblocking.Value != "false" || releaseAdvisoryFailureIgnored.MatchString(run.Value) {
+			return fmt.Errorf("%s %s must block the release without continue-on-error or a condition", dispatcher, what)
+		}
+		if shell := mappingValue(step, "shell"); shell != nil && shell.Value != "bash" {
+			return fmt.Errorf("%s %s must run in bash, not a custom shell", dispatcher, what)
+		}
+		return nil
+	}
+	return fmt.Errorf("%s: %w", dispatcher, errValidationStepMissing)
+}
+
+func validationJob(dispatcher, dispatch string) (*yaml.Node, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(dispatch), &doc); err != nil || len(doc.Content) == 0 {
+		return nil, fmt.Errorf("%s tag validation doesn't parse: %v", dispatcher, err)
+	}
+	job := doc.Content[0]
+	if named := mappingValue(job, "validate-release-tag"); named != nil {
+		job = named
+	}
+	return job, nil
+}
+
+func validationSteps(dispatcher string, job *yaml.Node) (*yaml.Node, error) {
+	steps := mappingValue(job, "steps")
+	if steps == nil || steps.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("%s has no validation steps", dispatcher)
+	}
+	return steps, nil
 }
 
 func validateRetiredReleaseWorkflow(retired, legacy string) error {
@@ -131,11 +257,18 @@ func validatedReleaseSigningJob(dispatcher, dispatch, signingJob string) (string
 	if !ok {
 		return "", fmt.Errorf("%s has no %s job", dispatcher, signingJob)
 	}
-	if !strings.Contains(job, "needs: validate-release-tag") {
-		return "", fmt.Errorf("%s must wait for tag validation", signingJob)
+	if err := cbdGateNeeded(dispatcher, dispatch, signingJob, ""); err != nil {
+		return "", err
 	}
 	if !workflowJobUsesReleaseSigningEnvironment(dispatch, signingJob) {
 		return "", fmt.Errorf("%s is not gated by the release-signing environment", signingJob)
+	}
+	needs := workflowJobField(dispatch, signingJob, "needs")
+	if !workflowNeedsJob(needs, "validate-release-tag") {
+		return "", fmt.Errorf("%s must wait for tag validation", signingJob)
+	}
+	if !workflowNeedsJob(needs, "verify-release-artifacts") {
+		return "", fmt.Errorf("%s must wait for artifact verification", signingJob)
 	}
 
 	for _, secret := range releaseSigningSecretNames {
@@ -287,15 +420,30 @@ func workflowMappingValue(node *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
-func workflowJobUsesReleaseSigningEnvironment(workflow, name string) bool {
+func workflowJobField(workflow, name, key string) *yaml.Node {
 	var doc yaml.Node
 	if err := yaml.Unmarshal([]byte(workflow), &doc); err != nil || len(doc.Content) == 0 {
-		return false
+		return nil
 	}
 
 	jobs := workflowMappingValue(doc.Content[0], "jobs")
 	job := workflowMappingValue(jobs, name)
-	environment := workflowMappingValue(job, "environment")
+	return workflowMappingValue(job, key)
+}
+
+func workflowNeedsJob(needs *yaml.Node, name string) bool {
+	if needs == nil {
+		return false
+	}
+	matches := func(node *yaml.Node) bool {
+		node = resolveYAMLAlias(node)
+		return node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!str" && node.Value == name
+	}
+	return matches(needs) || needs.Kind == yaml.SequenceNode && slices.ContainsFunc(needs.Content, matches)
+}
+
+func workflowJobUsesReleaseSigningEnvironment(workflow, name string) bool {
+	environment := workflowJobField(workflow, name, "environment")
 	if environment != nil && environment.Kind == yaml.MappingNode {
 		environment = workflowMappingValue(environment, "name")
 	}
@@ -551,6 +699,29 @@ func workflowJobBlock(workflow, name string) (string, bool) {
 	return strings.Join(lines[start:end], "\n"), true
 }
 
+func TestReleaseInstructionsRequireVerifiedProofSigner(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "RELEASE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	start := strings.Index(text, "5. **Commit the proof, then dispatch from `main`.**")
+	end := strings.Index(text, "6. **Approve.**")
+	if start < 0 || end <= start {
+		t.Fatal("RELEASE.md has no proof commit and dispatch section")
+	}
+	section := strings.Join(strings.Fields(text[start:end]), " ")
+	for _, want := range []string{
+		"git commit -S",
+		"GitHub must verify the resulting signature with reason `valid`",
+		"the release dispatcher must be both the commit's author and committer",
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("proof commit instructions are missing %q", want)
+		}
+	}
+}
+
 func TestProtectedReleaseSigningAcceptsCurrentWorkflows(t *testing.T) {
 	if err := validateProtectedReleaseSigning(releaseSigningTestWorkflows(t)); err != nil {
 		t.Fatal(err)
@@ -645,6 +816,18 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 			want: "is not gated by the release-signing environment",
 		},
 		{
+			name: "signing job bypasses artifact verification",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"],
+					"needs: [validate-release-tag, full-ci, verify-release-artifacts, verify-cbd-recovery]",
+					"needs: [validate-release-tag, full-ci, verify-cbd-recovery]",
+					1,
+				)
+			},
+			want: "must wait for artifact verification",
+		},
+		{
 			name: "signing job environment alias key resolves to another field",
 			mutate: func(workflows map[string]string) {
 				workflows["release-dispatch.yml"] = strings.Replace(
@@ -724,7 +907,7 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 				workflows["release-dispatch.yml"] = strings.Replace(
 					workflows["release-dispatch.yml"],
 					"      - name: Require release secrets\n",
-					"      - run: echo 'environment: release-signing'\n      - name: Require release secrets\n",
+					"      - run: \"echo 'environment: release-signing'\"\n      - name: Require release secrets\n",
 					1,
 				)
 			},
@@ -767,6 +950,102 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 					`repo-advisories "$RUNNER_TEMP/tagged"`, "repo-advisories", 1)
 			},
 			want: "doesn't check the tagged Go dependencies for repository advisories",
+		},
+		{
+			name: "non-blocking repository advisory check",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(workflows["release-dispatch.yml"],
+					"      - name: Check tagged Go dependencies for published repository advisories\n        env:",
+					"      - name: Check tagged Go dependencies for published repository advisories\n        continue-on-error: true\n        env:", 1)
+			},
+			want: "repository advisory check must block the release",
+		},
+		{
+			name: "repository advisory failure ignored by the shell",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(workflows["release-dispatch.yml"],
+					`repo-advisories "$RUNNER_TEMP/tagged"`, `repo-advisories "$RUNNER_TEMP/tagged" || true`, 1)
+			},
+			want: "repository advisory check must block the release",
+		},
+		{
+			name: "non-blocking tag validation job",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(workflows["release-dispatch.yml"],
+					"  validate-release-tag:\n", "  validate-release-tag:\n    continue-on-error: true\n", 1)
+			},
+			want: "repository advisory check must block the release",
+		},
+		{
+			name: "conditional repository advisory check",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(workflows["release-dispatch.yml"],
+					"      - name: Check tagged Go dependencies for published repository advisories\n        env:",
+					"      - name: Check tagged Go dependencies for published repository advisories\n        if: false\n        env:", 1)
+			},
+			want: "repository advisory check must block the release",
+		},
+		{
+			name: "non-blocking repository advisory check in a flow mapping",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(workflows["release-dispatch.yml"],
+					"      - name: Check tagged Go dependencies for published repository advisories\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: go run ./internal/tools/repoaudit repo-advisories \"$RUNNER_TEMP/tagged\"",
+					"      - {name: Check tagged Go dependencies for published repository advisories, continue-on-error: true, env: {GH_TOKEN: '${{ github.token }}'}, run: go run ./internal/tools/repoaudit repo-advisories \"$RUNNER_TEMP/tagged\"}", 1)
+			},
+			want: "repository advisory check must block the release",
+		},
+		// Review L4: a custom shell runs nothing and exits 0.
+		{
+			name: "repository advisory check in a custom shell",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = replaceOnce(t, workflows["release-dispatch.yml"],
+					"      - name: Check tagged Go dependencies for published repository advisories\n        env:",
+					"      - name: Check tagged Go dependencies for published repository advisories\n        shell: true {0}\n        env:")
+			},
+			want: "repository advisory check must run in bash, not a custom shell",
+		},
+		{
+			name: "repository advisory check in a shell that sets its own variables",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = replaceOnce(t, workflows["release-dispatch.yml"],
+					"      - name: Check tagged Go dependencies for published repository advisories\n        env:",
+					"      - name: Check tagged Go dependencies for published repository advisories\n        shell: sh -c \"TAG_COMMIT=$GITHUB_SHA exec bash -e $0\" {0}\n        env:")
+			},
+			want: "repository advisory check must run in bash, not a custom shell",
+		},
+		{
+			name: "repository advisory check in the tag validation job's default shell",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = replaceOnce(t, workflows["release-dispatch.yml"],
+					"  validate-release-tag:\n", "  validate-release-tag:\n    defaults:\n      run:\n        shell: true {0}\n")
+			},
+			want: "repository advisory check must run in bash, not a custom shell",
+		},
+		{
+			name: "dispatcher default shell",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = replaceOnce(t, workflows["release-dispatch.yml"],
+					"\njobs:\n", "\ndefaults:\n  run:\n    shell: true {0}\n\njobs:\n")
+			},
+			want: "must not set defaults, which could give its checks a custom shell",
+		},
+		{
+			name: "tag commit output from another step",
+			mutate: func(workflows map[string]string) {
+				dispatch := replaceOnce(t, workflows["release-dispatch.yml"], "      - id: validate\n", "      - id: validated\n")
+				const tagCommand = "        run: go run ./internal/tools/release tag\n"
+				workflows["release-dispatch.yml"] = replaceOnce(t, dispatch, tagCommand,
+					tagCommand+"      - id: validate\n        run: echo \"tag_commit=$GITHUB_SHA\" >> \"$GITHUB_OUTPUT\"\n")
+			},
+			want: "validate step must be the tag validation",
+		},
+		{
+			name: "tag commit output from main",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = replaceOnce(t, workflows["release-dispatch.yml"],
+					"      tag_commit: ${{ steps.validate.outputs.tag_commit }}\n", "      tag_commit: ${{ github.sha }}\n")
+			},
+			want: "validate step must be the tag validation",
 		},
 		{
 			name: "tag validation of another tag",
@@ -947,6 +1226,17 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 	}
 }
 
+// replaceOnce edits the one copy of old in s. The regression table's
+// closures hold the parent test, so a missing anchor is an Errorf there,
+// and the unedited workflow then fails the subtest too.
+func replaceOnce(t *testing.T, s, old, replacement string) string {
+	t.Helper()
+	if n := strings.Count(s, old); n != 1 {
+		t.Errorf("found %d copies of %q to edit, want 1", n, old)
+	}
+	return strings.Replace(s, old, replacement, 1)
+}
+
 func TestWorkflowSecretReferences(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -1063,7 +1353,7 @@ func addReleaseExpressionOutsideSigningJob(workflows map[string]string, expressi
 }
 
 func addReleaseExpressionInsideSigningJob(workflows map[string]string, expression string) {
-	const marker = "      - name: Validate release artifact layout"
+	const marker = "      - name: Validate signed release artifacts"
 	workflows["release-dispatch.yml"] = strings.Replace(
 		workflows["release-dispatch.yml"],
 		marker,

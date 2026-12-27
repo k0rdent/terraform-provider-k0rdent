@@ -47,7 +47,7 @@ func TestHardwareCancellationHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child := exec.Command(os.Args[0], "-test.run=^TestHardwareCancellationHelper$") //nolint:gosec // this test's own helper
+	child := exec.Command(os.Args[0], "-test.run=^TestHardwareCancellationHelper$")
 	child.Env = append(os.Environ(), hardwareCancellationHelper+"=child", "HARDWARE_CANCELLATION_MARKER="+marker)
 	child.ExtraFiles = []*os.File{readyWrite}
 	if err := child.Start(); err != nil {
@@ -101,7 +101,7 @@ func runCancellationFixture(t *testing.T, grace time.Duration) (string, time.Dur
 	ready := filepath.Join(directory, "ready")
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHardwareCancellationHelper$") //nolint:gosec // this test's own helper
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHardwareCancellationHelper$")
 	cmd.Env = append(os.Environ(),
 		hardwareCancellationHelper+"=leader",
 		"HARDWARE_CANCELLATION_MARKER="+marker,

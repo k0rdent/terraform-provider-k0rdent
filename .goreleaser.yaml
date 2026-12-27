@@ -72,10 +72,9 @@ signs:
       - "${signature}"
       - --detach-sign
       - "${artifact}"
-  # The SBOMs get their own detached signatures. Only the checksum manifest was
-  # signed, and the release artifacts check asserts that manifest covers
-  # exactly the five archives and nothing else, so the SBOMs were reachable
-  # through no hash and no signature at all.
+  # The SBOMs get their own detached signatures. The checksum manifest covers
+  # exactly the five release archives, their five SBOMs and the registry
+  # manifest, and the release artifacts check enforces that coverage.
   - id: sbom
     artifacts: sbom
     signature: "${artifact}.sig"

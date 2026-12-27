@@ -49,6 +49,7 @@ type fakeGitHub struct {
 	permissionErrors      map[string]error
 	emptyPermissionBodies map[string]bool
 	permissionCalls       map[string]int
+	pullCalls             []string
 	// commitsDown fails only the pull request commits call.
 	commitsDown     bool
 	permissionsDown bool
@@ -70,6 +71,7 @@ func (f *fakeGitHub) gh(args ...string) ([]byte, error) {
 		return []byte(cmpOr(f.releases, "[]")), nil
 	case strings.HasSuffix(path, "/pulls") && strings.Contains(path, "/commits/"):
 		sha := filepath.Base(strings.TrimSuffix(path, "/pulls"))
+		f.pullCalls = append(f.pullCalls, sha)
 		return []byte(cmpOr(f.pulls[sha], "[]")), nil
 	case strings.HasSuffix(path, "/commits") && strings.Contains(path, "/pulls/"):
 		if f.commitsDown {
@@ -86,6 +88,9 @@ func (f *fakeGitHub) gh(args ...string) ([]byte, error) {
 			return nil, errors.New("gh: HTTP 403")
 		}
 		login := filepath.Base(strings.TrimSuffix(path, "/permission"))
+		if f.permissionCalls == nil {
+			f.permissionCalls = map[string]int{}
+		}
 		f.permissionCalls[login]++
 		if err := f.permissionErrors[login]; err != nil {
 			return nil, err
@@ -146,7 +151,7 @@ func TestTagValidation(t *testing.T) {
 	feature := g("rev-parse", "HEAD")
 	g("checkout", "-q", "main")
 	g("merge", "-q", "--no-ff", "-m", "merge feature", "feature")
-	g("tag", "v0.1.0")
+	g("tag", "-a", "-m", "release v0.1.0", "v0.1.0")
 
 	g("checkout", "-q", "-b", "release-v0.1.x")
 	g("checkout", "-q", "-b", "backport")
@@ -233,23 +238,26 @@ func TestTagValidation(t *testing.T) {
 	// workflow's checkout keeps no credentials, so it must work from what the
 	// checkout fetched: an origin that can't be reached makes any fetch fail
 	// the case.
-	validate := func(f *fakeGitHub, tag string) (int, string) {
+	validateFrom := func(src string, f *fakeGitHub, tag string) (int, string) {
 		t.Helper()
 		clone := filepath.Join(t.TempDir(), "clone")
-		testGit(t, work, "clone", "-q", origin, clone)
+		testGit(t, work, "clone", "-q", src, clone)
 		testGit(t, clone, "remote", "set-url", "origin", filepath.Join(work, "no-such-origin"))
 		var out bytes.Buffer
 		output := filepath.Join(t.TempDir(), "output")
 		code := validateTag(tagValidation{env: env{"GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "k0rdent/test",
 			"GITHUB_OUTPUT": output, "RELEASE_TAG": tag, "ALLOW_MAJOR": "0"}, gh: f.gh, dir: clone, out: cliout.New(&out)})
 		if code == 0 {
-			written, err := os.ReadFile(output) //nolint:gosec // the test's own file
-			if err != nil || !strings.Contains(string(written), "tag="+tag+"\ntag_commit=") {
-				t.Fatalf("%s passed without writing its outputs: %q, %v", tag, written, err)
+			written, err := os.ReadFile(output)
+			resolved := testGit(t, clone, "rev-parse", "--verify", "refs/tags/"+tag+"^{commit}")
+			want := "tag=" + tag + "\ntag_commit=" + resolved + "\n"
+			if err != nil || string(written) != want {
+				t.Fatalf("%s passed with outputs %q, %v, want %q", tag, written, err, want)
 			}
 		}
 		return code, out.String()
 	}
+	validate := func(f *fakeGitHub, tag string) (int, string) { t.Helper(); return validateFrom(origin, f, tag) }
 	// Each case is a tag, why, what the refusal says ("" for accepted), and
 	// what GitHub answers differently from reset.
 	type edit func(*fakeGitHub)
@@ -298,7 +306,7 @@ func TestTagValidation(t *testing.T) {
 			}},
 		{"v0.1.2", "a commit pushed straight to the release branch", "is not the merge of a pull request", nil},
 		{"v0.2.0", "a v0.2 tag on release-v0.1.x", "neither origin/main nor origin/release-v0.2.x", nil},
-		{"v0.3.1", "a release branch that doesn't start from main's own history", "doesn't start from main", nil},
+		{"v0.3.1", "unreviewed release history outside main's own history", "is not the merge of a pull request", nil},
 		{"v0.1.1", "a pull request rule with no approval", "without an approval",
 			rules(strings.Replace(fullRules, `"required_approving_review_count":1`, `"required_approving_review_count":0`, 1))},
 		{"v0.1.1", "required checks without CI", "doesn't require the CI check", rules(strings.Replace(fullRules, `{"context":"CI"}`, `{"context":"lint"}`, 1))},
@@ -369,6 +377,79 @@ func TestTagValidation(t *testing.T) {
 		t.Errorf("reviewer permission lookups = %d, want one per validation run", got)
 	}
 
+	// A writer can push a tag with any name, and the workflow's checkout
+	// fetches every tag. A tag named after a remote branch must not stand in
+	// for that branch. Each shadow case runs once without the tag, to show
+	// the commit is refused on its own, and once with it.
+	shadow := func(name string) (string, func(...string) string) {
+		mirror := filepath.Join(work, name)
+		testGit(t, work, "clone", "-q", "--mirror", origin, mirror)
+		return mirror, func(args ...string) string { t.Helper(); return testGit(t, mirror, args...) }
+	}
+	const notOnBranch = "which is on the own history of neither origin/main nor origin/"
+	mainShadow, m := shadow("main-shadow")
+	rogue := m("commit-tree", "-p", "main", "-m", "never merged", "main^{tree}")
+	m("branch", "rogue", rogue)
+	m("tag", "v0.9.0", rogue)
+	code, out = validateFrom(mainShadow, reset(), "v0.9.0")
+	checkTagValidationResult(t, "v0.9.0", "an unmerged commit", notOnBranch+"release-v0.9.x", code, out)
+	m("tag", "origin/main", rogue)
+	code, out = validateFrom(mainShadow, reset(), "v0.9.0")
+	checkTagValidationResult(t, "v0.9.0", "an unmerged commit under a tag named origin/main", notOnBranch+"release-v0.9.x", code, out)
+	m("tag", "-d", "origin/main")
+	m("tag", "refs/remotes/origin/main", rogue)
+	code, out = validateFrom(mainShadow, reset(), "v0.9.0")
+	checkTagValidationResult(t, "v0.9.0", "a tag named refs/remotes/origin/main",
+		"::error title=Ambiguous git ref::git rev-list --first-parent refs/remotes/origin/main: git found more than one ref by that name. Delete the tag or branch that shares the name, then dispatch again.", code, out)
+	// There's no release-v0.9.x branch, so nothing makes a tag named like its
+	// full remote ref ambiguous. It still must not stand in for the branch.
+	m("tag", "-d", "refs/remotes/origin/main")
+	m("tag", "refs/remotes/origin/release-v0.9.x", rogue)
+	code, out = validateFrom(mainShadow, reset(), "v0.9.0")
+	checkTagValidationResult(t, "v0.9.0", "a tag named refs/remotes/origin/release-v0.9.x", notOnBranch+"release-v0.9.x", code, out)
+	m("tag", "-d", "refs/remotes/origin/release-v0.9.x")
+
+	// A reviewed merge follows an unreviewed commit on the release branch.
+	// A tag named origin/main pointing to that commit cannot make it main history.
+	const releaseBranch = "release-v0.9.x"
+	side := m("commit-tree", "-p", rogue, "-m", "reviewed change", "main^{tree}")
+	reviewedMerge := m("commit-tree", "-p", rogue, "-p", side, "-m", "reviewed merge", "main^{tree}")
+	m("branch", releaseBranch, reviewedMerge)
+	m("tag", "v0.9.1", reviewedMerge)
+	withReviewedMerge := func() *fakeGitHub {
+		f := reset()
+		prMerge(f, releaseBranch, reviewedMerge, "reviewer", "h2")
+		return f
+	}
+	wantUnreviewed := "::error title=" + unreviewedCommitTitle + "::" + rogue + " on " + releaseBranch
+	code, out = validateFrom(mainShadow, withReviewedMerge(), "v0.9.1")
+	checkTagValidationResult(t, "v0.9.1", "an unreviewed commit before the reviewed merge", wantUnreviewed, code, out)
+	m("tag", "origin/main", rogue)
+	code, out = validateFrom(mainShadow, withReviewedMerge(), "v0.9.1")
+	checkTagValidationResult(t, "v0.9.1", "an unreviewed commit under a tag named origin/main before the reviewed merge", wantUnreviewed, code, out)
+
+	// GitHub says the backport's later head merged, but the branch never
+	// received it.
+	branchShadow, b := shadow("branch-shadow")
+	b("tag", "v0.4.3", unlanded)
+	landed := func() *fakeGitHub {
+		f := reset()
+		prFastForward(f, unlanded, "reviewer", unlanded, true, pick1, pick2, unlanded)
+		f.pulls[unlanded] = f.pulls[pick2]
+		return f
+	}
+	code, out = validateFrom(branchShadow, landed(), "v0.4.3")
+	checkTagValidationResult(t, "v0.4.3", "a head the release branch never received", notOnBranch+"release-v0.4.x", code, out)
+	b("tag", "origin/release-v0.4.x", unlanded)
+	code, out = validateFrom(branchShadow, landed(), "v0.4.3")
+	checkTagValidationResult(t, "v0.4.3", "a head under a tag named origin/release-v0.4.x", notOnBranch+"release-v0.4.x", code, out)
+	// A tag named after the tagged commit's hash, pointing somewhere else.
+	// git reads 40 hex digits as that commit before any ref, so the release
+	// still validates against the commit itself.
+	b("tag", pick2, unlanded)
+	code, out = validateFrom(branchShadow, reset(), "v0.4.1")
+	checkTagValidationResult(t, "v0.4.1", "a tag named after the tagged commit's hash", "", code, out)
+
 	checkDispatchFromMain(t, reset().gh)
 }
 
@@ -376,6 +457,128 @@ func TestTagValidation(t *testing.T) {
 // published release, lets every other release through, and says what is
 // open when it refuses. A gate that blocks every v1 patch only teaches
 // people to tick the override.
+func TestReleaseBranchHistoryAfterSync(t *testing.T) {
+	t.Parallel()
+	work := t.TempDir()
+	origin := filepath.Join(work, "origin")
+	testGit(t, work, "init", "-q", "-b", "main", origin)
+	g := func(args ...string) string { t.Helper(); return testGit(t, origin, args...) }
+	g("commit", "-q", "--allow-empty", "-m", "base")
+	g("checkout", "-q", "-b", "release-v0.1.x")
+	g("commit", "-q", "--allow-empty", "-m", "unreviewed release commit")
+	tagged := g("rev-parse", "HEAD")
+	g("tag", "v0.1.1")
+	g("checkout", "-q", "main")
+	g("merge", "-q", "--no-ff", "-m", "sync main from release", "release-v0.1.x")
+	g("checkout", "-q", "release-v0.1.x")
+	g("merge", "-q", "--no-ff", "-m", "sync release from main", "main")
+
+	clone := filepath.Join(work, "clone")
+	testGit(t, work, "clone", "-q", origin, clone)
+	const branch = "release-v0.1.x"
+	validate := func(f *fakeGitHub) (int, string) {
+		t.Helper()
+		var out bytes.Buffer
+		v := tagValidation{gh: f.gh, dir: clone, out: cliout.New(&out)}
+		return v.validateReleaseBranch("k0rdent/test", "v0.1.1", tagged, branch), out.String()
+	}
+	unreviewed := &fakeGitHub{rules: fullRules, pulls: map[string]string{}, reviews: map[string]string{}, commits: map[string]string{}}
+	if code, out := validate(unreviewed); code == 0 || !strings.Contains(out, "unreviewed commit") {
+		t.Fatalf("an unreviewed tagged commit was accepted after the branch sync: exit %d, output %q", code, out)
+	}
+	if !slices.Contains(unreviewed.pullCalls, tagged) {
+		t.Fatalf("the review API was not called for tagged commit %s: %v", tagged, unreviewed.pullCalls)
+	}
+
+	reviewed := &fakeGitHub{rules: fullRules, pulls: map[string]string{
+		tagged: fmt.Sprintf(`[{"number":7,"user":{"login":"author"},"merged_at":"2026-01-01T00:00:00Z","base":{"ref":%q},"merge_commit_sha":%q,"head":{"sha":"h2"}}]`, branch, tagged),
+	}, reviews: map[string]string{"7": `[{"state":"APPROVED","user":{"login":"reviewer"},"commit_id":"h2"}]`}, commits: map[string]string{},
+		permissions: map[string]string{"reviewer": `{"permission":"write"}`}}
+	if code, out := validate(reviewed); code != 0 {
+		t.Fatalf("the reviewed tagged commit was refused after the branch sync: exit %d, output %q", code, out)
+	}
+}
+
+func TestReviewReviewedTagAfterMainSync(t *testing.T) {
+	work := t.TempDir()
+	origin := filepath.Join(work, "origin")
+	testGit(t, work, "init", "-q", "-b", "main", origin)
+	g := func(args ...string) string { t.Helper(); return testGit(t, origin, args...) }
+	g("commit", "-q", "--allow-empty", "-m", "base")
+	g("checkout", "-q", "-b", "release-v0.1.x")
+	g("commit", "-q", "--allow-empty", "-m", "reviewed release merge")
+	tagged := g("rev-parse", "HEAD")
+	g("checkout", "-q", "main")
+	g("merge", "-q", "--no-ff", "-m", "one-way sync into main", "release-v0.1.x")
+	g("tag", "v0.1.1", tagged)
+
+	clone := filepath.Join(work, "clone")
+	testGit(t, work, "clone", "-q", origin, clone)
+	const branch = "release-v0.1.x"
+	f := &fakeGitHub{rules: fullRules, pulls: map[string]string{
+		tagged: fmt.Sprintf(`[{"number":7,"user":{"login":"author"},"merged_at":"2026-01-01T00:00:00Z","base":{"ref":%q},"merge_commit_sha":%q,"head":{"sha":"h2"}}]`, branch, tagged),
+	}, reviews: map[string]string{"7": `[{"state":"APPROVED","user":{"login":"reviewer"},"commit_id":"h2"}]`}, commits: map[string]string{},
+		permissions: map[string]string{"reviewer": `{"permission":"write"}`}}
+	var out bytes.Buffer
+	v := tagValidation{gh: f.gh, dir: clone, out: cliout.New(&out)}
+	if code := v.validateReleaseBranch("k0rdent/test", "v0.1.1", tagged, branch); code != 0 {
+		t.Fatalf("reviewed tag after one-way main sync returned exit %d: %s", code, &out)
+	}
+}
+
+func TestReviewedBackportAfterMainSync(t *testing.T) {
+	work := t.TempDir()
+	origin := filepath.Join(work, "origin")
+	testGit(t, work, "init", "-q", "-b", "main", origin)
+	g := func(args ...string) string { t.Helper(); return testGit(t, origin, args...) }
+	g("commit", "-q", "--allow-empty", "-m", "base")
+	g("checkout", "-q", "-b", "release-v0.1.x")
+	g("commit", "-q", "--allow-empty", "-m", "first release fix")
+	first := g("rev-parse", "HEAD")
+	g("checkout", "-q", "main")
+	g("merge", "-q", "--no-ff", "-m", "one-way sync into main", "release-v0.1.x")
+	g("tag", "v0.1.1")
+	g("checkout", "-q", "release-v0.1.x")
+	g("commit", "-q", "--allow-empty", "-m", "reviewed backport")
+	tagged := g("rev-parse", "HEAD")
+	g("tag", "v0.1.2")
+
+	clone := filepath.Join(work, "clone")
+	testGit(t, work, "clone", "-q", origin, clone)
+	const branch = "release-v0.1.x"
+	f := &fakeGitHub{rules: fullRules, pulls: map[string]string{
+		tagged: fmt.Sprintf(`[{"number":7,"user":{"login":"author"},"merged_at":"2026-01-01T00:00:00Z","base":{"ref":%q},"merge_commit_sha":%q,"head":{"sha":"h2"}}]`, branch, tagged),
+	}, reviews: map[string]string{"7": `[{"state":"APPROVED","user":{"login":"reviewer"},"commit_id":"h2"}]`}, commits: map[string]string{},
+		permissions: map[string]string{"reviewer": `{"permission":"write"}`}}
+	f.pulls[first] = fmt.Sprintf(`[{"number":7,"user":{"login":"author"},"merged_at":"2026-01-01T00:00:00Z","base":{"ref":%q},"merge_commit_sha":%q,"head":{"sha":"h2"}}]`, branch, first)
+	var out bytes.Buffer
+	v := tagValidation{gh: f.gh, dir: clone, out: cliout.New(&out)}
+	if code := v.validateReleaseBranch("k0rdent/test", "v0.1.2", tagged, branch); code != 0 {
+		t.Fatalf("reviewed backport after one-way main sync returned exit %d: %s", code, &out)
+	}
+}
+
+func TestReleaseBranchWithoutMainIntersection(t *testing.T) {
+	work := t.TempDir()
+	origin := filepath.Join(work, "origin")
+	testGit(t, work, "init", "-q", "-b", "main", origin)
+	g := func(args ...string) string { t.Helper(); return testGit(t, origin, args...) }
+	g("commit", "-q", "--allow-empty", "-m", "main root")
+	g("checkout", "-q", "--orphan", "release-v0.1.x")
+	g("commit", "-q", "--allow-empty", "-m", "unrelated release root")
+	tagged := g("rev-parse", "HEAD")
+
+	clone := filepath.Join(work, "clone")
+	testGit(t, work, "clone", "-q", origin, clone)
+	f := &fakeGitHub{rules: fullRules, pulls: map[string]string{}, reviews: map[string]string{}, commits: map[string]string{}}
+	var out bytes.Buffer
+	v := tagValidation{gh: f.gh, dir: clone, out: cliout.New(&out)}
+	code := v.validateReleaseBranch("k0rdent/test", "v0.1.1", tagged, "release-v0.1.x")
+	if code == 0 || !strings.Contains(out.String(), "Release branch doesn't start from main") {
+		t.Fatalf("disjoint release history returned exit %d: %s", code, &out)
+	}
+}
+
 func TestMajorReleaseGate(t *testing.T) {
 	t.Parallel()
 	gate := func(allow bool, tag string, published ...string) (bool, string) {

@@ -54,6 +54,7 @@ func workflowActionProblems(root string) []string {
 	workflowCacheProblems(w, report)
 	cliInstallProblems(w, report)
 	workflowCLIPathProblems(w, report)
+	workflowGHProblems(w, report)
 	cliVersionProblems(w, "terraform", report)
 	cliVersionProblems(w, "tofu", report)
 	return problems
@@ -95,7 +96,7 @@ func readWorkflows(root string) (workflowFiles, error) {
 		return w, fmt.Errorf("no workflow files under %s/.github", root)
 	}
 	for _, f := range w.files {
-		raw, err := os.ReadFile(f) //nolint:gosec // a workflow under root
+		raw, err := os.ReadFile(f)
 		if err != nil {
 			return w, err
 		}
@@ -149,7 +150,8 @@ func usesValue(line string) (string, bool) {
 }
 
 func isLocalAction(value string) bool {
-	return strings.HasPrefix(value, "./") || strings.HasPrefix(value, `"./`) || strings.HasPrefix(value, "'./")
+	value = strings.Trim(value, `"'`)
+	return strings.HasPrefix(value, "./") || value == releaseCIWorkflow
 }
 
 // checkoutCredentialProblems is rule 2: every checkout says
@@ -233,12 +235,6 @@ func signingCleanupProblems(w workflowFiles, report reportFunc) {
 	case upload != 0 && cleanup > upload:
 		report("release-dispatch.yml build-signed-artifacts removes the keyring after upload-artifact runs")
 	}
-	// setup-go caches unless told not to, so the setting has to be there.
-	for _, s := range steps {
-		if s.job == signing && usesAction("actions/setup-go").MatchString(s.text) && !keyFalse("cache").MatchString(s.text) {
-			report("release-dispatch.yml:%d build-signed-artifacts sets up Go with a cache. Add cache: false", s.line)
-		}
-	}
 }
 
 var (
@@ -278,10 +274,13 @@ func releaseSigningToolProblems(w workflowFiles, report reportFunc) {
 			report("release-dispatch.yml:%d runs an action beside the secret signing key", s.line)
 		}
 	}
-	validated := firstStep(steps, signing, func(s workflowStep) bool {
-		return strings.Contains(s.text, "go run ./internal/tools/release artifacts dist")
+	prepared := firstStep(steps, signing, func(s workflowStep) bool {
+		return strings.Contains(s.text, `go build -o "$RUNNER_TEMP/release-check" ./internal/tools/release`)
 	})
-	if validated == 0 {
+	validated := firstStep(steps, signing, func(s workflowStep) bool {
+		return strings.Contains(s.text, `"$RUNNER_TEMP/release-check" artifacts "$RUNNER_TEMP/approved/dist"`)
+	})
+	if prepared == 0 || prepared >= imported || validated == 0 {
 		report("release-dispatch.yml doesn't validate release artifacts")
 		return
 	}
@@ -296,7 +295,7 @@ func releaseSigningToolProblems(w workflowFiles, report reportFunc) {
 // vulnerability gate scans it. A missing file holds no version, which is the
 // problem reported.
 func releaseToolchainProblems(w workflowFiles, report reportFunc) {
-	releaseGo, err := os.ReadFile(filepath.Join(w.root, ".go-release-version")) //nolint:gosec // a file under root
+	releaseGo, err := os.ReadFile(filepath.Join(w.root, ".go-release-version"))
 	if err != nil || !releaseGoVersion.MatchString(strings.Join(strings.Fields(string(releaseGo)), "")) {
 		report(".go-release-version is missing or doesn't hold one Go version such as 1.27.2")
 	}
@@ -336,9 +335,28 @@ func releaseSetupGoProblems(w workflowFiles, report reportFunc) {
 	}
 	readsFile := regexp.MustCompile(`go-version-file["']?\s*:\s*["']?\.go-release-version`)
 	setsVersion := regexp.MustCompile(`go-version["']?\s*:`)
+	setupGo := usesAction("actions/setup-go")
+	cacheFalse := keyFalse("cache")
+	var taggedToolchain bool
 	for _, s := range workflowSteps(dispatch) {
-		if usesAction("actions/setup-go").MatchString(s.text) && (!readsFile.MatchString(s.text) || setsVersion.MatchString(s.text)) {
+		if s.job == "build-release-artifacts" && strings.Contains(s.text, "id: build") && !taggedToolchain {
+			report("release-dispatch.yml:%d builds without a fresh Go installation from the tagged .go-release-version", s.line)
+		}
+		if !setupGo.MatchString(s.text) {
+			continue
+		}
+		readsPin := readsFile.MatchString(s.text) && !setsVersion.MatchString(s.text)
+		if !readsPin {
 			report("release-dispatch.yml:%d sets up Go without reading go-version-file: .go-release-version alone", s.line)
+		}
+		switch s.job {
+		case "build-release-artifacts":
+			taggedToolchain = readsPin && cacheFalse.MatchString(s.text)
+		case "verify-release-artifacts", "build-signed-artifacts":
+			// setup-go enables caching by default.
+			if !cacheFalse.MatchString(s.text) {
+				report("release-dispatch.yml:%d %s sets up Go with a cache. Add cache: false", s.line, s.job)
+			}
 		}
 	}
 }
@@ -346,7 +364,7 @@ func releaseSetupGoProblems(w workflowFiles, report reportFunc) {
 // vulncheckProblems: make vulncheck runs govulncheck under the release Go as
 // well as the CI one, and the CI vulncheck job runs make vulncheck.
 func vulncheckProblems(w workflowFiles, report reportFunc) {
-	makefile, err := os.ReadFile(filepath.Join(w.root, "Makefile")) //nolint:gosec // a file under root
+	makefile, err := os.ReadFile(filepath.Join(w.root, "Makefile"))
 	if err != nil {
 		report("Makefile can't be read: %v", err)
 	}
@@ -803,7 +821,7 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		// The setting only in a comment, which YAML ignores.
 		{"persist-credentials: false only in a comment", []workflowEdit{{"workflows/nightly.yml", `\n(\s+)persist-credentials: false\n`, "\n${1}fetch-depth: 0  # persist-credentials: false\n"}}, "keeps its credentials"},
 		{"a signing job that keeps its keyring", []workflowEdit{{"workflows/release-dispatch.yml", `rm -rf "\$RUNNER_TEMP/gnupg"`, "true"}}, "removes $RUNNER_TEMP/gnupg"},
-		{"artifact validation beside the secret key", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(      - name: Remove the passphrase file\n)(.*?)(      - name: Validate release artifact layout\n.*?go run ./internal/tools/release artifacts dist\n)`, "${3}${1}${2}"}}, "runs a Go tool beside the secret signing key"},
+		{"artifact validation beside the secret key", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(      - name: Remove the passphrase file\n)(.*?)(      - name: Validate signed release artifacts\n.*?"\$RUNNER_TEMP/release-check" artifacts "\$RUNNER_TEMP/approved/dist"\n)`, "${3}${1}${2}"}}, "must validate signatures with the committed public key after secret keyring cleanup"},
 		// The directory removed, with gpg-agent left running and holding the key.
 		{"a signing job that leaves gpg-agent running", []workflowEdit{{"workflows/release-dispatch.yml", `\n[^\n]*gpgconf --homedir "\$RUNNER_TEMP/gnupg" --kill[^\n]*`, ""}}, "stops gpg-agent"},
 		// The cleanup step moved below the upload, which runs with the key
@@ -820,8 +838,10 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		{"a signing check that keeps the passphrase file", []workflowEdit{{"workflows/release-signing-check.yml", `rm -f "\$RUNNER_TEMP/gpg-passphrase"`, "true"}}, "removes $RUNNER_TEMP/gpg-passphrase"},
 		// The signing job restoring a module and build cache another job
 		// wrote, both by saying so and by leaving setup-go's default on.
-		{"a signing job that restores a cache", []workflowEdit{{"workflows/release-dispatch.yml", `(go-version-file: \.go-release-version\n\s+cache:) false(\n\s+# goreleaser shells out)`, "${1} true${2}"}}, "sets up Go with a cache"},
-		{"a signing job on setup-go's default cache", []workflowEdit{{"workflows/release-dispatch.yml", `(go-version-file: \.go-release-version)\n\s+cache: false\n(\s+# goreleaser shells out)`, "${1}\n${2}"}}, "sets up Go with a cache"},
+		{"a signing job that restores a cache", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(  build-signed-artifacts:\n.*?go-version-file: \.go-release-version\n\s+cache:) false`, "${1} true"}}, "sets up Go with a cache"},
+		{"a signing job on setup-go's default cache", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(  build-signed-artifacts:\n.*?go-version-file: \.go-release-version)\n\s+cache: false`, "${1}"}}, "sets up Go with a cache"},
+		{"a verify job that restores a cache", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(  verify-release-artifacts:\n.*?go-version-file: \.go-release-version\n\s+cache:) false`, "${1} true"}}, "verify-release-artifacts sets up Go with a cache"},
+		{"a verify job on setup-go's default cache", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(  verify-release-artifacts:\n.*?go-version-file: \.go-release-version)\n\s+cache: false`, "${1}"}}, "verify-release-artifacts sets up Go with a cache"},
 		{"setup-go's cache in full CI", []workflowEdit{{"workflows/ci.yml", `cache: false`, "cache: true"}}, "lets setup-go restore and save a cache in a release run"},
 		{"a combined restore and save in CI", []workflowEdit{{"workflows/ci.yml", `uses: actions/cache/restore@`, "uses: actions/cache@"}}, "uses a cache that restores and saves together"},
 		{"a restore in reusable CI", []workflowEdit{{"workflows/ci.yml", regexp.QuoteMeta(cacheReadIf), strings.TrimPrefix(cacheReadIf, noReleaseIf)}}, "can restore a cache in the release gate"},
@@ -834,7 +854,8 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		// A word in place of a number decides the toolchain just as much.
 		{"go-version: stable", []workflowEdit{{"workflows/nightly.yml", `go-version: \$\{\{ env.GO_VERSION \}\}`, "go-version: stable"}}, "sets go-version to 'stable'"},
 		// The signing job back on its own GO_VERSION.
-		{"a release build that doesn't read .go-release-version", []workflowEdit{{"workflows/release-dispatch.yml", `(go-version-file: \.go-release-version)(\n\s+cache: false\n\s+# goreleaser)`, "go-version: $${{ env.GO_VERSION }}${2}"}}, "without reading go-version-file"},
+		{"a release build that doesn't read .go-release-version", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(  build-release-artifacts:\n.*?)go-version-file: \.go-release-version`, "${1}go-version: $${{ env.GO_VERSION }}"}}, "without reading go-version-file"},
+		{"a cached release build toolchain", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(  build-release-artifacts:\n.*?go-version-file: \.go-release-version\n\s+cache:) false`, "${1} true"}}, "builds without a fresh Go installation"},
 		{"a release version file without a version", []workflowEdit{{"../.go-release-version", `(?s).*`, "stable\n"}}, ".go-release-version is missing"},
 		// The bug this check exists for: vulncheck under the CI Go alone.
 		{"a vulncheck that skips the release toolchain", []workflowEdit{{"../Makefile", `GOTOOLCHAIN=go\$\(RELEASE_GO_VERSION\) (go run -exec )`, "${1}"}}, "doesn't scan under the release toolchain"},
@@ -880,6 +901,11 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		{"three tofu versions", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+",`, `tofu: ["1.11.6", "1.12.12",`}}, "pin 3 tofu versions"},
 		{"tofu versions two minors apart", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+"`, `tofu: ["1.11.6"`}}, "pin tofu 1.11.6 and "},
 		{"a tofu job outside the matrix on the older release", []workflowEdit{{"workflows/nightly.yml", `TOFU_VERSION: "[^"]*"`, `TOFU_VERSION: "1.12.12"`}}, "pins tofu 1.12.12, not the newer release"},
+		// gh reads the checkout it runs in, and these scripts can leave it.
+		{"a draft upload that can't tell its repository", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(- name: Upload the validated files to a draft\n.*?)          GH_REPO: [^\n]*\n`, "${1}"}}, `step "Upload the validated files to a draft" runs gh release without GH_REPO`},
+		{"a gh issue call on another repository", []workflowEdit{{"workflows/nightly.yml", `(?s)(nightly-failing issue\n.*?GH_REPO: )[^\n]*`, "${1}example/other"}}, "runs gh issue without GH_REPO"},
+		{"a gh api call that fills in the repository", []workflowEdit{{"workflows/release-dispatch.yml", `gh api "repos/\$GITHUB_REPOSITORY/actions/artifacts`, `gh api "repos/{owner}/{repo}/actions/artifacts`}}, "runs gh api without GH_REPO"},
+		{"a new gh call inside a checkout", []workflowEdit{{"workflows/ci.yml", `run: make vulncheck`, "run: make vulncheck && gh pr view 1"}}, "runs gh pr without GH_REPO"},
 		{"no workflows at all", []workflowEdit{{"workflows", "", ""}, {"actions", "", ""}}, "no workflow files under"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -900,7 +926,7 @@ func editWorkflowFixture(t *testing.T, root string, edits []workflowEdit) string
 		t.Fatal(err)
 	}
 	for _, f := range []string{"Makefile", ".go-release-version"} {
-		raw, err := os.ReadFile(filepath.Join(root, f)) //nolint:gosec // a file in this repository
+		raw, err := os.ReadFile(filepath.Join(root, f))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -926,7 +952,7 @@ func editWorkflowFixture(t *testing.T, root string, edits []workflowEdit) string
 // nothing.
 func editFirst(t *testing.T, path, pattern, replace string) {
 	t.Helper()
-	raw, err := os.ReadFile(path) //nolint:gosec // a copy in a test directory
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
