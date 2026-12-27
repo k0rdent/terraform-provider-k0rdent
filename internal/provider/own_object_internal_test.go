@@ -230,3 +230,29 @@ func stateUID(t *testing.T, st tfsdk.State) string {
 	}
 	return uid.ValueString()
 }
+
+// A create that failed and was kept can later read `active`. The refresh then
+// forgets the failure. The delete inside a replacement checks the cluster
+// against that record, and stops on one that no longer reads as it did.
+func TestARefreshOfAnActiveClusterForgetsItsCreateFailure(t *testing.T) {
+	const uid = "00000000-0000-4000-8000-0000000000aa"
+	ctx := context.Background()
+	r := &clusterResource{meta: testClusterMeta(t, clusterUnderID(t, uid).URL, time.Minute)}
+	raw, s := testValue(t, r, clusterValues("/v1/regions/test/compute/cluster-types/test", "", 1, "active"))
+	st := tfsdk.State{Raw: raw, Schema: s.Schema}
+	req := resource.ReadRequest{State: st}
+	freshPrivate(t, &req.Private, nil)
+	failed := createRecord{UID: uid, Execution: "create-1", CompletedAt: time.Unix(1, 0).UTC()}
+	if d := append(recordUID(ctx, req.Private, uid), failed.save(ctx, req.Private)...); d.HasError() {
+		t.Fatal(d)
+	}
+	resp := resource.ReadResponse{State: st}
+	freshPrivate(t, &resp.Private, nil)
+	r.Read(ctx, req, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read: %v", resp.Diagnostics.Errors())
+	}
+	if got := loadCreateRecord(ctx, resp.Private, uid); got.failed() {
+		t.Errorf("the create record still holds the failure: %+v", got)
+	}
+}

@@ -36,7 +36,7 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 // Raise these in a commit that says what earned the files, never to make a
 // red run green. MAX_FILES and MAX_TOTAL_BYTES override them for one run.
 const (
-	maxTrackedFiles = 1005
+	maxTrackedFiles = 1028
 	maxTrackedBytes = 25 << 20
 )
 

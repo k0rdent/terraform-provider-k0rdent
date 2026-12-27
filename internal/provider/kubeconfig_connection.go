@@ -115,15 +115,6 @@ type kubeconfigUser struct {
 	} `yaml:"auth-provider"`
 }
 
-func parseKubeconfigConnection(raw string) (kubeconfigConnection, []string) {
-	return parseKubeconfigConnectionFor(raw, false)
-}
-
-func parseKubeconfigConnectionFor(raw string, relay bool) (kubeconfigConnection, []string) {
-	conn, warnings, _ := parseKubeconfigDetails(raw, relay)
-	return conn, warnings
-}
-
 func parseKubeconfigDetails(raw string, relay bool) (kubeconfigConnection, []string, kubeconfigNames) {
 	var file kubeconfigFile
 	// YAML decoder errors can contain credentials.

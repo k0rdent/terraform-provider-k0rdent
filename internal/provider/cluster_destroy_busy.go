@@ -49,7 +49,7 @@ func destroyBusyOf(v types.String) string {
 }
 
 func keepDestroySettings(ctx context.Context, plan clusterModel, st *tfsdk.State, diags *diag.Diagnostics) {
-	if st.Raw.IsNull() {
+	if !diags.HasError() || st.Raw.IsNull() {
 		return
 	}
 	diags.Append(st.SetAttribute(ctx, path.Root(onDestroyBusyAttribute), plan.OnDestroyBusy)...)

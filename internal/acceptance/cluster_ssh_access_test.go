@@ -29,7 +29,7 @@ resource %q "test" {
 // the platform, which answers adam first, without a change. Immutable, a
 // change to them is a replacement the guard refuses until the configuration
 // permits it, and the replacement carries the new users.
-func TestAccClusterSSHAccess(t *testing.T) {
+func TestAccCluster_SSHAccess(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cluster-ssh"
 	both := clusterSSHConfig(name, sshZoe+sshAdam)
@@ -41,7 +41,7 @@ func TestAccClusterSSHAccess(t *testing.T) {
 			{
 				Config: both,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "ssh_access.#", "2"),
+					recordTestCheckResourceAttr(clusterAddr, "ssh_access.#", "2"),
 					resource.TestCheckTypeSetElemNestedAttrs(clusterAddr, "ssh_access.*", map[string]string{
 						"username":          "zoe",
 						"ssh_public_keys.#": "2",
@@ -65,12 +65,12 @@ func TestAccClusterSSHAccess(t *testing.T) {
 				ExpectError: refusal("ssh_access", "cluster"),
 			},
 			{
-				Config:           permitReplace(zoeOnly, clusterType),
+				Config:           permitReplace(t, zoeOnly, clusterType),
 				ConfigPlanChecks: expect(clusterAddr, plancheck.ResourceActionReplace),
-				Check:            resource.TestCheckResourceAttr(clusterAddr, "ssh_access.#", "1"),
+				Check:            recordTestCheckResourceAttr(clusterAddr, "ssh_access.#", "1"),
 			},
 			{
-				Config:           permitReplace(zoeOnly, clusterType),
+				Config:           permitReplace(t, zoeOnly, clusterType),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
 			},
 		},
@@ -84,7 +84,7 @@ func TestAccClusterSSHAccess(t *testing.T) {
 // first gets past the replacement guard, and the destroy that ends the test
 // succeeds. A configuration that drops `ssh_access`, and keeps the cluster
 // with `on_failed = "keep"`, leaves the users as state holds them.
-func TestAccClusterWhoseTeardownFailedStillDestroys(t *testing.T) {
+func TestAccCluster_WhoseTeardownFailedStillDestroys(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cluster-teardown-failed"
 	cluster := func(extra string) string {
@@ -130,9 +130,9 @@ resource %q "test" {
 				}},
 			},
 			{
-				Config:           cluster("\n  on_failed = \"keep\""),
+				Config:           cluster("\n  on_failed    = \"keep\""),
 				ConfigPlanChecks: expect(clusterAddr, plancheck.ResourceActionUpdate),
-				Check:            resource.TestCheckResourceAttr(clusterAddr, "ssh_access.#", "1"),
+				Check:            recordTestCheckResourceAttr(clusterAddr, "ssh_access.#", "1"),
 			},
 		},
 	})
@@ -141,7 +141,7 @@ resource %q "test" {
 // A destroy the platform ends without deleting the cluster says what to do in
 // order: destroy again, then stop managing it with a removed block. The second
 // destroy, which the test ends with, succeeds.
-func TestAccClusterDestroyThePlatformEndedSaysWhatNext(t *testing.T) {
+func TestAccCluster_DestroyThePlatformEndedSaysWhatNext(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cluster-destroy-refused"
 	config := fmt.Sprintf(`
@@ -170,7 +170,7 @@ resource %q "test" {
 // pools: API v1.3.0 keeps those until the delete settles `deleted`. The
 // warning's replacement names `allow_replace`, and taking it out again
 // afterwards.
-func TestAccAFailedTeardownsWarningsGiveTheReplacement(t *testing.T) {
+func TestAccCluster_FailedTeardownsWarningsGiveTheReplacement(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

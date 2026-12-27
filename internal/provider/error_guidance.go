@@ -8,14 +8,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// What to do about a refusal.
-//
-// The platform's message says what went wrong, and a reader then has to know
-// what to change. For every reason a provider operation can be refused with,
-// reasonGuidance holds that next step in a sentence or two. apiErrorDetail adds
-// it after the platform's own text and before the request id, so nothing the
-// platform said is replaced.
-//
+// Guidance follows the platform's own text and precedes its request ID.
 // Reasons the contract documents only for operations this provider never
 // calls, an invitation's DOMAIN_NOT_OWNED or an identity provider's
 // INVALID_DISCOVERY_URL, aren't listed: guidance for an answer it can't get
@@ -121,7 +114,6 @@ var forbiddenGuidance = func() map[string]string {
 // 400 "prefixLength must be at most 31" about a VPCPrefix it made.
 var platformBuiltKinds = []string{"VPCPrefix"}
 
-// reportIt is the next step when the fault is on the platform's side.
 const reportIt = "Report it to the platform team with the request id."
 
 // guidanceFor is the next step for a refusal, or "" when nothing more can be
@@ -152,6 +144,10 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 		return "Check that `network` names a tenant network in the configured `region` and `project`. Use the `" +
 			ResourceName(networkResourceSuffix) + "` data source for an existing network, or reference the network resource's `id` if Terraform creates it."
 	}
+	return refusalFallbackAdvice(apiErr)
+}
+
+func refusalFallbackAdvice(apiErr *k0rdent.APIError) string {
 	for _, kind := range platformBuiltKinds {
 		if strings.Contains(apiErr.Message, kind) {
 			return fmt.Sprintf("%s is an object the platform builds for itself, and nothing in this "+
@@ -164,7 +160,7 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 			"Correct them in the Terraform configuration, then run a new plan. " +
 			"If the message names no setting you control, report it to the platform team with the request id."
 	case apiErr.Operation == operationCreateNetwork && apiErr.StatusCode >= http.StatusInternalServerError:
-		return "Check the network list for the configured region and project before applying again. " +
+		return "Wait for the network service to recover, then check the network list for the configured region and project before applying again. " +
 			"Import an existing network only if you can confirm it belongs to this configuration. " +
 			"If the create outcome is unclear, report it to the platform team with the request id."
 	case apiErr.StatusCode >= http.StatusInternalServerError:

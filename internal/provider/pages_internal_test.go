@@ -2,6 +2,7 @@ package provider
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -15,6 +16,21 @@ import (
 var testPager = pager{size: 2, maxPages: 3}
 
 func tokenOf(s string) *string { return &s }
+
+func TestOffsetPageValuesStayInTheAPIIntegerRange(t *testing.T) {
+	t.Parallel()
+	for _, value := range []int64{0, math.MaxInt32} {
+		got, err := offsetPageNumber(value)
+		if err != nil || int64(got) != value {
+			t.Errorf("page value %d returned %d, %v", value, got, err)
+		}
+	}
+	for _, value := range []int64{-1, int64(math.MaxInt32) + 1} {
+		if got, err := offsetPageNumber(value); err == nil {
+			t.Errorf("out-of-range page value %d returned %d without an error", value, got)
+		}
+	}
+}
 
 func TestTokenPagingReadsEveryPage(t *testing.T) {
 	pages := map[string]page[string]{

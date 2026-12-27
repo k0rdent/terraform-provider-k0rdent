@@ -16,13 +16,13 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-// TestAccWalkthroughAPI runs the sh blocks docs/walkthrough-api.md shows
+// TestAccWalkthrough_PublicAPIRequests runs the sh blocks docs/walkthrough-api.md shows
 // against the fake, as make walkthrough-api-test does, in bash and, when it's
 // installed, zsh: once in the page's order, and once with the cancel after
 // step 3 and step 4 waiting it out, in place of step 5. kubectl is a
 // stand-in, since the fake isn't a Kubernetes API. curl is wrapped, and no
 // run may hand it the client secret or the token as an argument.
-func TestAccWalkthroughAPI(t *testing.T) { //nolint:paralleltest // the page builds a cluster of one fixed name
+func TestAccWalkthrough_PublicAPIRequests(t *testing.T) { //nolint:paralleltest // the page builds a cluster of one fixed name
 	if !againstFake(t) {
 		return
 	}

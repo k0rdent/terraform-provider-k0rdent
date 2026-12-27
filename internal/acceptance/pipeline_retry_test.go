@@ -61,7 +61,7 @@ func pipelineFinishRetry(t *testing.T, p *pipelineRun, uid string) {
 	p.destroy(1, uid)
 }
 
-func TestAccPipelineRetryWhileCreating(t *testing.T) {
+func TestAccPipeline_RetryWhileCreating(t *testing.T) {
 	t.Parallel()
 	p, uid := pipelineTimedOutCreate(t, "retry-creating")
 	defer p.verifyBackend()

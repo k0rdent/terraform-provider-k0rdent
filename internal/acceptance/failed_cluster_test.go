@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
@@ -18,9 +20,9 @@ import (
 // the apply waits through the provisional window: a cluster the watchdog
 // failed comes back and the apply passes, and one whose hosts couldn't be
 // reserved stays `failed` and the apply fails, saying how to replace it. A
-// cluster a cancel left `failed` is TestAccCancelActionStopsAnUpgradeAndKeepsTheCluster's,
+// cluster a cancel left `failed` is TestAccCancelAction_StopsAnUpgradeAndKeepsTheCluster's,
 // which plans nothing.
-func TestAccAFailedClusterPlansAnUpdateThatWaitsForIt(t *testing.T) {
+func TestAccCluster_FailedClusterPlansAnUpdateThatWaitsForIt(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
@@ -85,7 +87,7 @@ func TestAccAFailedClusterPlansAnUpdateThatWaitsForIt(t *testing.T) {
 // made, every node pool the import reads included, so the only change a plan
 // can have is the wait.
 func importedFailed(name, markers, extra string) string {
-	return fmt.Sprintf(`
+	config := fmt.Sprintf(`
 resource %q "test" {
   id           = %q
   cluster_type = %q
@@ -96,12 +98,13 @@ resource %q "test" {
   }
 %s}
 `, clusterType, name, clusterTypeRef, markers, extra)
+	return string(hclwrite.Format([]byte(config)))
 }
 
 // A cluster kept with `on_failed = "keep"`, such as one whose upgrade
 // failed, warns on every plan and plans nothing, so its applies pass. Setting
 // `on_failed` back to `wait` plans the wait again.
-func TestAccAFailedClusterKeptPlansNothing(t *testing.T) {
+func TestAccCluster_FailedClusterKeptPlansNothing(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -192,7 +195,7 @@ const watchdogFails = "fake-watchdog-fails"
 // Each apply fails and deletes nothing. Its advice, followed for each one, an
 // imported cluster too, replaces the cluster and plans empty once
 // `allow_replace` is taken out again, and `terraform destroy` removes it.
-func TestAccAClusterFailedWhenItsWaitTimesOutIsReportedFailed(t *testing.T) {
+func TestAccCluster_FailedWhenItsWaitTimesOutIsReportedFailed(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -305,7 +308,7 @@ func creatingOutside(t *testing.T, name, markers string, reads int) {
 // its pools, is waited on by the apply, as the plan's warning says, though
 // the apply sends nothing for the pools it leaves out. It's still `failed`
 // after the window, so the apply fails and deletes nothing.
-func TestAccANarrowedPoolOnAFailedClusterWaitsAsThePlanSays(t *testing.T) {
+func TestAccCluster_NarrowedPoolOnAFailedClusterWaitsAsThePlanSays(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -345,7 +348,7 @@ resource %q "test" {
 // provisional window the apply fails and deletes nothing. A changed
 // `on_destroy_busy` still records its value and doesn't wait, which is how a
 // destroy is told to stop waiting.
-func TestAccProviderSettingsOnlyOnAFailedClusterWaitsAsThePlanSays(t *testing.T) {
+func TestAccCluster_ProviderSettingsOnlyOnAFailedClusterWaitsAsThePlanSays(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -385,9 +388,9 @@ resource %q "test" {
 	// value and returns without waiting, as the destroy advice says.
 	c.write(fmt.Sprintf(`
 resource %q "test" {
-  id           = %q
-  cluster_type = %q
-  display_name = %q
+  id              = %q
+  cluster_type    = %q
+  display_name    = %q
   on_destroy_busy = "cancel"
   node_pool = {
     "control-plane" = { node_count = 1 }

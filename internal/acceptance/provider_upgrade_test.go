@@ -112,7 +112,7 @@ var notUpgraded = map[string]map[string]string{
 	},
 }
 
-// TestAccUpgradeFromPreviousRelease applies each case with the previous
+// TestAccPipeline_UpgradeFromPreviousRelease applies each case with the previous
 // release, then plans it with this build. Every resource type the previous
 // release registers has to reach some case's state. Against the fake, the
 // cases are each resource's acceptance configuration and the previous
@@ -121,7 +121,7 @@ var notUpgraded = map[string]map[string]string{
 //
 // It runs alone: the published state names the k0rdent namespace, and the
 // framework's import steps fail under any but its hashicorp default.
-func TestAccUpgradeFromPreviousRelease(t *testing.T) {
+func TestAccPipeline_UpgradeFromPreviousRelease(t *testing.T) {
 	up, ok := setUpUpgrade(t)
 	if !ok {
 		return

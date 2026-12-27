@@ -7,9 +7,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hashicorp/hcl/v2/hclwrite"
 )
 
-func TestAccAnOlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
+func TestAccCluster_OlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 	t.Parallel()
 	const token = "configured-cluster-token"
 	const userTags = "  tags = { owner = \"team-a\" }\n"
@@ -31,7 +33,7 @@ func TestAccAnOlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 				tokenLine = "  create_token = var.create_token\n"
 				writeConfig = func(config string) { writeFile(t, filepath.Join(c.dir, "main.tf"), config) }
 			}
-			writeConfig(config)
+			writeConfig(string(hclwrite.Format([]byte(config))))
 			c.must("apply", "-auto-approve")
 			uid := assertCreateOutcome(t, c, name, "active", false)
 			if old := fakeTags(t, path)[createTokenKey]; old == "" || old == token {
@@ -40,7 +42,8 @@ func TestAccAnOlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 			if mode == "unheld" {
 				pushLegacyClusterState(t, c)
 			}
-			writeConfig(strings.Replace(config, userTags, tokenLine+userTags, 1))
+			withToken := strings.Replace(config, userTags, tokenLine+userTags, 1)
+			writeConfig(string(hclwrite.Format([]byte(withToken))))
 			out := c.must("plan", "-out=tag.tfplan")
 			mustSay(t, "token plan", out, "0 to add, 1 to change, 0 to destroy")
 			wantToken, wantPatches, wantCode := token, 1, 0

@@ -103,6 +103,9 @@ func TestMain(m *testing.M) {
 	if err == nil {
 		err = finishMatrixRecord(code)
 	}
+	if err == nil {
+		err = finishAttributeRecord(code)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "acceptance:", err)
 		os.Exit(1)

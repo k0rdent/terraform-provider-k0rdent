@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/fakeserver"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 const demoVersion = "0.0.0-demo"
@@ -237,16 +239,15 @@ func (d *demo) startFake() error {
 	// here reaches the cleanup, which stops it, rather than the fake.
 	fake, err := fakeserver.Start(fakeserver.Options{Bin: bin, SecretsFile: d.secretsFile, URLFile: d.portFile, Log: log, Detach: true, Owned: !d.keep})
 	d.fake = fake
-	for i := 0; err == nil && i < 100; i++ {
-		if d.fakeRunning() {
+	if err == nil {
+		if testwait.Retry(context.Background(), 100, 0, func(int) (bool, time.Duration) {
+			return d.fakeRunning(), 100 * time.Millisecond
+		}) {
 			d.endpoint, d.started = fake.URL, true
 			d.good("fake control plane listening on " + d.endpoint)
 			d.note("request log: " + d.log)
 			return fake.Release()
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if err == nil {
 		err = fake.Kill()
 	}
 	if raw, rerr := os.ReadFile(d.log); rerr == nil {
@@ -269,14 +270,10 @@ func (d *demo) stopFake() error {
 		if shut := fakeserver.Shutdown(endpoint, token); shut != http.StatusAccepted && shut != 0 {
 			return die("the fake rejected owner-token shutdown (HTTP %03d); preserving run files", shut)
 		}
-		for attempt := 1; ; attempt++ {
-			if fakeserver.Ready(endpoint, token) == 0 {
-				break
-			}
-			if attempt == 100 {
-				return die("the owned fake is still answering after shutdown; preserving run files")
-			}
-			time.Sleep(100 * time.Millisecond)
+		if !testwait.Retry(context.Background(), 100, 0, func(int) (bool, time.Duration) {
+			return fakeserver.Ready(endpoint, token) == 0, 100 * time.Millisecond
+		}) {
+			return die("the owned fake is still answering after shutdown; preserving run files")
 		}
 		d.good("stopped the owned fake control plane")
 	case 0:

@@ -172,12 +172,12 @@ func mintThrottledAdvice(err error, apiErr *k0rdent.APIError) string {
 			"one client address. Every run from that address shares it. Run fewer at once from one " +
 			"address, or apply again in a minute."
 	}
-	return waits + fmt.Sprintf("The platform gives a credential %[1]d access tokens a minute by default, and "+
-		"refused requests count too. Each provider block that calls the platform, aliases included, asks for "+
-		"its own token, so runs "+
-		"that share this credential and start in the same minute share those %[1]d.\n\n"+
-		"%[2]s To stop it happening again, start those runs further apart, or give pipelines that run at "+
-		"the same time credentials of their own.", mintsPerMinute, next)
+	return waits + fmt.Sprintf("The token service limits both requests for one credential and, where enabled, "+
+		"failed credential checks from one client address. The response gives the wait for either limit.\n\n"+
+		"Check for invalid or expired credentials in runs from this address. A credential gets %[1]d access tokens a minute by default, "+
+		"and refused requests count too. Each provider block that calls the platform, aliases included, asks for its own token. "+
+		"If concurrent runs share the same credential, start them further apart or give pipelines that run at the same time credentials of their own.\n\n"+
+		"%[2]s", mintsPerMinute, next)
 }
 
 func apiErrorDetail(apiErr *k0rdent.APIError) string {

@@ -103,7 +103,7 @@ cp -R examples/walkthrough $RUN/walkthrough
 Last, create `$RUN/terraform.rc` in an editor, for example
 `nano $RUN/terraform.rc`, using the path `echo $RUN/bin` prints:
 
-```hcl
+```text
 provider_installation {
   # Use the run folder's build instead of downloading the provider.
   dev_overrides {

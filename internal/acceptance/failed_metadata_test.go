@@ -70,7 +70,7 @@ func teamIs(got map[string]any, want string) bool {
 // and leaves it `failed`. There's no operation to wait for, so the apply
 // doesn't wait for it to become `active`. Each object here failed its create
 // and was untainted, which keeps it in state.
-func TestAccAMetadataChangeToAFailedNetworkOrInstanceGroup(t *testing.T) {
+func TestAccMetadata_ChangeToAFailedNetworkOrInstanceGroup(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -154,7 +154,7 @@ func TestAccAMetadataChangeToAFailedNetworkOrInstanceGroup(t *testing.T) {
 
 // A metadata change to an `active` network or instance group still reaches
 // the platform and plans clean after.
-func TestAccAMetadataChangeToAnActiveNetworkOrInstanceGroup(t *testing.T) {
+func TestAccMetadata_ChangeToAnActiveNetworkOrInstanceGroup(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

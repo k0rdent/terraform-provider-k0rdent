@@ -64,7 +64,7 @@ func checkFakeState(name, want string) resource.TestCheckFunc {
 // that applying it cancels the create. The destroy at the end has to cancel
 // the create, because the platform refuses to delete a cluster mid-operation,
 // and CheckDestroy proves the cluster is gone.
-func TestAccDestroyCancelsACreateThatNeverSettled(t *testing.T) {
+func TestAccCluster_DestroyCancelsACreateThatNeverSettled(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cancel"
 	accTest(t, resource.TestCase{

@@ -1,12 +1,12 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -235,12 +235,11 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 	org := plan.OrganizationID.ValueString()
 	body := k0rdent.ProjectCreateRequest{
-		Id:     &key.id,
-		Region: plan.Region.ValueString(),
+		Id:          &key.id,
+		Region:      plan.Region.ValueString(),
+		DisplayName: optionalString(plan.DisplayName),
+		Description: optionalString(plan.Description),
 	}
-	md, diags := plan.metadata().create(ctx)
-	resp.Diagnostics.Append(diags...)
-	body.DisplayName, body.Description = md.DisplayName, md.Description
 
 	var got *k0rdent.Project
 	outcome, made, diags := convergingCreate{
@@ -324,28 +323,17 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !changed {
-		state.Timeouts = plan.Timeouts
-		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-		return
+	state.Timeouts = plan.Timeouts
+	if changed {
+		got, httpResp, body, err := readJSON200(r.meta.Client.UpdateProjectInOrgWithResponse(ctx, state.OrganizationID.ValueString(),
+			state.ID.ValueString(), k0rdent.ProjectUpdateRequest{DisplayName: md.DisplayName, Description: md.Description}))
+		if got == nil {
+			addAPIError(&resp.Diagnostics, "update the project", httpResp, body, err)
+			return
+		}
+		state = projectStateFrom(*got, plan)
 	}
-	body := k0rdent.ProjectUpdateRequest{
-		DisplayName: md.DisplayName,
-		Description: md.Description,
-	}
-	updated, err := r.meta.Client.UpdateProjectInOrgWithResponse(ctx,
-		state.OrganizationID.ValueString(), state.ID.ValueString(), body)
-	if err != nil {
-		addAPIError(&resp.Diagnostics, "update the project", nil, nil, err)
-		return
-	}
-	if updated.JSON200 == nil {
-		addAPIError(&resp.Diagnostics, "update the project", updated.HTTPResponse, updated.Body, nil)
-		return
-	}
-
-	out := projectStateFrom(*updated.JSON200, plan)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &out)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -361,21 +349,13 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	org, id := state.OrganizationID.ValueString(), state.ID.ValueString()
-	region := state.Region.ValueString()
-	if region == "" {
-		region = r.meta.Region
-	}
-	checked := false
-	send := func(ctx context.Context) (*http.Response, []byte, error) {
-		if !checked {
-			checked = true
-			if err := checkProjectDelete(ctx, r.meta, region, id, &resp.Diagnostics); err != nil {
-				return nil, nil, err
-			}
+	region := cmp.Or(state.Region.ValueString(), r.meta.Region)
+	projectStates.destroy(ctx, r.meta.Wait, func(ctx context.Context) (*http.Response, []byte, error) {
+		if err := checkProjectDelete(ctx, r.meta, region, id, &resp.Diagnostics); err != nil {
+			return nil, nil, err
 		}
 		return rawWriteResult(r.meta.Client.DeleteProjectInOrgWithResponse(ctx, org, id))
-	}
-	projectStates.destroy(ctx, r.meta.Wait, send, r.reader(org, id), &resp.Diagnostics)
+	}, r.reader(org, id), &resp.Diagnostics)
 }
 
 func (r *projectResource) reader(org, id string) stateRead[k0rdent.Project] {
@@ -392,7 +372,6 @@ var projectStates = stateKind[k0rdent.Project]{
 		return stateString(p.Status), stateString(p.Status) != ""
 	},
 	delete: stateTable{
-		missing: stateRule{verdict: unrecognised},
 		states: map[string]stateRule{
 			string(k0rdent.ProjectStatusDeleting):  {verdict: keepWaiting},
 			string(k0rdent.ProjectStatusActive):    {verdict: failsTerminally, says: afterDelete},
@@ -505,7 +484,7 @@ func findProject(ctx context.Context, meta *Meta, id string, diags *diag.Diagnos
 			found = p
 		}
 	}
-	sort.Strings(orgs)
+	slices.Sort(orgs)
 	switch len(orgs) {
 	case 1:
 		return found, true

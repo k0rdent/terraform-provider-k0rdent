@@ -8,6 +8,9 @@
 # environment by default, so it runs with no `-var`.
 
 terraform {
+  # The kubeconfig example uses an ephemeral resource.
+  required_version = ">= 1.10"
+
   required_providers {
     k0rdent = {
       source = "k0rdent/k0rdent"

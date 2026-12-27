@@ -4,11 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -334,65 +334,37 @@ func warnBindingReplacement(diags *diag.Diagnostics, vpc string, oldDefault defa
 
 func (r *vpcSecurityGroupsResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
-	var plan vpcSecurityGroupsModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	ctx, cancel := withTimeout(ctx, plan.Timeouts.Create, r.meta.Wait.Timeout, &resp.Diagnostics)
-	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	state, diags := r.apply(ctx, plan, &resp.State, resp.Private)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-	resp.Diagnostics.Append(recordUID(ctx, resp.Private, state.uid)...)
-	// The plan can't warn about a VPC it didn't know yet.
-	if r.scopedDefaultGroup(ctx, state.VPC, state.Region, state.Project) == defaultGroupMissing {
-		warnNoDefaultOnCreate(&resp.Diagnostics, state.VPC.ValueString())
-	}
+	r.apply(ctx, req.Plan.Get, timeouts.Value.Create, &resp.State, resp.Private, &resp.Diagnostics,
+		func(ctx context.Context, state vpcSecurityGroupsModel) {
+			resp.Diagnostics.Append(recordUID(ctx, resp.Private, state.uid)...)
+			// The plan can't warn about a VPC it didn't know yet.
+			if r.scopedDefaultGroup(ctx, state.VPC, state.Region, state.Project) == defaultGroupMissing {
+				warnNoDefaultOnCreate(&resp.Diagnostics, state.VPC.ValueString())
+			}
+		})
 }
 
 func (r *vpcSecurityGroupsResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
-	var plan vpcSecurityGroupsModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	ctx, cancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
-	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	state, diags := r.apply(ctx, plan, &resp.State, resp.Private)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	r.apply(ctx, req.Plan.Get, timeouts.Value.Update, &resp.State, resp.Private, &resp.Diagnostics, nil)
 }
 
-func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityGroupsModel, dst *tfsdk.State, private privateWriter) (vpcSecurityGroupsModel, diag.Diagnostics) {
+func (r *vpcSecurityGroupsResource) apply(ctx context.Context, get func(context.Context, any) diag.Diagnostics,
+	limit func(timeouts.Value, context.Context, time.Duration) (time.Duration, diag.Diagnostics),
+	dst *tfsdk.State, private privateWriter, diags *diag.Diagnostics, created func(context.Context, vpcSecurityGroupsModel)) {
 	const action = "attach the security groups to the VPC"
-	var diags diag.Diagnostics
-
-	target, ok := resolveScope(r.meta, plan.Region, plan.Project, &diags)
+	var plan vpcSecurityGroupsModel
+	ctx, cancel, target, ok := beginScoped(ctx, get, limit, diags, r.meta, vpcStates, &plan)
 	if !ok {
-		return vpcSecurityGroupsModel{}, diags
+		return
 	}
+	defer cancel()
 
 	// Never nil: an omitted securityGroups is a 422, not "change nothing".
 	groups := []string{}
 	diags.Append(plan.SecurityGroups.ElementsAs(ctx, &groups, false)...)
 	if diags.HasError() {
-		return vpcSecurityGroupsModel{}, diags
+		return
 	}
 
 	vpc := plan.VPC.ValueString()
@@ -405,16 +377,15 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 	}
 	release()
 	if waitErr != nil {
-		busy.report(&diags, action, set.HTTPResponse, set.Body, waitErr)
-		return vpcSecurityGroupsModel{}, diags
+		busy.report(diags, action, set.HTTPResponse, set.Body, waitErr)
+		return
 	}
 	if set.JSON202 == nil {
-		if err == nil && addMissingVPCError(&diags, action, target, set.HTTPResponse, set.Body, vpc, "") {
-			return vpcSecurityGroupsModel{}, diags
+		if addMissingVPCError(diags, action, target, set.HTTPResponse, set.Body, vpc, "") {
+			return
 		}
-		addAPIError(&diags, action, set.HTTPResponse, set.Body, err)
-		var apiErr *k0rdent.APIError
-		if errors.As(k0rdent.CheckResponse(set.HTTPResponse, set.Body), &apiErr) && apiErr.HasReason("CONFLICT_IMMUTABLE") {
+		addAPIError(diags, action, set.HTTPResponse, set.Body, err)
+		if refusal := apiErrorOf(set.HTTPResponse, set.Body); refusal != nil && refusal.HasReason("CONFLICT_IMMUTABLE") {
 			diags.AddWarning(
 				"Check the VPC's fabric backend",
 				fmt.Sprintf("Only a VPC on the `nico` backend can carry security groups; attaching "+
@@ -422,7 +393,7 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 					ResourceName(vpcDataSourceSuffix), vpc),
 			)
 		}
-		return vpcSecurityGroupsModel{}, diags
+		return
 	}
 
 	// The 202 committed the binding, so state records it before the wait.
@@ -432,18 +403,30 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 	diags.Append(dst.SetAttribute(ctx, path.Root(nameProject), target.project)...)
 	diags.Append(dst.SetAttribute(ctx, path.Root(nameSecurityGroups), plan.SecurityGroups)...)
 	if diags.HasError() {
-		return vpcSecurityGroupsModel{}, diags
+		return
 	}
 
 	if err := r.waitForSettled(ctx, target, vpc); err != nil {
-		addWaitError(&diags, "The VPC did not settle after the security groups were attached", err)
-		return vpcSecurityGroupsModel{}, diags
+		addWaitError(diags, "The VPC did not settle after the security groups were attached", err)
+		return
 	}
 
-	out, _ := readSettled(func() (vpcSecurityGroupsModel, bool, diag.Diagnostics) {
+	out, found := r.readBack(ctx, target, plan, diags)
+	if !found {
+		return
+	}
+	diags.Append(dst.Set(ctx, &out)...)
+	if created != nil {
+		created(ctx, out)
+	}
+}
+
+func (r *vpcSecurityGroupsResource) readBack(ctx context.Context, target clusterTarget, plan vpcSecurityGroupsModel, diags *diag.Diagnostics) (vpcSecurityGroupsModel, bool) {
+	vpc := plan.VPC.ValueString()
+	return readSettled(func() (vpcSecurityGroupsModel, bool, diag.Diagnostics) {
 		out, found, d, err := settledRead(ctx, plan.State, vpcStates.settle,
 			func(ctx context.Context) (vpcSecurityGroupsModel, bool, diag.Diagnostics) {
-				return r.read(ctx, target, vpc, plan)
+				return r.read(ctx, target, plan, plan)
 			},
 			func(m vpcSecurityGroupsModel) types.String { return m.State },
 			func(ctx context.Context) error { return r.waitForSettled(ctx, target, vpc) })
@@ -452,17 +435,11 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 		}
 		return out, found, d
 	}, "The VPC could not be read back",
-		fmt.Sprintf("The security groups were attached to %q and reading it afterwards answered 404.", vpc), &diags)
-	return out, diags
+		fmt.Sprintf("The security groups were attached to %q and reading it afterwards answered 404.", vpc), diags)
 }
 
 func (r *vpcSecurityGroupsResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	scopedOps[vpcSecurityGroupsModel, k0rdent.VPC]{
-		meta: r.meta, states: vpcStates,
-		read: func(ctx context.Context, t clusterTarget, at, prior vpcSecurityGroupsModel) (vpcSecurityGroupsModel, bool, diag.Diagnostics) {
-			return r.read(ctx, t, at.VPC.ValueString(), prior)
-		},
-	}.Read(ctx, req, resp)
+	scopedOps[vpcSecurityGroupsModel, k0rdent.VPC]{meta: r.meta, states: vpcStates, read: r.read}.Read(ctx, req, resp)
 }
 
 func (m vpcSecurityGroupsModel) scoped() scopedFields {
@@ -484,19 +461,15 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	release := vpcBindingsOf(r.meta).hold(target, vpc)
 	defer release()
 
-	got, err := r.meta.Client.GetVPCWithResponse(ctx, target.region, target.project, vpc)
+	got, httpResp, raw, err := vpcReader(r.meta, target, vpc)(ctx)
 	switch {
-	case err != nil:
-		addAPIError(&resp.Diagnostics, "read the VPC before returning it to its default security group", nil, nil, err)
+	case isNotFound(httpResp, raw):
 		return
-	case isNotFound(got.HTTPResponse, got.Body):
-		return
-	case got.JSON200 == nil:
-		addAPIError(&resp.Diagnostics, "read the VPC before returning it to its default security group",
-			got.HTTPResponse, got.Body, nil)
+	case got == nil:
+		addAPIError(&resp.Diagnostics, "read the VPC before returning it to its default security group", httpResp, raw, err)
 		return
 	}
-	live := got.JSON200.SecurityGroups
+	live := got.SecurityGroups
 	lastRead, diags := lastReadBinding(ctx, state)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -534,7 +507,7 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	}
 
 	// Checked before the write. The refusal is handled below too, for a read that couldn't tell.
-	if defaultGroupOf(ctx, r.meta, target, *got.JSON200) == defaultGroupMissing {
+	if defaultGroupOf(ctx, r.meta, target, *got) == defaultGroupMissing {
 		r.leaveBound(target, vpc, live, &resp.Diagnostics)
 		return
 	}
@@ -550,14 +523,10 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	case waitErr != nil:
 		busy.report(&resp.Diagnostics, action, set.HTTPResponse, set.Body, waitErr)
 		return
-	case err != nil:
-		addAPIError(&resp.Diagnostics, action, nil, nil, err)
-		return
 	case isNotFound(set.HTTPResponse, set.Body):
 		return
 	case set.JSON202 == nil:
-		addAPIError(&resp.Diagnostics, action,
-			set.HTTPResponse, set.Body, nil)
+		addAPIError(&resp.Diagnostics, action, set.HTTPResponse, set.Body, err)
 		return
 	}
 
@@ -683,8 +652,8 @@ func (r *vpcSecurityGroupsResource) IdentitySchema(_ context.Context, _ resource
 	resp.IdentitySchema = scopedIdentitySchema("vpc", "")
 }
 
-func (r *vpcSecurityGroupsResource) read(ctx context.Context, target clusterTarget, vpc string, prior vpcSecurityGroupsModel) (vpcSecurityGroupsModel, bool, diag.Diagnostics) {
-	got, diags := readObject(ctx, "VPC", vpcReader(r.meta, target, vpc))
+func (r *vpcSecurityGroupsResource) read(ctx context.Context, target clusterTarget, at, prior vpcSecurityGroupsModel) (vpcSecurityGroupsModel, bool, diag.Diagnostics) {
+	got, diags := readObject(ctx, "VPC", vpcReader(r.meta, target, at.VPC.ValueString()))
 	if got == nil {
 		return vpcSecurityGroupsModel{}, false, diags
 	}
@@ -693,7 +662,7 @@ func (r *vpcSecurityGroupsResource) read(ctx context.Context, target clusterTarg
 	diags.Append(d...)
 
 	out := vpcSecurityGroupsModel{
-		VPC:      types.StringValue(vpc),
+		VPC:      types.StringValue(at.VPC.ValueString()),
 		Region:   prior.Region,
 		Project:  prior.Project,
 		Timeouts: prior.Timeouts,

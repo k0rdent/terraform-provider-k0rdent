@@ -105,11 +105,11 @@ linters:
       # it stays serial until that window is cut for the suite.
       - linters: [paralleltest]
         path: ^internal/acceptance/
-        text: ^Function TestAccAFailedClusterPlansAnUpdateThatWaitsForIt missing
+        text: ^Function TestAccCluster_FailedClusterPlansAnUpdateThatWaitsForIt missing
       # It counts every create the fake serves to every test.
       - linters: [paralleltest]
         path: ^internal/acceptance/
-        text: ^Function TestAccADestroyRunsPastACreateThePlatformFailed missing
+        text: ^Function TestAccLifecycle_DestroyRunsPastACreateThePlatformFailed missing
       - linters: [nolintlint]
         path-except: ^internal/acceptance/
 

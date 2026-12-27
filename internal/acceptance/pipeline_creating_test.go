@@ -2,7 +2,7 @@ package acceptance
 
 import "testing"
 
-func TestAccPipelineDeleteWhileCreating(t *testing.T) {
+func TestAccPipeline_DeleteWhileCreating(t *testing.T) {
 	t.Parallel()
 	p := newPipelineRun(t, "creating", false)
 	defer p.verifyBackend()

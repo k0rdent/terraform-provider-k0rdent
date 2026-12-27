@@ -36,6 +36,9 @@ variable "project" {
 }
 
 terraform {
+  # The Kubernetes provider is configured from an ephemeral resource.
+  required_version = ">= 1.10"
+
   required_providers {
     k0rdent = {
       source = "k0rdent/k0rdent"
@@ -88,12 +91,14 @@ locals {
 
 # Each node's addresses, as the cluster reports them.
 output "nodes" {
-  value = local.nodes
+  description = "Kubernetes nodes and the addresses they report."
+  value       = local.nodes
 }
 
 # An ssh command per node, as the user cluster/ sets up. try() uses the
 # ExternalIP if there is one, and the InternalIP otherwise.
 output "ssh" {
+  description = "Instructions for connecting to the nodes with SSH."
   value = {
     for name, addr in local.nodes : name => "ssh ops@${try(addr.ExternalIP, addr.InternalIP)}"
   }

@@ -31,11 +31,16 @@ var (
 )
 
 func vpcPeeringResourceWith(defaults *providerDefaults) func() resource.Resource {
-	return func() resource.Resource { return &vpcPeeringResource{defaults: defaults} }
+	return func() resource.Resource {
+		r := &vpcPeeringResource{defaults: defaults}
+		r.kind = r.ops
+		return r
+	}
 }
 
 type vpcPeeringResource struct {
 	meta *Meta
+	scopedResource[vpcPeeringModel, k0rdent.VPCPeering]
 
 	defaults *providerDefaults
 }
@@ -65,14 +70,6 @@ func (m vpcPeeringModel) metadata() tenantMetadata {
 		Tags:        m.Tags,
 		TagsAll:     m.TagsAll,
 	}
-}
-
-func (r *vpcPeeringResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
-	resp.TypeName = ResourceName(vpcPeeringResourceSuffix)
-}
-
-func (r *vpcPeeringResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
-	return stateHistories[vpcPeeringResourceSuffix].upgraders()
 }
 
 func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
@@ -253,11 +250,10 @@ func (r *vpcPeeringResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
-	resp.Diagnostics.Append(r.counterpart(ctx, target, vpc, created.ID.ValueString(), remote)...)
+	r.counterpart(ctx, &resp.Diagnostics, target, vpc, created.ID.ValueString(), remote)
 }
 
-func (r *vpcPeeringResource) counterpart(ctx context.Context, target clusterTarget, vpc, id, remote string) diag.Diagnostics {
-	var diags diag.Diagnostics
+func (r *vpcPeeringResource) counterpart(ctx context.Context, diags *diag.Diagnostics, target clusterTarget, vpc, id, remote string) {
 	const halfOpen = "This peering carries traffic only once the other side is declared"
 	warn := func(detail string) { diags.AddWarning(halfOpen, redactDiagnosticText(detail)) }
 	unchecked := func(why string) {
@@ -270,18 +266,18 @@ func (r *vpcPeeringResource) counterpart(ctx context.Context, target clusterTarg
 	p, ok := vpcRoute.params(remote)
 	if !ok {
 		unchecked(fmt.Sprintf("%q isn't a VPC's self_link, so its peerings couldn't be listed", remote))
-		return diags
+		return
 	}
 	if p[nameRegion] != target.region || p[nameProject] != target.project {
 		unchecked(fmt.Sprintf("That VPC is in project %q of region %q, outside the region and project "+
 			"this peering is in, which is all the provider reads, so its peerings weren't listed", p[nameProject], p[nameRegion]))
-		return diags
+		return
 	}
 	listed, err := readVPCPeerings(ctx, r.meta, target, p["id"])
 	if err != nil {
 		unchecked(fmt.Sprintf("Listing that VPC's peerings to check failed (%s)",
 			strings.TrimSuffix(strings.TrimSpace(err.Error()), ".")))
-		return diags
+		return
 	}
 
 	var pending *k0rdent.VPCPeering
@@ -291,7 +287,7 @@ func (r *vpcPeeringResource) counterpart(ctx context.Context, target clusterTarg
 			continue
 		}
 		if stateString(peer.State) == string(k0rdent.VPCPeeringStateActive) {
-			return diags
+			return
 		}
 		if pending == nil {
 			pending = &listed[i]
@@ -301,12 +297,11 @@ func (r *vpcPeeringResource) counterpart(ctx context.Context, target clusterTarg
 		warn(fmt.Sprintf("%q is now declared on %q, and %q has its mirror, %q, which reads `%s`. "+
 			"Traffic flows once both sides are `active`.",
 			id, vpc, remote, deref(pending.Id), stateString(pending.State)))
-		return diags
+		return
 	}
 	warn(fmt.Sprintf("%q is now declared on %q, and %q lists no peering pointing "+
 		"back at it, so no traffic flows yet. Declare the mirrored peering on that VPC, with `remote_vpc` "+
 		"naming this one: a half-open peering stays `active` and reports no error.", id, vpc, remote))
-	return diags
 }
 
 func (r *vpcPeeringResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -329,7 +324,7 @@ func (r *vpcPeeringResource) Delete(ctx context.Context, req resource.DeleteRequ
 
 func (r *vpcPeeringResource) ops() scopedOps[vpcPeeringModel, k0rdent.VPCPeering] {
 	return scopedOps[vpcPeeringModel, k0rdent.VPCPeering]{
-		meta: r.meta, states: vpcPeeringStates,
+		meta: r.meta, states: vpcPeeringStates, parent: "vpc", example: "vpc-training/to-inference",
 		reader: func(t clusterTarget, at vpcPeeringModel) stateRead[k0rdent.VPCPeering] {
 			return r.reader(t, at.VPC.ValueString(), at.ID.ValueString())
 		},
@@ -341,19 +336,6 @@ func (r *vpcPeeringResource) ops() scopedOps[vpcPeeringModel, k0rdent.VPCPeering
 
 func (m vpcPeeringModel) scoped() scopedFields {
 	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
-}
-
-func (r *vpcPeeringResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	importScoped(ctx, r.meta, importForm{
-		resource: ResourceName(vpcPeeringResourceSuffix),
-		key:      "id",
-		parent:   "vpc",
-		example:  "vpc-training/to-inference",
-	}, req, resp)
-}
-
-func (r *vpcPeeringResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = scopedIdentitySchema("id", "vpc")
 }
 
 func (r *vpcPeeringResource) read(ctx context.Context, target clusterTarget, vpc, id string, prior vpcPeeringModel) (vpcPeeringModel, bool, diag.Diagnostics) {

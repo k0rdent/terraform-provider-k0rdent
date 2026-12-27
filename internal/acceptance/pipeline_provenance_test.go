@@ -2,7 +2,7 @@ package acceptance
 
 import "testing"
 
-func TestAccPipelineRefuseAMissingOrWrongToken(t *testing.T) {
+func TestAccPipeline_RefuseAMissingOrWrongToken(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name  string

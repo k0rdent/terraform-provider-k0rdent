@@ -2,7 +2,7 @@ package acceptance
 
 import "testing"
 
-func TestAccPipelineRetryAfterCreationSettles(t *testing.T) {
+func TestAccPipeline_RetryAfterCreationSettles(t *testing.T) {
 	t.Parallel()
 	p, uid := pipelineTimedOutCreate(t, "retry-settled")
 	defer p.verifyBackend()

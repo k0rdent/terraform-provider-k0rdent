@@ -217,7 +217,7 @@ func (p *pipelineRun) configureMetadataTags() {
 	if strings.Count(string(config), anchor) != 1 {
 		p.t.Fatal("couldn't locate the cluster resource's adopt_only setting")
 	}
-	writeFile(p.t, path, strings.Replace(string(config), anchor, anchor+"  tags = { owner = \"desired\" }\n", 1))
+	writeFile(p.t, path, strings.Replace(string(config), anchor, anchor+"  tags              = { owner = \"desired\" }\n", 1))
 }
 
 func metadataOwner(tags any) any {

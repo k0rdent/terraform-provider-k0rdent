@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -58,7 +59,7 @@ resource %q "test" {
 // concrete id, so a provider that wrote the response back into the configured
 // attribute would propose replacing the network on the second plan. The
 // PlanOnly step is what catches that.
-func TestAccNetworkEVPN(t *testing.T) {
+func TestAccNetworking_NetworkEVPN(t *testing.T) {
 	t.Parallel()
 	const name = "acc-fabric"
 	accTest(t, resource.TestCase{
@@ -68,13 +69,13 @@ func TestAccNetworkEVPN(t *testing.T) {
 			{
 				Config: evpnConfig(name, "acceptance"),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(networkAddr, "id", name),
-					resource.TestCheckResourceAttr(networkAddr, "type", "evpn"),
-					resource.TestCheckResourceAttr(networkAddr, "state", "active"),
-					resource.TestCheckResourceAttr(networkAddr, "region", accRegion),
-					resource.TestCheckResourceAttr(networkAddr, "project", accProject),
-					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
-					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", "auto"),
+					recordTestCheckResourceAttr(networkAddr, "id", name),
+					recordTestCheckResourceAttr(networkAddr, "type", "evpn"),
+					recordTestCheckResourceAttr(networkAddr, "state", "active"),
+					recordTestCheckResourceAttr(networkAddr, "region", accRegion),
+					recordTestCheckResourceAttr(networkAddr, "project", accProject),
+					recordTestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
+					recordTestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", "auto"),
 				),
 			},
 			{
@@ -83,7 +84,7 @@ func TestAccNetworkEVPN(t *testing.T) {
 			},
 			{
 				Config: evpnConfig(name, "renamed"), // in place: one of three mutable fields
-				Check: resource.TestCheckResourceAttr(
+				Check: recordTestCheckResourceAttr(
 					networkAddr, "display_name", "renamed"),
 			},
 			{
@@ -97,7 +98,7 @@ func TestAccNetworkEVPN(t *testing.T) {
 	})
 }
 
-func TestAccNetworkInfiniBand(t *testing.T) {
+func TestAccNetworking_NetworkInfiniBand(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ib"
 	config := fmt.Sprintf(`
@@ -116,7 +117,7 @@ resource %q "test" {
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(networkAddr, "type", "infiniband"),
+					recordTestCheckResourceAttr(networkAddr, "type", "infiniband"),
 					// The API reports no PKey it wasn't sent.
 					resource.TestCheckNoResourceAttr(networkAddr, "infiniband.pkey_allocated"),
 				),
@@ -127,7 +128,7 @@ resource %q "test" {
 			},
 			// The network has no PKey, so setting one is a change.
 			{
-				Config: permitReplace(strings.Replace(config, `partition = "training"`, `partition = "training"
+				Config: permitReplace(t, strings.Replace(config, `partition = "training"`, `partition = "training"
     pkey      = "0x20"`, 1), networkType),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionReplace),
@@ -150,7 +151,7 @@ func isClusterVPC(project, cluster string) func(string) error {
 
 // A subnet is create-and-destroy only, so the lifecycle worth covering is the
 // CIDR arriving late and `exclude_ranges` never coming back.
-func TestAccSubnet(t *testing.T) {
+func TestAccNetworking_Subnet(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-subnet-net", "acc-pods"
 	needsRoutablePool(t)
@@ -164,11 +165,11 @@ func TestAccSubnet(t *testing.T) {
 			{
 				Config: subnetConfig(network, name),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(subnetAddr, "id", name),
-					resource.TestCheckResourceAttr(subnetAddr, "state", "active"),
-					resource.TestCheckResourceAttrSet(subnetAddr, "cidr"),
-					resource.TestCheckResourceAttrSet(subnetAddr, "gateway"),
-					resource.TestCheckResourceAttr(subnetAddr, "exclude_ranges.0", "10.0.0.10-10.0.0.20"),
+					recordTestCheckResourceAttr(subnetAddr, "id", name),
+					recordTestCheckResourceAttr(subnetAddr, "state", "active"),
+					recordTestCheckResourceAttrSet(subnetAddr, "cidr"),
+					recordTestCheckResourceAttrSet(subnetAddr, "gateway"),
+					recordTestCheckResourceAttr(subnetAddr, "exclude_ranges.0", "10.0.0.10-10.0.0.20"),
 				),
 			},
 			{
@@ -190,7 +191,7 @@ func TestAccSubnet(t *testing.T) {
 // leaving it out. To a configuration that never set either, that has to stay
 // null, or the first apply fails as an inconsistent result and taints a subnet
 // that exists.
-func TestAccSubnetWithoutMetadataStaysNull(t *testing.T) {
+func TestAccNetworking_SubnetWithoutMetadataStaysNull(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-nometa-net", "acc-nometa"
 	accTest(t, resource.TestCase{
@@ -215,7 +216,7 @@ func TestAccSubnetWithoutMetadataStaysNull(t *testing.T) {
 
 // A VPC has no create operation: it exists because a cluster brought it into
 // being. So the data source is exercised against a cluster, not on its own.
-func TestAccVPCsDataSource(t *testing.T) {
+func TestAccNetworking_VPCsDataSource(t *testing.T) {
 	t.Parallel()
 	const name = "acc-vpc-owner"
 	project := ownProject(t, "acc-vpcs-list")
@@ -236,11 +237,11 @@ data %q "all" {
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrPair(vpcsAddr, "vpcs.0.id", clusterAddr, "vpc"),
-					resource.TestCheckResourceAttr(vpcsAddr, "vpcs.0.owner_kind", "cluster"),
-					resource.TestCheckResourceAttr(vpcsAddr, "vpcs.0.backend", "nico"),
+					recordTestCheckResourceAttrPair(vpcsAddr, "vpcs.0.id", clusterAddr, "vpc"),
+					recordTestCheckResourceAttr(vpcsAddr, "vpcs.0.owner_kind", "cluster"),
+					recordTestCheckResourceAttr(vpcsAddr, "vpcs.0.backend", "nico"),
 					// The default binding is always reported, never an empty list.
-					resource.TestCheckResourceAttrWith(vpcsAddr, "vpcs.0.security_groups.0", isDefaultGroupOfCluster(project, name)),
+					recordTestCheckResourceAttrWith(vpcsAddr, "vpcs.0.security_groups.0", isDefaultGroupOfCluster(project, name)),
 				),
 			},
 		}),
@@ -250,7 +251,7 @@ data %q "all" {
 // A peering or binding names the cluster's VPC through `vpc`, which stays known
 // while the cluster changes. Through a data source it would go unknown on every
 // cluster change and replace the binding.
-func TestAccClusterVPCSurvivesAClusterChange(t *testing.T) {
+func TestAccNetworking_ClusterVPCSurvivesAClusterChange(t *testing.T) {
 	t.Parallel()
 	const name = "acc-vpc-stable"
 	project := ownProject(t, "acc-vpc-survives")
@@ -268,7 +269,7 @@ resource %q "test" {
 		Steps: stepsInProject(project, []resource.TestStep{
 			{
 				Config: config(poolStart(1)),
-				Check:  resource.TestCheckResourceAttrWith(clusterType+".test", "vpc", isClusterVPC(project, name)),
+				Check:  recordTestCheckResourceAttrWith(clusterType+".test", "vpc", isClusterVPC(project, name)),
 			},
 			{
 				Config: config(poolStart(1) + 1),
@@ -299,7 +300,7 @@ import {
 // platform reports. `vlan_id = "auto"` comes back as the allocated id, which
 // satisfies it, so the import plans no change at all, not a replacement or an
 // update.
-func TestAccNetworkImportDoesNotReplace(t *testing.T) {
+func TestAccNetworking_NetworkImportDoesNotReplace(t *testing.T) {
 	t.Parallel()
 	const name = "acc-adopt-evpn"
 	seed := strings.Replace(evpnConfig(name, "a"), `"test"`, `"seed"`, 1)
@@ -314,7 +315,7 @@ func TestAccNetworkImportDoesNotReplace(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
 				}},
-				Check: resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
+				Check: recordTestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
 			},
 			{Config: evpnConfig(name, "a"), PlanOnly: true},
 			// A named id other than the allocated one is still a replacement.
@@ -329,7 +330,7 @@ func TestAccNetworkImportDoesNotReplace(t *testing.T) {
 
 // An import can't recover the PKey that was asked for, so the first apply
 // records the configured one when the platform reports it.
-func TestAccNetworkInfiniBandImportDoesNotReplace(t *testing.T) {
+func TestAccNetworking_NetworkInfiniBandImportDoesNotReplace(t *testing.T) {
 	t.Parallel()
 	const name = "acc-adopt-ib"
 	config := func(pkey string) string {
@@ -338,31 +339,33 @@ resource %q "test" {
   id = %q
   infiniband = {
     partition = "training"
-    %s
+    pkey      = %q
   }
 }
 `, networkType, name, pkey)
 	}
-	seed := strings.Replace(config(`pkey = "0x10"`), `"test"`, `"seed"`, 1)
+	seed := strings.Replace(config("0x10"), `"test"`, `"seed"`, 1)
+	replacement := permitReplace(t, config("0x20"), networkType)
+	replacement = string(hclwrite.Format([]byte(replacement)))
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
 			{Config: seed},
 			{
-				Config: adopt(config(`pkey = "0x10"`), networkType, accRegion+"/"+accProject+"/"+name),
+				Config: adopt(config("0x10"), networkType, accRegion+"/"+accProject+"/"+name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey", "0x10"),
-					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", "0x10"),
+					recordTestCheckResourceAttr(networkAddr, "infiniband.pkey", "0x10"),
+					recordTestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", "0x10"),
 				),
 			},
-			{Config: config(`pkey = "0x10"`), PlanOnly: true},
+			{Config: config("0x10"), PlanOnly: true},
 			// Once recorded, a changed PKey is a real request again.
 			{
-				Config: permitReplace(config(`pkey = "0x20"`), networkType),
+				Config: replacement,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionReplace),
 				}},
@@ -371,7 +374,7 @@ resource %q "test" {
 	})
 }
 
-func TestAccNetworkClearsMetadata(t *testing.T) {
+func TestAccNetworking_NetworkClearsMetadata(t *testing.T) {
 	t.Parallel()
 	const name = "acc-clear"
 	bare := fmt.Sprintf(`
@@ -387,10 +390,10 @@ resource %q "test" {
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
-			{Config: strings.Replace(bare, `id = `, `description = "temporary"
+			{Config: strings.Replace(bare, `id = `, `description  = "temporary"
   display_name = "temporary"
-  tags = { team = "ml" }
-  id = `, 1)},
+  tags         = { team = "ml" }
+  id           = `, 1)},
 			{
 				Config: bare,
 				Check: resource.ComposeAggregateTestCheckFunc(
@@ -410,7 +413,7 @@ func clusterLocalSubnetConfig(network, name string) string {
 
 // `allocate_gateway` is not in the response, and on a pool that is not routable
 // an empty gateway fits either value, so the import cannot record it.
-func TestAccSubnetImportDoesNotReplace(t *testing.T) {
+func TestAccNetworking_SubnetImportDoesNotReplace(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-adopt-net", "acc-adopt-sub"
 	config := clusterLocalSubnetConfig(network, name)
@@ -442,7 +445,7 @@ func TestAccSubnetImportDoesNotReplace(t *testing.T) {
 
 // A subnet imported while it's still `creating` plans an update that waits
 // for it. Once that apply has seen it settle, the next plan is empty.
-func TestAccSubnetImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
+func TestAccNetworking_SubnetImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-import-creating-sub-net", "acc-import-creating-sub"
 	config := strings.Replace(clusterLocalSubnetConfig(network, name),
@@ -473,7 +476,7 @@ import {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(subnetAddr, plancheck.ResourceActionUpdate),
 				}},
-				Check: resource.TestCheckResourceAttr(subnetAddr, "state", "active"),
+				Check: recordTestCheckResourceAttr(subnetAddr, "state", "active"),
 			},
 			{Config: config, PlanOnly: true},
 		},
@@ -481,7 +484,7 @@ import {
 }
 
 // A `timeouts` block is the one thing that changes without a subnet operation.
-func TestAccSubnetTimeoutsChangeInPlace(t *testing.T) {
+func TestAccNetworking_SubnetTimeoutsChangeInPlace(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-timeouts-net", "acc-timeouts"
 	base := subnetConfig(network, name)
@@ -509,7 +512,7 @@ func TestAccSubnetTimeoutsChangeInPlace(t *testing.T) {
 
 // An import that plans no change must not leave anything behind that later
 // swallows a real change.
-func TestAccNetworkChangeAfterQuietImportReplaces(t *testing.T) {
+func TestAccNetworking_NetworkChangeAfterQuietImportReplaces(t *testing.T) {
 	t.Parallel()
 	const name = "acc-quiet-ib"
 	config := func(pkey string) string {
@@ -518,8 +521,7 @@ resource %q "test" {
   id = %q
   infiniband = {
     partition = "training"
-    %s
-  }
+%s  }
 }
 `, networkType, name, pkey)
 	}
@@ -532,7 +534,7 @@ resource %q "test" {
 			{Config: adopt(config(""), networkType, accRegion+"/"+accProject+"/"+name)},
 			{Config: config(""), PlanOnly: true},
 			{
-				Config: permitReplace(config(`pkey = "0x20"`), networkType),
+				Config: permitReplace(t, config("    pkey      = \"0x20\"\n"), networkType),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionReplace),
 				}},
@@ -541,24 +543,24 @@ resource %q "test" {
 	})
 }
 
-func ibUnsetFlagsConfig(name, extra string) string {
-	return fmt.Sprintf(`
+func infiniBandFlagsConfig(name, attributes, flags string) string {
+	config := fmt.Sprintf(`
 resource %q "test" {
   id = %q
-  %s
-  infiniband = {
+%s  infiniband = {
     partition = "training"
-  }
+%s  }
 }
-`, networkType, name, extra)
+`, networkType, name, attributes, flags)
+	return string(hclwrite.Format([]byte(config)))
 }
 
 // `index0` and `ip_over_ib` have no provider default, so a configuration that
 // sets neither sends neither, and the fabric applies its own.
-func TestAccNetworkInfiniBandSendsNoUnsetFlag(t *testing.T) {
+func TestAccNetworking_NetworkInfiniBandSendsNoUnsetFlag(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ib-unset"
-	config := ibUnsetFlagsConfig(name, "")
+	config := infiniBandFlagsConfig(name, "", "")
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
@@ -578,7 +580,7 @@ func TestAccNetworkInfiniBandSendsNoUnsetFlag(t *testing.T) {
 						}
 						return nil
 					},
-					resource.TestCheckResourceAttr(networkAddr, "infiniband.index0", "false"),
+					recordTestCheckResourceAttr(networkAddr, "infiniband.index0", "false"),
 					resource.TestCheckNoResourceAttr(networkAddr, "infiniband.ip_over_ib"),
 				),
 			},
@@ -588,12 +590,10 @@ func TestAccNetworkInfiniBandSendsNoUnsetFlag(t *testing.T) {
 }
 
 // A flag set at create comes back from the platform, and an import keeps it.
-func TestAccNetworkInfiniBandImportKeepsASetFlag(t *testing.T) {
+func TestAccNetworking_NetworkInfiniBandImportKeepsASetFlag(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ib-set"
-	config := ibUnsetFlagsConfig(name, "")
-	config = strings.Replace(config, `partition = "training"`, `partition = "training"
-    ip_over_ib = true`, 1)
+	config := infiniBandFlagsConfig(name, "", "    ip_over_ib = true\n")
 	seed := strings.Replace(config, `"test"`, `"seed"`, 1)
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
@@ -605,7 +605,7 @@ func TestAccNetworkInfiniBandImportKeepsASetFlag(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
 				}},
-				Check: resource.TestCheckResourceAttr(networkAddr, "infiniband.ip_over_ib", "true"),
+				Check: recordTestCheckResourceAttr(networkAddr, "infiniband.ip_over_ib", "true"),
 			},
 			{Config: config, PlanOnly: true},
 		},
@@ -614,10 +614,10 @@ func TestAccNetworkInfiniBandImportKeepsASetFlag(t *testing.T) {
 
 // A network made outside Terraform without `ipOverIb` reports none, and with
 // `ip_over_ib` unset the import used to plan a refused replacement, to `false`.
-func TestAccNetworkInfiniBandImportWithoutIPOverIB(t *testing.T) {
+func TestAccNetworking_NetworkInfiniBandImportWithoutIPOverIB(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ib-console"
-	config := func(extra string) string { return ibUnsetFlagsConfig(name, extra) }
+	config := func(attributes string) string { return infiniBandFlagsConfig(name, attributes, "") }
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
@@ -664,7 +664,7 @@ import {
 			// Any other change leaves the network in place, and the null
 			// `ip_over_ib` stays null rather than known after apply.
 			{
-				Config: config(`tags = { team = "ml" }`),
+				Config: config("  tags = { team = \"ml\" }\n"),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionUpdate),
 					expectOnly(networkAddr, "tags", "tags_all"),
@@ -674,7 +674,7 @@ import {
 	})
 }
 
-func TestAccSubnetChangeAfterQuietImportReplaces(t *testing.T) {
+func TestAccNetworking_SubnetChangeAfterQuietImportReplaces(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-quiet-net", "acc-quiet-sub"
 	config := subnetConfig(network, name)
@@ -692,7 +692,7 @@ func TestAccSubnetChangeAfterQuietImportReplaces(t *testing.T) {
 			{Config: adopt(config, subnetType, accRegion+"/"+accProject+"/"+network+"/"+name)},
 			{Config: config, PlanOnly: true},
 			{
-				Config: permitReplace(strings.Replace(config, "allocate_gateway = true", "allocate_gateway = false", 1), subnetType),
+				Config: permitReplace(t, strings.Replace(config, "allocate_gateway = true", "allocate_gateway = false", 1), subnetType),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(subnetAddr, plancheck.ResourceActionReplace),
 				}},
@@ -702,7 +702,7 @@ func TestAccSubnetChangeAfterQuietImportReplaces(t *testing.T) {
 }
 
 // The contract accepts three spellings for the same addresses.
-func TestAccSubnetExcludeRangesCompareAsAddresses(t *testing.T) {
+func TestAccNetworking_SubnetExcludeRangesCompareAsAddresses(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-ranges-net", "acc-ranges"
 	config := func(ranges string) string {
@@ -724,7 +724,7 @@ func TestAccSubnetExcludeRangesCompareAsAddresses(t *testing.T) {
 				}},
 			},
 			{
-				Config: permitReplace(config(`"10.0.0.5"`), subnetType),
+				Config: permitReplace(t, config(`"10.0.0.5"`), subnetType),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(subnetAddr, plancheck.ResourceActionReplace),
 				}},
@@ -744,7 +744,7 @@ func TestAccSubnetExcludeRangesCompareAsAddresses(t *testing.T) {
 // Removing either branch from the waiter makes the matching case here hang
 // until the step times out rather than fail fast, which is the behaviour the
 // four-set rule was written to prevent.
-func TestAccNetworkStopsOnAFailedOrUnrecognisedState(t *testing.T) {
+func TestAccNetworking_NetworkStopsOnAFailedOrUnrecognisedState(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name   string
@@ -786,7 +786,7 @@ func TestAccNetworkStopsOnAFailedOrUnrecognisedState(t *testing.T) {
 //
 // The fake creates this network alongside the VPC, the way the cluster
 // workflow does, so the object being adopted here is one no tenant created.
-func TestAccNetworkRefusesToManageAClusterOwnedOne(t *testing.T) {
+func TestAccNetworking_NetworkRefusesToManageAClusterOwnedOne(t *testing.T) {
 	t.Parallel()
 	const cluster = "acc-owned-net"
 	owned := "vpc-" + cluster + "-net"
@@ -836,7 +836,7 @@ resource %q "adopted" {
 }
 
 func subnetWithoutRangesConfig(network, name, extra string) string {
-	return evpnConfig(network, "acceptance") + fmt.Sprintf(`
+	config := fmt.Sprintf(`
 resource %q "test" {
   id            = %q
   network       = %s.test.id
@@ -845,9 +845,10 @@ resource %q "test" {
   %s
 }
 `, subnetType, name, networkType, extra)
+	return evpnConfig(network, "acceptance") + string(hclwrite.Format([]byte(config)))
 }
 
-func TestAccSubnetMissingParentNamesTheScopedLookup(t *testing.T) {
+func TestAccNetworking_SubnetMissingParentNamesTheScopedLookup(t *testing.T) {
 	fakeOnly(t, "it checks the fake's request id as well as the platform diagnostic")
 	t.Parallel()
 	accTest(t, resource.TestCase{
@@ -868,7 +869,7 @@ resource %q "test" {
 
 // With `exclude_ranges` left out it is computed, and a change to anything else
 // must still plan rather than fail on the unknown list.
-func TestAccSubnetWithoutRangesStillChanges(t *testing.T) {
+func TestAccNetworking_SubnetWithoutRangesStillChanges(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-noranges-net", "acc-noranges"
 	accTest(t, resource.TestCase{
@@ -891,7 +892,7 @@ func TestAccSubnetWithoutRangesStillChanges(t *testing.T) {
 }
 
 // The contract caps a subnet prefix at /32, so /33 fails the plan, not the apply.
-func TestAccSubnetPrefixPastThirtyTwoFailsThePlan(t *testing.T) {
+func TestAccNetworking_SubnetPrefixPastThirtyTwoFailsThePlan(t *testing.T) {
 	t.Parallel()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
@@ -905,7 +906,7 @@ func TestAccSubnetPrefixPastThirtyTwoFailsThePlan(t *testing.T) {
 
 // The tenant pool gives /16 to /28, so a /12 fails the plan with the pool's
 // range, not the create.
-func TestAccSubnetPrefixOutsideItsPoolFailsThePlan(t *testing.T) {
+func TestAccNetworking_SubnetPrefixOutsideItsPoolFailsThePlan(t *testing.T) {
 	fakeOnly(t, "it expects the fake's address pool and its prefix range in the error")
 	t.Parallel()
 	accTest(t, resource.TestCase{
@@ -920,7 +921,7 @@ func TestAccSubnetPrefixOutsideItsPoolFailsThePlan(t *testing.T) {
 
 // Each fabric block has its own replace rule, and on a switch one side of it is
 // null: the block being dropped has no plan and the one being added has no state.
-func TestAccNetworkFabricSwitchReplaces(t *testing.T) {
+func TestAccNetworking_NetworkFabricSwitchReplaces(t *testing.T) {
 	t.Parallel()
 	const name = "acc-switch"
 	ib := fmt.Sprintf(`
@@ -938,18 +939,18 @@ resource %q "test" {
 		Steps: []resource.TestStep{
 			{Config: evpnConfig(name, "acceptance")},
 			{
-				Config: permitReplace(ib, networkType),
+				Config: permitReplace(t, ib, networkType),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionReplace),
 				}},
-				Check: resource.TestCheckResourceAttr(networkAddr, "type", "infiniband"),
+				Check: recordTestCheckResourceAttr(networkAddr, "type", "infiniband"),
 			},
 			{
-				Config: permitReplace(evpnConfig(name, "acceptance"), networkType),
+				Config: permitReplace(t, evpnConfig(name, "acceptance"), networkType),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionReplace),
 				}},
-				Check: resource.TestCheckResourceAttr(networkAddr, "type", "evpn"),
+				Check: recordTestCheckResourceAttr(networkAddr, "type", "evpn"),
 			},
 		},
 	})
@@ -978,7 +979,7 @@ resource %q "test" {
 `, kind, networkType, name)
 }
 
-func TestAccNetworkFabricFromAVariable(t *testing.T) {
+func TestAccNetworking_NetworkFabricFromAVariable(t *testing.T) {
 	t.Parallel()
 	const name = "acc-fabric-var"
 	accTest(t, resource.TestCase{
@@ -987,14 +988,14 @@ func TestAccNetworkFabricFromAVariable(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: fabricFromVariableConfig(name, "evpn"),
-				Check:  resource.TestCheckResourceAttr(networkAddr, "type", "evpn"),
+				Check:  recordTestCheckResourceAttr(networkAddr, "type", "evpn"),
 			},
 			{Config: fabricFromVariableConfig(name, "evpn"), PlanOnly: true},
 		},
 	})
 }
 
-func TestAccNetworkFabricFromAVariableStillRefusesTwo(t *testing.T) {
+func TestAccNetworking_NetworkFabricFromAVariableStillRefusesTwo(t *testing.T) {
 	t.Parallel()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
@@ -1008,7 +1009,7 @@ func TestAccNetworkFabricFromAVariableStillRefusesTwo(t *testing.T) {
 
 // A network imported while it's still `creating` plans an update that waits
 // for it. Once that apply has seen it settle, the next plan is empty.
-func TestAccNetworkImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
+func TestAccNetworking_NetworkImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
 	fakeOnly(t, "it imports a network while the fake holds it creating")
 	t.Parallel()
 	for _, tc := range []struct{ name, body, fabric string }{
@@ -1027,6 +1028,7 @@ resource %q "test" {
   %s
 }
 `, networkType, tc.name, tc.fabric)
+			config = string(hclwrite.Format([]byte(config)))
 			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				CheckDestroy:             checkGone(networkType, networkPath),
@@ -1047,7 +1049,7 @@ import {
 						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 							plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionUpdate),
 						}},
-						Check: resource.TestCheckResourceAttr(networkAddr, "state", "active"),
+						Check: recordTestCheckResourceAttr(networkAddr, "state", "active"),
 					},
 					{Config: config, PlanOnly: true},
 				},

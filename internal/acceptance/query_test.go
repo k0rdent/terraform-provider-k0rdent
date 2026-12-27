@@ -45,34 +45,34 @@ var queryMinimum = version.Must(version.NewVersion("1.14.0"))
 // querySeed is one of each managed resource, in queryProject.
 func querySeed(webhookURL string) string {
 	return fmt.Sprintf(`
-resource %[1]q "seed" {
-  id              = %[2]q
-  organization_id = %[3]q
-  region          = "`+accRegion+`"
+resource "k0rdent_project" "seed" {
+  id              = %[1]q
+  organization_id = %[2]q
+  region          = "%[3]s"
   display_name    = "Query"
 }
 
-resource %[4]q "seed" {
+resource "k0rdent_kubernetes_cluster" "seed" {
   id           = "acc-query-cluster"
-  cluster_type = %[5]q
+  cluster_type = %[4]q
   display_name = "Query cluster"
   node_pool = {
-    "`+accWorkerPool+`" = { node_count = 1 }
+    "%[5]s" = { node_count = 1 }
   }
-  depends_on = [%[1]s.seed]
+  depends_on = [k0rdent_project.seed]
 }
 
-resource %[6]q "seed" {
+resource "k0rdent_instance_group" "seed" {
   id           = "acc-query-hosts"
-  cluster_type = %[5]q
+  cluster_type = %[4]q
   display_name = "Query hosts"
   node_pool = {
-    "`+accWorkerPool+`" = { size = 1 }
+    "%[5]s" = { size = 1 }
   }
-  depends_on = [%[1]s.seed]
+  depends_on = [k0rdent_project.seed]
 }
 
-resource %[7]q "seed" {
+resource "k0rdent_network" "seed" {
   id           = "acc-query-fabric"
   display_name = "Query fabric"
   evpn = {
@@ -80,17 +80,17 @@ resource %[7]q "seed" {
     vlan_id      = "4001"
     mtu          = 9000
   }
-  depends_on = [%[1]s.seed]
+  depends_on = [k0rdent_project.seed]
 }
 
-resource %[8]q "seed" {
+resource "k0rdent_subnet" "seed" {
   id            = "acc-query-pods"
-  network       = %[7]s.seed.id
-  address_pool  = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
+  network       = k0rdent_network.seed.id
+  address_pool  = "/v1/regions/%[3]s/networking/address-pools/%[6]s"
   prefix_length = 24
 }
 
-resource %[9]q "seed" {
+resource "k0rdent_security_group" "seed" {
   id           = "acc-query-filter"
   display_name = "Query filter"
 
@@ -103,24 +103,24 @@ resource %[9]q "seed" {
 
     destination_port_range = "22"
   }
-  depends_on = [%[1]s.seed]
+  depends_on = [k0rdent_project.seed]
 }
 
-resource %[10]q "seed" {
+resource "k0rdent_vpc_peering" "seed" {
   id           = "acc-query-peer"
   vpc          = "vpc-acc-query-cluster"
-  remote_vpc   = "/v1/regions/`+accRegion+`/projects/other/networking/vpcs/vpc-inference"
+  remote_vpc   = "/v1/regions/%[3]s/projects/other/networking/vpcs/vpc-inference"
   display_name = "Query peering"
-  depends_on   = [%[4]s.seed]
+  depends_on   = [k0rdent_kubernetes_cluster.seed]
 }
 
-resource %[11]q "seed" {
+resource "k0rdent_vpc_security_groups" "seed" {
   vpc             = "vpc-acc-query-cluster"
-  security_groups = [%[9]s.seed.id]
-  depends_on      = [%[4]s.seed]
+  security_groups = [k0rdent_security_group.seed.id]
+  depends_on      = [k0rdent_kubernetes_cluster.seed]
 }
 
-resource %[12]q "seed" {
+resource "k0rdent_file_store" "seed" {
   id           = "acc-query-datasets"
   display_name = "Query datasets"
   share_type   = "general"
@@ -128,24 +128,23 @@ resource %[12]q "seed" {
   consumers = {
     "10.0.0.31" = { mount_path = "/mnt/datasets" }
   }
-  depends_on = [%[1]s.seed]
+  depends_on = [k0rdent_project.seed]
 }
 
 # A new subscription needs a signing secret. It's write-only, so the platform
 # never answers it back and the generated configuration can't carry it: the
 # adoption below plans against a block with no secret at all.
-resource %[13]q "seed" {
-  url               = %[14]q
+resource "k0rdent_webhook_subscription" "seed" {
+  url               = %[7]q
   event_types       = ["io.k0rdent.cluster.ready.v1"]
   secret_wo         = sha256("acc-query")
   secret_wo_version = 1
 }
 
 output "webhook" {
-  value = %[13]s.seed.id
+  value = k0rdent_webhook_subscription.seed.id
 }
-`, projectType, queryProject, accOrg, clusterType, clusterTypeRef, instanceGroupType, networkType, subnetType,
-		securityGroupType, peeringType, vpcBindingType, fileStoreType, webhookType, webhookURL)
+`, queryProject, accOrg, accRegion, clusterTypeRef, accWorkerPool, accAddressPool, webhookURL)
 }
 
 // queryBlocks is one list block per managed resource, each narrowed to this
@@ -247,9 +246,9 @@ func terraformForQuery(t *testing.T) string {
 	return tf
 }
 
-// TestAccQueryGeneratesConfigThatPlansClean is the import guide's bulk
+// TestAccQuery_GeneratesConfigThatPlansClean is the import guide's bulk
 // adoption, for every managed resource.
-func TestAccQueryGeneratesConfigThatPlansClean(t *testing.T) { //nolint:paralleltest // it lists every project, which tests beside it make and delete
+func TestAccQuery_GeneratesConfigThatPlansClean(t *testing.T) { //nolint:paralleltest // it lists every project, which tests beside it make and delete
 	if os.Getenv("TF_ACC") == "" {
 		skipTest(t, "TF_ACC is not set")
 	}
@@ -438,7 +437,7 @@ func identityOf(b *hclsyntax.Block) (map[string]string, error) {
 	return out, nil
 }
 
-// adoptedBlocks is the filter TestAccQueryGeneratesConfigThatPlansClean
+// adoptedBlocks is the filter TestAccQuery_GeneratesConfigThatPlansClean
 // trusts, so it's checked here without a fake: an import block and its
 // resource are kept or dropped together, and the count is by type.
 func TestAdoptedBlocksKeepsAnImportWithItsResource(t *testing.T) {

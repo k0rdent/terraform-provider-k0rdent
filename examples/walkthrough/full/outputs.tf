@@ -2,6 +2,7 @@
 # value is null when its build switch is off.
 
 output "project" {
+  description = "Project and organization IDs, and whether this run created the project."
   value = {
     id           = local.project
     organization = local.organization
@@ -10,6 +11,7 @@ output "project" {
 }
 
 output "cluster" {
+  description = "Cluster identity, Kubernetes version and reported state."
   value = var.build.cluster ? {
     id                 = k0rdent_kubernetes_cluster.this[0].id
     state              = k0rdent_kubernetes_cluster.this[0].state
@@ -31,6 +33,7 @@ output "cluster" {
 }
 
 output "cluster_type" {
+  description = "Selected cluster type version and the versions available for upgrade."
   value = {
     id     = var.cluster_type
     in_use = var.cluster_type_version != "" ? "version ${var.cluster_type_version}, pinned" : "version ${data.k0rdent_cluster_type.chosen.version}, the current one"
@@ -46,6 +49,7 @@ output "cluster_type" {
 # The security group filters node interfaces, not the API address. Test it on
 # a node's SSH port: one nc command per host address.
 output "kubernetes_api" {
+  description = "Kubernetes API address and instructions for checking node filtering."
   value = var.build.cluster ? {
     endpoint = coalesce(data.k0rdent_kubernetes_cluster.this[0].api_endpoint, "not reported yet")
     filtered = "No. The security group doesn't filter the Kubernetes API address."
@@ -65,6 +69,7 @@ output "kubernetes_api" {
 }
 
 output "ssh" {
+  description = "Instructions for connecting to the nodes with SSH."
   value = {
     cluster = var.build.cluster ? "Apply nodes/ with prefix ${var.prefix}, region ${var.region} and project ${local.project}. It lists ${k0rdent_kubernetes_cluster.this[0].id}'s nodes with an ssh command for each, as ${join(" or ", keys(var.ssh_users))}." : "No cluster. build.cluster is off"
     hosts = var.build.instance_group ? flatten([
@@ -78,6 +83,7 @@ output "ssh" {
 }
 
 output "network" {
+  description = "Network identity and the address ranges assigned to its subnets."
   value = var.build.network ? {
     network = "${k0rdent_network.this[0].id}: ${k0rdent_network.this[0].type}, VLAN ${k0rdent_network.this[0].evpn.vlan_id_resolved}, ${k0rdent_network.this[0].state}"
     pool    = "${local.pool.id}: ${join(", ", local.pool.prefixes)}, not routable, /${local.pool.min_prefix_length} to /${local.pool.max_prefix_length}"
@@ -89,6 +95,7 @@ output "network" {
 }
 
 output "filtering" {
+  description = "Security-group rules, VPC bindings and the effective group order."
   value = var.build.security_group ? {
     group = k0rdent_security_group.this[0].id
     rules = concat(
@@ -108,6 +115,7 @@ output "filtering" {
 }
 
 output "webhook" {
+  description = "Webhook status, selected events and how to rotate the signing secret."
   value = var.build.webhook ? {
     id             = k0rdent_webhook_subscription.this[0].id
     url            = k0rdent_webhook_subscription.this[0].url
@@ -119,6 +127,7 @@ output "webhook" {
 }
 
 output "instance_group" {
+  description = "Instance group identity and the state and health of its hosts."
   value = var.build.instance_group ? {
     id    = k0rdent_instance_group.this[0].id
     state = k0rdent_instance_group.this[0].state
@@ -128,6 +137,7 @@ output "instance_group" {
 }
 
 output "file_store" {
+  description = "File store capacity, mount target and consumer grant status."
   value = var.build.file_store ? {
     id       = k0rdent_file_store.this[0].id
     state    = k0rdent_file_store.this[0].state
@@ -138,6 +148,7 @@ output "file_store" {
 }
 
 output "vpc_peering" {
+  description = "VPC peering connections and their reported state."
   value = var.build.vpc_peering ? {
     for key, p in k0rdent_vpc_peering.this : p.id => "${key}, ${p.state}"
   } : null
@@ -165,6 +176,7 @@ locals {
 # One line per thing this directory can build: what it made, or the switch
 # that turns it on and what that needs.
 output "scorecard" {
+  description = "Status of the walkthrough's checks and switches."
   value = {
     "project"                       = var.build.own_project ? "made ${local.project}" : "used ${local.project}. build.own_project makes one, with organizations-admin on the organization"
     "quota"                         = !var.quota_checks ? "not read. quota_checks is false" : length(local.over_quota) == 0 ? "within every limit" : "over on ${join(", ", local.over_quota)}"

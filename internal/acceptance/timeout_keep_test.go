@@ -59,7 +59,7 @@ func (c *cliRun) cliInstance(addr string) cliInstance {
 	return cliInstance{}
 }
 
-func TestAccACreateTimeoutCanKeepTheSameCluster(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+func TestAccCluster_CreateTimeoutCanKeepTheSameCluster(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	for _, mode := range []string{"creating", "settled", "default", "imported"} {
 		t.Run(mode, func(t *testing.T) {
 			name := "acc-timeout-" + mode
@@ -127,7 +127,7 @@ func TestAccACreateTimeoutCanKeepTheSameCluster(t *testing.T) { //nolint:paralle
 	}
 }
 
-func TestAccClusterOnCreateTimeoutChangesInPlace(t *testing.T) {
+func TestAccCluster_OnCreateTimeoutChangesInPlace(t *testing.T) {
 	t.Parallel()
 	const name = "acc-timeout-policy-update"
 	path := clusterAPIPath(name)
@@ -147,7 +147,7 @@ func TestAccClusterOnCreateTimeoutChangesInPlace(t *testing.T) {
 	c.must("plan", "-detailed-exitcode")
 }
 
-func TestAccClusterOnCreateTimeoutRefusesAnotherValue(t *testing.T) {
+func TestAccCluster_OnCreateTimeoutRefusesAnotherValue(t *testing.T) {
 	t.Parallel()
 	c := newCLIRun(t)
 	c.write(importedFailed("acc-timeout-invalid", "acceptance", "  on_create_timeout = \"delete\"\n"))

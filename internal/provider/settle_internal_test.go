@@ -236,14 +236,14 @@ func TestEveryKindADestroyReportsNamesItsResource(t *testing.T) {
 		kind, suffix string
 		owner        resource.Resource
 	}{
-		{clusterStates.name, clusterStates.resource, &clusterResource{}},
-		{instanceGroupStates.name, instanceGroupStates.resource, &instanceGroupResource{}},
-		{fileStoreStates.name, fileStoreStates.resource, &fileStoreResource{}},
-		{networkStates.name, networkStates.resource, &networkResource{}},
+		{clusterStates.name, clusterStates.resource, newClusterResource()},
+		{instanceGroupStates.name, instanceGroupStates.resource, newInstanceGroupResource()},
+		{fileStoreStates.name, fileStoreStates.resource, newFileStoreResource()},
+		{networkStates.name, networkStates.resource, newNetworkResource()},
 		{projectStates.name, projectStates.resource, &projectResource{}},
-		{securityGroupStates.name, securityGroupStates.resource, &securityGroupResource{}},
-		{subnetStates.name, subnetStates.resource, &subnetResource{}},
-		{vpcPeeringStates.name, vpcPeeringStates.resource, &vpcPeeringResource{}},
+		{securityGroupStates.name, securityGroupStates.resource, newSecurityGroupResource()},
+		{subnetStates.name, subnetStates.resource, newSubnetResource()},
+		{vpcPeeringStates.name, vpcPeeringStates.resource, vpcPeeringResourceWith(nil)()},
 	} {
 		var md resource.MetadataResponse
 		k.owner.Metadata(context.Background(), resource.MetadataRequest{}, &md)

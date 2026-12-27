@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hashicorp/hcl/v2/hclwrite"
 )
 
 func adoptOnlyConfig() string {
@@ -187,7 +189,7 @@ output "adoptee_count" {
 }
 `, clusterType)
 
-func TestAccKubernetesClusterAdoptOnlyAbsentIsNoop(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+func TestAccCluster_AdoptOnlyAbsentIsNoop(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	const name = "acc-adopt-only-absent"
 	c := adoptWorkspace(t, name, "adopt-absent-token")
 	writeFile(t, filepath.Join(c.dir, "adoptee_count.tf"), adopteeCountOutput)
@@ -199,7 +201,7 @@ func TestAccKubernetesClusterAdoptOnlyAbsentIsNoop(t *testing.T) { //nolint:para
 	creates(0)
 }
 
-func TestAccKubernetesClusterAdoptOnlyMatchAndFlipBack(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+func TestAccCluster_AdoptOnlyMatchAndFlipBack(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	const name, token = "acc-adopt-only-match", "adopt-match-token"
 	c := adoptWorkspace(t, name, token)
 	path := clusterAPIPath(name)
@@ -222,7 +224,7 @@ func TestAccKubernetesClusterAdoptOnlyMatchAndFlipBack(t *testing.T) { //nolint:
 	creates(0)
 }
 
-func TestAccKubernetesClusterAdoptOnlyRefusesWrongProvenance(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+func TestAccCluster_AdoptOnlyRefusesWrongProvenance(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	for _, tc := range []struct {
 		name, candidate, want string
 		posts                 int
@@ -243,12 +245,13 @@ func TestAccKubernetesClusterAdoptOnlyRefusesWrongProvenance(t *testing.T) { //n
 			args := []string{"plan", "-out=refused.tfplan"}
 			switch tc.name {
 			case "no-keep":
-				writeFile(t, filepath.Join(c.dir, "main.tf"), strings.Replace(adoptOnlyConfig(), keepCreate, "", 1))
+				withoutKeep := strings.Replace(adoptOnlyConfig(), keepCreate, "", 1)
+				writeFile(t, filepath.Join(c.dir, "main.tf"), string(hclwrite.Format([]byte(withoutKeep))))
 			case "allow-replace":
 				c.write(importedFailed(name, "acceptance", keepCreate+"  adopt_only = true\n  allow_replace = true\n  create_token = \""+token+"\"\n"))
 				args = []string{"apply", "-auto-approve"}
 			case "normal-missing", "normal-different":
-				c.write(createTokenConfig(name, ""))
+				c.write(createTokenConfig(name, "", createsSlowly, ""))
 				args = []string{"apply", "-auto-approve"}
 			}
 			creates := countRequests(t, http.MethodPost, clusterCollection)
@@ -278,7 +281,7 @@ func replaceSeededCluster(t *testing.T, name, token string) string {
 	return seedCluster(t, clusterCollection, name, "replacement", token, "active")
 }
 
-func TestAccKubernetesClusterAdoptOnlyRefusesChangedAfterPlan(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+func TestAccCluster_AdoptOnlyRefusesChangedAfterPlan(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	for _, change := range []string{"provenance", "replacement"} {
 		t.Run(change, func(t *testing.T) {
 			name, token := "acc-adopt-only-changed-"+change, "token-before-plan"
@@ -318,7 +321,7 @@ func TestAccKubernetesClusterAdoptOnlyRefusesChangedAfterPlan(t *testing.T) { //
 	}
 }
 
-func TestAccAdoptOnlyKeepsAnEarlierPinOutOfTheDeleteFlow(t *testing.T) {
+func TestAccCluster_AdoptOnlyKeepsAnEarlierPinOutOfTheDeleteFlow(t *testing.T) {
 	t.Parallel()
 	const name = "acc-adopt-only-earlier-pin"
 	c := adoptWorkspace(t, name, "adopt-earlier-pin-token")
@@ -350,7 +353,7 @@ func TestAccAdoptOnlyKeepsAnEarlierPinOutOfTheDeleteFlow(t *testing.T) {
 	awaitFakeGone(t, path)
 }
 
-func TestAccAdoptOnlyRecordsACreatingClusterBeforeDestroy(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+func TestAccCluster_AdoptOnlyRecordsACreatingClusterBeforeDestroy(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	const name = "acc-adopt-only-still-creating"
 	path := clusterAPIPath(name)
 	c := newCLIRun(t)

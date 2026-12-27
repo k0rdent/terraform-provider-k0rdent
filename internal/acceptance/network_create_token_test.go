@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestAccNetworkCreatePermissionGuidance(t *testing.T) { //nolint:paralleltest // Counts writes to the shared fake.
+func TestAccNetwork_CreatePermissionGuidance(t *testing.T) { //nolint:paralleltest // Counts writes to the shared fake.
 	fakeOnly(t, "refuses one network create before it reaches the fake")
 	c := newCLIRun(t)
 	const name = "acc-network-permission"
@@ -33,7 +33,7 @@ func TestAccNetworkCreatePermissionGuidance(t *testing.T) { //nolint:paralleltes
 	creates(0)
 }
 
-func TestAccNetworkCreateResumesOnlyWithItsToken(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+func TestAccNetwork_CreateResumesOnlyWithItsToken(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	fakeOnly(t, "seeds a network to represent an accepted create that never returned state")
 	c := newCLIRun(t)
 	const name = "acc-network-create-token"
@@ -56,7 +56,7 @@ func TestAccNetworkCreateResumesOnlyWithItsToken(t *testing.T) { //nolint:parall
 	config := strings.Replace(evpnConfig(name, "acceptance"), `  display_name`, `  create_token = var.create_token
   display_name`, 1) + `
 variable "create_token" {
-  type = string
+  type      = string
   ephemeral = true
 }
 `

@@ -121,7 +121,7 @@ func perpetualDiffCases() []perpetualDiffCase {
 	}
 }
 
-// TestAccPerpetualDiff is the perpetual-diff check: for every managed
+// TestAccPlan_PerpetualDiff is the perpetual-diff check: for every managed
 // resource, apply, then plan with no change and expect nothing, then refresh
 // and plan again and still expect nothing, while the fake varies every
 // platform-computed value the live API varies between reads.
@@ -133,7 +133,7 @@ func perpetualDiffCases() []perpetualDiffCase {
 // object here carries the churn marker, the first step proves the fake really
 // did answer two different bodies, and the refresh and plan are repeated so
 // the varied fields go through every shape they take.
-func TestAccPerpetualDiff(t *testing.T) {
+func TestAccPlan_PerpetualDiff(t *testing.T) {
 	t.Parallel()
 	for _, c := range perpetualDiffCases() {
 		t.Run(c.kind, func(t *testing.T) {

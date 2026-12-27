@@ -7,6 +7,15 @@ on:
         description: Existing protected provider tag to build
         required: true
         type: string
+      proof_commit:
+        description: Signed receipt commit whose only parent is the tag commit
+        required: true
+        type: string
+      accept_tier_3_hardware_wait:
+        description: Use passing kind proof for recorded Tier 3 hardware or platform failures
+        required: false
+        default: false
+        type: boolean
       allow_major:
         description: >-
           Clear the major-version gate. Only tick this once the questions the
@@ -21,7 +30,7 @@ permissions:
 
 jobs:
   validate-release-tag:
-    name: Validate release tag
+    name: "health: Validate release tag"
     runs-on: ubuntu-latest
     # Read-only. pull-requests: read lets the release-branch check ask which
     # pull request merged each commit.
@@ -75,9 +84,18 @@ jobs:
           set -euo pipefail
           git worktree add --detach "$RUNNER_TEMP/tagged" "$TAG_COMMIT"
           go run ./internal/tools/realapi verify-release "$RUNNER_TEMP/tagged"
+      # The checkout already fetched the branch holding the receipt commit.
+      # Read its two receipts and the tagged CLI matrix as blobs.
+      - name: Check signed kind and hardware receipts for the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_COMMIT: ${{ steps.validate.outputs.tag_commit }}
+          PROOF_COMMIT: ${{ inputs.proof_commit }}
+          ACCEPT_TIER_3_HARDWARE_WAIT: ${{ inputs.accept_tier_3_hardware_wait && '1' || '0' }}
+        run: go run ./internal/tools/release proof-commit "$TAG_COMMIT" "$PROOF_COMMIT"
 
   build-signed-artifacts:
-    name: Build signed provider artifacts
+    name: "health: Build signed provider artifacts"
     needs: validate-release-tag
     runs-on: ubuntu-latest
     # Environment secrets are unavailable until the secret-free validation job

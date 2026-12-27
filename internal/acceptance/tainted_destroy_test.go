@@ -36,7 +36,7 @@ const (
 //
 // A cluster is told apart from one made outside Terraform by its create
 // token. An instance group carries none, so it passes on its state alone.
-func TestAccADestroyRunsPastATaintedCreateInEveryState(t *testing.T) {
+func TestAccCluster_DestroyRunsPastATaintedCreateInEveryState(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -137,7 +137,7 @@ func TestAccADestroyRunsPastATaintedCreateInEveryState(t *testing.T) {
 // A cluster in someone else's hands, made with no create token, is still
 // refused at plan in every state, and so is the destroy that would replace
 // nothing: the configuration doesn't hold it, so nothing is destroyed.
-func TestAccAPlanToCreateOverAClusterMadeElsewhereIsRefused(t *testing.T) {
+func TestAccCluster_PlanToCreateOverAClusterMadeElsewhereIsRefused(t *testing.T) {
 	fakeOnly(t, "it makes a cluster out of band at a version only the fake seeds")
 	t.Parallel()
 	if runtime.GOOS == "windows" {

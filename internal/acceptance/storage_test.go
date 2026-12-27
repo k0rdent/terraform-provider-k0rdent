@@ -55,7 +55,7 @@ const twoConsumers = `{
 //
 // The rest is the ordinary lifecycle, plus an expand, because capacity is the
 // one mutable field with a rule attached.
-func TestAccFileStore(t *testing.T) {
+func TestAccStorage_FileStore(t *testing.T) {
 	t.Parallel()
 	const name = "acc-datasets"
 
@@ -66,29 +66,29 @@ func TestAccFileStore(t *testing.T) {
 			{
 				Config: fileStoreConfig(name, "acceptance", 1024, twoConsumers),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(fileStoreAddr, "id", name),
-					resource.TestCheckResourceAttr(fileStoreAddr, "state", "active"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "share_type", "general"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "capacity_gib", "1024"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "region", accRegion),
-					resource.TestCheckResourceAttr(fileStoreAddr, "project", accProject),
-					resource.TestCheckResourceAttr(fileStoreAddr, "consumers.%", "2"),
+					recordTestCheckResourceAttr(fileStoreAddr, "id", name),
+					recordTestCheckResourceAttr(fileStoreAddr, "state", "active"),
+					recordTestCheckResourceAttr(fileStoreAddr, "share_type", "general"),
+					recordTestCheckResourceAttr(fileStoreAddr, "capacity_gib", "1024"),
+					recordTestCheckResourceAttr(fileStoreAddr, "region", accRegion),
+					recordTestCheckResourceAttr(fileStoreAddr, "project", accProject),
+					recordTestCheckResourceAttr(fileStoreAddr, "consumers.%", "2"),
 					// The defaults have to land in state, or the next plan
 					// proposes setting them.
-					resource.TestCheckResourceAttr(fileStoreAddr, "consumers.10.0.0.31.type", "ipAddress"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "consumers.10.0.0.31.access_level", "rw"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "consumers.10.0.0.31.mount_path", "/mnt/datasets"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "consumers.10.0.0.32.type", "ipAddress"),
+					recordTestCheckResourceAttr(fileStoreAddr, "consumers.10.0.0.31.type", "ipAddress"),
+					recordTestCheckResourceAttr(fileStoreAddr, "consumers.10.0.0.31.access_level", "rw"),
+					recordTestCheckResourceAttr(fileStoreAddr, "consumers.10.0.0.31.mount_path", "/mnt/datasets"),
+					recordTestCheckResourceAttr(fileStoreAddr, "consumers.10.0.0.32.type", "ipAddress"),
 					// `active` means the grant is enforced on the backing
 					// storage, not merely recorded. That is the difference
 					// between a host that can mount and one that cannot.
-					resource.TestCheckResourceAttr(fileStoreAddr, "consumer_status.%", "2"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "consumer_status.10.0.0.31.state", "active"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "consumer_status.10.0.0.31.resolved_addresses.#", "1"),
-					resource.TestCheckResourceAttrSet(fileStoreAddr, "etag"),
+					recordTestCheckResourceAttr(fileStoreAddr, "consumer_status.%", "2"),
+					recordTestCheckResourceAttr(fileStoreAddr, "consumer_status.10.0.0.31.state", "active"),
+					recordTestCheckResourceAttr(fileStoreAddr, "consumer_status.10.0.0.31.resolved_addresses.#", "1"),
+					recordTestCheckResourceAttrSet(fileStoreAddr, "etag"),
 					// A tenant-facing location and an operator-only one, in no
 					// declared order, so the assertion picks by the flag.
-					resource.TestCheckResourceAttr(fileStoreAddr, "export_locations.#", "2"),
+					recordTestCheckResourceAttr(fileStoreAddr, "export_locations.#", "2"),
 					resource.TestCheckTypeSetElemNestedAttrs(fileStoreAddr, "export_locations.*", map[string]string{
 						"preferred": "true",
 						"protocol":  "nfs",
@@ -109,10 +109,10 @@ func TestAccFileStore(t *testing.T) {
 				// list is desired state rather than a patch.
 				Config: fileStoreConfig(name, "renamed", 2048, oneConsumer),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(fileStoreAddr, "display_name", "renamed"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "capacity_gib", "2048"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "consumers.%", "1"),
-					resource.TestCheckResourceAttrSet(fileStoreAddr, "consumers.10.0.0.31.type"),
+					recordTestCheckResourceAttr(fileStoreAddr, "display_name", "renamed"),
+					recordTestCheckResourceAttr(fileStoreAddr, "capacity_gib", "2048"),
+					recordTestCheckResourceAttr(fileStoreAddr, "consumers.%", "1"),
+					recordTestCheckResourceAttrSet(fileStoreAddr, "consumers.10.0.0.31.type"),
 				),
 			},
 			{
@@ -143,7 +143,7 @@ func TestAccFileStore(t *testing.T) {
 
 // A shrink is refused before the apply, and deliberately not by replacing the
 // store: replacing it would destroy the data it holds.
-func TestAccFileStoreShrinkIsRefusedAtPlanTime(t *testing.T) {
+func TestAccStorage_FileStoreShrinkIsRefusedAtPlanTime(t *testing.T) {
 	t.Parallel()
 	const name = "acc-shrink"
 
@@ -166,7 +166,7 @@ func TestAccFileStoreShrinkIsRefusedAtPlanTime(t *testing.T) {
 // The class is fixed for the life of the store, so a change is a replacement
 // rather than an update. Unlike a shrink, asking for a different class is
 // asking for a different store.
-func TestAccFileStoreShareTypeReplaces(t *testing.T) {
+func TestAccStorage_FileStoreShareTypeReplaces(t *testing.T) {
 	t.Parallel()
 	const name = "acc-class"
 
@@ -187,10 +187,10 @@ resource %q "test" {
 			{
 				Config: config("general", 512),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(fileStoreAddr, "share_type", "general"),
+					recordTestCheckResourceAttr(fileStoreAddr, "share_type", "general"),
 					// A store nobody can mount is the intended default, and it
 					// is also the shape whose destroy needs no detach.
-					resource.TestCheckResourceAttr(fileStoreAddr, "consumer_status.%", "0"),
+					recordTestCheckResourceAttr(fileStoreAddr, "consumer_status.%", "0"),
 				),
 			},
 			{
@@ -201,9 +201,9 @@ resource %q "test" {
 			},
 			{
 				// A new store, so a smaller capacity is not a shrink.
-				Config:           permitReplace(config("high-speed", 256), fileStoreType),
+				Config:           permitReplace(t, config("high-speed", 256), fileStoreType),
 				ConfigPlanChecks: expect(fileStoreAddr, plancheck.ResourceActionReplace),
-				Check:            resource.TestCheckResourceAttr(fileStoreAddr, "share_type", "high-speed"),
+				Check:            recordTestCheckResourceAttr(fileStoreAddr, "share_type", "high-speed"),
 			},
 		},
 	})
@@ -211,7 +211,7 @@ resource %q "test" {
 
 // Every one of these is a 422 if it reaches the platform, which means a
 // rejection partway through an approved apply. None of them makes a request.
-func TestAccFileStoreConfigIsValidatedBeforeAnyRequest(t *testing.T) {
+func TestAccStorage_FileStoreConfigIsValidatedBeforeAnyRequest(t *testing.T) {
 	t.Parallel()
 	store := func(consumers string) string {
 		return fmt.Sprintf(`
@@ -219,7 +219,7 @@ resource %q "test" {
   id           = "acc-validate"
   share_type   = "general"
   capacity_gib = 512
-  consumers    = %s
+  consumers = %s
 }
 `, fileStoreType, consumers)
 	}
@@ -317,7 +317,7 @@ resource %q "test" {
 // The catalog is what makes a class id discoverable. Without it a configuration
 // either hard-codes one, which is a 422 in the region that does not have it, or
 // is handed one out of band.
-func TestAccShareTypes(t *testing.T) {
+func TestAccStorage_ShareTypeShareTypes(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "all" {}
@@ -332,15 +332,15 @@ data %q "one" {
 		Steps: []resource.TestStep{{
 			Config: config,
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(shareTypesAddr, "region", accRegion),
-				resource.TestCheckResourceAttrSet(shareTypesAddr, "share_types.0.id"),
+				recordTestCheckResourceAttr(shareTypesAddr, "region", accRegion),
+				recordTestCheckResourceAttrSet(shareTypesAddr, "share_types.0.id"),
 				resource.TestCheckTypeSetElemAttr(shareTypesAddr, "ids.*", "general"),
 				resource.TestCheckTypeSetElemAttr(shareTypesAddr, "ids.*", "high-speed"),
-				resource.TestCheckResourceAttr(shareTypeAddr, "id", "general"),
+				recordTestCheckResourceAttr(shareTypeAddr, "id", "general"),
 				// The capability map is the reason to read the catalog rather
 				// than hard-code an id, so an empty one would make the data
 				// source pointless even while it passed.
-				resource.TestCheckResourceAttrSet(shareTypeAddr, "capabilities.protocol"),
+				recordTestCheckResourceAttrSet(shareTypeAddr, "capabilities.protocol"),
 			),
 		}},
 	})
@@ -348,7 +348,7 @@ data %q "one" {
 
 // A class that does not exist is an error, not an empty result: the store about
 // to be planned against it has nowhere to provision from.
-func TestAccShareTypeNotFound(t *testing.T) {
+func TestAccStorage_ShareTypeNotFound(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "one" {
@@ -396,7 +396,7 @@ func checkStoreHasNoConsumers(name string) resource.TestCheckFunc {
 }
 
 // Detaching every consumer through configuration empties the list upstream.
-func TestAccFileStoreConsumersDetach(t *testing.T) {
+func TestAccStorage_FileStoreConsumersDetach(t *testing.T) {
 	t.Parallel()
 	const name = "acc-detach"
 
@@ -406,12 +406,12 @@ func TestAccFileStoreConsumersDetach(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: fileStoreConfig(name, "acceptance", 512, twoConsumers),
-				Check:  resource.TestCheckResourceAttr(fileStoreAddr, "consumers.%", "2"),
+				Check:  recordTestCheckResourceAttr(fileStoreAddr, "consumers.%", "2"),
 			},
 			{
 				Config: fileStoreConfig(name, "acceptance", 512, "{}"),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(fileStoreAddr, "consumers.%", "0"),
+					recordTestCheckResourceAttr(fileStoreAddr, "consumers.%", "0"),
 					checkStoreHasNoConsumers(name),
 				),
 			},
@@ -422,7 +422,7 @@ func TestAccFileStoreConsumersDetach(t *testing.T) {
 // The platform refuses the detach before a delete, like any update, while a
 // capacity change is still settling its quota accounting, and says to retry
 // shortly. The destroy sends it again rather than failing.
-func TestAccFileStoreDestroyRetriesASettlingDetach(t *testing.T) {
+func TestAccStorage_FileStoreDestroyRetriesASettlingDetach(t *testing.T) {
 	t.Parallel()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
@@ -438,7 +438,7 @@ func TestAccFileStoreDestroyRetriesASettlingDetach(t *testing.T) {
 
 // A store that settles `failed` fails the apply and names the reason, rather
 // than polling until the timeout and reporting a wait that expired.
-func TestAccFileStoreFailedIsReportedNotWaitedOut(t *testing.T) {
+func TestAccStorage_FileStoreFailedIsReportedNotWaitedOut(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 resource %q "test" {
@@ -462,7 +462,7 @@ resource %q "test" {
 // value it was. Waiting it out against a draft API turns a clear answer into a
 // slow one, and guessing which known state it resembles puts an invented value
 // in state.
-func TestAccFileStoreUnrecognisedStateNamesTheValue(t *testing.T) {
+func TestAccStorage_FileStoreUnrecognisedStateNamesTheValue(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 resource %q "test" {
@@ -508,7 +508,7 @@ resource %q "test" {
 
 // A group that grows is repaired by the platform on its own, so the plan stays
 // clean while the grant catches up to the new members.
-func TestAccFileStoreRepairedGroupPlansNothing(t *testing.T) {
+func TestAccStorage_FileStoreRepairedGroupPlansNothing(t *testing.T) {
 	t.Parallel()
 	const group = "acc-trainers-repaired"
 	status := "consumer_status." + group + "."
@@ -522,7 +522,7 @@ func TestAccFileStoreRepairedGroupPlansNothing(t *testing.T) {
 			{
 				Config: groupStoreConfig("acc-repaired", group, 3),
 				// Three workers and the control-plane host the platform adds.
-				Check: resource.TestCheckResourceAttr(fileStoreAddr, status+"resolved_addresses.#", "4"),
+				Check: recordTestCheckResourceAttr(fileStoreAddr, status+"resolved_addresses.#", "4"),
 			},
 		},
 	})
@@ -533,7 +533,7 @@ func TestAccFileStoreRepairedGroupPlansNothing(t *testing.T) {
 // that scaled it succeeds, the next plan proposes sending the entry again,
 // which is the only way to reach the new members, and the plan after that is
 // clean. A green plan here would leave them unable to mount.
-func TestAccFileStoreDriftedGroupIsResolvedAgain(t *testing.T) {
+func TestAccStorage_FileStoreDriftedGroupIsResolvedAgain(t *testing.T) {
 	t.Parallel()
 	const group = "acc-trainers-fake-drifts"
 	status := "consumer_status." + group + "."
@@ -545,7 +545,7 @@ func TestAccFileStoreDriftedGroupIsResolvedAgain(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: groupStoreConfig("acc-drifted", group, 2),
-				Check:  resource.TestCheckResourceAttr(fileStoreAddr, status+"state", "active"),
+				Check:  recordTestCheckResourceAttr(fileStoreAddr, status+"state", "active"),
 			},
 			{
 				// The store reads drift only after the group has grown, so
@@ -556,9 +556,9 @@ func TestAccFileStoreDriftedGroupIsResolvedAgain(t *testing.T) {
 			{
 				Config: grown,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(fileStoreAddr, status+"state", "active"),
+					recordTestCheckResourceAttr(fileStoreAddr, status+"state", "active"),
 					// Three workers and the control-plane host the platform adds.
-					resource.TestCheckResourceAttr(fileStoreAddr, status+"resolved_addresses.#", "4"),
+					recordTestCheckResourceAttr(fileStoreAddr, status+"resolved_addresses.#", "4"),
 				),
 			},
 			{Config: grown, PlanOnly: true},
@@ -570,7 +570,7 @@ func TestAccFileStoreDriftedGroupIsResolvedAgain(t *testing.T) {
 // the drift never clears and sending the entry again is refused. The apply has
 // to land the rest of the change and stop proposing the re-send, or every
 // later apply to the store fails.
-func TestAccFileStoreUnresolvableDriftDoesNotBlockTheStore(t *testing.T) {
+func TestAccStorage_FileStoreUnresolvableDriftDoesNotBlockTheStore(t *testing.T) {
 	t.Parallel()
 	const group = "acc-trainers-fake-unknown-host"
 	grown := groupStoreConfig("acc-unknown-host", group, 3)
@@ -585,7 +585,7 @@ func TestAccFileStoreUnresolvableDriftDoesNotBlockTheStore(t *testing.T) {
 			{Config: grown, PlanOnly: true},
 			{
 				Config: strings.Replace(grown, "capacity_gib = 512", "capacity_gib = 1024", 1),
-				Check:  resource.TestCheckResourceAttr(fileStoreAddr, "capacity_gib", "1024"),
+				Check:  recordTestCheckResourceAttr(fileStoreAddr, "capacity_gib", "1024"),
 			},
 		},
 	})
@@ -597,7 +597,7 @@ func TestAccFileStoreUnresolvableDriftDoesNotBlockTheStore(t *testing.T) {
 // anything instead. The plan only warns, since the platform's report causes
 // it, not the configuration. A replacement the configuration causes is still
 // refused at plan, since its delete would come first.
-func TestAccFileStoreUngrantableGroupFailsTheApply(t *testing.T) {
+func TestAccStorage_FileStoreUngrantableGroupFailsTheApply(t *testing.T) {
 	t.Parallel()
 	const group = "acc-trainers-fake-ungrantable"
 
@@ -617,8 +617,8 @@ func TestAccFileStoreUngrantableGroupFailsTheApply(t *testing.T) {
 			},
 			{
 				// A replacement the configuration causes is refused at plan.
-				Config: strings.Replace(groupStoreConfig("acc-ungrantable", group, 2), `share_type   = "general"`,
-					"share_type    = \"high-speed\"\n  allow_replace = true", 1),
+				Config: permitReplace(t, strings.Replace(groupStoreConfig("acc-ungrantable", group, 2), `share_type   = "general"`,
+					`share_type   = "high-speed"`, 1), fileStoreType),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`can no longer be granted`),
 			},
@@ -632,7 +632,7 @@ func TestAccFileStoreUngrantableGroupFailsTheApply(t *testing.T) {
 
 // An ungrantable group doesn't stop `terraform destroy`, which runs a normal
 // plan first.
-func TestAccFileStoreUngrantableGroupDoesNotStopADestroy(t *testing.T) {
+func TestAccStorage_FileStoreUngrantableGroupDoesNotStopADestroy(t *testing.T) {
 	t.Parallel()
 	config := groupStoreConfig("acc-ungrantable-destroy", "acc-destroy-fake-ungrantable", 2)
 
@@ -648,7 +648,7 @@ func TestAccFileStoreUngrantableGroupDoesNotStopADestroy(t *testing.T) {
 
 // A day-2 change can fail while the store stays `active`, and the contract
 // says to treat a reason on the store as terminal. The apply has to fail.
-func TestAccFileStoreFailedExpansionFailsTheApply(t *testing.T) {
+func TestAccStorage_FileStoreFailedExpansionFailsTheApply(t *testing.T) {
 	t.Parallel()
 	const name = "acc-expansion-fails"
 
@@ -670,7 +670,7 @@ func TestAccFileStoreFailedExpansionFailsTheApply(t *testing.T) {
 // A 422 on an update that also re-sends a drifted group is not necessarily
 // about the group. Reading every 422 as the re-send's refusal reported a false
 // warning and stopped proposing a re-send the platform never refused.
-func TestAccFileStoreAnUnrelatedRefusalDoesNotSuppressDrift(t *testing.T) {
+func TestAccStorage_FileStoreAnUnrelatedRefusalDoesNotSuppressDrift(t *testing.T) {
 	t.Parallel()
 	const group = "acc-ceiling-fake-drifts"
 	config := func(size, capacity int) string {

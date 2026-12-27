@@ -40,9 +40,9 @@ func sendFake(t *testing.T, method, path, body string) (int, []byte) {
 
 // fake-api-v1.4 makes the fake refuse a group's scale as API v1.4 does, with
 // the reason at the top level as well as on details[]. Without it the reason
-// is on details[] only, as in v1.3. TestAccInstanceGroupScaleWaitsOutTransientRefusals
+// is on details[] only, as in v1.3. TestAccInstanceGroup_ScaleWaitsOutTransientRefusals
 // relies on that difference.
-func TestAccTheFakesV14MarkerChangesTheRefusalsShape(t *testing.T) {
+func TestAccInstanceGroup_TheFakesV14MarkerChangesTheRefusalsShape(t *testing.T) {
 	fakeOnly(t, "it checks the refusal shape a fake marker switches")
 	if os.Getenv(resource.EnvTfAcc) == "" {
 		skipTest(t, resource.EnvTfAcc+" isn't set, so there's no fake to ask")

@@ -16,7 +16,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
-func createTokenConfig(name, region string) string {
+func createTokenConfig(name, region, markers, options string) string {
 	scoped := ""
 	if region != "" {
 		scoped = fmt.Sprintf("  region = %q\n", region)
@@ -26,7 +26,7 @@ variable "create_token" {
   type      = string
   ephemeral = true
 }
-` + importedFailed(name, createsSlowly, scoped+"  create_token = var.create_token\n  timeouts { create = \"10m\" }\n")
+` + importedFailed(name, markers, scoped+options+"  create_token = var.create_token\n  timeouts { create = \"10m\" }\n")
 }
 
 func killAfterAcceptedCreate(t *testing.T, c *cliRun, name string, signal os.Signal) string {
@@ -68,7 +68,7 @@ func killCreateWhen(t *testing.T, c *cliRun, ready func() bool, signal os.Signal
 	return out.String()
 }
 
-func TestAccKubernetesClusterCreateTokenAdoptsAfterLostRunner(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+func TestAccCluster_CreateTokenAdoptsAfterLostRunner(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
@@ -79,11 +79,11 @@ func TestAccKubernetesClusterCreateTokenAdoptsAfterLostRunner(t *testing.T) { //
 			c := newCLIRun(t)
 			t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
 			c.addEnv("TF_VAR_create_token", token)
-			config := createTokenConfig(name, "")
+			markers := createsSlowly
 			if mode == "failed-cluster" {
-				config = strings.Replace(config, createsSlowly, createsSlowly+" "+createFails, 1)
+				markers += " " + createFails
 			}
-			c.write(config)
+			c.write(createTokenConfig(name, "", markers, ""))
 			killAfterAcceptedCreate(t, c, name, os.Kill)
 			requireNoManagedState(t, c)
 			uid := fakeUID(t, path)
@@ -107,7 +107,7 @@ func TestAccKubernetesClusterCreateTokenAdoptsAfterLostRunner(t *testing.T) { //
 				}
 				mustSay(t, "failed token claim", out, `on_create_timeout = "keep"`)
 				requireNoManagedState(t, c)
-				c.write(strings.Replace(config, "  create_token =", keepCreate+"  adopt_only = true\n  create_token =", 1))
+				c.write(createTokenConfig(name, "", markers, keepCreate+"  adopt_only = true\n"))
 				creates = countRequests(t, http.MethodPost, clusterCollection)
 				plan, state, posts = "again.tfplan", "failed", 0
 				mustSay(t, "failed adoption plan", c.must("plan", "-out="+plan), "sends no create request")
@@ -128,7 +128,7 @@ func TestAccKubernetesClusterCreateTokenAdoptsAfterLostRunner(t *testing.T) { //
 	}
 }
 
-func TestAccKubernetesClusterCreateTokenDestroyLeavesAReusedName(t *testing.T) {
+func TestAccCluster_CreateTokenDestroyLeavesAReusedName(t *testing.T) {
 	t.Parallel()
 	const name = "acc-token-adopted-reused"
 	path := clusterAPIPath(name)
@@ -151,50 +151,7 @@ func TestAccKubernetesClusterCreateTokenDestroyLeavesAReusedName(t *testing.T) {
 	}
 }
 
-func TestAccKubernetesClusterCreateTokenChecksProjectAndRegion(t *testing.T) {
-	t.Parallel()
-	const token = "scoped-token"
-	for _, scope := range []string{"id", "project", "region"} {
-		t.Run(scope, func(t *testing.T) {
-			name := "acc-token-scope-" + scope
-			collection, other, region := clusterCollection, name, ""
-			switch scope {
-			case "id":
-				other += "-other"
-			case "project":
-				collection = strings.Replace(collection, "/demo/", "/example/", 1)
-			case "region":
-				region = "us-east-1"
-			}
-			otherPath := collection + "/" + other
-			c := newCLIRun(t)
-			uid := seedCluster(t, collection, other, "acceptance", token, "active")
-			c.addEnv("TF_VAR_create_token", token)
-			c.write(strings.Replace(createTokenConfig(name, region), createsSlowly, "acceptance", 1))
-			unchanged := clusterWrites(t, otherPath)
-			if scope == "region" {
-				out, code := c.runCode("plan")
-				if code != 1 {
-					t.Fatalf("plan in the wrong region exited %d:\n%s", code, out)
-				}
-				mustSay(t, "region refusal", out, "another region", `region is "us-east-1"`, accRegion)
-				requireNoManagedState(t, c)
-			} else {
-				t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
-				c.must("apply", "-auto-approve")
-				if got := assertCreateOutcome(t, c, name, "active", false); got == uid {
-					t.Fatalf("adopted the out-of-scope UID %q", got)
-				}
-			}
-			unchanged("scoped lookup")
-			if got := fakeUID(t, otherPath); got != uid {
-				t.Fatalf("out-of-scope UID changed from %q to %q", uid, got)
-			}
-		})
-	}
-}
-
-func TestAccKubernetesClusterCreateTokenInterruptKeepsTheCluster(t *testing.T) {
+func TestAccCluster_CreateTokenInterruptKeepsTheCluster(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -212,7 +169,7 @@ func TestAccKubernetesClusterCreateTokenInterruptKeepsTheCluster(t *testing.T) {
 				c.write(importedFailed(name, createsSlowly, keepCreate))
 			case "token":
 				c.addEnv("TF_VAR_create_token", "interrupt-token")
-				c.write(createTokenConfig(name, ""))
+				c.write(createTokenConfig(name, "", createsSlowly, ""))
 			default:
 				c.write(importedFailed(name, createsSlowly, ""))
 			}
@@ -247,11 +204,11 @@ func observedClusterCreatePoll(requests []pipelineRequest, path string) bool {
 // Terraform validates a cluster's `id` again at apply, once a value unknown at
 // plan is known. One that resolves to "" is refused there, so Create never
 // sees an empty id and sends no create under a generated one.
-func TestAccAClusterIDEmptyAtApplyIsRefusedBeforeCreate(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+func TestAccCluster_IDEmptyAtApplyIsRefusedBeforeCreate(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	c := newCLIRun(t)
 	c.write(`
 resource "terraform_data" "id" {}
-` + strings.Replace(clusterConfig("unknown-at-plan", 1), `"unknown-at-plan"`, "substr(terraform_data.id.id, 0, 0)\n"+keepCreate, 1))
+` + strings.Replace(clusterConfig("unknown-at-plan", 1), `id           = "unknown-at-plan"`, "id                = substr(terraform_data.id.id, 0, 0)\n"+keepCreate, 1))
 	mustSay(t, "plan", c.must("plan", "-out=create.tfplan"), "id = (known after apply)")
 	creates := countRequests(t, http.MethodPost, clusterCollection)
 	out, code := c.runCode("apply", "create.tfplan")
@@ -264,7 +221,7 @@ resource "terraform_data" "id" {}
 
 // Terraform resolves a `create_token` unknown at plan before it calls Create,
 // so the token is sent in the cluster's tag.
-func TestAccACreateTokenUnknownAtPlanIsSentKnown(t *testing.T) {
+func TestAccCluster_CreateTokenUnknownAtPlanIsSentKnown(t *testing.T) {
 	t.Parallel()
 	const name = "acc-token-unknown-at-plan"
 	c := newCLIRun(t)

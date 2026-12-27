@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -72,7 +71,7 @@ func Finish(file string, complete bool) error {
 	if complete && len(skipped) == 0 {
 		values = append(values, Line{Cell: CellFinished})
 	}
-	return appendJSON(file, values)
+	return appendJSON(filepath.Dir(file), filepath.Base(file), values)
 }
 
 type objectKey struct{ test, resource, object string }
@@ -181,13 +180,21 @@ func readFacts(file string) ([]fact, error) {
 	facts := kept[file]
 	delete(kept, file)
 	keptMu.Unlock()
-	entries, err := os.ReadDir(factsDir(file))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	sidecar, err := openFacts(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return facts, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer sidecar.Close()
+	entries, err := fs.ReadDir(sidecar.FS(), ".")
+	if err != nil {
 		return nil, err
 	}
 	for _, e := range entries {
 		name := filepath.Join(factsDir(file), e.Name())
-		b, err := os.ReadFile(name)
+		b, err := sidecar.ReadFile(e.Name())
 		if err != nil {
 			return nil, err
 		}

@@ -152,7 +152,7 @@ func stepsInProject(project string, steps []resource.TestStep) []resource.TestSt
 // project exactly as for an object that does not exist, so a provider that
 // sent the provider block's project, or either one of these, to both would
 // read, list or rename the wrong network and fail here.
-func TestAccTheSameIDInTwoProjectsStaysApart(t *testing.T) {
+func TestAccScope_TheSameIDInTwoProjectsStaysApart(t *testing.T) {
 	t.Parallel()
 	const network = "acc-same-network"
 	config := func(displayA string) string {
@@ -209,14 +209,14 @@ data %[6]q "b" {
 			{
 				Config: config("in a"),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(networkType+".a", "project", "acc-scope-a"),
-					resource.TestCheckResourceAttr(networkType+".a", "display_name", "in a"),
-					resource.TestCheckResourceAttr(networkType+".b", "project", "acc-scope-b"),
-					resource.TestCheckResourceAttr(networkType+".b", "display_name", "in b"),
-					resource.TestCheckResourceAttr("data."+networksType+".a", "networks.#", "1"),
-					resource.TestCheckResourceAttr("data."+networksType+".a", "networks.0.display_name", "in a"),
-					resource.TestCheckResourceAttr("data."+networksType+".b", "networks.#", "1"),
-					resource.TestCheckResourceAttr("data."+networksType+".b", "networks.0.display_name", "in b"),
+					recordTestCheckResourceAttr(networkType+".a", "project", "acc-scope-a"),
+					recordTestCheckResourceAttr(networkType+".a", "display_name", "in a"),
+					recordTestCheckResourceAttr(networkType+".b", "project", "acc-scope-b"),
+					recordTestCheckResourceAttr(networkType+".b", "display_name", "in b"),
+					recordTestCheckResourceAttr("data."+networksType+".a", "networks.#", "1"),
+					recordTestCheckResourceAttr("data."+networksType+".a", "networks.0.display_name", "in a"),
+					recordTestCheckResourceAttr("data."+networksType+".b", "networks.#", "1"),
+					recordTestCheckResourceAttr("data."+networksType+".b", "networks.0.display_name", "in b"),
 				),
 			},
 			{Config: config("in a"), PlanOnly: true},
@@ -224,7 +224,7 @@ data %[6]q "b" {
 				// The rename has to land in a and leave b alone.
 				Config: config("renamed in a"),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(networkType+".a", "display_name", "renamed in a"),
+					recordTestCheckResourceAttr(networkType+".a", "display_name", "renamed in a"),
 					checkFakeDisplayName(networkType+".a", networkPath, "renamed in a"),
 					checkFakeDisplayName(networkType+".b", networkPath, "in b"),
 				),
@@ -235,7 +235,7 @@ data %[6]q "b" {
 
 // The same for a cluster, the object most of the provider's project-scoped
 // operations act on.
-func TestAccTheSameClusterIDInTwoProjectsStaysApart(t *testing.T) {
+func TestAccScope_ClusterSameIDInTwoProjectsStaysApart(t *testing.T) {
 	t.Parallel()
 	const cluster = "acc-same-cluster"
 	config := func(displayA string) string {
@@ -282,8 +282,8 @@ resource %[3]q "b" {
 			{
 				Config: config("in a"),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterType+".a", "display_name", "in a"),
-					resource.TestCheckResourceAttr(clusterType+".b", "display_name", "in b"),
+					recordTestCheckResourceAttr(clusterType+".a", "display_name", "in a"),
+					recordTestCheckResourceAttr(clusterType+".b", "display_name", "in b"),
 				),
 			},
 			{Config: config("in a"), PlanOnly: true},
@@ -330,7 +330,7 @@ func checkFakeDisplayName(addr string, pathOf func(map[string]string) string, wa
 // whose block sets that project, plans nothing and warns about nothing. The
 // import can't see the block, so a warning there would fire whether the block
 // sets the project or not. The plan warns when it doesn't.
-func TestAccImportIntoTheBlocksOwnProjectWarnsAboutNothing(t *testing.T) {
+func TestAccScope_AdoptIntoTheBlocksOwnProjectWarnsAboutNothing(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

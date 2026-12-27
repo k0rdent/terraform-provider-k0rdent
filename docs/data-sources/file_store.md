@@ -41,7 +41,8 @@ check "consumer_can_mount" {
 }
 
 output "mount_source" {
-  value = "${data.k0rdent_file_store.datasets.preferred_export_location.server}:${data.k0rdent_file_store.datasets.preferred_export_location.path}"
+  description = "Preferred server and export path for mounting the file store."
+  value       = "${data.k0rdent_file_store.datasets.preferred_export_location.server}:${data.k0rdent_file_store.datasets.preferred_export_location.path}"
 }
 ```
 

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -333,6 +334,11 @@ func (d *securityGroupDataSource) Metadata(_ context.Context, _ datasource.Metad
 }
 
 func (d *securityGroupDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	rules, err := ruleDataSourceAttributes(ruleAttributes())
+	if err != nil {
+		resp.Diagnostics.AddError("Could not describe security group rules", err.Error())
+		return
+	}
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "One security group, by name, read rather than managed.\n\n" +
 			"`owner_kind` is the attribute to read before doing anything with the result. `vpc` " +
@@ -368,28 +374,28 @@ func (d *securityGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			nameIngress: schema.ListNestedAttribute{
 				Computed:            true,
 				MarkdownDescription: ingressRulesDescription,
-				NestedObject:        schema.NestedAttributeObject{Attributes: ruleDataSourceAttributes()},
+				NestedObject:        schema.NestedAttributeObject{Attributes: rules},
 			},
 			nameEgress: schema.ListNestedAttribute{
 				Computed:            true,
 				MarkdownDescription: egressRulesDescription,
-				NestedObject:        schema.NestedAttributeObject{Attributes: ruleDataSourceAttributes()},
+				NestedObject:        schema.NestedAttributeObject{Attributes: maps.Clone(rules)},
 			},
 		},
 	}
 	documentDataSourceSchema(&resp.Schema)
 }
 
-func ruleDataSourceAttributes() map[string]schema.Attribute {
-	out := map[string]schema.Attribute{}
-	for name, attr := range ruleAttributes() {
+func ruleDataSourceAttributes(rules map[string]rschema.Attribute) (map[string]schema.Attribute, error) {
+	out := make(map[string]schema.Attribute, len(rules))
+	for name, attr := range rules {
 		s, ok := attr.(rschema.StringAttribute)
 		if !ok {
-			panic(fmt.Sprintf("rule attribute %q is a %T, which the data source can't mirror", name, attr))
+			return nil, fmt.Errorf("rule attribute %q is a %T, which the data source can't mirror", name, attr)
 		}
 		out[name] = schema.StringAttribute{Computed: true, MarkdownDescription: s.MarkdownDescription}
 	}
-	return out
+	return out, nil
 }
 
 func (d *securityGroupDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {

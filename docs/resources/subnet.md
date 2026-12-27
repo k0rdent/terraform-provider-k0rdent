@@ -35,7 +35,8 @@ resource "k0rdent_subnet" "api_vip" {
 }
 
 output "api_vip" {
-  value = k0rdent_subnet.api_vip.cidr
+  description = "Single-host subnet CIDR reserved for the API virtual address."
+  value       = k0rdent_subnet.api_vip.cidr
 }
 ```
 
@@ -55,7 +56,8 @@ resource "k0rdent_subnet" "pods" {
 
 # The platform picks the CIDR.
 output "pod_cidr" {
-  value = k0rdent_subnet.pods.cidr
+  description = "CIDR assigned to the pod subnet."
+  value       = k0rdent_subnet.pods.cidr
 }
 ```
 

@@ -2,7 +2,7 @@ package acceptance
 
 import "testing"
 
-func TestAccPipelineSkipDestroyWhenNoClusterExists(t *testing.T) {
+func TestAccPipeline_SkipDestroyWhenNoClusterExists(t *testing.T) {
 	t.Parallel()
 	p := newPipelineRun(t, "absent", false)
 	defer p.verifyBackend()

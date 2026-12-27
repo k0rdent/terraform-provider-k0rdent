@@ -21,7 +21,7 @@ env:
 
 jobs:
   pr-text:
-    name: pull request text
+    name: "quality: pull request text"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

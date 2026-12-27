@@ -21,7 +21,7 @@ import (
 
 const budgetPath = "../../ci/unknown-budget.json"
 
-// TestAccPlanQuality holds two promises the walkthrough makes, for every
+// TestAccPlan_Quality holds two promises the walkthrough makes, for every
 // directory but nodes/, as make plan-quality does. After each apply, normal
 // and refresh-only plans find no drift, resource action or output change. The
 // first plan of each directory, and in full/ a plan that changes one
@@ -29,7 +29,7 @@ const budgetPath = "../../ci/unknown-budget.json"
 // ci/unknown-budget.json. UNKNOWN_BUDGET_WRITE=1 rewrites the budget from the
 // plans instead, keeping the reasons written, and PLAN_QUALITY_KEEP=<directory>
 // keeps the plans' JSON, to read what went over.
-func TestAccPlanQuality(t *testing.T) { //nolint:paralleltest // look/ lists everything the shared fake holds
+func TestAccPlan_Quality(t *testing.T) { //nolint:paralleltest // look/ lists everything the shared fake holds
 	if !againstFake(t) {
 		return
 	}

@@ -31,7 +31,8 @@ data "k0rdent_cluster_kubeconfig" "training" {
 }
 
 output "kubeconfig_status" {
-  value = data.k0rdent_cluster_kubeconfig.training.status
+  description = "Status of the kubeconfig record reported by the platform."
+  value       = data.k0rdent_cluster_kubeconfig.training.status
 }
 ```
 

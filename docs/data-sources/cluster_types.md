@@ -26,7 +26,8 @@ data "k0rdent_cluster_types" "gpu" {
 }
 
 output "gpu_cluster_types" {
-  value = { for t in data.k0rdent_cluster_types.gpu.cluster_types : t.id => t.self_link }
+  description = "Catalog entries with GPU node pools."
+  value       = { for t in data.k0rdent_cluster_types.gpu.cluster_types : t.id => t.self_link }
 }
 ```
 

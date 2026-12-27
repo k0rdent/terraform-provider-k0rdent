@@ -8,5 +8,6 @@ resource "k0rdent_subnet" "api_vip" {
 }
 
 output "api_vip" {
-  value = k0rdent_subnet.api_vip.cidr
+  description = "Single-host subnet CIDR reserved for the API virtual address."
+  value       = k0rdent_subnet.api_vip.cidr
 }

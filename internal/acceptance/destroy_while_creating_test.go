@@ -26,7 +26,7 @@ import (
 //  1. `terraform apply` is interrupted while each one is still `creating`
 //  2. state holds each, tainted, and the platform still reads it `creating`
 //  3. `terraform destroy` removes them all, and state is empty
-func TestAccADestroyAfterAnInterruptWaitsOutEachCreate(t *testing.T) {
+func TestAccLifecycle_DestroyAfterAnInterruptWaitsOutEachCreate(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
@@ -68,7 +70,8 @@ func TestARefreshOfManySubscriptionsReadsTheListOnce(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range n {
 		wg.Go(func() {
-			_, found, diags := r.read(context.Background(), listedSubscriptionID(i), webhookSubscriptionModel{})
+			var diags diag.Diagnostics
+			_, found := r.read(context.Background(), webhookSubscriptionModel{ID: types.StringValue(listedSubscriptionID(i))}, &diags)
 			if diags.HasError() || !found {
 				t.Errorf("subscription %d: found %v, %v", i, found, diags)
 			}
@@ -318,4 +321,77 @@ type waitObservedContext struct {
 func (c *waitObservedContext) Done() <-chan struct{} {
 	c.once.Do(func() { c.waiting <- struct{}{} })
 	return c.Context.Done()
+}
+
+// webhookWriteServer lists the test subscription at secret_version 1, at 2
+// once a rotation was posted, and not at all once it was deleted.
+func webhookWriteServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	version, deleted := 1, false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body := map[string]any{"subscriptions": []any{}}
+		switch r.Method {
+		case http.MethodPost:
+			version = 2
+			body = map[string]any{"id": testSubscriptionID, "signing_secret": "s", "secret_version": version,
+				"rotated_at": "2026-10-11T00:00:00Z"}
+		case http.MethodDelete:
+			deleted = true
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method == http.MethodGet && !deleted {
+			body["subscriptions"] = []any{map[string]any{
+				"id": testSubscriptionID, "url": "https://hooks.example.test/x", "event_types": []string{},
+				"secret_version": version, "is_active": true, "created_at": "2026-10-10T00:00:00Z",
+			}}
+		}
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// A rotation is read back from a list taken after it, as a create is. Answered
+// from a list this run already held, the state it writes would carry the
+// secret_version from before the rotation, and the next refresh would take
+// the rotation for one made outside Terraform.
+func TestARotationIsReadFromAListTakenAfterIt(t *testing.T) {
+	r := &webhookSubscriptionResource{meta: testClusterMeta(t, webhookWriteServer(t).URL, time.Minute)}
+	if _, found, diags := findWebhookSubscription(context.Background(), r.meta, testSubscriptionID); diags.HasError() || !found {
+		t.Fatalf("before the rotation: found %v, %v", found, diags)
+	}
+	resp := rotateSubscription(t, r)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("the rotation failed: %v", resp.Diagnostics)
+	}
+	var after webhookSubscriptionModel
+	if d := resp.State.Get(context.Background(), &after); d.HasError() {
+		t.Fatal(d)
+	}
+	if after.SecretVersion.ValueInt64() != 2 {
+		t.Errorf("state after the rotation has secret_version %v, read from the list it had before", after.SecretVersion)
+	}
+}
+
+// A delete is in the next lookup's list too. Answered from a list taken
+// before it, a lookup later in the same run finds a subscription that's gone.
+func TestADeleteIsNotAnsweredFromAListTakenBeforeIt(t *testing.T) {
+	r := &webhookSubscriptionResource{meta: testClusterMeta(t, webhookWriteServer(t).URL, time.Minute)}
+	ctx := context.Background()
+	if _, found, diags := findWebhookSubscription(ctx, r.meta, testSubscriptionID); diags.HasError() || !found {
+		t.Fatalf("before the delete: found %v, %v", found, diags)
+	}
+	state, s := testValue(t, r, map[string]tftypes.Value{"id": str(testSubscriptionID)})
+	var resp resource.DeleteResponse
+	r.Delete(ctx, resource.DeleteRequest{State: tfsdk.State{Raw: state, Schema: s.Schema}}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("the delete failed: %v", resp.Diagnostics)
+	}
+	if _, found, _ := findWebhookSubscription(ctx, r.meta, testSubscriptionID); found {
+		t.Error("a lookup after the delete was answered by the list from before it")
+	}
 }

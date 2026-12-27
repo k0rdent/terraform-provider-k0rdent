@@ -1082,3 +1082,41 @@ func withValues(t *testing.T, config tftypes.Value, set map[string]tftypes.Value
 	}
 	return tftypes.NewValue(config.Type(), attrs)
 }
+
+// A store can settle `active` while one consumer's grant failed. The create
+// succeeds and warns, naming the consumer that cannot mount it.
+func TestFileStoreCreateWarnsAboutAGrantThatFailed(t *testing.T) {
+	body := fileStoreBody("active")
+	body["consumerStatus"] = []any{map[string]any{"ref": "10.0.1.7", "state": "failed"}}
+	server := failingCreate(t, body)
+	defer server.Close()
+	r := &fileStoreResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	raw, s := testValue(t, r, fileStorePlan(nil))
+	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
+
+	warnings := resp.Diagnostics.Warnings()
+	if resp.Diagnostics.HasError() || len(warnings) != 1 || !strings.Contains(warnings[0].Detail(), `"10.0.1.7"`) {
+		t.Errorf("diagnostics = %v, want one warning naming the consumer", resp.Diagnostics)
+	}
+}
+
+// The detach sends an empty `consumers` list. A PATCH that left the field out
+// would leave every grant in place, and the delete would stay refused.
+func TestDetachConsumersSendsAnEmptyList(t *testing.T) {
+	api := &storeAPI{patch: func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusNotFound)
+		if _, err := w.Write([]byte(`{"error":{"code":404,"message":"no such file store"}}`)); err != nil {
+			t.Errorf("writing the error body: %v", err)
+		}
+	}}
+	r := &fileStoreResource{meta: testClusterMeta(t, api.serve(t).URL, 2*time.Second)}
+	var diags diag.Diagnostics
+	r.detachConsumers(context.Background(), clusterTarget{region: "test", project: "test"}, "fs-1", 100, nil, &diags)
+	if len(api.patches) != 1 {
+		t.Fatalf("%d PATCHes, want the detach", len(api.patches))
+	}
+	if sent, ok := api.patches[0]["consumers"].([]any); !ok || len(sent) != 0 {
+		t.Errorf("the detach sent consumers = %v, want an empty list", api.patches[0]["consumers"])
+	}
+}

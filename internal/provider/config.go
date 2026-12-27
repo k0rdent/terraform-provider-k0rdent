@@ -55,7 +55,8 @@ func linkedWindow(s string) time.Duration {
 }
 
 type Settings struct {
-	Endpoint string
+	Endpoint   string
+	apiVersion string
 
 	Region string
 
@@ -111,9 +112,10 @@ func resolveSettings(block blockValues, getenv func(string) string) (Settings, d
 	env := func(suffix string) string { return strings.TrimSpace(getenv(EnvVar(suffix))) }
 
 	s := Settings{
-		Endpoint: firstNonEmpty(strings.TrimSpace(block.Endpoint), env(envEndpoint), DefaultEndpoint),
-		Region:   firstNonEmpty(strings.TrimSpace(block.Region), env(envRegion)),
-		Project:  firstNonEmpty(strings.TrimSpace(block.Project), env(envProject)),
+		Endpoint:   firstNonEmpty(strings.TrimSpace(block.Endpoint), env(envEndpoint), DefaultEndpoint),
+		apiVersion: env("API_VERSION"),
+		Region:     firstNonEmpty(strings.TrimSpace(block.Region), env(envRegion)),
+		Project:    firstNonEmpty(strings.TrimSpace(block.Project), env(envProject)),
 	}
 
 	diags.Append(validateEndpoint(s.Endpoint)...)
@@ -426,7 +428,8 @@ func resolveCredential(env func(string) string) (CredentialSource, diag.Diagnost
 }
 
 type Meta struct {
-	Client *k0rdent.ClientWithResponses
+	Client     *k0rdent.ClientWithResponses
+	apiVersion string
 
 	Endpoint string
 

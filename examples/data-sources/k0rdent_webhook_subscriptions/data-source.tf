@@ -5,6 +5,7 @@ data "k0rdent_webhook_subscriptions" "hooks" {
 }
 
 output "subscription_ids" {
+  description = "IDs of the matching webhook subscriptions."
   # [*] takes `id` from every subscription.
   value = data.k0rdent_webhook_subscriptions.hooks.subscriptions[*].id
 }

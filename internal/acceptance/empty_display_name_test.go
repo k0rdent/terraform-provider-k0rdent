@@ -9,7 +9,7 @@ import (
 // `display_name = ""` is a value a configuration can write. An update sends it
 // as it is, and the answer may leave the field out, which must not read back
 // as null: Terraform fails the apply as an inconsistent result.
-func TestAccAnEmptyDisplayNameSurvivesAnUpdate(t *testing.T) {
+func TestAccMetadata_EmptyDisplayNameSurvivesAnUpdate(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

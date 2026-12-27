@@ -19,7 +19,7 @@ type result struct {
 }
 
 func main() {
-	nolintOnly := flag.Bool("nolint-only", false, "fail when a Go lint suppression has no reason")
+	nolintOnly := flag.Bool("nolint-only", false, "check Go lint reasons and the native gosec exception budget")
 	enforce := flag.Bool("check", false, "fail if any scorecard check fails")
 	flag.Parse()
 	if err := run(*nolintOnly, *enforce); err != nil {
@@ -40,14 +40,7 @@ func run(nolintOnly, enforce bool) error {
 		return err
 	}
 	if nolintOnly {
-		for _, line := range source.nolint {
-			fmt.Printf("%s needs a reason after the lint suppression directive\n", line)
-		}
-		if len(source.nolint) > 0 {
-			return fmt.Errorf("%d Go lint suppressions need a reason", len(source.nolint))
-		}
-		fmt.Printf("All %d Go lint suppressions give a reason.\n", source.suppressions)
-		return nil
+		return checkLintSuppressions(source)
 	}
 	tests, err := runRepoTests([]string{
 		workflowPins, pipelineIndex, releaseConfig, releaseSign,
@@ -70,6 +63,29 @@ func run(nolintOnly, enforce bool) error {
 		return ratchetErr
 	}
 	return nil
+}
+
+func checkLintSuppressions(source sourceEvidence) error {
+	var lintErr, gosecErr error
+	for _, line := range source.nolint {
+		fmt.Printf("%s needs a reason after the lint suppression directive\n", line)
+	}
+	if len(source.nolint) > 0 {
+		lintErr = fmt.Errorf("%d Go lint suppressions need a reason", len(source.nolint))
+	} else {
+		fmt.Printf("All %d Go lint suppressions give a reason.\n", source.suppressions)
+	}
+
+	rules, failures := checkGosecBudget(source.gosec, gosecBudget)
+	for _, failure := range failures {
+		fmt.Println(failure)
+	}
+	if len(failures) > 0 {
+		gosecErr = fmt.Errorf("%d native gosec budget checks failed", len(failures))
+	} else {
+		fmt.Printf("Native gosec budget covers %d rule exceptions at %d approved sites.\n", rules, len(gosecBudget))
+	}
+	return errors.Join(lintErr, gosecErr)
 }
 
 func printResults(checks []result) (score, total int) {

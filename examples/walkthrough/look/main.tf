@@ -7,6 +7,8 @@
 # reads are in the state, not the outputs: `terraform state list`.
 
 terraform {
+  required_version = ">= 1.0"
+
   required_providers {
     k0rdent = {
       source = "k0rdent/k0rdent"
@@ -326,19 +328,23 @@ locals {
 }
 
 output "regions" {
-  value = [for r in data.k0rdent_regions.all.regions : "${r.id} (${coalesce(r.type, "unknown")})"]
+  description = "Region IDs and region types visible to the credential."
+  value       = [for r in data.k0rdent_regions.all.regions : "${r.id} (${coalesce(r.type, "unknown")})"]
 }
 
 output "organizations" {
-  value = [for o in data.k0rdent_organizations.all.organizations : "${o.id} (${coalesce(o.status, "unknown")})"]
+  description = "Organizations and their reported status."
+  value       = [for o in data.k0rdent_organizations.all.organizations : "${o.id} (${coalesce(o.status, "unknown")})"]
 }
 
 output "projects" {
-  value = [for p in data.k0rdent_projects.all.projects : "${p.id} in ${p.organization_id}, region ${coalesce(p.region, "none")} (${coalesce(p.status, "unknown")})"]
+  description = "Projects, their organizations, regions and status."
+  value       = [for p in data.k0rdent_projects.all.projects : "${p.id} in ${p.organization_id}, region ${coalesce(p.region, "none")} (${coalesce(p.status, "unknown")})"]
 }
 
 # Cluster type ids by region. An empty list means nothing to build there yet.
 output "cluster_types" {
+  description = "Cluster type IDs available in each region."
   value = {
     for region, catalog in data.k0rdent_cluster_types.available :
     region => [for ct in catalog.cluster_types : ct.id]
@@ -347,16 +353,19 @@ output "cluster_types" {
 
 # The pools a subnet's addresses come from, by region.
 output "address_pools" {
-  value = { for r in local.regions : r => local.ten["address_pools/${r}"] }
+  description = "Address pools available in each region."
+  value       = { for r in local.regions : r => local.ten["address_pools/${r}"] }
 }
 
 # The classes a file store is made from, by region.
 output "share_types" {
-  value = { for r in local.regions : r => local.ten["share_types/${r}"] }
+  description = "File store classes available in each region."
+  value       = { for r in local.regions : r => local.ten["share_types/${r}"] }
 }
 
 # roles is null when read_roles is off, so it doesn't read as an empty list.
 output "in_organization" {
+  description = "The selected organization, with roles and quota when requested."
   value = local.in_org == 0 ? null : {
     id    = local.organization.id
     roles = var.read_roles ? local.ten.roles : null
@@ -365,6 +374,7 @@ output "in_organization" {
 }
 
 output "in_project" {
+  description = "The selected project's resources, inventory and quota."
   value = local.in_project == 0 ? null : {
     id              = "${local.project.id} in ${local.region}"
     instances       = local.ten.instances
@@ -380,6 +390,7 @@ output "in_project" {
 
 # Each subscription's state, and its last few deliveries for the first three.
 output "webhooks" {
+  description = "Webhook status and recent delivery state."
   value = {
     for s in flatten(data.k0rdent_webhook_subscriptions.all[*].subscriptions) :
     s.id => "${s.is_active == null ? "unknown" : s.is_active ? "active" : "inactive"}${try(", last deliveries: ${join(", ", local.deliveries[s.id])}", "")}"

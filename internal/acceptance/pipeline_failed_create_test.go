@@ -3,7 +3,9 @@ package acceptance
 import (
 	"context"
 	"maps"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,10 +16,13 @@ import (
 	"time"
 )
 
-func TestAccPipelineCreateFails(t *testing.T) { //nolint:paralleltest // real cases take turns holding capacity
+func TestAccPipeline_CreateFails(t *testing.T) { //nolint:paralleltest // real cases take turns holding capacity
 	modes := failedCreateModes(t)
 	t.Run("adopt-destroy", func(t *testing.T) { pipelineFailedBase(t, modes, false) })
 	t.Run("replace-destroy", func(t *testing.T) { pipelineFailedBase(t, modes, true) })
+	if realAPI {
+		return
+	}
 	for _, tc := range []struct {
 		name string
 		run  func(*testing.T)
@@ -58,7 +63,6 @@ func TestAccPipelineCreateFails(t *testing.T) { //nolint:paralleltest // real ca
 		{"platform-clock-ahead", func(t *testing.T) { pipelineSkewedPlatformClock(t, 5*time.Minute) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fakeOnly(t, "it uses a cluster response fixture")
 			t.Parallel()
 			tc.run(t)
 		})
@@ -131,6 +135,7 @@ func (p *pipelineRun) failFirstApply(modes failedCreateMode) *pipelineCluster {
 
 func (p *pipelineRun) replaceFailed(failed *pipelineCluster) string {
 	p.t.Helper()
+	p.waitForKindCapacity()
 	start := p.recorder.mark()
 	p.planFailedReplacement("replace", failed)
 	out, code := p.runUnthrottled(func() {}, "apply", "-input=false", "replace.tfplan")
@@ -143,6 +148,33 @@ func (p *pipelineRun) replaceFailed(failed *pipelineCluster) string {
 	p.owned[row.UID] = true
 	p.checkState(row.UID, "active", true)
 	return row.UID
+}
+
+func (p *pipelineRun) waitForKindCapacity() {
+	p.t.Helper()
+	address := os.Getenv("ACC_REAL_PIPELINE_KIND_CAPACITY_URL")
+	if address == "" {
+		return
+	}
+	endpoint, err := url.Parse(address)
+	if err != nil || endpoint.Scheme != "http" || endpoint.User != nil || !net.ParseIP(endpoint.Hostname()).IsLoopback() {
+		p.t.Fatal("the kind capacity probe needs a loopback HTTP endpoint")
+	}
+	ctx, cancel := context.WithTimeout(p.t.Context(), 2*time.Minute)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	response, err := harnessHTTP.Do(request)
+	if err != nil {
+		p.t.Fatalf("checking claimable kind hosts: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		p.t.Fatalf("the kind capacity probe returned HTTP %d before all six hosts were claimable", response.StatusCode)
+	}
+	p.t.Log("all six reserved fixture hosts are claimable")
 }
 
 func (p *pipelineRun) planFailedReplacement(label string, failed *pipelineCluster) {

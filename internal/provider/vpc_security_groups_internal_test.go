@@ -8,15 +8,18 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
-	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 // Only CONFLICT_IMMUTABLE is the backend refusing. A change in flight is not.
@@ -32,15 +35,7 @@ func TestBindingConflictNamesTheBackendOnlyWhenItIsTheCause(t *testing.T) {
 				t.Errorf("write: %v", err)
 			}
 		}))
-		r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-		groups, _ := types.ListValueFrom(context.Background(), types.StringType, []string{"g1"})
-		var s resource.SchemaResponse
-		r.Schema(context.Background(), resource.SchemaRequest{}, &s)
-		dst := tfsdk.State{Raw: tftypes.NewValue(s.Schema.Type().TerraformType(context.Background()), nil), Schema: s.Schema}
-		_, diags := r.apply(context.Background(), vpcSecurityGroupsModel{
-			VPC: types.StringValue("v1"), SecurityGroups: groups,
-			Region: types.StringValue("test"), Project: types.StringValue("test"),
-		}, &dst, nil)
+		diags := attachG1(t, &vpcSecurityGroupsResource{meta: testClusterMeta(t, server.URL, time.Minute)}, "v1")
 		server.Close()
 		gotHint := false
 		for _, d := range diags.Warnings() {
@@ -230,12 +225,14 @@ func TestADestroyLeavesABindingSetElsewhere(t *testing.T) {
 
 // bindingServer is one VPC, v1, whose binding a POST replaces and a GET
 // reports, always settled. posted is told of every POST's body as it arrives,
-// before it's applied.
+// before it's applied. With a uid the VPC can be matched to a default group,
+// and the project lists none, so it reads as a VPC without one.
 type bindingServer struct {
 	t      *testing.T
 	mu     sync.Mutex
 	groups []string
 	posted chan []string
+	uid    string
 }
 
 func (b *bindingServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -243,6 +240,12 @@ func (b *bindingServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.URL.Path, "/security-groups/") {
 		// The VPC's own default group, the only group any test here reads.
 		if _, err := w.Write([]byte(`{"id":"default","ownerKind":"vpc","state":"active"}`)); err != nil {
+			b.t.Errorf("write: %v", err)
+		}
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/security-groups") {
+		if _, err := w.Write([]byte(`{"securityGroups":[],"totalCount":0}`)); err != nil {
 			b.t.Errorf("write: %v", err)
 		}
 		return
@@ -265,7 +268,11 @@ func (b *bindingServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusAccepted)
 	}
-	if err := json.NewEncoder(w).Encode(map[string]any{"id": "v1", "state": "active", "securityGroups": b.groups}); err != nil {
+	vpc := map[string]any{"id": "v1", "state": "active", "securityGroups": b.groups}
+	if b.uid != "" {
+		vpc["uid"] = b.uid
+	}
+	if err := json.NewEncoder(w).Encode(vpc); err != nil {
 		b.t.Errorf("write: %v", err)
 	}
 }
@@ -559,5 +566,260 @@ func checkVPCBindingDestroy(t *testing.T, held string, wantPosts int) {
 	}
 	if left != (wantPosts == 0) {
 		t.Errorf("warning naming what was left = %v, want %v: %v", left, wantPosts == 0, resp.Diagnostics)
+	}
+}
+
+// A binding write refused until the wait ends is reported as a wait that ran
+// out, with the platform's own refusal, whether it attaches groups or hands
+// the VPC back on a destroy. Reported as a bare 409, it would read as a write
+// the platform turned down for good.
+func TestABindingWaitThatRunsOutReportsTheRefusal(t *testing.T) {
+	for name, write := range map[string]func(*testing.T, *vpcSecurityGroupsResource) diag.Diagnostics{
+		"attach": attachToNear, "destroy": destroyOnNear,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newBusyFake(t)
+				f.refusals[nearVPC] = 1
+				f.reads[nearVPC] = []string{"updating"}
+				f.extra[nearVPC] = map[string]any{"securityGroups": []any{"g1"}}
+				diags := write(t, &vpcSecurityGroupsResource{meta: shortWaitMeta(t, f)})
+				assertConflictReported(t, diags)
+				if detail := diags.Errors()[0].Detail(); !strings.Contains(detail, "timed out waiting") {
+					t.Errorf("the error doesn't say the wait ran out:\n%s", detail)
+				}
+			})
+		})
+	}
+}
+
+// shortWaitMeta is a Meta whose client calls f in memory, which a synctest
+// bubble needs, and whose waits run out after 50ms.
+func shortWaitMeta(t *testing.T, f *busyFake) *Meta {
+	t.Helper()
+	client, err := k0rdent.NewClientWithResponses("http://test.invalid", k0rdent.WithHTTPClient(doerFunc(func(req *http.Request) (*http.Response, error) {
+		recorder := httptest.NewRecorder()
+		f.handle(recorder, req)
+		return recorder.Result(), nil
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Meta{Client: client, Region: "test", Project: "test",
+		Wait: waitConfig{Timeout: 50 * time.Millisecond, Interval: 10 * time.Millisecond}}
+}
+
+func attachToNear(t *testing.T, r *vpcSecurityGroupsResource) diag.Diagnostics {
+	t.Helper()
+	return attachG1(t, r, "near")
+}
+
+// attachG1 runs apply as a create of a binding of g1 on vpc does.
+func attachG1(t *testing.T, r *vpcSecurityGroupsResource, vpc string) diag.Diagnostics {
+	t.Helper()
+	g1 := tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("g1")})
+	raw, s := testValue(t, r, map[string]tftypes.Value{
+		"vpc": str(vpc), "region": str("test"), "project": str("test"), "security_groups": g1,
+	})
+	dst := tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}
+	var diags diag.Diagnostics
+	r.apply(context.Background(), tfsdk.Plan{Raw: raw, Schema: s.Schema}.Get, timeouts.Value.Create, &dst, nil, &diags, nil)
+	return diags
+}
+
+func destroyOnNear(t *testing.T, r *vpcSecurityGroupsResource) diag.Diagnostics {
+	t.Helper()
+	raw, s := testValue(t, r, map[string]tftypes.Value{"vpc": str("near"), "region": str("test"), "project": str("test")})
+	resp := resource.DeleteResponse{State: tfsdk.State{Raw: raw, Schema: s.Schema}}
+	r.Delete(context.Background(), resource.DeleteRequest{State: tfsdk.State{Raw: raw, Schema: s.Schema}}, &resp)
+	return resp.Diagnostics
+}
+
+// A destroy puts the VPC back on its DEFAULT group, so the plan's warning says
+// what that group lets through. That's the filter the reader is agreeing to.
+func TestTheDestroyWarningSaysWhatTheDefaultGroupPermits(t *testing.T) {
+	got := bindingDestroyWarning(t)
+	if !strings.Contains(got, "permits traffic between the VPC's own subnet prefixes and nothing else") {
+		t.Errorf("the destroy warning doesn't say what the DEFAULT group permits: %s", got)
+	}
+}
+
+// bindingDestroyWarning is the warning a plan to destroy the binding on v1
+// carries when the provider has no client to read the VPC's default group with.
+func bindingDestroyWarning(t *testing.T) string {
+	t.Helper()
+	r := &vpcSecurityGroupsResource{meta: &Meta{Region: "test", Project: "test"}}
+	stateRaw, s := testValue(t, r, bindingValues("v1", "sg-a"))
+	gone := tftypes.NewValue(stateRaw.Type(), nil)
+	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Raw: gone, Schema: s.Schema}}
+	r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Config: tfsdk.Config{Raw: gone, Schema: s.Schema},
+		Plan:   tfsdk.Plan{Raw: gone, Schema: s.Schema},
+		State:  tfsdk.State{Raw: stateRaw, Schema: s.Schema},
+	}, &resp)
+	return wideningWarning(resp.Diagnostics)
+}
+
+// A plan that can't read whether the VPC has a default group can't promise the
+// destroy takes the groups off, because a VPC without one keeps them. The
+// warning says so rather than describe only the usual outcome.
+func TestADestroyWarningThatCannotSeeADefaultGroupSaysTheGroupsMayStay(t *testing.T) {
+	got := bindingDestroyWarning(t)
+	if !strings.Contains(got, "If the VPC turns out to have no default group") {
+		t.Errorf("the destroy warning doesn't say the groups may stay on the VPC: %s", got)
+	}
+}
+
+// A VPC made in the same apply isn't known when the binding is planned, so the
+// plan can't warn that it has no default group. The create reads the VPC once
+// the binding is written, and gives the warning then.
+func TestACreateOnAVPCWithNoDefaultGroupWarnsAfterTheWrite(t *testing.T) {
+	server := &bindingServer{t: t, groups: []string{"default"}, uid: "00000000-0000-4000-8000-0000000000aa"}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+	resp := createBindingOnV1(t, &vpcSecurityGroupsResource{meta: testClusterMeta(t, ts.URL, time.Minute)})
+	for _, w := range resp.Diagnostics.Warnings() {
+		if w.Summary() == "This binding can't be taken off the VPC later" {
+			return
+		}
+	}
+	t.Errorf("the create didn't warn that the VPC has no default group: %v", resp.Diagnostics)
+}
+
+// The read for the no-default-group warning is part of the create, so it stops
+// when the create's timeout does instead of holding the apply past it.
+func TestEveryRequestOfABindingCreateRunsUnderItsTimeout(t *testing.T) {
+	ts := httptest.NewServer(&bindingServer{t: t, groups: []string{"default"}, uid: "00000000-0000-4000-8000-0000000000aa"})
+	defer ts.Close()
+	seen := &deadlineRecorder{base: testTransport(t)}
+	client, err := k0rdent.New(ts.URL, k0rdent.WithTransport(seen))
+	if err != nil {
+		t.Fatalf("new test client: %v", err)
+	}
+	createBindingOnV1(t, &vpcSecurityGroupsResource{meta: &Meta{Client: client, Region: "test", Project: "test",
+		Wait: waitConfig{Timeout: time.Minute, Interval: time.Microsecond}}})
+	for _, s := range seen.sent {
+		if !s.bounded {
+			t.Errorf("%s was sent without the create's deadline", s.request)
+		}
+	}
+}
+
+// createBindingOnV1 runs a Create of the binding of g on v1 and fails the test
+// on an error.
+func createBindingOnV1(t *testing.T, r *vpcSecurityGroupsResource) resource.CreateResponse {
+	t.Helper()
+	planRaw, s := testValue(t, r, with(bindingValues("v1", "g"), map[string]tftypes.Value{
+		"attached": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, tftypes.UnknownValue),
+	}))
+	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}
+	freshPrivate(t, &resp.Private, nil)
+	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("create failed: %v", resp.Diagnostics)
+	}
+	return resp
+}
+
+// The binding's create keeps the uid of the VPC it wrote to, so the first
+// refresh can already tell that VPC from one made later under the same id.
+func TestABindingCreateRecordsTheUIDOfItsVPC(t *testing.T) {
+	const uid = "00000000-0000-4000-8000-0000000000aa"
+	server := &bindingServer{t: t, groups: []string{"default"}, uid: uid}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+	resp := createBindingOnV1(t, &vpcSecurityGroupsResource{meta: testClusterMeta(t, ts.URL, time.Minute)})
+	if held, _ := heldObject(context.Background(), resp.Private, "x"); held != uid {
+		t.Errorf("recorded uid = %q, want the VPC's %q", held, uid)
+	}
+}
+
+// The check before a destroy's write can't always tell that a VPC has no
+// default group: this VPC answers no uid to match one by. The platform's
+// refusal of the empty list is then the first sign of it, and the destroy
+// treats it as the check would have, leaving the groups on and remembering
+// where, so a delete of one of them in the same run waits for the VPC to go.
+func TestADestroyRefusedForNoDefaultGroupLeavesTheGroupsOn(t *testing.T) {
+	server := &bindingServer{t: t, groups: []string{"g"}}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			server.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		if _, err := w.Write([]byte(`{"error":{"code":409,"message":"conflict: vpc \"v1\" has no default security group ` +
+			`to fall back to, so its groups cannot be cleared; attach a group explicitly","details":[{"reason":"CONFLICT_IN_USE"}]}}`)); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	}))
+	defer ts.Close()
+	r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, ts.URL, time.Minute)}
+	stateRaw, s := testValue(t, r, bindingValues("v1", "g"))
+	var resp resource.DeleteResponse
+	r.Delete(context.Background(), resource.DeleteRequest{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("the destroy failed on a VPC with no default group: %v", resp.Diagnostics)
+	}
+	if left := vpcBindingsOf(r.meta).leftHolding(clusterTarget{region: "test", project: "test"}, "g"); strings.Join(left, ",") != "v1" {
+		t.Errorf("g is remembered as left on %v, want [v1]", left)
+	}
+}
+
+// A VPC deleted with its cluster before the binding's destroy runs has nothing
+// left to clear. The destroy finds it gone, writes nothing and reports nothing.
+func TestADestroyOfABindingWhoseVPCIsGoneSaysNothing(t *testing.T) {
+	f := newBusyFake(t)
+	diags := destroyOnNear(t, &vpcSecurityGroupsResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)})
+	if len(diags) != 0 {
+		t.Errorf("the destroy of a binding on a VPC that's gone said: %v", diags)
+	}
+	if got := f.sent(nearVPC); got != 0 {
+		t.Errorf("the destroy wrote %d times to a VPC that's gone", got)
+	}
+}
+
+// A destroy holds its VPC from the read to the write and no longer. While it
+// waits for the VPC to settle, another instance can take the VPC, so a write
+// from that instance isn't kept back for as long as the wait runs.
+func TestADestroyWaitingForTheVPCToSettleNoLongerHoldsIt(t *testing.T) {
+	server := &bindingServer{t: t, groups: []string{"g"}, posted: make(chan []string, 1)}
+	var r *vpcSecurityGroupsResource
+	ready, free := make(chan struct{}), make(chan bool, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		<-ready
+		if req.Method == http.MethodGet && len(server.posted) == 1 {
+			<-server.posted
+			free <- takenWithin(vpcBindingsOf(r.meta), time.Second)
+		}
+		server.ServeHTTP(w, req)
+	}))
+	defer ts.Close()
+	r = &vpcSecurityGroupsResource{meta: testClusterMeta(t, ts.URL, time.Minute)}
+	close(ready)
+
+	stateRaw, s := testValue(t, r, bindingValues("v1", "g"))
+	var resp resource.DeleteResponse
+	r.Delete(context.Background(), resource.DeleteRequest{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete failed: %v", resp.Diagnostics)
+	}
+	if !<-free {
+		t.Error("the destroy still held the VPC while it waited for it to settle")
+	}
+}
+
+// takenWithin reports whether v1 can be held within d, and lets go of it.
+func takenWithin(l *bindingLedger, d time.Duration) bool {
+	got := make(chan struct{})
+	go func() {
+		l.hold(clusterTarget{region: "test", project: "test"}, "v1")()
+		close(got)
+	}()
+	select {
+	case <-got:
+		return true
+	case <-time.After(d):
+		return false
 	}
 }

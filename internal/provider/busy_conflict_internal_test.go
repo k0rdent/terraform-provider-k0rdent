@@ -17,7 +17,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
-	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -243,15 +242,7 @@ func TestABindingRefusedJustBeforeTheVPCSettledIsSentAgain(t *testing.T) {
 	f.reads[nearVPC] = []string{"active"}
 	f.extra[nearVPC] = map[string]any{"securityGroups": []any{"g1"}}
 
-	r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)}
-	groups, _ := types.ListValueFrom(context.Background(), types.StringType, []string{"g1"})
-	var s resource.SchemaResponse
-	r.Schema(context.Background(), resource.SchemaRequest{}, &s)
-	dst := tfsdk.State{Raw: tftypes.NewValue(s.Schema.Type().TerraformType(context.Background()), nil), Schema: s.Schema}
-	_, diags := r.apply(context.Background(), vpcSecurityGroupsModel{
-		VPC: types.StringValue("near"), SecurityGroups: groups,
-		Region: types.StringValue("test"), Project: types.StringValue("test"),
-	}, &dst, nil)
+	diags := attachToNear(t, &vpcSecurityGroupsResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)})
 	if diags.HasError() {
 		t.Fatalf("the binding failed on a refusal its VPC had already moved past: %v", diags.Errors())
 	}
@@ -342,15 +333,7 @@ func TestABindingRefusedWhileTheVPCIsUpdatingIsSentAgain(t *testing.T) {
 	f.reads[nearVPC] = []string{"updating", "updating", "active"}
 	f.extra[nearVPC] = map[string]any{"securityGroups": []any{"g1"}}
 
-	r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)}
-	groups, _ := types.ListValueFrom(context.Background(), types.StringType, []string{"g1"})
-	var s resource.SchemaResponse
-	r.Schema(context.Background(), resource.SchemaRequest{}, &s)
-	dst := tfsdk.State{Raw: tftypes.NewValue(s.Schema.Type().TerraformType(context.Background()), nil), Schema: s.Schema}
-	_, diags := r.apply(context.Background(), vpcSecurityGroupsModel{
-		VPC: types.StringValue("near"), SecurityGroups: groups,
-		Region: types.StringValue("test"), Project: types.StringValue("test"),
-	}, &dst, nil)
+	diags := attachToNear(t, &vpcSecurityGroupsResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)})
 	if diags.HasError() {
 		t.Fatalf("the binding failed on a refusal that waiting clears: %v", diags.Errors())
 	}

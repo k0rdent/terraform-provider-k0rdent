@@ -20,7 +20,8 @@ Region ids are operator-declared and there is no published list, so without this
 data "k0rdent_regions" "all" {}
 
 output "region_ids" {
-  value = data.k0rdent_regions.all.ids
+  description = "Region IDs available from the endpoint."
+  value       = data.k0rdent_regions.all.ids
 }
 ```
 

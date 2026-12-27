@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -42,11 +43,14 @@ var (
 )
 
 func newInstanceGroupResource() resource.Resource {
-	return &instanceGroupResource{}
+	r := &instanceGroupResource{}
+	r.kind = r.ops
+	return r
 }
 
 type instanceGroupResource struct {
 	meta *Meta
+	scopedResource[instanceGroupModel, k0rdent.InstanceGroup]
 }
 
 type instanceGroupModel struct {
@@ -87,14 +91,6 @@ func instanceGroupPoolObjectType() types.ObjectType {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
 		"size": types.Int64Type,
 	}}
-}
-
-func (r *instanceGroupResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
-	resp.TypeName = ResourceName(instanceGroupResourceSuffix)
-}
-
-func (r *instanceGroupResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
-	return stateHistories[instanceGroupResourceSuffix].upgraders()
 }
 
 func (r *instanceGroupResource) MoveState(context.Context) []resource.StateMover {
@@ -234,8 +230,7 @@ func instanceGroupPoolsRequireReplace(ctx context.Context, req planmodifier.MapR
 		return // the platform's counts are being adopted, not changed
 	}
 
-	have, diags := instanceGroupPoolsFrom(ctx, req.StateValue)
-	resp.Diagnostics.Append(diags...)
+	have := instanceGroupPoolsFrom(ctx, req.StateValue, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -336,10 +331,8 @@ func groupPoolAttributes(ctx context.Context, plan tfsdk.Plan, state tfsdk.State
 }
 
 func groupPoolCounts(ctx context.Context, planned, prior types.Map) (want, have map[string]int64, diags diag.Diagnostics) {
-	want, first := instanceGroupPoolsFrom(ctx, planned)
-	have, second := instanceGroupPoolsFrom(ctx, prior)
-	diags.Append(first...)
-	diags.Append(second...)
+	want = instanceGroupPoolsFrom(ctx, planned, &diags)
+	have = instanceGroupPoolsFrom(ctx, prior, &diags)
 	return want, have, diags
 }
 
@@ -427,8 +420,7 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 	}
 	defer cancel()
 
-	pools, diags := instanceGroupPoolsFrom(ctx, plan.NodePool)
-	resp.Diagnostics.Append(diags...)
+	pools := instanceGroupPoolsFrom(ctx, plan.NodePool, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -462,11 +454,14 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 	md, diags := plan.metadata().create(ctx)
 	resp.Diagnostics.Append(diags...)
 	body.DisplayName, body.Description = md.DisplayName, md.Description
-	for _, poolID := range sortedKeys(pools) {
+	sizes := checkedGroupPoolSizes(pools, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for _, pool := range sizes {
 		entry := zeroElem(body.NodePools)
-		size := int32(pools[poolID]) //nolint:gosec // bounded by the ClusterType's nodeCountMax
-		entry.NodePool = poolID
-		entry.Size = &size
+		entry.NodePool = pool.id
+		entry.Size = &pool.size
 		body.NodePools = append(body.NodePools, entry)
 	}
 
@@ -497,13 +492,10 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 			addAdvisedError(diags, summary, missingSSHAccessAdvice(plan.SSHAccess, last), err)
 		},
 		wait: func(ctx context.Context, id string) error {
-			read := r.reader(target, id)
 			return instanceGroupStates.awaitSettled(ctx, r.meta.Wait, "the instance group to finish provisioning",
 				func(ctx context.Context) (*k0rdent.InstanceGroup, *http.Response, []byte, error) {
-					body, resp, raw, err := read(ctx)
-					if body != nil {
-						last = body
-					}
+					body, resp, raw, err := r.reader(target, id)(ctx)
+					last = cmp.Or(body, last)
 					return body, resp, raw, err
 				})
 		},
@@ -547,13 +539,12 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 	defer update.cancel()
 	ctx, plan, state, target := update.ctx, update.plan, update.prior, update.target
 	id := state.ID.ValueString()
-	md, changed := update.metadata, update.changed
 	leftFailed := false
-	if changed {
+	if update.changed {
 		updated, err := r.meta.Client.UpdateInstanceGroupWithResponse(ctx, target.region, target.project, id,
 			k0rdent.InstanceGroupUpdateRequest{
-				DisplayName: md.DisplayName,
-				Description: md.Description,
+				DisplayName: update.metadata.DisplayName,
+				Description: update.metadata.Description,
 			})
 		if err != nil || (updated.JSON200 == nil && updated.JSON202 == nil) {
 			httpResp, respBody := updated.HTTPResult()
@@ -572,7 +563,7 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	if scaled || (changed && !leftFailed) {
+	if scaled || (update.changed && !leftFailed) {
 		if err := r.waitForSettled(ctx, target, id, "the instance group to settle"); err != nil {
 			addWaitError(&resp.Diagnostics, "The instance group did not settle after the change", err)
 			return
@@ -616,20 +607,41 @@ func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarge
 		}
 	}
 
+	grown, _ := retainedPoolChanges(want, have)
+	sizes := checkedGroupPoolSizes(grown, &diags)
+	if diags.HasError() || len(sizes) == 0 {
+		return false, diags
+	}
 	var body k0rdent.InstanceGroupScaleRequest
 	pools := derefOrNil(body.NodePools)
-	grown, _ := retainedPoolChanges(want, have)
-	for _, poolID := range sortedKeys(grown) {
+	for _, pool := range sizes {
 		entry := zeroElem(pools)
-		entry.NodePool = poolID
-		entry.Size = int32(grown[poolID]) //nolint:gosec // bounded by the ClusterType's nodeCountMax
+		entry.NodePool = pool.id
+		entry.Size = pool.size
 		pools = append(pools, entry)
-	}
-	if len(pools) == 0 {
-		return false, diags
 	}
 	body.NodePools = &pools
 	return true, r.scaleOnce(ctx, target, id, body)
+}
+
+type instanceGroupPoolSize struct {
+	id   string
+	size int32
+}
+
+func checkedGroupPoolSizes(counts map[string]int64, diags *diag.Diagnostics) []instanceGroupPoolSize {
+	sizes := make([]instanceGroupPoolSize, 0, len(counts))
+	for _, id := range sortedKeys(counts) {
+		size := counts[id]
+		if size < 0 || size > math.MaxInt32 {
+			diags.AddAttributeError(path.Root(nameNodePool).AtMapKey(id).AtName("size"),
+				"Instance group pool size is out of range",
+				fmt.Sprintf("Pool %q requests %d hosts. Use a size from 0 to %d.", id, size, math.MaxInt32))
+			return nil
+		}
+		sizes = append(sizes, instanceGroupPoolSize{id: id, size: int32(size)})
+	}
+	return sizes
 }
 
 // A lifecycle 409 is waited out. A 503 is tolerated only for the provisional window, since some never clear.
@@ -637,8 +649,7 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 	var diags diag.Diagnostics
 
 	var scaled *k0rdent.ScaleInstanceGroupResponse
-	var outcome scaleOutcome
-	attempt := 0
+	blocked, attempt := "", 0
 	err := awaitAdmitted(ctx, r.meta.Wait, "the instance group to admit the scale",
 		func(ctx context.Context) (*http.Response, []byte, error) {
 			attempt++
@@ -672,7 +683,7 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 					k0rdent.InstanceGroupStateUpdating:
 				case k0rdent.InstanceGroupStateFailed, k0rdent.InstanceGroupStateDeleting,
 					k0rdent.InstanceGroupStateDeleted:
-					outcome.blocked = state
+					blocked = state
 					return false, nil, refusal
 				default:
 					return false, nil, unknownStateError(instanceGroupKind, state)
@@ -686,11 +697,7 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 	if err == nil {
 		return diags
 	}
-	outcome.timedOut = isRefusedUntilTimeout(err)
-	outcome.interrupted = isWriteInFlight(err)
-	var apiErr *k0rdent.APIError
-	errors.As(err, &apiErr)
-	addAdvisedError(&diags, "Could not scale the instance group", outcome.advice(apiErr), err)
+	addAdvisedError(&diags, "Could not scale the instance group", scaleAdvice(err, blocked), err)
 	return diags
 }
 
@@ -703,19 +710,15 @@ func logScaleRetry(ctx context.Context, id string, attempt int, refusal *k0rdent
 	})
 }
 
-type scaleOutcome struct {
-	blocked     string // the state of a group whose conflict waiting cannot clear
-	timedOut    bool   // the timeout ran out while the platform kept refusing
-	interrupted bool   // the timeout ran out with a scale request on its way
-}
-
 func isLifecycleConflict(e *k0rdent.APIError) bool {
 	return e.StatusCode == http.StatusConflict && onlyReasons(e, conflictInUse, conflictState)
 }
 
-func (o scaleOutcome) advice(e *k0rdent.APIError) string {
+func scaleAdvice(err error, blocked string) string {
+	var e *k0rdent.APIError
+	errors.As(err, &e)
 	switch {
-	case o.interrupted:
+	case isWriteInFlight(err):
 		return "The timeout ran out while a scale request was on its way, so the platform may have " +
 			"admitted it. Run `terraform apply -refresh-only` before applying again."
 	case e == nil:
@@ -724,13 +727,13 @@ func (o scaleOutcome) advice(e *k0rdent.APIError) string {
 		return "The platform kept answering 503 to the scale, and its message above says why. Some of " +
 			"these clear on their own and some need an operator. Nothing was scaled. Apply again later, " +
 			"and quote the request id if it persists."
-	case o.timedOut:
+	case isRefusedUntilTimeout(err):
 		return "The platform was still refusing the scale when the `update` timeout ran out: another " +
 			"operation on the group was in flight, or its quota accounting had not settled. Nothing was " +
 			"scaled. Apply again, or raise the timeout."
-	case o.blocked != "":
+	case blocked != "":
 		return fmt.Sprintf("The instance group is %s, and the platform scales only an active group, "+
-			"so waiting would not help.", o.blocked)
+			"so waiting would not help.", blocked)
 	case e.HasReason("QUOTA_EXCEEDED"):
 		return quotaAdvice(quotaRefusals(e))
 	case e.HasReason("POOL_COUNT_MISMATCH"):
@@ -808,11 +811,9 @@ func (r *instanceGroupResource) warnDivergedPools(ctx context.Context, req resou
 	// Advisory only: the apply reports a failed read or a refused scale itself.
 	got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, state.ID.ValueString(), nil)
 	if err != nil || got.JSON200 == nil || got.JSON200.NodePools == nil {
-		fields := map[string]any{nameInstanceGroup: state.ID.ValueString()}
-		if got != nil {
-			fields = withRequestID(fields, got.HTTPResponse, got.Body)
-		}
-		tflog.Debug(ctx, "could not read the instance group's pools before planning a scale", fields)
+		answer, raw := got.HTTPResult()
+		tflog.Debug(ctx, "could not read the instance group's pools before planning a scale",
+			withRequestID(map[string]any{nameInstanceGroup: state.ID.ValueString()}, answer, raw))
 		return
 	}
 	// In flight, desiredCount is already the new target while hosts arrive.
@@ -864,17 +865,6 @@ func (r *instanceGroupResource) ops() scopedOps[instanceGroupModel, k0rdent.Inst
 
 func (m instanceGroupModel) scoped() scopedFields {
 	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
-}
-
-func (r *instanceGroupResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	importScoped(ctx, r.meta, importForm{
-		resource: ResourceName(instanceGroupResourceSuffix),
-		key:      "id",
-	}, req, resp)
-}
-
-func (r *instanceGroupResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = scopedIdentitySchema("id", "")
 }
 
 func (r *instanceGroupResource) read(ctx context.Context, target clusterTarget, id string, prior instanceGroupModel) (instanceGroupModel, bool, diag.Diagnostics) {
@@ -1031,11 +1021,10 @@ var instanceGroupStates = stateKind[k0rdent.InstanceGroup]{
 	},
 }
 
-func instanceGroupPoolsFrom(ctx context.Context, m types.Map) (map[string]int64, diag.Diagnostics) {
-	var diags diag.Diagnostics
+func instanceGroupPoolsFrom(ctx context.Context, m types.Map, diags *diag.Diagnostics) map[string]int64 {
 	out := map[string]int64{}
 	if m.IsNull() || m.IsUnknown() {
-		return out, diags
+		return out
 	}
 	var pools map[string]instanceGroupPoolModel
 	diags.Append(m.ElementsAs(ctx, &pools, false)...)
@@ -1045,7 +1034,7 @@ func instanceGroupPoolsFrom(ctx context.Context, m types.Map) (map[string]int64,
 		}
 		out[id] = p.Size.ValueInt64()
 	}
-	return out, diags
+	return out
 }
 
 func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, diags *diag.Diagnostics) {

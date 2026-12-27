@@ -28,6 +28,7 @@ data "k0rdent_security_group" "training_default" {
 
 # What it allows, one line per rule, in the order they're matched.
 output "training_default_rules" {
+  description = "Ingress and egress rules on the training VPC's default group."
   value = concat(
     [for r in data.k0rdent_security_group.training_default.ingress : "in:  ${r.action} ${r.protocol} ${r.source_prefix} to ${r.destination_prefix}"],
     [for r in data.k0rdent_security_group.training_default.egress : "out: ${r.action} ${r.protocol} ${r.source_prefix} to ${r.destination_prefix}"],

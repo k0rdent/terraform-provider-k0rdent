@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestAccPipelineTakenIDSecondState(t *testing.T) {
-	t.Parallel()
-	fakeOnly(t, "the second state deliberately sends a create for an occupied ID")
+func TestAccPipeline_TakenIDSecondState(t *testing.T) { //nolint:paralleltest // The owned fixture takes its turn holding capacity on a real API.
+	if !realAPI {
+		t.Parallel()
+	}
 	owner := newPipelineRun(t, "taken-id", false)
 	defer owner.verifyBackend()
 	uid := owner.create(true)
@@ -38,6 +40,12 @@ func TestAccPipelineTakenIDSecondState(t *testing.T) {
 
 	out = other.expect(1, "apply", "-input=false", "taken.tfplan")
 	mustSay(t, "second state's apply", out, "already exists", "answered 409", "it is not taken over")
+	// The provider can summarize a 409 as a taken ID after reading the owner.
+	// The platform's own error must also say it refused a duplicate.
+	_, refusal, found := strings.Cut(out, "The platform answered 409 Conflict.")
+	if !found || !strings.Contains(refusal, "already exists") {
+		t.Fatalf("the platform's refusal does not identify a duplicate ID:\n%s", out)
+	}
 	other.requireWrites(start, "second state's write sequence",
 		pipelineRequest{method: http.MethodPost, path: clusterCollection, status: http.StatusConflict})
 	other.requireNoManagedState()

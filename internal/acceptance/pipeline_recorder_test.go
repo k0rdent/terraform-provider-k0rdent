@@ -31,7 +31,7 @@ func TestPipelineRecorderInterceptsOnlyTheFirstMatchingWrite(t *testing.T) {
 			t.Cleanup(upstream.Close)
 			fixture := pipelineRequest{method: tc.method, path: path, status: tc.status, fixture: true}
 			r := newPipelineRecorder(t, upstream.URL)
-			defer r.interceptWrite(fixture.method, path, fixture.status)()
+			defer r.interceptWrite(t, fixture.method, path, fixture.status)()
 			client := upstream.Client()
 			send := func(method, path string, status int) {
 				t.Helper()

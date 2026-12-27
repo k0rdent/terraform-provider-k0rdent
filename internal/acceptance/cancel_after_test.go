@@ -66,7 +66,7 @@ func cancelAfterTimeout(t *testing.T, c *cliRun, name, config, settled string) {
 // A scale API v1.3.1 stopped before it changed the cluster leaves it `active`
 // with the old node count. The next plan asks for the scale again, and its
 // apply runs it.
-func TestAccAfterAScaleCancelledBeforeItChangedTheCluster(t *testing.T) {
+func TestAccCluster_AfterAScaleCancelledBeforeItChangedTheCluster(t *testing.T) {
 	t.Parallel()
 	// The cluster is cancelled with the action.
 	skipUnderOpenTofu(t, openTofuHasNoActions)
@@ -104,7 +104,7 @@ func TestAccAfterAScaleCancelledBeforeItChangedTheCluster(t *testing.T) {
 // keeps the old node count and leaves the cluster `failed`. The next plan
 // asks for the scale again, and its apply fails, since the platform refuses a
 // scale of a `failed` cluster. Setting the count back plans clean.
-func TestAccAfterACancelledScale(t *testing.T) {
+func TestAccCluster_AfterACancelledScale(t *testing.T) {
 	t.Parallel()
 	// The cluster is cancelled with the action.
 	skipUnderOpenTofu(t, openTofuHasNoActions)
@@ -145,7 +145,7 @@ func TestAccAfterACancelledScale(t *testing.T) {
 // that names the new one warns, its apply is refused with nothing sent, and
 // `terraform destroy`, which plans first, still removes the cluster. Naming
 // the old version again plans no change.
-func TestAccAfterACancelledUpgrade(t *testing.T) {
+func TestAccCluster_AfterACancelledUpgrade(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	// The cluster is cancelled with the action.
@@ -243,7 +243,7 @@ func checkFakeMetadata(t *testing.T, name, displayName, description, team string
 // Tags, the display name and the description can still change after a
 // cancel. The platform leaves the cluster `failed` through each, so the apply
 // doesn't wait for it to become `active`.
-func TestAccAMetadataChangeToACancelledCluster(t *testing.T) {
+func TestAccCluster_MetadataChangeToACancelledCluster(t *testing.T) {
 	t.Parallel()
 	// The cluster is cancelled with the action.
 	skipUnderOpenTofu(t, openTofuHasNoActions)
@@ -294,7 +294,7 @@ func TestAccAMetadataChangeToACancelledCluster(t *testing.T) {
 
 // A tag change to an `active` cluster still reaches the platform and plans
 // clean after.
-func TestAccATagChangeToAnActiveCluster(t *testing.T) {
+func TestAccCluster_TagChangeToAnActiveCluster(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -351,7 +351,7 @@ func scaleExecution(t *testing.T, name string) string {
 // count. The apply fails with the provider's own error saying so, state keeps
 // the count the platform has, and the next plan asks for the scale again,
 // which the next apply runs.
-func TestAccAScaleCancelledFromOutsideTheApply(t *testing.T) {
+func TestAccCluster_ScaleCancelledFromOutsideTheApply(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -393,8 +393,8 @@ func TestAccAScaleCancelledFromOutsideTheApply(t *testing.T) {
 	if err == nil {
 		t.Fatalf("the apply whose scale was cancelled passed:\n%s", out)
 	}
-	mustSay(t, "the apply", out, "The scale was cancelled", "still has 1 node(s) in `gpu-workers`",
-		"The next plan asks for the scale again")
+	mustSay(t, "the apply", out, "The scale was cancelled", "with 1 node(s) in `gpu-workers` (requested 2)",
+		"Run a new plan to refresh the counts before retrying the scale.")
 	if strings.Contains(out, "inconsistent result") {
 		t.Errorf("the apply left Terraform to report an inconsistent result:\n%s", out)
 	}

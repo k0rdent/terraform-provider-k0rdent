@@ -3,12 +3,16 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -106,5 +110,96 @@ func TestScaleInterruptedWhileRefusedSaysSo(t *testing.T) {
 	}
 	if !strings.Contains(text, "interrupted") {
 		t.Errorf("an interrupted scale reads as a refusal:\n%s", text)
+	}
+}
+
+func TestScaleReportsItsTimeoutAtTheJoinedSize(t *testing.T) {
+	t.Parallel()
+	var body k0rdent.ClusterScaleRequest
+	if err := json.Unmarshal([]byte(`{"nodePools":[{"id":"workers","nodeCount":3}]}`), &body); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, readExecution, status string
+		wantError                   bool
+	}{
+		{"own timeout", "scale-1", "failed", true},
+		{"later timeout", "scale-2", "failed", false},
+		{"success", "scale-1", "succeeded", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := scaleResultServer(t, tc.readExecution, tc.status)
+			resource := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			diags := resource.scaleOnce(t.Context(), heldTestCluster(resource, ""), body)
+			if diags.HasError() != tc.wantError {
+				t.Fatalf("scale errors = %v, want error %t", diags.Errors(), tc.wantError)
+			}
+			if tc.wantError && !strings.Contains(diagText(diags), "2 node(s) in `workers` (requested 3)") {
+				t.Errorf("scale diagnostic lacks observed and requested counts: %s", diagText(diags))
+			}
+		})
+	}
+}
+
+func scaleResultServer(t *testing.T, execution, status string) *httptest.Server {
+	t.Helper()
+	op := map[string]string{"executionId": execution, "status": status}
+	if status == "failed" {
+		op["reason"] = "TIMEOUT"
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == http.MethodPost:
+			writeTestJSON(t, w, http.StatusOK, map[string]any{
+				"id": "c1", "state": "scaling",
+				"operation": map[string]string{"executionId": "scale-1", "status": "running"},
+			})
+		case strings.Contains(req.URL.Path, "/runtime/events"):
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"events": []any{}})
+		default:
+			writeTestJSON(t, w, http.StatusOK, map[string]any{
+				"id": "c1", "state": "active", "operation": op,
+				"nodePools": []map[string]any{{"id": "workers", "nodeCount": 2}},
+			})
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestAScaleRefusedUnderAnotherUIDIsNotSentAgain(t *testing.T) {
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	api := &upgradeAPI{bound: 1, state: "active", workers: 2, settlingScales: 1, settlingScaleBody: conflictV13(""),
+		uidAt: func(int) string { return other }}
+	r := &clusterResource{meta: testClusterMeta(t, api.serve(t).URL, time.Minute)}
+	up, _ := poolChanges(map[string]int{"workers": 3}, map[string]int{"workers": 2})
+	diags := r.scaleEach(context.Background(), heldTestCluster(r, held), up)
+	if got := fmt.Sprint(api.calls); !diags.HasError() || got != "[scale 3]" {
+		t.Errorf("calls = %s, want one refused scale; diagnostics:\n%s", got, diagText(diags))
+	}
+}
+
+func TestAClusterWriteAnsweredWithoutAClusterSaysSo(t *testing.T) {
+	for name, write := range map[string]func(*clusterResource) diag.Diagnostics{
+		"scale": func(r *clusterResource) diag.Diagnostics {
+			return r.scaleOnce(context.Background(), heldTestCluster(r, ""), k0rdent.ClusterScaleRequest{})
+		},
+		"storage raise": func(r *clusterResource) diag.Diagnostics {
+			return r.raiseStorage(context.Background(), heldTestCluster(r, ""), types.Int64Value(250),
+				func(context.Context) error { return nil })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(server.Close)
+			text := diagText(write(&clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}))
+			if !strings.Contains(text, "answered 204 No Content with no cluster") || requests.Load() != 1 {
+				t.Errorf("%d requests, diagnostics:\n%s", requests.Load(), text)
+			}
+		})
 	}
 }

@@ -61,7 +61,7 @@ resource %q "test" {
 `, instanceGroupType, name, clusterTypeRef, size)
 }
 
-func TestAccCluster(t *testing.T) {
+func TestAccCompute_Cluster(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cluster"
 	start := poolStart(2)
@@ -72,12 +72,12 @@ func TestAccCluster(t *testing.T) {
 			{
 				Config: clusterConfig(name, start),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "id", name),
-					resource.TestCheckResourceAttr(clusterAddr, "state", "active"),
+					recordTestCheckResourceAttr(clusterAddr, "id", name),
+					recordTestCheckResourceAttr(clusterAddr, "state", "active"),
 					// The scope has to reach state, or a later provider-block
 					// change retargets this resource instead of replacing it.
-					resource.TestCheckResourceAttr(clusterAddr, "region", accRegion),
-					resource.TestCheckResourceAttr(clusterAddr, "project", accProject),
+					recordTestCheckResourceAttr(clusterAddr, "region", accRegion),
+					recordTestCheckResourceAttr(clusterAddr, "project", accProject),
 				),
 			},
 			{
@@ -86,7 +86,7 @@ func TestAccCluster(t *testing.T) {
 			},
 			{
 				Config: clusterConfig(name, start+1), // scale in place
-				Check: resource.TestCheckResourceAttr(
+				Check: recordTestCheckResourceAttr(
 					clusterAddr, "node_pool."+accWorkerPool+".node_count", strconv.Itoa(start+1)),
 			},
 			{
@@ -117,7 +117,7 @@ func TestAccCluster(t *testing.T) {
 	})
 }
 
-func TestAccInstanceGroup(t *testing.T) {
+func TestAccCompute_InstanceGroup(t *testing.T) {
 	t.Parallel()
 	const name = "acc-hosts"
 	accTest(t, resource.TestCase{
@@ -129,10 +129,10 @@ func TestAccInstanceGroup(t *testing.T) {
 				// configuration doesn't name, so it stays out of state.
 				Config: instanceGroupConfig(name, 1),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(instanceGroupAddr, "id", name),
-					resource.TestCheckResourceAttr(instanceGroupAddr, "region", accRegion),
-					resource.TestCheckResourceAttr(instanceGroupAddr, "project", accProject),
-					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.%", "1"),
+					recordTestCheckResourceAttr(instanceGroupAddr, "id", name),
+					recordTestCheckResourceAttr(instanceGroupAddr, "region", accRegion),
+					recordTestCheckResourceAttr(instanceGroupAddr, "project", accProject),
+					recordTestCheckResourceAttr(instanceGroupAddr, "node_pool.%", "1"),
 				),
 			},
 			{
@@ -148,10 +148,10 @@ data %q "read" {
 }
 `, instanceGroupType, name, instanceGroupType),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "2"),
-					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.%", "1"),
-					resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".desired_count", "2"),
-					resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools.control-plane.desired_count", "1"),
+					recordTestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "2"),
+					recordTestCheckResourceAttr(instanceGroupAddr, "node_pool.%", "1"),
+					recordTestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".desired_count", "2"),
+					recordTestCheckResourceAttr(instanceGroupDataAddr, "node_pools.control-plane.desired_count", "1"),
 				),
 			},
 			{

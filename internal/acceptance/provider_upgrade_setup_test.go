@@ -303,7 +303,7 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 		t.Error(acceptErr)
 	}
 	if dir == changedWalkthrough && planErr == nil && len(found) == 0 && !t.Failed() {
-		t.Run("then this build scales it, adds a create token and destroys it", func(t *testing.T) {
+		t.Run("then this build scales it, sets a create token and adopts it from fresh state", func(t *testing.T) {
 			changeAfterUpgrade(t, w)
 		})
 	}

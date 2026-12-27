@@ -74,18 +74,26 @@ func assess(tree fs.FS, paths []string, source sourceEvidence, tests repoTests) 
 		return nil, err
 	}
 	quality := ci.goQualityFailures(tree, executeChecker)
-	unitAndAcceptance := ci.missingCommands("test", "make test", "testacc", "make testacc", "testacc-opentofu", "make testacc TF_BIN=tofu")
+	unitAndAcceptance := ci.missingCommands(
+		"test", "make test-unit",
+		"testacc", "make test-fake-lifecycle",
+		"testacc-opentofu", "make test-fake-lifecycle TF_BIN=tofu",
+	)
 	unitAndAcceptance = append(unitAndAcceptance, raceTestFailures(executeChecker)...)
+	nativeRules, gosecFailures := checkGosecBudget(source.gosec, gosecBudget)
+	suppressionFailures := slices.Concat(source.nolint, gosecFailures, ci.missingCommands("test", "make nolint-check"))
 	return []result{
 		{"Test strength / no direct sleeps in Go tests", 12, fmt.Sprintf("AST found %d direct time.Sleep calls.", len(source.sleeps)), source.sleeps},
 		{"Test strength / Go packages have runnable tests", 12, fmt.Sprintf("%d of %d testable Go packages declare a runnable Test or Fuzz entry point.", source.packages-len(source.untested), source.packages), source.untested},
 		{"Test strength / test skips give a reason", 6, fmt.Sprintf("%d of %d skip calls give a reason.", source.skipSites-len(source.skips), source.skipSites), source.skips},
-		{"Test strength / unit and both acceptance jobs run", 10, "Checks that make test enables the Go race detector and CI runs acceptance under Terraform and OpenTofu.",
+		{"Test strength / unit and both acceptance jobs run", 10, "Checks that make test-unit enables the Go race detector and CI runs fake acceptance under Terraform and OpenTofu.",
 			unitAndAcceptance},
 		{"Gate integrity / all CI jobs count toward CI", 9, ciPath + " requires every job and checks each result for success.", ci.aggregateFailures()},
 		{"Gate integrity / real API and pipeline checks", 8, "Checks the real API record and its negative control in CI, and runs the TESTING.md index test.",
 			append(ci.missingCommands("real-api-record", "make real-api-record-check", "real-api-record", "make real-api-check-test"), tests.failures(pipelineIndex)...)},
-		{"Gate integrity / all lint suppressions give a reason", 8, fmt.Sprintf("Checked %d Go line-comment directives.", source.suppressions), source.nolint},
+		{"Gate integrity / lint reasons and native gosec exception budget", 8,
+			fmt.Sprintf("Checked %d Go lint directives and %d native gosec rule exceptions.", source.suppressions, nativeRules),
+			suppressionFailures},
 		{"Supply chain / GitHub Actions pins and checkout credentials", 8, "Checks action pins, checkout credentials, lint beyond go vet and an enforced Go formatter.",
 			slices.Concat(ci.missingCommands("release-validation", "make workflow-actions-test"), tests.failures(workflowPins), quality)},
 		{"Supply chain / dependency updates and vulnerability scanning", 8, dependabot + " schedules gomod and github-actions, with govulncheck wired in CI.",

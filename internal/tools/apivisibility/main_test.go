@@ -146,7 +146,7 @@ func TestVisibilityFromStructure(t *testing.T) {
  },
  "source": {
   "releaseTag": "v9.9.9",
-  "sha256": "` + sha(contract) + `"
+  "sha256": "` + sha(t, contract) + `"
  }
 }
 `
@@ -165,10 +165,11 @@ func TestVisibilityFromStructure(t *testing.T) {
 	}
 }
 
-func sha(s string) string {
+func sha(t *testing.T, s string) string {
+	t.Helper()
 	v, err := parse([]byte(s))
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
 	}
 	return v.Source.SHA256
 }

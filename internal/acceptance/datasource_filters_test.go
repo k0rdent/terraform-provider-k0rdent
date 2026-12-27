@@ -37,7 +37,7 @@ resource %q %q {
 // Three networks, one matching all three filters. Each of the other two
 // fails exactly one of them, so a filter that did nothing would show up as a
 // second row.
-func TestAccNetworksDataSourceFiltersOnTagsNameAndState(t *testing.T) {
+func TestAccDataSourceFilters_NetworksDataSourceFiltersOnTagsNameAndState(t *testing.T) {
 	t.Parallel()
 	list := "data." + networksType + ".prod"
 	project := ownProject(t, "acc-networks-filtered")
@@ -62,16 +62,16 @@ data %q "none" {
 }
 `, networksType, networkType, networkType, networkType, networksType, networkType, networkType, networkType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(list, "networks.#", "1"),
-				resource.TestCheckResourceAttr(list, "ids.#", "1"),
-				resource.TestCheckResourceAttr(list, "ids.0", "acc-filter-net-a"),
-				resource.TestCheckResourceAttr(list, "networks.0.display_name", "prod-a"),
+				recordTestCheckResourceAttr(list, "networks.#", "1"),
+				recordTestCheckResourceAttr(list, "ids.#", "1"),
+				recordTestCheckResourceAttr(list, "ids.0", "acc-filter-net-a"),
+				recordTestCheckResourceAttr(list, "networks.0.display_name", "prod-a"),
 				// Two: the configuration's own, and not the create token the
 				// provider adds to find a create whose answer was lost.
-				resource.TestCheckResourceAttr(list, "networks.0.tags.%", "2"),
-				resource.TestCheckResourceAttr(list, "networks.0.tags.env", "prod"),
-				resource.TestCheckResourceAttr(list, "networks.0.tags.suite", "acc-filters"),
-				resource.TestCheckResourceAttr("data."+networksType+".none", "networks.#", "0"),
+				recordTestCheckResourceAttr(list, "networks.0.tags.%", "2"),
+				recordTestCheckResourceAttr(list, "networks.0.tags.env", "prod"),
+				recordTestCheckResourceAttr(list, "networks.0.tags.suite", "acc-filters"),
+				recordTestCheckResourceAttr("data."+networksType+".none", "networks.#", "0"),
 			),
 		}}),
 	})
@@ -81,7 +81,7 @@ data %q "none" {
 // the path that sends it. The other two still run in the provider. Each
 // group but the kept one fails exactly one filter, so dropping any filter
 // lets a second group through, and `failed` has to find none of them.
-func TestAccSecurityGroupsDataSourceFiltersOnTagsNameAndState(t *testing.T) {
+func TestAccDataSourceFilters_SecurityGroupDataSourceFiltersOnTagsNameAndState(t *testing.T) {
 	t.Parallel()
 	list := "data." + securityGroupsType + ".mine"
 	project := ownProject(t, "acc-groups-filtered")
@@ -126,13 +126,13 @@ data %[2]q "failed" {
 }
 `, securityGroupType, securityGroupsType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(list, "security_groups.#", "1"),
-				resource.TestCheckResourceAttr(list, "ids.0", "acc-filter-sg-kept"),
+				recordTestCheckResourceAttr(list, "security_groups.#", "1"),
+				recordTestCheckResourceAttr(list, "ids.0", "acc-filter-sg-kept"),
 				// One: the create token stays out of what's reported.
-				resource.TestCheckResourceAttr(list, "security_groups.0.tags.%", "1"),
-				resource.TestCheckResourceAttr(list, "security_groups.0.tags.suite", "acc-filters-sg"),
-				resource.TestCheckResourceAttr(list, "security_groups.0.state", "active"),
-				resource.TestCheckResourceAttr("data."+securityGroupsType+".failed", "security_groups.#", "0"),
+				recordTestCheckResourceAttr(list, "security_groups.0.tags.%", "1"),
+				recordTestCheckResourceAttr(list, "security_groups.0.tags.suite", "acc-filters-sg"),
+				recordTestCheckResourceAttr(list, "security_groups.0.state", "active"),
+				recordTestCheckResourceAttr("data."+securityGroupsType+".failed", "security_groups.#", "0"),
 			),
 		}}),
 	})
@@ -141,7 +141,7 @@ data %[2]q "failed" {
 // A peering carries tags and a display name too, and the list now reports
 // both, so what the filter matched can be read back. Each peering but the
 // tagged one fails exactly one filter, and `failed` has to find none.
-func TestAccVPCPeeringsDataSourceFiltersOnTagsAndName(t *testing.T) {
+func TestAccDataSourceFilters_VPCPeeringDataSourceFiltersOnTagsAndName(t *testing.T) {
 	t.Parallel()
 	const cluster = "acc-filter-peer-owner"
 	var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
@@ -202,13 +202,13 @@ data %[2]q "failed" {
 }
 `, peeringType, peeringsType, cluster, clusterType, remote, remote2, remote3),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(list, "peerings.#", "1"),
-				resource.TestCheckResourceAttr(list, "peerings.0.id", "acc-filter-peer-tagged"),
-				resource.TestCheckResourceAttr(list, "peerings.0.display_name", "to-inference"),
+				recordTestCheckResourceAttr(list, "peerings.#", "1"),
+				recordTestCheckResourceAttr(list, "peerings.0.id", "acc-filter-peer-tagged"),
+				recordTestCheckResourceAttr(list, "peerings.0.display_name", "to-inference"),
 				// One: the create token stays out of what's reported.
-				resource.TestCheckResourceAttr(list, "peerings.0.tags.%", "1"),
-				resource.TestCheckResourceAttr(list, "peerings.0.tags.route", "inference"),
-				resource.TestCheckResourceAttr("data."+peeringsType+".failed", "peerings.#", "0"),
+				recordTestCheckResourceAttr(list, "peerings.0.tags.%", "1"),
+				recordTestCheckResourceAttr(list, "peerings.0.tags.route", "inference"),
+				recordTestCheckResourceAttr("data."+peeringsType+".failed", "peerings.#", "0"),
 			),
 		}},
 	})
@@ -216,7 +216,7 @@ data %[2]q "failed" {
 
 // The organizations come from the fake's fixture, so nothing is created:
 // `org-empty` is the one whose display name is exactly "empty".
-func TestAccOrganizationsDataSourceFiltersOnName(t *testing.T) {
+func TestAccDataSourceFilters_OrganizationDataSourceFiltersOnName(t *testing.T) {
 	fakeOnly(t, "it reads the empty organization the fake seeds")
 	t.Parallel()
 	list := "data." + organizationsType + ".empty"
@@ -229,8 +229,8 @@ data %q "empty" {
 }
 `, organizationsType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(list, "ids.#", "1"),
-				resource.TestCheckResourceAttr(list, "ids.0", "org-empty"),
+				recordTestCheckResourceAttr(list, "ids.#", "1"),
+				recordTestCheckResourceAttr(list, "ids.0", "org-empty"),
 			),
 		}},
 	})
@@ -239,7 +239,7 @@ data %q "empty" {
 // Every host in the fake is running, so `stopped` keeps none of a group's
 // hosts and `running` keeps them all: two workers and the control-plane host
 // the platform adds. The state goes to the platform as `inStates`.
-func TestAccInstancesDataSourceFiltersOnState(t *testing.T) {
+func TestAccDataSourceFilters_InstancesDataSourceFiltersOnState(t *testing.T) {
 	t.Parallel()
 	const group = "acc-filter-hosts"
 	running, stopped := "data."+instancesType+".running", "data."+instancesType+".stopped"
@@ -259,9 +259,9 @@ data %q "stopped" {
 }
 `, instancesType, instanceGroupType, instancesType, instanceGroupType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(running, "instances.#", "3"),
-				resource.TestCheckResourceAttr(stopped, "instances.#", "0"),
-				resource.TestCheckResourceAttr(stopped, "ids.#", "0"),
+				recordTestCheckResourceAttr(running, "instances.#", "3"),
+				recordTestCheckResourceAttr(stopped, "instances.#", "0"),
+				recordTestCheckResourceAttr(stopped, "ids.#", "0"),
 			),
 		}},
 	})
@@ -274,7 +274,7 @@ data %q "stopped" {
 // Each group also holds the control-plane host the platform adds.
 // The data sources depend on the group so they're read after the
 // replacement, not at plan.
-func TestAccInstancesDataSourceFindsDeletedRecords(t *testing.T) {
+func TestAccDataSourceFilters_InstancesDataSourceFindsDeletedRecords(t *testing.T) {
 	t.Parallel()
 	const group = "acc-filter-released"
 	deleted, running := "data."+instancesType+".deleted", "data."+instancesType+".running"
@@ -298,16 +298,16 @@ data %[1]q "running" {
 			{
 				Config: instanceGroupConfig(group, 2) + reads,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(deleted, "instances.#", "0"),
-					resource.TestCheckResourceAttr(running, "instances.#", "3"),
+					recordTestCheckResourceAttr(deleted, "instances.#", "0"),
+					recordTestCheckResourceAttr(running, "instances.#", "3"),
 				),
 			},
 			{
-				Config: permitReplace(instanceGroupConfig(group, 1), instanceGroupType) + reads,
+				Config: permitReplace(t, instanceGroupConfig(group, 1), instanceGroupType) + reads,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(deleted, "instances.#", "3"),
-					resource.TestCheckResourceAttr(deleted, "instances.0.state", "deleted"),
-					resource.TestCheckResourceAttr(running, "instances.#", "2"),
+					recordTestCheckResourceAttr(deleted, "instances.#", "3"),
+					recordTestCheckResourceAttr(deleted, "instances.0.state", "deleted"),
+					recordTestCheckResourceAttr(running, "instances.#", "2"),
 				),
 			},
 		},
@@ -318,7 +318,7 @@ data %[1]q "running" {
 // filter with a null value, or asking for only deprecated types while
 // excluding them, fails the plan on the attribute. Nothing is read: the step is plan-only and the
 // fake would answer a read.
-func TestAccDataSourceFiltersAreCheckedAtPlan(t *testing.T) {
+func TestAccDataSourceFilters_DataSourceFiltersAreCheckedAtPlan(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct{ config, want string }{
 		"regex": {

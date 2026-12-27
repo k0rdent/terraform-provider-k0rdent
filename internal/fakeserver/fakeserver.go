@@ -1,6 +1,7 @@
 package fakeserver
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/apiaudit"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 const pkg = "github.com/k0rdent/terraform-provider-k0rdent/internal/tools/fakeapi"
@@ -82,14 +84,16 @@ func Start(o Options) (*Fake, error) {
 		return nil, err
 	}
 
-	deadline := time.Now().Add(10 * time.Second)
-	for fake.URL == "" && time.Now().Before(deadline) {
-		if raw, rerr := os.ReadFile(o.URLFile); rerr == nil && strings.HasSuffix(string(raw), "\n") {
-			fake.URL = strings.TrimSpace(string(raw))
-			break
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	testwait.Until(ctx, 50*time.Millisecond, func() bool {
+		raw, readErr := os.ReadFile(o.URLFile)
+		if readErr != nil || !strings.HasSuffix(string(raw), "\n") {
+			return false
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		fake.URL = strings.TrimSpace(string(raw))
+		return true
+	})
 	if fake.URL == "" {
 		return fail(errors.New("the fake never printed its URL"))
 	}
@@ -103,12 +107,16 @@ func Start(o Options) (*Fake, error) {
 	if err != nil {
 		return fail(fmt.Errorf("the fake printed %q, which is not a URL: %w", fake.URL, err))
 	}
-	for time.Now().Before(deadline) {
-		if conn, err := net.DialTimeout("tcp", u.Host, time.Second); err == nil {
-			_ = conn.Close()
-			return fake, nil
+	dialer := net.Dialer{Timeout: time.Second}
+	if testwait.Until(ctx, 50*time.Millisecond, func() bool {
+		conn, err := dialer.DialContext(ctx, "tcp", u.Host)
+		if err != nil {
+			return false
 		}
-		time.Sleep(50 * time.Millisecond)
+		_ = conn.Close()
+		return true
+	}) {
+		return fake, nil
 	}
 	return fail(fmt.Errorf("the fake never accepted a connection on %s", u.Host))
 }

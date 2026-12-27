@@ -24,7 +24,7 @@ var (
 
 // `org-empty` holds no project, so `projects` cannot report it. The list
 // does, at one row a page, and the project goes in it by the id read there.
-func TestAccOrganizationsGiveTheFirstProjectItsOrganization(t *testing.T) {
+func TestAccLookup_OrganizationGiveTheFirstProjectItsOrganization(t *testing.T) {
 	fakeOnly(t, "it reads the empty organization the fake seeds")
 	t.Parallel()
 	const id = "acc-first-project"
@@ -47,20 +47,20 @@ resource %q "test" {
 }
 `, organizationsType, organizationType, organizationsType, projectType, id, organizationType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(list, "ids.#", "2"),
-				resource.TestCheckResourceAttr(list, "ids.0", "org-demo"),
-				resource.TestCheckResourceAttr(list, "ids.1", "org-empty"),
-				resource.TestCheckResourceAttr(list, "organizations.1.status", "active"),
-				resource.TestCheckResourceAttr(one, "status", "active"),
-				resource.TestCheckResourceAttr(one, "self_link", "/v1/regions/global/organizations/org-empty"),
-				resource.TestCheckResourceAttr(projectAddr, "organization_id", "org-empty"),
+				recordTestCheckResourceAttr(list, "ids.#", "2"),
+				recordTestCheckResourceAttr(list, "ids.0", "org-demo"),
+				recordTestCheckResourceAttr(list, "ids.1", "org-empty"),
+				recordTestCheckResourceAttr(list, "organizations.1.status", "active"),
+				recordTestCheckResourceAttr(one, "status", "active"),
+				recordTestCheckResourceAttr(one, "self_link", "/v1/regions/global/organizations/org-empty"),
+				recordTestCheckResourceAttr(projectAddr, "organization_id", "org-empty"),
 			),
 		}},
 	})
 }
 
 // A filter on status reaches the platform: nothing in the fake is suspended.
-func TestAccOrganizationsFilterOnStatus(t *testing.T) {
+func TestAccLookup_OrganizationFilterOnStatus(t *testing.T) {
 	t.Parallel()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
@@ -70,14 +70,14 @@ data %q "suspended" {
   status = "suspended"
 }
 `, organizationsType),
-			Check: resource.TestCheckResourceAttr("data."+organizationsType+".suspended", "ids.#", "0"),
+			Check: recordTestCheckResourceAttr("data."+organizationsType+".suspended", "ids.#", "0"),
 		}},
 	})
 }
 
 // The other half of the test below: a literal that names no member's
 // interface is refused, so that test's pass rests on the value it read.
-func TestAccAFileStoreGrantNarrowedToNoMemberIsRefused(t *testing.T) {
+func TestAccLookup_FileStoreGrantNarrowedToNoMemberIsRefused(t *testing.T) {
 	t.Parallel()
 	const group = "acc-narrowed-literal"
 	accTest(t, resource.TestCase{
@@ -108,7 +108,7 @@ resource %q "test" {
 // and the grant resolves to that one host's address. The fake refuses a
 // narrowed selector that matches no member's interface, as the contract says
 // the platform does, so a value that did not come from the group fails here.
-func TestAccInstancesNarrowAFileStoreGrant(t *testing.T) {
+func TestAccLookup_FileStoreGrantInstancesNarrowAFileStoreGrant(t *testing.T) {
 	t.Parallel()
 	const group, store = "acc-narrowed", "acc-narrowed-store"
 	list, one := "data."+instancesType+".group", "data."+instanceType+".first"
@@ -150,23 +150,23 @@ resource %q "test" {
 				fileStoreType, store, instanceGroupType),
 			Check: resource.ComposeAggregateTestCheckFunc(
 				// Two workers, and the control-plane host the platform adds.
-				resource.TestCheckResourceAttr(list, "instances.#", "3"),
-				resource.TestCheckResourceAttr(list, "instances.0.instance_group", group),
-				resource.TestCheckResourceAttr(list, "instances.0.state", "running"),
-				resource.TestCheckResourceAttr(list, "instances.0.network_interfaces.#", "2"),
-				resource.TestCheckResourceAttr(list, "instances.0.network_interfaces.0.type", "ethernet"),
-				resource.TestCheckResourceAttrSet(list, "instances.0.network_interfaces.0.mac_address"),
+				recordTestCheckResourceAttr(list, "instances.#", "3"),
+				recordTestCheckResourceAttr(list, "instances.0.instance_group", group),
+				recordTestCheckResourceAttr(list, "instances.0.state", "running"),
+				recordTestCheckResourceAttr(list, "instances.0.network_interfaces.#", "2"),
+				recordTestCheckResourceAttr(list, "instances.0.network_interfaces.0.type", "ethernet"),
+				recordTestCheckResourceAttrSet(list, "instances.0.network_interfaces.0.mac_address"),
 				resource.TestCheckNoResourceAttr(list, "instances.0.network_interfaces.0.guid"),
-				resource.TestCheckResourceAttr(list, "instances.0.network_interfaces.1.type", "infiniband"),
-				resource.TestCheckResourceAttrSet(list, "instances.0.network_interfaces.1.guid"),
-				resource.TestCheckResourceAttrPair(one, "id", list, "instances.0.id"),
-				resource.TestCheckResourceAttrPair(one, "network_interfaces.0.mac_address",
+				recordTestCheckResourceAttr(list, "instances.0.network_interfaces.1.type", "infiniband"),
+				recordTestCheckResourceAttrSet(list, "instances.0.network_interfaces.1.guid"),
+				recordTestCheckResourceAttrPair(one, "id", list, "instances.0.id"),
+				recordTestCheckResourceAttrPair(one, "network_interfaces.0.mac_address",
 					list, "instances.0.network_interfaces.0.mac_address"),
-				resource.TestCheckResourceAttrPair(fileStoreAddr, "consumers."+group+".network.mac_address",
+				recordTestCheckResourceAttrPair(fileStoreAddr, "consumers."+group+".network.mac_address",
 					one, "network_interfaces.0.mac_address"),
-				resource.TestCheckResourceAttr(fileStoreAddr, status+"state", "active"),
-				resource.TestCheckResourceAttr(fileStoreAddr, status+"resolved_addresses.#", "1"),
-				resource.TestCheckResourceAttrPair(fileStoreAddr, status+"resolved_addresses.0",
+				recordTestCheckResourceAttr(fileStoreAddr, status+"state", "active"),
+				recordTestCheckResourceAttr(fileStoreAddr, status+"resolved_addresses.#", "1"),
+				recordTestCheckResourceAttrPair(fileStoreAddr, status+"resolved_addresses.0",
 					one, "network_interfaces.0.ip_addresses.0"),
 			),
 		}},

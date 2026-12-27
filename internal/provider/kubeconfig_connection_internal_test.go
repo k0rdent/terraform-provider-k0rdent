@@ -49,7 +49,7 @@ users:
 
 func TestTheConnectionComesFromTheCurrentContext(t *testing.T) {
 	t.Parallel()
-	got, warnings := parseKubeconfigConnection(twoContexts)
+	got, warnings, _ := parseKubeconfigDetails(twoContexts, false)
 	if len(warnings) > 0 {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}
@@ -64,7 +64,7 @@ func TestTheConnectionComesFromTheCurrentContext(t *testing.T) {
 // The shape the fake serves: a token, a server, no CA.
 func TestATokenKubeconfigWithNoCAHasNoCA(t *testing.T) {
 	t.Parallel()
-	got, warnings := parseKubeconfigConnection(`apiVersion: v1
+	got, warnings, _ := parseKubeconfigDetails(`apiVersion: v1
 kind: Config
 clusters:
 - name: c1
@@ -76,7 +76,7 @@ current-context: c1
 users:
 - name: fake-admin
   user: {token: not-a-real-token}
-`)
+`, false)
 	if len(warnings) > 0 {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}
@@ -88,9 +88,9 @@ users:
 
 func TestAClientCertificateKubeconfigHandsOverPEM(t *testing.T) {
 	t.Parallel()
-	got, warnings := parseKubeconfigConnection(`clusters:
+	got, warnings, _ := parseKubeconfigDetails(`clusters:
 - name: c
-  cluster: {server: "https://c.invalid", certificate-authority-data: ` + b64(testCAPEM) + `}
+  cluster: {server: "https://c.invalid", certificate-authority-data: `+b64(testCAPEM)+`}
 contexts:
 - name: c
   context: {cluster: c, user: u}
@@ -98,9 +98,9 @@ current-context: c
 users:
 - name: u
   user:
-    client-certificate-data: ` + b64(testCertPEM) + `
-    client-key-data: ` + b64(testKeyPEM) + `
-`)
+    client-certificate-data: `+b64(testCertPEM)+`
+    client-key-data: `+b64(testKeyPEM)+`
+`, false)
 	if len(warnings) > 0 {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}
@@ -115,7 +115,7 @@ users:
 
 func TestASingleContextIsTakenWithoutACurrentContext(t *testing.T) {
 	t.Parallel()
-	got, warnings := parseKubeconfigConnection(`clusters:
+	got, warnings, _ := parseKubeconfigDetails(`clusters:
 - name: c
   cluster: {server: "https://c.invalid"}
 contexts:
@@ -124,7 +124,7 @@ contexts:
 users:
 - name: u
   user: {token: t}
-`)
+`, false)
 	if len(warnings) > 0 {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}
@@ -155,7 +155,7 @@ func TestAConnectionThatCannotBeChosenIsLeftEmpty(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			got, warnings := parseKubeconfigConnection(tc.body)
+			got, warnings, _ := parseKubeconfigDetails(tc.body, false)
 			if got != (kubeconfigConnection{}) {
 				t.Errorf("parsed attributes set: %+v", got)
 			}
@@ -200,7 +200,7 @@ users:
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			got, warnings := parseKubeconfigConnection(base + tc.user)
+			got, warnings, _ := parseKubeconfigDetails(base+tc.user, false)
 			if got != (kubeconfigConnection{}) {
 				t.Errorf("parsed attributes set: %+v", got)
 			}
@@ -219,7 +219,7 @@ users:
 // cluster_ca_certificate makes the kubernetes provider trust the system roots.
 func TestACAThatIsNotBase64IsNamed(t *testing.T) {
 	t.Parallel()
-	got, warnings := parseKubeconfigConnection(strings.Replace(twoContexts, b64(testCAPEM), "not!base64", 1))
+	got, warnings, _ := parseKubeconfigDetails(strings.Replace(twoContexts, b64(testCAPEM), "not!base64", 1), false)
 	if got.ClusterCACertificate != "" || got.Host == "" || got.Token == "" {
 		t.Errorf("got %+v", got)
 	}
@@ -232,8 +232,8 @@ func TestACAThatIsNotBase64IsNamed(t *testing.T) {
 // kubeconfig, not this one.
 func TestACAFileIsNamed(t *testing.T) {
 	t.Parallel()
-	got, warnings := parseKubeconfigConnection(strings.Replace(twoContexts,
-		"certificate-authority-data: "+b64(testCAPEM), "certificate-authority: /etc/ca.pem", 1))
+	got, warnings, _ := parseKubeconfigDetails(strings.Replace(twoContexts,
+		"certificate-authority-data: "+b64(testCAPEM), "certificate-authority: /etc/ca.pem", 1), false)
 	if got.ClusterCACertificate != "" || got.Host == "" {
 		t.Errorf("got %+v", got)
 	}
@@ -258,7 +258,7 @@ func TestAClusterSettingThatIsNotHandedOverIsNamed(t *testing.T) {
 			checkDirectConnectionWarning(t, strings.Replace(twoContexts, ca, ca+"\n    "+c.line, 1), setting, c.argument)
 		})
 	}
-	_, warnings := parseKubeconfigConnection(strings.Replace(twoContexts, ca, ca+"\n    insecure-skip-tls-verify: false", 1))
+	_, warnings, _ := parseKubeconfigDetails(strings.Replace(twoContexts, ca, ca+"\n    insecure-skip-tls-verify: false", 1), false)
 	if len(warnings) != 0 {
 		t.Errorf("insecure-skip-tls-verify: false warns %q, want nothing: it's the default", warnings)
 	}
@@ -282,13 +282,13 @@ func TestARelayedConnectionsWarningsAreTheRelays(t *testing.T) {
 		})
 	}
 	body := strings.Replace(twoContexts, ca, ca+"\n    tls-server-name: api.training.invalid", 1)
-	got, _ := parseKubeconfigConnectionFor(body, true)
+	got, _, _ := parseKubeconfigDetails(body, true)
 	if got.TLSServerName != "api.training.invalid" {
 		t.Errorf("tls-server-name is %q, want it for the relay", got.TLSServerName)
 	}
 	noToken := strings.Replace(body, "{token: training-token}",
 		"{client-certificate-data: "+b64(testCertPEM)+", client-key-data: "+b64(testKeyPEM)+"}", 1)
-	if _, warnings := parseKubeconfigConnectionFor(noToken, true); len(warnings) != 1 || !strings.Contains(warnings[0], "`raw`") {
+	if _, warnings, _ := parseKubeconfigDetails(noToken, true); len(warnings) != 1 || !strings.Contains(warnings[0], "`raw`") {
 		t.Errorf("without a token: warnings %q, want a direct connection's", warnings)
 	}
 }
@@ -299,7 +299,7 @@ func TestAnExecPluginWarningQuotesNoCommand(t *testing.T) {
 	t.Parallel()
 	body := strings.Replace(twoContexts, "{token: training-token}",
 		`{exec: {command: "/bin/get-token --password=hunter2", args: [--secret=s3cr3t]}}`, 1)
-	_, warnings := parseKubeconfigConnection(body)
+	_, warnings, _ := parseKubeconfigDetails(body, false)
 	if len(warnings) != 1 {
 		t.Fatalf("warnings %q", warnings)
 	}
@@ -316,7 +316,7 @@ func TestAWarningNeverQuotesTheCredential(t *testing.T) {
 	t.Parallel()
 	body := strings.Replace(twoContexts, "current-context: training\n", "", 1)
 	body = strings.Replace(body, "{token: training-token}", "{token: training-token, exec: {command: x}}", 1)
-	_, warnings := parseKubeconfigConnection(body)
+	_, warnings, _ := parseKubeconfigDetails(body, false)
 	for _, w := range warnings {
 		if strings.Contains(w, "training-token") || strings.Contains(w, "other-token") {
 			t.Errorf("warning quotes a token: %q", w)
@@ -398,7 +398,7 @@ func TestTheSecretOutputsAreSensitive(t *testing.T) {
 
 func checkDirectConnectionWarning(t *testing.T, body, setting, argument string) {
 	t.Helper()
-	got, warnings := parseKubeconfigConnection(body)
+	got, warnings, _ := parseKubeconfigDetails(body, false)
 	if got.Host == "" || got.Token == "" || got.ClusterCACertificate == "" {
 		t.Errorf("got %+v, want the connection handed over", got)
 	}
@@ -414,7 +414,7 @@ func checkDirectConnectionWarning(t *testing.T, body, setting, argument string) 
 
 func checkRelayConnectionWarning(t *testing.T, body, want string) {
 	t.Helper()
-	got, warnings := parseKubeconfigConnectionFor(body, true)
+	got, warnings, _ := parseKubeconfigDetails(body, true)
 	if got.Host == "" || got.Token == "" {
 		t.Errorf("got %+v, want the connection handed over", got)
 	}

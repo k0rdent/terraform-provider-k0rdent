@@ -14,6 +14,7 @@ import (
 
 type clusterResource struct {
 	meta *Meta
+	scopedResource[clusterModel, k0rdent.Cluster]
 }
 
 type clusterModel struct {

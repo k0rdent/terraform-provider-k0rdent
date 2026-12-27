@@ -60,3 +60,6 @@ _test\.go$:^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$
 
 # private-ip: the stand-in API's fixed NFS mount addresses (internal/tools/fakeapi/storage.go), recorded in the lifecycle parity traces
 ^internal/acceptance/testdata/lifecycle/[a-z-]+\.golden$:^10\.9[67]\.0\.20$
+
+# tfproviderlint names its panic rule R009. Keep the upstream rule identifier in the gate and its testing guide.
+^(TESTING\.md|internal/tools/repoaudit/main\.go)$:^R009$

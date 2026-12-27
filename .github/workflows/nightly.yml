@@ -26,7 +26,7 @@ env:
 
 jobs:
   demo:
-    name: demo (${{ matrix.cli }})
+    name: "verify: demo (${{ matrix.cli }})"
     runs-on: ubuntu-latest
     strategy:
       # Both CLIs always run. Without this one failure hides the other, which
@@ -66,7 +66,7 @@ jobs:
       # suite under tofu on every change.
       - name: acceptance
         if: matrix.cli == 'terraform'
-        run: make testacc
+        run: make test-fake-lifecycle
       # A perpetual difference is a defect, and the check for it runs
       # on a schedule. `make testacc` above already includes it. This runs it
       # again on its own, whether or not the demo or acceptance step
@@ -78,7 +78,7 @@ jobs:
       # `make drift`.
       - name: perpetual diff
         if: ${{ !cancelled() && matrix.cli == 'terraform' && steps.setup-terraform.outcome == 'success' }}
-        run: make drift
+        run: make test-fake-drift
 
   # The committed release key, read without any secret. It fails when the
   # signing subkey or the parent has under 90 days left, so a red nightly says
@@ -86,7 +86,7 @@ jobs:
   # signing-key-reminder. The secret itself is checked by
   # release-signing-check.yml.
   signing-key:
-    name: signing key dates
+    name: "health: signing key dates"
     runs-on: ubuntu-latest
     outputs:
       due: ${{ steps.dates.outputs.due }}
@@ -116,7 +116,7 @@ jobs:
   # tests. A new release means moving the pins, and this turns the nightly
   # red until they move. TESTING.md says how.
   cli-releases:
-    name: Terraform and OpenTofu releases
+    name: "health: Terraform and OpenTofu releases"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -135,7 +135,7 @@ jobs:
   # updates the open one, and closes it once nothing is due.
   # remind in internal/tools/release/signingkey.go has the rules.
   signing-key-reminder:
-    name: signing key rotation reminder
+    name: "health: signing key rotation reminder"
     needs: signing-key
     if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
@@ -170,7 +170,7 @@ jobs:
   # seven. A pass closes it. A cancelled or skipped run says nothing either
   # way.
   report:
-    name: report the result
+    name: "health: report the result"
     needs: [demo, signing-key, cli-releases]
     if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest

@@ -145,7 +145,7 @@ func traceDelayedFailure(tr *lifecycleTrace) {
 	tr.expect(0, "plan", "-out=wait.tfplan")
 	tr.expect(1, "apply", "wait.tfplan")
 	tr.expect(0, "plan", "-out=replace.tfplan")
-	keep := strings.Replace(config, keepCreate, keepCreate+"  on_failed = \"keep\"\n", 1)
+	keep := strings.Replace(config, keepCreate, keepCreate+"  on_failed         = \"keep\"\n", 1)
 	tr.config("keep vetoes replacement with the same proof", keep)
 	tr.expect(0, "plan", "-out=keep.tfplan")
 	tr.expect(0, "destroy", "-auto-approve")

@@ -345,6 +345,7 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 	meta := &Meta{
 		Client:                 client,
 		Endpoint:               s.Endpoint,
+		apiVersion:             s.apiVersion,
 		Region:                 s.Region,
 		Project:                s.Project,
 		DeleteNonemptyProjects: s.DeleteNonemptyProjects,

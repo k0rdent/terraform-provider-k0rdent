@@ -163,7 +163,7 @@ func subnetListSpec() listSpec {
 			if !scoped || diags.HasError() {
 				return nil
 			}
-			return listChildren(target, listParent{name: network, named: named, key: nameNetwork, noun: nameNetwork}, diags,
+			return listChildren(listParent{target: target, name: network, named: named, key: nameNetwork, noun: nameNetwork}, diags,
 				func() ([]string, bool) { return subnetNetworkIDs(ctx, meta, target, diags) },
 				func(parent string, d *diag.Diagnostics) ([]k0rdent.Subnet, bool) {
 					return listSubnets(ctx, meta, target, parent, d)
@@ -191,6 +191,7 @@ func subnetNetworkIDs(ctx context.Context, meta *Meta, target clusterTarget, dia
 }
 
 type listParent struct {
+	target          clusterTarget
 	name, key, noun string
 	named           bool
 }
@@ -215,7 +216,7 @@ func appendVisibleRows[T any](out []listedObject, rows []T, project func(T) list
 	return out
 }
 
-func listChildren[T any](scope clusterTarget, parent listParent, diags *diag.Diagnostics,
+func listChildren[T any](parent listParent, diags *diag.Diagnostics,
 	discover func() ([]string, bool), children func(string, *diag.Diagnostics) ([]T, bool),
 	row func(T) listRow) []listedObject {
 	parents := []string{parent.name}
@@ -230,7 +231,7 @@ func listChildren[T any](scope clusterTarget, parent listParent, diags *diag.Dia
 	found := underEach(parents, parent.noun, !parent.named, diags, func(id string, d *diag.Diagnostics) bool {
 		children, ok := children(id, d)
 		out = appendVisibleRows(out, children, row, func(child string) map[string]string {
-			return scopedIdentity(scope, "id", child, parent.key, id)
+			return scopedIdentity(parent.target, "id", child, parent.key, id)
 		})
 		return ok
 	})
@@ -303,7 +304,7 @@ func vpcPeeringListSpec() listSpec {
 			if !scoped || diags.HasError() {
 				return nil
 			}
-			return listChildren(target, listParent{name: vpc, named: named, key: "vpc", noun: "VPC"}, diags,
+			return listChildren(listParent{target: target, name: vpc, named: named, key: "vpc", noun: "VPC"}, diags,
 				func() ([]string, bool) { return peeringVPCIDs(ctx, meta, target, diags) },
 				func(parent string, d *diag.Diagnostics) ([]k0rdent.VPCPeering, bool) {
 					return listVPCPeerings(ctx, meta, target, parent, d)

@@ -35,7 +35,7 @@ import (
 //     nothing, and saves state without the cluster. The next `terraform
 //     destroy` is refused too, and `terraform destroy -refresh=false` finishes
 //  5. the other tool's cluster is still there
-func TestAccADestroyLeavesAClusterMadeUnderAReusedID(t *testing.T) { //nolint:paralleltest // it counts every create the fake serves
+func TestAccCluster_DestroyLeavesAClusterMadeUnderAReusedID(t *testing.T) { //nolint:paralleltest // it counts every create the fake serves
 	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

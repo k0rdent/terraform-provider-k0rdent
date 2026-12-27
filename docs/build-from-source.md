@@ -23,7 +23,7 @@ go build -o $DEV/terraform-provider-k0rdent .
 Then tell Terraform to use that build. Create `$DEV/terraform.rc`, for
 example with `nano $DEV/terraform.rc`, using the path `echo $DEV` prints:
 
-```hcl
+```text
 provider_installation {
   # Use the local build instead of downloading the provider.
   dev_overrides {

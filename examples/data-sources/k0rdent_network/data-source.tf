@@ -7,7 +7,8 @@ data "k0rdent_network" "training" {
 
 # The VLAN id the network was created with. The API reports "auto" as written.
 output "vlan" {
-  value = data.k0rdent_network.training.vlan_id
+  description = "Resolved VLAN ID for the EVPN network."
+  value       = data.k0rdent_network.training.vlan_id
 }
 
 # Warn if a cluster made this network, since then it can't be managed.

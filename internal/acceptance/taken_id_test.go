@@ -18,7 +18,7 @@ func heldObject(typeName, name, markers string) string {
 // the plan passes. Its warning has to say what applying really does there:
 // nothing is replaced, and the create fails with "already exists". The state
 // that holds the object is left alone.
-func TestAccASecondStateOverATakenIDIsWarnedAndFailsAtApply(t *testing.T) {
+func TestAccCluster_SecondStateOverATakenIDIsWarnedAndFailsAtApply(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -69,7 +69,7 @@ func TestAccASecondStateOverATakenIDIsWarnedAndFailsAtApply(t *testing.T) {
 // without its token reads as made outside Terraform, and the plan that
 // destroys it once it's tainted is refused. The token stays out of the plan
 // and state either way.
-func TestAccATagChangeKeepsTheCreateToken(t *testing.T) {
+func TestAccCluster_TagChangeKeepsTheCreateToken(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

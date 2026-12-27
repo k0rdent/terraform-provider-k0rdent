@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/hashicorp/hcl/v2/hclwrite"
 )
 
 // A network, subnet or security group the platform made for a cluster,
@@ -21,7 +23,7 @@ import (
 //  4. with a rename configured, `terraform destroy` fails too, while
 //     `terraform destroy -refresh=false` removes it from state with no write
 //  5. `terraform apply -replace` fails the plan, and state keeps the object
-func TestAccAPlatformOwnedObject(t *testing.T) {
+func TestAccPlatformOwned_Object(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -106,8 +108,9 @@ egress {
 				for _, k := range slices.Sorted(maps.Keys(set)) {
 					fmt.Fprintf(&b, "%s = %s\n", k, set[k])
 				}
-				return clusterConfig(tc.cluster, 1) + fmt.Sprintf("resource %q \"adopted\" {\n%s%s\n%s\n}\n",
+				adopted := fmt.Sprintf("resource %q \"adopted\" {\n%s%s\n%s\n}\n",
 					tc.resourceType, b.String(), blocks, extra)
+				return clusterConfig(tc.cluster, 1) + string(hclwrite.Format([]byte(adopted)))
 			}
 			c.write(config(edit{}, ""))
 			if out, ok := c.run("import", tc.resourceType+".adopted", tc.importUnder+id); !ok {
@@ -237,7 +240,7 @@ func storedDescription(t *testing.T, id string) string {
 // A configuration that names a network the platform made for a cluster,
 // without importing it, fails at plan with the import to run. `terraform
 // destroy` runs that plan first and fails too, and `-refresh=false` skips it.
-func TestAccAPlatformOwnedNetworkNotInStateFailsAtPlan(t *testing.T) {
+func TestAccPlatformOwned_NetworkNotInStateFailsAtPlan(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

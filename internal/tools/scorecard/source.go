@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"path"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -15,6 +19,7 @@ import (
 
 type sourceEvidence struct {
 	sleeps, skips, nolint, untested   []string
+	gosec                             []gosecDirective
 	packages, suppressions, skipSites int
 }
 
@@ -36,6 +41,9 @@ func inspectSource(tree fs.FS, paths []string) (sourceEvidence, error) {
 			return sourceEvidence{}, err
 		}
 		evidence.inspectSuppressions(set, file)
+		if bytes.Contains(raw, []byte("#nosec")) || bytes.Contains(raw, []byte("gosec:disable")) {
+			evidence.inspectGosec(set, file, name)
+		}
 		switch {
 		case ignoredTestSource(name, file):
 			continue
@@ -139,6 +147,130 @@ func suppressionReason(text string) (bool, string) {
 	}
 	_, reason, _ := strings.Cut(body, "//")
 	return true, strings.TrimSpace(reason)
+}
+
+type gosecSite struct {
+	file, function, statement string
+}
+
+type gosecDirective struct {
+	site        gosecSite
+	line, rules string
+}
+
+const (
+	repoAuditInstallPath = "internal/tools/repoaudit/install.go"
+	repoAuditMainPath    = "internal/tools/repoaudit/main.go"
+)
+
+// Keep the native gosec rules pinned to their AST targets. The line of a
+// target can move. A different statement needs its own review.
+var gosecBudget = map[gosecSite]string{
+	{repoAuditInstallPath, "(auditSystem).install", `unpack := exec.Command("tar", "-xzf", "-", "-C", a.temp, tool)`}:                                         "G204",
+	{repoAuditInstallPath, "(auditSystem).openCache", "if err := os.MkdirAll(override, 0o750); err != nil {\n\treturn nil, err\n}"}:                           "G703",
+	{repoAuditInstallPath, "(auditSystem).verifiedArchive", `download := exec.Command("curl", "-fsSL", "--retry", "3", "-o", dst, "--", pin.url)`}:            "G204",
+	{repoAuditMainPath, "(auditSystem).secretArgs", `copyIndex := exec.Command("git", "checkout-index", "--all", "--prefix="+tree+string(os.PathSeparator))`}: "G204",
+	{repoAuditMainPath, "(auditSystem).resolveCommit", `cmd := exec.Command("git", "rev-parse", "--verify", "--end-of-options", revision+"^{commit}")`}:       "G204 G702",
+	{repoAuditMainPath, "(auditSystem).invokeAudit", `return a.command(exec.Command(binary, args...))`}:                                                       "G204 G702",
+}
+
+var gosecComment = regexp.MustCompile(`^//[ \t]*#nosec[ \t]+(G[0-9]{3}(?:[ \t]+G[0-9]{3})*)[ \t]+--[ \t]+\S.*$`)
+
+func (e *sourceEvidence) inspectGosec(set *token.FileSet, file *ast.File, name string) {
+	for target, groups := range ast.NewCommentMap(set, file, file.Comments) {
+		for _, group := range groups {
+			for _, comment := range group.List {
+				text := comment.Text
+				if strings.Contains(text, "#nosec") || strings.Contains(text, "gosec:disable") {
+					line := fmt.Sprintf("%s:%d", name, set.PositionFor(comment.Pos(), false).Line)
+					site := gosecTarget(file, name, target)
+					e.gosec = append(e.gosec, gosecDirective{site: site, line: line, rules: gosecRules(text)})
+				}
+			}
+		}
+	}
+}
+
+func gosecRules(text string) string {
+	match := gosecComment.FindStringSubmatch(strings.TrimSpace(text))
+	if match == nil {
+		return ""
+	}
+	rules := strings.Fields(match[1])
+	slices.Sort(rules)
+	return strings.Join(rules, " ")
+}
+
+func gosecTarget(file *ast.File, name string, target ast.Node) gosecSite {
+	statement, ok := target.(ast.Stmt)
+	if !ok {
+		return gosecSite{file: name}
+	}
+	text := canonicalGoNode(statement)
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		if fn.Body.Pos() <= target.Pos() && target.End() <= fn.Body.End() && uniqueStatement(fn, text) {
+			return gosecSite{file: name, function: gosecFunction(fn), statement: text}
+		}
+	}
+	return gosecSite{file: name}
+}
+
+func gosecFunction(fn *ast.FuncDecl) string {
+	if fn.Recv.NumFields() == 0 {
+		return fn.Name.Name
+	}
+	return "(" + canonicalGoNode(fn.Recv.List[0].Type) + ")." + fn.Name.Name
+}
+
+func canonicalGoNode(node ast.Node) string {
+	var out strings.Builder
+	if err := format.Node(&out, token.NewFileSet(), node); err != nil {
+		return ""
+	}
+	return out.String()
+}
+
+func uniqueStatement(fn *ast.FuncDecl, text string) bool {
+	count := 0
+	for node := range ast.Preorder(fn.Body) {
+		if stmt, ok := node.(ast.Stmt); ok && canonicalGoNode(stmt) == text {
+			count++
+		}
+	}
+	return count == 1
+}
+
+func checkGosecBudget(directives []gosecDirective, budget map[gosecSite]string) (int, []string) {
+	seen := map[gosecSite]bool{}
+	ruleCount := 0
+	var failures []string
+	for _, d := range directives {
+		want, approved := budget[d.site]
+		switch {
+		case d.rules == "":
+			failures = append(failures, d.line+" use // #nosec G<rule> -- <reason> with explicit rule IDs")
+		case !approved:
+			failures = append(failures, d.line+" gosec suppression has no approved statement in the budget")
+		case d.rules != want:
+			failures = append(failures, fmt.Sprintf("%s gosec rules %q differ from the approved %q", d.line, d.rules, want))
+		case seen[d.site]:
+			failures = append(failures, d.line+" duplicates an approved gosec suppression")
+		default:
+			seen[d.site] = true
+			ruleCount += len(strings.Fields(d.rules))
+		}
+	}
+	for site, rules := range budget {
+		if !seen[site] {
+			failures = append(failures, fmt.Sprintf("%s %s is missing its approved gosec exception for %s", site.file, site.function, rules))
+		}
+	}
+	slices.Sort(failures)
+	return ruleCount, failures
 }
 
 func (e *sourceEvidence) inspectTests(set *token.FileSet, file *ast.File) {

@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 )
@@ -17,7 +18,7 @@ func clusterGroupsConfig(name, typeRef, groups string) string {
 	if groups != "" {
 		line = "security_groups = " + groups
 	}
-	return fmt.Sprintf(`
+	config := fmt.Sprintf(`
 resource %[1]q "a" {
   id = "%[3]s-sg-a"
   ingress {
@@ -48,6 +49,7 @@ resource %[2]q "test" {
   %[5]s
 }
 `, securityGroupType, clusterType, name, typeRef, line)
+	return string(hclwrite.Format([]byte(config)))
 }
 
 var (
@@ -57,7 +59,7 @@ var (
 
 // The whole lifecycle of a cluster's own groups: set at create, reordered in
 // place, left alone when the attribute is removed, detached with `[]`.
-func TestAccClusterSecurityGroups(t *testing.T) {
+func TestAccCluster_SecurityGroups(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cluster-groups"
 	ab := clusterGroupsConfig(name, clusterTypeRef, groupsAB)
@@ -71,9 +73,9 @@ func TestAccClusterSecurityGroups(t *testing.T) {
 			{
 				Config: ab,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "security_groups.#", "2"),
-					resource.TestCheckResourceAttr(clusterAddr, "security_groups.0", name+"-sg-a"),
-					resource.TestCheckResourceAttr(clusterAddr, "security_groups.1", name+"-sg-b"),
+					recordTestCheckResourceAttr(clusterAddr, "security_groups.#", "2"),
+					recordTestCheckResourceAttr(clusterAddr, "security_groups.0", name+"-sg-a"),
+					recordTestCheckResourceAttr(clusterAddr, "security_groups.1", name+"-sg-b"),
 				),
 			},
 			{
@@ -88,9 +90,9 @@ func TestAccClusterSecurityGroups(t *testing.T) {
 					plancheck.ExpectResourceAction(clusterAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "security_groups.0", name+"-sg-b"),
-					resource.TestCheckResourceAttr(clusterAddr, "security_groups.1", name+"-sg-a"),
-					resource.TestCheckResourceAttr(clusterAddr, "state", "active"),
+					recordTestCheckResourceAttr(clusterAddr, "security_groups.0", name+"-sg-b"),
+					recordTestCheckResourceAttr(clusterAddr, "security_groups.1", name+"-sg-a"),
+					recordTestCheckResourceAttr(clusterAddr, "state", "active"),
 				),
 			},
 			{
@@ -98,14 +100,14 @@ func TestAccClusterSecurityGroups(t *testing.T) {
 				// groups stay attached.
 				Config:           clusterGroupsConfig(name, clusterTypeRef, ""),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
-				Check:            resource.TestCheckResourceAttr(clusterAddr, "security_groups.#", "2"),
+				Check:            recordTestCheckResourceAttr(clusterAddr, "security_groups.#", "2"),
 			},
 			{
 				Config: clusterGroupsConfig(name, clusterTypeRef, "[]"),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(clusterAddr, plancheck.ResourceActionUpdate),
 				}},
-				Check: resource.TestCheckResourceAttr(clusterAddr, "security_groups.#", "0"),
+				Check: recordTestCheckResourceAttr(clusterAddr, "security_groups.#", "0"),
 			},
 			{
 				Config:           clusterGroupsConfig(name, clusterTypeRef, "[]"),
@@ -117,7 +119,7 @@ func TestAccClusterSecurityGroups(t *testing.T) {
 
 // A cluster type whose node pools have no interface on a NICo-backed VPC
 // can carry no group, and the platform's 422 reaches the user.
-func TestAccClusterSecurityGroupsNeedAnInterface(t *testing.T) {
+func TestAccCluster_SecurityGroupsNeedAnInterface(t *testing.T) {
 	t.Parallel()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,

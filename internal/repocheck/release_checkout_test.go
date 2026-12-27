@@ -105,8 +105,8 @@ func TestTheReleaseCheckoutGuardRefusesDrift(t *testing.T) {
 			"          ref: main\n          fetch-depth: 0\n          persist-credentials: false\n      - name: the checkout holds",
 			"          fetch-depth: 0\n          persist-credentials: false\n      - name: the checkout holds", "change both together"},
 		{"ci pins another checkout", releaseCheckoutCI,
-			"  release-checkout:\n    name: release checkout\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-			"  release-checkout:\n    name: release checkout\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@0000000000000000000000000000000000000000", "change both together"},
+			"      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1\n        with:\n          ref: main\n          fetch-depth: 0\n          persist-credentials: false\n      - name: the checkout holds",
+			"      - uses: actions/checkout@0000000000000000000000000000000000000000  # v7.0.1\n        with:\n          ref: main\n          fetch-depth: 0\n          persist-credentials: false\n      - name: the checkout holds", "change both together"},
 		{"ci job removed", releaseCheckoutCI, "  release-checkout:\n", "  renamed-checkout:\n", "nothing proves the release checkout"},
 	}
 	for _, c := range cases {

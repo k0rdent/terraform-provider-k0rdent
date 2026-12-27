@@ -1042,17 +1042,17 @@ resource %[2]q "keep" {
 }
 
 resource %[3]q "acc" {
-  id               = "acc-sweep-subnet"
-  network          = %[2]s.keep.id
-  address_pool     = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
-  prefix_length    = 24
+  id            = "acc-sweep-subnet"
+  network       = %[2]s.keep.id
+  address_pool  = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
+  prefix_length = 24
 }
 
 resource %[3]q "keep" {
-  id               = "keep-sweep-subnet"
-  network          = %[2]s.keep.id
-  address_pool     = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
-  prefix_length    = 24
+  id            = "keep-sweep-subnet"
+  network       = %[2]s.keep.id
+  address_pool  = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
+  prefix_length = 24
 }
 
 resource %[4]q "acc" {
@@ -1119,7 +1119,7 @@ resource %[8]q "keep" {
   id           = "keep-sweep-store"
   share_type   = "general"
   capacity_gib = 512
-  consumers    = %[14]s
+  consumers = %[14]s
 }
 
 resource %[15]q "acc" {
@@ -1204,11 +1204,11 @@ var sweepPaths = map[bool][]string{
 	},
 }
 
-// TestAccSweepers runs every sweeper against the fake with the suite's
+// TestAccSweep_RemovesManagedResources runs every sweeper against the fake with the suite's
 // objects and somebody else's side by side: each of the first has to be
 // gone, and each of the second untouched. The peering on the swept cluster's
 // VPC goes first, and is checked through its cluster.
-func TestAccSweepers(t *testing.T) {
+func TestAccSweep_RemovesManagedResources(t *testing.T) {
 	forgetSweepRuns()
 	t.Cleanup(forgetSweepRuns)
 	host, err := url.Parse(endpoint)

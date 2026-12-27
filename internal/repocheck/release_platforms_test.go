@@ -91,8 +91,7 @@ func artifactPlatforms(src string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var platforms []string
-	found := false
+	var entries []ast.Expr
 	ast.Inspect(file, func(n ast.Node) bool {
 		spec, ok := n.(*ast.ValueSpec)
 		if !ok || len(spec.Names) != 1 || spec.Names[0].Name != "releasePlatforms" || len(spec.Values) != 1 {
@@ -102,27 +101,43 @@ func artifactPlatforms(src string) ([]string, error) {
 		if !ok {
 			return false
 		}
-		found = true
-		platforms = platformStrings(lit.Elts)
+		entries = lit.Elts
 		return false
 	})
-	if !found {
-		return nil, fmt.Errorf("artifacts.go has no releasePlatforms list of strings")
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("artifacts.go has no releasePlatforms entries")
+	}
+	platforms := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name, err := releasePlatformName(entry)
+		if err != nil {
+			return nil, err
+		}
+		platforms = append(platforms, name)
 	}
 	slices.Sort(platforms)
 	return platforms, nil
 }
 
-func platformStrings(elts []ast.Expr) []string {
-	var platforms []string
-	for _, e := range elts {
-		if s, ok := e.(*ast.BasicLit); ok && s.Kind == token.STRING {
-			if v, err := strconv.Unquote(s.Value); err == nil {
-				platforms = append(platforms, v)
-			}
+func releasePlatformName(entry ast.Expr) (string, error) {
+	literal, ok := entry.(*ast.CompositeLit)
+	if !ok {
+		return "", fmt.Errorf("releasePlatforms entries must be platform literals")
+	}
+	for _, element := range literal.Elts {
+		field, ok := element.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		key, ok := field.Key.(*ast.Ident)
+		if !ok || key.Name != "name" {
+			continue
+		}
+		if value, ok := field.Value.(*ast.BasicLit); ok && value.Kind == token.STRING {
+			return strconv.Unquote(value.Value)
 		}
 	}
-	return platforms
+	return "", fmt.Errorf("releasePlatforms entry must name its platform as a string literal")
 }
 
 func releasePlatformProblems(goreleaser, makefile, artifacts string) []string {
@@ -195,7 +210,9 @@ func TestReleasePlatformsRefuse(t *testing.T) {
 				return replace(t, makefile, " windows/amd64", " windows/amd64 windows/arm64")
 			}, nil, "the Makefile's RELEASE_PLATFORMS"},
 		{"a platform dropped from the release tool", nil, nil,
-			func(t *testing.T) string { return replace(t, artifacts, `, "windows_amd64"`, "") }, "releasePlatforms in internal/tools/release/artifacts.go"},
+			func(t *testing.T) string {
+				return replace(t, artifacts, `{name: "windows_amd64", binarySuffix: ".exe"},`, "")
+			}, "releasePlatforms in internal/tools/release/artifacts.go"},
 		{"goreleaser building a platform no other list has",
 			func(t *testing.T) string {
 				return replace(t, goreleaser, "    ignore:\n      - goos: windows\n        goarch: arm64\n", "")

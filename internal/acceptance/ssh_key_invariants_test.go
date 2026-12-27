@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -66,7 +67,7 @@ var keyConfigs = []keyConfig{
 //     the guard refuses it.
 //   - Keys that can't be checked never plan no change: the plan warns and
 //     shows an update, and the apply stops before sending anything
-//     (TestAccKeysThatCantBeCheckedStopTheApply), whichever attribute names
+//     (TestAccSSHKey_KeysThatCantBeCheckedStopTheApply), whichever attribute names
 //     the keys and whether they're known yet.
 //   - allow_replace changing is itself an update, in place.
 func wantPlan(start keyStart, c keyConfig, allowReplace bool) []string {
@@ -142,13 +143,14 @@ func (k keyKind) invariantConfig(address, name string, keys [2]string, c keyConf
 	if planStep {
 		later = fmt.Sprintf("resource \"terraform_data\" \"later\" {\n  input = %q\n}\n", keys[1])
 	}
-	return later + fmt.Sprintf(`
+	config := later + fmt.Sprintf(`
 resource %q %q {%s
   id           = %q
   cluster_type = %q%s
   ssh_access   = [%s]%s
 }
 `, k.typ, address, extra, name, clusterTypeRef, k.pool, user, writeOnly)
+	return string(hclwrite.Format([]byte(config)))
 }
 
 // plannedAs holds the plan for address to want, then ends the step with

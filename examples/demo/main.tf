@@ -6,6 +6,8 @@
 # fake running between runs.
 
 terraform {
+  required_version = ">= 1.0"
+
   required_providers {
     k0rdent = {
       source = "k0rdent/k0rdent"

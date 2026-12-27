@@ -164,12 +164,18 @@ configuration.
 limit is now an entry in `dimensions`:
 
 ```hcl
-# Before
-min(8, data.k0rdent_tenant_quota.org.remaining["node_count"])
+locals {
+  # Before
+  requested_nodes = min(8, data.k0rdent_tenant_quota.org.remaining["node_count"])
+}
+```
 
-# After. headroom is null when nothing limits the dimension, so coalesce()
-# falls back to 8.
-min(8, coalesce(data.k0rdent_tenant_quota.org.dimensions["node_count"].headroom, 8))
+```hcl
+locals {
+  # After. headroom is null when nothing limits the dimension, so coalesce()
+  # falls back to 8.
+  requested_nodes = min(8, coalesce(data.k0rdent_tenant_quota.org.dimensions["node_count"].headroom, 8))
+}
 ```
 
 Usage is in `dimensions["<name>"].scopes[*].used`, and is null when the

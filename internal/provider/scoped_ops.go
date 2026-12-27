@@ -15,6 +15,7 @@ import (
 type scopedOps[M scopedModel, B any] struct {
 	meta                *Meta
 	states              stateKind[B]
+	parent, example     string
 	reader              func(t clusterTarget, at M) stateRead[B]
 	read                func(ctx context.Context, t clusterTarget, at, prior M) (M, bool, diag.Diagnostics)
 	ownedBy, ownedValue string

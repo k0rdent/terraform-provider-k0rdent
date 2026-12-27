@@ -105,13 +105,10 @@ func TestSigningKeyCheck(t *testing.T) {
 	secretSubkeys := func(home string) string { return gpg(home, "", "--armor", "--export-secret-subkeys", fprOf(home)) }
 	secretFull := func(home string) string { return gpg(home, "", "--armor", "--export-secret-keys", fprOf(home)) }
 
-	var out string
-	check := func(e env, mode, keyfile string) bool {
-		t.Helper()
+	check := func(e env, mode, keyfile string) signingKeyTestResult {
 		var stdout, stderr bytes.Buffer
 		code := checkSigningKey(mode, keyfile, e, cliout.New(&stdout), cliout.New(&stderr))
-		out = stdout.String() + stderr.String()
-		return code == 0
+		return signingKeyTestResult{code: code, output: stdout.String() + stderr.String()}
 	}
 	at := func(now int64) env {
 		return env{"SIGNING_KEY_NOW": strconv.FormatInt(now, 10), "PATH": os.Getenv("PATH")}
@@ -119,7 +116,7 @@ func TestSigningKeyCheck(t *testing.T) {
 	plain := env{"PATH": os.Getenv("PATH")}
 	// secret runs the secret mode in a fresh keyring, the way the workflow
 	// gives it one.
-	secret := func(keyfile, key, fpr string, pass ...string) bool {
+	secret := func(keyfile, key, fpr string, pass ...string) signingKeyTestResult {
 		t.Helper()
 		home, err := os.MkdirTemp(work, "ci.") //nolint:usetesting // inside work, which t.Cleanup removes
 		if err != nil {
@@ -130,111 +127,90 @@ func TestSigningKeyCheck(t *testing.T) {
 			"GPG_PASSPHRASE_FILE": append(pass, passfile)[0]}
 		return check(e, "secret", keyfile)
 	}
-	passes := func(ok bool, what, want string) {
-		t.Helper()
-		if !ok {
-			t.Fatalf("%s was refused\n%s", what, out)
-		}
-		if want != "" && !strings.Contains(out, want) {
-			t.Fatalf("%s: the output doesn't say %q\n%s", what, want, out)
-		}
-	}
-	refused := func(ok bool, what, want string) {
-		t.Helper()
-		if ok {
-			t.Fatalf("%s was accepted\n%s", what, out)
-		}
-		if !strings.Contains(out, want) {
-			t.Fatalf("%s: the refusal doesn't say %q\n%s", what, want, out)
-		}
-	}
-
 	good := makeKey("good", "rsa2048", "10y", "2y")
 	goodPub := public(good, "good.asc")
 	goodFpr := fprOf(good)
+	goodSecret := secretSubkeys(good)
 	created := subkeys(good)[0].created
 
 	// The key a release can use passes both ways.
-	passes(check(plain, "public", goodPub), "a fresh key", "rotate by")
-	passes(secret(goodPub, secretSubkeys(good), goodFpr), "a subkey-only secret", "holds no parent")
+	check(plain, "public", goodPub).requirePass(t, "a fresh key", "rotate by")
+	secret(goodPub, goodSecret, goodFpr).requirePass(t, "a subkey-only secret", "holds no parent")
 
 	// A fingerprint pasted in lowercase with spaces still names the key.
 	spaced := regexp.MustCompile(`(....)`).ReplaceAllString(strings.ToLower(goodFpr), "$1 ")
-	passes(secret(goodPub, secretSubkeys(good), spaced), "a fingerprint written with spaces", "")
+	secret(goodPub, goodSecret, spaced).requirePass(t, "a fingerprint written with spaces", "")
 
-	// A trailing newline, which the release's gpg --local-user doesn't accept.
-	refused(secret(goodPub, secretSubkeys(good), goodFpr+"\n"), "a fingerprint with a newline", "holds a newline")
-
-	// A passphrase pasted into the fingerprint secret. Nothing like it reaches
-	// the log: not as set, not uppercased, not with its spaces dropped.
-	leak := "my secret pass phrase"
-	refused(secret(goodPub, secretSubkeys(good), leak), "a passphrase as the fingerprint", "isn't a fingerprint")
-	for _, form := range []string{leak, "mysecretpassphrase"} {
-		if strings.Contains(strings.ToLower(out), form) {
-			t.Fatalf("the check printed the fingerprint secret as %s\n%s", form, out)
-		}
-	}
-	// A hex value of the wrong key isn't printed either.
-	refused(secret(goodPub, secretSubkeys(good), "0123456789ABCDEF0123456789ABCDEF01234567"), "another key's fingerprint", "doesn't name")
-	if strings.Contains(out, "0123456789ABCDEF") {
-		t.Fatalf("the check printed a mismatched fingerprint\n%s", out)
+	for _, tc := range []struct {
+		name, fingerprint, refusal string
+		redacted                   []string
+	}{
+		{name: "a fingerprint with a newline", fingerprint: goodFpr + "\n", refusal: "holds a newline"},
+		{name: "a passphrase as the fingerprint", fingerprint: "my secret pass phrase", refusal: "isn't a fingerprint",
+			redacted: []string{"my secret pass phrase", "mysecretpassphrase"}},
+		{name: "another key's fingerprint", fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567", refusal: "doesn't name",
+			redacted: []string{"0123456789ABCDEF"}},
+	} {
+		result := secret(goodPub, goodSecret, tc.fingerprint)
+		result.requireRefusal(t, tc.name, tc.refusal)
+		result.requireRedacted(t, tc.name, tc.redacted)
 	}
 
 	// The whole parent in GitHub.
-	refused(secret(goodPub, secretFull(good), goodFpr), "the parent in the secret", "holds the parent's secret part")
+	secret(goodPub, secretFull(good), goodFpr).requireRefusal(t, "the parent in the secret", "holds the parent's secret part")
 
 	// Past the rotation date: a warning, not a failure.
-	passes(check(at(created+400*day), "public", goodPub), "a key past its rotation date", "::warning title=Signing key due to rotate::")
+	check(at(created+400*day), "public", goodPub).requirePass(t, "a key past its rotation date", "::warning title=Signing key due to rotate::")
 	// Under 90 days to expiry.
-	refused(check(at(created+700*day), "public", goodPub), "a subkey 30 days from expiry", "Signing key near expiry")
+	check(at(created+700*day), "public", goodPub).requireRefusal(t, "a subkey 30 days from expiry", "Signing key near expiry")
 	// Past expiry there's no subkey left that can sign.
-	refused(check(at(created+800*day), "public", goodPub), "an expired subkey", "no subkey that can still sign")
+	check(at(created+800*day), "public", goodPub).requireRefusal(t, "an expired subkey", "no subkey that can still sign")
 
 	// A secret for one key against the committed key of another.
 	other := makeKey("other", "rsa2048", "10y", "2y")
 	otherPub := public(other, "other.asc")
-	refused(secret(otherPub, secretSubkeys(good), goodFpr), "a secret for another key", "doesn't name")
+	secret(otherPub, goodSecret, goodFpr).requireRefusal(t, "a secret for another key", "doesn't name")
 	// The fingerprint right, the key in the secret someone else's.
-	refused(secret(goodPub, secretSubkeys(other), goodFpr), "someone else's key in the secret", "holds no key")
+	secret(goodPub, secretSubkeys(other), goodFpr).requireRefusal(t, "someone else's key in the secret", "holds no key")
 	// A wrong passphrase.
-	refused(secret(goodPub, secretSubkeys(good), goodFpr, write("wrong", "wrong")), "a wrong passphrase", "Signing failed")
+	secret(goodPub, goodSecret, goodFpr, write("wrong", "wrong")).requireRefusal(t, "a wrong passphrase", "Signing failed")
 
 	// A rotation that reached only one side. The new subkey is made a second
 	// later, so it's the newest.
-	oldSecret := secretSubkeys(good)
 	addSubkey(good, "rsa2048", "sign", "2y")
 	rotated := public(good, "rotated.asc")
-	refused(secret(rotated, oldSecret, goodFpr), "an old subkey in GitHub", "GitHub has an old subkey")
-	refused(secret(goodPub, secretSubkeys(good), goodFpr), "a new subkey not committed", "Subkey not committed")
-	passes(secret(rotated, secretSubkeys(good), goodFpr), "a rotation that reached both sides", "")
+	rotatedSecret := secretSubkeys(good)
+	secret(rotated, goodSecret, goodFpr).requireRefusal(t, "an old subkey in GitHub", "GitHub has an old subkey")
+	secret(goodPub, rotatedSecret, goodFpr).requireRefusal(t, "a new subkey not committed", "Subkey not committed")
+	secret(rotated, rotatedSecret, goodFpr).requirePass(t, "a rotation that reached both sides", "")
 
 	// The current signing subkey is the newest one that signs and isn't
 	// revoked. A newer subkey made for encryption, or a newer signing subkey
 	// that was revoked, doesn't count.
 	otherSign := subkeys(other)[0].fpr
 	addSubkey(other, "rsa2048", "encr", "2y")
-	passes(check(plain, "public", public(other, "other-encr.asc")), "a key with an encryption subkey", "signing subkey "+otherSign)
+	check(plain, "public", public(other, "other-encr.asc")).requirePass(t, "a key with an encryption subkey", "signing subkey "+otherSign)
 	addSubkey(other, "rsa2048", "sign", "2y")
 	gpg(other, "key 3\nrevkey\ny\n0\n\ny\nsave\n", "--command-fd", "0", "--status-fd", "2", "--edit-key", fprOf(other))
 	revokedPub := public(other, "other-revoked.asc")
 	if !strings.Contains(gpg(other, "", "--with-colons", "--show-keys", revokedPub), "\nsub:r:") {
 		t.Fatal("the test couldn't revoke a subkey")
 	}
-	passes(check(plain, "public", revokedPub), "a key with a revoked subkey", "signing subkey "+otherSign)
+	check(plain, "public", revokedPub).requirePass(t, "a key with a revoked subkey", "signing subkey "+otherSign)
 
 	// An ECC signing subkey under an RSA parent. The registry verifies with
 	// the subkey that signed, so it's refused both ways, and the secret check
 	// says GitHub signs with it.
 	addSubkey(good, "ed25519", "sign", "2y")
 	eccSub := public(good, "ecc-sub.asc")
-	refused(check(plain, "public", eccSub), "an ECC signing subkey", "The signing subkey")
-	refused(secret(eccSub, secretSubkeys(good), goodFpr), "an ECC signing subkey in the secret", "GitHub signs with subkey")
+	check(plain, "public", eccSub).requireRefusal(t, "an ECC signing subkey", "The signing subkey")
+	secret(eccSub, secretSubkeys(good), goodFpr).requireRefusal(t, "an ECC signing subkey in the secret", "GitHub signs with subkey")
 
 	// A missing secret.
-	refused(secret(goodPub, "", goodFpr), "a missing secret", "GPG_PRIVATE_KEY is not set")
+	secret(goodPub, "", goodFpr).requireRefusal(t, "a missing secret", "GPG_PRIVATE_KEY is not set")
 
 	// An ECC parent, which gpg offers by default and the registry rejects.
-	refused(check(plain, "public", public(makeKey("ecc", "ed25519", "10y", "2y"), "ecc.asc")), "an ECC key", "Unsupported signing key algorithm")
+	check(plain, "public", public(makeKey("ecc", "ed25519", "10y", "2y"), "ecc.asc")).requireRefusal(t, "an ECC key", "Unsupported signing key algorithm")
 
 	// The parent's own dates, with a subkey that outlives the clock below.
 	// Past 5 years it's due to rotate, a warning that reaches the due file.
@@ -245,38 +221,30 @@ func TestSigningKeyCheck(t *testing.T) {
 	due := write("due", "")
 	e := at(longCreated + 1830*day)
 	e["SIGNING_KEY_DUE_FILE"] = due
-	passes(check(e, "public", longPub), "a parent past its rotation date", "The parent "+longFpr+" was due to rotate")
-	if raw := readFile(t, due); !strings.HasPrefix(string(raw), "parent\t"+longFpr+"\t") {
-		t.Fatalf("a rotation-due parent wasn't written to the due file: %q", raw)
-	}
-	refused(check(at(longCreated+(3650-30)*day), "public", longPub), "a parent 30 days from expiry", "The parent "+longFpr+" expires")
+	check(e, "public", longPub).requirePass(t, "a parent past its rotation date", "The parent "+longFpr+" was due to rotate")
+	requireDueFile(t, due, "a rotation-due parent", "parent\t"+longFpr+"\t")
+	check(at(longCreated+(3650-30)*day), "public", longPub).requireRefusal(t, "a parent 30 days from expiry", "The parent "+longFpr+" expires")
 
 	// A key that never expires: allowed, since the registry takes it, but
 	// warned, since a lost key would stay trusted for good.
-	passes(check(plain, "public", public(makeKey("forever", "rsa2048", "never", "never"), "forever.asc")), "a key with no expiry", "::warning title=No expiry::")
+	check(plain, "public", public(makeKey("forever", "rsa2048", "never", "never"), "forever.asc")).requirePass(t, "a key with no expiry", "::warning title=No expiry::")
 
 	// What's due reaches the reminder: one line per key past its rotation
 	// date, none for a fresh key, and the near-expiry failure still writes its
 	// line.
 	due = write("due", "")
 	e = env{"PATH": os.Getenv("PATH"), "SIGNING_KEY_DUE_FILE": due}
-	passes(check(e, "public", goodPub), "a fresh key", "")
-	if raw := readFile(t, due); len(raw) > 0 {
-		t.Fatalf("a fresh key was reported due: %q", raw)
-	}
+	check(e, "public", goodPub).requirePass(t, "a fresh key", "")
+	requireDueFile(t, due, "a fresh key", "")
 	e = at(created + 400*day)
 	e["SIGNING_KEY_DUE_FILE"] = due
-	passes(check(e, "public", goodPub), "a key past its rotation date", "")
-	if raw := readFile(t, due); !strings.HasPrefix(string(raw), "signing subkey\t"+subkeys(good)[0].fpr+"\t") {
-		t.Fatalf("a rotation-due subkey wasn't written to the due file: %q", raw)
-	}
+	check(e, "public", goodPub).requirePass(t, "a key past its rotation date", "")
+	requireDueFile(t, due, "a rotation-due subkey", "signing subkey\t"+subkeys(good)[0].fpr+"\t")
 	due = write("due", "")
 	e = at(created + 700*day)
 	e["SIGNING_KEY_DUE_FILE"] = due
-	refused(check(e, "public", goodPub), "a subkey near expiry", "near expiry")
-	if raw := readFile(t, due); !strings.HasPrefix(string(raw), "signing subkey\t") {
-		t.Fatalf("a subkey near expiry wasn't written to the due file: %q", raw)
-	}
+	check(e, "public", goodPub).requireRefusal(t, "a subkey near expiry", "near expiry")
+	requireDueFile(t, due, "a subkey near expiry", "signing subkey\t")
 
 	// The release artifacts check binds a signature to the release key's
 	// fingerprint, not to any key in the keyring.
@@ -298,7 +266,55 @@ func TestSigningKeyCheck(t *testing.T) {
 	})
 
 	// The committed key itself.
-	passes(check(plain, "public", filepath.Join("..", "..", "..", "docs", "signing-key.asc")), "docs/signing-key.asc", "")
+	check(plain, "public", filepath.Join("..", "..", "..", "docs", "signing-key.asc")).requirePass(t, "docs/signing-key.asc", "")
+}
+
+type signingKeyTestResult struct {
+	code   int
+	output string
+}
+
+func (r signingKeyTestResult) requirePass(t *testing.T, name, message string) {
+	t.Helper()
+	if r.code != 0 {
+		t.Fatalf("%s was refused\n%s", name, r.output)
+	}
+	if message != "" && !strings.Contains(r.output, message) {
+		t.Fatalf("%s: the output doesn't say %q\n%s", name, message, r.output)
+	}
+}
+
+func (r signingKeyTestResult) requireRefusal(t *testing.T, name, message string) {
+	t.Helper()
+	if r.code == 0 {
+		t.Fatalf("%s was accepted\n%s", name, r.output)
+	}
+	if !strings.Contains(r.output, message) {
+		t.Fatalf("%s: the refusal doesn't say %q\n%s", name, message, r.output)
+	}
+}
+
+func (r signingKeyTestResult) requireRedacted(t *testing.T, name string, values []string) {
+	t.Helper()
+	for _, value := range values {
+		if strings.Contains(strings.ToLower(r.output), strings.ToLower(value)) {
+			t.Fatalf("%s: the check printed a fingerprint secret", name)
+		}
+	}
+}
+
+func requireDueFile(t *testing.T, path, name, prefix string) {
+	t.Helper()
+	raw := string(readFile(t, path))
+	if prefix == "" {
+		if raw != "" {
+			t.Fatalf("%s was reported due: %q", name, raw)
+		}
+		return
+	}
+	if !strings.HasPrefix(raw, prefix) {
+		t.Fatalf("%s wasn't written to the due file: %q", name, raw)
+	}
 }
 
 func readFile(t *testing.T, path string) []byte {
@@ -432,13 +448,11 @@ func (f *fakeIssues) listIssuesOrComments(path string) ([]byte, error) {
 
 func checkSigningReminderLifecycle(t *testing.T, f *fakeIssues, remindWith func(*fakeIssues, string, string), due1, due2, none string) {
 	t.Helper()
-	// Due, nothing open: one issue, titled with the date, saying where the
-	// how-to is.
+	const subkeyTitle = "Rotate the release signing subkey (due 2027-10-23)"
+	const bothKeysTitle = "Rotate the release signing parent and subkey (due 2027-10-23)"
 	remindWith(f, "failure", due1)
-	if f.count("issue create") != 1 {
-		t.Fatal("a due key didn't open an issue")
-	}
-	if got := f.issues[7].title; got != "Rotate the release signing subkey (due 2027-10-23)" {
+	f.requireIssueWrites(t, "first due key", issueWrites{create: 1})
+	if got := f.issues[7].title; got != subkeyTitle {
 		t.Fatalf("wrong issue title %q", got)
 	}
 	for _, needle := range []string{"ABCD", "rotate by 2027-10-23", "expires 2028-10-22", "the maintainers' runbook, kept with the key"} {
@@ -450,36 +464,40 @@ func checkSigningReminderLifecycle(t *testing.T, f *fakeIssues, remindWith func(
 		t.Fatal("the issue body mentions someone")
 	}
 
-	// Due again the next night: the same issue, edited, with no comment and
-	// no second issue.
-	remindWith(f, "success", due1)
-	if f.count("issue create") != 1 || f.count("issue edit") != 1 || f.count("issue comment") != 0 {
-		t.Fatalf("a second night didn't just update the open issue: %q", f.calls)
+	updated := issueWrites{create: 1, edit: 2, comment: 1}
+	closed := issueWrites{create: 1, edit: 2, comment: 1, close: 1}
+	for _, tc := range []struct {
+		name, result, dueFile, title string
+		writes                       issueWrites // cumulative across nightly runs
+		open                         bool
+	}{
+		{"same key is due again", "success", due1, subkeyTitle, issueWrites{create: 1, edit: 1}, true},
+		{"parent comes due too", "success", due2, bothKeysTitle, updated, true},
+		{"failed check keeps the issue open", "failure", none, bothKeysTitle, updated, true},
+		{"rotation closes the issue", "success", none, bothKeysTitle, closed, false},
+		{"nothing due and nothing open", "success", none, bothKeysTitle, closed, false},
+	} {
+		remindWith(f, tc.result, tc.dueFile)
+		f.requireIssueWrites(t, tc.name, tc.writes)
+		if got := f.issues[7]; got.title != tc.title || got.open != tc.open {
+			t.Fatalf("%s: issue title %q, open %t, want %q, %t", tc.name, got.title, got.open, tc.title, tc.open)
+		}
 	}
-	// The parent comes due too: the title changes, and that comments once.
-	remindWith(f, "success", due2)
-	if got := f.issues[7].title; got != "Rotate the release signing parent and subkey (due 2027-10-23)" {
-		t.Fatalf("wrong title for two keys %q", got)
-	}
-	if f.count("issue comment") != 1 || f.count("issue create") != 1 {
-		t.Fatalf("a changed reminder didn't comment once on the same issue: %q", f.calls)
-	}
-	// A check that broke without naming anything due leaves the issue alone.
-	remindWith(f, "failure", none)
-	if f.count("issue close") != 0 {
-		t.Fatal("a failed check closed the reminder")
-	}
-	// Rotated: a clean check closes it.
-	remindWith(f, "success", none)
-	if f.count("issue close") != 1 || f.issues[7].open {
-		t.Fatal("a clean check didn't close the reminder")
-	}
-	// Clean with nothing open: nothing happens.
-	remindWith(f, "success", none)
-	if f.count("issue close") != 1 {
-		t.Fatal("a clean check with nothing open closed something")
-	}
+}
 
+type issueWrites struct{ create, edit, comment, close int }
+
+func (f *fakeIssues) requireIssueWrites(t *testing.T, name string, want issueWrites) {
+	t.Helper()
+	got := issueWrites{
+		create:  f.count("issue create"),
+		edit:    f.count("issue edit"),
+		comment: f.count("issue comment"),
+		close:   f.count("issue close"),
+	}
+	if got != want {
+		t.Fatalf("%s: issue writes %+v, want %+v\n%q", name, got, want, f.calls)
+	}
 }
 
 func checkSigningReminderLeavesOtherAuthors(t *testing.T, f *fakeIssues, remindWith func(*fakeIssues, string, string), due1, none string) {

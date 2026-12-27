@@ -23,6 +23,7 @@ data "k0rdent_service_accounts" "all" {
 }
 
 output "roles_by_account" {
+  description = "Assigned role names indexed by service account."
   value = {
     for sa in data.k0rdent_service_accounts.all.service_accounts :
     "${sa.display_name} (${sa.scope} ${sa.scope_id})" => sa.roles

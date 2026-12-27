@@ -273,7 +273,7 @@ func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, data *cluste
 			d := diags.Errors()[0]
 			return kubeconfigConnection{}, fmt.Errorf("%s: %s", d.Summary(), d.Detail())
 		}
-		next, warnings := parseKubeconfigConnection(raw)
+		next, warnings, _ := parseKubeconfigDetails(raw, false)
 		if next.Token == "" {
 			why := "The new kubeconfig carries no token."
 			if len(warnings) > 0 {

@@ -16,7 +16,7 @@ jobs:
   # No secrets here. A run from another branch stops before a reviewer is
   # asked to approve it, as release-dispatch.yml's tag check does.
   require-main:
-    name: Require main
+    name: "health: Require main"
     runs-on: ubuntu-latest
     steps:
       - name: Refuse a run from another branch
@@ -27,7 +27,7 @@ jobs:
           fi
 
   check-signing-key:
-    name: Check the release signing key
+    name: "health: Check the release signing key"
     needs: require-main
     runs-on: ubuntu-latest
     # The secrets are release-signing environment secrets, so a required

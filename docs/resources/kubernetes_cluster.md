@@ -218,6 +218,10 @@ Optional:
 - `delete` (String) Bounds the whole destroy, including the wait until the platform reports it gone. Left out, it defaults to `3h`, or to the provider's `operation_timeout` once the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. **Constraints:** Must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`.
 - `update` (String) Bounds the whole update, including the wait until the platform settles. Left out, it defaults to the provider's `operation_timeout`, which is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. **Constraints:** Must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`.
 
+## Known platform limitations
+
+API v1.3.1-rc.2 through v1.3.1-rc.4 can omit a worker pool created with `node_count = 0`. Set `K0RDENT_API_VERSION` to the deployed API version supplied by your platform operator. With an affected version set, Terraform warns at plan and refuses the scale at apply before changing the cluster. Set a positive count when creating the cluster, or recreate the pool with a positive count.
+
 ## Timeouts
 
 The `timeouts` block sets how long each operation may take before it fails:

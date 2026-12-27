@@ -121,7 +121,7 @@ func renamed(config string) string {
 // update settles back into, the ids, counts and owners it can't move. Each
 // step applies the plan it checks, so a value planned here that the apply then
 // contradicts fails the step as an inconsistent result.
-func TestAccNetworkRenamePlansOnlyTheName(t *testing.T) {
+func TestAccPlanKnown_NetworkRenamePlansOnlyTheName(t *testing.T) {
 	t.Parallel()
 	const name = "acc-known-net"
 	accTest(t, resource.TestCase{
@@ -144,13 +144,13 @@ func TestAccNetworkRenamePlansOnlyTheName(t *testing.T) {
 					known(networkAddr, "vpc", knownvalue.Null()),
 					known(networkAddr, "self_link", knownvalue.NotNull()),
 				),
-				Check: resource.TestCheckResourceAttr(networkAddr, "state", "active"),
+				Check: recordTestCheckResourceAttr(networkAddr, "state", "active"),
 			},
 		},
 	})
 }
 
-func TestAccSecurityGroupChangePlansOnlyWhatMoves(t *testing.T) {
+func TestAccPlanKnown_SecurityGroupChangePlansOnlyWhatMoves(t *testing.T) {
 	t.Parallel()
 	const name = "acc-known-sg"
 	three := securityGroupConfig(name, true)
@@ -169,7 +169,7 @@ func TestAccSecurityGroupChangePlansOnlyWhatMoves(t *testing.T) {
 					known(securityGroupAddr, "state", knownvalue.StringExact("active")),
 					known(securityGroupAddr, "owner_kind", knownvalue.Null()),
 				),
-				Check: resource.TestCheckResourceAttr(securityGroupAddr, "rule_count", "3"),
+				Check: recordTestCheckResourceAttr(securityGroupAddr, "rule_count", "3"),
 			},
 			{
 				// A rule removed: the plan counts what's left.
@@ -179,13 +179,13 @@ func TestAccSecurityGroupChangePlansOnlyWhatMoves(t *testing.T) {
 					known(securityGroupAddr, "rule_count", knownvalue.Int64Exact(2)),
 					known(securityGroupAddr, "state", knownvalue.StringExact("active")),
 				),
-				Check: resource.TestCheckResourceAttr(securityGroupAddr, "rule_count", "2"),
+				Check: recordTestCheckResourceAttr(securityGroupAddr, "rule_count", "2"),
 			},
 		},
 	})
 }
 
-func TestAccClusterRenamePlansOnlyTheName(t *testing.T) {
+func TestAccPlanKnown_ClusterRenamePlansOnlyTheName(t *testing.T) {
 	t.Parallel()
 	const name = "acc-known-cluster"
 	start := poolStart(2)
@@ -219,7 +219,7 @@ func TestAccClusterRenamePlansOnlyTheName(t *testing.T) {
 	})
 }
 
-func TestAccInstanceGroupRenamePlansOnlyTheName(t *testing.T) {
+func TestAccPlanKnown_InstanceGroupRenamePlansOnlyTheName(t *testing.T) {
 	t.Parallel()
 	const name = "acc-known-hosts"
 	accTest(t, resource.TestCase{
@@ -238,7 +238,7 @@ func TestAccInstanceGroupRenamePlansOnlyTheName(t *testing.T) {
 	})
 }
 
-func TestAccFileStoreRenamePlansOnlyTheNameAndRevision(t *testing.T) {
+func TestAccPlanKnown_FileStoreRenamePlansOnlyTheNameAndRevision(t *testing.T) {
 	t.Parallel()
 	const name = "acc-known-store"
 	accTest(t, resource.TestCase{
@@ -271,7 +271,7 @@ func TestAccFileStoreRenamePlansOnlyTheNameAndRevision(t *testing.T) {
 	})
 }
 
-func TestAccSubnetTimeoutsPlanOnlyTheTimeouts(t *testing.T) {
+func TestAccPlanKnown_SubnetTimeoutsPlanOnlyTheTimeouts(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-known-subnet-net", "acc-known-subnet"
 	base := subnetConfig(network, name)
@@ -297,12 +297,12 @@ func TestAccSubnetTimeoutsPlanOnlyTheTimeouts(t *testing.T) {
 	})
 }
 
-func TestAccPeeringTimeoutsPlanOnlyTheTimeouts(t *testing.T) {
+func TestAccPlanKnown_VPCPeeringTimeoutsPlanOnlyTheTimeouts(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-known-peer-owner", "acc-known-peer"
 	var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 	base := peeringConfig(cluster, name, remote)
-	withTimeouts := strings.Replace(base, "  depends_on   = [", "  timeouts { create = \"30m\" }\n  depends_on   = [", 1)
+	withTimeouts := strings.Replace(base, "  depends_on   = [", "  timeouts { create = \"30m\" }\n  depends_on = [", 1)
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
@@ -322,7 +322,7 @@ func TestAccPeeringTimeoutsPlanOnlyTheTimeouts(t *testing.T) {
 	})
 }
 
-func TestAccVPCBindingChangePlansWhatIsAttached(t *testing.T) {
+func TestAccPlanKnown_VPCBindingChangePlansWhatIsAttached(t *testing.T) {
 	t.Parallel()
 	const cluster, group = "acc-known-bind", "acc-known-bind-sg"
 	project := ownProject(t, "acc-known-binding")
@@ -353,7 +353,7 @@ func TestAccVPCBindingChangePlansWhatIsAttached(t *testing.T) {
 	})
 }
 
-func TestAccProjectRenamePlansOnlyTheName(t *testing.T) {
+func TestAccPlanKnown_ProjectRenamePlansOnlyTheName(t *testing.T) {
 	t.Parallel()
 	const id = "acc-known-project"
 	accTest(t, resource.TestCase{
@@ -372,12 +372,12 @@ func TestAccProjectRenamePlansOnlyTheName(t *testing.T) {
 	})
 }
 
-func TestAccWebhookSubscriptionPlansOnlyWhatMoves(t *testing.T) {
+func TestAccPlanKnown_WebhookSubscriptionPlansOnlyWhatMoves(t *testing.T) {
 	t.Parallel()
 	url := webhookURL("plan-known")
 	events := []string{"io.k0rdent.cluster.ready.v1"}
 	base := webhookConfigFixedSecret(url, events, "known")
-	cutover := strings.TrimSuffix(base, "}\n") + "  rotation_overlap = false\n}\n"
+	cutover := strings.TrimSuffix(base, "}\n") + "  rotation_overlap  = false\n}\n"
 	rotated := strings.Replace(strings.Replace(cutover, `sha256("known")`, `sha256("rotated")`, 1),
 		"secret_wo_version = 1", "secret_wo_version = 2", 1)
 	accTest(t, resource.TestCase{
@@ -404,7 +404,7 @@ func TestAccWebhookSubscriptionPlansOnlyWhatMoves(t *testing.T) {
 						"previous_secret_expires_at"),
 					unknownAfterApply(webhookAddr, "secret_version"),
 				),
-				Check: resource.TestCheckResourceAttr(webhookAddr, "secret_version", "2"),
+				Check: recordTestCheckResourceAttr(webhookAddr, "secret_version", "2"),
 			},
 		},
 	})
@@ -453,7 +453,7 @@ resource %[4]q "to_cluster" {
 // self_link read through the data source would be read during the apply and
 // replace it. Moving between the id and the self_link of the same VPC then
 // replaces nothing either.
-func TestAccRenamingAPeeredClusterReplacesNoPeering(t *testing.T) {
+func TestAccPlanKnown_VPCPeeringClusterRenameReplacesNoPeering(t *testing.T) {
 	t.Parallel()
 	const cluster, group = "acc-peered-cluster", "acc-peered-hosts"
 	byID := peeredOwnersConfig(cluster, group, "local.owners.hosts")
@@ -470,9 +470,9 @@ func TestAccRenamingAPeeredClusterReplacesNoPeering(t *testing.T) {
 			{
 				Config: byID,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(to("to_hosts"), "remote_vpc", "vpc-"+group),
-					resource.TestCheckResourceAttr(to("to_hosts"), "state", "active"),
-					resource.TestCheckResourceAttr(to("to_cluster"), "remote_vpc", "vpc-"+cluster),
+					recordTestCheckResourceAttr(to("to_hosts"), "remote_vpc", "vpc-"+group),
+					recordTestCheckResourceAttr(to("to_hosts"), "state", "active"),
+					recordTestCheckResourceAttr(to("to_cluster"), "remote_vpc", "vpc-"+cluster),
 				),
 			},
 			{
@@ -493,7 +493,7 @@ func TestAccRenamingAPeeredClusterReplacesNoPeering(t *testing.T) {
 					plancheck.ExpectResourceAction(to("to_hosts"), plancheck.ResourceActionUpdate),
 					plancheck.ExpectResourceAction(to("to_cluster"), plancheck.ResourceActionNoop),
 				}},
-				Check: resource.TestCheckResourceAttr(to("to_hosts"), "remote_vpc",
+				Check: recordTestCheckResourceAttr(to("to_hosts"), "remote_vpc",
 					"/v1/regions/"+accRegion+"/projects/"+accProject+"/networking/vpcs/vpc-"+group),
 			},
 			{

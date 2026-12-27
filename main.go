@@ -5,6 +5,7 @@ import (
 	"flag"
 	"log"
 	"os"
+	"strconv"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 
@@ -27,12 +28,12 @@ func main() {
 
 	if file := os.Getenv(testmatrix.RecordEnv); file != "" {
 		if err := testmatrix.Serve(opts.Address, provider.New(version), file, os.Getenv(testmatrix.TestEnv), debug); err != nil {
-			log.Fatal(err.Error())
+			log.Fatal(strconv.Quote(err.Error()))
 		}
 		return
 	}
 
 	if err := providerserver.Serve(context.Background(), provider.New(version), opts); err != nil {
-		log.Fatal(err.Error())
+		log.Fatal(strconv.Quote(err.Error()))
 	}
 }

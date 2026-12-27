@@ -53,7 +53,7 @@ func inPlace() resource.ConfigPlanChecks {
 // v1 to v4 is two upgrades, v2 then v4, skipping the draft, in one apply. Going
 // back afterwards plans an update and is refused at apply, rather than
 // replacing the cluster.
-func TestAccClusterUpgradesAcrossTwoVersions(t *testing.T) {
+func TestAccCluster_UpgradesAcrossTwoVersions(t *testing.T) {
 	t.Parallel()
 	const name = "acc-upgrade"
 	accTest(t, resource.TestCase{
@@ -63,8 +63,8 @@ func TestAccClusterUpgradesAcrossTwoVersions(t *testing.T) {
 			{
 				Config: inferenceConfig(name, 1, 2),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(1)),
-					resource.TestCheckResourceAttr(clusterAddr, "kubernetes_version", "v1.34.0+k0s.0"),
+					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(1)),
+					recordTestCheckResourceAttr(clusterAddr, "kubernetes_version", "v1.34.0+k0s.0"),
 				),
 			},
 			{
@@ -80,11 +80,11 @@ func TestAccClusterUpgradesAcrossTwoVersions(t *testing.T) {
 					unknownAfterApply(clusterAddr, "node_count"),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "kubernetes_version", "v1.35.1+k0s.0"),
-					resource.TestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(4)),
-					resource.TestCheckResourceAttr(clusterAddr, "cluster_type", inferenceVersion(4)),
-					resource.TestCheckResourceAttr(clusterAddr, "state", "active"),
-					resource.TestCheckResourceAttr(clusterAddr, "node_pool.workers.node_count", "2"),
+					recordTestCheckResourceAttr(clusterAddr, "kubernetes_version", "v1.35.1+k0s.0"),
+					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(4)),
+					recordTestCheckResourceAttr(clusterAddr, "cluster_type", inferenceVersion(4)),
+					recordTestCheckResourceAttr(clusterAddr, "state", "active"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.node_count", "2"),
 				),
 			},
 			{
@@ -105,8 +105,8 @@ func TestAccClusterUpgradesAcrossTwoVersions(t *testing.T) {
 // at plan, so the apply can land the new total. A plan that kept the old total
 // known fails this at apply with Terraform's "Provider produced inconsistent
 // result after apply". That's the check here, so it has no plan check of its
-// own: TestAccClusterUpgradesAcrossTwoVersions checks the plan.
-func TestAccClusterUpgradeThatBringsAPoolMovesTheNodeTotal(t *testing.T) {
+// own: TestAccCluster_UpgradesAcrossTwoVersions checks the plan.
+func TestAccCluster_UpgradeThatBringsAPoolMovesTheNodeTotal(t *testing.T) {
 	t.Parallel()
 	const name = "acc-upgrade-pool-grow"
 	from, to := boundsVersion("gpu-poolgrow", "eeeeeeee", 1), boundsVersion("gpu-poolgrow", "eeeeeeee", 2)
@@ -116,15 +116,15 @@ func TestAccClusterUpgradeThatBringsAPoolMovesTheNodeTotal(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: poolConfig(name, from, 2),
-				Check:  resource.TestCheckResourceAttr(clusterAddr, "node_count", "3"),
+				Check:  recordTestCheckResourceAttr(clusterAddr, "node_count", "3"),
 			},
 			{
 				Config:           poolConfig(name, to, 2),
 				ConfigPlanChecks: inPlace(),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "cluster_type_resolved", to),
-					resource.TestCheckResourceAttr(clusterAddr, "node_count", "4"),
-					resource.TestCheckResourceAttr(clusterAddr, "node_pool.workers.node_count", "2"),
+					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", to),
+					recordTestCheckResourceAttr(clusterAddr, "node_count", "4"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.node_count", "2"),
 				),
 			},
 			{Config: poolConfig(name, to, 2), PlanOnly: true},
@@ -136,14 +136,14 @@ func TestAccClusterUpgradeThatBringsAPoolMovesTheNodeTotal(t *testing.T) {
 // reached. A configuration pinned to v4 plans the wait for the `failed`
 // cluster, and with `on_failed = "keep"` plans clean, and the cluster is still
 // there to destroy.
-func TestAccClusterUpgradeStopsAtAFailedStep(t *testing.T) {
+func TestAccCluster_UpgradeStopsAtAFailedStep(t *testing.T) {
 	t.Parallel()
 	const name = "acc-upgrade-fails"
 	config := func(version int) string {
 		return strings.Replace(inferenceConfig(name, version, 2), "  }\n}\n", "  }\n  on_create_timeout = \"keep\"\n}\n", 1)
 	}
 	kept := func(version int) string {
-		return strings.Replace(config(version), "  on_create_timeout", "  on_failed = \"keep\"\n  on_create_timeout", 1)
+		return strings.Replace(config(version), "  on_create_timeout", "  on_failed         = \"keep\"\n  on_create_timeout", 1)
 	}
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
@@ -184,12 +184,12 @@ data %q "read" {
 }
 `, clusterType, name),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterDataAddr, "state", "failed"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "operation.status", "failed"),
+					recordTestCheckResourceAttr(clusterDataAddr, "state", "failed"),
+					recordTestCheckResourceAttr(clusterDataAddr, "operation.status", "failed"),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "upgrade_target_version_id"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "cluster_type", inferenceVersion(4)),
-					resource.TestCheckResourceAttr(clusterDataAddr, "kubernetes_version", "v1.35.1+k0s.0"),
-					resource.TestCheckResourceAttr(clusterAddr, "kubernetes_version", "v1.35.1+k0s.0"),
+					recordTestCheckResourceAttr(clusterDataAddr, "cluster_type", inferenceVersion(4)),
+					recordTestCheckResourceAttr(clusterDataAddr, "kubernetes_version", "v1.35.1+k0s.0"),
+					recordTestCheckResourceAttr(clusterAddr, "kubernetes_version", "v1.35.1+k0s.0"),
 				),
 			},
 			{
@@ -203,7 +203,7 @@ data %q "read" {
 // v2 allows at most four workers. With six, the upgrade is refused and says
 // which pool and why. Shrinking to three in the same apply works, because the
 // decrease goes first.
-func TestAccClusterUpgradeAndScaleDownInOneApply(t *testing.T) {
+func TestAccCluster_UpgradeAndScaleDownInOneApply(t *testing.T) {
 	t.Parallel()
 	const name = "acc-upgrade-shrink"
 	accTest(t, resource.TestCase{
@@ -219,8 +219,8 @@ func TestAccClusterUpgradeAndScaleDownInOneApply(t *testing.T) {
 				Config:           inferenceConfig(name, 2, 3),
 				ConfigPlanChecks: inPlace(),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(2)),
-					resource.TestCheckResourceAttr(clusterAddr, "node_pool.workers.node_count", "3"),
+					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(2)),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.node_count", "3"),
 				),
 			},
 			{
@@ -233,7 +233,7 @@ func TestAccClusterUpgradeAndScaleDownInOneApply(t *testing.T) {
 
 // A cluster_type that is only known at apply, here from another resource, can
 // still move the cluster to another version.
-func TestAccClusterUpgradesToAVersionKnownOnlyAtApply(t *testing.T) {
+func TestAccCluster_UpgradesToAVersionKnownOnlyAtApply(t *testing.T) {
 	t.Parallel()
 	const name = "acc-upgrade-unknown"
 	config := func(version int) string {
@@ -254,7 +254,7 @@ resource %q "test" {
 			{Config: config(1)},
 			{
 				Config: config(2),
-				Check:  resource.TestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(2)),
+				Check:  recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(2)),
 			},
 		},
 	})
@@ -264,7 +264,7 @@ resource %q "test" {
 // against the version the cluster is on and an upgrade against the one it
 // moves to, so each count change and the upgrade have to go in the order the
 // bounds admit. All four directions, each in one apply.
-func TestAccClusterUpgradeOrdersScalesByBounds(t *testing.T) {
+func TestAccCluster_UpgradeOrdersScalesByBounds(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, from, to string
@@ -286,8 +286,8 @@ func TestAccClusterUpgradeOrdersScalesByBounds(t *testing.T) {
 						Config:           poolConfig(name, tc.to, tc.want),
 						ConfigPlanChecks: inPlace(),
 						Check: resource.ComposeAggregateTestCheckFunc(
-							resource.TestCheckResourceAttr(clusterAddr, "cluster_type_resolved", tc.to),
-							resource.TestCheckResourceAttr(clusterAddr, "node_pool.workers.node_count", fmt.Sprint(tc.want)),
+							recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", tc.to),
+							recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.node_count", fmt.Sprint(tc.want)),
 						),
 					},
 					{Config: poolConfig(name, tc.to, tc.want), PlanOnly: true},
@@ -299,7 +299,7 @@ func TestAccClusterUpgradeOrdersScalesByBounds(t *testing.T) {
 
 // A count read from another resource is unknown at plan, so the route is
 // checked at apply. Here the count is what makes the raised minimum fit.
-func TestAccClusterUpgradeWithACountKnownOnlyAtApply(t *testing.T) {
+func TestAccCluster_UpgradeWithACountKnownOnlyAtApply(t *testing.T) {
 	t.Parallel()
 	const name = "acc-order-unknown-count"
 	cfg := func(ref string, workers int) string {
@@ -327,8 +327,8 @@ resource %q "test" {
 				Config:           cfg(to, 3),
 				ConfigPlanChecks: inPlace(),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "cluster_type_resolved", to),
-					resource.TestCheckResourceAttr(clusterAddr, "node_pool.workers.node_count", "3"),
+					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", to),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.node_count", "3"),
 				),
 			},
 		},
@@ -337,7 +337,7 @@ resource %q "test" {
 
 // A route some step cannot take is refused at apply, before any of it runs:
 // gpu-chain's version 3 allows one worker, and its version 4 is BMaaS-only.
-func TestAccClusterUpgradeRefusesARouteAtApply(t *testing.T) {
+func TestAccCluster_UpgradeRefusesARouteAtApply(t *testing.T) {
 	t.Parallel()
 	const name = "acc-upgrade-route"
 	chain := func(n int) string { return boundsVersion("gpu-chain", "dddddddd", n) }
@@ -359,7 +359,7 @@ func TestAccClusterUpgradeRefusesARouteAtApply(t *testing.T) {
 			{
 				Config:           poolConfig(name, chain(3), 1),
 				ConfigPlanChecks: inPlace(),
-				Check:            resource.TestCheckResourceAttr(clusterAddr, "cluster_type_resolved", chain(3)),
+				Check:            recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", chain(3)),
 			},
 		},
 	})
@@ -370,7 +370,7 @@ func TestAccClusterUpgradeRefusesARouteAtApply(t *testing.T) {
 // a third origin is an in-place upgrade. The replacement guard used to
 // compare with state's spelling and refuse it as a replacement, next to the
 // plan's warning that it upgrades.
-func TestAccAPinUnderAnotherOriginUpgradesInPlace(t *testing.T) {
+func TestAccCluster_PinUnderAnotherOriginUpgradesInPlace(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

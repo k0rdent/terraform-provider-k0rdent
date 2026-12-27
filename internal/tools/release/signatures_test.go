@@ -25,6 +25,14 @@ func TestVerifySignatures(t *testing.T) {
 	bad := commit("unverified")
 	missing := commit("not published")
 	const repo = "test/fixture"
+	responses := map[string]struct {
+		body []byte
+		err  error
+	}{
+		good:    {body: []byte("true valid\n")},
+		bad:     {body: []byte("false unknown_key\n")},
+		missing: {err: errors.New("commit is absent on the remote")},
+	}
 	for _, c := range []struct {
 		name, rev, stdout, stderr string
 		want                      int
@@ -49,17 +57,11 @@ func TestVerifySignatures(t *testing.T) {
 				}
 				id := strings.TrimPrefix(args[1], "repos/"+repo+"/commits/")
 				calls = append(calls, id)
-				switch id {
-				case good:
-					return []byte("true valid\n"), nil
-				case bad:
-					return []byte("false unknown_key\n"), nil
-				case missing:
-					return nil, errors.New("commit is absent on the remote")
-				default:
+				response, ok := responses[id]
+				if !ok {
 					t.Fatalf("unexpected commit: %s", id)
-					return nil, nil
 				}
+				return response.body, response.err
 			}
 			got := verifySignatures(dir, c.rev, repo, query, cliout.New(&stdout), cliout.New(&stderr))
 			if got != c.want || !slices.Equal(calls, c.calls) || stdout.String() != c.stdout {

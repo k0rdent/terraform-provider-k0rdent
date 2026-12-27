@@ -44,7 +44,7 @@ resource %q "test" {
 // parts worth asserting are the ones that differ: the id is the value the
 // provider block's `project` takes, the import id can name the organization,
 // and the destroy is the only operation that waits.
-func TestAccProject(t *testing.T) {
+func TestAccProject_Basic(t *testing.T) {
 	t.Parallel()
 	const id = "acc-project"
 
@@ -55,16 +55,16 @@ func TestAccProject(t *testing.T) {
 			{
 				Config: projectConfig(id, "Acceptance", "created by the acceptance suite"),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(projectAddr, "id", id),
-					resource.TestCheckResourceAttr(projectAddr, "organization_id", accOrg),
-					resource.TestCheckResourceAttr(projectAddr, "display_name", "Acceptance"),
+					recordTestCheckResourceAttr(projectAddr, "id", id),
+					recordTestCheckResourceAttr(projectAddr, "organization_id", accOrg),
+					recordTestCheckResourceAttr(projectAddr, "display_name", "Acceptance"),
 					// `active` on the first read, with no waiter in between.
 					// The contract declares no in-progress create state, so a
 					// provider that waited for one would hang here.
-					resource.TestCheckResourceAttr(projectAddr, "status", "active"),
-					resource.TestCheckResourceAttrSet(projectAddr, "self_link"),
+					recordTestCheckResourceAttr(projectAddr, "status", "active"),
+					recordTestCheckResourceAttrSet(projectAddr, "self_link"),
 					// The provider's region, sent on the create and read back.
-					resource.TestCheckResourceAttr(projectAddr, "region", accRegion),
+					recordTestCheckResourceAttr(projectAddr, "region", accRegion),
 					checkProjectField(id, "region", accRegion),
 				),
 			},
@@ -76,9 +76,9 @@ func TestAccProject(t *testing.T) {
 				// Both mutable fields at once. Neither replaces the project.
 				Config: projectConfig(id, "Renamed", "still the acceptance suite"),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(projectAddr, "display_name", "Renamed"),
-					resource.TestCheckResourceAttr(projectAddr, "description", "still the acceptance suite"),
-					resource.TestCheckResourceAttr(projectAddr, "id", id),
+					recordTestCheckResourceAttr(projectAddr, "display_name", "Renamed"),
+					recordTestCheckResourceAttr(projectAddr, "description", "still the acceptance suite"),
+					recordTestCheckResourceAttr(projectAddr, "id", id),
 				),
 			},
 			{
@@ -98,7 +98,7 @@ func TestAccProject(t *testing.T) {
 }
 
 // A bare id imports a project when one organization holds it.
-func TestAccProjectImportsByItsID(t *testing.T) {
+func TestAccProject_AdoptsByItsID(t *testing.T) {
 	t.Parallel()
 	const id = "acc-project-import"
 
@@ -121,7 +121,7 @@ func TestAccProjectImportsByItsID(t *testing.T) {
 
 // The platform answers both optional fields as "" when unset. Leaving them out,
 // and later removing them, must both apply cleanly and plan empty after.
-func TestAccProjectWithoutTheOptionalFields(t *testing.T) {
+func TestAccProject_WithoutTheOptionalFields(t *testing.T) {
 	t.Parallel()
 	const id = "acc-project-bare"
 	bare := fmt.Sprintf(`
@@ -160,7 +160,7 @@ resource %q "test" {
 
 // A project created without an id gets a generated `tf-` one, and another
 // resource can be built inside it through its own `project` argument.
-func TestAccProjectGeneratedIDCarriesAnotherResource(t *testing.T) {
+func TestAccProject_GeneratedIDCarriesAnotherResource(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 resource %q "test" {
@@ -185,7 +185,7 @@ resource %q "test" {
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestMatchResourceAttr(projectAddr, "id", regexp.MustCompile(`^tf-[0-9a-f]{16}$`)),
-					resource.TestCheckResourceAttrPair(networkAddr, "project", projectAddr, "id"),
+					recordTestCheckResourceAttrPair(networkAddr, "project", projectAddr, "id"),
 				),
 			},
 			{Config: config, PlanOnly: true},
@@ -195,7 +195,7 @@ resource %q "test" {
 
 // A destroy that finds the project already `deleting`, as a timed-out earlier
 // destroy leaves it, waits out that teardown instead of failing on the 409.
-func TestAccProjectDestroyResumesATeardownAlreadyRunning(t *testing.T) {
+func TestAccProject_DestroyResumesATeardownAlreadyRunning(t *testing.T) {
 	t.Parallel()
 	const id = "acc-project-resume"
 	config := projectConfig(id, "Resume", "")
@@ -249,7 +249,7 @@ func checkProjectField(id, field, want string) resource.TestCheckFunc {
 // object. `created_at` is asserted because it is the one field the data source
 // carries that the resource does not, so a regression that dropped it would
 // otherwise be invisible.
-func TestAccProjectDataSource(t *testing.T) {
+func TestAccProject_DataSource(t *testing.T) {
 	fakeOnly(t, "it checks the display name and description of the project the fake seeds")
 	t.Parallel()
 	config := fmt.Sprintf(`
@@ -265,13 +265,13 @@ data %q "read" {
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(projectDataAddr, "id", accProject),
-					resource.TestCheckResourceAttr(projectDataAddr, "organization_id", accOrg),
-					resource.TestCheckResourceAttr(projectDataAddr, "display_name", "Demo"),
-					resource.TestCheckResourceAttr(projectDataAddr, "status", "active"),
-					resource.TestCheckResourceAttr(projectDataAddr, "region", accRegion),
-					resource.TestCheckResourceAttrSet(projectDataAddr, "created_at"),
-					resource.TestCheckResourceAttrSet(projectDataAddr, "self_link"),
+					recordTestCheckResourceAttr(projectDataAddr, "id", accProject),
+					recordTestCheckResourceAttr(projectDataAddr, "organization_id", accOrg),
+					recordTestCheckResourceAttr(projectDataAddr, "display_name", "Demo"),
+					recordTestCheckResourceAttr(projectDataAddr, "status", "active"),
+					recordTestCheckResourceAttr(projectDataAddr, "region", accRegion),
+					recordTestCheckResourceAttrSet(projectDataAddr, "created_at"),
+					recordTestCheckResourceAttrSet(projectDataAddr, "self_link"),
 					// The platform answers an unset description as "", which reads as null.
 					resource.TestCheckNoResourceAttr(projectDataAddr, "description"),
 				),
@@ -282,7 +282,7 @@ data %q "read" {
 
 // Without an organization the project is found by its id, which is unique
 // across organizations.
-func TestAccProjectDataSourceFindsTheOrganization(t *testing.T) {
+func TestAccProject_DataSourceFindsTheOrganization(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "read" {
@@ -296,8 +296,8 @@ data %q "read" {
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(projectDataAddr, "organization_id", accOrg),
-					resource.TestCheckResourceAttr(projectDataAddr, "status", "active"),
+					recordTestCheckResourceAttr(projectDataAddr, "organization_id", accOrg),
+					recordTestCheckResourceAttr(projectDataAddr, "status", "active"),
 				),
 			},
 		},
@@ -310,7 +310,7 @@ data %q "read" {
 // treats the same 404 as drift and removes the entry from state. A configuration
 // that names something absent is broken, and reporting it as an empty read would
 // hand the error to whatever referenced it instead.
-func TestAccProjectDataSourceFailsOnOneThatIsNotThere(t *testing.T) {
+func TestAccProject_DataSourceFailsOnOneThatIsNotThere(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "read" {
@@ -334,7 +334,7 @@ data %q "read" {
 // 403, as the k0rdent API v1.3.0-dev.4 answered it: the caller holds no role
 // there, so no service is asked and nothing says whether the project exists.
 // The provider has to pass the upstream code through.
-func TestAccProjectDataSourceFailsOnAnUnknownOrganization(t *testing.T) {
+func TestAccProject_DataSourceFailsOnAnUnknownOrganization(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "read" {
@@ -362,7 +362,7 @@ data %q "read" {
 // nobody attached passes its own tests forever. Both halves are needed, and the
 // resource and the data source are asserted separately because they are two
 // schemas and attaching it to one is the likely mistake.
-func TestAccProjectRefusesAnIdentifierThatRewritesTheURL(t *testing.T) {
+func TestAccProject_RefusesAnIdentifierThatRewritesTheURL(t *testing.T) {
 	t.Parallel()
 	cases := []struct{ name, config string }{
 		{"the resource's organization", fmt.Sprintf(`
@@ -428,7 +428,7 @@ func callFake(method, path string) (int, []byte, error) {
 // A project is created in a region that hosts projects. One that
 // doesn't is refused at plan, naming the ones that do, rather than at apply
 // with the platform's 422.
-func TestAccProjectRegionThatHostsNoProjectsIsRefusedAtPlan(t *testing.T) {
+func TestAccProject_RegionThatHostsNoProjectsIsRefusedAtPlan(t *testing.T) {
 	t.Parallel()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
@@ -449,7 +449,7 @@ resource %q "test" {
 // A project made before regions were required reads back with no region. It
 // imports and plans empty: the provider's region isn't planned onto it, which
 // would be a change no apply can make.
-func TestAccProjectWithNoRegionPlansEmpty(t *testing.T) {
+func TestAccProject_WithNoRegionPlansEmpty(t *testing.T) {
 	fakeOnly(t, "it imports before-regions, a project the fake seeds with no region")
 	t.Parallel()
 	config := fmt.Sprintf(`
@@ -500,12 +500,12 @@ removed {
 
 // Every region says whether it hosts projects, and project_region_ids is the
 // ones that do: the values a project's region takes.
-func TestAccRegionsSayWhichHostProjects(t *testing.T) {
+func TestAccProject_RegionsSayWhichHostProjects(t *testing.T) {
 	t.Parallel()
 	regions := provider.ResourceName("regions")
 	addr := "data." + regions + ".all"
 	hosts := []resource.TestCheckFunc{
-		fakeOnlyCheck(resource.TestCheckResourceAttr(addr, "project_region_ids.#", "1")),
+		fakeOnlyCheck(recordTestCheckResourceAttr(addr, "project_region_ids.#", "1")),
 	}
 	for _, r := range landscapeRegions() {
 		hosts = append(hosts, checkRegionHostsProjects(addr, r))
@@ -517,15 +517,15 @@ func TestAccRegionsSayWhichHostProjects(t *testing.T) {
 			{
 				Config: fmt.Sprintf(`data %q "all" {}`, regions),
 				Check: resource.ComposeAggregateTestCheckFunc(append(hosts,
-					fakeOnlyCheck(resource.TestCheckResourceAttr(addr, "ids.#", "1")),
-					fakeOnlyCheck(resource.TestCheckResourceAttr(addr, "regions.0.id", accRegion)),
+					fakeOnlyCheck(recordTestCheckResourceAttr(addr, "ids.#", "1")),
+					fakeOnlyCheck(recordTestCheckResourceAttr(addr, "regions.0.id", accRegion)),
 				)...),
 			},
 			{
 				Config: fmt.Sprintf(`data %q "all" { include_global = true }`, regions),
 				Check: resource.ComposeAggregateTestCheckFunc(append(hosts,
-					resource.TestCheckResourceAttr(addr, "regions.0.id", "global"),
-					resource.TestCheckResourceAttr(addr, "regions.0.hosts_projects", "false"),
+					recordTestCheckResourceAttr(addr, "regions.0.id", "global"),
+					recordTestCheckResourceAttr(addr, "regions.0.hosts_projects", "false"),
 				)...),
 			},
 		},

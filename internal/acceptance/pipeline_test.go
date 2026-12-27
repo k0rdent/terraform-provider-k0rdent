@@ -106,11 +106,12 @@ func newPipelineRecorder(t *testing.T, upstreamURL string) *pipelineRecorder {
 
 // interceptWrite answers once, before forwarding a matching method and path.
 // Status zero means the recorder drops the connection without an HTTP answer.
-func (r *pipelineRecorder) interceptWrite(method, path string, status int) func() {
+func (r *pipelineRecorder) interceptWrite(t *testing.T, method, path string, status int) func() {
+	t.Helper()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.requestFixture != nil {
-		panic("a request fixture is already armed")
+		t.Fatal("a request fixture is already armed")
 	}
 	fixture := &pipelineRequest{method: method, path: path, status: status, fixture: true}
 	r.requestFixture = fixture
@@ -152,11 +153,12 @@ func (r pipelineRequest) answer(w http.ResponseWriter) {
 
 // holdAcceptedWrite records the platform's answer before signaling the
 // runner-loss controller. The provider cannot receive it until release.
-func (r *pipelineRecorder) holdAcceptedWrite(method, path string) *pipelineResponseGate {
+func (r *pipelineRecorder) holdAcceptedWrite(t *testing.T, method, path string) *pipelineResponseGate {
+	t.Helper()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.responseGate != nil {
-		panic("an accepted response is already held")
+		t.Fatal("an accepted response is already held")
 	}
 	r.responseGate = &pipelineResponseGate{
 		method: method, path: path, accepted: make(chan struct{}), release: make(chan struct{}),
@@ -371,7 +373,7 @@ func pipelineModuleConfig(plain bool) string {
 	config = strings.Replace(config, `display_name      = "acceptance"`, "display_name      = var.display_name", 1)
 	poolStart := strings.Index(config, "  node_pool = {")
 	poolEnd := strings.Index(config[poolStart:], "\n  }\n  timeouts {")
-	config = config[:poolStart] + "  node_pool = var.node_pool\n" + config[poolStart+poolEnd+5:]
+	config = config[:poolStart] + "  node_pool         = var.node_pool\n" + config[poolStart+poolEnd+5:]
 	config = strings.Replace(config, `create = "10m"`, "create = var.create_timeout", 1)
 	if plain {
 		begin := strings.Index(config, "data "+strconv.Quote(clusterType+"s"))
@@ -387,9 +389,9 @@ func pipelineModuleConfig(plain bool) string {
 		}
 	}
 	return config + `
-variable "cluster_type"   { type = string }
-variable "display_name"   { type = string }
-variable "node_pool"      { type = map(object({ node_count = number })) }
+variable "cluster_type" { type = string }
+variable "display_name" { type = string }
+variable "node_pool" { type = map(object({ node_count = number })) }
 variable "create_timeout" { type = string }
 `
 }

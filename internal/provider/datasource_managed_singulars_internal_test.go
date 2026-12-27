@@ -57,6 +57,15 @@ func TestSecurityGroupDataNamesTheOwningVPC(t *testing.T) {
 	}
 }
 
+func TestSecurityGroupDataReportsAnIncompatibleRuleType(t *testing.T) {
+	rules := ruleAttributes()
+	rules["name"] = rschema.Int64Attribute{}
+	attrs, err := ruleDataSourceAttributes(rules)
+	if attrs != nil || err == nil || !strings.Contains(err.Error(), `rule attribute "name"`) {
+		t.Fatalf("attributes %v, error %v, want a diagnostic for the incompatible rule attribute", attrs, err)
+	}
+}
+
 func TestSecurityGroupDataReadsTheRules(t *testing.T) {
 	var data securityGroupDataSourceModel
 	data.fill(decodeInto[k0rdent.SecurityGroup](t, `{"id":"vpc-a-6484e673-default","ownerKind":"vpc",

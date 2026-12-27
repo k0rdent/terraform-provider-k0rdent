@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/config"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -77,7 +78,7 @@ func webhookConfig(url string, eventTypes []string, version int, extra string) s
 	}
 	b.WriteString(extra)
 	b.WriteString("}\n")
-	return b.String()
+	return string(hclwrite.Format([]byte(b.String())))
 }
 
 // webhookConfigFixedSecret is the resource at <type>.test under a secret
@@ -196,7 +197,7 @@ var checkWebhookGone = checkGone(webhookType, webhookPath)
 // the platform keeps by default is what lets receivers move to the new secret
 // at their own pace, so the previous secret has to still be accepted after a
 // rotation, and gone after one asked to cut over at once.
-func TestAccWebhookSubscription(t *testing.T) {
+func TestAccWebhook_Subscription(t *testing.T) {
 	t.Parallel()
 	url := webhookURL("lifecycle")
 	events := []string{"io.k0rdent.cluster.ready.v1", "io.k0rdent.cluster.failed.v1"}
@@ -212,17 +213,17 @@ func TestAccWebhookSubscription(t *testing.T) {
 				ConfigVariables: webhookVars(first),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestMatchResourceAttr(webhookAddr, "id", uuidPattern),
-					resource.TestCheckResourceAttr(webhookAddr, "url", url),
-					resource.TestCheckResourceAttr(webhookAddr, "event_types.#", "2"),
+					recordTestCheckResourceAttr(webhookAddr, "url", url),
+					recordTestCheckResourceAttr(webhookAddr, "event_types.#", "2"),
 					resource.TestCheckTypeSetElemAttr(webhookAddr, "event_types.*", events[0]),
 					resource.TestCheckTypeSetElemAttr(webhookAddr, "event_types.*", events[1]),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_wo_version", "1"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_wo_version", "1"),
 					resource.TestCheckNoResourceAttr(webhookAddr, "secret_wo"),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "1"),
-					resource.TestCheckResourceAttr(webhookAddr, "is_active", "true"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "1"),
+					recordTestCheckResourceAttr(webhookAddr, "is_active", "true"),
 					resource.TestCheckNoResourceAttr(webhookAddr, "disabled_at"),
-					resource.TestCheckResourceAttr(webhookAddr, "rotation_overlap", "true"),
-					resource.TestCheckResourceAttrSet(webhookAddr, "created_at"),
+					recordTestCheckResourceAttr(webhookAddr, "rotation_overlap", "true"),
+					recordTestCheckResourceAttrSet(webhookAddr, "created_at"),
 					resource.TestCheckNoResourceAttr(webhookAddr, "rotated_at"),
 					checkSigning(first, ""),
 					checkNoSecretInState(first),
@@ -243,11 +244,11 @@ func TestAccWebhookSubscription(t *testing.T) {
 					plancheck.ExpectResourceAction(webhookAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_wo_version", "2"),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "2"),
-					resource.TestCheckResourceAttrSet(webhookAddr, "rotated_at"),
-					resource.TestCheckResourceAttrSet(webhookAddr, "previous_secret_expires_at"),
+					recordTestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
+					recordTestCheckResourceAttr(webhookAddr, "secret_wo_version", "2"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "2"),
+					recordTestCheckResourceAttrSet(webhookAddr, "rotated_at"),
+					recordTestCheckResourceAttrSet(webhookAddr, "previous_secret_expires_at"),
 					checkSigning(second, first),
 					checkNoSecretInState(first, second),
 				),
@@ -262,9 +263,9 @@ func TestAccWebhookSubscription(t *testing.T) {
 					plancheck.ExpectResourceAction(webhookAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "3"),
-					resource.TestCheckResourceAttr(webhookAddr, "rotation_overlap", "false"),
+					recordTestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "3"),
+					recordTestCheckResourceAttr(webhookAddr, "rotation_overlap", "false"),
 					resource.TestCheckNoResourceAttr(webhookAddr, "previous_secret_expires_at"),
 					checkSigning(third, ""),
 					checkNoSecretInState(first, second, third),
@@ -279,7 +280,7 @@ func TestAccWebhookSubscription(t *testing.T) {
 					plancheck.ExpectResourceAction(webhookAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "3"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "3"),
 					checkSigning(third, ""),
 				),
 			},
@@ -292,9 +293,9 @@ func TestAccWebhookSubscription(t *testing.T) {
 					plancheck.ExpectResourceAction(webhookAddr, plancheck.ResourceActionDestroyBeforeCreate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrWith(webhookAddr, "id", differentFrom(&id)),
-					resource.TestCheckResourceAttr(webhookAddr, "event_types.#", "1"),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "1"),
+					recordTestCheckResourceAttrWith(webhookAddr, "id", differentFrom(&id)),
+					recordTestCheckResourceAttr(webhookAddr, "event_types.#", "1"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "1"),
 					checkSigning(third, ""),
 				),
 			},
@@ -308,7 +309,7 @@ func TestAccWebhookSubscription(t *testing.T) {
 // of the same subscription. The filter is left out, which subscribes to every
 // event: the platform answers that as an empty list, and the attribute has to
 // stay null rather than plan a change to it.
-func TestAccWebhookSubscriptionLetsGoOfItsSecret(t *testing.T) {
+func TestAccWebhook_SubscriptionLetsGoOfItsSecret(t *testing.T) {
 	t.Parallel()
 	url := webhookURL("secret-later")
 	first, second := webhookSecret("held"), webhookSecret("later")
@@ -323,7 +324,7 @@ func TestAccWebhookSubscriptionLetsGoOfItsSecret(t *testing.T) {
 				ConfigVariables: webhookVars(first),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckNoResourceAttr(webhookAddr, "event_types"),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "1"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "1"),
 					checkWebhookRow(func(row webhookRow) error {
 						if len(row.EventTypes) != 0 {
 							return fmt.Errorf("the subscription filters on %v, want every event", row.EventTypes)
@@ -341,9 +342,9 @@ func TestAccWebhookSubscriptionLetsGoOfItsSecret(t *testing.T) {
 				// signing with it.
 				Config: webhookConfig(url, nil, 0, ""),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
+					recordTestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
 					resource.TestCheckNoResourceAttr(webhookAddr, "secret_wo_version"),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "1"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "1"),
 					checkSigning(first, ""),
 				),
 			},
@@ -355,8 +356,8 @@ func TestAccWebhookSubscriptionLetsGoOfItsSecret(t *testing.T) {
 					plancheck.ExpectResourceAction(webhookAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "2"),
+					recordTestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "2"),
 					checkSigning(second, first),
 					checkNoSecretInState(first, second),
 				),
@@ -370,7 +371,7 @@ func TestAccWebhookSubscriptionLetsGoOfItsSecret(t *testing.T) {
 // that names one plans a single in-place update: the import adopts the
 // subscription and the same apply rotates it to the configured secret. The
 // subscription and its id are kept, and the plan after it is empty.
-func TestAccWebhookSubscriptionImportThenSecret(t *testing.T) {
+func TestAccWebhook_SubscriptionImportThenSecret(t *testing.T) {
 	fakeOnly(t, "it reads a webhook subscription's signing secret, which only the fake's store holds")
 	t.Parallel()
 	url := webhookURL("import-then-secret")
@@ -428,8 +429,8 @@ import {
 					plancheck.ExpectResourceAction(adoptedAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrWith(adoptedAddr, "id", sameAs(&id)),
-					resource.TestCheckResourceAttr(adoptedAddr, "secret_version", "2"),
+					recordTestCheckResourceAttrWith(adoptedAddr, "id", sameAs(&id)),
+					recordTestCheckResourceAttr(adoptedAddr, "secret_version", "2"),
 					func(*terraform.State) error {
 						row, err := readWebhookRow(id)
 						if err != nil {
@@ -450,7 +451,7 @@ import {
 
 // Every value the contract refuses is refused at plan time, naming the
 // attribute, before anything is sent.
-func TestAccWebhookSubscriptionRefusesAtPlan(t *testing.T) {
+func TestAccWebhook_SubscriptionRefusesAtPlan(t *testing.T) {
 	t.Parallel()
 	url := webhookURL("refused")
 	secret := webhookSecret("refused")
@@ -478,7 +479,8 @@ func TestAccWebhookSubscriptionRefusesAtPlan(t *testing.T) {
 			webhookConfig(url, nil, 1, ""), webhookVars("too-short"), regexp.MustCompile(`32`),
 		},
 		"a secret with no version": {
-			strings.Replace(webhookConfig(url, nil, 1, ""), "  secret_wo_version = 1\n", "", 1),
+			string(hclwrite.Format([]byte(strings.Replace(webhookConfig(url, nil, 1, ""),
+				"  secret_wo_version = 1\n", "", 1)))),
 			webhookVars(secret), regexp.MustCompile(`secret_wo_version`),
 		},
 	} {
@@ -499,7 +501,7 @@ func TestAccWebhookSubscriptionRefusesAtPlan(t *testing.T) {
 // The version can come from a variable. Terraform checks a configuration with
 // every variable unknown before it plans, so refusing an unknown version there
 // refused every variable, which the error itself said was fine.
-func TestAccWebhookSubscriptionVersionFromVariable(t *testing.T) {
+func TestAccWebhook_SubscriptionVersionFromVariable(t *testing.T) {
 	t.Parallel()
 	url := webhookURL("version-variable")
 	first, second := webhookSecret("var-first"), webhookSecret("var-second")
@@ -520,7 +522,7 @@ func TestAccWebhookSubscriptionVersionFromVariable(t *testing.T) {
 				Config:          cfg,
 				ConfigVariables: vars(first, 1),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(webhookAddr, "secret_wo_version", "1"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_wo_version", "1"),
 					checkSigning(first, ""),
 					func(s *terraform.State) error {
 						id = s.RootModule().Resources[webhookAddr].Primary.ID
@@ -535,9 +537,9 @@ func TestAccWebhookSubscriptionVersionFromVariable(t *testing.T) {
 					plancheck.ExpectResourceAction(webhookAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_wo_version", "2"),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "2"),
+					recordTestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
+					recordTestCheckResourceAttr(webhookAddr, "secret_wo_version", "2"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "2"),
 					checkSigning(second, first),
 					checkNoSecretInState(first, second),
 				),
@@ -551,7 +553,7 @@ func TestAccWebhookSubscriptionVersionFromVariable(t *testing.T) {
 // and the apply rotates only if the version it works out differs from the one
 // in state. Changing `rotation_overlap` beside it makes the apply an update
 // even when the version works out the same.
-func TestAccWebhookSubscriptionVersionUnknownAtPlan(t *testing.T) {
+func TestAccWebhook_SubscriptionVersionUnknownAtPlan(t *testing.T) {
 	t.Parallel()
 	url := webhookURL("version-unknown")
 	first, second := webhookSecret("unknown-first"), webhookSecret("unknown-second")
@@ -572,7 +574,7 @@ func TestAccWebhookSubscriptionVersionUnknownAtPlan(t *testing.T) {
 				Config:          unknown("create", 1, ""),
 				ConfigVariables: webhookVars(first),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(webhookAddr, "secret_wo_version", "1"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_wo_version", "1"),
 					checkSigning(first, ""),
 					func(s *terraform.State) error {
 						id = s.RootModule().Resources[webhookAddr].Primary.ID
@@ -589,8 +591,8 @@ func TestAccWebhookSubscriptionVersionUnknownAtPlan(t *testing.T) {
 					plancheck.ExpectUnknownValue(webhookAddr, tfjsonpath.New("secret_wo_version")),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "1"),
+					recordTestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "1"),
 					checkSigning(first, ""),
 				),
 			},
@@ -603,9 +605,9 @@ func TestAccWebhookSubscriptionVersionUnknownAtPlan(t *testing.T) {
 					plancheck.ExpectUnknownValue(webhookAddr, tfjsonpath.New("secret_wo_version")),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_wo_version", "2"),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "2"),
+					recordTestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
+					recordTestCheckResourceAttr(webhookAddr, "secret_wo_version", "2"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "2"),
 					checkSigning(second, ""),
 				),
 			},
@@ -615,7 +617,7 @@ func TestAccWebhookSubscriptionVersionUnknownAtPlan(t *testing.T) {
 
 // Both read-only forms: one subscription by id, with the delivery health the
 // resource leaves out, and the list, narrowed to one endpoint.
-func TestAccWebhookSubscriptionDataSources(t *testing.T) {
+func TestAccWebhook_SubscriptionDataSources(t *testing.T) {
 	t.Parallel()
 	url := webhookURL("read-only")
 	events := []string{"io.k0rdent.cluster.ready.v1"}
@@ -642,17 +644,17 @@ data %[2]q "all" {
 			Config:          config,
 			ConfigVariables: webhookVars(webhookSecret("data")),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttrPair(one, "id", webhookAddr, "id"),
-				resource.TestCheckResourceAttr(one, "url", url),
-				resource.TestCheckResourceAttr(one, "event_types.#", "1"),
-				resource.TestCheckResourceAttr(one, "secret_version", "1"),
-				resource.TestCheckResourceAttr(one, "is_active", "true"),
+				recordTestCheckResourceAttrPair(one, "id", webhookAddr, "id"),
+				recordTestCheckResourceAttr(one, "url", url),
+				recordTestCheckResourceAttr(one, "event_types.#", "1"),
+				recordTestCheckResourceAttr(one, "secret_version", "1"),
+				recordTestCheckResourceAttr(one, "is_active", "true"),
 				resource.TestCheckNoResourceAttr(one, "disabled_at"),
-				resource.TestCheckResourceAttr(one, "consecutive_failures", "0"),
+				recordTestCheckResourceAttr(one, "consecutive_failures", "0"),
 				resource.TestCheckNoResourceAttr(one, "failing_since"),
-				resource.TestCheckResourceAttr(byURL, "subscriptions.#", "1"),
-				resource.TestCheckResourceAttrPair(byURL, "subscriptions.0.id", webhookAddr, "id"),
-				resource.TestCheckResourceAttr(byURL, "subscriptions.0.url", url),
+				recordTestCheckResourceAttr(byURL, "subscriptions.#", "1"),
+				recordTestCheckResourceAttrPair(byURL, "subscriptions.0.id", webhookAddr, "id"),
+				recordTestCheckResourceAttr(byURL, "subscriptions.0.url", url),
 				resource.TestMatchResourceAttr(all, "subscriptions.#", regexp.MustCompile(`^[1-9][0-9]*$`)),
 			),
 		}},
@@ -670,7 +672,7 @@ const webhookDeliveryHistory = "fake-delivery-history"
 // fake's pages of two, and the failed ones among them, under a secret that
 // reaches no delivery. `next_attempt_at` is reported only on the delivery
 // with a retry scheduled.
-func TestAccWebhookDeliveriesDataSource(t *testing.T) {
+func TestAccWebhook_DeliveriesDataSource(t *testing.T) {
 	t.Parallel()
 	secret := webhookSecret("deliveries")
 	config := webhookConfig(webhookURL("deliveries-"+webhookDeliveryHistory), nil, 1, "") + fmt.Sprintf(`
@@ -700,26 +702,26 @@ data %[1]q "delivered" {
 				Config:          config,
 				ConfigVariables: webhookVars(secret),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(newest, "deliveries.#", "3"),
-					resource.TestCheckResourceAttr(newest, "deliveries.0.status", "queued"),
-					resource.TestCheckResourceAttr(newest, "deliveries.0.attempts", "0"),
+					recordTestCheckResourceAttr(newest, "deliveries.#", "3"),
+					recordTestCheckResourceAttr(newest, "deliveries.0.status", "queued"),
+					recordTestCheckResourceAttr(newest, "deliveries.0.attempts", "0"),
 					resource.TestCheckNoResourceAttr(newest, "deliveries.0.response_code"),
 					resource.TestCheckNoResourceAttr(newest, "deliveries.0.settled_at"),
 					resource.TestCheckNoResourceAttr(newest, "deliveries.0.next_attempt_at"),
-					resource.TestCheckResourceAttr(newest, "deliveries.1.status", "failed"),
-					resource.TestCheckResourceAttr(newest, "deliveries.1.response_code", "503"),
-					resource.TestCheckResourceAttr(newest, "deliveries.1.retry_scheduled", "true"),
-					resource.TestCheckResourceAttrSet(newest, "deliveries.1.next_attempt_at"),
-					resource.TestCheckResourceAttr(newest, "deliveries.2.status", "failed"),
-					resource.TestCheckResourceAttr(newest, "deliveries.2.retry_scheduled", "false"),
-					resource.TestCheckResourceAttr(newest, "deliveries.2.last_error", "dial tcp: connection refused"),
-					resource.TestCheckResourceAttrSet(newest, "deliveries.2.settled_at"),
+					recordTestCheckResourceAttr(newest, "deliveries.1.status", "failed"),
+					recordTestCheckResourceAttr(newest, "deliveries.1.response_code", "503"),
+					recordTestCheckResourceAttr(newest, "deliveries.1.retry_scheduled", "true"),
+					recordTestCheckResourceAttrSet(newest, "deliveries.1.next_attempt_at"),
+					recordTestCheckResourceAttr(newest, "deliveries.2.status", "failed"),
+					recordTestCheckResourceAttr(newest, "deliveries.2.retry_scheduled", "false"),
+					recordTestCheckResourceAttr(newest, "deliveries.2.last_error", "dial tcp: connection refused"),
+					recordTestCheckResourceAttrSet(newest, "deliveries.2.settled_at"),
 					resource.TestCheckNoResourceAttr(newest, "deliveries.2.next_attempt_at"),
 					// Of the default 50, which the fake's five fall inside.
-					resource.TestCheckResourceAttr(failed, "deliveries.#", "2"),
-					resource.TestCheckResourceAttrPair(failed, "deliveries.0.id", newest, "deliveries.1.id"),
-					resource.TestCheckResourceAttrPair(failed, "deliveries.1.id", newest, "deliveries.2.id"),
-					resource.TestCheckResourceAttr(delivered, "deliveries.#", "2"),
+					recordTestCheckResourceAttr(failed, "deliveries.#", "2"),
+					recordTestCheckResourceAttrPair(failed, "deliveries.0.id", newest, "deliveries.1.id"),
+					recordTestCheckResourceAttrPair(failed, "deliveries.1.id", newest, "deliveries.2.id"),
+					recordTestCheckResourceAttr(delivered, "deliveries.#", "2"),
 					resource.TestCheckNoResourceAttr(delivered, "deliveries.0.next_attempt_at"),
 					resource.TestCheckNoResourceAttr(delivered, "deliveries.1.next_attempt_at"),
 					checkNoSecretInState(secret),
@@ -742,7 +744,7 @@ data %q "missing" {
 
 // A subscription somebody deleted outside Terraform reads as gone, and the
 // next plan makes it again rather than failing.
-func TestAccWebhookSubscriptionDeletedOutsideTerraform(t *testing.T) {
+func TestAccWebhook_SubscriptionDeletedOutsideTerraform(t *testing.T) {
 	t.Parallel()
 	config := webhookConfig(webhookURL("deleted-outside"), nil, 1, "")
 	vars := webhookVars(webhookSecret("outside"))
@@ -829,7 +831,7 @@ func disableWebhookOutOfBand(id string) error {
 // contract's only way back is a delete and a create. So the plan after the
 // refresh that reads it off replaces it, and the plan before, while it's on,
 // is empty. The apply leaves a new subscription, on, and nothing to plan.
-func TestAccWebhookSubscriptionTurnedOffIsReplaced(t *testing.T) {
+func TestAccWebhook_SubscriptionTurnedOffIsReplaced(t *testing.T) {
 	fakeOnly(t, "it turns a webhook subscription off through the fake's harness")
 	t.Parallel()
 	config := webhookConfig(webhookURL("turned-off"), nil, 1, "")
@@ -861,9 +863,9 @@ func TestAccWebhookSubscriptionTurnedOffIsReplaced(t *testing.T) {
 					plancheck.ExpectResourceAction(webhookAddr, plancheck.ResourceActionDestroyBeforeCreate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrWith(webhookAddr, "id", differentFrom(&id)),
-					resource.TestCheckResourceAttr(webhookAddr, "is_active", "true"),
-					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "1"),
+					recordTestCheckResourceAttrWith(webhookAddr, "id", differentFrom(&id)),
+					recordTestCheckResourceAttr(webhookAddr, "is_active", "true"),
+					recordTestCheckResourceAttr(webhookAddr, "secret_version", "1"),
 				),
 			},
 			{Config: config, ConfigVariables: vars, PlanOnly: true},
@@ -876,7 +878,7 @@ func TestAccWebhookSubscriptionTurnedOffIsReplaced(t *testing.T) {
 // subscription off and that the replacement gets a new id, the apply replaces
 // it, and the plan after is empty. A subscription whose configuration has no
 // secret can't be replaced into a working one, so its plan only warns.
-func TestAccWebhookSubscriptionTurnedOffPlanWarns(t *testing.T) {
+func TestAccWebhook_SubscriptionTurnedOffPlanWarns(t *testing.T) {
 	fakeOnly(t, "it turns a webhook subscription off through the fake's harness")
 	t.Parallel()
 	if runtime.GOOS == "windows" {

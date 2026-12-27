@@ -18,7 +18,7 @@ const activeClusterPostcondition = `
   }
 `
 
-func TestAccFailedCreateReplacesTheRecordedUID(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+func TestAccCluster_FailedCreateReplacesTheRecordedUID(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	for _, tc := range []struct {
 		name, settings string
 		keep           bool
@@ -67,7 +67,7 @@ func TestAccFailedCreateReplacesTheRecordedUID(t *testing.T) { //nolint:parallel
 	}
 }
 
-func TestAccKeptCreateReadbackFailureDoesNotReplace(t *testing.T) {
+func TestAccCluster_KeptCreateReadbackFailureDoesNotReplace(t *testing.T) {
 	t.Parallel()
 	const name = "acc-create-failed-at-readback"
 	c := newCLIRun(t)
@@ -93,7 +93,7 @@ func TestAccKeptCreateReadbackFailureDoesNotReplace(t *testing.T) {
 	mustNotSay(t, "plan after failed readback", c.must("plan"), "1 to destroy", "must be replaced")
 }
 
-func TestAccKeptFailedCreateCanStayOrRecover(t *testing.T) {
+func TestAccCluster_KeptFailedCreateCanStayOrRecover(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ marker, settings string }{
 		{createFails, "  on_failed = \"keep\"\n"},

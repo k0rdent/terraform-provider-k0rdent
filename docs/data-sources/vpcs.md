@@ -21,7 +21,8 @@ A VPC comes with a cluster or an instance group and is never created directly. T
 data "k0rdent_vpcs" "all" {}
 
 output "vpcs_by_owner" {
-  value = { for v in data.k0rdent_vpcs.all.vpcs : v.id => v.owner_kind }
+  description = "Owner type for each VPC ID."
+  value       = { for v in data.k0rdent_vpcs.all.vpcs : v.id => v.owner_kind }
 }
 
 # VPCs still being updated.

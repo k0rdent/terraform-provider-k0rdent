@@ -48,9 +48,8 @@ const (
 
 // changeAfterUpgrade is the rest of the release rule, on the cluster
 // walkthrough the previous release built: this build scales its worker pool
-// by one, adds on_create_timeout = "keep" and a write-only create token, and
-// destroys it. Each step applies a saved plan, as a pipeline does, and each
-// change is planned in place and leaves the next plan empty.
+// by one, adds on_create_timeout = "keep" and a write-only create token, then
+// adopts and destroys it from fresh state. Each step applies a saved plan.
 func changeAfterUpgrade(t *testing.T, w walkthroughDir) {
 	w.t = t
 	addr := clusterType + ".walkthrough"
@@ -103,14 +102,7 @@ func changeAfterUpgrade(t *testing.T, w walkthroughDir) {
 		t.Error("the write-only create token is in state")
 	}
 
-	w.appliesSaved("destroy", addr, "delete", "-destroy")
-	var after tfjson.State
-	w.decode(&after, "show", "-json")
-	if after.Values != nil && len(after.Values.RootModule.Resources) > 0 {
-		t.Errorf("state still holds %d resources after the destroy", len(after.Values.RootModule.Resources))
-	}
-	landscapeRead(t, path, http.StatusNotFound)
-	t.Logf("destroyed: %s answers 404", path)
+	adoptAfterUpgrade(t, before, made.UID, path, pool, pools[pool]+1)
 }
 
 // replaceOnce is an edit that replaces old with replacement, and fails unless
@@ -128,6 +120,7 @@ func replaceOnce(old, replacement string) func(string) (string, error) {
 // cluster from state.
 type upgradedClusterRow struct {
 	id, uid, region, project string
+	clusterType, displayName string
 	pools                    []string
 }
 
@@ -148,7 +141,10 @@ func upgradedCluster(t *testing.T, w walkthroughDir, addr string) upgradedCluste
 			}
 			return ""
 		}
-		row := upgradedClusterRow{id: str("id"), uid: str("uid"), region: str("region"), project: str("project")}
+		row := upgradedClusterRow{
+			id: str("id"), uid: str("uid"), region: str("region"), project: str("project"),
+			clusterType: str("cluster_type"), displayName: str("display_name"),
+		}
 		if pools, ok := r.AttributeValues["node_pool"].(map[string]any); ok {
 			for id := range pools {
 				row.pools = append(row.pools, id)

@@ -37,9 +37,10 @@ Delivery health (last success, consecutive failures) is on the `k0rdent_webhook_
 # (set TF_VAR_webhook_signing_secret) into the write-only `secret_wo`. Needs
 # Terraform 1.11 or later.
 variable "webhook_signing_secret" {
-  type      = string
-  sensitive = true
-  ephemeral = true
+  description = "Secret used to sign outgoing webhook messages."
+  type        = string
+  sensitive   = true
+  ephemeral   = true
 }
 
 resource "k0rdent_webhook_subscription" "cluster_events" {
@@ -64,7 +65,8 @@ resource "k0rdent_webhook_subscription" "cluster_events" {
 # Compare with each delivery's X-K0r-Signature-Version header to check a
 # receiver has the new secret.
 output "signing_secret_version" {
-  value = k0rdent_webhook_subscription.cluster_events.secret_version
+  description = "Version of the webhook's current signing secret."
+  value       = k0rdent_webhook_subscription.cluster_events.secret_version
 }
 ```
 

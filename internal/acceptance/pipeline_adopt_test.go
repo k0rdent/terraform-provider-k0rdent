@@ -2,7 +2,7 @@ package acceptance
 
 import "testing"
 
-func TestAccPipelineAdoptBeforeDestroy(t *testing.T) {
+func TestAccPipeline_AdoptBeforeDestroy(t *testing.T) {
 	t.Parallel()
 	p := newPipelineRun(t, "adopt", false)
 	defer p.verifyBackend()

@@ -46,7 +46,8 @@ resource "k0rdent_subnet" "pods" {
 }
 
 output "reserved_ranges" {
-  value = data.k0rdent_address_pool.tenant.exclude_ranges
+  description = "Address ranges reserved in this pool."
+  value       = data.k0rdent_address_pool.tenant.exclude_ranges
 }
 ```
 

@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 )
@@ -52,48 +55,74 @@ func (a auditSystem) install(tool string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cache := os.Getenv("TOOLS_BIN")
-	if cache == "" {
-		cache = filepath.Join(".tools", "bin")
-	}
-	if !filepath.IsAbs(cache) {
-		cache = filepath.Join(a.root, cache)
-	}
-	path := filepath.Join(cache, pin.filename)
-	private := filepath.Join(a.temp, pin.filename)
-	archive, err := a.verifiedArchive(pin, path, private)
+	cache, err := a.openCache()
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(private, archive, 0o600); err != nil {
+	defer cache.Close()
+	archive, err := a.verifiedArchive(pin, cache)
+	if err != nil {
 		return "", err
 	}
-	if code, err := a.command("tar", "-xzf", private, "-C", a.temp, tool); code != 0 || err != nil {
+	// #nosec G204 -- unpack only the known binary from verified bytes into this run's private directory.
+	unpack := exec.Command("tar", "-xzf", "-", "-C", a.temp, tool)
+	unpack.Stdin = bytes.NewReader(archive)
+	if code, err := a.command(unpack); code != 0 || err != nil {
 		return "", fmt.Errorf("couldn't unpack %s", tool)
 	}
 	return filepath.Join(a.temp, tool), nil
 }
 
-func (a auditSystem) verifiedArchive(pin auditArchive, path, private string) ([]byte, error) {
-	payload, err := os.ReadFile(path)
+func (a auditSystem) openCache() (*os.Root, error) {
+	if override := os.Getenv("TOOLS_BIN"); override != "" {
+		if !filepath.IsAbs(override) {
+			override = filepath.Join(a.root, override)
+		}
+		// #nosec G703 -- TOOLS_BIN is the operator's explicit cache root. Archive access is scoped to the opened root.
+		if err := os.MkdirAll(override, 0o750); err != nil {
+			return nil, err
+		}
+		return os.OpenRoot(override)
+	}
+	repo, err := os.OpenRoot(a.root)
+	if err != nil {
+		return nil, err
+	}
+	defer repo.Close()
+	const cachePath = ".tools/bin"
+	if err := repo.MkdirAll(cachePath, 0o750); err != nil {
+		return nil, err
+	}
+	return repo.OpenRoot(cachePath)
+}
+
+func (a auditSystem) verifiedArchive(pin auditArchive, cache *os.Root) ([]byte, error) {
+	payload, err := cache.ReadFile(pin.filename)
 	if err == nil {
-		return payload, pin.verify(path, payload)
+		return payload, pin.verify(pin.filename, payload)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	code, err := a.command("curl", "-fsSL", "--retry", "3", "-o", private, pin.url)
-	if code != 0 || err != nil {
+	private, err := os.OpenRoot(a.temp)
+	if err != nil {
+		return nil, err
+	}
+	defer private.Close()
+	dst := filepath.Join(a.temp, pin.filename)
+	// #nosec G204 -- curl receives the pinned release URL and writes the fixed archive name inside the private directory.
+	download := exec.Command("curl", "-fsSL", "--retry", "3", "-o", dst, "--", pin.url)
+	if code, commandErr := a.command(download); code != 0 || commandErr != nil {
 		return nil, fmt.Errorf("couldn't download %s", pin.filename)
 	}
-	payload, err = os.ReadFile(private)
+	payload, err = private.ReadFile(pin.filename)
 	if err != nil {
 		return nil, err
 	}
 	if err := pin.verify(pin.filename, payload); err != nil {
 		return nil, err
 	}
-	return payload, saveArchive(path, payload)
+	return payload, saveArchive(cache, pin.filename, payload)
 }
 
 func (p auditArchive) verify(name string, payload []byte) error {
@@ -104,19 +133,18 @@ func (p auditArchive) verify(name string, payload []byte) error {
 	return nil
 }
 
-func saveArchive(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(dir, ".audit-download.")
+func saveArchive(cache *os.Root, name string, data []byte) error {
+	staged := ".audit-download." + rand.Text()
+	file, err := cache.OpenFile(staged, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
 	_, writeErr := file.Write(data)
-	if err := errors.Join(writeErr, file.Close()); err != nil {
-		return err
+	if err = errors.Join(writeErr, file.Close()); err == nil {
+		err = cache.Rename(staged, name)
 	}
-	return os.Rename(file.Name(), path)
+	if err != nil {
+		return errors.Join(err, cache.Remove(staged))
+	}
+	return nil
 }

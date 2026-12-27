@@ -20,7 +20,7 @@ var (
 	vpcType               = provider.ResourceName("vpc")
 )
 
-func TestAccNetworkAndSubnetDataSources(t *testing.T) {
+func TestAccNetworkingDataSources_NetworkAndSubnetDataSources(t *testing.T) {
 	t.Parallel()
 	const network, subnet = "acc-fabric-read", "acc-sub-read"
 	accTest(t, resource.TestCase{
@@ -43,18 +43,18 @@ data %q "read" {
 }
 `, networkType, network, networkType, subnetType, subnet, network, subnetType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(networkDataAddr, "type", "evpn"),
-				resource.TestCheckResourceAttr(networkDataAddr, "tags.team", "ml"),
-				resource.TestCheckResourceAttr(networkDataAddr, "mtu", "9000"),
+				recordTestCheckResourceAttr(networkDataAddr, "type", "evpn"),
+				recordTestCheckResourceAttr(networkDataAddr, "tags.team", "ml"),
+				recordTestCheckResourceAttr(networkDataAddr, "mtu", "9000"),
 				// The API answers "auto" as configured, not an allocated id.
-				resource.TestCheckResourceAttr(networkDataAddr, "vlan_id", "auto"),
+				recordTestCheckResourceAttr(networkDataAddr, "vlan_id", "auto"),
 				resource.TestCheckNoResourceAttr(networkDataAddr, "cluster_id"),
-				resource.TestCheckResourceAttr(subnetDataAddr, "state", "active"),
-				resource.TestCheckResourceAttrPair(subnetDataAddr, "cidr", subnetAddr, "cidr"),
-				resource.TestCheckResourceAttr(subnetDataAddr, "prefix_length", "24"),
+				recordTestCheckResourceAttr(subnetDataAddr, "state", "active"),
+				recordTestCheckResourceAttrPair(subnetDataAddr, "cidr", subnetAddr, "cidr"),
+				recordTestCheckResourceAttr(subnetDataAddr, "prefix_length", "24"),
 				// The data source reports what the platform sends, and kind
 				// sends a subnet's tags as {}.
-				resource.TestCheckResourceAttr(subnetDataAddr, "tags.%", "0"),
+				recordTestCheckResourceAttr(subnetDataAddr, "tags.%", "0"),
 				resource.TestCheckNoResourceAttr(subnetDataAddr, "state_reason"),
 			),
 		}},
@@ -79,7 +79,7 @@ data %q "vpc_default" {
 // A tenant group has no owner. A VPC's default group names the VPC that owns
 // it, which is the one place it can be bound. Both read back their rules, in
 // order, with an absent optional field null.
-func TestAccSecurityGroupDataSourceTellsOwnedFromTenant(t *testing.T) {
+func TestAccNetworkingDataSources_SecurityGroupDataSourceTellsOwnedFromTenant(t *testing.T) {
 	t.Parallel()
 	const cluster, group = "acc-sg-read-owner", "acc-sg-read"
 	accTest(t, resource.TestCase{
@@ -96,42 +96,42 @@ data %q "read" {
 }
 `, securityGroupType, group, securityGroupType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "state", "active"),
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "rule_count", "3"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "state", "active"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "rule_count", "3"),
 				resource.TestCheckNoResourceAttr(securityGroupDataAddr, "owner_kind"),
 				resource.TestCheckNoResourceAttr(securityGroupDataAddr, "owner_id"),
 				// The tenant's rules, in the order they were written.
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "ingress.#", "2"),
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "ingress.0.name", "allow-ssh-from-office"),
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "ingress.0.source_prefix", "203.0.113.0/24"),
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "ingress.0.destination_port_range", "22"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "ingress.#", "2"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "ingress.0.name", "allow-ssh-from-office"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "ingress.0.source_prefix", "203.0.113.0/24"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "ingress.0.destination_port_range", "22"),
 				resource.TestCheckNoResourceAttr(securityGroupDataAddr, "ingress.0.source_port_range"),
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "ingress.1.name", "allow-metrics"),
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "ingress.1.destination_port_range", "9090"),
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "egress.#", "1"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "ingress.1.name", "allow-metrics"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "ingress.1.destination_port_range", "9090"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "egress.#", "1"),
 				resource.TestCheckNoResourceAttr(securityGroupDataAddr, "egress.0.name"),
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "egress.0.protocol", "any"),
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "egress.0.action", "permit"),
-				resource.TestCheckResourceAttr(securityGroupDataAddr, "egress.0.destination_prefix", "0.0.0.0/0"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "egress.0.protocol", "any"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "egress.0.action", "permit"),
+				recordTestCheckResourceAttr(securityGroupDataAddr, "egress.0.destination_prefix", "0.0.0.0/0"),
 
-				resource.TestCheckResourceAttr(defaultGroupDataAddr, "owner_kind", "vpc"),
-				resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "owner_id", isUIDOfCluster(accProject, cluster)),
-				resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "id", isDefaultGroupOfCluster(accProject, cluster)),
+				recordTestCheckResourceAttr(defaultGroupDataAddr, "owner_kind", "vpc"),
+				recordTestCheckResourceAttrWith(defaultGroupDataAddr, "owner_id", isUIDOfCluster(accProject, cluster)),
+				recordTestCheckResourceAttrWith(defaultGroupDataAddr, "id", isDefaultGroupOfCluster(accProject, cluster)),
 				checkDefaultGroupNames(accProject, cluster),
 				// The fake's VPC has one subnet prefix: a permit from it to
 				// itself each way, and no allow-all egress. A landscape's
 				// VPC has its own prefixes.
 				fakeOnlyCheck(resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(defaultGroupDataAddr, "rule_count", "2"),
-					resource.TestCheckResourceAttr(defaultGroupDataAddr, "ingress.#", "1"),
-					resource.TestCheckResourceAttr(defaultGroupDataAddr, "ingress.0.name", "intra-vpc-0"),
-					resource.TestCheckResourceAttr(defaultGroupDataAddr, "ingress.0.protocol", "any"),
-					resource.TestCheckResourceAttr(defaultGroupDataAddr, "ingress.0.source_prefix", "10.90.0.0/24"),
-					resource.TestCheckResourceAttr(defaultGroupDataAddr, "ingress.0.destination_prefix", "10.90.0.0/24"),
-					resource.TestCheckResourceAttr(defaultGroupDataAddr, "egress.#", "1"),
-					resource.TestCheckResourceAttr(defaultGroupDataAddr, "egress.0.name", "intra-vpc-egress-0"),
-					resource.TestCheckResourceAttr(defaultGroupDataAddr, "egress.0.source_prefix", "0.0.0.0/0"),
-					resource.TestCheckResourceAttr(defaultGroupDataAddr, "egress.0.destination_prefix", "10.90.0.0/24"),
+					recordTestCheckResourceAttr(defaultGroupDataAddr, "rule_count", "2"),
+					recordTestCheckResourceAttr(defaultGroupDataAddr, "ingress.#", "1"),
+					recordTestCheckResourceAttr(defaultGroupDataAddr, "ingress.0.name", "intra-vpc-0"),
+					recordTestCheckResourceAttr(defaultGroupDataAddr, "ingress.0.protocol", "any"),
+					recordTestCheckResourceAttr(defaultGroupDataAddr, "ingress.0.source_prefix", "10.90.0.0/24"),
+					recordTestCheckResourceAttr(defaultGroupDataAddr, "ingress.0.destination_prefix", "10.90.0.0/24"),
+					recordTestCheckResourceAttr(defaultGroupDataAddr, "egress.#", "1"),
+					recordTestCheckResourceAttr(defaultGroupDataAddr, "egress.0.name", "intra-vpc-egress-0"),
+					recordTestCheckResourceAttr(defaultGroupDataAddr, "egress.0.source_prefix", "0.0.0.0/0"),
+					recordTestCheckResourceAttr(defaultGroupDataAddr, "egress.0.destination_prefix", "10.90.0.0/24"),
 				)),
 			),
 		}},
@@ -148,7 +148,7 @@ func checkDefaultGroupNames(project, cluster string) resource.TestCheckFunc {
 		}
 		return resource.ComposeAggregateTestCheckFunc(
 			resource.TestMatchResourceAttr(defaultGroupDataAddr, "id", regexp.MustCompile(`^`+vpc+`-[0-9a-f]{8}-default$`)),
-			resource.TestCheckResourceAttr(defaultGroupDataAddr, "display_name", "Default ("+vpc+")"),
+			recordTestCheckResourceAttr(defaultGroupDataAddr, "display_name", "Default ("+vpc+")"),
 			resource.TestMatchResourceAttr(defaultGroupDataAddr, "description", regexp.MustCompile(`^Platform-managed default security group for VPC `+vpc+`\. `)),
 		)(s)
 	}
@@ -165,7 +165,7 @@ func fakeOnlyCheck(check resource.TestCheckFunc) resource.TestCheckFunc {
 
 // From API v1.3.0-rc.4 a VPC with no subnet prefixes has no default group,
 // so its binding reads as an empty list, not null.
-func TestAccAVPCWithNoSubnetsReadsWithNoGroups(t *testing.T) {
+func TestAccNetworkingDataSources_NetworkVPCWithNoSubnetsReadsWithNoGroups(t *testing.T) {
 	t.Parallel()
 	const cluster = "acc-sg-read-no-subnets"
 	accTest(t, resource.TestCase{
@@ -173,7 +173,7 @@ func TestAccAVPCWithNoSubnetsReadsWithNoGroups(t *testing.T) {
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{{
 			Config: vpcOwnerConfig(cluster) + fmt.Sprintf(`
-data %q "owned" {
+data "%s" "owned" {
   id = %s.test.vpc
 }
 
@@ -182,14 +182,14 @@ output "groups" {
 }
 `, vpcType, clusterType, vpcType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr("data."+vpcType+".owned", "security_groups.#", "0"),
+				recordTestCheckResourceAttr("data."+vpcType+".owned", "security_groups.#", "0"),
 				resource.TestCheckOutput("groups", "0"),
 			),
 		}},
 	})
 }
 
-func TestAccVPCPeeringDataSource(t *testing.T) {
+func TestAccNetworkingDataSources_VPCPeeringDataSource(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-peer-read-owner", "acc-to-inference-read"
 	var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
@@ -208,10 +208,10 @@ data %q "read" {
 }
 `, peeringType, name, cluster, peeringType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(peeringDataAddr, "state", "active"),
-				resource.TestCheckResourceAttr(peeringDataAddr, "remote_vpc", remote),
-				resource.TestCheckResourceAttr(peeringDataAddr, "display_name", "acceptance"),
-				resource.TestCheckResourceAttr(peeringDataAddr, "tags.%", "0"),
+				recordTestCheckResourceAttr(peeringDataAddr, "state", "active"),
+				recordTestCheckResourceAttr(peeringDataAddr, "remote_vpc", remote),
+				recordTestCheckResourceAttr(peeringDataAddr, "display_name", "acceptance"),
+				recordTestCheckResourceAttr(peeringDataAddr, "tags.%", "0"),
 			),
 		}},
 	})
@@ -219,7 +219,7 @@ data %q "read" {
 
 // The suite asks for two rows a page, so three subnets are two pages. A
 // provider that read only the first page would report two.
-func TestAccSubnetsDataSourceReadsEveryPage(t *testing.T) {
+func TestAccNetworkingDataSources_NetworkSubnetsDataSourceReadsEveryPage(t *testing.T) {
 	t.Parallel()
 	const network = "acc-fabric-pages"
 	subnetsType := provider.ResourceName("subnets")
@@ -246,9 +246,9 @@ data %q "all" {
 }
 `, subnetType, networkType, subnetsType, networkType, subnetType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(subnetsAddr, "subnets.#", "3"),
-				resource.TestCheckResourceAttr(subnetsAddr, "subnets.2.id", "acc-sub-page-2"),
-				resource.TestCheckResourceAttr(subnetsAddr, "cidrs.#", "3"),
+				recordTestCheckResourceAttr(subnetsAddr, "subnets.#", "3"),
+				recordTestCheckResourceAttr(subnetsAddr, "subnets.2.id", "acc-sub-page-2"),
+				recordTestCheckResourceAttr(subnetsAddr, "cidrs.#", "3"),
 			),
 		}},
 	})

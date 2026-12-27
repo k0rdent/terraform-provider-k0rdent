@@ -8,6 +8,7 @@ data "k0rdent_webhook_deliveries" "failed" {
 }
 
 output "dead_lettered" {
+  description = "Webhook deliveries that stopped retrying."
   value = [
     for d in data.k0rdent_webhook_deliveries.failed.deliveries : {
       id            = d.id

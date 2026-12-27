@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestAccPipelineMoveToTheKeyedAddress(t *testing.T) {
+func TestAccPipeline_MoveToTheKeyedAddress(t *testing.T) {
 	t.Parallel()
 	p := newPipelineRun(t, "move", true)
 	defer p.verifyBackend()

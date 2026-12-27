@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
@@ -200,7 +201,7 @@ func mustSay(t *testing.T, step, out string, wants ...string) {
 //     error suggests, waits for the same object and finishes it
 //
 // One create is sent in all, and the destroy at the end cleans up.
-func TestAccACreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) { //nolint:paralleltest // it counts every create the fake serves
+func TestAccLifecycle_CreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) { //nolint:paralleltest // it counts every create the fake serves
 	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -268,7 +269,7 @@ func TestAccACreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) { //nolin
 // under the create's timeout, not the 1s update timeout. An apply that
 // changes `on_destroy_busy` doesn't wait, since it's how a destroy is told to
 // stop waiting, and the next apply does.
-func TestAccAClusterImportedWhileCreatingIsWaitedFor(t *testing.T) {
+func TestAccLifecycle_ClusterWaitsForCreatingImport(t *testing.T) {
 	fakeOnly(t, "it imports a cluster while the fake holds it creating")
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -310,6 +311,7 @@ func TestAccAClusterImportedWhileCreatingIsWaitedFor(t *testing.T) {
 			config := fmt.Sprintf("resource %q \"test\" {\n  id           = %q\n  cluster_type = %q\n"+
 				"  display_name = %q\n  %s\n  timeouts {\n    create = \"2m\"\n    update = \"1s\"\n  }\n}\n",
 				clusterType, tc.name, clusterTypeRef+tc.ref, createsSlowly, tc.lines)
+			config = string(hclwrite.Format([]byte(config)))
 			if tc.defaults != "" {
 				config += withDefaultTags(tc.defaults)
 			}
@@ -340,7 +342,7 @@ func TestAccAClusterImportedWhileCreatingIsWaitedFor(t *testing.T) {
 //  2. `terraform plan` plans to replace it, not a refusal: nothing is being
 //     built
 //  3. `terraform destroy` runs without an untaint and leaves state empty
-func TestAccADestroyRunsPastACreateThePlatformFailed(t *testing.T) {
+func TestAccLifecycle_DestroyRunsPastACreateThePlatformFailed(t *testing.T) {
 	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -392,7 +394,7 @@ func TestAccADestroyRunsPastACreateThePlatformFailed(t *testing.T) {
 // fails and leaves it in state, `deleting`, and says the next destroy picks
 // the delete up. That destroy, with the timeout raised, waits for the same
 // delete: the fake serves one DELETE in all, and the cluster is gone.
-func TestAccADestroyThatTimesOutResumesOnTheNextDestroy(t *testing.T) {
+func TestAccLifecycle_DestroyThatTimesOutResumesOnTheNextDestroy(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	const name = "acc-resume-destroy"
