@@ -18,6 +18,10 @@ type waitConfig struct {
 	// ProvisionalFailureWindow is how long a provisionalFailure is tolerated.
 	// Zero means terminal on sight.
 	ProvisionalFailureWindow time.Duration
+	// LeftoverWindow is how long a project's destroy waits for the platform
+	// to remove its own objects whose owner is gone before it warns about
+	// them. Zero means warn on sight. See awaitLeftovers.
+	LeftoverWindow time.Duration
 	// Raise names the settings that lengthen this wait, for the timeout message.
 	// Empty means the resource's `timeouts` block and `operation_timeout`.
 	Raise string

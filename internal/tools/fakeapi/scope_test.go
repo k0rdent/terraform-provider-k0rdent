@@ -556,3 +556,46 @@ func TestEachFakeStartsFromItsOwnSeeds(t *testing.T) {
 		t.Errorf("%d projects, want the %d seeds", got, len(projectSeeds))
 	}
 }
+
+// A project delete removes none of what the project holds outside it. The
+// contract says its networks, subnets, VPCs "and the like" key the project id
+// and stay addressable under a project created again with that id, and the
+// kind stack lists a security group under the new project. So every kind a
+// project delete doesn't refuse over lists again once the id is back.
+func TestAReCreatedProjectListsWhatItsPredecessorHeld(t *testing.T) {
+	s := newState()
+	org := map[string]string{"orgId": "org-demo", "project": "p"}
+	kept := map[string]bool{"instance group": true, "network": true, "subnet": true, "security group": true, "file store": true}
+	lists := map[string]func() (http.HandlerFunc, map[string]string, string){}
+	for _, k := range scopedKinds {
+		if !kept[k.name] {
+			continue
+		}
+		if k.parent != nil {
+			k.parent(t, s)
+		}
+		routes := k.routes(s)
+		if code, out := in(t, routes.create, http.MethodPost, "r", "p", k.path, k.body); code/100 != 2 {
+			t.Fatalf("%s: %d %v", k.name, code, out)
+		}
+		lists[k.name] = func() (http.HandlerFunc, map[string]string, string) { return routes.list, k.path, k.listKey }
+	}
+	// The instance group's VPC.
+	lists["VPC"] = func() (http.HandlerFunc, map[string]string, string) { return s.listVPCs, nil, "vpcs" }
+
+	if code, out := in(t, s.deleteProjectInOrg, http.MethodDelete, "", "", org, ""); code != http.StatusNoContent {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	for range teardownReads + 1 {
+		in(t, s.getProjectInOrg, http.MethodGet, "", "", org, "")
+	}
+	if code, out := in(t, s.createProjectInOrg, http.MethodPost, "", "", org, `{"id":"p","region":"us-texas-1"}`); code != http.StatusCreated {
+		t.Fatalf("again: %d %v", code, out)
+	}
+	for name, list := range lists {
+		h, path, key := list()
+		if code, out := in(t, h, http.MethodGet, "r", "p", path, ""); code != http.StatusOK || listed(out, key) == 0 {
+			t.Errorf("%s under the project made again: %d %v, want the earlier one's", name, code, out)
+		}
+	}
+}

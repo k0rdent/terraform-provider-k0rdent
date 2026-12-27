@@ -81,7 +81,6 @@ func listSecurityGroups(ctx context.Context, meta *Meta, target clusterTarget, p
 		})
 }
 
-// listVPCs reads every VPC the filters in params match.
 func listVPCs(ctx context.Context, meta *Meta, target clusterTarget, params k0rdent.ListVPCsParams, diags *diag.Diagnostics) ([]k0rdent.VPC, bool) {
 	return listByOffset(diags, "VPCs", func(v k0rdent.VPC) string { return v.Id }, func(offset, limit int32) (page[k0rdent.VPC], error) {
 		params.Offset, params.Limit = &offset, &limit
@@ -143,37 +142,35 @@ func readVPCPeerings(ctx context.Context, meta *Meta, target clusterTarget, vpc 
 	})
 }
 
-// listProjects reads every project params matches.
 func listProjects(ctx context.Context, meta *Meta, params k0rdent.ListProjectsParams, diags *diag.Diagnostics) ([]k0rdent.Project, bool) {
-	rows, err := readProjects(ctx, meta, params)
-	if err != nil {
-		addListError(diags, "projects", err)
-		return nil, false
-	}
-	return rows, true
+	return listByOffset(diags, "projects", projectKey, projectPages(ctx, meta, params))
 }
 
 // readProjects is listProjects returning the error, for the import lookup,
 // which says its own thing at the bound, and the region check, which only
-// logs a failure. Keyed on the organization too: one project id can be in two
-// of them.
+// logs a failure.
 func readProjects(ctx context.Context, meta *Meta, params k0rdent.ListProjectsParams) ([]k0rdent.Project, error) {
-	// This operation documents `offset` and `limit`, as the five networking
-	// lists and the cluster type catalog do. The other catalogs are still on
-	// `pageToken`.
-	return readByOffset("projects",
-		func(p k0rdent.Project) string { return deref(p.OrganizationId) + "/" + deref(p.Id) },
-		func(offset, limit int32) (page[k0rdent.Project], error) {
-			params.Offset, params.Limit = &offset, &limit
-			got, err := meta.Client.ListProjectsWithResponse(ctx, &params)
-			if err != nil {
-				return page[k0rdent.Project]{}, err
-			}
-			if got.JSON200 == nil {
-				return page[k0rdent.Project]{}, unreadPage(got.HTTPResponse, got.Body)
-			}
-			return page[k0rdent.Project]{items: rowsOf(got.JSON200.Projects), total: got.JSON200.TotalCount}, nil
-		})
+	return readByOffset("projects", projectKey, projectPages(ctx, meta, params))
+}
+
+// projectKey takes in the organization: one project id can be in two of them.
+func projectKey(p k0rdent.Project) string { return deref(p.OrganizationId) + "/" + deref(p.Id) }
+
+// projectPages reads one page of projects. This operation documents `offset`
+// and `limit`. Clusters, instance groups, file stores, share types and
+// instances do too, but are read by cursor.
+func projectPages(ctx context.Context, meta *Meta, params k0rdent.ListProjectsParams) func(offset, limit int32) (page[k0rdent.Project], error) {
+	return func(offset, limit int32) (page[k0rdent.Project], error) {
+		params.Offset, params.Limit = &offset, &limit
+		got, err := meta.Client.ListProjectsWithResponse(ctx, &params)
+		if err != nil {
+			return page[k0rdent.Project]{}, err
+		}
+		if got.JSON200 == nil {
+			return page[k0rdent.Project]{}, unreadPage(got.HTTPResponse, got.Body)
+		}
+		return page[k0rdent.Project]{items: rowsOf(got.JSON200.Projects), total: got.JSON200.TotalCount}, nil
+	}
 }
 
 func listClusters(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.Cluster, bool) {

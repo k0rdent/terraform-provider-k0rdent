@@ -36,6 +36,10 @@ type importCase struct {
 	// routablePool is a case that needs a gateway, which only a routable
 	// address pool gives.
 	routablePool bool
+	// keyReads is a case that configures SSH keys, which an import can
+	// check only with a credential that reads the project's key
+	// credentials.
+	keyReads bool
 	// config holds the resource at <resourceType>.test, plus whatever it
 	// needs to exist. It's written the way the platform reports the object,
 	// which is what "a resource that genuinely matches its configuration"
@@ -125,6 +129,9 @@ func (c importCase) run(t *testing.T) {
 	t.Helper()
 	if c.routablePool {
 		needsRoutablePool(t)
+	}
+	if c.keyReads {
+		needsKeyReads(t)
 	}
 	adoptedAddr := c.resourceType + ".adopted"
 
@@ -258,6 +265,7 @@ resource %q "test" {
 }
 `, clusterType, name, clusterTypeRef, sshZoeWO+sshAdamWO, sshKeysWO),
 				resourceType: clusterType,
+				keyReads:     true,
 				importID:     accRegion + "/" + accProject + "/" + name,
 				identity:     scoped(name),
 				checkDestroy: checkGone(clusterType, clusterPath),
@@ -286,6 +294,7 @@ resource %q "test" {
 }
 `, instanceGroupType, name, clusterTypeRef, sshZoeWO+sshAdamWO, sshKeysWO),
 				resourceType: instanceGroupType,
+				keyReads:     true,
 				importID:     accRegion + "/" + accProject + "/" + name,
 				identity:     scoped(name),
 				checkDestroy: checkGone(instanceGroupType, instanceGroupPath),
@@ -499,7 +508,7 @@ resource %q "test" {
     "`+accWorkerPool+`"   = { node_count = 2 }
   }
 }
-`, clusterType, name, clusterTypeRef+"/versions/22222222-2222-2222-2222-222222222222"),
+`, clusterType, name, clusterTypeRef+"/versions/"+accClusterTypeV2ID),
 		resourceType: clusterType,
 		importID:     accRegion + "/" + accProject + "/" + name,
 		identity:     scoped(name),

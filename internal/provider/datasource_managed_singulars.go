@@ -95,8 +95,7 @@ func (d *networkDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"are what a module has to find when it needs to place a workload beside a cluster's own " +
 			"subnet.\n\n" +
 			"The fabric-specific values are flattened rather than nested by kind, because a reader " +
-			"is asking what this network resolved to rather than declaring which kind to build. " +
-			"`vlan_id` here is always what the platform allocated.",
+			"is asking what this network resolved to rather than declaring which kind to build.",
 		Attributes: map[string]schema.Attribute{
 			"id":      schema.StringAttribute{Required: true, MarkdownDescription: "The network's name.", Validators: []validator.String{urlSafeIdentifier}},
 			"region":  dataSourceRegionAttribute(),
@@ -127,14 +126,16 @@ func (d *networkDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"self_link":     schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."},
 			"vlan_id": schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "The VLAN the platform allocated, on an EVPN network. Never " +
-					"`auto`: this is the resolved value, not the request.",
+				MarkdownDescription: "The VLAN id the platform reports, on an EVPN network. It reads " +
+					"`auto` for a network created with `vlan_id = \"auto\"`, because the API reports the id " +
+					"as configured.",
 			},
 			"mtu":       schema.Int64Attribute{Computed: true, MarkdownDescription: "MTU, on an EVPN network."},
 			"partition": schema.StringAttribute{Computed: true, MarkdownDescription: "Partition, on an InfiniBand network."},
 			"pkey": schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "The partition key the platform allocated, on an InfiniBand network.",
+				Computed: true,
+				MarkdownDescription: "The partition key the platform reports, on an InfiniBand network. " +
+					"Null when the network was created without one, because the API doesn't report a PKey it allocates.",
 			},
 		},
 	}

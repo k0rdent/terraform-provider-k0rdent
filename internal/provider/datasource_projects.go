@@ -57,9 +57,7 @@ func (d *projectsDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 			},
 			"display_name_regex": displayNameRegexAttribute("projects"),
 			"status":             stateFilterAttribute("projects", "status", projectStatusesFilter, true),
-			// A List because a catalog has to be indexable and a Set is not.
-			// The contract promises no order, so Read sorts before state is
-			// written.
+			// See ADR 0006.
 			"projects": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The projects. Sorted by `id`, then `organization_id`. " +
@@ -141,10 +139,6 @@ func (d *projectsDataSource) Read(ctx context.Context, req datasource.ReadReques
 		params.Status = &status
 	}
 
-	// This operation documents `offset` and `limit`, as the five networking
-	// lists and the cluster type catalog do. The other catalogs are still on
-	// `pageToken`.
-	// Keyed on the organization too: one project id can be in two of them.
 	projects, ok := listProjects(ctx, d.meta, params, &resp.Diagnostics)
 	if !ok {
 		return
@@ -169,8 +163,7 @@ func (d *projectsDataSource) Read(ctx context.Context, req datasource.ReadReques
 		data.Projects = append(data.Projects, entry)
 	}
 
-	// Sorted on the slug so a reorder upstream cannot move `ids[i]` onto a
-	// different project.
+	// See ADR 0006.
 	sort.SliceStable(data.Projects, func(i, j int) bool {
 		a, b := data.Projects[i], data.Projects[j]
 		if a.ID.ValueString() != b.ID.ValueString() {

@@ -670,8 +670,8 @@ func sweepSecurityGroups(ctx context.Context, r *sweepRun) error {
 // It can't leave that to the platform. On v1.3.0-dev.4 a project holding a
 // network answered its DELETE with 204, and the network, a subnet and a
 // security group made before it were still there and active two minutes
-// after the project read 404, orphaned (out/live-shapes-dev4.txt, section
-// F). So a project that still holds anything after the other sweepers ran,
+// after the project read 404, orphaned (a capture not in this
+// repo). So a project that still holds anything after the other sweepers ran,
 // in any region, is refused and what it holds is named. That covers an
 // object without the prefix, which no sweeper touches, and one a sweeper
 // failed to remove.
@@ -1260,6 +1260,25 @@ func TestAccSweepers(t *testing.T) {
 				RefreshState:       true,
 				ExpectNonEmptyPlan: true,
 				Check:              resource.ComposeAggregateTestCheckFunc(checkSwept(), checkWebhooksSwept),
+			},
+			{
+				// The project's delete would keep keep-sweep-inner under its
+				// id, as the platform does, and a later run's project would
+				// list it again. So it goes before the destroy.
+				PreConfig: func() {
+					inner := innerNetwork + "/keep-sweep-inner"
+					if status, body, err := callFake(http.MethodDelete, inner); err != nil || status/100 != 2 {
+						t.Fatalf("deleting keep-sweep-inner answered %d: %v %s", status, err, body)
+					}
+					for range 20 {
+						if status, _, err := readFake(inner); err != nil || status == http.StatusNotFound {
+							return
+						}
+					}
+					t.Fatal("keep-sweep-inner is still there after its delete")
+				},
+				RefreshState:       true,
+				ExpectNonEmptyPlan: true,
 			},
 		},
 	})

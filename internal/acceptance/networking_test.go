@@ -72,7 +72,7 @@ func TestAccNetworkEVPN(t *testing.T) {
 					resource.TestCheckResourceAttr(networkAddr, "region", accRegion),
 					resource.TestCheckResourceAttr(networkAddr, "project", accProject),
 					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
-					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", resolvedVLAN()),
+					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", "auto"),
 				),
 			},
 			{
@@ -90,10 +90,6 @@ func TestAccNetworkEVPN(t *testing.T) {
 				ImportState:       true,
 				ImportStateId:     accRegion + "/" + accProject + "/" + name,
 				ImportStateVerify: true,
-				// An import has no configured vlan_id, so it adopts the one the
-				// platform resolved "auto" to. Every other attribute, including
-				// vlan_id_resolved, has to match.
-				ImportStateVerifyIgnore: []string{"evpn.vlan_id"},
 			},
 		},
 	})
@@ -119,27 +115,24 @@ resource %q "test" {
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(networkAddr, "type", "infiniband"),
-					// Allocated by the platform, not asked for. It has to land
-					// somewhere other than `pkey`, or the next plan replaces.
-					// A platform that allocates none leaves it unset.
-					checkPKeyAllocated("0x8001"),
+					// The API reports no PKey it wasn't sent.
+					resource.TestCheckNoResourceAttr(networkAddr, "infiniband.pkey_allocated"),
 				),
 			},
 			{
 				Config:   config,
 				PlanOnly: true,
 			},
+			// The network has no PKey, so setting one is a change.
+			{
+				Config: permitReplace(strings.Replace(config, `partition = "training"`, `partition = "training"
+    pkey      = "0x20"`, 1), networkType),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionReplace),
+				}},
+			},
 		},
 	})
-}
-
-// checkPKeyAllocated checks the network holds the PKey the fake allocates,
-// or none on a real API, which reports none it wasn't sent.
-func checkPKeyAllocated(fake string) resource.TestCheckFunc {
-	if realAPI {
-		return resource.TestCheckNoResourceAttr(networkAddr, "infiniband.pkey_allocated")
-	}
-	return resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", fake)
 }
 
 // isClusterVPC checks an attribute names the VPC a cluster owns.
@@ -319,7 +312,7 @@ func TestAccNetworkImportDoesNotReplace(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
 				}},
-				Check: resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", resolvedVLAN()),
+				Check: resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
 			},
 			{Config: evpnConfig(name, "a"), PlanOnly: true},
 			// A named id other than the allocated one is still a replacement.
@@ -332,10 +325,9 @@ func TestAccNetworkImportDoesNotReplace(t *testing.T) {
 	})
 }
 
-// NICo ignores a requested PKey, so an imported InfiniBand network reports the
-// partition's own and the configured one never matches it.
+// An import can't recover the PKey that was asked for, so the first apply
+// records the configured one when the platform reports it.
 func TestAccNetworkInfiniBandImportDoesNotReplace(t *testing.T) {
-	fakeOnly(t, allocatesPKey)
 	t.Parallel()
 	const name = "acc-adopt-ib"
 	config := func(pkey string) string {
@@ -349,7 +341,7 @@ resource %q "test" {
 }
 `, networkType, name, pkey)
 	}
-	seed := strings.Replace(config(""), `"test"`, `"seed"`, 1)
+	seed := strings.Replace(config(`pkey = "0x10"`), `"test"`, `"seed"`, 1)
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
@@ -362,7 +354,7 @@ resource %q "test" {
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey", "0x10"),
-					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", "0x8001"),
+					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", "0x10"),
 				),
 			},
 			{Config: config(`pkey = "0x10"`), PlanOnly: true},
@@ -516,7 +508,6 @@ func TestAccSubnetTimeoutsChangeInPlace(t *testing.T) {
 // An import that plans no change must not leave anything behind that later
 // swallows a real change.
 func TestAccNetworkChangeAfterQuietImportReplaces(t *testing.T) {
-	fakeOnly(t, allocatesPKey)
 	t.Parallel()
 	const name = "acc-quiet-ib"
 	config := func(pkey string) string {
@@ -596,7 +587,6 @@ func TestAccNetworkInfiniBandSendsNoUnsetFlag(t *testing.T) {
 
 // A flag set at create comes back from the platform, and an import keeps it.
 func TestAccNetworkInfiniBandImportKeepsASetFlag(t *testing.T) {
-	fakeOnly(t, allocatesPKey)
 	t.Parallel()
 	const name = "acc-ib-set"
 	config := ibUnsetFlagsConfig(name, "")
@@ -611,7 +601,7 @@ func TestAccNetworkInfiniBandImportKeepsASetFlag(t *testing.T) {
 			{
 				Config: adopt(config, networkType, accRegion+"/"+accProject+"/"+name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionUpdate),
+					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
 				}},
 				Check: resource.TestCheckResourceAttr(networkAddr, "infiniband.ip_over_ib", "true"),
 			},
@@ -623,7 +613,6 @@ func TestAccNetworkInfiniBandImportKeepsASetFlag(t *testing.T) {
 // A network made outside Terraform without `ipOverIb` reports none, and with
 // `ip_over_ib` unset the import used to plan a refused replacement, to `false`.
 func TestAccNetworkInfiniBandImportWithoutIPOverIB(t *testing.T) {
-	fakeOnly(t, allocatesPKey)
 	t.Parallel()
 	const name = "acc-ib-console"
 	config := func(extra string) string { return ibUnsetFlagsConfig(name, extra) }
@@ -658,8 +647,7 @@ func TestAccNetworkInfiniBandImportWithoutIPOverIB(t *testing.T) {
 					}
 					t.Fatalf("%s is still %q after 20 reads", name, n.State)
 				},
-				// An update, not a replacement: the import records the
-				// reported PKey and nothing else changes.
+				// The import changes nothing, and plans no replacement.
 				Config: config("") + fmt.Sprintf(`
 import {
   to = %s
@@ -667,7 +655,7 @@ import {
 }
 `, networkAddr, name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionUpdate),
+					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
 				}},
 				Check: resource.TestCheckNoResourceAttr(networkAddr, "infiniband.ip_over_ib"),
 			},

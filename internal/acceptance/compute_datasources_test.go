@@ -17,7 +17,7 @@ import (
 
 var (
 	// Pinned one version behind the head, so there is an upgrade to make.
-	clusterTypeV2 = clusterTypeRef + "/versions/22222222-2222-2222-2222-222222222222"
+	clusterTypeV2 = clusterTypeRef + "/versions/" + accClusterTypeV2ID
 	clusterTypeV3 = "33333333-3333-3333-3333-333333333333"
 )
 

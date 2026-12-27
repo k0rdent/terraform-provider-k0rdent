@@ -124,7 +124,6 @@ func (s *stubResource) ImportState(ctx context.Context, req resource.ImportState
 
 var stubTenantState = tenantState{noun: "stub", loses: "A stub holds what a test put in it."}
 
-// guardedStub is a stub and its guarded schema.
 func guardedStub(t *testing.T) (*stubResource, resource.Resource, schema.Schema) {
 	t.Helper()
 	stub := &stubResource{t: t}

@@ -41,7 +41,6 @@ import (
 // uidKey is the row's uid, as v0.1.0 wrote it.
 var uidKey = privateKey[string]{"uid", "the object's uid"}
 
-// recordUID keeps uid as the object this row is for.
 func recordUID(ctx context.Context, private privateWriter, uid string) diag.Diagnostics {
 	if uid == "" {
 		return nil

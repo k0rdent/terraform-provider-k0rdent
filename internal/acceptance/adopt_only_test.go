@@ -354,8 +354,8 @@ func TestAccAdoptOnlyRecordsACreatingClusterBeforeDestroy(t *testing.T) { //noli
 	const name = "acc-adopt-only-still-creating"
 	path := clusterAPIPath(name)
 	c := newCLIRun(t)
-	uid := seedCluster(t, clusterCollection, name, neverSettles, outcomeToken, "creating")
 	c.write(createOutcomeConfig(name, neverSettles, keepCreate+"  adopt_only = true\n"))
+	uid := seedCluster(t, clusterCollection, name, neverSettles, outcomeToken, "creating")
 	creates := countRequests(t, http.MethodPost, clusterCollection)
 	unchanged := clusterWrites(t, path)
 	c.must("plan", "-out=adopt.tfplan")

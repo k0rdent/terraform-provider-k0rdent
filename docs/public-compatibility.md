@@ -127,6 +127,37 @@ resource "k0rdent_project" "production" {
   catches it at plan where it can.
 - **`global` works as a region** where the platform hosts projects in it.
 
+### Destroying a project that still holds objects
+
+A destroy of a `k0rdent_project` that still holds clusters, instance groups,
+networks, security groups or file stores now fails, naming each one, and
+doesn't delete the project. v0.1.0 named them in a warning and deleted it.
+Deleting a project doesn't delete what it holds: the API keeps the objects
+under the project's id, a project made again with that id gets them back, and
+their quota isn't freed.
+
+- **A configuration that destroys only what it made needs no change.**
+  Terraform deletes the project's objects before the project, and objects
+  already being deleted aren't counted.
+- **The platform's own objects** never stop the destroy. A VPC, its default
+  security group and a cluster's own network go with their cluster or
+  instance group. One whose owner is gone is given up to 3 minutes to go, as
+  the platform may still be removing it, and is named in a warning if it's
+  still there, since the tenant API can't delete it.
+- **Objects made elsewhere** stop the destroy. Delete them, or import them
+  into a configuration and destroy them there, then destroy again.
+- **To delete the project anyway**, as v0.1.0 did, set it in the provider
+  block. It's read when the destroy runs, so no apply is needed first:
+
+```hcl
+provider "k0rdent" {
+  delete_nonempty_projects = true
+}
+```
+
+`K0RDENT_DELETE_NONEMPTY_PROJECTS=true` does the same without editing the
+configuration.
+
 ### Quota read reshaped
 
 `limits`, `used` and `remaining` are gone from `k0rdent_tenant_quota`. Each

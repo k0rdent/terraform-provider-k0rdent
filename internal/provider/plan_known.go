@@ -70,7 +70,6 @@ func keepUnlessChanged(inputs ...string) keepUnless {
 	return keepUnless{inputs: inputs}
 }
 
-// whileNull keeps the prior value only while it's null.
 func (k keepUnless) whileNull() keepUnless {
 	k.nullOnly = true
 	return k
@@ -99,7 +98,6 @@ func (k keepUnless) Description(context.Context) string {
 
 func (k keepUnless) MarkdownDescription(ctx context.Context) string { return k.Description(ctx) }
 
-// keeps decides for every kind of attribute.
 func (k keepUnless) keeps(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, config, planned, prior attr.Value, diags *diag.Diagnostics) bool {
 	if !recomputed(plan, state, config, planned) {
 		return false
@@ -119,8 +117,6 @@ func recomputed(plan tfsdk.Plan, state tfsdk.State, config, planned attr.Value) 
 	return !state.Raw.IsNull() && !plan.Raw.IsNull() && planned.IsUnknown() && !config.IsUnknown()
 }
 
-// settledBefore reports whether prior state's `state` is one the table
-// settles on.
 func settledBefore(ctx context.Context, table stateTable, state tfsdk.State, diags *diag.Diagnostics) bool {
 	var prior types.String
 	diags.Append(state.GetAttribute(ctx, path.Root("state"), &prior)...)
@@ -163,7 +159,6 @@ func (k keepUnless) PlanModifyObject(ctx context.Context, req planmodifier.Objec
 	}
 }
 
-// settles reports whether a state ends a wait that's settling a change.
 func (t stateTable) settles(state string) bool {
 	switch t.states[state].verdict {
 	case settled, settledOnceReady:
@@ -312,8 +307,6 @@ func (g keptGrantStatus) PlanModifyMap(ctx context.Context, req planmodifier.Map
 	resp.PlanValue = req.StateValue
 }
 
-// activeAddressGrant reports whether a consumer_status entry is an `active`
-// grant, with no reason given, of an `ipAddress` entry in `consumers`.
 func activeAddressGrant(status, consumer attr.Value) bool {
 	s, ok := status.(types.Object)
 	if !ok || s.IsNull() || s.IsUnknown() {

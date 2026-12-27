@@ -158,9 +158,7 @@ func (d *vpcsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 			"project":            dataSourceProjectAttribute(),
 			"display_name_regex": displayNameRegexAttribute("VPCs"),
 			"state":              stateFilterAttribute("VPCs", "state", vpcStatesFilter, false),
-			// A List because a catalog has to be indexable and a Set is not.
-			// The contract promises no order for any list operation, so the
-			// provider imposes one.
+			// See ADR 0006.
 			"vpcs": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The VPCs. Sorted by `id`. That order is stable when the " +

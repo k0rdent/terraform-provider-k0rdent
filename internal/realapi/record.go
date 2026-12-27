@@ -2,9 +2,14 @@ package realapi
 
 import (
 	"bytes"
+	"cmp"
+	"crypto/sha1" //nolint:gosec // git object ids
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/scanner"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
@@ -37,10 +42,22 @@ import (
 // lists.
 
 // Hashing is how TreeHash and ListHash make a hash. A record names the one it
-// was made with. Changing either breaks every committed record on every
-// branch, since a release branch's tag is checked by main's code: bump it
-// with them, so the check says why instead of blaming the code.
-const Hashing = 1
+// was made with, and is checked by that one, since a release branch's tag is
+// checked by main's code. Version 2 hashes a Go file by its tokens, so a
+// comment change, which can't change what the code does, doesn't need a new
+// run. Directives such as //go:build still count.
+const Hashing = 2
+
+// knownHashing is every version a committed record can name.
+func knownHashing(v string) (int, bool) {
+	switch v {
+	case "1":
+		return 1, true
+	case "2":
+		return 2, true
+	}
+	return 0, false
+}
 
 const (
 	pathsFile      = "ci/real-api/paths"
@@ -154,10 +171,10 @@ func TreeHash(kind, tree string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return l.treeHash(kind, tree)
+	return l.treeHash(kind, tree, Hashing)
 }
 
-func (l pathLists) treeHash(kind, tree string) (string, error) {
+func (l pathLists) treeHash(kind, tree string, version int) (string, error) {
 	if err := checkKind(kind); err != nil {
 		return "", err
 	}
@@ -186,6 +203,13 @@ func (l pathLists) treeHash(kind, tree string) (string, error) {
 			return "", err
 		}
 		for i, h := range strings.Fields(hashes) {
+			if version >= 2 && strings.HasSuffix(files[i], ".go") {
+				src, err := os.ReadFile(filepath.Join(tree, files[i])) //nolint:gosec // the tree being checked
+				if err != nil {
+					return "", err
+				}
+				h = gitBlobHash(goTokens(files[i], src))
+			}
 			fmt.Fprintf(&listing, "%s %s\n", h, files[i])
 		}
 	}
@@ -215,23 +239,73 @@ type hashes struct{ fake, code, fakeList, codeList string }
 
 // treeHashes reads tree's lists once and makes its hashes, the code hash and
 // its list only with code.
-func treeHashes(tree string, code bool) (hashes, error) {
+func treeHashes(tree string, code bool, version int) (hashes, error) {
 	var h hashes
 	l, err := readPathLists(tree)
 	if err != nil {
 		return h, err
 	}
-	if h.fake, err = l.treeHash("fake", tree); err != nil {
+	if h.fake, err = l.treeHash("fake", tree, version); err != nil {
 		return h, err
 	}
 	if h.fakeList, err = l.listHash("fake"); err != nil || !code {
 		return h, err
 	}
-	if h.code, err = l.treeHash("code", tree); err != nil {
+	if h.code, err = l.treeHash("code", tree, version); err != nil {
 		return h, err
 	}
 	h.codeList, err = l.listHash("code")
 	return h, err
+}
+
+// goTokens is a Go file as its tokens, one a line, without its comments
+// but with its directives. A file that doesn't scan is taken as it is.
+func goTokens(name string, src []byte) []byte {
+	fset := token.NewFileSet()
+	var s scanner.Scanner
+	bad := false
+	s.Init(fset.AddFile(name, -1, len(src)), src, func(token.Position, string) { bad = true }, scanner.ScanComments)
+	var b bytes.Buffer
+	for {
+		_, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		switch {
+		case tok == token.COMMENT && !isDirective(lit):
+			continue
+		case tok == token.SEMICOLON:
+			lit = ""
+		}
+		b.WriteString(tok.String())
+		if lit != "" {
+			b.WriteByte(' ')
+			b.WriteString(lit)
+		}
+		b.WriteByte('\n')
+	}
+	if bad {
+		return src
+	}
+	return b.Bytes()
+}
+
+// isDirective says whether a comment is one the toolchain reads.
+func isDirective(c string) bool {
+	for _, p := range []string{"//go:", "//line ", "// +build", "//export ", "/*line "} {
+		if strings.HasPrefix(c, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// gitBlobHash is the hash git gives a file holding b.
+func gitBlobHash(b []byte) string {
+	h := sha1.New() //nolint:gosec // git's object id, not a security hash
+	fmt.Fprintf(h, "blob %d\x00", len(b))
+	h.Write(b)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func hashBlob(s string) (string, error) {
@@ -383,28 +457,28 @@ func str(v any) string {
 // hardware record for its code covers, and doesn't fail on it: the release
 // decides.
 func CheckRecord(tree string, release bool, out io.Writer) error {
-	h, err := treeHashes(tree, release)
-	if err != nil {
-		return err
-	}
-	fake, code, fakeList, codeList := h.fake, h.code, h.fakeList, h.codeList
 	want, err := WantAPIVersion(tree)
 	if err != nil {
 		return err
 	}
 	var r Record
-	if err := readJSON(filepath.Join(tree, recordFile), &r); errors.Is(err, os.ErrNotExist) {
+	if rerr := readJSON(filepath.Join(tree, recordFile), &r); errors.Is(rerr, os.ErrNotExist) {
 		return fmt.Errorf("no %s. Run make real-api-check against a kind stack running API %s, then commit the record", recordFile, want)
-	} else if err != nil {
-		return fmt.Errorf("%s: %w", recordFile, err)
+	} else if rerr != nil {
+		return fmt.Errorf("%s: %w", recordFile, rerr)
 	}
+	version, sameHashing := knownHashing(str(r.Hashing))
+	h, err := treeHashes(tree, release, cmp.Or(version, Hashing))
+	if err != nil {
+		return err
+	}
+	fake, code, fakeList, codeList := h.fake, h.code, h.fakeList, h.codeList
 	var problems []string
 	// What a hash covers, and how it is made, are checked before the hash,
 	// so a change to either is named as that and not as a change to the code.
-	sameHashing := str(r.Hashing) == fmt.Sprint(Hashing)
 	switch {
 	case !sameHashing:
-		problems = append(problems, fmt.Sprintf("the record was hashed by version %s of the hashing, and this check hashes by version %d, so the hashes cannot match", str(r.Hashing), Hashing))
+		problems = append(problems, fmt.Sprintf("the record was hashed by version %s of the hashing, which this check doesn't know (it knows 1 and 2), so the hashes cannot match", str(r.Hashing)))
 	case r.Lists["fake"] != fakeList:
 		problems = append(problems, fmt.Sprintf("the paths the fake hash covers, in %s, changed since the last run (record %s, tree %s)", pathsFile, r.Lists["fake"], fakeList))
 	case r.Fake != fake:
@@ -516,7 +590,7 @@ func now() string { return time.Now().UTC().Format("2006-01-02T15:04:05Z") }
 func WriteRecord(tree, api, cli string, landscapeGaps []string) error {
 	r := Record{Hashing: Hashing, Lists: map[string]string{}, APIVersion: api, Terraform: cli,
 		Steps: orderedSteps{{"fake drift", "PASS"}, {"live", "PASS"}}, LandscapeGaps: append([]string{}, landscapeGaps...), Ran: now()}
-	h, err := treeHashes(tree, true)
+	h, err := treeHashes(tree, true, Hashing)
 	if err != nil {
 		return err
 	}

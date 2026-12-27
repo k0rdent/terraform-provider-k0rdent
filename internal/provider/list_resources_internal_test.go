@@ -123,7 +123,6 @@ func listConfigValue(t *testing.T, schema *tfprotov6.Schema, set map[string]any)
 	return &dv
 }
 
-// listedResult is one result as a test reads it.
 type listedResult struct {
 	display  string
 	identity map[string]string
@@ -143,7 +142,6 @@ func (r listedResult) key() string {
 	return strings.Join(parts, " ")
 }
 
-// runList runs one list block and returns its results and every diagnostic.
 func runList(t *testing.T, api, suffix string, set map[string]any, include bool, limit int64) ([]listedResult, []*tfprotov6.Diagnostic) {
 	t.Helper()
 	ctx := context.Background()

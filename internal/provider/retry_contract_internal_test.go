@@ -15,7 +15,7 @@ const genericConflict = "#/components/responses/Conflict"
 // regionMismatchConflict is the 409 v1.3.0-dev.4 puts on project-scoped routes
 // for a project locked to another region, and regionMismatchMeans is the part
 // of its description that decides it: no retry can clear it, so no operation
-// that carries it is resent or waited out. regionMismatch.go turns it into a
+// that carries it is resent or waited out. region_mismatch.go turns it into a
 // diagnostic that names the project's region instead.
 const (
 	regionMismatchConflict = "#/components/responses/ProjectRegionMismatch"
@@ -29,7 +29,6 @@ const (
 	genericUnavailableMeans = "because a required dependency is not configured"
 )
 
-// contractOperation is what the 503 decision needs from one operation.
 type contractOperation struct {
 	method, path string
 	// own503 is the operation's own 503 description, or "" when it has none

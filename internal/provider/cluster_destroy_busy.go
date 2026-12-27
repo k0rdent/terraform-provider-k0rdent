@@ -92,7 +92,6 @@ func planOverPrior(plan, prior clusterModel) clusterModel {
 	out := plan
 	o, p := reflect.ValueOf(&out).Elem(), reflect.ValueOf(prior)
 	for i := range o.NumField() {
-		// An unexported field is bookkeeping, not an attribute.
 		if !o.Type().Field(i).IsExported() {
 			continue
 		}

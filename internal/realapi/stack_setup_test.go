@@ -66,8 +66,24 @@ const (
 	// subnets and security group. The walkthroughs take the newest type, and
 	// the API lists the newest first, so it's published after the other.
 	kindSubnetType = "kind-ct-subnets"
-	kindProjectSA  = "sa-terraform-real-api-project"
-	kindOrgSA      = "sa-terraform-real-api-org"
+	// A cluster type shaped like the fake's gpu-training: kind-ct-subnets'
+	// networks and worker pool, a control-plane pool beside it and three
+	// versions, for the tests that name a control-plane pool or a second
+	// version. Its id sorts after kind-ct-subnets, so the walkthroughs that
+	// take the first type by id still take that one.
+	kindTwoPoolType     = "kind-ct-two-pools"
+	kindControlPlane    = "control-plane"
+	kindTwoPoolVersions = 3
+	// A second region with no cluster serving it, as the API source's
+	// values-kind-region-lock.yaml adds one, and a project locked to it, for
+	// the tests that ask for a project in a region it isn't in. Only with
+	// REAL_API_SECOND_REGION=1: look/ reads every region the stack lists, and
+	// the gateway answers 404 for one no cluster serves, so the default stack
+	// lists only the regions it serves, as a real landscape does.
+	kindOtherRegion  = "local-2"
+	kindOtherProject = "kind-other"
+	kindProjectSA    = "sa-terraform-real-api-project"
+	kindOrgSA        = "sa-terraform-real-api-org"
 	// What a kind stack can't do that a walkthrough asks for. TESTING.md says why.
 	kindGapsNamed = "subnet-cidr no-file-store no-hosts"
 )
@@ -81,7 +97,8 @@ type kindStack struct {
 	offset                             int
 	reused                             bool
 	gw, auth, mock, admin              string
-	region, project                    string
+	region, project, twoPoolV2         string
+	secondRegion                       bool
 }
 
 func buildStack(ctx context.Context, o *output, repo string) error {
@@ -111,6 +128,7 @@ func checkStackInputs(o *output, repo string) (*kindStack, error) {
 		s.src = os.Getenv("HOME") + rest
 	}
 	s.ctx, s.logs = "kind-"+s.cluster, filepath.Join(s.run, "logs")
+	s.secondRegion = os.Getenv("REAL_API_SECOND_REGION") == "1"
 	if err := need("kind", "kubectl", "helm", "docker", "go", "make", "git"); err != nil {
 		return nil, err
 	}
@@ -288,13 +306,20 @@ func (s *kindStack) claim(ctx context.Context) error {
 	})
 }
 
+// install makes or claims the kind cluster and installs the API with the
+// values the stack needs on top of the chart's kind values: the API version's
+// images, the second region beside the kind values' local when it's asked
+// for, and the sign-in callback on this stack's forwarded auth port. Without
+// the second region the kind values' own list applies, and the install drops
+// a second region an earlier run added.
 func (s *kindStack) install(ctx context.Context) error {
 	s.o.step("The cluster and the API")
-	// The values the stack needs on top of the chart's kind values: the API
-	// version's images, and the sign-in callback on this stack's forwarded
-	// auth port.
+	regions := ""
+	if s.secondRegion {
+		regions = "  regions: global local " + kindOtherRegion + "\n"
+	}
 	overlay := filepath.Join(s.run, "values.yaml")
-	if err := os.WriteFile(overlay, fmt.Appendf(nil, "global:\n  imageTag: %s\nauth:\n  env:\n    AUTH_CALLBACK_URL: %s/v1/regions/global/auth/callback\n", s.version, s.auth), 0o600); err != nil {
+	if err := os.WriteFile(overlay, fmt.Appendf(nil, "global:\n  imageTag: %s\n%sauth:\n  env:\n    AUTH_CALLBACK_URL: %s/v1/regions/global/auth/callback\n", s.version, regions, s.auth), 0o600); err != nil {
 		return err
 	}
 	manifest, err := s.stackManifest()
@@ -302,6 +327,9 @@ func (s *kindStack) install(ctx context.Context) error {
 		return err
 	}
 	if err := s.claim(ctx); err != nil {
+		return err
+	}
+	if err := s.dropSecondRegion(ctx); err != nil {
 		return err
 	}
 	name := "KIND_CLUSTER_NAME=" + s.cluster
@@ -496,22 +524,67 @@ func (s *kindStack) publish(what, path string, body any) error {
 	return nil
 }
 
-func (s *kindStack) availableVersions(ct string) (int, error) {
+// availableVersions is the id of each of the type's available versions, by
+// its version number.
+func (s *kindStack) availableVersions(ct string) (map[int]string, error) {
 	code, out, err := call(s.admin, http.MethodGet, s.gw+"/v1/regions/"+s.region+"/compute/cluster-types/"+ct+"/versions?status=available", nil)
 	if err != nil || code != 200 {
-		return 0, fail("could not list the versions of %s (HTTP %d)", ct, code)
+		return nil, fail("could not list the versions of %s (HTTP %d)", ct, code)
 	}
-	var list struct{ Versions []struct{ Status string } }
-	if err := json.Unmarshal(out, &list); err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, v := range list.Versions {
-		if v.Status == "available" {
-			n++
+	var list struct {
+		Versions []struct {
+			VersionID, Status string
+			Version           int
 		}
 	}
-	return n, nil
+	if err := json.Unmarshal(out, &list); err != nil {
+		return nil, err
+	}
+	ids := map[int]string{}
+	for _, v := range list.Versions {
+		if v.Status == "available" {
+			ids[v.Version] = v.VersionID
+		}
+	}
+	return ids, nil
+}
+
+// publishVersions publishes versions of the type until want are available,
+// and returns their ids by version number. A new version carries every field
+// of the one before, so only the description changes. In mock mode an
+// upgrade between them runs the API's whole upgrade path but the build.
+func (s *kindStack) publishVersions(ct string, want int) (map[int]string, error) {
+	have, err := s.availableVersions(ct)
+	for tries := 1; err == nil && len(have) < want; tries++ {
+		if tries > want {
+			return nil, fail("published versions of %s, but only %d are available", ct, len(have))
+		}
+		code, _, cerr := call(s.admin, http.MethodPost, s.gw+"/v1/regions/"+s.region+"/compute/cluster-types/"+ct+"/versions",
+			map[string]any{"status": "available", "description": fmt.Sprintf("Version %d", len(have)+1)})
+		if cerr != nil || (code != 200 && code != 201) {
+			return nil, fail("publishing a version of %s answered %d, not 201", ct, code)
+		}
+		have, err = s.availableVersions(ct)
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.o.good("%s has %d available versions", ct, len(have))
+	return have, nil
+}
+
+// twoPoolTypeBody is kind-ct-subnets' body with a standalone control plane
+// and the control-plane pool it's built from.
+func twoPoolTypeBody(region string) map[string]any {
+	b := clusterTypeBody(kindTwoPoolType, region, true)
+	b["displayName"] = "Kind cluster type with a control-plane pool"
+	b["k8s"] = k8sBody(map[string]any{"type": "standalone", "replicas": 1, "bootstrapConfig": map[string]any{}, "opConfig": map[string]any{}})
+	b["nodePools"] = []any{
+		map[string]any{"id": kindControlPlane, "role": "control-plane", "machineType": kindMachineType,
+			"nodeCountDefault": 1, "networkAttachment": map[string]any{}},
+		workerPoolBody(true),
+	}
+	return b
 }
 
 func clusterTypeBody(id, region string, subnets bool) map[string]any {
@@ -520,28 +593,44 @@ func clusterTypeBody(id, region string, subnets bool) map[string]any {
 	}
 	vpcs := []any{map[string]any{"id": "fabric", "backend": "nico"}}
 	schema := map[string]any{"vpcs": vpcs, "networks": []any{net("mgmt")}}
-	display, attach := "Kind cluster type", map[string]any{}
+	display := "Kind cluster type"
 	if subnets {
 		display = "Kind cluster type with subnets"
 		schema = map[string]any{"vpcs": vpcs, "networks": []any{net("mgmt"), net("data")}, "subnets": []any{
 			map[string]any{"id": "mgmt", "network": "mgmt", "cidr": "10.0.200.0/24"},
 			map[string]any{"id": "data", "network": "data", "prefixLength": 26, "addressPool": "/v1/regions/" + region + "/networking/address-pools/" + kindPool},
 		}}
-		attach = map[string]any{"ethernets": map[string]any{"eth0": map[string]any{"connectToNetwork": map[string]any{"name": "mgmt"}}}}
 	}
 	return map[string]any{
 		"id": id, "displayName": display, "networkSchema": schema,
-		"k8s": map[string]any{"k0sNetworkProvider": "calico", "k0sVersion": "v1.36.1+k0s.0",
-			"podCidrs": []string{"10.0.0.0/17"}, "serviceCidrs": []string{"10.96.0.0/12"},
-			"clusterTemplateName": "tmpl-v1", "clusterTemplateVersion": "v1", "services": []any{},
-			"controlPlane": map[string]any{"type": "hcp", "replicas": 3, "bootstrapConfig": map[string]any{}, "opConfig": map[string]any{}},
-			"workers":      map[string]any{"defaults": map[string]any{}}},
-		"nodePools": []any{map[string]any{"id": "worker", "role": "worker", "machineType": kindMachineType, "nodeCountDefault": 2, "networkAttachment": attach}},
+		"k8s":       k8sBody(map[string]any{"type": "hcp", "replicas": 3, "bootstrapConfig": map[string]any{}, "opConfig": map[string]any{}}),
+		"nodePools": []any{workerPoolBody(subnets)},
 	}
 }
 
-// seed publishes what the check builds from: a machine type, an address
-// pool, a cluster type with three versions and one with subnets.
+// k8sBody is a kind cluster type's k8s section, with controlPlane.
+func k8sBody(controlPlane map[string]any) map[string]any {
+	return map[string]any{"k0sNetworkProvider": "calico", "k0sVersion": "v1.36.1+k0s.0",
+		"podCidrs": []string{"10.0.0.0/17"}, "serviceCidrs": []string{"10.96.0.0/12"},
+		"clusterTemplateName": "tmpl-v1", "clusterTemplateVersion": "v1", "services": []any{},
+		"controlPlane": controlPlane,
+		"workers":      map[string]any{"defaults": map[string]any{}}}
+}
+
+// workerPoolBody is a kind cluster type's worker pool, attached to the mgmt
+// network when the type has subnets.
+func workerPoolBody(subnets bool) map[string]any {
+	attach := map[string]any{}
+	if subnets {
+		attach = map[string]any{"ethernets": map[string]any{"eth0": map[string]any{"connectToNetwork": map[string]any{"name": "mgmt"}}}}
+	}
+	return map[string]any{"id": "worker", "role": "worker", "machineType": kindMachineType, "nodeCountDefault": 2, "networkAttachment": attach}
+}
+
+// seed publishes what the check and the acceptance tests build from: a
+// machine type, an address pool, a cluster type with three versions, one
+// with subnets, one with subnets and a control-plane pool, and a project in
+// the second region.
 func (s *kindStack) seed(context.Context) error {
 	s.o.step("What the check builds from")
 	var err error
@@ -568,26 +657,91 @@ func (s *kindStack) seed(context.Context) error {
 	if err = s.publish("cluster type "+kindClusterType, base+"/compute/cluster-types", clusterTypeBody(kindClusterType, s.region, false)); err != nil {
 		return err
 	}
-	// A new version carries every field of the one before, so only the
-	// description changes. In mock mode an upgrade between them runs the
-	// API's whole upgrade path but the build.
-	have, err := s.availableVersions(kindClusterType)
-	for tries := 1; err == nil && have < kindVersions; tries++ {
-		if tries > kindVersions {
-			return fail("published versions of %s, but only %d are available", kindClusterType, have)
-		}
-		code, _, cerr := call(s.admin, http.MethodPost, s.gw+base+"/compute/cluster-types/"+kindClusterType+"/versions",
-			map[string]any{"status": "available", "description": fmt.Sprintf("Version %d", have+1)})
-		if cerr != nil || (code != 200 && code != 201) {
-			return fail("publishing a version of %s answered %d, not 201", kindClusterType, code)
-		}
-		have, err = s.availableVersions(kindClusterType)
+	if _, err = s.publishVersions(kindClusterType, kindVersions); err != nil {
+		return err
 	}
+	if err = s.publish("cluster type "+kindSubnetType, base+"/compute/cluster-types", clusterTypeBody(kindSubnetType, s.region, true)); err != nil {
+		return err
+	}
+	if err = s.publish("cluster type "+kindTwoPoolType, base+"/compute/cluster-types", twoPoolTypeBody(s.region)); err != nil {
+		return err
+	}
+	versions, err := s.publishVersions(kindTwoPoolType, kindTwoPoolVersions)
 	if err != nil {
 		return err
 	}
-	s.o.good("%s has %d available versions", kindClusterType, have)
-	return s.publish("cluster type "+kindSubnetType, base+"/compute/cluster-types", clusterTypeBody(kindSubnetType, s.region, true))
+	if s.twoPoolV2 = versions[2]; s.twoPoolV2 == "" {
+		return fail("%s has no available version 2", kindTwoPoolType)
+	}
+	if !s.secondRegion {
+		return nil
+	}
+	return s.otherProject()
+}
+
+// otherProject creates the project locked to the second region, or takes the
+// one there, and checks it's in that region.
+func (s *kindStack) otherProject() error {
+	projects := "/v1/regions/global/organizations/" + kindOrg + "/projects"
+	if err := s.publish("project "+kindOtherProject+" in "+kindOtherRegion, projects, map[string]any{
+		"id": kindOtherProject, "displayName": "A project in the second region", "region": kindOtherRegion}); err != nil {
+		return err
+	}
+	code, out, err := call(s.admin, http.MethodGet, s.gw+projects+"/"+kindOtherProject, nil)
+	var p struct{ Region string }
+	if err != nil || code != 200 || json.Unmarshal(out, &p) != nil {
+		return fail("could not read project %s (HTTP %d)", kindOtherProject, code)
+	}
+	if p.Region != kindOtherRegion {
+		return fail("project %s is in region %q, not %s. Delete it, then run this again", kindOtherProject, p.Region, kindOtherRegion)
+	}
+	return nil
+}
+
+// dropSecondRegion deletes the project an earlier run locked to the second
+// region, when this run doesn't ask for that region and the cluster already
+// runs the API. It runs before the install, while the release still lists
+// the region, since the source's provision step refuses a project locked to
+// a region the stack doesn't serve.
+func (s *kindStack) dropSecondRegion(ctx context.Context) error {
+	if s.secondRegion || s.kubectl("get", "deploy", "--all-namespaces", "--field-selector", "metadata.name=compute", "-o", "name") == "" {
+		return nil
+	}
+	if err := s.forward(ctx); err != nil {
+		return err
+	}
+	var err error
+	if s.admin, err = s.adminToken(); err != nil {
+		return err
+	}
+	return s.dropOtherProject()
+}
+
+// dropOtherProject deletes the project an earlier run locked to the second
+// region and waits until reading it answers 404, so neither the source's
+// provision step nor stack-check finds it.
+func (s *kindStack) dropOtherProject() error {
+	project := "/v1/regions/global/organizations/" + kindOrg + "/projects/" + kindOtherProject
+	code, _, err := call(s.admin, http.MethodGet, s.gw+project, nil)
+	switch {
+	case err == nil && code == 404:
+		return nil
+	case err != nil || code != 200:
+		return fail("could not read project %s (HTTP %d)", kindOtherProject, code)
+	}
+	code, out, err := call(s.admin, http.MethodDelete, s.gw+project, nil)
+	if err != nil || (code != 200 && code != 202 && code != 204 && code != 404 && code != 409) {
+		fmt.Fprintln(s.o.err, string(out[:min(len(out), 600)]))
+		return fail("deleting project %s, which an earlier run made for the second region, answered %d (%v). To start clean: REAL_API_FRESH=1 make real-api-stack", kindOtherProject, code, err)
+	}
+	for range 60 {
+		if code, _, err = call(s.admin, http.MethodGet, s.gw+project, nil); err == nil && code == 404 {
+			s.o.good("deleted project %s, which an earlier run made for the second region", kindOtherProject)
+			return nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return fail("project %s, which an earlier run made for the second region, is still there 2 minutes after its delete (HTTP %d). To start clean: REAL_API_FRESH=1 make real-api-stack", kindOtherProject, code)
 }
 
 // where finds the first region the API says holds projects, and the
@@ -604,7 +758,7 @@ func (s *kindStack) where() error {
 		return fail("could not list the stack's regions (HTTP %d)", code)
 	}
 	for _, r := range regions.Regions {
-		if r.HostsProjects {
+		if r.HostsProjects && r.ID != kindOtherRegion {
 			s.region = r.ID
 			break
 		}
@@ -836,8 +990,15 @@ func (s *kindStack) writeEnvFile(c [4]string) error {
 		{envVar("ENDPOINT"), s.gw}, {envVar("REGION"), s.region}, {envVar("PROJECT"), s.project},
 		{envVar("CLIENT_ID"), c[0]}, {envVar("CLIENT_SECRET"), c[1]}, {"REAL_API_ORG_CLIENT_ID", c[2]}, {"REAL_API_ORG_CLIENT_SECRET", c[3]},
 		{"REAL_API_CLUSTER_TYPE", kindClusterType}, {"REAL_API_WALKTHROUGH_GAPS", kindGapsNamed}, {"REAL_API_KUBE_CONTEXT", s.ctx},
+		{"REAL_API_TWO_POOL_CLUSTER_TYPE", kindTwoPoolType}, {"REAL_API_TWO_POOL_VERSION_2", s.twoPoolV2},
+		{"REAL_API_CONTROL_PLANE_POOL", kindControlPlane},
 	} {
 		b.WriteString(envLine(kv[0], kv[1]))
+	}
+	if s.secondRegion {
+		b.WriteString(envLine("REAL_API_OTHER_REGION", kindOtherRegion) + envLine("REAL_API_OTHER_PROJECT", kindOtherProject))
+	} else {
+		b.WriteString("unset REAL_API_OTHER_REGION REAL_API_OTHER_PROJECT\n")
 	}
 	b.WriteString("unset " + envVar("API_KEY") + "\n")
 	if err := os.WriteFile(s.envFile+".new", []byte(b.String()), 0o600); err != nil {
@@ -856,8 +1017,10 @@ func (s *kindStack) writeEnvFile(c [4]string) error {
 // make real-api-stack takes an API source whose HEAD is the tag's commit,
 // whatever other tag is on it, and refuses one past the tag. REAL_API_FRESH=1
 // deletes only a kind cluster the setup made, and the setup refuses a
-// cluster it didn't make that runs no platform API. The source's make stops
-// each run at the first install step, and the other tools are stubs.
+// cluster it didn't make that runs no platform API. The values it installs
+// with list a second region only with REAL_API_SECOND_REGION=1. The source's
+// make stops each run at the first install step, and the other tools are
+// stubs.
 func TestRealAPIStackInputs(t *testing.T) {
 	repo, src := newTree(t), t.TempDir()
 	for name, body := range map[string]string{
@@ -931,6 +1094,17 @@ esac`)
 	}
 	if out := setup("STUB_CLUSTER", "k0rdent-rc5"); !strings.Contains(out, "make real-api-stack didn't make it, and it runs no platform API") {
 		t.Errorf("a cluster it didn't make, running no API: not refused:\n%s", out)
+	}
+	overlay := filepath.Join(repo, ".live", "real-api-kind", "values.yaml")
+	for _, c := range []struct {
+		flag, want string
+	}{{"", ""}, {"0", ""}, {"1", "  regions: global local local-2\n"}} {
+		out := setup("REAL_API_SECOND_REGION", c.flag)
+		reachedInstall("REAL_API_SECOND_REGION="+c.flag, out)
+		values := readText(overlay)
+		if regions := regexp.MustCompile(`(?m)^ *regions:.*\n`).FindString(values); regions != c.want || !strings.Contains(values, "imageTag: v1.3.0-rc.5") {
+			t.Errorf("REAL_API_SECOND_REGION=%q: installs with regions %q, want %q:\n%s", c.flag, regions, c.want, values)
+		}
 	}
 }
 

@@ -622,7 +622,6 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 		addAPIError(&resp.Diagnostics, "read the VPC before returning it to its default security group", nil, nil, err)
 		return
 	case isNotFound(got.HTTPResponse, got.Body):
-		// The VPC went with its owner. Nothing to hand back.
 		return
 	case got.JSON200 == nil:
 		addAPIError(&resp.Diagnostics, "read the VPC before returning it to its default security group",
@@ -702,7 +701,6 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 		addAPIError(&resp.Diagnostics, "return the VPC to its default security group", nil, nil, err)
 		return
 	case isNotFound(set.HTTPResponse, set.Body):
-		// The VPC went with its owner. Nothing to hand back.
 		return
 	case set.JSON202 == nil:
 		addAPIError(&resp.Diagnostics, "return the VPC to its default security group",
@@ -725,7 +723,6 @@ func (r *vpcSecurityGroupsResource) leaveBound(target clusterTarget, vpc string,
 	warnLeftBound(diags, vpc, groups)
 }
 
-// bindingVerdict is what a destroy makes of the binding it finds on the VPC.
 type bindingVerdict int
 
 const (
@@ -953,7 +950,6 @@ func (r *vpcSecurityGroupsResource) read(ctx context.Context, target clusterTarg
 	return out, true, diags
 }
 
-// allDefaultGroups reports whether every group is a VPC's own default.
 func (r *vpcSecurityGroupsResource) allDefaultGroups(ctx context.Context, target clusterTarget, ids []string) (bool, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	for _, id := range ids {
@@ -981,7 +977,6 @@ func (r *vpcSecurityGroupsResource) waitForSettled(ctx context.Context, target c
 		vpcReader(r.meta, target, vpc))
 }
 
-// vpcReader reads a VPC for a wait.
 func vpcReader(meta *Meta, target clusterTarget, vpc string) stateRead[k0rdent.VPC] {
 	return func(ctx context.Context) (*k0rdent.VPC, *http.Response, []byte, error) {
 		got, err := meta.Client.GetVPCWithResponse(ctx, target.region, target.project, vpc)

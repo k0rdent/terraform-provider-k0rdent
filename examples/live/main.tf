@@ -353,7 +353,7 @@ output "subnet_cidr" {
 }
 
 output "vlan_round_trip" {
-  description = "What was written against what the platform resolved. The fake's ASSUMPTION on `vlan.id = \"auto\"` turns on this pair."
+  description = "What was written against what the platform reports. The API reports `vlan.id = \"auto\"` as written."
   value = local.exercise.vpc_and_subnets ? {
     written  = k0rdent_network.live[0].evpn.vlan_id
     resolved = k0rdent_network.live[0].evpn.vlan_id_resolved

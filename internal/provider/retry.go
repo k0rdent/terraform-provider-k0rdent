@@ -378,7 +378,6 @@ type post503Decision struct {
 	// its line breaks folded to spaces.
 	says string
 
-	// resends says the 503 is waited out.
 	resends bool
 
 	// refused says why a 503 the contract calls retryable isn't retried here.

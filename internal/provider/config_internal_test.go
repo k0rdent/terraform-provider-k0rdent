@@ -195,7 +195,7 @@ func TestBlockValuesCarryNoSecret(t *testing.T) {
 
 	notSecret := map[string]bool{
 		"Endpoint": true, "Region": true, "Project": true,
-		"OperationTimeout": true, "PollInterval": true,
+		"OperationTimeout": true, "PollInterval": true, "DeleteNonemptyProjects": true,
 	}
 	fields := reflect.TypeFor[blockValues]()
 	for i := range fields.NumField() {
@@ -691,5 +691,47 @@ func TestHardwareOperationsDefaultToTheirOwnTimeout(t *testing.T) {
 				t.Errorf("long() = %s, want %s", w.long(), tc.long)
 			}
 		})
+	}
+}
+
+// delete_nonempty_projects takes the block, then the environment, then false,
+// and a block's false wins over the environment's true. An environment value
+// that isn't a boolean is refused by name rather than read as false.
+func TestDeleteNonemptyProjectsPrecedence(t *testing.T) {
+	t.Parallel()
+	yes, no := true, false
+	tests := []struct {
+		name  string
+		block *bool
+		env   string
+		want  bool
+	}{
+		{"nothing set", nil, "", false},
+		{"environment alone", nil, "true", true},
+		{"block alone", &yes, "", true},
+		{"block false over environment true", &no, "true", false},
+		{"block true over environment false", &yes, "false", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			env := saEnv(map[string]string{EnvVar(envDeleteNonempty): tt.env})
+			got, diags := resolveSettings(blockValues{DeleteNonemptyProjects: tt.block}, func(k string) string { return env[k] })
+			if diags.HasError() {
+				t.Fatalf("resolve: %v", diags)
+			}
+			if got.DeleteNonemptyProjects != tt.want {
+				t.Errorf("DeleteNonemptyProjects = %v, want %v", got.DeleteNonemptyProjects, tt.want)
+			}
+		})
+	}
+
+	env := saEnv(map[string]string{EnvVar(envDeleteNonempty): "yes please"})
+	got, diags := resolveSettings(blockValues{}, func(k string) string { return env[k] })
+	if !diags.HasError() || got.DeleteNonemptyProjects {
+		t.Fatalf("an unreadable %s was taken as %v: %v", EnvVar(envDeleteNonempty), got.DeleteNonemptyProjects, diags)
+	}
+	if d := diags.Errors()[0].Detail(); !strings.Contains(d, EnvVar(envDeleteNonempty)) || !strings.Contains(d, deleteNonemptyAttribute) {
+		t.Errorf("the error doesn't name the variable and the attribute: %q", d)
 	}
 }

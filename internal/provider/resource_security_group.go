@@ -640,7 +640,6 @@ func (r *securityGroupResource) waitForSettled(ctx context.Context, target clust
 	return securityGroupStates.awaitSettled(ctx, r.meta.Wait, what, r.reader(target, id))
 }
 
-// reader reads the security group for a wait.
 func (r *securityGroupResource) reader(target clusterTarget, id string) stateRead[k0rdent.SecurityGroup] {
 	return func(ctx context.Context) (*k0rdent.SecurityGroup, *http.Response, []byte, error) {
 		got, err := r.meta.Client.GetSecurityGroupWithResponse(ctx, target.region, target.project, id)
@@ -651,8 +650,6 @@ func (r *securityGroupResource) reader(target clusterTarget, id string) stateRea
 	}
 }
 
-// securityGroupStates is what a security group's waits make of each state it
-// reports.
 var securityGroupStates = stateKind[k0rdent.SecurityGroup]{
 	name:     "security group",
 	resource: securityGroupResourceSuffix,

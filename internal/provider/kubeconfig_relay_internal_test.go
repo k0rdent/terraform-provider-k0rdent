@@ -319,7 +319,6 @@ func TestTheRelayFetchesBeforeTheTokenExpires(t *testing.T) {
 	}
 }
 
-// waitForRelayFetchErr waits for a fetch in the background to fail.
 func waitForRelayFetchErr(t *testing.T, r *kubeconfigRelay) {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
@@ -647,7 +646,8 @@ func TestAWatchStreamsAndEndsOnClose(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := io.Copy(io.Discard, resp.Body); done <- err }()
 	select {
-	case <-done:
+	case err := <-done:
+		t.Logf("the watch's body ended: %v", err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("the watch kept streaming after close")
 	}

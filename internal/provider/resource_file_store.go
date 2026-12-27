@@ -112,8 +112,6 @@ type fileStoreExportLocationModel struct {
 	AdminOnly types.Bool   `tfsdk:"admin_only"`
 }
 
-// The element types of the three collections, needed to build a null or a
-// populated value.
 func fileStoreConsumerType() attr.Type {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
 		"type":         types.StringType,
@@ -127,7 +125,6 @@ func fileStoreConsumerType() attr.Type {
 	}}
 }
 
-// keyedConsumer is one `consumers` entry with the `ref` it is keyed by.
 type keyedConsumer struct {
 	ref string
 	fileStoreConsumerModel
@@ -909,7 +906,6 @@ func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateReque
 	r.recordUpdate(ctx, target, plan, state, applied, resp)
 }
 
-// updateRequest is the PATCH body for an update.
 func updateRequest(ctx context.Context, plan, state fileStoreModel, md metadataFields, sendConsumers bool, diags *diag.Diagnostics) k0rdent.FileStoreUpdateRequest {
 	capacity := plan.CapacityGiB.ValueInt64()
 	body := k0rdent.FileStoreUpdateRequest{
@@ -969,14 +965,12 @@ func (m fileStoreModel) scoped() scopedFields {
 	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
-// grantChange is what an update does with `consumers`.
 type grantChange struct {
 	report   grantReport
 	refusals refusedResends
 	// drifted are groups whose entries go again because each group no longer
 	// matches its grant.
 	drifted []string
-	// changed says the configuration changed `consumers` itself.
 	changed bool
 	// configured are the refs `consumers` names.
 	configured []string
@@ -1018,10 +1012,8 @@ func (r *fileStoreResource) grantsStillAllowed(ctx context.Context, target clust
 	return !diags.HasError()
 }
 
-// sends says whether the update carries `consumers` at all.
 func (g grantChange) sends() bool { return g.changed || len(g.drifted) > 0 }
 
-// driftOnly says the entries go only because a group drifted.
 func (g grantChange) driftOnly() bool { return !g.changed && len(g.drifted) > 0 }
 
 // patch sends the change and reports whether the platform applied any of it.
@@ -1114,11 +1106,8 @@ func (r *fileStoreResource) sendUpdate(ctx context.Context, target clusterTarget
 	return updated, true, sendErr
 }
 
-// errGrantsRefused ends a resend whose grants the newest read refuses.
 var errGrantsRefused = errors.New("a consumer group can no longer be granted")
 
-// grantsRefusedBy judges the configured consumers against last, if there was
-// a read.
 func grantsRefusedBy(ctx context.Context, last *k0rdent.FileStore, prior fileStoreModel, g grantChange) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if last == nil {
@@ -1173,8 +1162,6 @@ func (r *fileStoreResource) patchWithoutResend(ctx context.Context, target clust
 	return restChanged
 }
 
-// updateAccepted reports whether an update was accepted, and the platform's
-// refusal when it was not.
 func updateAccepted(updated *k0rdent.UpdateFileStoreResponse, err error, diags *diag.Diagnostics) bool {
 	if err == nil && updated.JSON200 != nil {
 		return true
@@ -1325,8 +1312,6 @@ func recordDetach(ctx context.Context, fs k0rdent.FileStore, prior fileStoreMode
 			"The destroy carries on.\n\n%s", fs.Id, strings.Join(reasons, "\n"))))
 }
 
-// addDetachedNote says what a destroy that failed after its detach has
-// already done, and the two ways on from there.
 func addDetachedNote(id string, diags *diag.Diagnostics) {
 	// Local: the provider's account of its own requests.
 	diags.AddWarning("The file store's consumers were detached", redactDiagnosticText(fmt.Sprintf(
@@ -1511,7 +1496,6 @@ func lastChangeFailed(fs k0rdent.FileStore) bool {
 		stateString(fs.StateReason) != "" || deref(fs.StateMessage) != "" || deref(fs.StatusReason) != ""
 }
 
-// revoking says whether any consumer's grant is still being withdrawn.
 func revoking(fs k0rdent.FileStore) bool {
 	if fs.ConsumerStatus == nil {
 		return false
@@ -1547,12 +1531,10 @@ func (r *fileStoreResource) read(ctx context.Context, target clusterTarget, id s
 	return out, true, diags
 }
 
-// waitForSettled polls until the store reaches a terminal state.
 func (r *fileStoreResource) waitForSettled(ctx context.Context, target clusterTarget, id, what string) error {
 	return fileStoreStates.awaitSettled(ctx, r.meta.Wait, what, r.reader(target, id))
 }
 
-// reader reads the file store for a wait.
 func (r *fileStoreResource) reader(target clusterTarget, id string) stateRead[k0rdent.FileStore] {
 	return func(ctx context.Context) (*k0rdent.FileStore, *http.Response, []byte, error) {
 		got, err := r.meta.Client.GetFileStoreWithResponse(ctx, target.region, target.project, id)
@@ -1563,7 +1545,6 @@ func (r *fileStoreResource) reader(target clusterTarget, id string) stateRead[k0
 	}
 }
 
-// fileStoreStates is what a file store's waits make of each state it reports.
 var fileStoreStates = stateKind[k0rdent.FileStore]{
 	name:     "file store",
 	resource: fileStoreResourceSuffix,

@@ -90,7 +90,6 @@ func sameButOptIn(a, b tftypes.Value) bool {
 	return true
 }
 
-// attributeGetter is what tfsdk.State and tfsdk.Plan share.
 type attributeGetter interface {
 	GetAttribute(ctx context.Context, p path.Path, target interface{}) diag.Diagnostics
 }

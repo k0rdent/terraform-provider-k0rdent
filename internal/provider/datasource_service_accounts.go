@@ -137,8 +137,7 @@ func serviceAccountsIn(ctx context.Context, meta *Meta, org string, scope, scope
 	}
 	out = firstOfEach(out, func(sa k0rdent.ServiceAccount) string { return sa.Id })
 	out = slices.DeleteFunc(out, func(sa k0rdent.ServiceAccount) bool { return sa.Id == "" })
-	// The contract gives the list no order, and a list that came back in a
-	// new one would show as a change on every refresh.
+	// See ADR 0006.
 	slices.SortFunc(out, func(a, b k0rdent.ServiceAccount) int { return strings.Compare(a.Id, b.Id) })
 	return out, true
 }

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"testing"
+	"time"
 )
 
 // The version changes a cluster can't take: an earlier version, and any
@@ -48,6 +50,30 @@ func (c *cliRun) runCode(args ...string) (string, int) {
 		c.t.Fatalf("terraform %v: %v", args, err)
 	}
 	return string(out), 0
+}
+
+// tokenThrottled is the provider's error when the token endpoint answered 429
+// for longer than the operation's deadline left it to wait.
+var tokenThrottled = regexp.MustCompile(`(?s)couldn't get an access token.*429 Too Many Requests`)
+
+// runUnthrottled is runCode, run again after the mint window when a real API
+// refused the command's token mint. Each Terraform command mints its own
+// token, the credential gets ten a minute, and the suite's other tests spend
+// them too, so a short deadline can't always wait out the refusal. A command
+// that stopped there sent nothing, so running it again tests the same thing.
+// again runs first each time, since a failed apply leaves its saved plan
+// stale.
+func (c *cliRun) runUnthrottled(again func(), args ...string) (string, int) {
+	c.t.Helper()
+	for attempt := 1; ; attempt++ {
+		out, code := c.runCode(args...)
+		if !realAPI || code == 0 || attempt == 3 || !tokenThrottled.MatchString(out) {
+			return out, code
+		}
+		c.t.Logf("terraform %v: the token mint was throttled, running it again in a minute", args)
+		time.Sleep(time.Minute)
+		again()
+	}
 }
 
 // clusterWrites counts every write the provider can send a cluster, from

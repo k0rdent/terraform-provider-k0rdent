@@ -49,12 +49,9 @@ import (
 // A resource is guarded by declaring the attribute and taking the shared steps
 // in replace_guard_resource.go.
 
-// allowReplaceAttribute is the opt-in's name on every guarded resource.
 const allowReplaceAttribute = "allow_replace"
 
-// tenantState is what a guarded resource holds and what a replacement loses.
 type tenantState struct {
-	// noun is the resource as a reader names it: "cluster", "file store".
 	noun string
 	// loses says what a replacement destroys, as a sentence.
 	loses string
@@ -78,8 +75,10 @@ var (
 		loses: "A network carries the subnets and interfaces tenant workloads attach to, and a " +
 			"replacement deletes it and allocates a new fabric segment."}
 	projectTenantState = tenantState{noun: "project",
-		loses: "A project contains the tenant's clusters, networks, subnets and API keys, and a " +
-			"replacement deletes it and creates an empty one."}
+		loses: "A project contains the tenant's clusters, networks, subnets and API keys. A " +
+			"replacement deletes it and creates another. What the old one held stays under its id " +
+			"and still counts against quota, so a new id leaves it behind and the same id gets it " +
+			"all back."}
 )
 
 // allowReplaceSchemaAttribute is the opt-in, optional and not Computed so that
@@ -165,7 +164,6 @@ func replacementParagraph(s schema.Schema, what tenantState) string {
 		what.loses, allowReplaceAttribute)
 }
 
-// orList quotes names as code and joins them, as in "`a`, `b` or `c`".
 func orList(names []string) string {
 	quoted := make([]string, len(names))
 	for i, name := range names {
@@ -177,8 +175,6 @@ func orList(names []string) string {
 	return quoted[0]
 }
 
-// attributeAt is the attribute a ReplacingAttributes name points at, through
-// single nested objects.
 func attributeAt(s schema.Schema, name string) schema.Attribute {
 	parts := strings.Split(name, ".")
 	a := s.Attributes[parts[0]]
@@ -219,8 +215,6 @@ func ReplacingAttributes(s schema.Schema) []string {
 	return out
 }
 
-// replacementModifiers returns an attribute's RequiresReplace modifiers, typed
-// as whatever modifier kind the attribute takes.
 func replacementModifiers(a schema.Attribute) []any {
 	var all []any
 	switch a := a.(type) {
@@ -311,7 +305,6 @@ func guardReplacement(ctx context.Context, what tenantState, req resource.Modify
 	}
 }
 
-// plannedReplacement is one attribute whose planned change replaces the resource.
 type plannedReplacement struct {
 	path     path.Path
 	from, to attr.Value
@@ -359,7 +352,6 @@ func plannedReplacements(ctx context.Context, req resource.ModifyPlanRequest, re
 	return out, true
 }
 
-// refuseReplacement is the one message every refusal uses.
 func refuseReplacement(diags *diag.Diagnostics, p path.Path, from, to attr.Value, what tenantState) {
 	name := p.String()
 	changed := fmt.Sprintf("`%s` goes from %s to %s.", name, describeValue(from), describeValue(to))
@@ -398,14 +390,12 @@ func describeValue(v attr.Value) string {
 	return v.String()
 }
 
-// probeInput is what asking an attribute's modifiers again needs.
 type probeInput struct {
 	ctx  context.Context
 	req  resource.ModifyPlanRequest
 	plan tfsdk.Plan
 }
 
-// values reads one attribute from configuration, the final plan and prior state.
 func values[V any](in probeInput, p path.Path, config, plan, state *V) bool {
 	var diags diag.Diagnostics
 	diags.Append(in.req.Config.GetAttribute(in.ctx, p, config)...)

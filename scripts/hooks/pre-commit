@@ -2,7 +2,8 @@
 #
 # Optional. `make hooks` turns it on for this clone, and `git config --unset
 # core.hooksPath` turns it off. It runs the two checks CI runs on text, on
-# what this commit adds only: the public-text deny-list, then gitleaks.
+# what this commit adds only: the public-text deny-list, gitleaks, then the
+# per-file rules (no state file, archive, build output or file over 2 MB).
 # `git commit --no-verify` skips it, and CI still runs both.
 set -euo pipefail
 
@@ -15,3 +16,4 @@ trap 'rm -rf "$bin"' EXIT
 go build -C "$repo" -o "$bin/publictext" ./internal/tools/publictext
 "$bin/publictext" --staged
 "$repo/scripts/check-secrets.sh" --staged
+make -C "$repo" --no-print-directory hygiene-staged STAGED_REPO="$(pwd)"

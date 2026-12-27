@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -67,6 +68,12 @@ const (
 	// enough for a watchdog-forced failure to be overtaken by a workflow that
 	// converges, short enough that a real failure does not cost the whole timeout.
 	DefaultProvisionalFailureWindow = 2 * time.Minute
+
+	// DefaultLeftoverWindow is how long a project's destroy waits for the
+	// platform to remove a VPC, network or group whose owner it no longer
+	// lists. On hardware a cluster's VPC stayed listed for about a minute after
+	// the cluster's delete finished, then went by itself.
+	DefaultLeftoverWindow = 3 * time.Minute
 )
 
 // ProvisionalFailureWindow is the window every new provider waits. Only the
@@ -109,6 +116,10 @@ type Settings struct {
 	// and delete: DefaultLongOperationTimeout, or OperationTimeout once the
 	// provider block or the environment sets one.
 	LongOperationTimeout time.Duration
+
+	// DeleteNonemptyProjects lets a project's destroy go ahead while the
+	// project still holds objects. See project_holdings.go.
+	DeleteNonemptyProjects bool
 
 	// Credential is which machine grant the provider will mint with, and the
 	// secret material for it. It never comes from the provider block.
@@ -163,6 +174,9 @@ type blockValues struct {
 	Project          string
 	OperationTimeout string
 	PollInterval     string
+	// DeleteNonemptyProjects is nil when the block leaves it out, so the
+	// environment can set it.
+	DeleteNonemptyProjects *bool
 }
 
 // Env var suffixes. The prefix is derived (names.go), so a rename moves these too.
@@ -172,6 +186,7 @@ const (
 	envProject          = "PROJECT"
 	envOperationTimeout = "OPERATION_TIMEOUT"
 	envPollInterval     = "POLL_INTERVAL"
+	envDeleteNonempty   = "DELETE_NONEMPTY_PROJECTS"
 	envClientID         = "CLIENT_ID"
 	envClientSecret     = "CLIENT_SECRET"
 	envAPIKey           = "API_KEY"
@@ -235,6 +250,9 @@ func resolveSettings(block blockValues, getenv func(string) string) (Settings, d
 		s.PollInterval = DefaultPollInterval
 	}
 
+	s.DeleteNonemptyProjects = resolveBool(deleteNonemptyAttribute, envDeleteNonempty,
+		block.DeleteNonemptyProjects, env(envDeleteNonempty), &diags)
+
 	cred, credDiags := resolveCredential(env)
 	diags.Append(credDiags...)
 	s.Credential = cred
@@ -281,6 +299,32 @@ func resolveDuration(attr, envSuffix, raw string, fallback time.Duration, diags 
 		return fallback
 	}
 	return d
+}
+
+// resolveBool takes the block's value when it sets one, then the environment's,
+// then false. An environment value that isn't a boolean is an error rather than
+// false: someone who exported it meant something.
+func resolveBool(attr, envSuffix string, block *bool, raw string, diags *diag.Diagnostics) bool {
+	if block != nil {
+		return *block
+	}
+	if raw == "" {
+		return false
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		diags.AddError(
+			"Invalid boolean",
+			fmt.Sprintf(
+				"The %s environment variable is %q, which isn't a boolean.\n\n"+
+					"Set it to \"true\" or \"false\", or set the `%s` attribute in the provider block, "+
+					"which wins over the environment. The default is false.",
+				EnvVar(envSuffix), raw, attr,
+			),
+		)
+		return false
+	}
+	return v
 }
 
 // apiVersionSegment matches a path segment that looks like an API version.
@@ -577,6 +621,10 @@ type Meta struct {
 
 	// relays lets the kubeconfig ephemeral's Close find its relay.
 	relays relayRegistry
+
+	// DeleteNonemptyProjects is the provider block's delete_nonempty_projects.
+	// See project_holdings.go.
+	DeleteNonemptyProjects bool
 }
 
 // RequireRegion returns the configured region, or an error diagnostic.
@@ -652,15 +700,17 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 	retry.stampWith(client)
 	mismatch.next = retry
 	meta := &Meta{
-		Client:   client,
-		Endpoint: s.Endpoint,
-		Region:   s.Region,
-		Project:  s.Project,
+		Client:                 client,
+		Endpoint:               s.Endpoint,
+		Region:                 s.Region,
+		Project:                s.Project,
+		DeleteNonemptyProjects: s.DeleteNonemptyProjects,
 		Wait: waitConfig{
 			Timeout:                  s.OperationTimeout,
 			Long:                     s.LongOperationTimeout,
 			Interval:                 s.PollInterval,
 			ProvisionalFailureWindow: ProvisionalFailureWindow,
+			LeftoverWindow:           DefaultLeftoverWindow,
 		},
 	}
 	mismatch.lookup = meta.projectRegion

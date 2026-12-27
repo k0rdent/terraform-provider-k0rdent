@@ -59,7 +59,6 @@ const (
 	CellImport   = "import"
 	CellUpdate   = "update"
 	CellReplace  = "replace"
-	CellUpgrade  = "upgrade"
 	CellFinished = "finished"
 	CellSkipped  = "skipped"
 )
@@ -235,15 +234,6 @@ var (
 	kept   = map[string][]fact{}
 	skips  = map[string][]Line{}
 )
-
-func (r *recorder) emit(typ, cell string, paths []string) error {
-	sort.Strings(paths)
-	lines := make([]any, 0, len(paths))
-	for _, p := range paths {
-		lines = append(lines, Line{Test: r.test, Resource: typ, Path: p, Cell: cell})
-	}
-	return appendJSON(r.file, lines)
-}
 
 // appendJSON appends one JSON line for each of values to file.
 func appendJSON(file string, values []any) error {
@@ -514,20 +504,6 @@ func (r *recorder) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanRe
 	sort.Strings(f.Imported)
 	sort.Strings(f.Moved)
 	return failed(resp, err, r.note(ctx, req.TypeName, prior, f, true))
-}
-
-func (r *recorder) UpgradeResourceState(ctx context.Context, req *tfprotov6.UpgradeResourceStateRequest) (*tfprotov6.UpgradeResourceStateResponse, error) {
-	resp, err := r.server.UpgradeResourceState(ctx, req)
-	if s := r.schema(ctx, req.TypeName); err == nil && resp != nil && s != nil && req.Version < s.Version {
-		if st, ok := r.decode(ctx, req.TypeName, resp.UpgradedState); ok {
-			paths := make([]string, 0, len(st))
-			for p := range st {
-				paths = append(paths, p)
-			}
-			return failed(resp, err, r.emit(req.TypeName, CellUpgrade, paths))
-		}
-	}
-	return resp, err
 }
 
 func union(ms ...map[string]string) map[string]bool {

@@ -139,7 +139,7 @@ func TestTheKubeconfigListSendsTheCursorOn(t *testing.T) {
 	}
 }
 
-// offsetList answers a list the way the five migrated operations do. A request
+// offsetList answers a list the way the migrated operations do. A request
 // carrying any offset-style parameter gets the offset contract, one carrying
 // none is served the deprecated cursor, and one mixing the two is a 422. Rows
 // come one per page under a totalCount of two, so a caller that advanced

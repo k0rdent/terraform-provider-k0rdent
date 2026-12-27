@@ -495,7 +495,9 @@ func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l creat
 	if c.key.token != "" && l.token != "" {
 		likely = " It carries this provider's create token from another apply, so a Terraform apply made it. " +
 			"Most often that's an apply stopped before it could save state, such as a killed process or a lost " +
-			"CI runner. Another configuration that uses the same `id` leaves one too."
+			"CI runner. Another configuration that uses the same `id` leaves one too, and so does a " +
+			"project deleted and created again with the same id, since the platform keeps what a " +
+			"deleted project held and lists it under the new one."
 	}
 	detail := fmt.Sprintf("The create for %s %q %s. Reading it back found one this apply cannot "+
 		"show it created, since %s, so it is not taken over.%s\n\n", c.kind, id, why, cannot, likely)

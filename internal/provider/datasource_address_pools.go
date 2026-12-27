@@ -153,9 +153,7 @@ func (d *addressPoolsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			},
 			"display_name_regex": displayNameRegexAttribute("pools"),
 			"state":              stateFilterAttribute("pools", "state", addressPoolStatesFilter, false),
-			// A List because a catalog has to be indexable and a Set is not.
-			// The contract promises no order for any list operation, so the
-			// provider imposes one.
+			// See ADR 0006.
 			"address_pools": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The pools, sorted by `id`. The order survives a reorder " +

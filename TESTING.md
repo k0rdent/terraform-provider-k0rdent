@@ -141,13 +141,7 @@ changes neither.
   the command's environment, or the check fails.
 
 Upgrades aren't on the page and the check doesn't gate them.
-[`make upgrade-test`](#make-upgrade-test) is what gates upgrades. After the
-check, `make testacc` reports upgrade coverage as information: which
-attributes the tests upgrade from an older schema version, and which the
-previous release's walkthrough sets, for the release the last
-`make upgrade-test` recorded, or else the newest one `CHANGELOG.md` dates. It's in the job summary of CI's acceptance job, and in
-`.testing-matrix/upgrade-coverage.md` after a local run. It never fails the
-run. Without that release's tag, it says so in one line.
+[`make upgrade-test`](#make-upgrade-test) is what gates upgrades.
 
 When the check says the page isn't current, regenerate it and commit it:
 
@@ -282,10 +276,6 @@ off.
   `UPGRADE_KEEP=1` keeps each case's working directory and says where.
 - In `make upgrade-test-real`, each command that signs in waits
   `UPGRADE_PACE` seconds first.
-- It records the release it upgraded from in
-  `.testing-matrix/upgrade-release`, unless `PREVIOUS` chose it, and `make
-  testacc`'s upgrade coverage summary reports on that release when it's
-  there.
 
 **Accepting a change**, when it's meant and the upgrade notes say so:
 drift goes in the case's `drift`, by address. A planned change, a
@@ -344,8 +334,8 @@ landscape:
   it. The run refuses to start when the two differ or neither is set.
 
 Either way, the run says at the start which API version it meets and where
-that came from, and `make testacc`'s upgrade coverage summary names it, so an
-upgrade result never reads as proof for another API version.
+that came from, so an upgrade result never reads as proof for another API
+version.
 
 The resource types a landscape's switches leave out are in `notUpgraded`
 for that landscape. A landscape's credential gets ten token mints a minute,
@@ -521,10 +511,20 @@ You need:
 - It installs the API in mock mode, with the source's kind values and a mock
   identity provider. The secrets in those values are throwaway ones the
   source ships, so there's nothing to supply.
-- It seeds a machine type, an address pool, and two cluster types:
-  `seed-ct-local` with three versions for `make live`, and `kind-ct-subnets`
-  with subnets for `full/`. It signs in as the mock identity provider's
-  administrator to do it.
+- It seeds a machine type, an address pool, and three cluster types:
+  `seed-ct-local` with three versions for `make live`, `kind-ct-subnets`
+  with subnets for `full/`, and `kind-ct-two-pools` with a control-plane pool
+  beside its workers and three versions, for the acceptance tests that name a
+  control-plane pool or a second version. It signs in as the mock identity
+  provider's administrator to do it.
+- `REAL_API_SECOND_REGION=1 make real-api-stack` also lists a second region,
+  `local-2`, and seeds a project locked to it, `kind-other`, for the
+  acceptance tests that ask for a project in a region it isn't in. No cluster
+  serves `local-2`, so the gateway answers 404 for it, and `look/` reads every
+  region the stack lists. So `make real-api-check` needs a stack built
+  without it. A run without it takes both out again. The env file names them
+  in `REAL_API_OTHER_REGION` and `REAL_API_OTHER_PROJECT` only when they're
+  there.
 - It issues the two service accounts and writes `.live/real-api-kind.env`,
   mode 600, which git ignores. `REAL_API_ENV_FILE` puts it elsewhere.
 - Run it again to restart the port-forwards after Docker or the machine
@@ -679,6 +679,7 @@ ACC_REAL_CONFIRM=api.example.com ACC_REAL_CLUSTER_TYPE=<cluster type id> \
 | `ACC_REAL_ORGANIZATION` | The project's organization. Optional: the tests that name it skip without it |
 | `ACC_REAL_ADDRESS_POOL` | An address pool in the region, for subnets. Optional, as above |
 | `ACC_REAL_GAPS` | What the landscape can't do, from `no-file-store`, `no-hosts` and `subnet-cidr`, as `REAL_API_WALKTHROUGH_GAPS` names them. The tests that need it skip |
+| `ACC_REAL_OTHER_REGION`, `ACC_REAL_OTHER_PROJECT` | A second region the landscape lists and a project locked to it, as `REAL_API_OTHER_REGION` and `REAL_API_OTHER_PROJECT` name them on a kind stack built with `REAL_API_SECOND_REGION=1`. Optional: the region mismatch tests read them |
 | `ACC_REAL_KEEP_LOG` | Set, it keeps the run's TRACE log and prints where |
 
 - A test that needs the fake skips and says why: one that sends a marker

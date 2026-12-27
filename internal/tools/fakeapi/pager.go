@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"math"
 	"net/http"
 	"net/url"
@@ -49,25 +50,26 @@ var (
 	clusterTypeList = pager{key: "clusterTypes", offset: offsetRule{offsetContract, refuseBare},
 		cursor: &cursorRule{page: 2, cap: 2, size: sizeLenient, firstPageOnly: true, badToken: tokenNeverIssued}}
 
-	// Cursor, not offset: the shared parameters are marked deprecated in favour
-	// of `offset`/`limit`, but neither of these operations documents those
-	// yet, and the deprecation note says to consult the operation rather than
-	// assume. A fake that answered to `offset` would invent a migration that
-	// hasn't happened. Three classes against a page of two, for the reason
-	// the address-pool catalog has more than a page.
+	// Cursor only: both operations document `offset`/`limit` beside the
+	// deprecated cursor, but the provider pages them by cursor, so the fake
+	// serves the style the provider sends. Three classes against a page of
+	// two, for the reason the address-pool catalog has more than a page.
 	shareTypeList = pager{key: "shareTypes", cursor: &storageCursor}
 	// The stores a project holds page on the same terms, and for the same
 	// reason: a default page big enough to hold every store a test creates
 	// would never issue a cursor.
 	fileStoreList = pager{key: "fileStores", cursor: &storageCursor}
 
-	// One per page. `pageSize` is capped at 200 and a larger one is a 422, not
-	// a clamp, and the operation documents no offset.
+	// One per page on the cursor. `pageSize` and `limit` are both capped at
+	// 200, the size of the infrastructure batch each page is read in, and a
+	// larger one is a 422, not a clamp. The offset style is the contract's,
+	// with that cap. Its 5000-row bound on `inStates`, and the 503 and 504 an
+	// infrastructure read can end in, aren't modelled.
 	instanceList = pager{key: "instances",
-		offset: offsetRule{offsetRefused, func(w http.ResponseWriter) {
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-				"listInstances does not document offset paging")
+		offset: offsetRule{offsetContract, func(w http.ResponseWriter) {
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "validation")
 		}},
+		maxLimit: 200,
 		cursor: &cursorRule{page: 1, cap: 1, size: sizeChecked, maxSize: 200,
 			badSize: func(w http.ResponseWriter, _ string) {
 				apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
@@ -160,6 +162,9 @@ type pager struct {
 	// count names a count of every row, always beside the page, or "" for
 	// none.
 	count string
+	// maxLimit is the largest `limit` offsetContract admits, or 0 for the
+	// contract's general offsetMaxLimit.
+	maxLimit int
 }
 
 type offsetStyle int
@@ -170,8 +175,6 @@ const (
 	// offsetContract is the offset contract on the lists that document
 	// `offset` and `limit` beside the deprecated cursor. See offsetPage.
 	offsetContract
-	// offsetRefused answers `offset` or `limit` with refuse.
-	offsetRefused
 	// offsetOneRow is `offset` alone, one row a page, with a 400 for one that
 	// isn't a non-negative integer, and the count, `offset` and `limit` always
 	// present. A non-nil refuse answers a request that mixes in a cursor
@@ -233,11 +236,6 @@ func (p pager) serve(w http.ResponseWriter, r *http.Request, rows []any) {
 	case offsetContract:
 		if asksForOffset(q) {
 			p.offsetPage(w, q, rows)
-			return
-		}
-	case offsetRefused:
-		if q.Has("offset") || q.Has("limit") {
-			p.offset.refuse(w)
 			return
 		}
 	case offsetOneRow:
@@ -379,7 +377,7 @@ func (p pager) offsetPage(w http.ResponseWriter, q url.Values, rows []any) {
 		p.offset.refuse(w)
 		return
 	}
-	offset, limit, includeTotal, ok := offsetParams(q)
+	offset, limit, includeTotal, ok := offsetParams(q, cmp.Or(p.maxLimit, offsetMaxLimit))
 	if !ok {
 		p.offset.refuse(w)
 		return
@@ -399,7 +397,7 @@ func asksForOffset(q url.Values) bool {
 
 // offsetParams reads the three offset parameters strictly. An offset past the
 // end isn't an error: it's an empty page beside the real total.
-func offsetParams(q url.Values) (offset, limit int, includeTotal, ok bool) {
+func offsetParams(q url.Values, maxLimit int) (offset, limit int, includeTotal, ok bool) {
 	if raw := q.Get("offset"); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 0 || n > math.MaxInt32 {
@@ -410,7 +408,7 @@ func offsetParams(q url.Values) (offset, limit int, includeTotal, ok bool) {
 	limit = offsetDefaultLimit
 	if raw := q.Get("limit"); raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > offsetMaxLimit {
+		if err != nil || n < 1 || n > maxLimit {
 			return 0, 0, false, false
 		}
 		limit = n

@@ -317,8 +317,7 @@ func (d *webhookSubscriptionsDataSource) Read(ctx context.Context, req datasourc
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// The contract gives the list no order, and a list that came back in a
-	// new one would show as a change on every refresh.
+	// See ADR 0006.
 	slices.SortFunc(rows, func(a, b k0rdent.WebhookSubscription) int { return strings.Compare(a.Id.String(), b.Id.String()) })
 
 	views := []webhookSubscriptionView{}

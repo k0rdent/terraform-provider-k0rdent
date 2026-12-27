@@ -57,7 +57,6 @@ func (m *Meta) regions(ctx context.Context) ([]k0rdent.Region, error) {
 	return rows, err
 }
 
-// projectRegionIDs is every region in rows that can hold a project, sorted.
 func projectRegionIDs(rows []k0rdent.Region) []string {
 	var out []string
 	for _, r := range rows {

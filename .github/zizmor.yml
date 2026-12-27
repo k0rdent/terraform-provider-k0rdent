@@ -1,0 +1,17 @@
+# zizmor's settings. `make zizmor` runs it over .github/workflows.
+rules:
+  # zizmor reads ci.yml as a release workflow because it runs on push to
+  # main and release-v*. It isn't one. It publishes nothing, and its only
+  # token is the read-only GITHUB_TOKEN. The cache it restores can't come
+  # from a pull request: GitHub scopes a pull request's cache to its merge
+  # ref, which main and release-v* runs can't read. The jobs that do publish,
+  # in release-dispatch.yml and release-signing-check.yml, set cache: false,
+  # and TestWorkflowActionsRefuse fails when they don't.
+  cache-poisoning:
+    ignore:
+      - ci.yml
+  # Every action is pinned to a full commit, GitHub's own included.
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin

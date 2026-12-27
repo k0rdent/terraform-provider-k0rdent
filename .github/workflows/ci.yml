@@ -76,6 +76,14 @@ jobs:
         run: make shellcheck
       - name: lint the workflows
         run: make actionlint
+      - name: the zizmor gate can still fail
+        run: make zizmor-test
+      # The token turns on zizmor's online audits, such as a pin to a commit
+      # that isn't in the action's repository.
+      - name: audit the workflows for security problems
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make zizmor
       - name: work out what this event added
         id: range
         env:
@@ -94,7 +102,8 @@ jobs:
       - name: every commit is signed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./scripts/verify-signatures.sh "${{ steps.range.outputs.range }}"
+          RANGE: ${{ steps.range.outputs.range }}
+        run: ./scripts/verify-signatures.sh "$RANGE"
 
   # The deny-list in .github/public-text/: ticket keys, internal links and
   # hosts, people, home paths, deal names and AI trailers. GitHub's secret
@@ -205,6 +214,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          # The comment ratchet finds renames from the merge base with origin/main.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
@@ -216,6 +227,13 @@ jobs:
         run: make cross-build
       - name: gofmt
         run: make fmt-check
+      - name: comment lines stay at or below their ceilings
+        run: |
+          make comment-ratchet
+          if ! git diff --exit-code -- ci/comment-lines.tsv; then
+            echo "ci/comment-lines.tsv is out of date: a listed file's count dropped, or it was renamed or deleted. Run 'make comment-ratchet' and commit the baseline."
+            exit 1
+          fi
       - name: go vet
         run: make vet
       - name: the generated API client matches its spec
@@ -239,9 +257,8 @@ jobs:
   # The acceptance suite under the two Terraform releases HashiCorp still
   # fixes: the newest patch of the newest minor and of the minor before it.
   # TESTING.md says when and how to move them. Each run is the same command
-  # as a local one: it records what each test did, checks
-  # docs/testing-matrix.md against it, then writes upgrade coverage to the
-  # job summary, as information.
+  # as a local one: it records what each test did and checks
+  # docs/testing-matrix.md against it.
   testacc:
     name: acceptance under Terraform ${{ matrix.terraform }}
     runs-on: ubuntu-latest
@@ -254,10 +271,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          # The upgrade coverage summary reads the previous release's
-          # walkthrough and state schemas from its tag. It's information:
-          # without them it says so and passes.
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:

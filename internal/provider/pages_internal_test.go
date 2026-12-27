@@ -217,3 +217,102 @@ func TestASmallOffsetPageStillReadsALongList(t *testing.T) {
 		t.Errorf("read %d rows, want %d", len(got), total)
 	}
 }
+
+// shiftingList serves rows by position, as the offset contract does, and
+// applies change once, after the first page of the first walk is served.
+type shiftingList struct {
+	rows    []string
+	change  func([]string) []string
+	offsets []int32
+}
+
+func (l *shiftingList) page(offset, limit int32) (page[string], error) {
+	l.offsets = append(l.offsets, offset)
+	start := min(int(offset), len(l.rows))
+	got := slices.Clone(l.rows[start:min(start+int(limit), len(l.rows))])
+	total := int64(len(l.rows))
+	if l.change != nil {
+		l.rows, l.change = l.change(l.rows), nil
+	}
+	return page[string]{items: got, total: &total}, nil
+}
+
+func withOffsetLimit(t *testing.T, limit int) {
+	t.Helper()
+	was := OffsetPageLimit
+	OffsetPageLimit = limit
+	t.Cleanup(func() { OffsetPageLimit = was })
+}
+
+func identity(s string) string { return s }
+
+// A row deleted from a page already read pulls an unread one back onto it, so
+// the first walk skips c and keeps the deleted b, and its count still matches.
+// The count moved between pages, so the list is read again from 0, and the
+// re-read has c and not b.
+func TestOffsetListingRereadsARowSkippedByADelete(t *testing.T) {
+	withOffsetLimit(t, 2)
+	l := &shiftingList{rows: []string{"a", "b", "c", "d", "e"},
+		change: func(rows []string) []string { return slices.Delete(rows, 1, 2) }}
+	var diags diag.Diagnostics
+	got, ok := listByOffset(&diags, "networks", identity, l.page)
+	if !ok || diags.HasError() {
+		t.Fatal(diags)
+	}
+	if diags.WarningsCount() != 0 {
+		t.Errorf("warned %v, want the re-read to settle", diags.Warnings())
+	}
+	if want := []string{"a", "c", "d", "e"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if want := []int32{0, 2, 0, 2}; !slices.Equal(l.offsets, want) {
+		t.Errorf("offsets %v, want one walk then one re-read: %v", l.offsets, want)
+	}
+}
+
+// A row created ahead of the read pushes one already read onto the next page.
+// Dropping the copy leaves the walk a row short of the count, so it's read again.
+func TestOffsetListingRereadsARowSkippedByACreate(t *testing.T) {
+	withOffsetLimit(t, 2)
+	l := &shiftingList{rows: []string{"b", "c", "d"},
+		change: func(rows []string) []string { return append([]string{"a"}, rows...) }}
+	var diags diag.Diagnostics
+	got, ok := listByOffset(&diags, "security groups", identity, l.page)
+	if !ok || diags.WarningsCount() != 0 {
+		t.Fatal(diags)
+	}
+	if want := []string{"a", "b", "c", "d"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// A list that changes on every walk comes back as last read, with a warning
+// rather than an error, after the bounded number of re-reads.
+func TestOffsetListingThatNeverSettlesWarns(t *testing.T) {
+	withOffsetLimit(t, 2)
+	l := &shiftingList{rows: []string{"a", "b", "c"}}
+	var walks int
+	fetch := func(offset, limit int32) (page[string], error) {
+		if offset == 0 {
+			walks++
+			l.rows = append(l.rows, "n"+strconv.Itoa(walks))
+			l.change = func(rows []string) []string { return slices.Delete(rows, 0, 1) }
+		}
+		return l.page(offset, limit)
+	}
+	var diags diag.Diagnostics
+	got, ok := listByOffset(&diags, "VPCs", identity, fetch)
+	if !ok || diags.HasError() {
+		t.Fatal(diags)
+	}
+	if walks != 1+offsetRereads {
+		t.Errorf("%d walks, want %d", walks, 1+offsetRereads)
+	}
+	w := diags.Warnings()
+	if len(w) != 1 || w[0].Summary() != "The list of VPCs changed while it was read" {
+		t.Errorf("warnings %v, want the one saying the list changed", w)
+	}
+	if len(got) == 0 {
+		t.Error("the last read was dropped, want it returned")
+	}
+}

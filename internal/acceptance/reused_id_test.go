@@ -27,11 +27,10 @@ import (
 //     plans a create, and warns that another cluster has the name rather
 //     than refusing. Nothing is sent
 //  4. destroy: `terraform destroy`, whose refresh plan is that same plan,
-//     finishes, sends nothing and leaves state empty
-//  4. apply: `terraform apply` plans again in a new provider process, which
-//     refuses and sends nothing, and saves state without the cluster. The
-//     next `terraform destroy` is refused too, and
-//     `terraform destroy -refresh=false` finishes
+//     finishes, sends nothing and leaves state empty. Or apply: `terraform
+//     apply` plans again in a new provider process, which refuses and sends
+//     nothing, and saves state without the cluster. The next `terraform
+//     destroy` is refused too, and `terraform destroy -refresh=false` finishes
 //  5. the other tool's cluster is still there
 func TestAccADestroyLeavesAClusterMadeUnderAReusedID(t *testing.T) { //nolint:paralleltest // it counts every create the fake serves
 	fakeOnly(t, countsServed)

@@ -277,6 +277,10 @@ const (
 	deleteAccepted
 )
 
+// errDeleteRefused is what a send answers when a check before it refused the
+// DELETE. The check has already said why, so startDelete adds nothing.
+var errDeleteRefused = errors.New("the delete was refused before it was sent")
+
 // startDelete sends a delete and says what the destroy should do next.
 //
 // A 409 is read before it's reported. The retry layer resends a DELETE that met
@@ -324,6 +328,8 @@ func (k stateKind[T]) startDelete(ctx context.Context, cfg waitConfig, what apiC
 	for {
 		resp, raw, err := send(ctx)
 		switch {
+		case errors.Is(err, errDeleteRefused):
+			return deleteFailed
 		case err != nil && ctx.Err() != nil && !carriesAnswer(err):
 			k.reportStoppedBeforeWait(ctx, cfg, started, diags)
 			return deleteFailed

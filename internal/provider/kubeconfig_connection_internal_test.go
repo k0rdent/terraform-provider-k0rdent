@@ -113,7 +113,6 @@ users:
 	}
 }
 
-// With no current-context, a file with one context has only one answer.
 func TestASingleContextIsTakenWithoutACurrentContext(t *testing.T) {
 	t.Parallel()
 	got, warnings := parseKubeconfigConnection(`clusters:

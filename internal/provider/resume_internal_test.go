@@ -141,7 +141,6 @@ func (p *slowPlatform) serve() *httptest.Server {
 	return server
 }
 
-// sent counts the requests whose method and path match.
 func (p *slowPlatform) sent(method, suffix string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -270,7 +269,6 @@ func proposedValue(t *testing.T, config, prior tftypes.Value) tftypes.Value {
 	return tftypes.NewValue(config.Type(), out)
 }
 
-// protoPlan is one plan's answer.
 type protoPlan struct {
 	state   tftypes.Value
 	private []byte
@@ -288,7 +286,6 @@ func (r *protocolRun) plan(prior tftypes.Value, private []byte) protoPlan {
 	return p
 }
 
-// tryPlan is plan, returning its errors rather than failing on them.
 func (r *protocolRun) tryPlan(prior tftypes.Value, private []byte) (protoPlan, []string) {
 	r.t.Helper()
 	resp, err := r.ps.PlanResourceChange(context.Background(), &tfprotov6.PlanResourceChangeRequest{
@@ -320,7 +317,6 @@ func (r *protocolRun) replanTainted() (protoPlan, []string) {
 	return r.tryPlan(tftypes.NewValue(r.obj, nil), nil)
 }
 
-// validate is ValidateResourceConfig on the configuration.
 func (r *protocolRun) validate() []string {
 	r.t.Helper()
 	resp, err := r.ps.ValidateResourceConfig(context.Background(), &tfprotov6.ValidateResourceConfigRequest{
@@ -332,7 +328,6 @@ func (r *protocolRun) validate() []string {
 	return diagnosticErrors(resp.Diagnostics)
 }
 
-// applied is one apply's answer.
 type applied struct {
 	state   tftypes.Value
 	private []byte

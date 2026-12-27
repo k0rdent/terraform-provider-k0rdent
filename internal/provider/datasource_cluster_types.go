@@ -86,8 +86,7 @@ func (d *clusterTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 					"only answer an empty list."
 				return a
 			}(),
-			// A List because a catalog has to be indexable and a Set is not:
-			// a set of objects is ordered by a hash of its content.
+			// See ADR 0006.
 			"cluster_types": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The catalog. Sorted by `id`, then `self_link`. The order holds " +
@@ -201,8 +200,7 @@ func (d *clusterTypesDataSource) Read(ctx context.Context, req datasource.ReadRe
 		data.ClusterTypes = append(data.ClusterTypes, entry)
 	}
 
-	// The platform promises no order, so sort on identity: an index into the
-	// list has to mean the same entry on the next read.
+	// See ADR 0006.
 	sort.SliceStable(data.ClusterTypes, func(i, j int) bool {
 		a, b := data.ClusterTypes[i], data.ClusterTypes[j]
 		if a.ID.ValueString() != b.ID.ValueString() {
@@ -297,8 +295,7 @@ func (d *clusterTypeDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 					"Kubernetes-flavoured. There is no catalogue of supported versions, this is " +
 					"the version this type gives you.",
 			},
-			// A List, not a Set: a set of objects is ordered by a hash of its
-			// content, which gives no usable position.
+			// See ADR 0006.
 			"node_pools": schema.ListNestedAttribute{
 				Computed:            true,
 				MarkdownDescription: "Node pools defined at the version read. Sorted by `id`.",

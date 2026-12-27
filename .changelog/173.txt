@@ -1,0 +1,19 @@
+```release-note:bug
+resource/k0rdent_network: Fix setting `infiniband.pkey` on a network the platform reports no PKey for applying in place with a warning, and leaving the network without it. It now replaces the network, as any other `infiniband` change does
+```
+
+```release-note:note
+resource/k0rdent_network: The `evpn.vlan_id_resolved` and `infiniband.pkey_allocated` descriptions say what the API reports: `"auto"` for `vlan_id = "auto"`, since it reports the id as configured, and no PKey when `pkey` isn't set
+```
+
+```release-note:note
+data-source/k0rdent_network: The `vlan_id` and `pkey` descriptions say what the API reports: `"auto"` for a network created with `vlan_id = "auto"`, and no PKey for one created without
+```
+
+```release-note:breaking-change
+resource/k0rdent_project: A destroy of a project that still holds clusters, instance groups, networks, security groups or file stores now fails, naming each one, and sends no delete. It also fails when one of those lists can't be read. The platform's own objects never stop it: a VPC, its default security group and a cluster's own network go with their cluster or instance group. One whose owner is gone is given up to 3 minutes to go, as the platform may still be removing it, and is named in a warning if it's still there, since the tenant API can't delete it. Set the provider's `delete_nonempty_projects = true`, or `K0RDENT_DELETE_NONEMPTY_PROJECTS=true`, to delete the project anyway, as v0.1.0 did, with a warning naming what's left
+```
+
+```release-note:enhancement
+provider: Add `delete_nonempty_projects`, which lets a destroy delete a project that still holds objects. The API keeps a deleted project's objects under its id, a project made again with that id gets them back, and their quota isn't freed
+```

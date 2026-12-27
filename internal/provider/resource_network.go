@@ -229,7 +229,7 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 						Optional: true,
 						Computed: true,
 						MarkdownDescription: "VLAN id as a string, e.g. `\"100\"`, or `\"auto\"` to let " +
-							"the platform allocate one. See `vlan_id_resolved` for what it chose.",
+							"the platform allocate one. The API doesn't report the id it allocates.",
 						PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), autoKeepsAllocated{"Keeps the allocated VLAN id in state when configuration asks for \"auto\"."}},
 						Validators: []validator.String{stringvalidator.RegexMatches(vlanIDPattern,
 							"must be \"auto\" or a VLAN number from 1 to 9999 with no leading zero")},
@@ -238,8 +238,8 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					// network has settled, and so is pkey_allocated.
 					"vlan_id_resolved": schema.StringAttribute{
 						Computed: true,
-						MarkdownDescription: "The VLAN id the platform actually assigned. Equal to " +
-							"`vlan_id` unless that was `\"auto\"`.",
+						MarkdownDescription: "The VLAN id the platform reports. It reads `\"auto\"` when " +
+							"`vlan_id` is `\"auto\"`, because the API reports the id as configured.",
 						PlanModifiers: []planmodifier.String{keepUnlessChanged().onceSettled(networkStates.settle)},
 					},
 				},
@@ -271,19 +271,19 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"pkey": schema.StringAttribute{
 						Optional: true,
 						Computed: true,
-						MarkdownDescription: "Partition key in hex, e.g. `0x1234`. Omitted, the platform may " +
-							"allocate one. The `nico` backend ignores it and uses the partition name. " +
-							"See `pkey_allocated`. An import cannot recover the requested value, so the " +
-							"first apply after one records the configured value without replacing the " +
-							"network.",
+						MarkdownDescription: "Partition key in hex, e.g. `0x1234`. The `nico` backend ignores it " +
+							"and uses the partition name. See `pkey_allocated`. An import cannot recover the " +
+							"requested value, so when the platform reports a PKey, the first apply after one " +
+							"records the configured value without replacing the network.",
 						PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 						Validators: []validator.String{stringvalidator.RegexMatches(pkeyPattern,
 							"must be 0x and hex digits, such as 0x1234")},
 					},
 					"pkey_allocated": schema.StringAttribute{
-						Computed:            true,
-						MarkdownDescription: "The PKey the platform reports, whether it was asked for or allocated.",
-						PlanModifiers:       []planmodifier.String{keepUnlessChanged().onceSettled(networkStates.settle)},
+						Computed: true,
+						MarkdownDescription: "The PKey the platform reports. Null when `pkey` isn't set, " +
+							"because the API doesn't report a PKey it allocates.",
+						PlanModifiers: []planmodifier.String{keepUnlessChanged().onceSettled(networkStates.settle)},
 					},
 					// Optional+Computed with no default: unset, the request
 					// leaves it out and the fabric applies its own.
@@ -469,9 +469,11 @@ func evpnRequiresReplace(ctx context.Context, req planmodifier.ObjectRequest, re
 }
 
 // infinibandRequiresReplace replaces the network when the block changes, except
-// for a `pkey` state does not know. An import records none, because NICo ignores
-// a requested PKey and the response cannot say what was asked for, so the first
-// apply takes it from configuration. After that a change replaces as usual.
+// for a `pkey` state does not know while the platform reports one. An import
+// records none, because NICo ignores a requested PKey and the response cannot
+// say what was asked for, so the first apply takes it from configuration. A
+// network the platform reports no PKey for has none, so a configured one is a
+// change. After that a change replaces as usual.
 func infinibandRequiresReplace(ctx context.Context, req planmodifier.ObjectRequest, resp *objectplanmodifier.RequiresReplaceIfFuncResponse) {
 	if fabricChanged(req) {
 		resp.RequiresReplace = true
@@ -483,7 +485,8 @@ func infinibandRequiresReplace(ctx context.Context, req planmodifier.ObjectReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if state.Pkey.IsNull() && !plan.Pkey.IsNull() && !plan.Pkey.IsUnknown() {
+	if state.Pkey.IsNull() && !state.PkeyAllocated.IsNull() && !state.PkeyAllocated.IsUnknown() &&
+		!plan.Pkey.IsNull() && !plan.Pkey.IsUnknown() {
 		if !plan.Pkey.Equal(state.PkeyAllocated) {
 			resp.Diagnostics.AddAttributeWarning(req.Path.AtName("pkey"),
 				"Recording the configured `pkey` without replacing the network",
@@ -806,7 +809,6 @@ func (r *networkResource) waitForSettled(ctx context.Context, target clusterTarg
 	return networkStates.awaitSettled(ctx, r.meta.Wait, what, r.reader(target, id))
 }
 
-// reader reads the network for a wait, as the part every branch shares.
 func (r *networkResource) reader(target clusterTarget, id string) stateRead[networkView] {
 	return func(ctx context.Context) (*networkView, *http.Response, []byte, error) {
 		got, err := r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id)
@@ -824,7 +826,6 @@ func (r *networkResource) reader(target clusterTarget, id string) stateRead[netw
 	}
 }
 
-// networkStates is what a network's waits make of each state it reports.
 var networkStates = stateKind[networkView]{
 	name:     "network",
 	resource: networkResourceSuffix,
@@ -1040,7 +1041,6 @@ func networkCreateRequest(ctx context.Context, plan networkModel, key createKey)
 	return body, diags
 }
 
-// networkStateFrom maps a Network onto the Terraform model.
 func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel, defaults defaultTags) (networkModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 

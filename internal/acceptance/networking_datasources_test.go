@@ -46,9 +46,8 @@ data %q "read" {
 				resource.TestCheckResourceAttr(networkDataAddr, "type", "evpn"),
 				resource.TestCheckResourceAttr(networkDataAddr, "tags.team", "ml"),
 				resource.TestCheckResourceAttr(networkDataAddr, "mtu", "9000"),
-				// What the platform answers for "auto": the allocated value
-				// on the fake, the echo on a real API.
-				resource.TestCheckResourceAttr(networkDataAddr, "vlan_id", resolvedVLAN()),
+				// The API answers "auto" as configured, not an allocated id.
+				resource.TestCheckResourceAttr(networkDataAddr, "vlan_id", "auto"),
 				resource.TestCheckNoResourceAttr(networkDataAddr, "cluster_id"),
 				resource.TestCheckResourceAttr(subnetDataAddr, "state", "active"),
 				resource.TestCheckResourceAttrPair(subnetDataAddr, "cidr", subnetAddr, "cidr"),

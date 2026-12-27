@@ -168,7 +168,7 @@ func schemaFindings(s *tfjson.ProviderSchemas, name string) []string {
 	var found []string
 	for _, p := range s.Schemas {
 		attrs := p.ConfigSchema.Block.Attributes
-		if got := slices.Sorted(maps.Keys(attrs)); !slices.Equal(got, []string{"default_tags", "endpoint", "operation_timeout", "poll_interval", "project", "region"}) {
+		if got := slices.Sorted(maps.Keys(attrs)); !slices.Equal(got, []string{"default_tags", "delete_nonempty_projects", "endpoint", "operation_timeout", "poll_interval", "project", "region"}) {
 			found = append(found, fmt.Sprintf("the provider's attributes are %v", got))
 		}
 		for n, a := range attrs {
@@ -211,7 +211,7 @@ func TestSchemaFindings(t *testing.T) {
 	attr := func(a tfjson.SchemaAttribute) *tfjson.SchemaAttribute { return &a }
 	good := func() *tfjson.ProviderSchemas {
 		attrs := map[string]*tfjson.SchemaAttribute{}
-		for _, n := range []string{"default_tags", "endpoint", "operation_timeout", "poll_interval", "project", "region"} {
+		for _, n := range []string{"default_tags", "delete_nonempty_projects", "endpoint", "operation_timeout", "poll_interval", "project", "region"} {
 			attrs[n] = attr(tfjson.SchemaAttribute{Optional: true, Description: "d"})
 		}
 		block := func(a map[string]*tfjson.SchemaAttribute) *tfjson.Schema {
