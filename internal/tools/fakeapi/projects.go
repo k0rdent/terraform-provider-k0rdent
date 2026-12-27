@@ -61,19 +61,19 @@ var projectSeeds = []fakeProject{
 	// Seeded, because `examples/demo` and the acceptance suite name this
 	// project and neither creates it.
 	{
-		id: "demo", org: "org-demo", region: projectRegion, displayName: "Demo", status: "active",
+		id: "demo", org: demoOrg, region: projectRegion, displayName: "Demo", status: "active",
 		createdAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 	},
 	// A second project, seeded for the same reason. A create needs its
 	// project to exist, as it does on a real landscape.
 	{
-		id: "example", org: "org-demo", region: projectRegion, displayName: "Example", status: "active",
+		id: "example", org: demoOrg, region: projectRegion, displayName: "Example", status: "active",
 		createdAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 	},
 	// A project made before regions were required, which reads back with no
 	// region and isn't checked against the URL's.
 	{
-		id: legacyProject, org: "org-demo", displayName: "Before regions", status: "active",
+		id: legacyProject, org: demoOrg, displayName: "Before regions", status: "active",
 		createdAt: time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC),
 	},
 }
@@ -113,7 +113,7 @@ var projectIDPattern = regexp.MustCompile(`^[a-z]([-a-z0-9]*[a-z0-9])?$`)
 // `org-empty` holds no project, which is the case the projects data source
 // cannot report and the organizations data source exists for.
 func seededOrganizations() map[string]bool {
-	return map[string]bool{"org-demo": true, "org-empty": true}
+	return map[string]bool{demoOrg: true, "org-empty": true}
 }
 
 // ASSUMPTION: the list includes every organization to whoever holds the
@@ -144,10 +144,13 @@ func organizationBody(id string) map[string]any {
 	}
 }
 
+// demoOrg is the organization the fake's projects are in.
+const demoOrg = "org-demo"
+
 // organizationDescriptions: one organization with a description and one
 // answering "", as the real API does for an organization without one, so the
 // provider reads both.
-var organizationDescriptions = map[string]string{"org-demo": "The organization the fake's projects are in"}
+var organizationDescriptions = map[string]string{demoOrg: "The organization the fake's projects are in"}
 
 // projectSummaryPreview is how many projects a get previews, newest first
 // (model.go:314, ProjectSummaryPreviewLimit).

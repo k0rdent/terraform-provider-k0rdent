@@ -240,25 +240,7 @@ func TestLiveKeepsTheTypeAndVersion(t *testing.T) {
 		if code == 0 {
 			t.Fatalf("a run whose apply failed passed:\n%s", out)
 		}
-		results := []byte(readText(filepath.Join(repo, ".live/results.txt")))
-		if !strings.Contains(string(results), "SKIP  destroy") || !strings.Contains(string(results), "LIVE_KEEP=1") {
-			t.Errorf("broken %t: the kept destroy isn't recorded as skipped:\n%s", broken, results)
-		}
-		if !strings.Contains(out, "Results: ") {
-			t.Errorf("broken %t: the cleanup stopped before the results:\n%s", broken, out)
-		}
-		if broken {
-			if !strings.Contains(out, "could not be written") {
-				t.Errorf("an unwritable kept.tfvars gave no warning:\n%s", out)
-			}
-			continue
-		}
-		kept := []byte(readText(filepath.Join(repo, ".live/kept.tfvars")))
-		for _, want := range []string{`cluster_type_id = "ct-picked"`, `cluster_type_version = "ver-oldest"`, `cluster_name = "tf-live-kept-test"`} {
-			if !strings.Contains(string(kept), want+"\n") {
-				t.Errorf("kept.tfvars has no %s:\n%s", want, kept)
-			}
-		}
+		checkKeptLiveVariables(t, repo, out, broken)
 	}
 }
 
@@ -341,24 +323,7 @@ func TestCredentialsStayOnHTTPSAndOffTheCommandLine(t *testing.T) {
 		fmt.Fprint(w, `{"regions":[],"organizations":[],"projects":[],"clusterTypes":[]}`)
 	}))
 	defer api.Close()
-	for _, bad := range []string{"http://example.invalid", "http://localhost.example.invalid", "http://127.0.0.1.example.invalid",
-		"http://LOCALHOST:1", "http://[::1%25lo0]:1", "http://127.0.0.1@example.invalid:1", "http://10.0.0.1:1"} {
-		clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), bad, provider.EnvVar("REGION"), "local", provider.EnvVar("PROJECT"), "p1",
-			provider.EnvVar("API_KEY"), key, "LIVE_MINT_PACE", "0", "LIVE_CONFIRM", host(bad))
-		for _, cmd := range [][]string{{"live", "preflight"}, {"storage", "run"}} {
-			code, out := runMain(t, repo, cmd...)
-			refuses(t, strings.Join(cmd, " ")+" against "+bad, code, out, "Use https")
-			if strings.Contains(out, "built terraform-provider") {
-				t.Errorf("%s built the provider for %s", cmd, bad)
-			}
-		}
-	}
-	for _, ok := range []string{"http://127.0.0.1:1", "http://localhost:1", "http://[::1]:1", "https://example.invalid"} {
-		clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), ok, provider.EnvVar("REGION"), "local", provider.EnvVar("PROJECT"), "p1", provider.EnvVar("API_KEY"), key)
-		if _, out := runMain(t, repo, "storage", "run"); !strings.Contains(out, "Confirm the deployment") {
-			t.Errorf("storage run refused %s before its LIVE_CONFIRM gate:\n%s", ok, out)
-		}
-	}
+	checkCredentialEndpoints(t, repo, tf, key)
 	clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), api.URL, provider.EnvVar("REGION"), "local", provider.EnvVar("PROJECT"), "p1",
 		provider.EnvVar("CLIENT_ID"), "dummy-id", provider.EnvVar("CLIENT_SECRET"), secret, "LIVE_MINT_PACE", "0")
 	if code, out := runMain(t, repo, "live", "preflight"); code != 0 || minted == 0 {
@@ -368,26 +333,7 @@ func TestCredentialsStayOnHTTPSAndOffTheCommandLine(t *testing.T) {
 		t.Errorf("a credential reached a command line:\n%s", argv)
 	}
 
-	// The picker reads the versions from A, which redirects to B. B must
-	// see nothing.
-	var reachedB bool
-	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { reachedB = true }))
-	defer b.Close()
-	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"access_token":"t","token_type":"Bearer","expires_in":900}`)
-			return
-		}
-		http.Redirect(w, r, b.URL+r.URL.Path, http.StatusFound)
-	}))
-	defer a.Close()
-	clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), a.URL, provider.EnvVar("REGION"), "local", provider.EnvVar("PROJECT"), "p1",
-		provider.EnvVar("API_KEY"), key, "LIVE_MINT_PACE", "0", "LIVE_CONFIRM", host(a.URL))
-	code, out := runMain(t, repo, "live", "run")
-	if code == 0 || reachedB || !strings.Contains(out, "could not read the cluster type's versions") || !strings.Contains(out, "refusing to follow") {
-		t.Errorf("the upgrade picker followed a redirect, or didn't say it refused one (B reached: %t):\n%s", reachedB, out)
-	}
+	checkCredentialRedirect(t, repo, tf, key)
 }
 
 // A landscape with hardware's API version is read from the API's images, or
@@ -453,5 +399,74 @@ exit 0`)
 	argv := strings.Fields(readText(filepath.Join(calls, "argv")))
 	if n := len(argv); n < 3 || argv[n-1] != "destroy" || argv[n-2] != "import" || argv[n-3] != "import" {
 		t.Errorf("the cleanup ran %q, want the failed import, an import back, then the destroy", argv)
+	}
+}
+
+func checkKeptLiveVariables(t *testing.T, repo, out string, broken bool) {
+	t.Helper()
+	results := []byte(readText(filepath.Join(repo, ".live/results.txt")))
+	if !strings.Contains(string(results), "SKIP  destroy") || !strings.Contains(string(results), "LIVE_KEEP=1") {
+		t.Errorf("broken %t: the kept destroy isn't recorded as skipped:\n%s", broken, results)
+	}
+	if !strings.Contains(out, "Results: ") {
+		t.Errorf("broken %t: the cleanup stopped before the results:\n%s", broken, out)
+	}
+	if broken {
+		if !strings.Contains(out, "could not be written") {
+			t.Errorf("an unwritable kept.tfvars gave no warning:\n%s", out)
+		}
+		return
+	}
+	kept := []byte(readText(filepath.Join(repo, ".live/kept.tfvars")))
+	for _, want := range []string{`cluster_type_id = "ct-picked"`, `cluster_type_version = "ver-oldest"`, `cluster_name = "tf-live-kept-test"`} {
+		if !strings.Contains(string(kept), want+"\n") {
+			t.Errorf("kept.tfvars has no %s:\n%s", want, kept)
+		}
+	}
+}
+
+func checkCredentialEndpoints(t *testing.T, repo, tf, key string) {
+	t.Helper()
+	for _, bad := range []string{"http://example.invalid", "http://localhost.example.invalid", "http://127.0.0.1.example.invalid",
+		"http://LOCALHOST:1", "http://[::1%25lo0]:1", "http://127.0.0.1@example.invalid:1", "http://10.0.0.1:1"} {
+		clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), bad, provider.EnvVar("REGION"), "local", provider.EnvVar("PROJECT"), "p1",
+			provider.EnvVar("API_KEY"), key, "LIVE_MINT_PACE", "0", "LIVE_CONFIRM", host(bad))
+		for _, cmd := range [][]string{{"live", "preflight"}, {"storage", "run"}} {
+			code, out := runMain(t, repo, cmd...)
+			refuses(t, strings.Join(cmd, " ")+" against "+bad, code, out, "Use https")
+			if strings.Contains(out, "built terraform-provider") {
+				t.Errorf("%s built the provider for %s", cmd, bad)
+			}
+		}
+	}
+	for _, ok := range []string{"http://127.0.0.1:1", "http://localhost:1", "http://[::1]:1", "https://example.invalid"} {
+		clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), ok, provider.EnvVar("REGION"), "local", provider.EnvVar("PROJECT"), "p1", provider.EnvVar("API_KEY"), key)
+		if _, out := runMain(t, repo, "storage", "run"); !strings.Contains(out, "Confirm the deployment") {
+			t.Errorf("storage run refused %s before its LIVE_CONFIRM gate:\n%s", ok, out)
+		}
+	}
+}
+
+func checkCredentialRedirect(t *testing.T, repo, tf, key string) {
+	t.Helper()
+	// The picker reads the versions from A, which redirects to B. B must
+	// see nothing.
+	var reachedB bool
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { reachedB = true }))
+	defer b.Close()
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"access_token":"t","token_type":"Bearer","expires_in":900}`)
+			return
+		}
+		http.Redirect(w, r, b.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer a.Close()
+	clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), a.URL, provider.EnvVar("REGION"), "local", provider.EnvVar("PROJECT"), "p1",
+		provider.EnvVar("API_KEY"), key, "LIVE_MINT_PACE", "0", "LIVE_CONFIRM", host(a.URL))
+	code, out := runMain(t, repo, "live", "run")
+	if code == 0 || reachedB || !strings.Contains(out, "could not read the cluster type's versions") || !strings.Contains(out, "refusing to follow") {
+		t.Errorf("the upgrade picker followed a redirect, or didn't say it refused one (B reached: %t):\n%s", reachedB, out)
 	}
 }

@@ -101,20 +101,7 @@ func everyRetriedStatusIsDocumented(root, doc string) error {
 		all = append(all, strconv.Itoa(status))
 	}
 
-	named := map[string]bool{}
-	var problems []string
-	for _, para := range strings.Split(section, "\n\n") {
-		refusing := strings.HasPrefix(strings.TrimSpace(para), notRetriedLead)
-		for _, s := range statusNumber.FindAllString(para, -1) {
-			named[s] = true
-			switch {
-			case refusing && retried[s]:
-				problems = append(problems, fmt.Sprintf("%s says %s isn't retried and the provider retries it", doc, s))
-			case !refusing && !retried[s] && !answersToAResentDelete[s]:
-				problems = append(problems, fmt.Sprintf("%s says %s is retried and the provider doesn't retry it", doc, s))
-			}
-		}
-	}
+	named, problems := checkRetryParagraphs(section, doc, retried)
 	var missing []string
 	for _, s := range all {
 		if !named[s] {
@@ -129,6 +116,24 @@ func everyRetriedStatusIsDocumented(root, doc string) error {
 		return fmt.Errorf("%s", strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+func checkRetryParagraphs(section, doc string, retried map[string]bool) (map[string]bool, []string) {
+	named := map[string]bool{}
+	var problems []string
+	for _, para := range strings.Split(section, "\n\n") {
+		refusing := strings.HasPrefix(strings.TrimSpace(para), notRetriedLead)
+		for _, s := range statusNumber.FindAllString(para, -1) {
+			named[s] = true
+			switch {
+			case refusing && retried[s]:
+				problems = append(problems, fmt.Sprintf("%s says %s isn't retried and the provider retries it", doc, s))
+			case !refusing && !retried[s] && !answersToAResentDelete[s]:
+				problems = append(problems, fmt.Sprintf("%s says %s is retried and the provider doesn't retry it", doc, s))
+			}
+		}
+	}
+	return named, problems
 }
 
 // proseMatchesTheContract lists what in the docs disagrees with release.

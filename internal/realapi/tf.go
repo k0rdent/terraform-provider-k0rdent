@@ -172,7 +172,20 @@ type tfRun struct {
 }
 
 // errStopped is a step a signal stopped.
+// The Terraform flags the runs pass.
+const (
+	flagAutoApprove      = "-auto-approve"
+	flagDetailedExitcode = "-detailed-exitcode"
+	flagNoInput          = "-input=false"
+	flagNoColor          = "-no-color"
+)
+
 var errStopped = errors.New("stopped")
+
+// sayAt says a line about a step, stamped with the time of day.
+func (r *tfRun) sayAt(format string, args ...any) {
+	r.o.say("%s[%s]%s "+format, append([]any{r.o.dim, time.Now().Format("15:04:05"), r.o.rset}, args...)...)
+}
 
 // step runs Terraform with args in sub, as step name, and returns its error.
 func (r *tfRun) step(ctx context.Context, name, sub string, args ...string) error {
@@ -186,12 +199,12 @@ func (r *tfRun) step(ctx context.Context, name, sub string, args ...string) erro
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	cmd := exec.Command(r.bin, append(args, "-no-color")...) //nolint:gosec // the CLI under test
+	cmd := exec.Command(r.bin, append(args, flagNoColor)...) //nolint:gosec // the CLI under test
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = sub, r.env, f, f
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: r.ownGroup}
 	start := time.Now()
 	if r.results != "" {
-		r.o.say("%s[%s]%s %s started. Log: %s", r.o.dim, time.Now().Format("15:04:05"), r.o.rset, label, log)
+		r.sayAt("%s started. Log: %s", label, log)
 	}
 	if err = cmd.Start(); err != nil {
 		return err
@@ -209,7 +222,7 @@ func (r *tfRun) step(ctx context.Context, name, sub string, args ...string) erro
 		select {
 		case err = <-done:
 		case <-tick:
-			r.o.say("%s[%s]%s   %s: %s so far, %s", r.o.dim, time.Now().Format("15:04:05"), r.o.rset, label, took(time.Since(start)), stillDoing(log))
+			r.sayAt("  %s: %s so far, %s", label, took(time.Since(start)), stillDoing(log))
 			continue
 		case <-ctx.Done():
 			if !stopped {
@@ -232,10 +245,10 @@ func (r *tfRun) step(ctx context.Context, name, sub string, args ...string) erro
 		return errStopped
 	case r.results == "":
 	case code == 0:
-		r.o.say("%s[%s]%s %s passed in %s", r.o.dim, time.Now().Format("15:04:05"), r.o.rset, label, took(time.Since(start)))
+		r.sayAt("%s passed in %s", label, took(time.Since(start)))
 		r.result("PASS", label, took(time.Since(start)))
 	default:
-		r.o.say("%s[%s]%s %s FAILED (exit %d) after %s. Log: %s", r.o.dim, time.Now().Format("15:04:05"), r.o.rset, label, code, took(time.Since(start)), log)
+		r.sayAt("%s FAILED (exit %d) after %s. Log: %s", label, code, took(time.Since(start)), log)
 		for _, l := range firstErrors(log, 3) {
 			r.o.say("     %s", l)
 		}

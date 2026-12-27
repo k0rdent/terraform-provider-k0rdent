@@ -82,42 +82,53 @@ func (a *deliveriesAPI) serve(t *testing.T) *httptest.Server {
 			return
 		}
 		if len(a.pages) > 0 {
-			if requests > len(a.pages) {
-				t.Errorf("delivery request %d: the read passed the scripted pages", requests)
-				writeTestError(t, w, http.StatusInternalServerError, "too many requests")
-				return
-			}
-			page := a.pages[requests-1]
-			body := map[string]any{"deliveries": page.deliveries}
-			if page.nextCursor != "" {
-				body["next_cursor"] = page.nextCursor
-			}
-			writeTestJSON(t, w, http.StatusOK, body)
+			a.writeScriptedDeliveryPage(t, w, requests)
 			return
 		}
 
-		start := 0
-		if cursor != "" && !a.repeat {
-			if start, err = strconv.Atoi(cursor); err != nil {
-				writeTestError(t, w, http.StatusBadRequest, "not a cursor this server issued")
-				return
-			}
-		}
-		size := min(limit, a.page)
-		if a.overfill {
-			size = a.page
-		}
-		end := min(start+size, len(a.deliveries))
-		body := map[string]any{"deliveries": a.deliveries[start:end]}
-		if a.freshCursors {
-			body["next_cursor"] = strconv.Itoa(requests)
-		} else if end < len(a.deliveries) {
-			body["next_cursor"] = strconv.Itoa(end)
-		}
-		writeTestJSON(t, w, http.StatusOK, body)
+		a.writeDeliveryPage(t, w, cursor, limit, requests)
 	}))
 	t.Cleanup(server.Close)
 	return server
+}
+
+func (a *deliveriesAPI) writeScriptedDeliveryPage(t *testing.T, w http.ResponseWriter, requests int) {
+	t.Helper()
+	if requests > len(a.pages) {
+		t.Errorf("delivery request %d: the read passed the scripted pages", requests)
+		writeTestError(t, w, http.StatusInternalServerError, "too many requests")
+		return
+	}
+	page := a.pages[requests-1]
+	body := map[string]any{"deliveries": page.deliveries}
+	if page.nextCursor != "" {
+		body["next_cursor"] = page.nextCursor
+	}
+	writeTestJSON(t, w, http.StatusOK, body)
+}
+
+func (a *deliveriesAPI) writeDeliveryPage(t *testing.T, w http.ResponseWriter, cursor string, limit, requests int) {
+	t.Helper()
+	start := 0
+	if cursor != "" && !a.repeat {
+		var err error
+		if start, err = strconv.Atoi(cursor); err != nil {
+			writeTestError(t, w, http.StatusBadRequest, "not a cursor this server issued")
+			return
+		}
+	}
+	size := min(limit, a.page)
+	if a.overfill {
+		size = a.page
+	}
+	end := min(start+size, len(a.deliveries))
+	body := map[string]any{"deliveries": a.deliveries[start:end]}
+	if a.freshCursors {
+		body["next_cursor"] = strconv.Itoa(requests)
+	} else if end < len(a.deliveries) {
+		body["next_cursor"] = strconv.Itoa(end)
+	}
+	writeTestJSON(t, w, http.StatusOK, body)
 }
 
 // testDeliveries is n deliveries, newest first, every third one failed.

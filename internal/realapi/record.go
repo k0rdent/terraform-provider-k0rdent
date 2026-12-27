@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
@@ -303,7 +304,7 @@ func isDirective(c string) bool {
 // gitBlobHash is the hash git gives a file holding b.
 func gitBlobHash(b []byte) string {
 	h := sha1.New() //nolint:gosec // git's object id, not a security hash
-	fmt.Fprintf(h, "blob %d\x00", len(b))
+	h.Write(fmt.Appendf(nil, "blob %d\x00", len(b)))
 	h.Write(b)
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -453,10 +454,16 @@ func str(v any) string {
 
 // CheckRecord fails unless tree's record passed, names tree's API version
 // and its fake hash, and with release its code hash too. What it vouches for
-// goes to out. A release also says which resources only kind ran, and which a
+// goes to stdout, and a failed write fails the check. A release also says which resources only kind ran, and which a
 // hardware record for its code covers, and doesn't fail on it: the release
 // decides.
-func CheckRecord(tree string, release bool, out io.Writer) error {
+func CheckRecord(tree string, release bool, stdout io.Writer) (err error) {
+	out := cliout.New(stdout)
+	defer func() {
+		if err == nil {
+			err = out.Err()
+		}
+	}()
 	want, err := WantAPIVersion(tree)
 	if err != nil {
 		return err
@@ -515,7 +522,7 @@ func CheckRecord(tree string, release bool, out io.Writer) error {
 	if len(r.LandscapeGaps) > 0 {
 		without = ", without: " + strings.Join(r.LandscapeGaps, ", ")
 	}
-	fmt.Fprintf(out, "real-api record: API %s, run %s, covers this %s%s\n", want, r.Ran, scope, without)
+	out.Printf("real-api record: API %s, run %s, covers this %s%s\n", want, r.Ran, scope, without)
 	if !release {
 		return nil
 	}
@@ -534,11 +541,11 @@ func CheckRecord(tree string, release bool, out io.Writer) error {
 	var covered []string
 	switch err := readJSON(filepath.Join(tree, hwRecordFile), &hw); {
 	case errors.Is(err, os.ErrNotExist):
-		fmt.Fprintln(out, "hardware record: none")
+		out.Println("hardware record: none")
 	case err != nil:
 		return fmt.Errorf("%s: %w", hwRecordFile, err)
 	case hw.Code != code:
-		fmt.Fprintf(out, "hardware record: API %s on %s, run %s, ran other code than this release\n", hw.APIVersion, hw.Landscape, hw.Ran)
+		out.Printf("hardware record: API %s on %s, run %s, ran other code than this release\n", hw.APIVersion, hw.Landscape, hw.Ran)
 	default:
 		// covered is the union of every run the record names, so a landscape
 		// whose quota fits the walkthrough only in pieces still covers it all.
@@ -557,10 +564,10 @@ func CheckRecord(tree string, release bool, out io.Writer) error {
 		if len(ids) > 0 {
 			ran = "runs " + strings.Join(ids, ", ")
 		}
-		fmt.Fprintf(out, "hardware record: API %s (%s) on %s, %s, covers this release: %s\n",
+		out.Printf("hardware record: API %s (%s) on %s, %s, covers this release: %s\n",
 			hw.APIVersion, hw.APIVersionSource, hw.Landscape, ran, strings.Join(covered, ", "))
 		if hw.APIVersion != want {
-			fmt.Fprintf(out, "hardware record: ran API %s, and %s says %s\n", hw.APIVersion, apiVersionFile, want)
+			out.Printf("hardware record: ran API %s, and %s says %s\n", hw.APIVersion, apiVersionFile, want)
 		}
 	}
 	var missing []string
@@ -570,7 +577,7 @@ func CheckRecord(tree string, release bool, out io.Writer) error {
 		}
 	}
 	if len(missing) > 0 {
-		fmt.Fprintln(out, "kind only, no hardware for: "+strings.Join(missing, ", "))
+		out.Println("kind only, no hardware for: " + strings.Join(missing, ", "))
 	}
 	return nil
 }

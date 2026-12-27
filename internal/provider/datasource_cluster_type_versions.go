@@ -27,8 +27,7 @@ var (
 )
 
 const (
-	clusterTypeVersionsDataSourceSuffix = "cluster_type_versions"
-	clusterTypeVersionDataSourceSuffix  = "cluster_type_version"
+	clusterTypeVersionDataSourceSuffix = "cluster_type_version"
 )
 
 func newClusterTypeVersionsDataSource() datasource.DataSource {
@@ -221,7 +220,7 @@ func (d *clusterTypeVersionsDataSource) Read(ctx context.Context, req datasource
 		if v.VersionId != nil {
 			entry.VersionID = types.StringValue(v.VersionId.String())
 
-			snapshot, ok := d.meta.readVersion(ctx, region, clusterType, *v.VersionId, &resp.Diagnostics)
+			snapshot, ok := readVersion(ctx, d.meta, region, clusterType, *v.VersionId, &resp.Diagnostics)
 			if !ok {
 				return
 			}
@@ -248,7 +247,7 @@ func (d *clusterTypeVersionsDataSource) Read(ctx context.Context, req datasource
 
 // readVersion fetches one pinned snapshot. Shared by both data sources because
 // the list needs it per entry and the singular one is nothing else.
-func (m *Meta) readVersion(ctx context.Context, region, clusterType string, versionID openapi_types.UUID, diags *diag.Diagnostics) (k0rdent.ClusterType, bool) {
+func readVersion(ctx context.Context, m *Meta, region, clusterType string, versionID openapi_types.UUID, diags *diag.Diagnostics) (k0rdent.ClusterType, bool) {
 	got, err := m.Client.GetClusterTypeVersionWithResponse(ctx, region, clusterType, versionID)
 	if err != nil || got.JSON200 == nil {
 		httpResp, body := got.HTTPResult()
@@ -268,7 +267,7 @@ func (m *Meta) readVersion(ctx context.Context, region, clusterType string, vers
 // Kubernetes version to report. A read that fails otherwise reads null too,
 // with a warning: the attribute is a reading, and losing it is no reason to
 // fail the refresh, or the read that records a failed upgrade step.
-func (m *Meta) boundKubernetesVersion(ctx context.Context, region, ref string, diags *diag.Diagnostics) types.String {
+func boundKubernetesVersion(ctx context.Context, m *Meta, region, ref string, diags *diag.Diagnostics) types.String {
 	typeID, versionID := refTypeAndVersion(ref)
 	id, err := uuid.Parse(versionID)
 	if typeID == "" || err != nil {
@@ -404,7 +403,7 @@ func (d *clusterTypeVersionDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	ct, ok := d.meta.readVersion(ctx, region, data.ClusterType.ValueString(), versionID, &resp.Diagnostics)
+	ct, ok := readVersion(ctx, d.meta, region, data.ClusterType.ValueString(), versionID, &resp.Diagnostics)
 	if !ok {
 		return
 	}
@@ -442,4 +441,14 @@ func (d *clusterTypeVersionDataSource) Read(ctx context.Context, req datasource.
 	})
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+func listVersions(ctx context.Context, m *Meta, region, typeID string, diags *diag.Diagnostics) ([]k0rdent.ClusterTypeVersion, bool) {
+	got, err := m.Client.ListClusterTypeVersionsWithResponse(ctx, region, typeID, nil)
+	if err != nil || got.JSON200 == nil {
+		httpResp, body := got.HTTPResult()
+		addAPIError(diags, "list the cluster type's versions", httpResp, body, err)
+		return nil, false
+	}
+	return got.JSON200.Versions, true
 }

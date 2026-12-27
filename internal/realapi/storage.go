@@ -91,7 +91,7 @@ func (s *storage) toFile(name string, args ...string) (int, string) {
 // init fetches the kubernetes provider from the registry. The k0rdent one is
 // the dev override, which init skips and says so.
 func (s *storage) init() error {
-	if code, log := s.toFile("init.txt", "init", "-backend=false", "-input=false", "-no-color"); code != 0 {
+	if code, log := s.toFile("init.txt", "init", "-backend=false", flagNoInput, flagNoColor); code != 0 {
 		raw := []byte(readText(log))
 		return fail("terraform init failed, see %s:\n%s", log, raw)
 	}
@@ -111,7 +111,7 @@ func storageValidate(ctx context.Context, o *output, repo string) error {
 		return err
 	}
 	o.good("initialised, the kubernetes provider from the registry and the provider from the build")
-	if s.tf(o.out, "validate", "-no-color") != 0 {
+	if s.tf(o.out, "validate", flagNoColor) != 0 {
 		return fail("terraform validate failed")
 	}
 	_ = os.Remove(filepath.Join(s.dir, ".terraform.lock.hcl"))
@@ -130,7 +130,7 @@ func (s *storage) destroyAll(log string) int {
 		return 2
 	}
 	defer func() { _ = f.Close() }()
-	if s.tf(f, append([]string{"destroy", "-auto-approve", "-input=false", "-no-color"}, s.vars...)...) == 0 {
+	if s.tf(f, append([]string{"destroy", flagAutoApprove, flagNoInput, flagNoColor}, s.vars...)...) == 0 {
 		return 0
 	}
 	s.o.warn("the full destroy failed. Dropping the kubernetes resources from state and destroying the cluster alone")
@@ -142,11 +142,11 @@ func (s *storage) destroyAll(log string) int {
 			kube = append(kube, a)
 		}
 	}
-	if len(kube) > 0 && s.tf(f, append([]string{"state", "rm", "-no-color"}, kube...)...) != 0 {
+	if len(kube) > 0 && s.tf(f, append([]string{"state", "rm", flagNoColor}, kube...)...) != 0 {
 		s.o.warn("terraform state rm failed, see %s", log)
 		return 2
 	}
-	if s.tf(f, append([]string{"destroy", "-auto-approve", "-input=false", "-no-color", "-target=" + resourceName("kubernetes_cluster") + ".storage"}, s.vars...)...) == 0 {
+	if s.tf(f, append([]string{"destroy", flagAutoApprove, flagNoInput, flagNoColor, "-target=" + resourceName("kubernetes_cluster") + ".storage"}, s.vars...)...) == 0 {
 		return 1
 	}
 	return 2
@@ -265,7 +265,7 @@ func storageRun(ctx context.Context, o *output, repo string) (err error) {
 	if err != nil {
 		return err
 	}
-	code := s.tf(io.MultiWriter(o.out, f), append([]string{"apply", "-auto-approve", "-input=false", "-no-color"}, s.vars...)...)
+	code := s.tf(io.MultiWriter(o.out, f), append([]string{"apply", flagAutoApprove, flagNoInput, flagNoColor}, s.vars...)...)
 	_ = f.Close()
 	if code != 0 {
 		s.explain(applyOut)
@@ -275,7 +275,7 @@ func storageRun(ctx context.Context, o *output, repo string) (err error) {
 
 	o.step("3/5  The claim, as the cluster bound it")
 	var out bytes.Buffer
-	s.tf(&out, "output", "-no-color", "-json", "claim")
+	s.tf(&out, "output", flagNoColor, "-json", "claim")
 	var claim struct {
 		Namespace, Name, Volume string
 		StorageClass            string `json:"storage_class"`
@@ -299,7 +299,7 @@ func storageRun(ctx context.Context, o *output, repo string) (err error) {
 	if sleep(ctx, s.pace) != nil {
 		return nil
 	}
-	code, plan := s.toFile("replan.txt", append([]string{"plan", "-detailed-exitcode", "-input=false", "-no-color"}, s.vars...)...)
+	code, plan := s.toFile("replan.txt", append([]string{"plan", flagDetailedExitcode, flagNoInput, flagNoColor}, s.vars...)...)
 	if raw := []byte(readText(plan)); bytes.Contains(raw, []byte("Check block assertion failed")) {
 		return s.failed("replan", "a check block failed on a fresh read, see "+plan, "a check block failed on the re-plan. Full output: %s", plan)
 	}

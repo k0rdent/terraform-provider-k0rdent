@@ -41,6 +41,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/fakeserver"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
@@ -48,6 +49,14 @@ import (
 
 // demoVersion is the version the demo builds the provider as.
 const demoVersion = "0.0.0-demo"
+
+// The Terraform flags the demo passes.
+const (
+	flagAutoApprove      = "-auto-approve"
+	flagDetailedExitcode = "-detailed-exitcode"
+	flagNoInput          = "-input=false"
+	flagNoColor          = "-no-color"
+)
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -61,11 +70,14 @@ func (f failure) Error() string { return string(f) }
 func die(format string, args ...any) error { return failure(fmt.Sprintf(format, args...)) }
 
 type demo struct {
-	repo, runDir, tfDir           string
-	portFile, secretsFile, log    string
-	tfBin, endpoint               string
-	env                           []string // the environment Terraform and go run in
+	repo, runDir, tfDir        string
+	portFile, secretsFile, log string
+	tfBin, endpoint            string
+	env                        []string // the environment Terraform and go run in
+	// stdout and stderr are as given, so a subprocess on a terminal keeps it.
+	// The demo's own lines go through out and errOut.
 	stdout, stderr                io.Writer
+	out, errOut                   *cliout.Writer
 	bold, dim, green, yellow, red string
 	reset                         string
 	interrupted                   atomic.Bool
@@ -99,12 +111,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 			err = die("unknown command %s; use run, setup, session, env or cleanup", mode)
 		}
 	}
+	if err == nil {
+		err = errors.Join(d.out.Err(), d.errOut.Err())
+	}
 	if err != nil {
 		red, reset := "", ""
 		if d != nil {
 			red, reset = d.red, d.reset
 		}
-		fmt.Fprintf(stderr, "\n%s   ✗ %s%s\n\n", red, err.Error(), reset)
+		cliout.New(stderr).Printf("\n%s   ✗ %s%s\n\n", red, err.Error(), reset)
 		return 1
 	}
 	return 0
@@ -132,7 +147,8 @@ func newDemo(stdout, stderr io.Writer) (*demo, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &demo{repo: repo, stdout: stdout, stderr: stderr, env: os.Environ()}
+	d := &demo{repo: repo, stdout: stdout, stderr: stderr, out: cliout.New(stdout), errOut: cliout.New(stderr),
+		env: os.Environ()}
 	// Colours, off when the output isn't a terminal so a piped run stays
 	// readable.
 	if isTerminal(stdout) {
@@ -154,10 +170,10 @@ func newDemo(stdout, stderr io.Writer) (*demo, error) {
 	return d, nil
 }
 
-func (d *demo) step(s string) { fmt.Fprintf(d.stdout, "\n%s━━ %s %s\n", d.bold, s, d.reset) }
-func (d *demo) note(s string) { fmt.Fprintf(d.stdout, "%s   %s%s\n", d.dim, s, d.reset) }
-func (d *demo) good(s string) { fmt.Fprintf(d.stdout, "%s   ✓ %s%s\n", d.green, s, d.reset) }
-func (d *demo) warn(s string) { fmt.Fprintf(d.stdout, "%s   ! %s%s\n", d.yellow, s, d.reset) }
+func (d *demo) step(s string) { d.out.Printf("\n%s━━ %s %s\n", d.bold, s, d.reset) }
+func (d *demo) note(s string) { d.out.Printf("%s   %s%s\n", d.dim, s, d.reset) }
+func (d *demo) good(s string) { d.out.Printf("%s   ✓ %s%s\n", d.green, s, d.reset) }
+func (d *demo) warn(s string) { d.out.Printf("%s   ! %s%s\n", d.yellow, s, d.reset) }
 
 func (d *demo) setenv(k, v string) { d.env = append(d.env, k+"="+v) }
 
@@ -279,7 +295,7 @@ func (d *demo) startFake() error {
 		err = fake.Kill()
 	}
 	if raw, rerr := os.ReadFile(d.log); rerr == nil {
-		fmt.Fprint(d.stderr, string(raw))
+		d.errOut.Print(string(raw))
 	}
 	return die("the fake control plane did not become ready; no provider step was run (%v)", err)
 }
@@ -325,32 +341,42 @@ func (d *demo) goEnv(name string) (string, error) {
 // buildProvider builds the provider under the run directory's plugins and
 // writes its terraform.rc, a dev_overrides block that points Terraform at it.
 func (d *demo) buildProvider() error {
-	goos, err := d.goEnv("GOOS")
+	binDir, err := d.buildBinary()
 	if err != nil {
-		return die("could not build the provider")
-	}
-	goarch, err := d.goEnv("GOARCH")
-	if err != nil {
-		return die("could not build the provider")
-	}
-	binDir := filepath.Join(d.runDir, "plugins", provider.RegistryNamespace, provider.ProviderTypeName, demoVersion, goos+"_"+goarch)
-	if err = os.MkdirAll(binDir, 0o750); err != nil {
-		return die("could not build the provider")
-	}
-	cmd := exec.Command("go", "build", "-ldflags", "-X main.version="+demoVersion, "-o",
-		filepath.Join(binDir, "terraform-provider-"+provider.ProviderTypeName), ".")
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = d.repo, d.env, d.stdout, d.stderr
-	if err := cmd.Run(); err != nil {
 		return die("could not build the provider")
 	}
 	d.good("built terraform-provider-" + provider.ProviderTypeName)
 	rc := fmt.Sprintf("provider_installation {\n  dev_overrides {\n    \"%s/%s\" = \"%s\"\n  }\n  direct {}\n}\n",
 		provider.RegistryNamespace, provider.ProviderTypeName, binDir)
-	if err := os.WriteFile(filepath.Join(d.runDir, "terraform.rc"), []byte(rc), 0o600); err != nil {
-		return die("could not write %s", filepath.Join(d.runDir, "terraform.rc"))
+	if err := os.WriteFile(d.cliConfig(), []byte(rc), 0o600); err != nil {
+		return die("could not write %s", d.cliConfig())
 	}
 	return nil
 }
+
+// buildBinary builds the provider for this machine and returns the directory
+// it's in.
+func (d *demo) buildBinary() (string, error) {
+	goos, err := d.goEnv("GOOS")
+	if err != nil {
+		return "", err
+	}
+	goarch, err := d.goEnv("GOARCH")
+	if err != nil {
+		return "", err
+	}
+	binDir := filepath.Join(d.runDir, "plugins", provider.RegistryNamespace, provider.ProviderTypeName, demoVersion, goos+"_"+goarch)
+	if err = os.MkdirAll(binDir, 0o750); err != nil {
+		return "", err
+	}
+	cmd := exec.Command("go", "build", "-ldflags", "-X main.version="+demoVersion, "-o",
+		filepath.Join(binDir, "terraform-provider-"+provider.ProviderTypeName), ".")
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = d.repo, d.env, d.stdout, d.stderr
+	return binDir, cmd.Run()
+}
+
+// cliConfig is the terraform.rc buildProvider writes.
+func (d *demo) cliConfig() string { return filepath.Join(d.runDir, "terraform.rc") }
 
 func (d *demo) seedTerraformDir() error {
 	if err := os.MkdirAll(d.tfDir, 0o750); err != nil {
@@ -372,7 +398,7 @@ func (d *demo) exportCredential() error {
 	}
 	d.setenv(provider.EnvVar("CLIENT_ID"), secrets["FAKE_CLIENT_ID"])
 	d.setenv(provider.EnvVar("CLIENT_SECRET"), secrets["FAKE_CLIENT_SECRET"])
-	d.setenv("TF_CLI_CONFIG_FILE", filepath.Join(d.runDir, "terraform.rc"))
+	d.setenv("TF_CLI_CONFIG_FILE", d.cliConfig())
 	d.setenv("TF_IN_AUTOMATION", "1")
 	return nil
 }
@@ -386,7 +412,7 @@ func (d *demo) printEnv() error {
 	if err != nil {
 		return die("could not read the fake's secrets from %s", d.secretsFile)
 	}
-	fmt.Fprintf(d.stdout, `export DEMO_RUN_DIR="%s"
+	d.out.Printf(`export DEMO_RUN_DIR="%s"
 export TF_CLI_CONFIG_FILE="%s/terraform.rc"
 export %s='%s'
 export %s='%s'
@@ -430,11 +456,11 @@ func (d *demo) setup() (result error) {
 	if err := d.prepare(true); err != nil {
 		return err
 	}
-	fmt.Fprintf(d.stdout, "\n%sThe fake is running and the provider is built.%s\n\n", d.bold, d.reset)
+	d.out.Printf("\n%sThe fake is running and the provider is built.%s\n\n", d.bold, d.reset)
 	if err := d.printEnv(); err != nil {
 		return err
 	}
-	fmt.Fprintf(d.stdout, "\nStop it with: %sDEMO_RUN_DIR=%q make demo-down%s\n\n", d.bold, d.runDir, d.reset)
+	d.out.Printf("\nStop it with: %sDEMO_RUN_DIR=%q make demo-down%s\n\n", d.bold, d.runDir, d.reset)
 	return nil
 }
 
@@ -493,8 +519,8 @@ func (d *demo) session() (result error) {
 	if err := d.prepare(false); err != nil {
 		return err
 	}
-	fmt.Fprintf(d.stdout, "\nManaged demo session ready at %s. Type exit to stop its fake.\n", d.endpoint)
-	fmt.Fprintf(d.stdout, "Run Terraform from a private work directory with -var endpoint=%s.\n\n", d.endpoint)
+	d.out.Printf("\nManaged demo session ready at %s. Type exit to stop its fake.\n", d.endpoint)
+	d.out.Printf("Run Terraform from a private work directory with -var endpoint=%s.\n\n", d.endpoint)
 	shell := exec.Command("bash", "--noprofile", "--norc", "-i")
 	shell.Env, shell.Stdin, shell.Stdout, shell.Stderr = d.env, os.Stdin, d.stdout, d.stderr
 	// The shell's own exit status is the user's business, as it always was.
@@ -524,7 +550,7 @@ func (d *demo) onSignal(immediate bool) func() {
 				return
 			}
 			if err := d.stopFake(); err != nil {
-				fmt.Fprintf(d.stderr, "\n   ✗ %v\n", err)
+				d.errOut.Printf("\n   ✗ %v\n", err)
 			}
 			code := 130
 			if sig == syscall.SIGTERM {
@@ -576,7 +602,7 @@ func (d *demo) runAll() (result error) {
 	d.keep = os.Getenv("DEMO_KEEP") == "1"
 	defer func() {
 		if d.keep {
-			fmt.Fprintf(d.stdout, "\n%sThe fake is still running on %s.%s Stop it with: %smake demo-down%s\n\n", d.dim, d.endpoint, d.reset, d.bold, d.reset)
+			d.out.Printf("\n%sThe fake is still running on %s.%s Stop it with: %smake demo-down%s\n\n", d.dim, d.endpoint, d.reset, d.bold, d.reset)
 			return
 		}
 		if stopErr := d.stopFake(); result == nil {
@@ -591,7 +617,7 @@ func (d *demo) runAll() (result error) {
 		return strings.SplitN(out, "\n", 2)[0]
 	}
 	goVersion := strings.Fields(version("go", "version"))
-	fmt.Fprintf(d.stdout, "%sk0rdent AI Terraform provider — local demo%s\n", d.bold, d.reset)
+	d.out.Printf("%sk0rdent AI Terraform provider — local demo%s\n", d.bold, d.reset)
 	d.note(fmt.Sprintf("runner: %s,  %s", version(d.tfBin, "version"), goVersion[min(2, len(goVersion)-1)]))
 	d.note("no credential, no registry, no network beyond 127.0.0.1")
 
@@ -624,16 +650,16 @@ func (d *demo) runAll() (result error) {
 
 	endpoint := "endpoint=" + d.endpoint
 	d.step("3/8  terraform apply — create the cluster and the instance group")
-	if d.tf(nil, nil, "apply", "-auto-approve", "-input=false", "-no-color", "-var", endpoint) != 0 {
+	if d.tf(nil, nil, "apply", flagAutoApprove, flagNoInput, flagNoColor, "-var", endpoint) != 0 {
 		return die("terraform apply failed")
 	}
 	d.good("applied")
 
 	d.step("4/8  terraform plan — THE MEASUREMENT")
-	fmt.Fprintf(d.stdout, "%s   Everything else here is setup. This is the claim: a plan straight after an\n", d.dim)
-	fmt.Fprintf(d.stdout, "   apply, with the configuration untouched, must report no changes. Exit code 0\n")
-	fmt.Fprintf(d.stdout, "   means no changes, 2 means changes, 1 means error.%s\n", d.reset)
-	switch status := d.tf(nil, nil, "plan", "-detailed-exitcode", "-input=false", "-no-color", "-var", endpoint); status {
+	d.out.Printf("%s   Everything else here is setup. This is the claim: a plan straight after an\n", d.dim)
+	d.out.Printf("   apply, with the configuration untouched, must report no changes. Exit code 0\n")
+	d.out.Printf("   means no changes, 2 means changes, 1 means error.%s\n", d.reset)
+	switch status := d.tf(nil, nil, "plan", flagDetailedExitcode, flagNoInput, flagNoColor, "-var", endpoint); status {
 	case 0:
 		d.good("exit 0 — no changes. The round trip held.")
 	case 2:
@@ -644,17 +670,17 @@ func (d *demo) runAll() (result error) {
 	default:
 		return die("terraform plan failed with exit %d", status)
 	}
-	fmt.Fprintf(d.stdout, "\n%s   What that does and does not mean: the fake does not echo back what it was\n", d.dim)
-	fmt.Fprint(d.stdout, `   sent. It resolves the unversioned cluster type to a pinned version, returns
+	d.out.Printf("\n%s   What that does and does not mean: the fake does not echo back what it was\n", d.dim)
+	d.out.Print(`   sent. It resolves the unversioned cluster type to a pinned version, returns
    relative paths for a field declared format:uri, creates node pools the
    configuration never mentioned, drops an empty tag map, and answers an empty
    list by omitting the key. So exit 0 is a bounded claim — correct given those
    assumptions — not a tautology. None of them has been checked against a real
 `)
-	fmt.Fprintf(d.stdout, "   server.%s\n", d.reset)
+	d.out.Printf("   server.%s\n", d.reset)
 
 	d.step("5/8  The round trip, made visible")
-	if d.tf(nil, nil, "output", "-no-color", "cluster_type_round_trip") != 0 {
+	if d.tf(nil, nil, "output", flagNoColor, "cluster_type_round_trip") != 0 {
 		return die("terraform output failed")
 	}
 	d.note("different strings, no diff: the provider tolerates the platform's resolution")
@@ -668,24 +694,24 @@ func (d *demo) runAll() (result error) {
 	scaled := strconv.Itoa(workers + 2)
 	d.note("worker pool 2 -> " + scaled + " nodes")
 	vars := []string{"-var", endpoint, "-var", "worker_nodes=" + scaled}
-	if d.tf(nil, nil, append([]string{"apply", "-auto-approve", "-input=false", "-no-color"}, vars...)...) != 0 {
+	if d.tf(nil, nil, append([]string{"apply", flagAutoApprove, flagNoInput, flagNoColor}, vars...)...) != 0 {
 		return die("the scale apply failed")
 	}
-	if status := d.tf(io.Discard, nil, append([]string{"plan", "-detailed-exitcode", "-input=false", "-no-color"}, vars...)...); status != 0 {
+	if status := d.tf(io.Discard, nil, append([]string{"plan", flagDetailedExitcode, flagNoInput, flagNoColor}, vars...)...); status != 0 {
 		return die("the plan after scaling proposes changes (exit %d)", status)
 	}
 	d.good("scaled, and the plan is still clean")
-	if d.tf(nil, nil, "output", "-no-color", "cluster") != 0 {
+	if d.tf(nil, nil, "output", flagNoColor, "cluster") != 0 {
 		return die("terraform output failed")
 	}
 
 	d.step("7/8  Import — drop the cluster from state and adopt it back")
 	cluster := provider.ProviderTypeName + "_kubernetes_cluster.demo"
-	if d.tf(io.Discard, nil, "state", "rm", "-no-color", cluster) != 0 {
+	if d.tf(io.Discard, nil, "state", "rm", flagNoColor, cluster) != 0 {
 		return die("could not remove the cluster from state")
 	}
 	d.note("removed from state; the cluster still exists on the platform")
-	if d.tf(io.Discard, nil, append(append([]string{"import", "-input=false", "-no-color"}, vars...), cluster, cmp.Or(os.Getenv("DEMO_CLUSTER"), "tf-demo"))...) != 0 {
+	if d.tf(io.Discard, nil, append(append([]string{"import", flagNoInput, flagNoColor}, vars...), cluster, cmp.Or(os.Getenv("DEMO_CLUSTER"), "tf-demo"))...) != 0 {
 		return die("terraform import failed")
 	}
 	d.good("imported — state rebuilt from the platform alone, with no configuration to copy from")
@@ -698,7 +724,7 @@ func (d *demo) runAll() (result error) {
 	if err != nil {
 		return err
 	}
-	status := d.tf(f, f, append([]string{"plan", "-detailed-exitcode", "-input=false", "-no-color"}, vars...)...)
+	status := d.tf(f, f, append([]string{"plan", flagDetailedExitcode, flagNoInput, flagNoColor}, vars...)...)
 	_ = f.Close()
 	switch status {
 	case 0:
@@ -719,7 +745,7 @@ func (d *demo) runAll() (result error) {
 					show = 14
 				}
 				if show > 0 {
-					fmt.Fprintln(d.stdout, "     "+line)
+					d.out.Println("     " + line)
 					show--
 				}
 			}
@@ -734,7 +760,7 @@ func (d *demo) runAll() (result error) {
 				show = true
 			}
 			if show {
-				fmt.Fprintln(d.stdout, "     "+line)
+				d.out.Println("     " + line)
 				if strings.HasPrefix(line, "    }") {
 					break
 				}
@@ -752,11 +778,11 @@ func (d *demo) runAll() (result error) {
 			d.note(line)
 		}
 		before := lineCount(d.log)
-		if d.tf(io.Discard, nil, append([]string{"apply", "-auto-approve", "-input=false", "-no-color"}, vars...)...) != 0 {
+		if d.tf(io.Discard, nil, append([]string{"apply", flagAutoApprove, flagNoInput, flagNoColor}, vars...)...) != 0 {
 			return die("the reconciling apply failed")
 		}
 		d.note(fmt.Sprintf("requests during that apply: %d (reads only — no PATCH, no scale)", lineCount(d.log)-before))
-		if after := d.tf(io.Discard, nil, append([]string{"plan", "-detailed-exitcode", "-input=false", "-no-color"}, vars...)...); after != 0 {
+		if after := d.tf(io.Discard, nil, append([]string{"plan", flagDetailedExitcode, flagNoInput, flagNoColor}, vars...)...); after != 0 {
 			return die("the plan after reconciling still proposes changes (exit %d)", after)
 		}
 		d.good("reconciled, and the plan is clean")
@@ -765,7 +791,7 @@ func (d *demo) runAll() (result error) {
 	}
 
 	d.step("8/8  terraform destroy")
-	if d.tf(nil, nil, append([]string{"destroy", "-auto-approve", "-input=false", "-no-color"}, vars...)...) != 0 {
+	if d.tf(nil, nil, append([]string{"destroy", flagAutoApprove, flagNoInput, flagNoColor}, vars...)...) != 0 {
 		return die("terraform destroy failed")
 	}
 	d.good("destroyed")
@@ -775,8 +801,8 @@ func (d *demo) runAll() (result error) {
 		return err
 	}
 
-	fmt.Fprintf(d.stdout, "\n%s%sPASS%s — against a fake. Read the header of internal/tools/demo/main.go for the caveats.\n", d.green, d.bold, d.reset)
-	fmt.Fprintf(d.stdout, "\nIterate: %smake demo-up%s, then edit %sexamples/demo/main.tf%s and run terraform there.\n\n", d.bold, d.reset, d.bold, d.reset)
+	d.out.Printf("\n%s%sPASS%s — against a fake. Read the header of internal/tools/demo/main.go for the caveats.\n", d.green, d.bold, d.reset)
+	d.out.Printf("\nIterate: %smake demo-up%s, then edit %sexamples/demo/main.tf%s and run terraform there.\n\n", d.bold, d.reset, d.bold, d.reset)
 	return nil
 }
 
@@ -793,7 +819,7 @@ func (d *demo) summary() error {
 	total, mints := len(lines), strings.Count(string(raw), "POST /v1/regions/global/auth/token")
 	d.note(fmt.Sprintf("%d requests in total. The last 25:", total))
 	for _, line := range lines[max(0, total-25):] {
-		fmt.Fprintln(d.stdout, "   "+logTime.ReplaceAllString(line, ""))
+		d.out.Println("   " + logTime.ReplaceAllString(line, ""))
 	}
 	d.note("full log: " + d.log)
 	d.note(fmt.Sprintf("%d token mints for %d requests — one per Terraform command, because each", mints, total))

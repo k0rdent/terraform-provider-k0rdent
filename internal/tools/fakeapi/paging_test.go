@@ -16,33 +16,8 @@ func listAll(t *testing.T, h http.HandlerFunc, key string) ([]string, int) {
 	var ids []string
 	token := ""
 	for pages := 1; pages < 100; pages++ {
-		req := httptest.NewRequest(http.MethodGet, "/?pageSize=500&pageToken="+token, nil)
-		req.SetPathValue("networkId", "n")
-		req.SetPathValue("vpcId", "v")
-		rec := httptest.NewRecorder()
-		h(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("page %d: %d %s", pages, rec.Code, rec.Body)
-		}
-		var out map[string]json.RawMessage
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
-		}
-		var rows []struct {
-			ID string `json:"id"`
-		}
-		if err := json.Unmarshal(out[key], &rows); err != nil {
-			t.Fatalf("%s: %v", key, err)
-		}
-		for _, row := range rows {
-			ids = append(ids, row.ID)
-		}
-		var next string
-		if raw, ok := out["nextPageToken"]; ok {
-			if err := json.Unmarshal(raw, &next); err != nil {
-				t.Fatal(err)
-			}
-		}
+		page, next := readCursorPage(t, h, key, token, pages)
+		ids = append(ids, page...)
 		if next == "" {
 			return ids, pages
 		}
@@ -225,12 +200,7 @@ func getOffsetPage(t *testing.T, h http.HandlerFunc, key, query string) (int, of
 func TestTheOffsetListsServeThePageAsked(t *testing.T) {
 	s := seededForOffset(t)
 	for name, list := range offsetLists(s) {
-		for _, tc := range []struct {
-			query       string
-			rows, off   int
-			limit       int
-			countAbsent bool
-		}{
+		for _, tc := range []offsetPageCase{
 			{query: "offset=0&limit=500", rows: list.total, limit: 500},
 			{query: "offset=1&limit=2", rows: 2, off: 1, limit: 2},
 			{query: "offset=2&limit=2", rows: list.total - 2, off: 2, limit: 2},
@@ -244,17 +214,7 @@ func TestTheOffsetListsServeThePageAsked(t *testing.T) {
 				t.Errorf("%s ?%s: %d %s", name, tc.query, code, body)
 				continue
 			}
-			if got.rows != min(tc.rows, tc.limit) || got.next ||
-				got.offset == nil || *got.offset != tc.off || got.limit == nil || *got.limit != tc.limit {
-				t.Errorf("%s ?%s: got %+v, want %d rows at offset %d, limit %d and no token",
-					name, tc.query, got, min(tc.rows, tc.limit), tc.off, tc.limit)
-			}
-			switch {
-			case tc.countAbsent && got.totalCount != nil:
-				t.Errorf("%s ?%s: totalCount %d after includeTotal=false", name, tc.query, *got.totalCount)
-			case !tc.countAbsent && (got.totalCount == nil || *got.totalCount != list.total):
-				t.Errorf("%s ?%s: totalCount %v, want %d", name, tc.query, got.totalCount, list.total)
-			}
+			checkRequestedOffsetPage(t, name, got, tc, list.total)
 		}
 	}
 }
@@ -272,15 +232,7 @@ func TestTheOffsetListsKeepTheCursorForABareRequest(t *testing.T) {
 				t.Errorf("%s ?%s: %d %s", name, query, code, body)
 				continue
 			}
-			if got.totalCount != nil || got.offset != nil || got.limit != nil {
-				t.Errorf("%s ?%s: got %+v, want no offset fields", name, query, got)
-			}
-			switch {
-			case name == "cluster types" && (got.next || got.rows >= list.total):
-				t.Errorf("%s ?%s: got %+v, want a first page short of all %d and no token", name, query, got, list.total)
-			case name != "cluster types" && query != "" && !got.next:
-				t.Errorf("%s ?%s: one page of two rows ended the list", name, query)
-			}
+			checkOffsetListCursorPage(t, name, query, got, list.total)
 		}
 	}
 }
@@ -341,28 +293,99 @@ func TestTheOffsetListsRefuseMixedStylesAndOutOfRangeValues(t *testing.T) {
 			"offset=-1", "offset=x", "offset=2147483648", "includeTotal=1",
 		} {
 			code, _, body := getOffsetPage(t, list.h, list.key, query)
-			var out struct {
-				Error struct {
-					Code    int     `json:"code"`
-					Message string  `json:"message"`
-					Reason  *string `json:"reason"`
-					Details []struct {
-						Reason string `json:"reason"`
-					} `json:"details"`
-				} `json:"error"`
-			}
-			if err := json.Unmarshal(body, &out); err != nil {
-				t.Fatalf("%s ?%s: %v: %s", name, query, err, body)
-			}
-			if code != http.StatusUnprocessableEntity || out.Error.Code != 422 || out.Error.Message == "" ||
-				out.Error.Reason != nil {
-				t.Errorf("%s ?%s: %d %s, want a 422 with no top-level reason", name, query, code, body)
-				continue
-			}
-			reasonful := len(out.Error.Details) == 1 && out.Error.Details[0].Reason == "INVALID_ARGUMENT"
-			if list.reasonful != reasonful || (!list.reasonful && out.Error.Details != nil) {
-				t.Errorf("%s ?%s: %s, want details[].reason %v", name, query, body, list.reasonful)
-			}
+			checkOffsetRejection(t, name, query, code, body, list.reasonful)
 		}
+	}
+}
+
+func readCursorPage(t *testing.T, h http.HandlerFunc, key, token string, pages int) (ids []string, next string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/?pageSize=500&pageToken="+token, nil)
+	req.SetPathValue("networkId", "n")
+	req.SetPathValue("vpcId", "v")
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page %d: %d %s", pages, rec.Code, rec.Body)
+	}
+	var out map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	var rows []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(out[key], &rows); err != nil {
+		t.Fatalf("%s: %v", key, err)
+	}
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	if raw, ok := out["nextPageToken"]; ok {
+		if err := json.Unmarshal(raw, &next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ids, next
+}
+
+type offsetPageCase struct {
+	query       string
+	rows, off   int
+	limit       int
+	countAbsent bool
+}
+
+func checkRequestedOffsetPage(t *testing.T, name string, got offsetPage, tc offsetPageCase, total int) {
+	t.Helper()
+	if got.rows != min(tc.rows, tc.limit) || got.next ||
+		got.offset == nil || *got.offset != tc.off || got.limit == nil || *got.limit != tc.limit {
+		t.Errorf("%s ?%s: got %+v, want %d rows at offset %d, limit %d and no token",
+			name, tc.query, got, min(tc.rows, tc.limit), tc.off, tc.limit)
+	}
+	switch {
+	case tc.countAbsent && got.totalCount != nil:
+		t.Errorf("%s ?%s: totalCount %d after includeTotal=false", name, tc.query, *got.totalCount)
+	case !tc.countAbsent && (got.totalCount == nil || *got.totalCount != total):
+		t.Errorf("%s ?%s: totalCount %v, want %d", name, tc.query, got.totalCount, total)
+	}
+}
+
+func checkOffsetListCursorPage(t *testing.T, name, query string, got offsetPage, total int) {
+	t.Helper()
+	if got.totalCount != nil || got.offset != nil || got.limit != nil {
+		t.Errorf("%s ?%s: got %+v, want no offset fields", name, query, got)
+	}
+	switch {
+	case name == "cluster types" && (got.next || got.rows >= total):
+		t.Errorf("%s ?%s: got %+v, want a first page short of all %d and no token", name, query, got, total)
+	case name != "cluster types" && query != "" && !got.next:
+		t.Errorf("%s ?%s: one page of two rows ended the list", name, query)
+	}
+}
+
+func checkOffsetRejection(t *testing.T, name, query string, code int, body []byte, wantReason bool) {
+	t.Helper()
+	var out struct {
+		Error struct {
+			Code    int     `json:"code"`
+			Message string  `json:"message"`
+			Reason  *string `json:"reason"`
+			Details []struct {
+				Reason string `json:"reason"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("%s ?%s: %v: %s", name, query, err, body)
+	}
+	if code != http.StatusUnprocessableEntity || out.Error.Code != 422 || out.Error.Message == "" ||
+		out.Error.Reason != nil {
+		t.Errorf("%s ?%s: %d %s, want a 422 with no top-level reason", name, query, code, body)
+		return
+	}
+	reasonful := len(out.Error.Details) == 1 && out.Error.Details[0].Reason == "INVALID_ARGUMENT"
+	if wantReason != reasonful || (!wantReason && out.Error.Details != nil) {
+		t.Errorf("%s ?%s: %s, want details[].reason %v", name, query, body, wantReason)
 	}
 }

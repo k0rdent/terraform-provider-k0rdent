@@ -71,6 +71,25 @@ func validateProtectedReleaseSigning(workflows map[string]string) error {
 	if !ok {
 		return fmt.Errorf("missing retired tag workflow %s", retired)
 	}
+	if err := validateReleaseDispatcher(dispatcher, dispatch); err != nil {
+		return err
+	}
+	if err := validateRetiredReleaseWorkflow(retired, legacy); err != nil {
+		return err
+	}
+
+	job, err := validatedReleaseSigningJob(dispatcher, dispatch, signingJob)
+	if err != nil {
+		return err
+	}
+	checkJob, err := validateSigningCheck(workflows)
+	if err != nil {
+		return err
+	}
+	return validateReleaseSecretScope(workflows, dispatcher, signingJob, job, checkJob)
+}
+
+func validateReleaseDispatcher(dispatcher, dispatch string) error {
 	if !strings.Contains(dispatch, "workflow_dispatch:") {
 		return fmt.Errorf("%s is not manually dispatched", dispatcher)
 	}
@@ -97,6 +116,10 @@ func validateProtectedReleaseSigning(workflows map[string]string) error {
 	if strings.Contains(dispatch, "push:") || workflowTagTrigger.MatchString(dispatch) {
 		return fmt.Errorf("%s must not be tag-triggered", dispatcher)
 	}
+	return nil
+}
+
+func validateRetiredReleaseWorkflow(retired, legacy string) error {
 	if !strings.Contains(legacy, "workflow_dispatch:") || !strings.Contains(legacy, "exit 1") {
 		return fmt.Errorf("%s is not an inert retired workflow", retired)
 	}
@@ -104,28 +127,31 @@ func validateProtectedReleaseSigning(workflows map[string]string) error {
 		return fmt.Errorf("%s must not receive credentials or run for a tag", retired)
 	}
 
+	return nil
+}
+
+func validatedReleaseSigningJob(dispatcher, dispatch, signingJob string) (string, error) {
 	job, ok := workflowJobBlock(dispatch, signingJob)
 	if !ok {
-		return fmt.Errorf("%s has no %s job", dispatcher, signingJob)
+		return "", fmt.Errorf("%s has no %s job", dispatcher, signingJob)
 	}
 	if !strings.Contains(job, "needs: validate-release-tag") {
-		return fmt.Errorf("%s must wait for tag validation", signingJob)
+		return "", fmt.Errorf("%s must wait for tag validation", signingJob)
 	}
 	if !strings.Contains(job, "environment: release-signing") {
-		return fmt.Errorf("%s is not gated by the release-signing environment", signingJob)
+		return "", fmt.Errorf("%s is not gated by the release-signing environment", signingJob)
 	}
 
 	for _, secret := range releaseSigningSecretNames {
 		if !containsStaticSecretReference(workflowSecretReferences(job), secret) {
-			return fmt.Errorf("%s does not use %s", signingJob, secret)
+			return "", fmt.Errorf("%s does not use %s", signingJob, secret)
 		}
 	}
 
-	checkJob, err := validateSigningCheck(workflows)
-	if err != nil {
-		return err
-	}
+	return job, nil
+}
 
+func validateReleaseSecretScope(workflows map[string]string, dispatcher, signingJob, job, checkJob string) error {
 	for name, workflow := range workflows {
 		outsideSigningJob := workflow
 		switch name {

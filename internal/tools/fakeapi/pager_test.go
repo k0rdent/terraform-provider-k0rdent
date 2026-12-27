@@ -44,62 +44,33 @@ func TestEveryListGivesEveryRowOnceToAClientThatFollowsIt(t *testing.T) {
 	}
 	for name, p := range everyList {
 		t.Run(name, func(t *testing.T) {
-			var got []string
-			pages := 0
-			query := ""
-			for pages < 20 {
-				pages++
-				code, out := servePage(t, p, rows, query)
-				if code != http.StatusOK {
-					t.Fatalf("?%s: %d %v", query, code, out)
-				}
-				var page []struct {
-					ID string `json:"id"`
-				}
-				if err := json.Unmarshal(out[p.key], &page); err != nil {
-					t.Fatalf("%s: %v", p.key, err)
-				}
-				for _, row := range page {
-					got = append(got, row.ID)
-				}
-				var next string
-				if raw, ok := out["nextPageToken"]; ok {
-					if err := json.Unmarshal(raw, &next); err != nil {
-						t.Fatal(err)
-					}
-				}
-				switch {
-				case next != "":
-					query = "pageToken=" + next
-					continue
-				case (p.offset.style == offsetOneRow || p.cursor != nil && p.cursor.firstPageOnly) &&
-					len(got) < len(rows) && len(page) > 0:
-					query = "offset=" + strconv.Itoa(len(got))
-					continue
-				}
-				break
-			}
-			if len(got) != len(rows) {
-				t.Fatalf("got %v, want all %d rows", got, len(rows))
-			}
-			for i, id := range got {
-				if id != "r"+strconv.Itoa(i) {
-					t.Errorf("row %d is %s", i, id)
-				}
-			}
-			perPage := len(rows)
-			switch {
-			case p.cursor != nil && p.cursor.cap > 0:
-				perPage = min(p.cursor.page, p.cursor.cap)
-			case p.cursor != nil:
-				perPage = p.cursor.page
-			case p.offset.style == offsetOneRow:
-				perPage = 1
-			}
-			if perPage < len(rows) && pages < 2 {
-				t.Errorf("one page held all %d rows", len(rows))
-			}
+			checkPagerWalk(t, p, rows)
 		})
+	}
+}
+
+func checkPagerWalk(t *testing.T, p pager, rows []any) {
+	t.Helper()
+	got, pages := walkPager(t, p, rows)
+	if len(got) != len(rows) {
+		t.Fatalf("got %v, want all %d rows", got, len(rows))
+	}
+	for i, id := range got {
+		if id != "r"+strconv.Itoa(i) {
+			t.Errorf("row %d is %s", i, id)
+		}
+	}
+	perPage := len(rows)
+	switch {
+	case p.cursor != nil && p.cursor.cap > 0:
+		perPage = min(p.cursor.page, p.cursor.cap)
+	case p.cursor != nil:
+		perPage = p.cursor.page
+	case p.offset.style == offsetOneRow:
+		perPage = 1
+	}
+	if perPage < len(rows) && pages < 2 {
+		t.Errorf("one page held all %d rows", len(rows))
 	}
 }
 
@@ -210,6 +181,62 @@ func TestTheComputeListsPage(t *testing.T) {
 			t.Errorf("%s: %d %v, want a first page short of all three and a token", name, code, out)
 		}
 	}
+	checkComputeListRefusals(t, s, get)
+	if _, out := get(s.listKubeconfigs, ""); out["total"] != float64(0) {
+		t.Errorf("kubeconfigs of an unsettled cluster: %v", out)
+	}
+}
+
+func walkPager(t *testing.T, p pager, rows []any) ([]string, int) {
+	t.Helper()
+	var got []string
+	pages := 0
+	query := ""
+	for pages < 20 {
+		pages++
+		ids, next := pagerPage(t, p, rows, query)
+		got = append(got, ids...)
+		switch {
+		case next != "":
+			query = "pageToken=" + next
+			continue
+		case (p.offset.style == offsetOneRow || p.cursor != nil && p.cursor.firstPageOnly) &&
+			len(got) < len(rows) && len(ids) > 0:
+			query = "offset=" + strconv.Itoa(len(got))
+			continue
+		}
+		break
+	}
+	return got, pages
+}
+
+func pagerPage(t *testing.T, p pager, rows []any, query string) ([]string, string) {
+	t.Helper()
+	code, out := servePage(t, p, rows, query)
+	if code != http.StatusOK {
+		t.Fatalf("?%s: %d %v", query, code, out)
+	}
+	var page []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(out[p.key], &page); err != nil {
+		t.Fatalf("%s: %v", p.key, err)
+	}
+	var ids []string
+	for _, row := range page {
+		ids = append(ids, row.ID)
+	}
+	var next string
+	if raw, ok := out["nextPageToken"]; ok {
+		if err := json.Unmarshal(raw, &next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ids, next
+}
+
+func checkComputeListRefusals(t *testing.T, s *state, get func(http.HandlerFunc, string) (int, map[string]any)) {
+	t.Helper()
 	for query, want := range map[string]int{"pageToken=nope": 400, "pageToken=9": 400} {
 		if code, out := get(s.listClusters, query); code != want {
 			t.Errorf("clusters ?%s: %d %v, want %d", query, code, out, want)
@@ -223,8 +250,5 @@ func TestTheComputeListsPage(t *testing.T) {
 		if code != http.StatusUnprocessableEntity || detailReason(out) != "INVALID_ARGUMENT" {
 			t.Errorf("instance groups ?%s: %d %v, want 422 with details[].reason INVALID_ARGUMENT", query, code, out)
 		}
-	}
-	if _, out := get(s.listKubeconfigs, ""); out["total"] != float64(0) {
-		t.Errorf("kubeconfigs of an unsettled cluster: %v", out)
 	}
 }

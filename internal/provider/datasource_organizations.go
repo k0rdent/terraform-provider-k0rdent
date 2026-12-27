@@ -17,8 +17,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*organizationsDataSource)(nil)
 )
 
-const organizationsDataSourceSuffix = "organizations"
-
 func newOrganizationsDataSource() datasource.DataSource { return &organizationsDataSource{} }
 
 // organizationsDataSource lists the organizations the token can see.

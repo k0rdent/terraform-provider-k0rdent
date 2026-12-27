@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
 // testGit runs git in dir with nothing from the user's config and nothing in
@@ -111,23 +113,7 @@ func TestTagValidation(t *testing.T) {
 	origin := filepath.Join(work, "origin")
 	testGit(t, work, "init", "-q", "-b", "main", origin)
 
-	// A long history, so rev-list prints more than a pipe holds. A check
-	// that stops reading at the first match would see only part of it.
-	var history bytes.Buffer
-	for i := 1; i <= 2001; i++ {
-		fmt.Fprintf(&history, "commit refs/heads/main\nmark :%d\ncommitter t <t@example.invalid> %d +0000\n", i, 1700000000+i)
-		msg := fmt.Sprintf("history %d", i)
-		fmt.Fprintf(&history, "data %d\n%s\n", len(msg), msg)
-		if i > 1 {
-			fmt.Fprintf(&history, "from :%d\n", i-1)
-		}
-		history.WriteString("\n")
-	}
-	imp := exec.Command("git", "fast-import", "--quiet")
-	imp.Dir, imp.Stdin = origin, &history
-	if out, err := imp.CombinedOutput(); err != nil {
-		t.Fatalf("fast-import: %v\n%s", err, out)
-	}
+	seedTagValidationHistory(t, origin)
 	g := func(args ...string) string { t.Helper(); return testGit(t, origin, args...) }
 	g("reset", "-q", "--hard", "main")
 
@@ -226,7 +212,7 @@ func TestTagValidation(t *testing.T) {
 		var out bytes.Buffer
 		output := filepath.Join(t.TempDir(), "output")
 		code := validateTag(tagValidation{env: env{"GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "k0rdent/test",
-			"GITHUB_OUTPUT": output, "RELEASE_TAG": tag, "ALLOW_MAJOR": "0"}, gh: f.gh, dir: clone, out: &out})
+			"GITHUB_OUTPUT": output, "RELEASE_TAG": tag, "ALLOW_MAJOR": "0"}, gh: f.gh, dir: clone, out: cliout.New(&out)})
 		if code == 0 {
 			written, err := os.ReadFile(output) //nolint:gosec // the test's own file
 			if err != nil || !strings.Contains(string(written), "tag="+tag+"\ntag_commit=") {
@@ -321,21 +307,10 @@ func TestTagValidation(t *testing.T) {
 			c.edit(f)
 		}
 		code, out := validate(f, c.tag)
-		switch {
-		case c.want == "" && code != 0:
-			t.Errorf("%s was refused (%s)\n%s", c.tag, c.why, out)
-		case c.want != "" && code == 0:
-			t.Errorf("%s was accepted (%s)", c.tag, c.why)
-		case !strings.Contains(out, c.want):
-			t.Errorf("%s was refused, but not for %s\n%s", c.tag, c.why, out)
-		}
+		checkTagValidationResult(t, c.tag, c.why, c.want, code, out)
 	}
 
-	var out bytes.Buffer
-	if code := validateTag(tagValidation{env: env{"GITHUB_REF": "refs/heads/release-v0.1.x", "RELEASE_TAG": "v0.1.0"}, gh: reset().gh, out: &out}); code == 0 ||
-		!strings.Contains(out.String(), "Dispatcher must run from main") {
-		t.Errorf("a dispatch from another branch was accepted: %d\n%s", code, out.String())
-	}
+	checkDispatchFromMain(t, reset().gh)
 }
 
 // The major gate refuses a tag that raises the major version past the latest
@@ -346,7 +321,7 @@ func TestMajorReleaseGate(t *testing.T) {
 	t.Parallel()
 	gate := func(allow bool, tag string, published ...string) (bool, string) {
 		var out bytes.Buffer
-		ok := majorGate(tag, published, allow, &out, &out)
+		ok := majorGate(tag, published, allow, cliout.New(&out), cliout.New(&out))
 		return ok, out.String()
 	}
 	v0 := []string{"v0.1.0", "v0.2.0-rc.1", "v0.2.0"}
@@ -404,5 +379,47 @@ func TestMajorReleaseGate(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := run([]string{"major", "v1.0.0", "v0.1.0"}, env{"RELEASE_ALLOW_MAJOR": "1"}, &stdout, &stderr); code != 2 {
 		t.Errorf("release major exited %d, want 2 for no such subcommand\n%s", code, stderr.String())
+	}
+}
+
+func seedTagValidationHistory(t *testing.T, origin string) {
+	t.Helper()
+	// A long history, so rev-list prints more than a pipe holds. A check
+	// that stops reading at the first match would see only part of it.
+	var history bytes.Buffer
+	for i := 1; i <= 2001; i++ {
+		fmt.Fprintf(&history, "commit refs/heads/main\nmark :%d\ncommitter t <t@example.invalid> %d +0000\n", i, 1700000000+i)
+		msg := fmt.Sprintf("history %d", i)
+		fmt.Fprintf(&history, "data %d\n%s\n", len(msg), msg)
+		if i > 1 {
+			fmt.Fprintf(&history, "from :%d\n", i-1)
+		}
+		history.WriteString("\n")
+	}
+	imp := exec.Command("git", "fast-import", "--quiet")
+	imp.Dir, imp.Stdin = origin, &history
+	if out, err := imp.CombinedOutput(); err != nil {
+		t.Fatalf("fast-import: %v\n%s", err, out)
+	}
+}
+
+func checkTagValidationResult(t *testing.T, tag, why, want string, code int, out string) {
+	t.Helper()
+	switch {
+	case want == "" && code != 0:
+		t.Errorf("%s was refused (%s)\n%s", tag, why, out)
+	case want != "" && code == 0:
+		t.Errorf("%s was accepted (%s)", tag, why)
+	case !strings.Contains(out, want):
+		t.Errorf("%s was refused, but not for %s\n%s", tag, why, out)
+	}
+}
+
+func checkDispatchFromMain(t *testing.T, runGH gh) {
+	t.Helper()
+	var out bytes.Buffer
+	if code := validateTag(tagValidation{env: env{"GITHUB_REF": "refs/heads/release-v0.1.x", "RELEASE_TAG": "v0.1.0"}, gh: runGH, out: cliout.New(&out)}); code == 0 ||
+		!strings.Contains(out.String(), "Dispatcher must run from main") {
+		t.Errorf("a dispatch from another branch was accepted: %d\n%s", code, out.String())
 	}
 }

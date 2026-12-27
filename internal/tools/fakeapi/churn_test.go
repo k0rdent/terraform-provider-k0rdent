@@ -66,43 +66,10 @@ func TestChurnVariesObservedFieldsAndNothingTheTenantSet(t *testing.T) {
 		_, got, _ := churnRead(t, h, http.MethodGet)
 		seen[got] = true
 
-		var g struct {
-			ID        string `json:"id"`
-			State     string `json:"state"`
-			UpdatedAt string `json:"updatedAt"`
-			NodePools []struct {
-				NodePool      string `json:"nodePool"`
-				DesiredCount  int    `json:"desiredCount"`
-				ReadyCount    *int   `json:"readyCount"`
-				NotReadyCount *int   `json:"notReadyCount"`
-			} `json:"nodePools"`
-		}
-		if err := json.Unmarshal([]byte(got), &g); err != nil {
-			t.Fatalf("decode %q: %v", got, err)
-		}
-		if g.ID != "acc-hosts-fake-churns" || g.State != "active" {
-			t.Errorf("id or state moved: %q", got)
-		}
-		want := map[string]int{"a": 2, "b": 1}
-		for _, p := range g.NodePools {
-			if p.DesiredCount != want[p.NodePool] {
-				t.Errorf("pool %s desiredCount = %d, want %d: only a create or a scale changes it",
-					p.NodePool, p.DesiredCount, want[p.NodePool])
-			}
-			switch {
-			case p.ReadyCount == nil && p.NotReadyCount == nil:
-				sawMissingCounts = true
-			case p.ReadyCount == nil || p.NotReadyCount == nil:
-				t.Errorf("pool %s carries one count without the other: %q", p.NodePool, got)
-			case *p.ReadyCount+*p.NotReadyCount != want[p.NodePool]:
-				t.Errorf("pool %s holds %d+%d hosts, want %d", p.NodePool, *p.ReadyCount, *p.NotReadyCount, want[p.NodePool])
-			case *p.NotReadyCount > 0:
-				sawNotReady = true
-			}
-		}
-		if len(g.NodePools) == 2 && g.NodePools[0].NodePool == "b" {
-			sawReversed = true
-		}
+		missing, notReady, reversed := checkChurnedGroup(t, got)
+		sawMissingCounts = sawMissingCounts || missing
+		sawNotReady = sawNotReady || notReady
+		sawReversed = sawReversed || reversed
 	}
 	if len(seen) < 3 {
 		t.Errorf("six reads answered %d distinct bodies, want at least 3", len(seen))
@@ -111,6 +78,48 @@ func TestChurnVariesObservedFieldsAndNothingTheTenantSet(t *testing.T) {
 		t.Errorf("not every shape appeared in six reads: counts missing %v, a host not ready %v, pools reordered %v",
 			sawMissingCounts, sawNotReady, sawReversed)
 	}
+}
+
+func checkChurnedGroup(t *testing.T, got string) (missing, notReady, reversed bool) {
+	t.Helper()
+	var g struct {
+		ID        string `json:"id"`
+		State     string `json:"state"`
+		UpdatedAt string `json:"updatedAt"`
+		NodePools []struct {
+			NodePool      string `json:"nodePool"`
+			DesiredCount  int    `json:"desiredCount"`
+			ReadyCount    *int   `json:"readyCount"`
+			NotReadyCount *int   `json:"notReadyCount"`
+		} `json:"nodePools"`
+	}
+	if err := json.Unmarshal([]byte(got), &g); err != nil {
+		t.Fatalf("decode %q: %v", got, err)
+	}
+	if g.ID != "acc-hosts-fake-churns" || g.State != "active" {
+		t.Errorf("id or state moved: %q", got)
+	}
+	want := map[string]int{"a": 2, "b": 1}
+	for _, p := range g.NodePools {
+		if p.DesiredCount != want[p.NodePool] {
+			t.Errorf("pool %s desiredCount = %d, want %d: only a create or a scale changes it",
+				p.NodePool, p.DesiredCount, want[p.NodePool])
+		}
+		switch {
+		case p.ReadyCount == nil && p.NotReadyCount == nil:
+			missing = true
+		case p.ReadyCount == nil || p.NotReadyCount == nil:
+			t.Errorf("pool %s carries one count without the other: %q", p.NodePool, got)
+		case *p.ReadyCount+*p.NotReadyCount != want[p.NodePool]:
+			t.Errorf("pool %s holds %d+%d hosts, want %d", p.NodePool, *p.ReadyCount, *p.NotReadyCount, want[p.NodePool])
+		case *p.NotReadyCount > 0:
+			notReady = true
+		}
+	}
+	if len(g.NodePools) == 2 && g.NodePools[0].NodePool == "b" {
+		reversed = true
+	}
+	return missing, notReady, reversed
 }
 
 // A list answer varies each marked row and leaves the others alone.
@@ -196,52 +205,61 @@ func TestChurnMovesObservedState(t *testing.T) {
 	var sawExpiry, sawReplicaDip, sawTarget bool
 	for range 6 {
 		_, got, _ := churnRead(t, h, http.MethodGet)
-		var c struct {
-			State        string `json:"state"`
-			StateMessage string `json:"stateMessage"`
-			Health       struct {
-				State     string  `json:"state"`
-				ExpiresAt *string `json:"expiresAt"`
-			} `json:"health"`
-			ControlPlane struct {
-				Hosted struct {
-					ReadyReplicas       int `json:"readyReplicas"`
-					UnavailableReplicas int `json:"unavailableReplicas"`
-				} `json:"hosted"`
-			} `json:"controlPlane"`
-			NodePools []struct {
-				NodeCount       int  `json:"nodeCount"`
-				TargetNodeCount *int `json:"targetNodeCount"`
-			} `json:"nodePools"`
-		}
-		if err := json.Unmarshal([]byte(got), &c); err != nil {
-			t.Fatal(err)
-		}
-		// A settled cluster's state doesn't churn: see churnObject.
-		if c.State != "active" || c.StateMessage != "" {
-			t.Errorf("a settled cluster read %q with message %q: %s", c.State, c.StateMessage, got)
-		}
-		if c.Health.State != "unknown" && c.Health.ExpiresAt != nil {
-			sawExpiry = true
-		}
-		if hosted := c.ControlPlane.Hosted; hosted.ReadyReplicas+hosted.UnavailableReplicas != 3 {
-			t.Errorf("replicas don't add up to 3: %s", got)
-		} else if hosted.ReadyReplicas < 3 {
-			sawReplicaDip = true
-		}
-		for _, p := range c.NodePools {
-			if p.TargetNodeCount != nil {
-				sawTarget = true
-				if *p.TargetNodeCount != p.NodeCount {
-					t.Errorf("a target that isn't the settled count: %s", got)
-				}
-			}
-		}
+		expiry, replicaDip, target := checkChurnedCluster(t, got)
+		sawExpiry = sawExpiry || expiry
+		sawReplicaDip = sawReplicaDip || replicaDip
+		sawTarget = sawTarget || target
 	}
 	if !sawExpiry || !sawReplicaDip || !sawTarget {
 		t.Errorf("not every shape appeared: expiry %v, replica dip %v, pool target %v",
 			sawExpiry, sawReplicaDip, sawTarget)
 	}
+}
+
+func checkChurnedCluster(t *testing.T, got string) (expiry, replicaDip, target bool) {
+	t.Helper()
+	var c struct {
+		State        string `json:"state"`
+		StateMessage string `json:"stateMessage"`
+		Health       struct {
+			State     string  `json:"state"`
+			ExpiresAt *string `json:"expiresAt"`
+		} `json:"health"`
+		ControlPlane struct {
+			Hosted struct {
+				ReadyReplicas       int `json:"readyReplicas"`
+				UnavailableReplicas int `json:"unavailableReplicas"`
+			} `json:"hosted"`
+		} `json:"controlPlane"`
+		NodePools []struct {
+			NodeCount       int  `json:"nodeCount"`
+			TargetNodeCount *int `json:"targetNodeCount"`
+		} `json:"nodePools"`
+	}
+	if err := json.Unmarshal([]byte(got), &c); err != nil {
+		t.Fatal(err)
+	}
+	// A settled cluster's state doesn't churn: see churnObject.
+	if c.State != "active" || c.StateMessage != "" {
+		t.Errorf("a settled cluster read %q with message %q: %s", c.State, c.StateMessage, got)
+	}
+	if c.Health.State != "unknown" && c.Health.ExpiresAt != nil {
+		expiry = true
+	}
+	if hosted := c.ControlPlane.Hosted; hosted.ReadyReplicas+hosted.UnavailableReplicas != 3 {
+		t.Errorf("replicas don't add up to 3: %s", got)
+	} else if hosted.ReadyReplicas < 3 {
+		replicaDip = true
+	}
+	for _, p := range c.NodePools {
+		if p.TargetNodeCount != nil {
+			target = true
+			if *p.TargetNodeCount != p.NodeCount {
+				t.Errorf("a target that isn't the settled count: %s", got)
+			}
+		}
+	}
+	return expiry, replicaDip, target
 }
 
 // A file store's etag names its revision, and a server-driven transition is

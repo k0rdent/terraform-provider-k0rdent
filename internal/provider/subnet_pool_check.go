@@ -29,7 +29,7 @@ import (
 
 // addressPool reads a pool, once per process, for the plan-time check and for
 // a subnet's read. It's false when the read failed or answered no pool.
-func (m *Meta) addressPool(ctx context.Context, region, id string) (k0rdent.AddressPool, bool) {
+func addressPool(ctx context.Context, m *Meta, region, id string) (k0rdent.AddressPool, bool) {
 	return m.addressPools.get(region+"/"+id, func() (k0rdent.AddressPool, bool) {
 		got, err := m.Client.GetAddressPoolWithResponse(ctx, region, id)
 		if err != nil || got.JSON200 == nil {
@@ -78,7 +78,7 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	if !ok {
 		return
 	}
-	got, ok := meta.addressPool(ctx, poolRegion, id)
+	got, ok := addressPool(ctx, meta, poolRegion, id)
 	if !ok {
 		return
 	}

@@ -63,44 +63,50 @@ func TestAGroupMarkedToDeleteSlowlyStaysDeletingThenGoes(t *testing.T) {
 func TestAClusterBeingTornDownKeepsItsNodePools(t *testing.T) {
 	for _, displayName := range []string{"c", teardownFails} {
 		t.Run(displayName, func(t *testing.T) {
-			s := newState()
-			body := `{"id":"c","clusterType":"` + inferenceRef + `/versions/` + inferenceV2 +
-				`","displayName":"` + displayName + `","sshAccess":[{"username":"ops","sshPublicKeys":["k"]}]}`
-			if code, out := call(t, s.createCluster, http.MethodPost, "", body); code != http.StatusCreated {
-				t.Fatalf("create: %d %v", code, out)
-			}
-			var active map[string]any
-			for range 10 {
-				if _, active = read(t, s); active["state"] == "active" {
-					break
-				}
-			}
-			if fmt.Sprint(active["nodeCount"]) == "0" {
-				t.Fatalf("the active cluster has no nodes, so this can't tell a teardown apart: %v", active)
-			}
-			if code, out := call(t, s.deleteCluster, http.MethodDelete, "c", ""); code != http.StatusNoContent {
-				t.Fatalf("delete: %d %v", code, out)
-			}
-			want := "deleting"
-			if displayName == teardownFails {
-				want = "failed"
-			}
-			var got map[string]any
-			for range 10 {
-				if _, got = read(t, s); got["state"] == want {
-					break
-				}
-			}
-			if got["state"] != want || fmt.Sprint(got["nodePools"]) != fmt.Sprint(active["nodePools"]) ||
-				fmt.Sprint(got["nodeCount"]) != fmt.Sprint(active["nodeCount"]) {
-				t.Errorf("state %v, nodePools %v, nodeCount %v, want %s with the active cluster's %v and %v",
-					got["state"], got["nodePools"], got["nodeCount"], want, active["nodePools"], active["nodeCount"])
-			}
-			if _, users := clusterSSHAccess(s); users != "[]" {
-				t.Errorf("SSH users = %s, want [] once the delete started", users)
-			}
+			checkClustersTeardownPools(t, displayName)
 		})
 	}
+}
+
+func checkClustersTeardownPools(t *testing.T, displayName string) {
+	t.Helper()
+	s := newState()
+	body := `{"id":"c","clusterType":"` + inferenceRef + `/versions/` + inferenceV2 +
+		`","displayName":"` + displayName + `","sshAccess":[{"username":"ops","sshPublicKeys":["k"]}]}`
+	if code, out := call(t, s.createCluster, http.MethodPost, "", body); code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	active := readClusterUntil(t, s, "active")
+	if fmt.Sprint(active["nodeCount"]) == "0" {
+		t.Fatalf("the active cluster has no nodes, so this can't tell a teardown apart: %v", active)
+	}
+	if code, out := call(t, s.deleteCluster, http.MethodDelete, "c", ""); code != http.StatusNoContent {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	want := "deleting"
+	if displayName == teardownFails {
+		want = "failed"
+	}
+	got := readClusterUntil(t, s, want)
+	if got["state"] != want || fmt.Sprint(got["nodePools"]) != fmt.Sprint(active["nodePools"]) ||
+		fmt.Sprint(got["nodeCount"]) != fmt.Sprint(active["nodeCount"]) {
+		t.Errorf("state %v, nodePools %v, nodeCount %v, want %s with the active cluster's %v and %v",
+			got["state"], got["nodePools"], got["nodeCount"], want, active["nodePools"], active["nodeCount"])
+	}
+	if _, users := clusterSSHAccess(s); users != "[]" {
+		t.Errorf("SSH users = %s, want [] once the delete started", users)
+	}
+}
+
+func readClusterUntil(t *testing.T, s *state, want string) map[string]any {
+	t.Helper()
+	var got map[string]any
+	for range 10 {
+		if _, got = read(t, s); got["state"] == want {
+			break
+		}
+	}
+	return got
 }
 
 // A cluster marked to create and delete slowly stays `creating` for slowReads

@@ -57,6 +57,12 @@ type Note struct {
 // only: every entry in the directory is still checked.
 const noChangelogLabel = "no-changelog-needed"
 
+// The two new-* types whose body isn't a type name.
+const (
+	typeNewGuide    = "new-guide"
+	typeNewFunction = "new-function"
+)
+
 // The section each type renders under, in the order the specification lists
 // them. FEATURES gathers every new-* type, as the AWS template does.
 var sections = []struct {
@@ -65,7 +71,7 @@ var sections = []struct {
 }{
 	{"BREAKING CHANGES", []string{"breaking-change"}},
 	{"NOTES", []string{"note"}},
-	{"FEATURES", []string{"new-resource", "new-data-source", "new-ephemeral", "new-list-resource", "new-action", "new-function", "new-guide"}},
+	{"FEATURES", []string{"new-resource", "new-data-source", "new-ephemeral", "new-list-resource", "new-action", typeNewFunction, typeNewGuide}},
 	{"ENHANCEMENTS", []string{"enhancement"}},
 	{"BUG FIXES", []string{"bug"}},
 }
@@ -78,8 +84,8 @@ var featureLabels = map[string]string{
 	"new-ephemeral":     "New Ephemeral Resource",
 	"new-list-resource": "New List Resource",
 	"new-action":        "New Action",
-	"new-function":      "New Function",
-	"new-guide":         "New Guide",
+	typeNewFunction:     "New Function",
+	typeNewGuide:        "New Guide",
 }
 
 func knownTypes() []string {
@@ -107,11 +113,7 @@ var (
 // Here anything that isn't a well-formed block is refused.
 func parse(name, body, prefix string) ([]Note, []string) {
 	issue := strings.TrimSuffix(name, ".txt")
-	typeName := regexp.QuoteMeta(prefix) + `[a-z0-9_]+`
-	subsystem := regexp.MustCompile(`^(provider|(resource|data-source|ephemeral-resource|list-resource|action)/` +
-		typeName + `|function/` + functionID + `): \S`)
-	bareName := regexp.MustCompile(`^` + typeName + `$`)
-	bareFunction := regexp.MustCompile(`^` + functionID + `$`)
+	rules := newBodyRules(prefix)
 
 	var notes []Note
 	var problems []string
@@ -131,17 +133,8 @@ func parse(name, body, prefix string) ([]Note, []string) {
 			continue
 		}
 		start, typ := i+1, m[1]
-		var text []string
-		closed := false
-		for i++; i < len(lines); i++ {
-			if lines[i] == "```" {
-				closed = true
-				break
-			}
-			if t := strings.TrimSpace(lines[i]); t != "" {
-				text = append(text, t)
-			}
-		}
+		text, end, closed := blockText(lines, i+1)
+		i = end
 		if !closed {
 			report(start, "the block is never closed with ``` on a line of its own")
 			break
@@ -154,32 +147,68 @@ func parse(name, body, prefix string) ([]Note, []string) {
 			report(start, "a block holds one note on one line, and this one has %d lines", len(text))
 			continue
 		}
-		note := Note{Type: typ, Body: text[0], Issue: issue}
-		switch {
-		case typ == "new-guide":
-		case typ == "new-function":
-			if !bareFunction.MatchString(note.Body) {
-				report(start, "a new-function block holds only the function's name, such as parse_id, and this one says %q", note.Body)
-				continue
-			}
-		case strings.HasPrefix(typ, "new-"):
-			if !bareName.MatchString(note.Body) {
-				report(start, "a %s block holds only the type name, such as %sproject, without backticks, and this one says %q", typ, prefix, note.Body)
-				continue
-			}
-		default:
-			if !subsystem.MatchString(note.Body) {
-				report(start, "a %s note starts with what it changes and a colon, such as \"resource/%sproject: \", "+
-					"\"data-source/%sregions: \" or \"provider: \", and this one says %q", typ, prefix, prefix, note.Body)
-				continue
-			}
+		if problem := rules.problem(typ, text[0]); problem != "" {
+			report(start, "%s", problem)
+			continue
 		}
-		notes = append(notes, note)
+		notes = append(notes, Note{Type: typ, Body: text[0], Issue: issue})
 	}
 	if len(notes) == 0 && len(problems) == 0 {
 		problems = append(problems, name+": holds no release-note block")
 	}
 	return notes, problems
+}
+
+// blockText reads a block's lines from from on, without blank ones. It
+// returns the index of the closing fence, and whether there was one.
+func blockText(lines []string, from int) (text []string, end int, closed bool) {
+	for end = from; end < len(lines); end++ {
+		if lines[end] == "```" {
+			return text, end, true
+		}
+		if t := strings.TrimSpace(lines[end]); t != "" {
+			text = append(text, t)
+		}
+	}
+	return text, end, false
+}
+
+// bodyRules is what a note's one line must look like, by type.
+type bodyRules struct {
+	prefix                            string
+	subsystem, bareName, bareFunction *regexp.Regexp
+}
+
+func newBodyRules(prefix string) bodyRules {
+	typeName := regexp.QuoteMeta(prefix) + `[a-z0-9_]+`
+	return bodyRules{
+		prefix: prefix,
+		subsystem: regexp.MustCompile(`^(provider|(resource|data-source|ephemeral-resource|list-resource|action)/` +
+			typeName + `|function/` + functionID + `): \S`),
+		bareName:     regexp.MustCompile(`^` + typeName + `$`),
+		bareFunction: regexp.MustCompile(`^` + functionID + `$`),
+	}
+}
+
+// problem says what's wrong with a note of type typ, or is "" when nothing.
+func (r bodyRules) problem(typ, body string) string {
+	switch {
+	case typ == typeNewGuide:
+	case typ == typeNewFunction:
+		if !r.bareFunction.MatchString(body) {
+			return fmt.Sprintf("a new-function block holds only the function's name, such as parse_id, and this one says %q", body)
+		}
+	case strings.HasPrefix(typ, "new-"):
+		if !r.bareName.MatchString(body) {
+			return fmt.Sprintf("a %s block holds only the type name, such as %sproject, without backticks, and this one says %q", typ, r.prefix, body)
+		}
+	default:
+		if !r.subsystem.MatchString(body) {
+			return fmt.Sprintf("a %s note starts with what it changes and a colon, such as \"resource/%sproject: \", "+
+				"\"data-source/%sregions: \" or \"provider: \", and this one says %q", typ, r.prefix, r.prefix, body)
+		}
+	}
+	return ""
 }
 
 // notAnEntry is a file in the directory that isn't an entry: the guide, and
@@ -330,6 +359,19 @@ func labels(s string) []string {
 	return out
 }
 
+// providerFirst orders provider-wide note lines before the rest, and then
+// alphabetically.
+func providerFirst(a, b string) int {
+	pa, pb := strings.HasPrefix(a, "* provider: "), strings.HasPrefix(b, "* provider: ")
+	if pa != pb {
+		if pa {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
 // render writes one release's section. An empty date is the unreleased
 // section, which the specification heads "(Unreleased)".
 //
@@ -357,16 +399,7 @@ func render(notes []Note, version, date, repo string) string {
 		if len(lines) == 0 {
 			continue
 		}
-		slices.SortStableFunc(lines, func(a, b string) int {
-			pa, pb := strings.HasPrefix(a, "* provider: "), strings.HasPrefix(b, "* provider: ")
-			if pa != pb {
-				if pa {
-					return -1
-				}
-				return 1
-			}
-			return strings.Compare(a, b)
-		})
+		slices.SortStableFunc(lines, providerFirst)
 		fmt.Fprintf(&b, "\n%s:\n\n%s\n", s.heading, strings.Join(lines, "\n"))
 	}
 	return b.String()
@@ -378,7 +411,7 @@ func line(n Note, repo string) string {
 		ref = fmt.Sprintf(" ([#%s](%s/pull/%s))", n.Issue, repo, n.Issue)
 	}
 	switch label := featureLabels[n.Type]; {
-	case n.Type == "new-guide":
+	case n.Type == typeNewGuide:
 		return "* **" + label + ":** " + n.Body + ref
 	case label != "":
 		return "* **" + label + ":** `" + n.Body + "`" + ref
@@ -416,12 +449,7 @@ func main() {
 			}
 			problems = append(problems, prCheck(pull, labels(*labelsF), changes)...)
 		}
-		for _, p := range problems {
-			fmt.Fprintln(os.Stderr, "changelog: "+p)
-		}
-		if len(problems) > 0 {
-			fail(fmt.Sprintf("%d problem(s)", len(problems)))
-		}
+		failOn(problems, fmt.Sprintf("%d problem(s)", len(problems)))
 		notes, _ := load(*dir, *prefix)
 		fmt.Printf("changelog: %d note(s) in %s, all well formed\n", len(notes), *dir)
 		return
@@ -436,16 +464,23 @@ func main() {
 		}
 	}
 	notes, problems := load(*dir, *prefix)
-	for _, p := range problems {
-		fmt.Fprintln(os.Stderr, "changelog: "+p)
-	}
-	if len(problems) > 0 {
-		fail("fix the entries before rendering them")
-	}
+	failOn(problems, "fix the entries before rendering them")
 	fmt.Print(render(notes, *version, *date, *repo))
 }
 
 func fail(msg string) {
-	fmt.Fprintln(os.Stderr, "changelog: "+msg)
+	say(msg)
 	os.Exit(1)
 }
+
+// failOn says each problem, then fails with msg if there was one.
+func failOn(problems []string, msg string) {
+	for _, p := range problems {
+		say(p)
+	}
+	if len(problems) > 0 {
+		fail(msg)
+	}
+}
+
+func say(msg string) { fmt.Fprintln(os.Stderr, "changelog: "+msg) }

@@ -36,6 +36,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
 const (
@@ -57,19 +59,29 @@ func (e errCantRun) Error() string { return e.msg }
 
 func cantRun(format string, args ...any) error { return errCantRun{fmt.Sprintf(format, args...)} }
 
+// unreadable is the error for a file the check needs and can't read.
+func unreadable(path string, err error) error { return cantRun("can't read %s: %v", path, err) }
+
 func run(args []string, stdout, stderr io.Writer) int {
+	out, errOut := cliout.New(stdout), cliout.New(stderr)
 	if len(args) > 0 && args[0] == "--hash" {
 		line, err := hashLine(args[1:])
+		if err == nil {
+			out.Println(line)
+			err = out.Err()
+		}
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			errOut.Println(err)
 			return 2
 		}
-		fmt.Fprintln(stdout, line)
 		return 0
 	}
-	hits, err := check(args, stdout)
+	hits, err := check(args, out)
+	if err == nil {
+		err = out.Err()
+	}
 	if err != nil {
-		fmt.Fprintf(stderr, "public text: %v\n", err)
+		errOut.Printf("public text: %v\n", err)
 		return 2
 	}
 	if hits > 0 {
@@ -116,7 +128,7 @@ type rules struct {
 func eachEntry(path string, f func(where, line string) error) error {
 	raw, err := os.ReadFile(path) //nolint:gosec // a rules file in this repository
 	if err != nil {
-		return cantRun("can't read %s: %v", path, err)
+		return unreadable(path, err)
 	}
 	for n, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
 		if t := strings.TrimSpace(line); t != "" && !strings.HasPrefix(t, "#") {
@@ -194,25 +206,7 @@ type hashedHit struct{ rule, tok string }
 func (r rules) hashedHits(line string) []hashedHit {
 	var hits []hashedHit
 	for _, w := range word.FindAllString(line, -1) {
-		w = strings.TrimRight(w, ".-")
-		cuts, ends := []int{0}, []int{}
-		for i := range len(w) {
-			if w[i] == '-' || w[i] == '.' {
-				cuts = append(cuts, i+1)
-				ends = append(ends, i)
-			}
-		}
-		ends = append(ends, len(w))
-		var tries []string
-		// A run is at most maxParts parts, so a long hyphenated or dotted word
-		// costs a few tries per part rather than one per pair of parts.
-		for n, a := range cuts {
-			for _, b := range ends[n:min(n+maxParts, len(ends))] {
-				tries = append(tries, w[a:b], w[a:min(b+1, len(w))])
-			}
-		}
-		slices.Sort(tries)
-		for _, t := range slices.Compact(tries) {
+		for _, t := range wordRuns(strings.TrimRight(w, ".-")) {
 			for _, flags := range []string{"i", "-"} {
 				if name, ok := r.hashed[flags][digest(t, flags)]; ok {
 					hits = append(hits, hashedHit{name, t})
@@ -221,6 +215,29 @@ func (r rules) hashedHits(line string) []hashedHit {
 		}
 	}
 	return hits
+}
+
+// wordRuns is every run of whole parts of w, with and without the mark after
+// it, sorted and without repeats.
+func wordRuns(w string) []string {
+	cuts, ends := []int{0}, []int{}
+	for i := range len(w) {
+		if w[i] == '-' || w[i] == '.' {
+			cuts = append(cuts, i+1)
+			ends = append(ends, i)
+		}
+	}
+	ends = append(ends, len(w))
+	var tries []string
+	// A run is at most maxParts parts, so a long hyphenated or dotted word
+	// costs a few tries per part rather than one per pair of parts.
+	for n, a := range cuts {
+		for _, b := range ends[n:min(n+maxParts, len(ends))] {
+			tries = append(tries, w[a:b], w[a:min(b+1, len(w))])
+		}
+	}
+	slices.Sort(tries)
+	return slices.Compact(tries)
 }
 
 func git(args ...string) ([]byte, error) {
@@ -261,7 +278,7 @@ func (rep *report) add(name, pattern string, h hit) {
 	rep.hits[key] = append(rep.hits[key], h)
 }
 
-func check(args []string, stdout io.Writer) (int, error) {
+func check(args []string, stdout *cliout.Writer) (int, error) {
 	start, err := os.Getwd()
 	if err != nil {
 		return 0, cantRun("%v", err)
@@ -290,136 +307,186 @@ func check(args []string, stdout io.Writer) (int, error) {
 	// texts are scanned instead of files. identities are each commit's author
 	// and committer, "Name <address>", checked under the ai-tool rule only: a
 	// person's own name and address belong there.
-	var texts, identities []source
-	var paths []string
-	commits := 0
+	var in scanned
 	switch {
 	case textMode:
-		for len(args) > 0 {
-			switch {
-			case args[0] == "--commits" && len(args) > 1:
-				log, err := git("log", "-z", "--format=%H%n%an <%ae>%n%cn <%ce>%n%B", "--end-of-options", args[1], "--")
-				if err != nil {
-					return 0, err
-				}
-				for _, entry := range bytes.Split(log, []byte{0}) {
-					if len(entry) == 0 {
-						continue
-					}
-					parts := append(bytes.SplitN(entry, []byte("\n"), 4), nil, nil, nil)
-					commit := "commit " + string(parts[0])[:min(12, len(parts[0]))]
-					texts = append(texts, source{commit, parts[3]})
-					identities = append(identities, source{commit + " author", parts[1]}, source{commit + " committer", parts[2]})
-					commits++
-				}
-				args = args[2:]
-			case args[0] == "--text" && len(args) > 2:
-				file := args[2]
-				if !filepath.IsAbs(file) {
-					file = filepath.Join(start, file)
-				}
-				data, err := os.ReadFile(file) //nolint:gosec // the file the caller names
-				if err != nil {
-					return 0, cantRun("can't read %s: %v", args[2], err)
-				}
-				texts = append(texts, source{args[1], data})
-				args = args[3:]
-			default:
-				return 0, cantRun("--commits RANGE and --text NAME FILE go together, and with nothing else")
-			}
+		in, err = readTexts(args, start)
+		if err == nil && len(in.identities) > 0 && len(toolRules) == 0 {
+			err = cantRun("%s has no ai-tool rule to check commit authors and committers against", denyFile)
 		}
-		if len(identities) > 0 && len(toolRules) == 0 {
-			return 0, cantRun("%s has no ai-tool rule to check commit authors and committers against", denyFile)
-		}
-	case staged:
-		if len(args) > 1 {
-			return 0, cantRun("--staged takes no files")
-		}
-		out, err := git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
-		if err != nil {
-			return 0, err
-		}
-		paths = nonEmpty(strings.Split(string(out), "\x00"))
+	case staged && len(args) > 1:
+		err = cantRun("--staged takes no files")
 	default:
-		out, err := git(append([]string{"ls-files", "-z", "--"}, args...)...)
-		if err != nil {
-			return 0, err
-		}
-		paths = nonEmpty(strings.Split(string(out), "\x00"))
-		if len(args) > 0 && len(paths) == 0 {
-			return 0, cantRun("none of %s is tracked", strings.Join(args, " "))
-		}
+		in.paths, err = trackedPaths(args, staged)
+	}
+	if err != nil {
+		return 0, err
 	}
 
 	rep := &report{hits: map[string][]hit{}, rule: map[string][2]string{}}
-	scan := func(path string, data []byte, rs []rule, useHashed bool) {
-		for n, line := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
-			for _, ru := range rs {
-				for _, tok := range ru.rx.FindAllString(line, -1) {
-					if !r.allowed(path, tok) {
-						rep.add(ru.name, ru.pattern, hit{path, n + 1, tok})
-					}
-				}
-			}
-			if !useHashed {
-				continue
-			}
-			for _, h := range r.hashedHits(line) {
-				if !r.allowed(path, h.tok) {
-					rep.add(h.rule, "a word in "+hashedFile, hit{path, n + 1, h.tok})
-				}
-			}
-		}
+	for _, t := range in.texts {
+		rep.scan(r, t.name, t.data, r.deny, true)
 	}
-	for _, t := range texts {
-		scan(t.name, t.data, r.deny, true)
-	}
-	for _, path := range paths {
+	for _, path := range in.paths {
 		data, err := content(path, staged)
 		if err != nil {
 			return 0, err
 		}
 		// Binary, as grep -I would skip it.
 		if data != nil && !bytes.Contains(data[:min(8000, len(data))], []byte{0}) {
-			scan(path, data, r.deny, true)
+			rep.scan(r, path, data, r.deny, true)
 		}
 	}
-	for _, id := range identities {
-		scan(id.name, id.data, toolRules, false)
+	for _, id := range in.identities {
+		rep.scan(r, id.name, id.data, toolRules, false)
 	}
 
-	annotate := os.Getenv("GITHUB_ACTIONS") == "true"
+	total := rep.print(stdout, os.Getenv("GITHUB_ACTIONS") == "true", textMode)
+	stdout.Printf("public text: %d hit(s) in %s\n", total, in.where(textMode, staged))
+	if total > 0 {
+		stdout.Printf("Reword each hit, or add a narrow PATH:MATCH line to %s when it is meant to be there.\n", allowFile)
+	}
+	return total, nil
+}
+
+// scanned is what a run reads: commit messages and texts, the commits'
+// identities, or files by path.
+type scanned struct {
+	texts, identities []source
+	paths             []string
+	commits           int
+}
+
+// where says what the run read, for its summary line.
+func (in scanned) where(textMode, staged bool) string {
+	switch {
+	case textMode:
+		return fmt.Sprintf("%d commit message(s) and %d text(s)", in.commits, len(in.texts)-in.commits)
+	case staged:
+		return fmt.Sprintf("%d staged file(s)", len(in.paths))
+	}
+	return fmt.Sprintf("%d tracked file(s)", len(in.paths))
+}
+
+// readTexts reads --commits RANGE and --text NAME FILE arguments. A relative
+// FILE is read from start, the directory the run began in.
+func readTexts(args []string, start string) (scanned, error) {
+	var in scanned
+	for len(args) > 0 {
+		switch {
+		case args[0] == "--commits" && len(args) > 1:
+			if err := in.addCommits(args[1]); err != nil {
+				return in, err
+			}
+			args = args[2:]
+		case args[0] == "--text" && len(args) > 2:
+			file := args[2]
+			if !filepath.IsAbs(file) {
+				file = filepath.Join(start, file)
+			}
+			data, err := os.ReadFile(file) //nolint:gosec // the file the caller names
+			if err != nil {
+				return in, unreadable(args[2], err)
+			}
+			in.texts = append(in.texts, source{args[1], data})
+			args = args[3:]
+		default:
+			return in, cantRun("--commits RANGE and --text NAME FILE go together, and with nothing else")
+		}
+	}
+	return in, nil
+}
+
+// addCommits adds the message, author and committer of each commit in
+// revisions.
+func (in *scanned) addCommits(revisions string) error {
+	log, err := git("log", "-z", "--format=%H%n%an <%ae>%n%cn <%ce>%n%B", "--end-of-options", revisions, "--")
+	if err != nil {
+		return err
+	}
+	for _, entry := range bytes.Split(log, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		parts := append(bytes.SplitN(entry, []byte("\n"), 4), nil, nil, nil)
+		commit := "commit " + string(parts[0])[:min(12, len(parts[0]))]
+		in.texts = append(in.texts, source{commit, parts[3]})
+		in.identities = append(in.identities, source{commit + " author", parts[1]}, source{commit + " committer", parts[2]})
+		in.commits++
+	}
+	return nil
+}
+
+// trackedPaths lists the staged files, or the tracked ones among args, or
+// every tracked file when there are no args.
+func trackedPaths(args []string, staged bool) ([]string, error) {
+	if staged {
+		out, err := git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
+		if err != nil {
+			return nil, err
+		}
+		return nonEmpty(strings.Split(string(out), "\x00")), nil
+	}
+	out, err := git(append([]string{"ls-files", "-z", "--"}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	paths := nonEmpty(strings.Split(string(out), "\x00"))
+	if len(args) > 0 && len(paths) == 0 {
+		return nil, cantRun("none of %s is tracked", strings.Join(args, " "))
+	}
+	return paths, nil
+}
+
+// scan adds each match of rs in data that r doesn't allow at path, and each
+// hashed word too when useHashed is set.
+func (rep *report) scan(r rules, path string, data []byte, rs []rule, useHashed bool) {
+	for n, line := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+		rep.scanLine(r, path, n+1, line, rs)
+		if !useHashed {
+			continue
+		}
+		for _, h := range r.hashedHits(line) {
+			if !r.allowed(path, h.tok) {
+				rep.add(h.rule, "a word in "+hashedFile, hit{path, n + 1, h.tok})
+			}
+		}
+	}
+}
+
+// scanLine adds each match of rs in line n that r doesn't allow at path.
+func (rep *report) scanLine(r rules, path string, n int, line string, rs []rule) {
+	for _, ru := range rs {
+		for _, tok := range ru.rx.FindAllString(line, -1) {
+			if !r.allowed(path, tok) {
+				rep.add(ru.name, ru.pattern, hit{path, n, tok})
+			}
+		}
+	}
+}
+
+// print writes every hit by rule, with a GitHub annotation for each when
+// annotate is set, and returns how many there were.
+func (rep *report) print(stdout *cliout.Writer, annotate, textMode bool) int {
 	total := 0
 	for _, key := range rep.keys {
 		name, pattern := rep.rule[key][0], rep.rule[key][1]
 		found := rep.hits[key]
-		fmt.Fprintf(stdout, "== %s (%d hits) /%s/\n", name, len(found), pattern)
+		stdout.Printf("== %s (%d hits) /%s/\n", name, len(found), pattern)
 		for _, h := range found {
 			path, tok := shown(h.path), shown(h.tok)
-			fmt.Fprintf(stdout, "%s:%d:%s\n", path, h.line, tok)
+			stdout.Printf("%s:%d:%s\n", path, h.line, tok)
 			switch {
 			case annotate && textMode:
-				fmt.Fprintf(stdout, "::error title=public text::%s\n", esc(fmt.Sprintf("rule %s matched %s in %s line %d", name, strconv.Quote(tok), path, h.line), false))
+				stdout.Printf("::error title=public text::%s\n", esc(fmt.Sprintf("rule %s matched %s in %s line %d", name, strconv.Quote(tok), path, h.line), false))
 			case annotate:
-				fmt.Fprintf(stdout, "::error file=%s,line=%d::%s\n", esc(path, true), h.line, esc(fmt.Sprintf("public text rule %s matched %s", name, strconv.Quote(tok)), false))
+				stdout.Printf("::error file=%s,line=%d::%s\n", esc(path, true), h.line, esc(fmt.Sprintf("public text rule %s matched %s", name, strconv.Quote(tok)), false))
 			}
 		}
-		fmt.Fprintln(stdout)
+		stdout.Println()
 		total += len(found)
 	}
-
-	where := fmt.Sprintf("%d tracked file(s)", len(paths))
-	switch {
-	case textMode:
-		where = fmt.Sprintf("%d commit message(s) and %d text(s)", commits, len(texts)-commits)
-	case staged:
-		where = fmt.Sprintf("%d staged file(s)", len(paths))
-	}
-	fmt.Fprintf(stdout, "public text: %d hit(s) in %s\n", total, where)
-	if total > 0 {
-		fmt.Fprintf(stdout, "Reword each hit, or add a narrow PATH:MATCH line to %s when it is meant to be there.\n", allowFile)
-	}
-	return total, nil
+	return total
 }
 
 func nonEmpty(s []string) []string {
@@ -438,7 +505,7 @@ func content(path string, staged bool) ([]byte, error) {
 	}
 	data, err := os.ReadFile(path) //nolint:gosec // a tracked file
 	if err != nil {
-		return nil, cantRun("can't read %s: %v", path, err)
+		return nil, unreadable(path, err)
 	}
 	return data, nil
 }

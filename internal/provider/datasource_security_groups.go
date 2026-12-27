@@ -130,12 +130,12 @@ func (d *securityGroupsDataSource) Schema(_ context.Context, _ datasource.Schema
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"id":           schema.StringAttribute{Computed: true, MarkdownDescription: "The group's name."},
-						"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
+						"display_name": readDisplayNameAttribute(),
 						"tags":         listedTagsAttribute(),
 						"rule_count":   schema.Int64Attribute{Computed: true, MarkdownDescription: "Rules in the group, ingress plus egress."},
 						"owner_kind":   schema.StringAttribute{Computed: true, MarkdownDescription: "`vpc` on a platform-owned default group, null on a tenant's own."},
-						"state":        schema.StringAttribute{Computed: true, MarkdownDescription: "Lifecycle state as last read from the platform."},
-						"self_link":    schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."},
+						"state":        readStateAttribute(),
+						"self_link":    readSelfLinkAttribute(),
 					},
 				},
 			},
@@ -385,14 +385,14 @@ func (d *vpcPeeringsDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"id":           schema.StringAttribute{Computed: true, MarkdownDescription: "The peering's name."},
-						"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
+						"display_name": readDisplayNameAttribute(),
 						"tags":         listedTagsAttribute(),
 						"remote_vpc":   schema.StringAttribute{Computed: true, MarkdownDescription: "Reference to the counterpart VPC."},
 						"state": schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "State of this side only. `active` does not mean traffic flows.",
 						},
-						"self_link": schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."},
+						"self_link": readSelfLinkAttribute(),
 					},
 				},
 			},

@@ -17,9 +17,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// The optional path element that pins a ClusterType version.
-const versionsSegment = "/versions/"
-
 // clusterTypeRefMatch says whether a `clusterType` value returned by the server
 // is the same binding the user asked for, and how it differed.
 type clusterTypeRefMatch int
@@ -97,33 +94,6 @@ func clusterTypeRefReplacement() planmodifier.String {
 	return stringplanmodifier.RequiresReplaceIf(clusterTypeRefRequiresReplace, desc, desc)
 }
 
-// clusterTypeVersionGuard is clusterTypeRefReplacement for a cluster: another
-// version of the same ClusterType is never a replacement, since that would destroy
-// the cluster to change its version. Whether it is an upgrade or a refusal needs the
-// version list, so the resource's ModifyPlan decides.
-func clusterTypeVersionGuard() planmodifier.String {
-	const desc = "replaced only when the new reference names a different ClusterType, and " +
-		"another version of the same one is upgraded in place or refused"
-	return stringplanmodifier.RequiresReplaceIf(func(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
-		if isAdoptOnly(ctx, req.Config) {
-			return
-		}
-		clusterTypeRefRequiresReplace(ctx, req, resp)
-		if resp.RequiresReplace {
-			// The binding the platform reported, as planVersionChange and the apply
-			// compare with, so the three agree on another version.
-			bound := req.StateValue.ValueString()
-			var resolved types.String
-			req.State.GetAttribute(ctx, path.Root("cluster_type_resolved"), &resolved)
-			if r := resolved.ValueString(); r != "" {
-				bound = r
-			}
-			change, _ := classifyRefChange(req.ConfigValue.ValueString(), bound, "")
-			resp.RequiresReplace = change == refReplace
-		}
-	}, desc, desc)
-}
-
 // Whether two references name one ClusterType, at any version or none.
 func sameClusterType(a, b string) bool {
 	pa, oa := refPath(a)
@@ -188,44 +158,6 @@ func refPath(ref string) (path, origin string) {
 		host = strings.TrimSuffix(host, ":80")
 	}
 	return path, scheme + "://" + host
-}
-
-// clusterTypeURIRegion reports the region a reference's path names, and false when
-// the path is not a form the platform's create accepts.
-//
-// The rule is the platform's own, so the plan refuses exactly what a create would: the
-// path is /v1/regions/{region}/compute/cluster-types/{id}, with no `/` and nothing
-// empty in the region or the id, and an optional /versions/{version_id}.
-func clusterTypeURIRegion(path string) (region string, ok bool) {
-	const middle = "/compute/cluster-types/"
-	const versions = "/versions/"
-	rest, ok := strings.CutPrefix(path, clusterTypeRefRegionsPrefix)
-	// The platform's parse would take a query or a fragment as part of the id,
-	// which no ClusterType has, so the create fails on it either way.
-	if !ok || strings.ContainsAny(rest, "?#") {
-		return "", false
-	}
-	region, tail, _ := strings.Cut(rest, middle)
-	slug, version, pinned := strings.Cut(tail, versions)
-	if pinned && (version == "" || strings.Contains(version, "/")) {
-		return "", false
-	}
-	if region == "" || slug == "" || strings.Contains(region, "/") || strings.Contains(slug, "/") {
-		return "", false
-	}
-	return region, true
-}
-
-// clusterTypeSentPath reports the path a `cluster_type` value carries when the
-// create sends it verbatim, and false when the value isn't URL-shaped enough to have
-// one. Unlike refPath it doesn't tidy the value: the platform's create parses what
-// was sent, trailing slash and all.
-func clusterTypeSentPath(ref string) (string, bool) {
-	u, err := url.Parse(ref)
-	if err != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", false
-	}
-	return u.Path, true
 }
 
 // clusterTypeCreateRef is the `clusterType` a create sends: the path of an absolute
@@ -312,7 +244,7 @@ func importedClusterTypeRef(ctx context.Context, meta *Meta, region string, retu
 		return returned
 	}
 	var ignored diag.Diagnostics
-	versions, ok := meta.listVersions(ctx, region, typeID, &ignored)
+	versions, ok := listVersions(ctx, meta, region, typeID, &ignored)
 	if !ok {
 		tflog.Debug(ctx, "kept the pinned cluster type on import: its versions weren't readable",
 			map[string]any{"cluster_type": ref})

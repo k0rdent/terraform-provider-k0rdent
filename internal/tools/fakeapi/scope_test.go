@@ -54,14 +54,16 @@ type scopedRoutes struct {
 
 // One project-owned kind each: how to create one called "x", where it lives,
 // and what has to exist first.
-var scopedKinds = []struct {
+type scopedKind struct {
 	name    string
 	routes  func(*state) scopedRoutes
 	path    map[string]string
 	body    string
 	listKey string
 	parent  func(*testing.T, *state)
-}{
+}
+
+var scopedKinds = []scopedKind{
 	{
 		name: "cluster",
 		routes: func(s *state) scopedRoutes {
@@ -184,38 +186,43 @@ func withID(path map[string]string, id string) map[string]string {
 func TestAnObjectIsInvisibleFromAnotherProject(t *testing.T) {
 	for _, k := range scopedKinds {
 		t.Run(k.name, func(t *testing.T) {
-			s := newState()
-			h := k.routes(s)
-			if k.parent != nil {
-				k.parent(t, s)
-			}
-			if code, out := in(t, h.create, http.MethodPost, "r", "p", k.path, k.body); code != http.StatusCreated {
-				t.Fatalf("create in p: %d %v", code, out)
-			}
-			// Settled, so a delete that reached p's copy would be admitted.
-			settleIn(t, h.get, "p", withID(k.path, "x"))
-
-			_, missing := in(t, k.routes(newState()).get, http.MethodGet, "r", "q", withID(k.path, "x"), "")
-			code, out := in(t, h.get, http.MethodGet, "r", "q", withID(k.path, "x"), "")
-			if code != http.StatusNotFound {
-				t.Errorf("get from q: %d %v", code, out)
-			}
-			if errorMessage(out) != errorMessage(missing) {
-				t.Errorf("get from q says %q, a missing one says %q", errorMessage(out), errorMessage(missing))
-			}
-			if _, out := in(t, h.list, http.MethodGet, "r", "q", k.path, ""); listed(out, k.listKey) != 0 {
-				t.Errorf("list in q: %v", out)
-			}
-			if code, out := in(t, h.del, http.MethodDelete, "r", "q", withID(k.path, "x"), ""); code != http.StatusNotFound {
-				t.Errorf("delete from q: %d %v", code, out)
-			}
-
-			// Still there, and still listed, where it was made.
-			stillThere(t, h.get, "p", withID(k.path, "x"))
-			if _, out := in(t, h.list, http.MethodGet, "r", "p", k.path, ""); listed(out, k.listKey) == 0 {
-				t.Errorf("list in p: %v", out)
-			}
+			checkObjectAcrossProjects(t, k)
 		})
+	}
+}
+
+func checkObjectAcrossProjects(t *testing.T, k scopedKind) {
+	t.Helper()
+	s := newState()
+	h := k.routes(s)
+	if k.parent != nil {
+		k.parent(t, s)
+	}
+	if code, out := in(t, h.create, http.MethodPost, "r", "p", k.path, k.body); code != http.StatusCreated {
+		t.Fatalf("create in p: %d %v", code, out)
+	}
+	// Settled, so a delete that reached p's copy would be admitted.
+	settleIn(t, h.get, "p", withID(k.path, "x"))
+
+	_, missing := in(t, k.routes(newState()).get, http.MethodGet, "r", "q", withID(k.path, "x"), "")
+	code, out := in(t, h.get, http.MethodGet, "r", "q", withID(k.path, "x"), "")
+	if code != http.StatusNotFound {
+		t.Errorf("get from q: %d %v", code, out)
+	}
+	if errorMessage(out) != errorMessage(missing) {
+		t.Errorf("get from q says %q, a missing one says %q", errorMessage(out), errorMessage(missing))
+	}
+	if _, out := in(t, h.list, http.MethodGet, "r", "q", k.path, ""); listed(out, k.listKey) != 0 {
+		t.Errorf("list in q: %v", out)
+	}
+	if code, out := in(t, h.del, http.MethodDelete, "r", "q", withID(k.path, "x"), ""); code != http.StatusNotFound {
+		t.Errorf("delete from q: %d %v", code, out)
+	}
+
+	// Still there, and still listed, where it was made.
+	stillThere(t, h.get, "p", withID(k.path, "x"))
+	if _, out := in(t, h.list, http.MethodGet, "r", "p", k.path, ""); listed(out, k.listKey) == 0 {
+		t.Errorf("list in p: %v", out)
 	}
 }
 
@@ -223,45 +230,56 @@ func TestAnObjectIsInvisibleFromAnotherProject(t *testing.T) {
 func TestTheSameIDInTwoProjectsIsTwoObjects(t *testing.T) {
 	for _, k := range scopedKinds {
 		t.Run(k.name, func(t *testing.T) {
-			s := newState()
-			h := k.routes(s)
-			if k.parent != nil {
-				k.parent(t, s)
-				// The parent again, in q this time.
-				for key, v := range k.path {
-					switch key {
-					case "networkId":
-						in(t, s.createNetwork, http.MethodPost, "r", "q", nil, `{"id":"`+v+`","type":"evpn","evpn":{"type":"l2vpn"}}`)
-					case "vpcId":
-						in(t, s.createCluster, http.MethodPost, "r", "q", nil,
-							`{"id":"c","clusterType":"`+inferenceRef+`/versions/`+inferenceV2+`"}`)
-					}
-				}
-			}
-			for _, project := range []string{"p", "q"} {
-				if code, out := in(t, h.create, http.MethodPost, "r", project, k.path, k.body); code != http.StatusCreated {
-					t.Fatalf("create in %s: %d %v", project, code, out)
-				}
-			}
-			x := withID(k.path, "x")
-			settleIn(t, h.get, "p", x)
-			settleIn(t, h.get, "q", x)
-			if code, out := in(t, h.del, http.MethodDelete, "r", "q", x, ""); code != http.StatusNoContent && code != http.StatusAccepted {
-				t.Fatalf("delete from q: %d %v", code, out)
-			}
-			// q's copy goes, however long its teardown takes, and p's stays.
-			gone := false
-			for range 10 {
-				if code, _ := in(t, h.get, http.MethodGet, "r", "q", x, ""); code == http.StatusNotFound {
-					gone = true
-					break
-				}
-			}
-			if !gone {
-				t.Fatal("q's copy never went away")
-			}
-			stillThere(t, h.get, "p", x)
+			checkIDReuseAcrossProjects(t, k)
 		})
+	}
+}
+
+func checkIDReuseAcrossProjects(t *testing.T, k scopedKind) {
+	t.Helper()
+	s := newState()
+	h := k.routes(s)
+	makeParentsInBothProjects(t, s, k)
+	for _, project := range []string{"p", "q"} {
+		if code, out := in(t, h.create, http.MethodPost, "r", project, k.path, k.body); code != http.StatusCreated {
+			t.Fatalf("create in %s: %d %v", project, code, out)
+		}
+	}
+	x := withID(k.path, "x")
+	settleIn(t, h.get, "p", x)
+	settleIn(t, h.get, "q", x)
+	if code, out := in(t, h.del, http.MethodDelete, "r", "q", x, ""); code != http.StatusNoContent && code != http.StatusAccepted {
+		t.Fatalf("delete from q: %d %v", code, out)
+	}
+	// q's copy goes, however long its teardown takes, and p's stays.
+	gone := false
+	for range 10 {
+		if code, _ := in(t, h.get, http.MethodGet, "r", "q", x, ""); code == http.StatusNotFound {
+			gone = true
+			break
+		}
+	}
+	if !gone {
+		t.Fatal("q's copy never went away")
+	}
+	stillThere(t, h.get, "p", x)
+}
+
+func makeParentsInBothProjects(t *testing.T, s *state, k scopedKind) {
+	t.Helper()
+	if k.parent == nil {
+		return
+	}
+	k.parent(t, s)
+	// The parent again, in q this time.
+	for key, v := range k.path {
+		switch key {
+		case "networkId":
+			in(t, s.createNetwork, http.MethodPost, "r", "q", nil, `{"id":"`+v+`","type":"evpn","evpn":{"type":"l2vpn"}}`)
+		case "vpcId":
+			in(t, s.createCluster, http.MethodPost, "r", "q", nil,
+				`{"id":"c","clusterType":"`+inferenceRef+`/versions/`+inferenceV2+`"}`)
+		}
 	}
 }
 
@@ -286,14 +304,7 @@ func TestAClusterAndWhatItCarriesAreInvisibleFromAnotherProject(t *testing.T) {
 	c := map[string]string{"id": "c"}
 	vpc := map[string]string{"id": "vpc-c"}
 
-	for name, row := range map[string]struct {
-		h      func(*state) http.HandlerFunc
-		method string
-		path   map[string]string
-		body   string
-		// Cancel needs an operation in flight, so its cluster is left creating.
-		inFlight bool
-	}{
+	for name, row := range map[string]clusterScopeCase{
 		"update":  {func(s *state) http.HandlerFunc { return s.updateCluster }, http.MethodPatch, c, `{"displayName":"moved"}`, false},
 		"scale":   {func(s *state) http.HandlerFunc { return s.scaleCluster }, http.MethodPost, c, `{"nodePools":[{"id":"workers","nodeCount":3}]}`, false},
 		"upgrade": {func(s *state) http.HandlerFunc { return s.upgradeCluster }, http.MethodPost, c, "", false},
@@ -307,26 +318,7 @@ func TestAClusterAndWhatItCarriesAreInvisibleFromAnotherProject(t *testing.T) {
 		"peering on its vpc": {func(s *state) http.HandlerFunc { return s.createVPCPeering }, http.MethodPost, map[string]string{"vpcId": "vpc-c"}, `{"remoteVpc":"/v1/regions/r/projects/elsewhere/networking/vpcs/vpc-elsewhere"}`, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := newState()
-			clusterInP(t, s)
-			if !row.inFlight {
-				settleIn(t, s.getCluster, "p", c)
-				// The kubeconfig is issued a few reads after the cluster settles.
-				for range 5 {
-					in(t, s.listKubeconfigs, http.MethodGet, "r", "p", c, "")
-				}
-			}
-			h := row.h(s)
-			if row.inFlight {
-				_, got := in(t, s.getCluster, http.MethodGet, "r", "p", c, "")
-				row.body = fmt.Sprintf(row.body, object(t, got["operation"])["executionId"])
-			}
-			if code, out := in(t, h, row.method, "r", "q", row.path, row.body); code != http.StatusNotFound {
-				t.Errorf("from q: %d %v", code, out)
-			}
-			if code := rawCode(t, h, row.method, "p", row.path, row.body); code < 200 || code >= 300 {
-				t.Errorf("from p: %d", code)
-			}
+			checkClusterRouteAcrossProjects(t, c, row)
 		})
 	}
 
@@ -337,6 +329,39 @@ func TestAClusterAndWhatItCarriesAreInvisibleFromAnotherProject(t *testing.T) {
 	}
 	if _, out := in(t, s.listVPCs, http.MethodGet, "r", "p", nil, ""); listed(out, "vpcs") != 1 {
 		t.Errorf("VPCs in p: %v", out)
+	}
+}
+
+type clusterScopeCase struct {
+	h      func(*state) http.HandlerFunc
+	method string
+	path   map[string]string
+	body   string
+	// Cancel needs an operation in flight, so its cluster is left creating.
+	inFlight bool
+}
+
+func checkClusterRouteAcrossProjects(t *testing.T, c map[string]string, row clusterScopeCase) {
+	t.Helper()
+	s := newState()
+	clusterInP(t, s)
+	if !row.inFlight {
+		settleIn(t, s.getCluster, "p", c)
+		// The kubeconfig is issued a few reads after the cluster settles.
+		for range 5 {
+			in(t, s.listKubeconfigs, http.MethodGet, "r", "p", c, "")
+		}
+	}
+	h := row.h(s)
+	if row.inFlight {
+		_, got := in(t, s.getCluster, http.MethodGet, "r", "p", c, "")
+		row.body = fmt.Sprintf(row.body, object(t, got["operation"])["executionId"])
+	}
+	if code, out := in(t, h, row.method, "r", "q", row.path, row.body); code != http.StatusNotFound {
+		t.Errorf("from q: %d %v", code, out)
+	}
+	if code := rawCode(t, h, row.method, "p", row.path, row.body); code < 200 || code >= 300 {
+		t.Errorf("from p: %d", code)
 	}
 }
 

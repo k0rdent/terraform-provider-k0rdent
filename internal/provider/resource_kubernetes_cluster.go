@@ -6,11 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"sort"
 	"strings"
-	"time"
 
-	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
@@ -45,67 +42,8 @@ var (
 	_ resource.ResourceWithValidateConfig = (*clusterResource)(nil)
 )
 
-// clusterResourceSuffix is this resource's half of its Terraform name. The
-// prefix comes from ProviderTypeName, so a rename does not reach this file.
-const clusterResourceSuffix = "kubernetes_cluster"
-
 func newClusterResource() resource.Resource {
 	return &clusterResource{}
-}
-
-type clusterResource struct {
-	meta *Meta
-}
-
-// clusterModel is the Terraform state shape, not an API type. Nothing here is
-// serialised to the platform: every request and response body comes from the
-// generated types, so a hand-written struct cannot drift from the contract.
-type clusterModel struct {
-	// OnDestroyBusy is what a destroy does with a cluster mid-operation. It is
-	// never sent to the platform: see cluster_destroy_busy.go.
-	OnDestroyBusy types.String `tfsdk:"on_destroy_busy"`
-	// OnFailed is what a plan does with a cluster read `failed`. It is never
-	// sent to the platform: see cluster_failed.go.
-	OnFailed types.String `tfsdk:"on_failed"`
-	// OnCreateTimeout is what a create wait does at its deadline.
-	OnCreateTimeout types.String `tfsdk:"on_create_timeout"`
-
-	ID                  types.String   `tfsdk:"id"`
-	UID                 types.String   `tfsdk:"uid"`
-	Region              types.String   `tfsdk:"region"`
-	Project             types.String   `tfsdk:"project"`
-	ClusterType         types.String   `tfsdk:"cluster_type"`
-	ClusterTypeResolved types.String   `tfsdk:"cluster_type_resolved"`
-	KubernetesVersion   types.String   `tfsdk:"kubernetes_version"`
-	DisplayName         types.String   `tfsdk:"display_name"`
-	Description         types.String   `tfsdk:"description"`
-	Tags                types.Map      `tfsdk:"tags"`
-	TagsAll             types.Map      `tfsdk:"tags_all"`
-	NodePool            types.Map      `tfsdk:"node_pool"`
-	NodeCount           types.Int64    `tfsdk:"node_count"`
-	State               types.String   `tfsdk:"state"`
-	SelfLink            types.String   `tfsdk:"self_link"`
-	APIEndpoint         types.String   `tfsdk:"api_endpoint"`
-	VPC                 types.String   `tfsdk:"vpc"`
-	SecurityGroups      types.List     `tfsdk:"security_groups"`
-	StorageCeilingGiB   types.Int64    `tfsdk:"storage_ceiling_gib"`
-	SSHAccess           types.Set      `tfsdk:"ssh_access"`
-	SSHPublicKeysWO     types.Map      `tfsdk:"ssh_public_keys_wo"`
-	CreateToken         types.String   `tfsdk:"create_token"`
-	AdoptOnly           types.Bool     `tfsdk:"adopt_only"`
-	Timeouts            timeouts.Value `tfsdk:"timeouts"`
-	AllowReplace        types.Bool     `tfsdk:"allow_replace"`
-
-	// uid is the platform's uid for the cluster read, which own_object.go
-	// keeps in private state. UID is the same value as an attribute.
-	uid string
-	// failed is what the platform said about a cluster read `failed`, which
-	// cluster_failed.go keeps in private state. Not an attribute: it moves
-	// without a write.
-	failed failedRead
-	// createToken is the token the platform's tag held at this read, for
-	// cluster_token_tag.go. Never an attribute: it stays out of state.
-	createToken string
 }
 
 func (m clusterModel) metadata() tenantMetadata {
@@ -898,7 +836,8 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			diags.Append(st.Set(ctx, clusterUpdateResult(plan, observed))...)
 			return diags
 		},
-		waitsOutFailed: plan.OnFailed.ValueString() != failedKept,
+		waitsOutFailed: clusterWaitsOutFailed(plan.OnFailed.ValueString() != failedKept),
+		identityError:  reportClusterIdentityError,
 		resumeUnknown:  unconfirmed && state.State.IsNull(),
 		replace:        failedAdvice(record.recoversUnattended(plan.OnCreateTimeout)),
 		reportWait: func(err error) bool {
@@ -941,7 +880,9 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		}
 		// The rest of the plan still goes, so the result matches it, but the
 		// failure window isn't waited out a second time.
-		resumed.waitsOutFailed = resumed.waitsOutFailed && !classified
+		if classified {
+			resumed.waitsOutFailed = nil
+		}
 		// From here a refusal keeps the settled readback, never the plan-overlaid result.
 		recordObserved()
 		if !confirm() {
@@ -1333,7 +1274,7 @@ func (r *clusterResource) model(ctx context.Context, target clusterTarget, c k0r
 		prior.ClusterTypeResolved.ValueString() == resolved && !prior.KubernetesVersion.IsUnknown() && !prior.KubernetesVersion.IsNull() {
 		out.KubernetesVersion = prior.KubernetesVersion
 	} else {
-		out.KubernetesVersion = r.meta.boundKubernetesVersion(ctx, target.region, resolved, &diags)
+		out.KubernetesVersion = boundKubernetesVersion(ctx, r.meta, target.region, resolved, &diags)
 	}
 	out.failed.Reason, out.failed.Detail = reasonString(c.StateReason), clusterStates.detail(c)
 	out.VPC = types.StringNull()
@@ -1345,7 +1286,7 @@ func (r *clusterResource) model(ctx context.Context, target clusterTarget, c k0r
 		diags.Append(d...)
 	}
 	if !diags.HasError() {
-		out.VPC = holdVPCThroughTeardown(r.meta, target, clusterStates.releasedInputs(c), out.VPC, prior.VPC)
+		out.VPC = holdVPCThroughTeardown(r.meta, target, releasedInputs(clusterStates, c), out.VPC, prior.VPC)
 	}
 	return out, diags
 }
@@ -1560,19 +1501,6 @@ func executionOf(c *k0rdent.Cluster) string {
 	return *c.Operation.ExecutionId
 }
 
-// withTimeout applies the resource's own timeout for one operation, falling back
-// to the provider's operation_timeout. A per-resource default is the difference
-// between one slow cluster and every cluster in the configuration inheriting its
-// wait.
-func withTimeout(ctx context.Context, get func(context.Context, time.Duration) (time.Duration, diag.Diagnostics), fallback time.Duration, diags *diag.Diagnostics) (context.Context, context.CancelFunc) {
-	d, ds := get(ctx, fallback)
-	diags.Append(ds...)
-	if d <= 0 {
-		d = fallback
-	}
-	return context.WithTimeout(ctx, d)
-}
-
 // securityGroupsChanged reports whether the plan asks for a different binding. An
 // unknown plan value is the attribute left out with nothing in state yet.
 func securityGroupsChanged(plan, state clusterModel) bool {
@@ -1625,50 +1553,91 @@ func clusterPoolsFromModel(ctx context.Context, m types.Map) (map[string]int, di
 	return out, diags
 }
 
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
+// refuseExisting is createGuard for a cluster. One carrying this provider's
+// create token warns for replacement handling, since a Terraform apply made it
+// and a tainted plan to replace it is also the plan a destroy refreshes with. An
+// untagged row matching a dropped object warns too. Any other untagged row gets
+// the durable-token mismatch refusal when configuration supplies a token, or the
+// ownership refusal otherwise.
+func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
+	configuredToken := configuredCreateToken(ctx, config, diags)
+	if diags.HasError() {
+		return
 	}
-	sort.Strings(keys)
-	return keys
+	var adoptOnly types.Bool
+	var onCreate types.String
+	diags.Append(plan.GetAttribute(ctx, path.Root(adoptOnlyAttribute), &adoptOnly)...)
+	diags.Append(plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreate)...)
+	if diags.HasError() {
+		return
+	}
+	var a clusterAnswer
+	found, ok := readPlanned(ctx, r.meta, plan, "cluster", clusterResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
+		a = readPlannedCluster(ctx, heldCluster{client: r.meta.Client, target: target, id: id})
+		if !a.accepted() {
+			return "", false, a.transport
+		}
+		return stateString(a.cluster.State), true, nil
+	})
+	if !ok {
+		return
+	}
+	found.tagged, found.keeps = true, onCreate.ValueString() == createTimeoutKeeps
+	found.busyNote = " With `on_destroy_busy = \"wait\"`, it waits for the operation to finish instead of " +
+		"cancelling it."
+	r.reportExistingCreate(ctx, plan, diags, found, a, configuredToken, adoptOnly)
 }
 
-func stateDetail(message *string, reason string) string {
-	var parts []string
-	if reason != "" {
-		parts = append(parts, "reason "+reason)
+func (r *clusterResource) reportExistingCreate(ctx context.Context, plan tfsdk.Plan, diags *diag.Diagnostics,
+	found existing, a clusterAnswer, configuredToken types.String, adoptOnly types.Bool) {
+	id, token := found.id, createTokenOf(presentMap(a.cluster.Tags))
+	if configuredToken.IsUnknown() {
+		diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The create token for cluster %q isn't known at plan time", id),
+			"If this plan lists a create for it, applying requires the original token before it can adopt. If it lists a replace, applying deletes the cluster first.")
+		return
 	}
-	if message != nil && *message != "" {
-		parts = append(parts, *message)
+	if matchesCreateToken(configuredToken.ValueString(), token) {
+		found.warnTokenMatch(diags, adoptOnly.ValueBool())
+		if !adoptOnly.ValueBool() {
+			r.warnPlainCreateDrift(ctx, adoptedCreate{target: found.target, id: id, cluster: *a.cluster}, plan, diags)
+		}
+		return
 	}
-	if len(parts) == 0 {
-		return ""
+	if adoptOnly.ValueBool() {
+		found.refuseAdopt(diags, token, false)
+		return
 	}
-	return ": " + strings.Join(parts, "; ")
+	if token == "" && a.uid != "" && wasDropped(id, a.uid) {
+		found.warnDropped(diags, configuredToken.IsNull())
+		return
+	}
+	if !configuredToken.IsNull() {
+		found.reportConfiguredTokenMismatch(diags, token)
+		return
+	}
+	if token != "" {
+		found.warnReplacing(diags)
+		return
+	}
+	found.refuse(diags)
 }
 
-func reasonString(r *k0rdent.StateReason) string {
-	if r == nil {
-		return ""
+func (e existing) reportConfiguredTokenMismatch(diags *diag.Diagnostics, token string) {
+	if token == "" {
+		e.refuseTokenMismatch(diags)
+	} else {
+		diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("Cluster %q has a different create token", e.id),
+			"If this plan lists a create for it, applying refuses to adopt it. If it lists a replace, applying deletes the cluster first. Only apply a replacement if that's what you intend.")
 	}
-	return string(*r)
 }
 
-// zeroElem returns the zero value of a slice's element type.
-//
-// It exists so that request bodies whose generated shape is an anonymous struct
-// (`ClusterScaleRequest.NodePools` and the two `InstanceGroup` equivalents) can
-// be built without this repository restating that shape. A literal spelling out
-// the anonymous type's fields and JSON tags would compile until the day the
-// field names matched but the tags did not.
-func zeroElem[S ~[]E, E any](_ S) (zero E) { return }
-
-func derefOrNil[S ~[]E, E any](p *S) S {
-	if p == nil {
-		return nil
-	}
-	return *p
+// onlyProviderSettingsChanged says an update changes nothing the platform holds.
+// The metadata fields are the caller's to compare, since it already has.
+func onlyProviderSettingsChanged(plan, state clusterModel) bool {
+	change, _ := classifyRefChange(plan.ClusterType.ValueString(), boundRef(state),
+		k0rdent.ClusterState(state.State.ValueString()))
+	return change == refUnchanged && plan.NodePool.Equal(state.NodePool) &&
+		!securityGroupsChanged(plan, state) && !storageRaised(plan, state)
 }
 
 // clusterCreateInputs are what a create plan compares with the cluster it

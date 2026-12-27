@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -129,27 +130,7 @@ func TestASubnetItsPoolCannotGiveIsRefusedAtPlan(t *testing.T) {
 				ref = tt.pool
 			}
 			resp := planSubnet(t, api.meta(t), str(ref), num(tt.length), nil)
-			if len(tt.want) == 0 {
-				if resp.Diagnostics.HasError() {
-					t.Fatalf("refused: %v", resp.Diagnostics)
-				}
-				return
-			}
-			if !resp.Diagnostics.HasError() {
-				t.Fatal("planned")
-			}
-			d := resp.Diagnostics.Errors()[0]
-			text := d.Summary() + "\n" + d.Detail()
-			for _, want := range tt.want {
-				if !strings.Contains(text, want) {
-					t.Errorf("diagnostic does not say %q:\n%s", want, text)
-				}
-			}
-			for _, banned := range []string{"\u2014", ";", "->"} {
-				if strings.Contains(text, banned) {
-					t.Errorf("diagnostic contains %q:\n%s", banned, text)
-				}
-			}
+			checkSubnetPoolPlan(t, resp.Diagnostics, tt.want)
 		})
 	}
 }
@@ -201,5 +182,30 @@ func TestThePoolIsReadOncePerRun(t *testing.T) {
 	}
 	if n := api.reads.Load(); n != 1 {
 		t.Errorf("the pool was read %d times, want 1", n)
+	}
+}
+
+func checkSubnetPoolPlan(t *testing.T, diags diag.Diagnostics, wants []string) {
+	t.Helper()
+	if len(wants) == 0 {
+		if diags.HasError() {
+			t.Fatalf("refused: %v", diags)
+		}
+		return
+	}
+	if !diags.HasError() {
+		t.Fatal("planned")
+	}
+	d := diags.Errors()[0]
+	text := d.Summary() + "\n" + d.Detail()
+	for _, want := range wants {
+		if !strings.Contains(text, want) {
+			t.Errorf("diagnostic does not say %q:\n%s", want, text)
+		}
+	}
+	for _, banned := range []string{"\u2014", ";", "->"} {
+		if strings.Contains(text, banned) {
+			t.Errorf("diagnostic contains %q:\n%s", banned, text)
+		}
 	}
 }

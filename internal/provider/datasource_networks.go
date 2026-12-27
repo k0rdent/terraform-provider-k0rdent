@@ -113,16 +113,16 @@ func (d *networksDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 					Attributes: map[string]schema.Attribute{
 						"id":           schema.StringAttribute{Computed: true, MarkdownDescription: "The network's name."},
 						"type":         schema.StringAttribute{Computed: true, MarkdownDescription: "`evpn`, `infiniband` or `nvlink`."},
-						"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
+						"display_name": readDisplayNameAttribute(),
 						"tags":         listedTagsAttribute(),
-						"state":        schema.StringAttribute{Computed: true, MarkdownDescription: "Lifecycle state as last read from the platform."},
+						"state":        readStateAttribute(),
 						"vpc":          schema.StringAttribute{Computed: true, MarkdownDescription: "The fabric VPC this network attaches to, on a cluster-provisioned network."},
 						"cluster_id": schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "UID of the cluster that provisioned it. Null on a " +
 								"network a tenant created, set on one the cluster lifecycle owns.",
 						},
-						"self_link": schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."},
+						"self_link": readSelfLinkAttribute(),
 					},
 				},
 			},
@@ -249,7 +249,7 @@ func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"id":            schema.StringAttribute{Computed: true, MarkdownDescription: "The subnet's name."},
-						"display_name":  schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
+						"display_name":  readDisplayNameAttribute(),
 						"tags":          listedTagsAttribute(),
 						"cidr":          schema.StringAttribute{Computed: true, MarkdownDescription: "The allocated block. Empty until the subnet is `active`."},
 						"gateway":       schema.StringAttribute{Computed: true, MarkdownDescription: "Resolved gateway address, where one was allocated."},
@@ -260,9 +260,9 @@ func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 								"cluster-provisioned subnet, whose CIDR came from the cluster " +
 								"lifecycle rather than a pool the tenant named.",
 						},
-						"state":      schema.StringAttribute{Computed: true, MarkdownDescription: "Lifecycle state as last read from the platform."},
+						"state":      readStateAttribute(),
 						"cluster_id": schema.StringAttribute{Computed: true, MarkdownDescription: "UID of the cluster that provisioned it, if any."},
-						"self_link":  schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."},
+						"self_link":  readSelfLinkAttribute(),
 					},
 				},
 			},

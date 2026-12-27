@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
@@ -58,9 +59,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		case "stack-check":
 			_, err = stackCheck(ctx, o, repo)
 		case "api-version":
-			err = printAPIVersion(stdout)
+			err = printAPIVersion(o.msg)
 		case "hash":
-			err = printHash(stdout, arg(1), cmpOr(arg(2), repo))
+			err = printHash(o.msg, arg(1), cmpOr(arg(2), repo))
 		default:
 			err = errors.New("usage: realapi run|hardware|verify|verify-release [TREE]|hash fake|code|fake-list|code-list|hashing [TREE]|stack-check|api-version|live preflight|live run|storage validate|storage run")
 		}
@@ -72,29 +73,32 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	case err != nil:
 		return o.die(err)
 	}
+	if err = errors.Join(o.msg.Err(), o.errMsg.Err()); err != nil {
+		return o.die(err)
+	}
 	return 0
 }
 
 // printAPIVersion says which API a run against the endpoint will meet, by the
 // rule the run itself holds to: on this machine, the kind stack's images; on
 // a landscape with hardware, LandscapeAPIVersion's.
-func printAPIVersion(out io.Writer) error {
+func printAPIVersion(out *cliout.Writer) error {
 	// The tests stand the fake in for a landscape with hardware on loopback.
 	if onThisMachine(host(getenv("ENDPOINT"))) && os.Getenv("REAL_API_HARDWARE_TEST_LOOPBACK") != "1" {
 		v, err := stackAPIVersion(kubeContext())
 		if err == nil {
-			fmt.Fprintf(out, "API %s, read from the API's images, on kind\n", v)
+			out.Printf("API %s, read from the API's images, on kind\n", v)
 		}
 		return err
 	}
 	v, source, err := LandscapeAPIVersion()
 	if err == nil {
-		fmt.Fprintf(out, "API %s, %s, on hardware\n", v, source)
+		out.Printf("API %s, %s, on hardware\n", v, source)
 	}
 	return err
 }
 
-func printHash(out io.Writer, which, tree string) error {
+func printHash(out *cliout.Writer, which, tree string) error {
 	var h string
 	var err error
 	switch which {
@@ -108,7 +112,7 @@ func printHash(out io.Writer, which, tree string) error {
 		err = errors.New("usage: realapi hash fake|code|fake-list|code-list|hashing [TREE]")
 	}
 	if err == nil {
-		fmt.Fprintln(out, h)
+		out.Println(h)
 	}
 	return err
 }
@@ -157,12 +161,15 @@ func signalContext() (context.Context, func()) {
 // output prints a run's progress, as the scripts it replaces did: a step, a
 // note, a pass, a warning, and the failure that ends the run.
 type output struct {
+	// out and err are as given, for a subprocess, so a terminal stays one.
+	// The run's own lines go through msg and errMsg.
 	out, err                         io.Writer
+	msg, errMsg                      *cliout.Writer
 	b, dim, green, yellow, red, rset string
 }
 
 func newOutput(stdout, stderr io.Writer) *output {
-	o := &output{out: stdout, err: stderr}
+	o := &output{out: stdout, err: stderr, msg: cliout.New(stdout), errMsg: cliout.New(stderr)}
 	// Colours only on a terminal, so a piped run stays readable.
 	if f, ok := stdout.(*os.File); ok {
 		if st, err := f.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
@@ -172,19 +179,19 @@ func newOutput(stdout, stderr io.Writer) *output {
 	return o
 }
 
-func (o *output) step(s string) { fmt.Fprintf(o.out, "\n%s━━ %s %s\n", o.b, s, o.rset) }
+func (o *output) step(s string) { o.msg.Printf("\n%s━━ %s %s\n", o.b, s, o.rset) }
 func (o *output) note(f string, a ...any) {
-	fmt.Fprintf(o.out, "%s   %s%s\n", o.dim, fmt.Sprintf(f, a...), o.rset)
+	o.msg.Printf("%s   %s%s\n", o.dim, fmt.Sprintf(f, a...), o.rset)
 }
 func (o *output) good(f string, a ...any) {
-	fmt.Fprintf(o.out, "%s   ✓ %s%s\n", o.green, fmt.Sprintf(f, a...), o.rset)
+	o.msg.Printf("%s   ✓ %s%s\n", o.green, fmt.Sprintf(f, a...), o.rset)
 }
 func (o *output) warn(f string, a ...any) {
-	fmt.Fprintf(o.out, "%s   ! %s%s\n", o.yellow, fmt.Sprintf(f, a...), o.rset)
+	o.msg.Printf("%s   ! %s%s\n", o.yellow, fmt.Sprintf(f, a...), o.rset)
 }
-func (o *output) say(f string, a ...any) { fmt.Fprintf(o.out, f+"\n", a...) }
+func (o *output) say(f string, a ...any) { o.msg.Printf(f+"\n", a...) }
 func (o *output) die(err error) int {
-	fmt.Fprintf(o.err, "\n%s   ✗ %s%s\n\n", o.red, err, o.rset)
+	o.errMsg.Printf("\n%s   ✗ %s%s\n\n", o.red, err, o.rset)
 	return 1
 }
 

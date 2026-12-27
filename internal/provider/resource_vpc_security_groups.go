@@ -36,8 +36,6 @@ var (
 	_ resource.ResourceWithUpgradeState = (*vpcSecurityGroupsResource)(nil)
 )
 
-const vpcSecurityGroupsResourceSuffix = "vpc_security_groups"
-
 func newVPCSecurityGroupsResource() resource.Resource { return &vpcSecurityGroupsResource{} }
 
 type vpcSecurityGroupsResource struct {
@@ -437,6 +435,7 @@ func (r *vpcSecurityGroupsResource) Update(ctx context.Context, req resource.Upd
 // private is where the write's token goes, so this instance's own destroy can
 // tell the write it finds in the ledger is its own. See bindingWriteKey.
 func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityGroupsModel, dst *tfsdk.State, private privateWriter) (vpcSecurityGroupsModel, diag.Diagnostics) {
+	const action = "attach the security groups to the VPC"
 	var diags diag.Diagnostics
 
 	target, ok := resolveScope(r.meta, plan.Region, plan.Project, &diags)
@@ -463,7 +462,7 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 	var err error
 	// The VPC is held from the write to its record, so a destroy of an older
 	// instance on it in this run sees either neither or both. See Delete.
-	release := r.meta.vpcBindings.hold(target, vpc)
+	release := vpcBindingsOf(r.meta).hold(target, vpc)
 	waitErr := busy.sendUntilSettled(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
 		set, err = r.meta.Client.SetVPCSecurityGroupsWithResponse(ctx, target.region, target.project, vpc,
 			k0rdent.VPCSecurityGroupsRequest{SecurityGroups: groups})
@@ -477,20 +476,20 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 		// Committed, so it's recorded for this run, as the platform reports
 		// it, and a destroy of an older instance on the same VPC later in the
 		// apply leaves it be.
-		r.meta.vpcBindings.wrote(target, vpc, set.JSON202.SecurityGroups, token)
+		vpcBindingsOf(r.meta).wrote(target, vpc, set.JSON202.SecurityGroups, token)
 	}
 	release()
 	if waitErr != nil {
-		busy.report(&diags, "attach the security groups to the VPC", set.HTTPResponse, set.Body, waitErr)
+		busy.report(&diags, action, set.HTTPResponse, set.Body, waitErr)
 		return vpcSecurityGroupsModel{}, diags
 	}
 	if err != nil || set.JSON202 == nil {
 		httpResp, respBody := set.HTTPResult()
-		if err == nil && addMissingVPCError(&diags, "attach the security groups to the VPC", target,
+		if err == nil && addMissingVPCError(&diags, action, target,
 			httpResp, respBody, vpc, "") {
 			return vpcSecurityGroupsModel{}, diags
 		}
-		addAPIError(&diags, "attach the security groups to the VPC", httpResp, respBody, err)
+		addAPIError(&diags, action, httpResp, respBody, err)
 		// `CONFLICT_IMMUTABLE` is the backend refusing, and the upstream message
 		// does not say which backend the VPC is on. The other 409 causes are a
 		// change in flight or a VPC being deleted, which the message names.
@@ -588,6 +587,7 @@ func (m vpcSecurityGroupsModel) scoped() scopedFields {
 // first so the refused write isn't sent, and the refusal is handled too, for
 // a read that couldn't tell.
 func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	const action = "return the VPC to its default security group"
 	var state vpcSecurityGroupsModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
@@ -613,7 +613,7 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	// and the wait for the render after the write isn't held, so a create
 	// queued behind this one waits for a read and a write, not for a render.
 	// Nothing that holds one VPC waits on another, so it can't deadlock.
-	release := r.meta.vpcBindings.hold(target, vpc)
+	release := vpcBindingsOf(r.meta).hold(target, vpc)
 	defer release()
 
 	got, err := r.meta.Client.GetVPCWithResponse(ctx, target.region, target.project, vpc)
@@ -635,7 +635,7 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 		return
 	}
 	own := bindingToken(ctx, req.Private)
-	verdict := destroyVerdict(live, lastRead, r.meta.vpcBindings.newerThan(target, vpc, own))
+	verdict := destroyVerdict(live, lastRead, vpcBindingsOf(r.meta).newerThan(target, vpc, own))
 	if verdict != bindingOurs {
 		// A VPC on nothing but its own default is where clearing would have
 		// left it, as a new binding of [] does. Nothing was kept from
@@ -695,15 +695,15 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 		r.leaveBound(target, vpc, live, &resp.Diagnostics)
 		return
 	case waitErr != nil:
-		busy.report(&resp.Diagnostics, "return the VPC to its default security group", set.HTTPResponse, set.Body, waitErr)
+		busy.report(&resp.Diagnostics, action, set.HTTPResponse, set.Body, waitErr)
 		return
 	case err != nil:
-		addAPIError(&resp.Diagnostics, "return the VPC to its default security group", nil, nil, err)
+		addAPIError(&resp.Diagnostics, action, nil, nil, err)
 		return
 	case isNotFound(set.HTTPResponse, set.Body):
 		return
 	case set.JSON202 == nil:
-		addAPIError(&resp.Diagnostics, "return the VPC to its default security group",
+		addAPIError(&resp.Diagnostics, action,
 			set.HTTPResponse, set.Body, nil)
 		return
 	}
@@ -719,7 +719,7 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 // Failing instead would leave a destroy nothing could get past but
 // `terraform state rm`.
 func (r *vpcSecurityGroupsResource) leaveBound(target clusterTarget, vpc string, groups []string, diags *diag.Diagnostics) {
-	r.meta.vpcBindings.leftOnVPC(target, vpc, groups)
+	vpcBindingsOf(r.meta).leftOnVPC(target, vpc, groups)
 	warnLeftBound(diags, vpc, groups)
 }
 
@@ -781,30 +781,6 @@ func lastReadBinding(ctx context.Context, state vpcSecurityGroupsModel) ([]strin
 
 func groupList(ids []string) string {
 	return "[" + strings.Join(ids, ", ") + "]"
-}
-
-// bindingLedger records, per VPC, the binding a Create or Update last wrote in
-// this run of the provider.
-//
-// Terraform runs one provider process for a whole apply, and every instance
-// of this resource in it shares one Meta, so this is the one place the
-// replacement's write and the old instance's destroy can meet. The platform
-// gives a binding no id or generation to compare instead. `updatedAt` also
-// moves on the platform's own state transitions, so it can't say who wrote.
-type bindingLedger struct {
-	mu    sync.Mutex
-	byVPC map[string]bindingWrite
-	held  map[string]*sync.Mutex
-	// left is, per group, the VPCs with no default group that a destroy in
-	// this run left the group bound to. See leftOnVPC.
-	left map[string][]string
-}
-
-// bindingWrite is one recorded write: the groups the platform reported, and
-// the token the writing instance keeps in its private state.
-type bindingWrite struct {
-	groups []string
-	token  string
 }
 
 // bindingWriteKey is the private state key for the token of the instance's
@@ -1015,3 +991,8 @@ var vpcStates = stateKind[k0rdent.VPC]{
 		},
 	},
 }
+
+// vpcBindingsOf is what each VPC binding written in this run of the provider
+// holds. One run serves one plan or one apply, so it's how a destroy tells a
+// binding a newer instance wrote moments ago from the one it's destroying.
+func vpcBindingsOf(m *Meta) *bindingLedger { return &m.caches.vpcBindings }

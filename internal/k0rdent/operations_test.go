@@ -134,47 +134,57 @@ func TestEveryMethodTagsTheOperationItSends(t *testing.T) {
 			continue
 		}
 		got = nil
-		// A typed body whose zero value won't encode, like an empty email,
-		// fails before sending. Its WithBody form still sends, and the
-		// coverage check below fails if no method reaches the operation.
-		args := placeholderArgs(m.Type())
-		err, _ := m.Call(args)[1].Interface().(error)
-		// The contract's own rule can refuse a placeholder, like an instance
-		// id's pattern. The refusal names the value, so that argument is
-		// swapped for one the rule takes and the call is made again.
-		for range len(args) * (len(patternFillers) + 1) {
-			var pe *PathParamError
-			if !errors.As(err, &pe) || !fitRefusedArg(args, pe) {
-				break
-			}
-			err, _ = m.Call(args)[1].Interface().(error)
-		}
+		err := callWithPlaceholders(m)
 		if !errors.Is(err, errStopBeforeSending) {
 			continue
 		}
-		id, ok := OperationIDFromContext(got.Context())
-		if !ok {
-			t.Errorf("%s sent a request with no operation id", name)
-			continue
-		}
-		op, ok := Operations[id]
-		if !ok {
-			t.Errorf("%s tagged its request %q, which Operations has no entry for", name, id)
-			continue
-		}
-		reached[id] = true
-		if got.Method != op.Method || !pathFits(op.Path, got.URL.EscapedPath()) {
-			t.Errorf("%s sent %s %s tagged %q, and Operations has %s %s",
-				name, got.Method, got.URL.EscapedPath(), id, op.Method, op.Path)
-		}
-		if !strings.HasPrefix(strings.ToLower(name), strings.ToLower(id)) {
-			t.Errorf("%s tagged its request %q, another operation's id", name, id)
-		}
+		checkOperationTag(t, name, got, reached)
 	}
 	for id := range Operations {
 		if !reached[id] {
 			t.Errorf("no client method sends %s", id)
 		}
+	}
+}
+
+func callWithPlaceholders(method reflect.Value) error {
+	// A typed body whose zero value won't encode, like an empty email,
+	// fails before sending. Its WithBody form still sends, and the
+	// coverage check below fails if no method reaches the operation.
+	args := placeholderArgs(method.Type())
+	err, _ := method.Call(args)[1].Interface().(error)
+	// The contract's own rule can refuse a placeholder, like an instance
+	// id's pattern. The refusal names the value, so that argument is
+	// swapped for one the rule takes and the call is made again.
+	for range len(args) * (len(patternFillers) + 1) {
+		var pe *PathParamError
+		if !errors.As(err, &pe) || !fitRefusedArg(args, pe) {
+			break
+		}
+		err, _ = method.Call(args)[1].Interface().(error)
+	}
+	return err
+}
+
+func checkOperationTag(t *testing.T, name string, got *http.Request, reached map[string]bool) {
+	t.Helper()
+	id, ok := OperationIDFromContext(got.Context())
+	if !ok {
+		t.Errorf("%s sent a request with no operation id", name)
+		return
+	}
+	op, ok := Operations[id]
+	if !ok {
+		t.Errorf("%s tagged its request %q, which Operations has no entry for", name, id)
+		return
+	}
+	reached[id] = true
+	if got.Method != op.Method || !pathFits(op.Path, got.URL.EscapedPath()) {
+		t.Errorf("%s sent %s %s tagged %q, and Operations has %s %s",
+			name, got.Method, got.URL.EscapedPath(), id, op.Method, op.Path)
+	}
+	if !strings.HasPrefix(strings.ToLower(name), strings.ToLower(id)) {
+		t.Errorf("%s tagged its request %q, another operation's id", name, id)
 	}
 }
 
@@ -252,6 +262,16 @@ func pathFits(template, path string) bool {
 	return true
 }
 
+type preparedResponse struct {
+	Ref         string `yaml:"$ref"`
+	Description string `yaml:"description"`
+}
+type preparedOperation struct {
+	OperationID string                      `yaml:"operationId"`
+	Deprecated  bool                        `yaml:"deprecated"`
+	Responses   map[string]preparedResponse `yaml:"responses"`
+}
+
 // The table says what the prepared spec says. The spec is read here
 // independently of the generator, by walking its paths, so an entry the
 // template renders wrong, or an operation it skips, fails.
@@ -260,19 +280,10 @@ func TestOperationsMatchThePreparedSpec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	type response struct {
-		Ref         string `yaml:"$ref"`
-		Description string `yaml:"description"`
-	}
-	type operation struct {
-		OperationID string              `yaml:"operationId"`
-		Deprecated  bool                `yaml:"deprecated"`
-		Responses   map[string]response `yaml:"responses"`
-	}
 	var spec struct {
 		Paths      map[string]map[string]yaml.Node `yaml:"paths"`
 		Components struct {
-			Responses map[string]response `yaml:"responses"`
+			Responses map[string]preparedResponse `yaml:"responses"`
 		} `yaml:"components"`
 	}
 	if err := yaml.Unmarshal(raw, &spec); err != nil {
@@ -287,38 +298,12 @@ func TestOperationsMatchThePreparedSpec(t *testing.T) {
 			default:
 				continue
 			}
-			var op operation
+			var op preparedOperation
 			if err := node.Decode(&op); err != nil {
 				t.Fatalf("decode %s %s: %v", method, path, err)
 			}
 			inSpec[op.OperationID] = true
-			got, ok := Operations[op.OperationID]
-			if !ok {
-				t.Errorf("%s %s (%s) is in the spec and not in Operations", method, path, op.OperationID)
-				continue
-			}
-			if got.Method != strings.ToUpper(method) || got.Path != path || got.Deprecated != op.Deprecated {
-				t.Errorf("%s: Operations has %s %s deprecated=%v, the spec %s %s deprecated=%v",
-					op.OperationID, got.Method, got.Path, got.Deprecated, strings.ToUpper(method), path, op.Deprecated)
-			}
-			want := map[int]ResponseInfo{}
-			for status, r := range op.Responses {
-				code, err := strconv.Atoi(status)
-				if err != nil {
-					continue // "default" or a range like "4XX": the table keys exact statuses only.
-				}
-				desc := r.Description
-				if r.Ref != "" {
-					desc = spec.Components.Responses[strings.TrimPrefix(r.Ref, "#/components/responses/")].Description
-				}
-				if code/100 == 2 {
-					desc = ""
-				}
-				want[code] = ResponseInfo{Description: desc, Ref: r.Ref}
-			}
-			if !reflect.DeepEqual(got.Responses, want) {
-				t.Errorf("%s: Operations has responses\n%+v\nthe spec\n%+v", op.OperationID, got.Responses, want)
-			}
+			checkPreparedOperation(t, path, method, op, spec.Components.Responses)
 		}
 	}
 	for id := range Operations {
@@ -326,4 +311,40 @@ func TestOperationsMatchThePreparedSpec(t *testing.T) {
 			t.Errorf("Operations has %s, which the spec doesn't", id)
 		}
 	}
+}
+
+func checkPreparedOperation(t *testing.T, path, method string, op preparedOperation, components map[string]preparedResponse) {
+	t.Helper()
+	got, ok := Operations[op.OperationID]
+	if !ok {
+		t.Errorf("%s %s (%s) is in the spec and not in Operations", method, path, op.OperationID)
+		return
+	}
+	if got.Method != strings.ToUpper(method) || got.Path != path || got.Deprecated != op.Deprecated {
+		t.Errorf("%s: Operations has %s %s deprecated=%v, the spec %s %s deprecated=%v",
+			op.OperationID, got.Method, got.Path, got.Deprecated, strings.ToUpper(method), path, op.Deprecated)
+	}
+	want := preparedResponses(op.Responses, components)
+	if !reflect.DeepEqual(got.Responses, want) {
+		t.Errorf("%s: Operations has responses\n%+v\nthe spec\n%+v", op.OperationID, got.Responses, want)
+	}
+}
+
+func preparedResponses(responses, components map[string]preparedResponse) map[int]ResponseInfo {
+	want := map[int]ResponseInfo{}
+	for status, r := range responses {
+		code, err := strconv.Atoi(status)
+		if err != nil {
+			continue // "default" or a range like "4XX": the table keys exact statuses only.
+		}
+		desc := r.Description
+		if r.Ref != "" {
+			desc = components[strings.TrimPrefix(r.Ref, "#/components/responses/")].Description
+		}
+		if code/100 == 2 {
+			desc = ""
+		}
+		want[code] = ResponseInfo{Description: desc, Ref: r.Ref}
+	}
+	return want
 }

@@ -132,23 +132,7 @@ func TestClusterTypeRegionMoveRefusedAtPlan(t *testing.T) {
 			})
 			var diags diag.Diagnostics
 			refuseClusterTypeRegionMove(context.Background(), tfsdk.Plan{Raw: raw, Schema: s.Schema}, &diags, kind.name)
-			if tc.want == "" {
-				if diags.HasError() {
-					t.Errorf("%s, %s: refused a plan it takes: %v", tc.name, kind.name, diags.Errors())
-				}
-				continue
-			}
-			errs := diags.Errors()
-			if len(errs) != 1 || errs[0].Summary() != tc.want {
-				t.Errorf("%s, %s: got %v, want [%s]", tc.name, kind.name, errs, tc.want)
-				continue
-			}
-			body := errs[0].Detail()
-			for _, want := range []string{"us-east-1", "us-texas-1", "self_link", kind.name} {
-				if !strings.Contains(body, want) {
-					t.Errorf("%s, %s: the error doesn't name %q: %s", tc.name, kind.name, want, body)
-				}
-			}
+			checkClusterTypeRegionPlan(t, tc.name, kind.name, tc.want, diags)
 		}
 	}
 }
@@ -194,6 +178,27 @@ func TestClusterTypeCreateRefSendsThePath(t *testing.T) {
 	} {
 		if got := clusterTypeCreateRef(in); got != want {
 			t.Errorf("clusterTypeCreateRef(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func checkClusterTypeRegionPlan(t *testing.T, name, kind, wantSummary string, diags diag.Diagnostics) {
+	t.Helper()
+	if wantSummary == "" {
+		if diags.HasError() {
+			t.Errorf("%s, %s: refused a plan it takes: %v", name, kind, diags.Errors())
+		}
+		return
+	}
+	errs := diags.Errors()
+	if len(errs) != 1 || errs[0].Summary() != wantSummary {
+		t.Errorf("%s, %s: got %v, want [%s]", name, kind, errs, wantSummary)
+		return
+	}
+	body := errs[0].Detail()
+	for _, want := range []string{"us-east-1", "us-texas-1", "self_link", kind} {
+		if !strings.Contains(body, want) {
+			t.Errorf("%s, %s: the error doesn't name %q: %s", name, kind, want, body)
 		}
 	}
 }

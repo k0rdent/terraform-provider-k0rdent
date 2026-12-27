@@ -60,20 +60,8 @@ func rotationRecordedWhenReadFails(t *testing.T, answer string, secretVersion in
 			if _, err := w.Write([]byte(answer)); err != nil {
 				t.Error(err)
 			}
-		case listUp:
-			if err := json.NewEncoder(w).Encode(map[string]any{"subscriptions": []any{map[string]any{
-				"id": testSubscriptionID, "url": "https://hooks.example.test/x", "event_types": []string{},
-				"secret_version": 2, "is_active": true, "created_at": "2026-10-10T00:00:00Z",
-			}}}); err != nil {
-				t.Error(err)
-			}
 		default:
-			w.WriteHeader(http.StatusInternalServerError)
-			if err := json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
-				"code": 500, "message": "down", "requestId": "req-1",
-			}}); err != nil {
-				t.Error(err)
-			}
+			writeRotatedSubscriptionList(t, w, listUp)
 		}
 	}))
 	defer server.Close()
@@ -106,25 +94,7 @@ func rotationRecordedWhenReadFails(t *testing.T, answer string, secretVersion in
 		Config: tfsdk.Config{Raw: config, Schema: s.Schema},
 	}, &resp)
 
-	if rotations != 1 {
-		t.Fatalf("rotated %d times, want 1", rotations)
-	}
-	if !resp.Diagnostics.HasError() {
-		t.Fatal("a failed read after the rotation reported no error")
-	}
-	var got webhookSubscriptionModel
-	resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
-	wantVersion := types.Int64Value(secretVersion)
-	if secretVersion == 0 {
-		wantVersion = types.Int64Null()
-	}
-	if got.SecretWOVersion.ValueInt64() != 2 || !got.SecretVersion.Equal(wantVersion) {
-		t.Errorf("state after the rotation has secret_wo_version %v and secret_version %v, want 2 and %v",
-			got.SecretWOVersion, got.SecretVersion, wantVersion)
-	}
-	if !resp.State.Raw.IsFullyKnown() {
-		t.Error("state after the rotation holds an unknown value")
-	}
+	checkRecordedRotation(t, rotations, resp, secretVersion)
 
 	// The next refresh reads the rotation back as this provider's own.
 	listUp = true
@@ -141,6 +111,25 @@ func rotationRecordedWhenReadFails(t *testing.T, answer string, secretVersion in
 	if after.SecretWOVersion.ValueInt64() != 2 || after.SecretVersion.ValueInt64() != 2 {
 		t.Errorf("state after the refresh has secret_wo_version %v and secret_version %v, want 2 and 2",
 			after.SecretWOVersion, after.SecretVersion)
+	}
+}
+
+func writeRotatedSubscriptionList(t *testing.T, w http.ResponseWriter, up bool) {
+	t.Helper()
+	if up {
+		if err := json.NewEncoder(w).Encode(map[string]any{"subscriptions": []any{map[string]any{
+			"id": testSubscriptionID, "url": "https://hooks.example.test/x", "event_types": []string{},
+			"secret_version": 2, "is_active": true, "created_at": "2026-10-10T00:00:00Z",
+		}}}); err != nil {
+			t.Error(err)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusInternalServerError)
+	if err := json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+		"code": 500, "message": "down", "requestId": "req-1",
+	}}); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -408,4 +397,28 @@ func TestDisabledAtIsReadFromTheList(t *testing.T) {
 	if diags.HasError() || state.DisabledAt.ValueString() != "2026-11-30T12:00:00Z" {
 		t.Errorf("the resource reads disabled_at %v: %v", state.DisabledAt, diags)
 	}
+}
+
+func checkRecordedRotation(t *testing.T, rotations int, resp resource.UpdateResponse, secretVersion int64) {
+	t.Helper()
+	if rotations != 1 {
+		t.Fatalf("rotated %d times, want 1", rotations)
+	}
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a failed read after the rotation reported no error")
+	}
+	var got webhookSubscriptionModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
+	wantVersion := types.Int64Value(secretVersion)
+	if secretVersion == 0 {
+		wantVersion = types.Int64Null()
+	}
+	if got.SecretWOVersion.ValueInt64() != 2 || !got.SecretVersion.Equal(wantVersion) {
+		t.Errorf("state after the rotation has secret_wo_version %v and secret_version %v, want 2 and %v",
+			got.SecretWOVersion, got.SecretVersion, wantVersion)
+	}
+	if !resp.State.Raw.IsFullyKnown() {
+		t.Error("state after the rotation holds an unknown value")
+	}
+
 }

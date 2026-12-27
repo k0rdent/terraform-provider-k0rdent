@@ -36,7 +36,6 @@ var (
 )
 
 const (
-	serviceAccountsDataSourceSuffix           = "service_accounts"
 	serviceAccountCredentialsDataSourceSuffix = "service_account_credentials"
 )
 

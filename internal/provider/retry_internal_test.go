@@ -1019,17 +1019,7 @@ func TestAResendCarriesALiveToken(t *testing.T) {
 				mints++
 				writeJSON(w, map[string]any{"access_token": fmt.Sprintf("t%d", mints), "token_type": "Bearer", "expires_in": 1})
 			case r.Method == http.MethodPatch:
-				patches = append(patches, r.Header.Get("Authorization"))
-				if len(patches) == 1 {
-					w.Header().Set("Retry-After", "2")
-					writeTestError(t, w, http.StatusTooManyRequests, "fixture: slow down")
-					return
-				}
-				if r.Header.Get("Authorization") != fmt.Sprintf("Bearer t%d", mints) {
-					writeTestError(t, w, http.StatusUnauthorized, "fixture: expired token")
-					return
-				}
-				writeJSON(w, map[string]any{"id": "c1"})
+				answerLiveTokenPatch(t, w, r, &patches, mints)
 			default:
 				writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "active"})
 			}
@@ -1053,4 +1043,19 @@ func TestAResendCarriesALiveToken(t *testing.T) {
 			t.Errorf("held %t: err %v, PATCH bearers %q, mints %d", held, err, patches, mints)
 		}
 	}
+}
+
+func answerLiveTokenPatch(t *testing.T, w http.ResponseWriter, r *http.Request, patches *[]string, mints int) {
+	t.Helper()
+	*patches = append(*patches, r.Header.Get("Authorization"))
+	if len(*patches) == 1 {
+		w.Header().Set("Retry-After", "2")
+		writeTestError(t, w, http.StatusTooManyRequests, "fixture: slow down")
+		return
+	}
+	if r.Header.Get("Authorization") != fmt.Sprintf("Bearer t%d", mints) {
+		writeTestError(t, w, http.StatusUnauthorized, "fixture: expired token")
+		return
+	}
+	writeJSON(w, map[string]any{"id": "c1"})
 }

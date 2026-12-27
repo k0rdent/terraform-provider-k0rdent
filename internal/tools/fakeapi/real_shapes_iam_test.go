@@ -49,19 +49,7 @@ func TestAnOrganizationAnswersWhatTheRealOneDoes(t *testing.T) {
 	if got["description"] == "" || got["version"] == nil || got["updatedAt"] == nil {
 		t.Errorf("org-demo: description %v, version %v, updatedAt %v", got["description"], got["version"], got["updatedAt"])
 	}
-	summary := object(t, got["projectSummary"])
-	projects := listOf(t, summary["projects"])
-	// The seeds and the test projects are all active and all org-demo's.
-	total := float64(len(projectSeeds))
-	if summary["totalCount"] != total || summary["activeCount"] != total || len(projects) != min(len(projectSeeds), projectSummaryPreview) {
-		t.Errorf("projectSummary = %v, want %v projects, all active, and a preview of %d", summary, total, projectSummaryPreview)
-	}
-	for _, p := range projects {
-		row := object(t, p)
-		if row["id"] == nil || row["displayName"] == nil || row["status"] == nil {
-			t.Errorf("preview row %v lacks id, displayName or status", row)
-		}
-	}
+	checkOrganizationProjectSummary(t, got)
 
 	empty := getAt(t, s.getOrganization, "/", map[string]string{"orgId": "org-empty"})
 	if empty["description"] != "" {
@@ -130,4 +118,22 @@ func TestAProjectAnswersWhenItLastChanged(t *testing.T) {
 	if patched["updatedAt"] == before["updatedAt"] || patched["createdAt"] != before["createdAt"] {
 		t.Errorf("patch: createdAt %v, updatedAt %v, want only updatedAt moved", patched["createdAt"], patched["updatedAt"])
 	}
+}
+
+func checkOrganizationProjectSummary(t *testing.T, got map[string]any) {
+	t.Helper()
+	summary := object(t, got["projectSummary"])
+	projects := listOf(t, summary["projects"])
+	// The seeds and the test projects are all active and all org-demo's.
+	total := float64(len(projectSeeds))
+	if summary["totalCount"] != total || summary["activeCount"] != total || len(projects) != min(len(projectSeeds), projectSummaryPreview) {
+		t.Errorf("projectSummary = %v, want %v projects, all active, and a preview of %d", summary, total, projectSummaryPreview)
+	}
+	for _, p := range projects {
+		row := object(t, p)
+		if row["id"] == nil || row["displayName"] == nil || row["status"] == nil {
+			t.Errorf("preview row %v lacks id, displayName or status", row)
+		}
+	}
+
 }

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -178,19 +179,6 @@ type blockValues struct {
 	// environment can set it.
 	DeleteNonemptyProjects *bool
 }
-
-// Env var suffixes. The prefix is derived (names.go), so a rename moves these too.
-const (
-	envEndpoint         = "ENDPOINT"
-	envRegion           = "REGION"
-	envProject          = "PROJECT"
-	envOperationTimeout = "OPERATION_TIMEOUT"
-	envPollInterval     = "POLL_INTERVAL"
-	envDeleteNonempty   = "DELETE_NONEMPTY_PROJECTS"
-	envClientID         = "CLIENT_ID"
-	envClientSecret     = "CLIENT_SECRET"
-	envAPIKey           = "API_KEY"
-)
 
 // resolveSettings reconciles the provider block, the environment and the defaults
 // into one Settings.
@@ -593,34 +581,21 @@ type Meta struct {
 	// moves all of them.
 	Wait waitConfig
 
-	// vpcTeardown is each VPC an owner stopped reporting during teardown. See
-	// teardown_read.go.
-	vpcTeardown vpcTeardownMemo
-
-	// vpcBindings is what each VPC binding written in this run of the provider
-	// holds. One run serves one plan or one apply, so it's how a destroy tells a
-	// binding a newer instance wrote moments ago from the one it's destroying.
-	// See resource_vpc_security_groups.go.
-	vpcBindings bindingLedger
-
-	// webhookList is the subscription list this run read last, shared by every
-	// lookup of one subscription. See webhook_list_memo.go.
-	webhookList webhookListMemo
-
 	// regionList is the region list this run read, for the project region
 	// checks. See regions.go.
 	regionList memo[struct{}, []k0rdent.Region]
 
 	// projectRegions is each project's region as this run read it. See
-	// region_mismatch.go.
+	// scope.go.
 	projectRegions memo[string, projectRegionAnswer]
 
 	// addressPools is each address pool as this run read it, for the plan-time
 	// subnet check. See subnet_pool_check.go.
 	addressPools memo[string, k0rdent.AddressPool]
 
-	// relays lets the kubeconfig ephemeral's Close find its relay.
-	relays relayRegistry
+	// caches is the per-run state each resource family keeps. See
+	// familyCaches.
+	caches familyCaches
 
 	// DeleteNonemptyProjects is the provider block's delete_nonempty_projects.
 	// See project_holdings.go.
@@ -671,48 +646,125 @@ func (m *Meta) RequireProject() (string, diag.Diagnostics) {
 	return "", diags
 }
 
-// newMeta builds the client from resolved settings.
+// familyCaches is the per-run state each resource family keeps. One run
+// serves one plan or one apply. The webhook list's types sit below it so this
+// file doesn't depend on the file holding their methods, webhook_list_memo.go.
+type familyCaches struct {
+	// vpcTeardown is each VPC an owner stopped reporting during teardown. See
+	// teardown_read.go.
+	vpcTeardown vpcTeardownMemo
+
+	// vpcBindings is what each VPC binding written in this run of the provider
+	// holds, so a destroy tells a binding a newer instance wrote moments ago
+	// from the one it's destroying. See resource_vpc_security_groups.go.
+	vpcBindings bindingLedger
+
+	// webhookList is the subscription list this run read last, shared by every
+	// lookup of one subscription. See webhook_list_memo.go.
+	webhookList webhookListMemo
+
+	// relays lets the kubeconfig ephemeral's Close find its relay.
+	relays relayRegistry
+}
+
+// webhookListMemo is the last subscription list this process read, shared by
+// every lookup of one subscription.
 //
-// It makes no API call: a probe here would turn every `terraform plan` into a network
-// round trip and a mint, and would spend one of the ten mints a credential is allowed
-// per minute before any resource has asked for anything.
-func newMeta(s Settings, userAgent string) (*Meta, error) {
-	// Outermost, so a 409 it reads is the final answer after any retry. It names
-	// a refused project's region, through the client it's part of.
-	mismatch := &regionMismatchTransport{}
-	client, err := k0rdent.New(s.Endpoint,
-		k0rdent.WithCredential(s.Credential.build()),
-		// The order is load-bearing: rate limit handling is outermost so a retried
-		// request is logged as the separate request it is.
-		k0rdent.WithTransport(mismatch),
-		// Terraform, the provider and their versions, on every request including the
-		// mint. Version skew between a pinned provider and a moving platform is normal
-		// here, so a server-side log saying which provider version sent a request is
-		// worth one header.
-		k0rdent.WithUserAgent(userAgent),
-	)
-	if err != nil {
-		return nil, err
-	}
-	// One pool per configured provider, cloned rather than shared. See
-	// NewPlatformTransport.
-	retry := newRateLimitTransport(loggingTransport{base: NewPlatformTransport()})
-	retry.stampWith(client)
-	mismatch.next = retry
-	meta := &Meta{
-		Client:                 client,
-		Endpoint:               s.Endpoint,
-		Region:                 s.Region,
-		Project:                s.Project,
-		DeleteNonemptyProjects: s.DeleteNonemptyProjects,
-		Wait: waitConfig{
-			Timeout:                  s.OperationTimeout,
-			Long:                     s.LongOperationTimeout,
-			Interval:                 s.PollInterval,
-			ProvisionalFailureWindow: ProvisionalFailureWindow,
-			LeftoverWindow:           DefaultLeftoverWindow,
-		},
-	}
-	mismatch.lookup = meta.projectRegion
-	return meta, nil
+// No lock is held across the network. The first lookup that finds nothing
+// fresh sends the list request, and lookups that arrive while it's in flight
+// wait for that one request and take its answer, an error included. So a
+// platform answering 503 through a minute of retries costs a refresh one
+// minute, however many subscriptions it reads, rather than a minute each.
+//
+// Every write this provider makes to a subscription forgets the list
+// afterwards. forget also detaches the request in flight, so a lookup after
+// the write sends its own, and a list that was in flight while the write
+// landed is never stored. A create's own read therefore always sees the
+// create. A failed list answers only the lookups that shared it, and the next
+// one asks again.
+type webhookListMemo struct {
+	mu     sync.Mutex
+	rows   []k0rdent.WebhookSubscription
+	at     time.Time
+	held   bool
+	flight *webhookListFlight
+	// writes counts forget calls, so a request that was in flight across
+	// one isn't stored.
+	writes uint64
+
+	// now is the clock, for tests. Nil is time.Now.
+	now func() time.Time
+}
+
+// webhookListFlight is one list request and everyone waiting on it.
+type webhookListFlight struct {
+	done  chan struct{}
+	rows  []k0rdent.WebhookSubscription
+	diags diag.Diagnostics
+}
+
+// defaultTags is the provider's default_tags as one plan, apply or read sees
+// the provider block. The zero value is known and empty.
+type defaultTags struct {
+	// unknown is true when default_tags, or a value in it, waits on
+	// something not applied yet.
+	unknown bool
+	tags    map[string]string
+}
+
+// waitConfig bounds one lifecycle wait.
+type waitConfig struct {
+	Timeout time.Duration
+	// Long is the default for a cluster's and an instance group's create and
+	// delete, which take hours on hardware. Zero means Timeout.
+	Long     time.Duration
+	Interval time.Duration
+	// ProvisionalFailureWindow is how long a provisionalFailure is tolerated.
+	// Zero means terminal on sight.
+	ProvisionalFailureWindow time.Duration
+	// LeftoverWindow is how long a project's destroy waits for the platform
+	// to remove its own objects whose owner is gone before it warns about
+	// them. Zero means warn on sight. See awaitLeftovers.
+	LeftoverWindow time.Duration
+	// Raise names the settings that lengthen this wait, for the timeout message.
+	// Empty means the resource's `timeouts` block and `operation_timeout`.
+	Raise string
+}
+
+type projectRegionAnswer struct {
+	region string
+	known  bool
+}
+
+// vpcTeardownMemo records the VPC a released owner stopped reporting in this
+// provider run. A data source whose id comes from the owner's vpc, or that
+// depends_on the owner, reads after the owner records the held id.
+type vpcTeardownMemo struct {
+	mu  sync.Mutex
+	ids map[string]struct{}
+}
+
+// bindingLedger records, per VPC, the binding a Create or Update last wrote in
+// this run of the provider.
+//
+// Terraform runs one provider process for a whole apply, and every instance
+// of the VPC security groups resource in it shares one Meta, so this is the
+// one place the replacement's write and the old instance's destroy can meet.
+// The platform gives a binding no id or generation to compare instead.
+// `updatedAt` also moves on the platform's own state transitions, so it can't
+// say who wrote.
+type bindingLedger struct {
+	mu    sync.Mutex
+	byVPC map[string]bindingWrite
+	held  map[string]*sync.Mutex
+	// left is, per group, the VPCs with no default group that a destroy in
+	// this run left the group bound to. See leftOnVPC.
+	left map[string][]string
+}
+
+// bindingWrite is one recorded write: the groups the platform reported, and
+// the token the writing instance keeps in its private state.
+type bindingWrite struct {
+	groups []string
+	token  string
 }

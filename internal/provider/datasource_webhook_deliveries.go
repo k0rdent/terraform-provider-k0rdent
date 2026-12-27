@@ -22,8 +22,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*webhookDeliveriesDataSource)(nil)
 )
 
-const webhookDeliveriesDataSourceSuffix = "webhook_deliveries"
-
 // The bounds on how much of a delivery history one read takes.
 //
 // A history is a log, not a catalog: it grows with every event the endpoint

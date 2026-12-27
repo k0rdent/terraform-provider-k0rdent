@@ -33,8 +33,6 @@ var (
 	_ resource.ResourceWithUpgradeState = (*projectResource)(nil)
 )
 
-const projectResourceSuffix = "project"
-
 func newProjectResource() resource.Resource {
 	return &projectResource{}
 }

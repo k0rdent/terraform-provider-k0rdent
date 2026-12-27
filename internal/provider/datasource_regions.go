@@ -14,8 +14,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*regionsDataSource)(nil)
 )
 
-const regionsDataSourceSuffix = "regions"
-
 func newRegionsDataSource() datasource.DataSource { return &regionsDataSource{} }
 
 type regionsDataSource struct{ meta *Meta }

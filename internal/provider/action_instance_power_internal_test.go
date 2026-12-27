@@ -201,23 +201,7 @@ func TestAPowerActionRefusalSaysWhatToDo(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			api := &powerAPI{refuse: c.refuse}
-			got := api.invoke(t, "powerOff")
-			if !got.diags.HasError() {
-				t.Fatal("a refused action succeeded")
-			}
-			said := got.said()
-			if !strings.Contains(said, c.says) {
-				t.Errorf("want %q in:\n%s", c.says, said)
-			}
-			// The platform's guard can refuse a second invoke although
-			// nothing ran, so repeating one that may have run isn't safe.
-			if c.says == landedAdvice && strings.Contains(said, "safe") {
-				t.Errorf("calls invoking again safe:\n%s", said)
-			}
-			if sent, _ := api.seen(); len(sent) != 1 {
-				t.Errorf("sent the action %d times, want once", len(sent))
-			}
+			checkPowerRefusal(t, c.refuse, c.says)
 		})
 	}
 }
@@ -274,5 +258,26 @@ func TestAPowerActionTheAPINeverAnswersTimesOut(t *testing.T) {
 				t.Errorf("want %q in:\n%s", landedAdvice, said)
 			}
 		})
+	}
+}
+
+func checkPowerRefusal(t *testing.T, refuse func(http.ResponseWriter), want string) {
+	t.Helper()
+	api := &powerAPI{refuse: refuse}
+	got := api.invoke(t, "powerOff")
+	if !got.diags.HasError() {
+		t.Fatal("a refused action succeeded")
+	}
+	said := got.said()
+	if !strings.Contains(said, want) {
+		t.Errorf("want %q in:\n%s", want, said)
+	}
+	// The platform's guard can refuse a second invoke although
+	// nothing ran, so repeating one that may have run isn't safe.
+	if want == landedAdvice && strings.Contains(said, "safe") {
+		t.Errorf("calls invoking again safe:\n%s", said)
+	}
+	if sent, _ := api.seen(); len(sent) != 1 {
+		t.Errorf("sent the action %d times, want once", len(sent))
 	}
 }

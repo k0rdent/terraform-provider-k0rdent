@@ -120,7 +120,7 @@ func shareTypeJSON(region string, st fakeShareType) map[string]any {
 		"id":           st.id,
 		"displayName":  st.displayName,
 		"capabilities": st.capabilities,
-		"selfLink":     "/v1/regions/" + region + "/storage/share-types/" + st.id,
+		"selfLink":     regionPath(region) + "/storage/share-types/" + st.id,
 		"state":        "active",
 		"reconciling":  false,
 		"etag":         "rev-1",
@@ -893,7 +893,7 @@ func cleanAbsolutePath(p string) bool {
 }
 
 func fileStoreJSON(region, project string, fs *fakeFileStore) map[string]any {
-	base := "/v1/regions/" + region + "/projects/" + project + "/storage/file-stores/"
+	base := projectPath(region, project) + "/storage/file-stores/"
 
 	out := map[string]any{
 		"id":          fs.id,

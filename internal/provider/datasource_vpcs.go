@@ -21,11 +21,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*vpcDataSource)(nil)
 )
 
-const (
-	vpcsDataSourceSuffix = "vpcs"
-	vpcDataSourceSuffix  = "vpc"
-)
-
 func newVPCsDataSource() datasource.DataSource { return &vpcsDataSource{} }
 func newVPCDataSource() datasource.DataSource  { return &vpcDataSource{} }
 
@@ -88,16 +83,38 @@ func dataSourceProjectAttribute() schema.StringAttribute {
 	}
 }
 
+// The read-only attributes most data sources carry, with one wording.
+func readDisplayNameAttribute() schema.StringAttribute {
+	return schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."}
+}
+
+func readDescriptionAttribute() schema.StringAttribute {
+	return schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read."}
+}
+
+func readTagsAttribute() schema.MapAttribute {
+	return schema.MapAttribute{
+		Computed:            true,
+		ElementType:         types.StringType,
+		MarkdownDescription: "User-defined labels, as key-value pairs.",
+	}
+}
+
+func readStateAttribute() schema.StringAttribute {
+	return schema.StringAttribute{Computed: true, MarkdownDescription: "Lifecycle state as last read from the platform."}
+}
+
+func readSelfLinkAttribute() schema.StringAttribute {
+	return schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."}
+}
+
 func vpcEntryAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"id": schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "The VPC's name.",
 		},
-		"display_name": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "Human-friendly name, for display only.",
-		},
+		"display_name": readDisplayNameAttribute(),
 		"backend": schema.StringAttribute{
 			Computed: true,
 			MarkdownDescription: "Fabric backend serving the VPC. Only a `nico` VPC can carry " +
@@ -297,7 +314,7 @@ func (d *vpcDataSource) Read(ctx context.Context, req datasource.ReadRequest, re
 		return
 	}
 	if isNotFound(got.HTTPResponse, got.Body) {
-		if d.meta.vpcTeardown.held(target, id) {
+		if vpcTeardownOf(d.meta).held(target, id) {
 			data.Region = types.StringValue(target.region)
 			data.Project = types.StringValue(target.project)
 			data.SelfLink = types.StringValue(remoteVPCURI(target, id))

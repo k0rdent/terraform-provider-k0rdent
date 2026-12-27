@@ -164,3 +164,15 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 	}
 	return ""
 }
+
+// conflictInUse is the refusal a dependency mid-change answers with on every
+// operation but one.
+const conflictInUse = "CONFLICT_IN_USE"
+
+// API v1.4 names the cause of every compute 409, where v1.3 answered some with
+// no reason or with CONFLICT_IN_USE. Each of these clears by itself or on a
+// fresh read: a state still settling, and a write that lost a race.
+const (
+	conflictState   = "CONFLICT_STATE"
+	conflictVersion = "CONFLICT_VERSION"
+)

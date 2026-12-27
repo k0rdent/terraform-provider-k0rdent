@@ -168,36 +168,37 @@ func (l *offsetList) serve(t *testing.T) *httptest.Server {
 			})
 			return
 		}
-		row := func(id string) map[string]any {
-			out := map[string]any{"id": id, "displayName": id}
-			if l.kind != "" {
-				out["type"] = l.kind
-			}
-			return out
-		}
 		if !offsetStyle {
 			// What a caller that fell back would get: a whole list on one
 			// cursor page, which reads as success unless the wire is checked.
 			l.cursor++
-			writeTestJSON(t, w, http.StatusOK, map[string]any{l.key: []any{row("a"), row("b")}})
+			writeTestJSON(t, w, http.StatusOK, map[string]any{l.key: []any{l.offsetRow("a"), l.offsetRow("b")}})
 			return
 		}
 		l.asked = append(l.asked, q.Get("offset")+"/"+q.Get("limit"))
 		rows := []any{}
 		switch q.Get("offset") {
 		case "0":
-			rows = append(rows, row("a"))
+			rows = append(rows, l.offsetRow("a"))
 		case "1":
 			if l.repeat {
-				rows = append(rows, row("a"))
+				rows = append(rows, l.offsetRow("a"))
 			} else {
-				rows = append(rows, row("b"))
+				rows = append(rows, l.offsetRow("b"))
 			}
 		}
 		writeTestJSON(t, w, http.StatusOK, map[string]any{l.key: rows, "totalCount": 2})
 	}))
 	t.Cleanup(server.Close)
 	return server
+}
+
+func (l *offsetList) offsetRow(id string) map[string]any {
+	out := map[string]any{"id": id, "displayName": id}
+	if l.kind != "" {
+		out["type"] = l.kind
+	}
+	return out
 }
 
 // The lists whose operations document `offset` and `limit` send those and

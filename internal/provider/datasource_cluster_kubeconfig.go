@@ -21,8 +21,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*clusterKubeconfigDataSource)(nil)
 )
 
-const kubeconfigDataSourceSuffix = "cluster_kubeconfig"
-
 func newClusterKubeconfigDataSource() datasource.DataSource { return &clusterKubeconfigDataSource{} }
 
 type clusterKubeconfigDataSource struct{ meta *Meta }
@@ -397,15 +395,6 @@ func addKubeconfigError(diags *diag.Diagnostics, summary string, err error) {
 		detail += "\n\n" + apiErrorDetail(f.api)
 	}
 	diags.AddError(f.summary, redactDiagnosticText(detail))
-}
-
-// A response the caller cannot use, as an error that keeps the platform's code,
-// message and request id.
-func responseError(resp *http.Response, body []byte) error {
-	if err := k0rdent.CheckResponse(resp, body); err != nil {
-		return err
-	}
-	return newAnswerError(resp, ", which this provider does not know how to read")
 }
 
 // pickKubeconfig chooses which listed kubeconfig to report.

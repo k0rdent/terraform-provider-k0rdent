@@ -67,6 +67,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
 func main() {
@@ -77,20 +79,24 @@ func main() {
 var errGrew = errors.New("comment lines grew past the baseline")
 
 func run(args []string, dir string, stdout, stderr io.Writer) int {
-	err := ratchet(args, dir, stdout, stderr)
+	out, errOut := cliout.New(stdout), cliout.New(stderr)
+	err := ratchet(args, dir, out, errOut)
+	if err == nil {
+		err = errors.Join(out.Err(), errOut.Err())
+	}
 	switch {
 	case err == nil:
 		return 0
 	case errors.Is(err, errGrew):
-		fmt.Fprintln(stderr, "comment-ratchet:", err)
+		errOut.Println("comment-ratchet:", err)
 		return 1
 	default:
-		fmt.Fprintln(stderr, "comment-ratchet:", err)
+		errOut.Println("comment-ratchet:", err)
 		return 2
 	}
 }
 
-func ratchet(args []string, dir string, stdout, stderr io.Writer) error {
+func ratchet(args []string, dir string, stdout, stderr *cliout.Writer) error {
 	flags := flag.NewFlagSet("commentratchet", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	baseline := flags.String("baseline", "ci/comment-lines.tsv", "per-file comment-line ceilings")
@@ -108,7 +114,7 @@ func ratchet(args []string, dir string, stdout, stderr io.Writer) error {
 		if err = writeBaseline(path, current); err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "wrote a baseline of %d lines in %d files\n", total(current), len(current))
+		stdout.Printf("wrote a baseline of %d lines in %d files\n", total(current), len(current))
 		return nil
 	}
 	recorded, err := readBaseline(path)
@@ -135,9 +141,9 @@ func ratchet(args []string, dir string, stdout, stderr io.Writer) error {
 		ceiling, count := recorded[name], current[now]
 		if count > ceiling {
 			if now != name {
-				fmt.Fprintf(stderr, "%s: %d comment lines, ceiling %d (renamed from %s)\n", now, count, ceiling, name)
+				stderr.Printf("%s: %d comment lines, ceiling %d (renamed from %s)\n", now, count, ceiling, name)
 			} else {
-				fmt.Fprintf(stderr, "%s: %d comment lines, ceiling %d\n", now, count, ceiling)
+				stderr.Printf("%s: %d comment lines, ceiling %d\n", now, count, ceiling)
 			}
 			grew = true
 		}
@@ -150,10 +156,10 @@ func ratchet(args []string, dir string, stdout, stderr io.Writer) error {
 		if err = writeBaseline(path, next); err != nil {
 			return fmt.Errorf("lower the baseline: %w", err)
 		}
-		fmt.Fprintf(stdout, "comment baseline moved from %d lines in %d files to %d in %d. Commit %s\n", total(recorded), len(recorded), total(next), len(next), *baseline)
+		stdout.Printf("comment baseline moved from %d lines in %d files to %d in %d. Commit %s\n", total(recorded), len(recorded), total(next), len(next), *baseline)
 		return nil
 	}
-	fmt.Fprintf(stdout, "comment baseline holds at %d lines in %d files\n", total(next), len(next))
+	stdout.Printf("comment baseline holds at %d lines in %d files\n", total(next), len(next))
 	return nil
 }
 
@@ -177,7 +183,7 @@ var goFiles = []string{"--", "*.go", ":(exclude)internal/k0rdent/**"}
 
 // renames maps each Go file git sees renamed since the merge base of HEAD
 // and base to its new path.
-func renames(dir, base string) (map[string]string, error) {
+func renames(dir, base string) (_ map[string]string, err error) {
 	mergeBase, err := gitOut(dir, nil, "merge-base", "HEAD", base)
 	if err != nil {
 		return nil, fmt.Errorf("the merge base with %s: %w", base, err)
@@ -186,7 +192,7 @@ func renames(dir, base string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(tmp)
+	defer func() { err = errors.Join(err, os.RemoveAll(tmp)) }()
 	env := []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}
 	if _, err = gitOut(dir, env, append([]string{"add", "-A"}, goFiles...)...); err != nil {
 		return nil, err

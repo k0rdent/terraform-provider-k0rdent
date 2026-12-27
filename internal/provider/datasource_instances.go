@@ -17,8 +17,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*instancesDataSource)(nil)
 )
 
-const instancesDataSourceSuffix = "instances"
-
 // instancePageSize is listInstances' own ceiling. Every instance on a page is
 // read from the infrastructure service in one batch, so the operation caps
 // `pageSize` at 200 and answers 422 above it rather than clamping.

@@ -2,9 +2,9 @@ package provider
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -106,6 +106,11 @@ func planWaitOn(ctx context.Context, req resource.ModifyPlanRequest, resp *resou
 	resp.Plan.Raw = tftypes.NewValue(resp.Plan.Raw.Type(), planned)
 }
 
+const (
+	onFailedAttribute        = "on_failed"
+	onCreateTimeoutAttribute = "on_create_timeout"
+)
+
 // providerOnly are attributes the platform never sees, and that a resumed
 // create takes a change to with it: raising `timeouts.create` is what the advice
 // to a create that stopped waiting suggests. `on_destroy_busy` isn't one: an
@@ -176,8 +181,12 @@ type resumable[M any] struct {
 	errorState func(ctx context.Context, state *tfsdk.State) diag.Diagnostics
 	// waitsOutFailed is a kind whose `failed` the platform can still take back,
 	// and whose configuration doesn't keep it, so an object last read `failed`
-	// is waited on too (cluster_failed.go).
-	waitsOutFailed bool
+	// is waited on too (cluster_failed.go). It reports whether this one, last
+	// read in state was, is.
+	waitsOutFailed func(ctx context.Context, was string, private privateState) bool
+	// identityError reports a wait error that says the object isn't the one
+	// this state holds, and adds its diagnostic.
+	identityError func(ctx context.Context, err error, diags *diag.Diagnostics) bool
 	// resumeUnknown lets a kept cluster with a held UID and no lifecycle state
 	// finish its create. The cluster's callbacks prove the UID and readiness.
 	resumeUnknown bool
@@ -205,7 +214,7 @@ func (p resumable[M]) resume(ctx context.Context, req resource.UpdateRequest, re
 // its plan changed.
 func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) bool {
 	was := priorState(ctx, req.State)
-	failed := p.waitsOutFailed && was == failedState && lastFailed(ctx, req.Private).waits()
+	failed := p.waitsOutFailed != nil && p.waitsOutFailed(ctx, was, req.Private)
 	if was != creatingState && !failed && (!p.resumeUnknown || was != "") {
 		return false
 	}
@@ -220,10 +229,8 @@ func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, re
 		return true
 	}
 	err := p.wait(ctx)
-	var identity *clusterIdentityError
 	switch {
-	case errors.As(err, &identity):
-		addClusterIdentityError(ctx, &resp.Diagnostics)
+	case p.identityError != nil && p.identityError(ctx, err, &resp.Diagnostics):
 		return true
 	case err != nil && p.reportWait != nil && p.reportWait(err):
 		return true
@@ -385,3 +392,17 @@ func addDeleteWaitError(diags *diag.Diagnostics, kind, resourceName, summary str
 	}
 	addAdvisedError(diags, summary, advice, err)
 }
+
+func writtenSoFar(ctx context.Context) string {
+	sent, ok := ctx.Value(sentKey{}).(*[]string)
+	switch {
+	case !ok || len(*sent) == 0:
+		return "Nothing was written."
+	case len(*sent) == 1:
+		return "The " + (*sent)[0] + " was sent. Nothing more was written."
+	}
+	last := len(*sent) - 1
+	return "The " + strings.Join((*sent)[:last], ", the ") + " and the " + (*sent)[last] + " were sent. Nothing more was written."
+}
+
+type sentKey struct{}

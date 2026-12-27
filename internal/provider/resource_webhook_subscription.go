@@ -40,8 +40,6 @@ var (
 	_ resource.ResourceWithModifyPlan       = (*webhookSubscriptionResource)(nil)
 )
 
-const webhookSubscriptionResourceSuffix = "webhook_subscription"
-
 func newWebhookSubscriptionResource() resource.Resource { return &webhookSubscriptionResource{} }
 
 // webhookSubscriptionResource is an endpoint the platform POSTs notification
@@ -268,6 +266,7 @@ func (r *webhookSubscriptionResource) ConfigValidators(context.Context) []resour
 }
 
 func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	const action = "create the webhook subscription"
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan webhookSubscriptionModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -296,11 +295,11 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 	before, _ := listWebhookSubscriptions(ctx, r.meta)
 
 	created, err := r.meta.Client.CreateWebhookSubscriptionWithResponse(ctx, body)
-	r.meta.webhookList.forget()
+	webhookListOf(r.meta).forget()
 	// A body that doesn't decode comes back with its error and is found
 	// below. Only a create with no answer at all is a transport failure.
 	if created == nil {
-		addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), "create the webhook subscription", nil, nil, err)
+		addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), action, nil, nil, err)
 		addLostCreateAdvice(&resp.Diagnostics)
 		return
 	}
@@ -317,13 +316,13 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 		// reported as a failure the next apply would make again.
 		var found bool
 		if id, found = createdSubscriptionID(ctx, r.meta, created.Body, before, plan.URL.ValueString()); !found {
-			addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), "create the webhook subscription", created.HTTPResponse, created.Body, nil)
+			addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), action, created.HTTPResponse, created.Body, nil)
 			addLostCreateAdvice(&resp.Diagnostics)
 			return
 		}
 		plan.CreatedAt = types.StringNull()
 	default:
-		addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), "create the webhook subscription", created.HTTPResponse, created.Body, nil)
+		addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), action, created.HTTPResponse, created.Body, nil)
 		if status >= http.StatusInternalServerError {
 			addLostCreateAdvice(&resp.Diagnostics)
 		}
@@ -431,7 +430,7 @@ func (r *webhookSubscriptionResource) Update(ctx context.Context, req resource.U
 		overlap := plan.RotationOverlap.ValueBool()
 		rotated, err := r.meta.Client.RotateWebhookSubscriptionSecretWithResponse(ctx, subscription,
 			k0rdent.RotateWebhookSubscriptionSecretJSONRequestBody{Secret: optionalString(secret), Overlap: &overlap})
-		r.meta.webhookList.forget()
+		webhookListOf(r.meta).forget()
 		// A body that doesn't decode comes back with its error, and a 2xx is
 		// still a rotation. A nil answer is a failure: the request didn't
 		// complete, or its body couldn't be read.
@@ -609,7 +608,7 @@ func (r *webhookSubscriptionResource) Delete(ctx context.Context, req resource.D
 		return
 	}
 	deleted, err := r.meta.Client.DeleteWebhookSubscriptionWithResponse(ctx, subscription)
-	r.meta.webhookList.forget()
+	webhookListOf(r.meta).forget()
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "delete the webhook subscription", nil, nil, err)
 		return

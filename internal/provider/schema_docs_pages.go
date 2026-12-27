@@ -448,15 +448,15 @@ func timeoutsSection(s docSurface) string {
 }
 
 func writeTimeoutExample(b *strings.Builder, s docSurface, ops []documentedTimeout) {
-	kind, indent, open, close := "resource", "  ", "", ""
+	kind, indent, opening, closing := "resource", "  ", "", ""
 	switch s.kind {
 	case "ephemeral resource":
 		kind = "ephemeral"
 	case "action":
 		// Action arguments go inside config.
-		kind, indent, open, close = "action", "    ", "  config {\n", "  }\n"
+		kind, indent, opening, closing = "action", "    ", "  config {\n", "  }\n"
 	}
-	fmt.Fprintf(b, "```terraform\n%s %q \"example\" {\n%s%s# ...\n\n%stimeouts {\n", kind, s.name, open, indent, indent)
+	fmt.Fprintf(b, "```terraform\n%s %q \"example\" {\n%s%s# ...\n\n%stimeouts {\n", kind, s.name, opening, indent, indent)
 	width := 0
 	for _, op := range ops {
 		width = max(width, len(op.name))
@@ -464,5 +464,5 @@ func writeTimeoutExample(b *strings.Builder, s docSurface, ops []documentedTimeo
 	for _, op := range ops {
 		fmt.Fprintf(b, "%s  %-*s = \"45m\"\n", indent, width, op.name)
 	}
-	fmt.Fprintf(b, "%s}\n%s}\n```\n", indent, close)
+	fmt.Fprintf(b, "%s}\n%s}\n```\n", indent, closing)
 }

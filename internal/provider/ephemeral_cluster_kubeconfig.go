@@ -321,7 +321,7 @@ func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, data *cluste
 			"The kubeconfig for the relay could not be written: "+err.Error())
 		return ""
 	}
-	id, err := meta.relays.add(relay)
+	id, err := relaysOf(meta).add(relay)
 	if err != nil {
 		relay.close()
 		resp.Diagnostics.AddError("Could not start the kubeconfig relay", err.Error())
@@ -353,7 +353,10 @@ func (e *clusterKubeconfigEphemeral) Close(ctx context.Context, req ephemeral.Cl
 }
 
 func (e *clusterKubeconfigEphemeral) closeRelay(id string) {
-	if relay := e.meta.relays.remove(id); relay != nil {
+	if relay := relaysOf(e.meta).remove(id); relay != nil {
 		relay.close()
 	}
 }
+
+// relaysOf lets the kubeconfig ephemeral's Close find its relay.
+func relaysOf(m *Meta) *relayRegistry { return &m.caches.relays }

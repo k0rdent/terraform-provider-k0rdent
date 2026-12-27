@@ -109,8 +109,8 @@ func (d *fileStoreDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 				Computed:            true,
 				MarkdownDescription: "The share type this store was provisioned from.",
 			},
-			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
-			"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read."},
+			"display_name": readDisplayNameAttribute(),
+			"description":  readDescriptionAttribute(),
 			"self_link": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this store.",

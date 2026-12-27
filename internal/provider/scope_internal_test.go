@@ -25,19 +25,7 @@ func scopeStr(s *string) types.String {
 }
 
 func TestScopeModifierResolvesAndReplaces(t *testing.T) {
-	tests := []struct {
-		name string
-
-		providerDefault string
-		config          *string // the attribute's value in configuration
-		configUnknown   bool    // the configuration has a value that resolves at apply
-		state           *string // the attribute's value in prior state
-		hasState        bool    // false = create
-		hasPlan         bool    // false = destroy
-
-		wantPlan    *string // expected resolved plan value; nil = left untouched
-		wantReplace bool
-	}{
+	tests := []scopeResolutionCase{
 		{
 			name:            "create defaults from the provider block",
 			providerDefault: "us-texas-1",
@@ -135,33 +123,7 @@ func TestScopeModifierResolvesAndReplaces(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			config := scopeStr(tc.config)
-			if tc.configUnknown {
-				config = types.StringUnknown()
-			}
-			out := resolveScopeValue(
-				config,
-				scopeStr(tc.state),
-				tc.providerDefault,
-				!tc.hasPlan,
-				!tc.hasState,
-			)
-
-			if tc.wantPlan == nil {
-				if out.Write {
-					t.Errorf("wrote %v into the plan, want the attribute left alone", out.Value)
-				}
-			} else {
-				if !out.Write {
-					t.Fatalf("left the attribute alone, want %q written into the plan", *tc.wantPlan)
-				}
-				if want := types.StringValue(*tc.wantPlan); !out.Value.Equal(want) {
-					t.Errorf("plan value = %v, want %v", out.Value, want)
-				}
-			}
-			if out.Replace != tc.wantReplace {
-				t.Errorf("Replace = %v, want %v", out.Replace, tc.wantReplace)
-			}
+			checkScopeResolution(t, tc)
 		})
 	}
 }
@@ -467,5 +429,50 @@ func TestEveryDataSourceRefusesToReadUnconfigured(t *testing.T) {
 				t.Errorf("errors = %q, want only that the provider was not configured", got)
 			}
 		})
+	}
+}
+
+type scopeResolutionCase struct {
+	name string
+
+	providerDefault string
+	config          *string // the attribute's value in configuration
+	configUnknown   bool    // the configuration has a value that resolves at apply
+	state           *string // the attribute's value in prior state
+	hasState        bool    // false = create
+	hasPlan         bool    // false = destroy
+
+	wantPlan    *string // expected resolved plan value; nil = left untouched
+	wantReplace bool
+}
+
+func checkScopeResolution(t *testing.T, tc scopeResolutionCase) {
+	t.Helper()
+	config := scopeStr(tc.config)
+	if tc.configUnknown {
+		config = types.StringUnknown()
+	}
+	out := resolveScopeValue(
+		config,
+		scopeStr(tc.state),
+		tc.providerDefault,
+		!tc.hasPlan,
+		!tc.hasState,
+	)
+
+	if tc.wantPlan == nil {
+		if out.Write {
+			t.Errorf("wrote %v into the plan, want the attribute left alone", out.Value)
+		}
+	} else {
+		if !out.Write {
+			t.Fatalf("left the attribute alone, want %q written into the plan", *tc.wantPlan)
+		}
+		if want := types.StringValue(*tc.wantPlan); !out.Value.Equal(want) {
+			t.Errorf("plan value = %v, want %v", out.Value, want)
+		}
+	}
+	if out.Replace != tc.wantReplace {
+		t.Errorf("Replace = %v, want %v", out.Replace, tc.wantReplace)
 	}
 }

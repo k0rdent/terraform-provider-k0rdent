@@ -140,13 +140,13 @@ func lifecycle(ctx context.Context, r *tfRun, repo, region, project string) erro
 		name string
 		args []string
 	}{
-		{"apply", []string{"apply", "-auto-approve", "-input=false"}},
-		{"replan", []string{"plan", "-detailed-exitcode", "-input=false"}},
+		{"apply", []string{"apply", flagAutoApprove, flagNoInput}},
+		{"replan", []string{"plan", flagDetailedExitcode, flagNoInput}},
 		{"", []string{"state", "rm", cluster, group}},
-		{"import-cluster", []string{"import", "-input=false", cluster, region + "/" + project + "/real-api-check-c"}},
-		{"import-group", []string{"import", "-input=false", group, region + "/" + project + "/real-api-check-g"}},
-		{"plan-after-import", []string{"plan", "-detailed-exitcode", "-input=false"}},
-		{"destroy", []string{"destroy", "-auto-approve", "-input=false"}},
+		{"import-cluster", []string{"import", flagNoInput, cluster, region + "/" + project + "/real-api-check-c"}},
+		{"import-group", []string{"import", flagNoInput, group, region + "/" + project + "/real-api-check-g"}},
+		{"plan-after-import", []string{"plan", flagDetailedExitcode, flagNoInput}},
+		{"destroy", []string{"destroy", flagAutoApprove, flagNoInput}},
 	} {
 		if s.name == "" {
 			// state rm reads no API, so it mints nothing, needs no pause, and
@@ -172,6 +172,9 @@ const (
 	hwReal   side = "hw-real"
 )
 
+// fullEverything is the walkthrough directory hardware mode runs.
+const fullEverything = "full-everything"
+
 // walkthroughs applies look/, then every directory of examples/walkthrough the
 // fake can apply, as a reader runs them: terraform.tfvars filled in from what
 // look/ printed, apply, plan again, destroy. On kind the landscape gaps apply.
@@ -192,7 +195,7 @@ func walkthroughs(ctx context.Context, r *tfRun, repo string, sd side, hw *hwRun
 	if err := os.CopyFS(look, os.DirFS(filepath.Join(examples, "look"))); err != nil {
 		return err
 	}
-	if err := r.step(ctx, "look", look, "apply", "-auto-approve", "-input=false"); err != nil {
+	if err := r.step(ctx, "look", look, "apply", flagAutoApprove, flagNoInput); err != nil {
 		return stopped(err)
 	}
 	out, err := r.output(look, "output", "-json")
@@ -224,7 +227,7 @@ func walkthroughs(ctx context.Context, r *tfRun, repo string, sd side, hw *hwRun
 		prefix = hw.id
 	}
 	for _, d := range dirs[1:] {
-		if (sd == hwFake || sd == hwReal) && d != "full-everything" {
+		if (sd == hwFake || sd == hwReal) && d != fullEverything {
 			continue
 		}
 		dir := filepath.Join(r.dir, d)
@@ -242,8 +245,8 @@ func walkthroughs(ctx context.Context, r *tfRun, repo string, sd side, hw *hwRun
 			bad(d+"-tfvars", err)
 			continue
 		}
-		if err = r.step(ctx, d+"-apply", dir, "apply", "-auto-approve", "-input=false"); err == nil {
-			err = r.step(ctx, d+"-replan", dir, "plan", "-detailed-exitcode", "-input=false")
+		if err = r.step(ctx, d+"-apply", dir, "apply", flagAutoApprove, flagNoInput); err == nil {
+			err = r.step(ctx, d+"-replan", dir, "plan", flagDetailedExitcode, flagNoInput)
 		}
 		if errors.Is(err, errStopped) {
 			return err
@@ -255,21 +258,21 @@ func walkthroughs(ctx context.Context, r *tfRun, repo string, sd side, hw *hwRun
 		if hw != nil && !hw.on("cluster") && hw.on("instance_group") {
 			if err = hw.grow(r, dir); err != nil {
 				bad(d+"-grow", fail("could not read the instance group's worker pool from %s: %v", dir, err))
-			} else if err = r.step(ctx, d+"-grow-apply", dir, "apply", "-auto-approve", "-input=false"); err == nil {
-				err = r.step(ctx, d+"-grow-replan", dir, "plan", "-detailed-exitcode", "-input=false")
+			} else if err = r.step(ctx, d+"-grow-apply", dir, "apply", flagAutoApprove, flagNoInput); err == nil {
+				err = r.step(ctx, d+"-grow-replan", dir, "plan", flagDetailedExitcode, flagNoInput)
 			}
 		}
 		if errors.Is(err, errStopped) || ctx.Err() != nil {
 			return errStopped
 		}
 		if !keep {
-			if err := r.step(ctx, d+"-destroy", dir, "destroy", "-auto-approve", "-input=false"); err == errStopped {
+			if err := r.step(ctx, d+"-destroy", dir, "destroy", flagAutoApprove, flagNoInput); err == errStopped {
 				return err
 			}
 		}
 	}
 	if !keep {
-		return stopped(r.step(ctx, "look-destroy", look, "destroy", "-auto-approve", "-input=false"))
+		return stopped(r.step(ctx, "look-destroy", look, "destroy", flagAutoApprove, flagNoInput))
 	}
 	return nil
 }
@@ -299,7 +302,7 @@ func stopped(err error) error {
 //	               and vpc_peering, which peers with the group's VPC
 func kindGaps(f *walkthrough.Tfvars, dir, d string, sd side) error {
 	named := strings.Fields(os.Getenv("REAL_API_WALKTHROUGH_GAPS"))
-	if d != "full" && d != "full-everything" {
+	if d != "full" && d != fullEverything {
 		return nil
 	}
 	if sd == kindReal && slices.Contains(named, "subnet-cidr") {
@@ -322,7 +325,7 @@ func kindGaps(f *walkthrough.Tfvars, dir, d string, sd side) error {
 			return err
 		}
 	}
-	if d == "full-everything" {
+	if d == fullEverything {
 		f.Build = map[string]bool{}
 		if slices.Contains(named, "no-file-store") {
 			f.Build["file_store"] = false
@@ -452,23 +455,23 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	drift = passed(o, filepath.Join(work, "fake-walkthrough"), "the walkthroughs against the fake") && drift
 
 	o.step("Fake drift: the lifecycle against the real API")
-	real, err := start(t.drift, filepath.Join(work, "real.ndjson.log"), "record", "-upstream", s.endpoint, "-out", filepath.Join(work, "real.ndjson"))
+	recorder, err := start(t.drift, filepath.Join(work, "real.ndjson.log"), "record", "-upstream", s.endpoint, "-out", filepath.Join(work, "real.ndjson"))
 	if err != nil {
 		return err
 	}
-	defer real.stop()
+	defer recorder.stop()
 	pace, err := seconds("REAL_API_MINT_PACE", 7)
 	if err != nil {
 		return err
 	}
-	r = run("real", merge(common, map[string]string{envVar("ENDPOINT"): real.url, "TF_VAR_cluster_type": clusterType}))
+	r = run("real", merge(common, map[string]string{envVar("ENDPOINT"): recorder.url, "TF_VAR_cluster_type": clusterType}))
 	r.pace = pace
 	if err = lifecycle(ctx, r, repo, s.region, s.project); err != nil {
 		return err
 	}
 	// The walkthroughs as a reader with an organization's account runs
 	// them: the endpoint and the credential only.
-	r = run("real-walkthrough", merge(common, map[string]string{envVar("ENDPOINT"): real.url, envVar("CLIENT_ID"): s.orgID, envVar("CLIENT_SECRET"): s.orgSecret}),
+	r = run("real-walkthrough", merge(common, map[string]string{envVar("ENDPOINT"): recorder.url, envVar("CLIENT_ID"): s.orgID, envVar("CLIENT_SECRET"): s.orgSecret}),
 		envVar("REGION"), envVar("PROJECT"))
 	r.pace = pace
 	if err = walkthroughs(ctx, r, repo, kindReal, nil); err != nil {

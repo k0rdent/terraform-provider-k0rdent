@@ -58,166 +58,195 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 	}
 	t.Run("passes", func(t *testing.T) {
 		t.Parallel()
-		sc := s("pass", "50ms", "5s").start(t)
-		if code := sc.wait(); code != 0 {
-			t.Fatalf("a run against the stand-in exited %d:\n%s", code, sc.output())
-		}
-		sc.passed("preflight", "build", "real/look", "real/full-everything-apply", "real/full-everything-replan",
-			"real/full-everything-destroy", "real/look-destroy", "fake drift", "record")
-		sc.says(`real/full-everything-apply: [0-9]+[sm] so far, still creating k0rdent_`, "nothing left on "+sc.host+" from this run")
-		sc.leftNothing()
-		var r HardwareRecord
-		if err := readJSON(sc.record, &r); err != nil {
-			t.Fatalf("a run that passed wrote no record: %v", err)
-		}
-		want := []string{"k0rdent_file_store", "k0rdent_instance_group", "k0rdent_kubernetes_cluster", "k0rdent_subnet", "k0rdent_vpc_peering"}
-		raw := []byte(readText(sc.record))
-		switch {
-		case !containsAll(r.Covered, want):
-			t.Errorf("covered %q, want at least %q", r.Covered, want)
-		case r.Landscape != "stand-in" || r.APIVersion != "v1.3.0-rc.5" || r.APIVersionSource != "stated by the runner":
-			t.Errorf("landscape or API version wrong: %+v", r)
-		case r.Build["webhook"] != "off, kind covers it" || r.Build["file_store"] != "on":
-			t.Errorf("build switches wrong: %v", r.Build)
-		case bytes.Contains(raw, []byte("127.0.0.1")):
-			t.Error("the record names the host")
-		}
-		sc.unlocked()
+		checkPassingHardwareRun(t, s("pass", "50ms", "5s"))
 	})
 	t.Run("group-only", func(t *testing.T) {
 		t.Parallel()
-		sc := s("group-only", "50ms", "1s")
-		sc.prepare(t)
-		code, err := TreeHash("code", sc.repo)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := writeJSON(sc.record, HardwareRecord{Landscape: "stand-in", APIVersion: "v1.3.0-rc.5", APIVersionSource: "stated by the runner",
-			Code: code, Covered: []string{"k0rdent_kubernetes_cluster"}, Ran: "2026-11-01T00:00:00Z",
-			Runs: []HardwareRun{{ID: "rapi-hw-earlier", Ran: "2026-11-01T00:00:00Z", Covered: []string{"k0rdent_kubernetes_cluster"}}}}); err != nil {
-			t.Fatal(err)
-		}
-		// file_store stays off: growing a group re-grants a file store to
-		// the new host asynchronously, so the grow replan isn't empty yet.
-		sc.off = "cluster vpc_peering file_store"
-		sc.run(t)
-		sc.waitFor(sc.out, "real/full-everything-apply passed")
-		sc.namesWhatItIs()
-		if code := sc.wait(); code != 0 {
-			t.Fatalf("a run of the group alone exited %d:\n%s", code, sc.output())
-		}
-		sc.passed("preflight", "build", "real/look", "real/full-everything-apply", "real/full-everything-replan", "real/full-everything-grow-apply",
-			"real/full-everything-grow-replan", "real/full-everything-destroy", "real/look-destroy", "fake drift", "record")
-		sc.says("this run creates: k0rdent_instance_group k0rdent_network k0rdent_security_group k0rdent_subnet k0rdent_vpc_security_groups",
-			"no cluster: the instance group runs alone, and grows by one host before the destroy", "nothing left on "+sc.host+" from this run")
-		for _, side := range []string{"fake", "real"} {
-			apply, grow := sc.read(side, "full-everything-apply.log"), sc.read(side, "full-everything-grow-apply.log")
-			if !strings.Contains(apply, "k0rdent_instance_group.this[0]: Creation complete") || strings.Contains(apply, "k0rdent_kubernetes_cluster.this[0]: Creation complete") {
-				t.Errorf("the %s side didn't create the group alone:\n%s", side, apply)
-			}
-			if !strings.Contains(grow, "k0rdent_instance_group.this[0]: Modifications complete") {
-				t.Errorf("the grow apply did not scale the group on the %s side:\n%s", side, grow)
-			}
-		}
-		sc.leftNothing()
-		var r HardwareRecord
-		if err := readJSON(sc.record, &r); err != nil {
-			t.Fatal(err)
-		}
-		var ids []string
-		for _, run := range r.Runs {
-			ids = append(ids, run.ID)
-		}
-		switch {
-		case !containsAll(r.Covered, []string{"k0rdent_kubernetes_cluster", "k0rdent_instance_group", "k0rdent_subnet"}):
-			t.Errorf("the merged record covers %q", r.Covered)
-		case r.Build["cluster"] != "off for this run" || r.Build["instance_group"] != "on":
-			t.Errorf("build switches wrong: %v", r.Build)
-		case r.Runs[len(r.Runs)-1].Build["cluster"] != "off for this run":
-			t.Errorf("the run entry has no build switches: %+v", r.Runs[len(r.Runs)-1])
-		case !slices.Equal(ids, []string{"rapi-hw-earlier", filepath.Base(sc.runDir())}):
-			t.Errorf("runs %q, want the earlier run and this one", ids)
-		}
-		sc.unlocked()
+		checkGroupOnlyHardwareRun(t, s("group-only", "50ms", "1s"))
 	})
 	t.Run("killed", func(t *testing.T) {
 		t.Parallel()
-		sc := s("kill", "400ms", "5s").start(t)
-		sc.midCreate()
-		if err := sc.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-			t.Fatal(err)
-		}
-		if code := sc.wait(); code != 143 {
-			t.Fatalf("a killed run exited %d, want 143:\n%s", code, sc.output())
-		}
-		sc.has(filepath.Join(sc.runDir(), "results.txt"), "STOP  real/full-everything-apply")
-		sc.has(filepath.Join(sc.runDir(), "real", "full-everything-apply.log"), "Interrupt received")
-		sc.cleanedUp()
-		sc.saysWhatIsLeft()
-		if _, err := os.Stat(sc.record); err == nil {
-			t.Error("a killed run wrote a record")
-		}
-		sc.unlocked()
+		checkTerminatedHardwareRun(t, s("kill", "400ms", "5s"))
 	})
 	t.Run("ctrl-c", func(t *testing.T) {
 		t.Parallel()
-		// A terminal's ctrl-C signals the whole foreground process group.
-		// The run gets a group of its own here, as a terminal would give it,
-		// and the interrupt goes to all of it. Two interrupts make Terraform
-		// exit at once, which can lose the state of what it's creating.
-		sc := s("ctrl-c", "400ms", "5s").start(t)
-		sc.midCreate()
-		if err := syscall.Kill(-sc.cmd.Process.Pid, syscall.SIGINT); err != nil {
-			t.Fatal(err)
-		}
-		if code := sc.wait(); code != 130 {
-			t.Fatalf("a run stopped with ctrl-C exited %d, want 130:\n%s", code, sc.output())
-		}
-		apply := sc.read("real", "full-everything-apply.log")
-		if strings.Contains(apply, "Two interrupts received") {
-			t.Errorf("ctrl-C reached Terraform twice:\n%s", apply)
-		}
-		sc.has(filepath.Join(sc.runDir(), "real", "full-everything-apply.log"), "Interrupt received")
-		sc.cleanedUp()
-		sc.saysWhatIsLeft()
-		sc.unlocked()
+		checkInterruptedHardwareRun(t, s("ctrl-c", "400ms", "5s"))
 	})
 	t.Run("gone", func(t *testing.T) {
 		t.Parallel()
-		sc := s("gone", "400ms", "1s").start(t)
-		sc.midCreate()
-		sc.stopLand()
-		if code := sc.wait(); code == 0 {
-			t.Fatalf("a run whose landscape went away passed:\n%s", sc.output())
-		}
-		dir := filepath.Join(sc.runDir(), "real", "full-everything")
-		sc.says("real/full-everything still holds, on "+sc.host+":", "could not read "+sc.host+" to check what's left there, outside state",
-			"cd "+dir+" && TF_CLI_CONFIG_FILE="+filepath.Join(sc.runDir(), "terraform.rc")+" .* destroy")
-		cmd := exec.Command(os.Getenv("TF_BIN"), "state", "list") //nolint:gosec // the CLI under test
-		cmd.Dir = dir
-		held, err := cmd.Output()
-		if err != nil {
-			t.Fatalf("state list: %v", err)
-		}
-		var n int
-		for _, a := range strings.Fields(string(held)) {
-			if strings.HasPrefix(a, "data.") {
-				continue
-			}
-			n++
-			if !strings.Contains(sc.output(), "       "+a+"  id ") {
-				t.Errorf("state holds %s, and the summary doesn't say so", a)
-			}
-		}
-		if n == 0 {
-			t.Error("the run's state holds nothing, so the summary has nothing to list")
-		}
-		// The apply fails once the landscape is gone, and the destroy after
-		// it fails too: as the run's own step, or in the cleanup when the run
-		// ends first.
-		sc.has(filepath.Join(sc.runDir(), "results.txt"), `FAIL  (cleanup real/full-everything|real/full-everything-destroy)`)
-		sc.unlocked()
+		checkHardwareRunAfterLandscapeLoss(t, s("gone", "400ms", "1s"))
 	})
+}
+
+func checkPassingHardwareRun(t *testing.T, sc *scenario) {
+	t.Helper()
+	sc.start(t)
+	if code := sc.wait(); code != 0 {
+		t.Fatalf("a run against the stand-in exited %d:\n%s", code, sc.output())
+	}
+	sc.passed("preflight", "build", "real/look", "real/full-everything-apply", "real/full-everything-replan",
+		"real/full-everything-destroy", "real/look-destroy", "fake drift", "record")
+	sc.says(`real/full-everything-apply: [0-9]+[sm] so far, still creating k0rdent_`, "nothing left on "+sc.host+" from this run")
+	sc.leftNothing()
+	var r HardwareRecord
+	if err := readJSON(sc.record, &r); err != nil {
+		t.Fatalf("a run that passed wrote no record: %v", err)
+	}
+	want := []string{"k0rdent_file_store", "k0rdent_instance_group", "k0rdent_kubernetes_cluster", "k0rdent_subnet", "k0rdent_vpc_peering"}
+	raw := []byte(readText(sc.record))
+	switch {
+	case !containsAll(r.Covered, want):
+		t.Errorf("covered %q, want at least %q", r.Covered, want)
+	case r.Landscape != "stand-in" || r.APIVersion != "v1.3.0-rc.5" || r.APIVersionSource != "stated by the runner":
+		t.Errorf("landscape or API version wrong: %+v", r)
+	case r.Build["webhook"] != "off, kind covers it" || r.Build["file_store"] != "on":
+		t.Errorf("build switches wrong: %v", r.Build)
+	case bytes.Contains(raw, []byte("127.0.0.1")):
+		t.Error("the record names the host")
+	}
+	sc.unlocked()
+}
+
+func checkGroupOnlyHardwareRun(t *testing.T, sc *scenario) {
+	t.Helper()
+	sc.prepare(t)
+	code, err := TreeHash("code", sc.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(sc.record, HardwareRecord{Landscape: "stand-in", APIVersion: "v1.3.0-rc.5", APIVersionSource: "stated by the runner",
+		Code: code, Covered: []string{"k0rdent_kubernetes_cluster"}, Ran: "2026-11-01T00:00:00Z",
+		Runs: []HardwareRun{{ID: "rapi-hw-earlier", Ran: "2026-11-01T00:00:00Z", Covered: []string{"k0rdent_kubernetes_cluster"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	// file_store stays off: growing a group re-grants a file store to
+	// the new host asynchronously, so the grow replan isn't empty yet.
+	sc.off = "cluster vpc_peering file_store"
+	sc.run(t)
+	sc.waitFor(sc.out, "real/full-everything-apply passed")
+	sc.namesWhatItIs()
+	if code := sc.wait(); code != 0 {
+		t.Fatalf("a run of the group alone exited %d:\n%s", code, sc.output())
+	}
+	sc.passed("preflight", "build", "real/look", "real/full-everything-apply", "real/full-everything-replan", "real/full-everything-grow-apply",
+		"real/full-everything-grow-replan", "real/full-everything-destroy", "real/look-destroy", "fake drift", "record")
+	sc.says("this run creates: k0rdent_instance_group k0rdent_network k0rdent_security_group k0rdent_subnet k0rdent_vpc_security_groups",
+		"no cluster: the instance group runs alone, and grows by one host before the destroy", "nothing left on "+sc.host+" from this run")
+	checkGroupOnlyApplies(t, sc)
+	sc.leftNothing()
+	var r HardwareRecord
+	if err := readJSON(sc.record, &r); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, run := range r.Runs {
+		ids = append(ids, run.ID)
+	}
+	switch {
+	case !containsAll(r.Covered, []string{"k0rdent_kubernetes_cluster", "k0rdent_instance_group", "k0rdent_subnet"}):
+		t.Errorf("the merged record covers %q", r.Covered)
+	case r.Build["cluster"] != "off for this run" || r.Build["instance_group"] != "on":
+		t.Errorf("build switches wrong: %v", r.Build)
+	case r.Runs[len(r.Runs)-1].Build["cluster"] != "off for this run":
+		t.Errorf("the run entry has no build switches: %+v", r.Runs[len(r.Runs)-1])
+	case !slices.Equal(ids, []string{"rapi-hw-earlier", filepath.Base(sc.runDir())}):
+		t.Errorf("runs %q, want the earlier run and this one", ids)
+	}
+	sc.unlocked()
+}
+
+func checkGroupOnlyApplies(t *testing.T, sc *scenario) {
+	t.Helper()
+	for _, side := range []string{"fake", "real"} {
+		apply, grow := sc.read(side, "full-everything-apply.log"), sc.read(side, "full-everything-grow-apply.log")
+		if !strings.Contains(apply, "k0rdent_instance_group.this[0]: Creation complete") || strings.Contains(apply, "k0rdent_kubernetes_cluster.this[0]: Creation complete") {
+			t.Errorf("the %s side didn't create the group alone:\n%s", side, apply)
+		}
+		if !strings.Contains(grow, "k0rdent_instance_group.this[0]: Modifications complete") {
+			t.Errorf("the grow apply did not scale the group on the %s side:\n%s", side, grow)
+		}
+	}
+}
+
+func checkTerminatedHardwareRun(t *testing.T, sc *scenario) {
+	t.Helper()
+	sc.start(t)
+	sc.midCreate()
+	if err := sc.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if code := sc.wait(); code != 143 {
+		t.Fatalf("a killed run exited %d, want 143:\n%s", code, sc.output())
+	}
+	sc.has(filepath.Join(sc.runDir(), "results.txt"), "STOP  real/full-everything-apply")
+	sc.has(filepath.Join(sc.runDir(), "real", "full-everything-apply.log"), "Interrupt received")
+	sc.cleanedUp()
+	sc.saysWhatIsLeft()
+	if _, err := os.Stat(sc.record); err == nil {
+		t.Error("a killed run wrote a record")
+	}
+	sc.unlocked()
+}
+
+func checkInterruptedHardwareRun(t *testing.T, sc *scenario) {
+	t.Helper()
+	// A terminal's ctrl-C signals the whole foreground process group.
+	// The run gets a group of its own here, as a terminal would give it,
+	// and the interrupt goes to all of it. Two interrupts make Terraform
+	// exit at once, which can lose the state of what it's creating.
+	sc.start(t)
+	sc.midCreate()
+	if err := syscall.Kill(-sc.cmd.Process.Pid, syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	if code := sc.wait(); code != 130 {
+		t.Fatalf("a run stopped with ctrl-C exited %d, want 130:\n%s", code, sc.output())
+	}
+	apply := sc.read("real", "full-everything-apply.log")
+	if strings.Contains(apply, "Two interrupts received") {
+		t.Errorf("ctrl-C reached Terraform twice:\n%s", apply)
+	}
+	sc.has(filepath.Join(sc.runDir(), "real", "full-everything-apply.log"), "Interrupt received")
+	sc.cleanedUp()
+	sc.saysWhatIsLeft()
+	sc.unlocked()
+}
+
+func checkHardwareRunAfterLandscapeLoss(t *testing.T, sc *scenario) {
+	t.Helper()
+	sc.start(t)
+	sc.midCreate()
+	sc.stopLand()
+	if code := sc.wait(); code == 0 {
+		t.Fatalf("a run whose landscape went away passed:\n%s", sc.output())
+	}
+	dir := filepath.Join(sc.runDir(), "real", "full-everything")
+	sc.says("real/full-everything still holds, on "+sc.host+":", "could not read "+sc.host+" to check what's left there, outside state",
+		"cd "+dir+" && TF_CLI_CONFIG_FILE="+filepath.Join(sc.runDir(), "terraform.rc")+" .* destroy")
+	cmd := exec.Command(os.Getenv("TF_BIN"), "state", "list") //nolint:gosec // the CLI under test
+	cmd.Dir = dir
+	held, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("state list: %v", err)
+	}
+	var n int
+	for _, a := range strings.Fields(string(held)) {
+		if strings.HasPrefix(a, "data.") {
+			continue
+		}
+		n++
+		if !strings.Contains(sc.output(), "       "+a+"  id ") {
+			t.Errorf("state holds %s, and the summary doesn't say so", a)
+		}
+	}
+	if n == 0 {
+		t.Error("the run's state holds nothing, so the summary has nothing to list")
+	}
+	// The apply fails once the landscape is gone, and the destroy after
+	// it fails too: as the run's own step, or in the cleanup when the run
+	// ends first.
+	sc.has(filepath.Join(sc.runDir(), "results.txt"), `FAIL  (cleanup real/full-everything|real/full-everything-destroy)`)
+	sc.unlocked()
 }
 
 // scenario is one hardware run against a stand-in of its own.

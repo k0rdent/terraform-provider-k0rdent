@@ -149,7 +149,7 @@ func (in fakeInstance) body(region, project string) map[string]any {
 		"state":             in.state(),
 		"health":            map[string]any{"state": "healthy"},
 		"createdAt":         fixedTime,
-		"selfLink":          "/v1/regions/" + region + "/projects/" + project + "/compute/instances/" + in.id,
+		"selfLink":          projectPath(region, project) + "/compute/instances/" + in.id,
 		"inventory":         map[string]any{},
 		"networkConfiguration": []any{
 			map[string]any{"type": "ethernet", "macAddress": in.mac, "ipAddresses": []any{in.ethernet}},

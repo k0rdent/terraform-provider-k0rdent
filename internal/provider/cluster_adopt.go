@@ -16,20 +16,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// An exact, nonempty token proves provenance, and apply needs a UID before it
-// can record the row.
-func matchesCreateToken(configured, actual string) bool {
-	return configured != "" && actual == configured
-}
-
-func refuseAdoptionWithoutUID(diags *diag.Diagnostics, uid string) bool {
-	if uid != "" {
-		return false
-	}
-	diags.AddError("Could not confirm the cluster's identity", "The token-matched cluster lookup returned no UID. Nothing was adopted. Plan again.")
-	return true
-}
-
 func clusterCreateLookup(h heldCluster, observed *clusterCreateObservation) func(context.Context, string) createLookup {
 	return func(ctx context.Context, id string) createLookup {
 		lookup := h
@@ -49,7 +35,7 @@ func clusterCreateLookup(h heldCluster, observed *clusterCreateObservation) func
 
 // adoptCluster is import's unattended counterpart: it checks without creating,
 // and absence is a clean exit.
-func (c convergingCreate) adoptCluster(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
+func adoptCluster(ctx context.Context, c convergingCreate) (createOutcome, createdAs, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	l := c.lookup(ctx, c.key.id)
 	if l.failed() {
@@ -247,8 +233,6 @@ func planAdoptedCluster(req resource.ModifyPlanRequest, resp *resource.ModifyPla
 	}
 	resp.Plan.Raw = tftypes.NewValue(resp.Plan.Raw.Type(), planned)
 }
-
-var clusterResumeMetadata = []string{"display_name", "description", "tags"}
 
 // An omitted optional value still clears that metadata, as it did before
 // adopt-only.

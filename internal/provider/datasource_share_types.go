@@ -22,8 +22,7 @@ var (
 )
 
 const (
-	shareTypesDataSourceSuffix = "share_types"
-	shareTypeDataSourceSuffix  = "share_type"
+	shareTypeDataSourceSuffix = "share_type"
 )
 
 func newShareTypesDataSource() datasource.DataSource { return &shareTypesDataSource{} }

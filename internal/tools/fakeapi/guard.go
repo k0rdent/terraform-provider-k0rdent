@@ -42,7 +42,7 @@ const wantClientID = "sa-terraform-provider@vendor.iam"
 const projectClientID = "sa-terraform-provider-project@demo.iam"
 
 // projectPrincipal is where projectClientID's one role is bound.
-var projectPrincipal = principal{org: "org-demo", project: "demo"}
+var projectPrincipal = principal{org: demoOrg, project: "demo"}
 
 // principal is the scope a request's credential is bound to. The zero value
 // is the run's own credential, which the fake scopes by nothing.
@@ -263,15 +263,18 @@ func (rs runSecrets) mintWith(account func(clientID, secret string) bool, w http
 	})
 }
 
+// bearer is the Authorization header that carries token.
+func bearer(token string) string { return "Bearer " + token }
+
 // auth wraps a handler in the bearer-token check every non-mint route has.
 // The project credential's token carries its principal to the gateway.
 func (rs runSecrets) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		got := r.Header.Get("Authorization")
 		switch {
-		case same(got, "Bearer "+rs.AccessToken):
+		case same(got, bearer(rs.AccessToken)):
 			next(w, r)
-		case same(got, "Bearer "+rs.ProjectAccessToken):
+		case same(got, bearer(rs.ProjectAccessToken)):
 			next(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, projectPrincipal)))
 		default:
 			apiError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing or unrecognised bearer token")
@@ -283,7 +286,7 @@ func (rs runSecrets) auth(next http.HandlerFunc) http.HandlerFunc {
 // owner token only.
 func (rs runSecrets) ownerControl(shutdown func()) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !same(r.Header.Get("Authorization"), "Bearer "+rs.OwnerToken) {
+		if !same(r.Header.Get("Authorization"), bearer(rs.OwnerToken)) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -299,7 +302,7 @@ func (rs runSecrets) ownerControl(shutdown func()) http.HandlerFunc {
 // owner serves next for the owner token only, like ownerControl.
 func (rs runSecrets) owner(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !same(r.Header.Get("Authorization"), "Bearer "+rs.OwnerToken) {
+		if !same(r.Header.Get("Authorization"), bearer(rs.OwnerToken)) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

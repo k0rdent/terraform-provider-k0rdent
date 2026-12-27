@@ -429,13 +429,7 @@ func TestAuthTransport_MintFailureIsErrTokenMint(t *testing.T) {
 		return MintTokenJSONBody{}, errors.New("key file unreadable")
 	})
 
-	tests := []struct {
-		name      string
-		srv       *httptest.Server
-		cred      Credential
-		wantAPI   int
-		wantInMsg string
-	}{
+	tests := []mintFailureCase{
 		{"the mint is refused", mintAnswers(http.StatusUnauthorized, map[string]any{
 			"error": map[string]any{"code": 401, "message": "invalid client credentials"},
 		}), nil, http.StatusUnauthorized, "mint access token: "},
@@ -448,25 +442,7 @@ func TestAuthTransport_MintFailureIsErrTokenMint(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cred := tc.cred
-			if cred == nil {
-				cred = NewServiceAccountCredential("id", "secret", nil)
-			}
-			c, err := New(tc.srv.URL, WithCredential(cred))
-			if err != nil {
-				t.Fatalf("New: %v", err)
-			}
-			_, err = c.ListClusterTypesWithResponse(context.Background(), "us-texas-1", nil)
-			if !errors.Is(err, ErrTokenMint) {
-				t.Fatalf("error %v is not ErrTokenMint", err)
-			}
-			if !strings.Contains(err.Error(), tc.wantInMsg) {
-				t.Errorf("error %q, want it to contain %q", err, tc.wantInMsg)
-			}
-			var apiErr *APIError
-			if tc.wantAPI != 0 && (!errors.As(err, &apiErr) || apiErr.StatusCode != tc.wantAPI) {
-				t.Errorf("error %v, want it to still unwrap to the %d *APIError", err, tc.wantAPI)
-			}
+			checkMintFailure(t, tc)
 		})
 	}
 
@@ -478,6 +454,37 @@ func TestAuthTransport_MintFailureIsErrTokenMint(t *testing.T) {
 	}
 	if err := CheckResponse(r.HTTPResponse, r.Body); err == nil || errors.Is(err, ErrTokenMint) {
 		t.Errorf("CheckResponse = %v, want a 401 that is not ErrTokenMint", err)
+	}
+}
+
+type mintFailureCase struct {
+	name      string
+	srv       *httptest.Server
+	cred      Credential
+	wantAPI   int
+	wantInMsg string
+}
+
+func checkMintFailure(t *testing.T, tc mintFailureCase) {
+	t.Helper()
+	cred := tc.cred
+	if cred == nil {
+		cred = NewServiceAccountCredential("id", "secret", nil)
+	}
+	c, err := New(tc.srv.URL, WithCredential(cred))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = c.ListClusterTypesWithResponse(context.Background(), "us-texas-1", nil)
+	if !errors.Is(err, ErrTokenMint) {
+		t.Fatalf("error %v is not ErrTokenMint", err)
+	}
+	if !strings.Contains(err.Error(), tc.wantInMsg) {
+		t.Errorf("error %q, want it to contain %q", err, tc.wantInMsg)
+	}
+	var apiErr *APIError
+	if tc.wantAPI != 0 && (!errors.As(err, &apiErr) || apiErr.StatusCode != tc.wantAPI) {
+		t.Errorf("error %v, want it to still unwrap to the %d *APIError", err, tc.wantAPI)
 	}
 }
 

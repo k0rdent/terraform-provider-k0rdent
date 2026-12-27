@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -208,3 +209,10 @@ func resumedFailureVerdict(f createFacts) (v createVerdict) {
 		"Nothing was deleted. The next same-configuration plan replaces it."+createFailurePostcondition)
 	return v
 }
+
+var clusterTenantState = tenantState{noun: "cluster",
+	loses: "A cluster runs tenant workloads, and a replacement deletes it, its nodes and " +
+		"everything scheduled on them before a new, empty cluster is created.",
+	letsThrough: func(ctx context.Context, p path.Path, private privateState) bool {
+		return p.Equal(failedCreateReplacementPath) && loadCreateRecord(ctx, private, heldUID(ctx, private)).failed()
+	}}

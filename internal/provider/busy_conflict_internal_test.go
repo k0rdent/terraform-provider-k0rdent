@@ -545,33 +545,7 @@ func TestEveryUnsettled409IsDecided(t *testing.T) {
 
 	for id, d := range busyConflictDecisions {
 		op, ok := ops[id]
-		switch {
-		case !ok:
-			t.Errorf("busyConflictDecisions decides %s, which the contract no longer has", id)
-			continue
-		case op.method != http.MethodPost && op.method != http.MethodPatch:
-			t.Errorf("busyConflictDecisions decides %s, which is a %s", id, op.method)
-		case !strings.Contains(foldSpace.ReplaceAllString(op.own409, " "), d.says):
-			t.Errorf("%s's 409 no longer says %q, which is what its decision stands on. It says:\n%s",
-				id, d.says, op.own409)
-		}
-		set := 0
-		for _, on := range []bool{d.waits, d.elsewhere != "", d.refused != ""} {
-			if on {
-				set++
-			}
-		}
-		if set != 1 {
-			t.Errorf("%s: a decision waits, names where it's waited out, or says why it isn't, "+
-				"and this one does %d of those", id, set)
-		}
-		want := d.reasons
-		if len(want) == 0 {
-			want = []string{conflictInUse}
-		}
-		if got, ok := busyReasons[id]; ok != d.waits || (ok && !slices.Equal(got, want)) {
-			t.Errorf("%s is decided as waiting %v on %v, and busyReasons has %v", id, d.waits, want, got)
-		}
+		checkBusyConflictDecision(t, id, d, op, ok)
 	}
 	for id := range busyReasons {
 		if _, ok := busyConflictDecisions[id]; !ok {
@@ -723,5 +697,36 @@ func TestASecurityGroupCreateOnALiveDuplicateIsRefused(t *testing.T) {
 	assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/test/g1")
 	if got := f.sent(groupsPath); got != 1 {
 		t.Errorf("the create was sent %d times, want 1", got)
+	}
+}
+
+func checkBusyConflictDecision(t *testing.T, id string, d busyConflictDecision, op contractOperation, ok bool) {
+	t.Helper()
+	switch {
+	case !ok:
+		t.Errorf("busyConflictDecisions decides %s, which the contract no longer has", id)
+		return
+	case op.method != http.MethodPost && op.method != http.MethodPatch:
+		t.Errorf("busyConflictDecisions decides %s, which is a %s", id, op.method)
+	case !strings.Contains(foldSpace.ReplaceAllString(op.own409, " "), d.says):
+		t.Errorf("%s's 409 no longer says %q, which is what its decision stands on. It says:\n%s",
+			id, d.says, op.own409)
+	}
+	set := 0
+	for _, on := range []bool{d.waits, d.elsewhere != "", d.refused != ""} {
+		if on {
+			set++
+		}
+	}
+	if set != 1 {
+		t.Errorf("%s: a decision waits, names where it's waited out, or says why it isn't, "+
+			"and this one does %d of those", id, set)
+	}
+	want := d.reasons
+	if len(want) == 0 {
+		want = []string{conflictInUse}
+	}
+	if got, ok := busyReasons[id]; ok != d.waits || (ok && !slices.Equal(got, want)) {
+		t.Errorf("%s is decided as waiting %v on %v, and busyReasons has %v", id, d.waits, want, got)
 	}
 }

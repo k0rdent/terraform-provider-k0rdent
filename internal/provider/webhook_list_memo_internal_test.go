@@ -93,7 +93,7 @@ func TestAWriteForgetsTheSharedList(t *testing.T) {
 			t.Fatal(diags)
 		}
 	}
-	meta.webhookList.forget()
+	webhookListOf(meta).forget()
 	if _, _, diags := findWebhookSubscription(ctx, meta, listedSubscriptionID(1)); diags.HasError() {
 		t.Fatal(diags)
 	}
@@ -108,7 +108,7 @@ func TestTheSharedListAges(t *testing.T) {
 	server, lists := webhookListServer(t, 1, false)
 	meta := testClusterMeta(t, server.URL, time.Minute)
 	now := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
-	meta.webhookList.now = func() time.Time { return now }
+	webhookListOf(meta).now = func() time.Time { return now }
 	ctx := context.Background()
 
 	lookup := func() {
@@ -182,7 +182,7 @@ func TestAListInFlightDuringAWriteIsNotKept(t *testing.T) {
 	for lists.Load() == 0 {
 		time.Sleep(time.Millisecond)
 	}
-	meta.webhookList.forget()
+	webhookListOf(meta).forget()
 
 	// The first list is still held, and a lookup after the write sends its
 	// own rather than joining it.

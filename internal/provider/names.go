@@ -65,6 +65,19 @@ func EnvVar(suffix string) string {
 	return EnvPrefix() + suffix
 }
 
+// Env var suffixes. The prefix is derived (EnvPrefix), so a rename moves these too.
+const (
+	envEndpoint         = "ENDPOINT"
+	envRegion           = "REGION"
+	envProject          = "PROJECT"
+	envOperationTimeout = "OPERATION_TIMEOUT"
+	envPollInterval     = "POLL_INTERVAL"
+	envDeleteNonempty   = "DELETE_NONEMPTY_PROJECTS"
+	envClientID         = "CLIENT_ID"
+	envClientSecret     = "CLIENT_SECRET"
+	envAPIKey           = "API_KEY"
+)
+
 // UserAgent is what the provider identifies itself as to the API, e.g.
 // "Terraform/1.9.5 (+https://www.terraform.io) terraform-provider-k0rdent/0.1.0".
 // The binary name and the type name are the same string by registry rule, so
@@ -95,6 +108,47 @@ func UserAgent(version, terraformVersion, appended string) string {
 // appendUserAgentEnv is the variable Terraform's tooling reads for product
 // tokens to add to every provider's User-Agent.
 const appendUserAgentEnv = "TF_APPEND_USER_AGENT"
+
+// Each resource, data source and action's half of its Terraform name. The
+// prefix comes from ProviderTypeName, so a rename does not reach these.
+const (
+	addressPoolsDataSourceSuffix         = "address_pools"
+	clusterCancelOperationActionSuffix   = "cluster_cancel_operation"
+	clusterDataSourceSuffix              = "kubernetes_cluster"
+	clusterResourceSuffix                = "kubernetes_cluster"
+	clusterTypeDataSourceSuffix          = "cluster_type"
+	clusterTypeVersionsDataSourceSuffix  = "cluster_type_versions"
+	fileStoreResourceSuffix              = "file_store"
+	instanceDataSourceSuffix             = "instance"
+	instanceGroupDataSourceSuffix        = "instance_group"
+	instanceGroupResourceSuffix          = "instance_group"
+	instancePowerActionSuffix            = "instance_power"
+	instancesDataSourceSuffix            = "instances"
+	kubeconfigDataSourceSuffix           = "cluster_kubeconfig"
+	networkResourceSuffix                = "network"
+	organizationsDataSourceSuffix        = "organizations"
+	projectDataSourceSuffix              = "project"
+	projectResourceSuffix                = "project"
+	projectsDataSourceSuffix             = "projects"
+	regionsDataSourceSuffix              = "regions"
+	securityGroupResourceSuffix          = "security_group"
+	serviceAccountDataSourceSuffix       = "service_account"
+	serviceAccountsDataSourceSuffix      = "service_accounts"
+	shareTypesDataSourceSuffix           = "share_types"
+	subnetResourceSuffix                 = "subnet"
+	vpcDataSourceSuffix                  = "vpc"
+	vpcPeeringResourceSuffix             = "vpc_peering"
+	vpcSecurityGroupsResourceSuffix      = "vpc_security_groups"
+	vpcsDataSourceSuffix                 = "vpcs"
+	webhookDeliveriesDataSourceSuffix    = "webhook_deliveries"
+	webhookSubscriptionDataSourceSuffix  = "webhook_subscription"
+	webhookSubscriptionResourceSuffix    = "webhook_subscription"
+	webhookSubscriptionsDataSourceSuffix = "webhook_subscriptions"
+)
+
+// deleteNonemptyAttribute is the provider block's setting that lets a destroy
+// delete a project still holding objects. See project_holdings.go.
+const deleteNonemptyAttribute = "delete_nonempty_projects"
 
 // tagsAllAttribute is every tagged resource's computed merge.
 const tagsAllAttribute = "tags_all"

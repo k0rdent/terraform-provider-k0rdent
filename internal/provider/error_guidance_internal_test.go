@@ -34,12 +34,7 @@ func refusal(t *testing.T, status int, reason, message string, inDetail bool) (*
 // Every known reason gets its next step, after the platform's message and
 // before the request id, wherever the reason rides.
 func TestEveryKnownReasonSaysWhatToDo(t *testing.T) {
-	tests := []struct {
-		reason, message string
-		status          int
-		inDetail        bool
-		want            string
-	}{
+	tests := []knownReasonCase{
 		// The four seen on a deployed platform, with their text as the platform sent it.
 		{"NON_INTERACTIVE_PRINCIPAL", "non-interactive principals cannot create credentials or modify access policies",
 			403, false, "as a person in the console"},
@@ -58,27 +53,39 @@ func TestEveryKnownReasonSaysWhatToDo(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s %d", tt.reason, tt.status), func(t *testing.T) {
-			resp, body := refusal(t, tt.status, tt.reason, tt.message, tt.inDetail)
-			var diags diag.Diagnostics
-			addAPIError(&diags, "create the subnet", resp, body, nil)
-			detail := diags.Errors()[0].Detail()
-			at := strings.Index(detail, tt.want)
-			if at < 0 {
-				t.Fatalf("detail does not say %q:\n%s", tt.want, detail)
-			}
-			if m := strings.Index(detail, tt.message); m < 0 || m > at {
-				t.Errorf("the platform's message isn't kept ahead of the next step:\n%s", detail)
-			}
-			if id := strings.Index(detail, "Request id: req-guide"); id < at {
-				t.Errorf("the request id isn't kept after the next step:\n%s", detail)
-			}
-			next := guidanceFor(k0rdent.NewAPIError(resp, body))
-			for _, banned := range []string{"\u2014", ";", "->", "\u2192", "customer"} {
-				if strings.Contains(next, banned) {
-					t.Errorf("the next step contains %q: %s", banned, next)
-				}
-			}
+			checkKnownReasonGuidance(t, tt)
 		})
+	}
+}
+
+type knownReasonCase struct {
+	reason, message string
+	status          int
+	inDetail        bool
+	want            string
+}
+
+func checkKnownReasonGuidance(t *testing.T, tt knownReasonCase) {
+	t.Helper()
+	resp, body := refusal(t, tt.status, tt.reason, tt.message, tt.inDetail)
+	var diags diag.Diagnostics
+	addAPIError(&diags, "create the subnet", resp, body, nil)
+	detail := diags.Errors()[0].Detail()
+	at := strings.Index(detail, tt.want)
+	if at < 0 {
+		t.Fatalf("detail does not say %q:\n%s", tt.want, detail)
+	}
+	if m := strings.Index(detail, tt.message); m < 0 || m > at {
+		t.Errorf("the platform's message isn't kept ahead of the next step:\n%s", detail)
+	}
+	if id := strings.Index(detail, "Request id: req-guide"); id < at {
+		t.Errorf("the request id isn't kept after the next step:\n%s", detail)
+	}
+	next := guidanceFor(k0rdent.NewAPIError(resp, body))
+	for _, banned := range []string{"\u2014", ";", "->", "\u2192", "customer"} {
+		if strings.Contains(next, banned) {
+			t.Errorf("the next step contains %q: %s", banned, next)
+		}
 	}
 }
 
@@ -135,38 +142,7 @@ func TestAForbiddenOrganizationCallSaysWhichRoleItNeeds(t *testing.T) {
 	for _, tt := range tests {
 		tested[tt.operation] = true
 		t.Run(tt.operation, func(t *testing.T) {
-			apiErr := forbidden(tt.operation, "")
-			next := guidanceFor(apiErr)
-			// The gateway's 403 for an organization that doesn't exist is
-			// the same answer, so a wrong id is named alongside the role.
-			for _, want := range append(tt.want, "same 403 for an organization id that doesn't exist") {
-				if !strings.Contains(next, want) {
-					t.Errorf("the next step doesn't say %q: %s", want, next)
-				}
-			}
-			for _, banned := range []string{"—", ";", "->", "→", "customer"} {
-				if strings.Contains(next, banned) {
-					t.Errorf("the next step contains %q: %s", banned, next)
-				}
-			}
-			most := sentences[tt.operation]
-			if most == 0 {
-				most = 2
-			}
-			if n := strings.Count(next, ". ") + 1; n > most {
-				t.Errorf("the next step is %d sentences, want at most %d: %s", n, most, next)
-			}
-			detail := apiErrorDetail(apiErr)
-			if at, id := strings.Index(detail, next), strings.Index(detail, "Request id: req-guide"); at < 0 || id < at {
-				t.Errorf("the next step isn't between the platform's answer and the request id:\n%s", detail)
-			}
-			if got := guidanceFor(forbidden(tt.operation, "NON_INTERACTIVE_PRINCIPAL")); got != reasonGuidance["NON_INTERACTIVE_PRINCIPAL"] {
-				t.Errorf("a 403 with a known reason got %q", got)
-			}
-			// A reason nobody has seen is some other refusal, not the role.
-			if got := guidanceFor(forbidden(tt.operation, "SOMETHING_NEW")); got != "" {
-				t.Errorf("a 403 with an unknown reason got %q", got)
-			}
+			checkForbiddenOrganizationGuidance(t, forbidden, tt.operation, tt.want, sentences[tt.operation])
 		})
 	}
 	for op := range forbiddenGuidance {
@@ -211,5 +187,45 @@ func TestAdviceOfTheCallersOwnReplacesTheGuidance(t *testing.T) {
 	addAdvisedError(&diags, "Could not scale", "", err)
 	if !strings.Contains(diags.Errors()[0].Detail(), reasonGuidance["QUOTA_EXCEEDED"]) {
 		t.Errorf("no advice of its own, and no guidance:\n%s", diags.Errors()[0].Detail())
+	}
+}
+
+func checkForbiddenOrganizationGuidance(t *testing.T, forbidden func(string, string) *k0rdent.APIError, operation string, wants []string, most int) {
+	t.Helper()
+	apiErr := forbidden(operation, "")
+	next := guidanceFor(apiErr)
+	checkOrganizationNextStep(t, next, wants, most)
+	detail := apiErrorDetail(apiErr)
+	if at, id := strings.Index(detail, next), strings.Index(detail, "Request id: req-guide"); at < 0 || id < at {
+		t.Errorf("the next step isn't between the platform's answer and the request id:\n%s", detail)
+	}
+	if got := guidanceFor(forbidden(operation, "NON_INTERACTIVE_PRINCIPAL")); got != reasonGuidance["NON_INTERACTIVE_PRINCIPAL"] {
+		t.Errorf("a 403 with a known reason got %q", got)
+	}
+	// A reason nobody has seen is some other refusal, not the role.
+	if got := guidanceFor(forbidden(operation, "SOMETHING_NEW")); got != "" {
+		t.Errorf("a 403 with an unknown reason got %q", got)
+	}
+}
+
+func checkOrganizationNextStep(t *testing.T, next string, wants []string, most int) {
+	t.Helper()
+	// The gateway's 403 for an organization that doesn't exist is
+	// the same answer, so a wrong id is named alongside the role.
+	for _, want := range append(wants, "same 403 for an organization id that doesn't exist") {
+		if !strings.Contains(next, want) {
+			t.Errorf("the next step doesn't say %q: %s", want, next)
+		}
+	}
+	for _, banned := range []string{"—", ";", "->", "→", "customer"} {
+		if strings.Contains(next, banned) {
+			t.Errorf("the next step contains %q: %s", banned, next)
+		}
+	}
+	if most == 0 {
+		most = 2
+	}
+	if n := strings.Count(next, ". ") + 1; n > most {
+		t.Errorf("the next step is %d sentences, want at most %d: %s", n, most, next)
 	}
 }

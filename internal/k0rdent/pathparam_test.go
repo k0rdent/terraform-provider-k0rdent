@@ -139,85 +139,102 @@ func TestEveryOperationRefusesADotSegmentAndSendsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reader := reflect.TypeFor[io.Reader]()
 	methods := reflect.TypeFor[ClientInterface]()
 	checked := 0
 	for i := range methods.NumMethod() {
 		m := methods.Method(i)
 		call := reflect.ValueOf(c).MethodByName(m.Name)
-		typ := call.Type()
-		var segments []int
-		typedBody := false
-		for j := 1; j < typ.NumIn(); j++ {
-			if typ.In(j).Kind() == reflect.Struct {
-				typedBody = true
-			}
-			if typ.In(j).Kind() != reflect.String {
-				continue
-			}
-			if j+1 < typ.NumIn() && typ.In(j+1) == reader {
-				continue // the content type of a WithBody variant
-			}
-			segments = append(segments, j)
-		}
-		// A typed body is marshalled before its WithBody builder runs, and a
-		// zero one can fail to marshal first. The WithBody variant is swept
-		// with the same path parameters, and it is the builder that checks.
-		if typedBody {
-			continue
-		}
-		args := func(bad int, value string) []reflect.Value {
-			out := []reflect.Value{reflect.ValueOf(context.Background())}
-			for j := 1; j < typ.NumIn(); j++ {
-				in := typ.In(j)
-				if typ.IsVariadic() && j == typ.NumIn()-1 {
-					break
-				}
-				switch {
-				case j == bad:
-					out = append(out, reflect.ValueOf(value).Convert(in))
-				case in.Kind() == reflect.String:
-					out = append(out, reflect.ValueOf("x").Convert(in))
-				default:
-					out = append(out, reflect.Zero(in))
-				}
-			}
-			return out
-		}
-		send := func(in []reflect.Value) error {
-			out := call.Call(in)
-			if resp, _ := out[0].Interface().(*http.Response); resp != nil {
-				_ = resp.Body.Close()
-			}
-			err, _ := out[1].Interface().(error)
-			return err
-		}
-		// "x" fills nearly every parameter. Where the contract's own rule
-		// refuses it, such as an instance id's pattern, the refusal could be
-		// for the filler rather than for the dot segment, so only the error's
-		// type is checked there. The table above covers those operations.
-		var pe *PathParamError
-		exact := !errors.As(send(args(0, "")), &pe)
-		for _, bad := range segments {
-			for _, value := range []string{"..", ".", ""} {
-				before := sent.Load()
-				err := send(args(bad, value))
-				if sent.Load() != before {
-					t.Errorf("%s with argument %d = %q sent a request", m.Name, bad, value)
-				}
-				switch {
-				case !errors.As(err, &pe):
-					t.Errorf("%s with argument %d = %q: err = %v, want a *PathParamError", m.Name, bad, value, err)
-				case exact && (pe.Value != value || pe.Rule != "segment"):
-					t.Errorf("%s with argument %d = %q: refused %s = %q by %s, want it refused as a segment",
-						m.Name, bad, value, pe.Param, pe.Value, pe.Rule)
-				}
-				checked++
-			}
-		}
+		checked += checkOperationSegments(t, &sent, m.Name, call)
 	}
 	if checked == 0 {
 		t.Fatal("no operation had a string path parameter to check")
+	}
+}
+
+func stringPathArguments(typ reflect.Type) (segments []int, typedBody bool) {
+	reader := reflect.TypeFor[io.Reader]()
+	for j := 1; j < typ.NumIn(); j++ {
+		if typ.In(j).Kind() == reflect.Struct {
+			typedBody = true
+		}
+		if typ.In(j).Kind() != reflect.String {
+			continue
+		}
+		if j+1 < typ.NumIn() && typ.In(j+1) == reader {
+			continue // the content type of a WithBody variant
+		}
+		segments = append(segments, j)
+	}
+	return segments, typedBody
+}
+
+func segmentRequestArgs(typ reflect.Type, bad int, value string) []reflect.Value {
+	out := []reflect.Value{reflect.ValueOf(context.Background())}
+	for j := 1; j < typ.NumIn(); j++ {
+		in := typ.In(j)
+		if typ.IsVariadic() && j == typ.NumIn()-1 {
+			break
+		}
+		switch {
+		case j == bad:
+			out = append(out, reflect.ValueOf(value).Convert(in))
+		case in.Kind() == reflect.String:
+			out = append(out, reflect.ValueOf("x").Convert(in))
+		default:
+			out = append(out, reflect.Zero(in))
+		}
+	}
+	return out
+}
+
+func callWithSegment(call reflect.Value, bad int, value string) error {
+	out := call.Call(segmentRequestArgs(call.Type(), bad, value))
+	if resp, _ := out[0].Interface().(*http.Response); resp != nil {
+		_ = resp.Body.Close()
+	}
+	err, _ := out[1].Interface().(error)
+	return err
+}
+
+func checkOperationSegments(t *testing.T, sent *atomic.Int64, name string, call reflect.Value) int {
+	t.Helper()
+	segments, typedBody := stringPathArguments(call.Type())
+	// A typed body is marshalled before its WithBody builder runs, and a
+	// zero one can fail to marshal first. The WithBody variant is swept
+	// with the same path parameters, and it is the builder that checks.
+	if typedBody {
+		return 0
+	}
+	var checked int
+	// "x" fills nearly every parameter. Where the contract's own rule
+	// refuses it, such as an instance id's pattern, the refusal could be
+	// for the filler rather than for the dot segment, so only the error's
+	// type is checked there. The table above covers those operations.
+	var pe *PathParamError
+	exact := !errors.As(callWithSegment(call, 0, ""), &pe)
+	for _, bad := range segments {
+		for _, value := range []string{"..", ".", ""} {
+			checkRejectedSegment(t, sent, name, call, bad, value, exact)
+			checked++
+		}
+	}
+	return checked
+}
+
+func checkRejectedSegment(t *testing.T, sent *atomic.Int64, name string, call reflect.Value, bad int, value string, exact bool) {
+	t.Helper()
+	var pe *PathParamError
+	before := sent.Load()
+	err := callWithSegment(call, bad, value)
+	if sent.Load() != before {
+		t.Errorf("%s with argument %d = %q sent a request", name, bad, value)
+	}
+	switch {
+	case !errors.As(err, &pe):
+		t.Errorf("%s with argument %d = %q: err = %v, want a *PathParamError", name, bad, value, err)
+	case exact && (pe.Value != value || pe.Rule != "segment"):
+		t.Errorf("%s with argument %d = %q: refused %s = %q by %s, want it refused as a segment",
+			name, bad, value, pe.Param, pe.Value, pe.Rule)
 	}
 }
 

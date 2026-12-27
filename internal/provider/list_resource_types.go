@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	listschema "github.com/hashicorp/terraform-plugin-framework/list/schema"
@@ -227,44 +226,6 @@ func securityGroupListSpec() listSpec {
 			return out
 		},
 	}
-}
-
-// underEach runs one list under each parent. walked says the parents came from a
-// list of their own, so one gone since then is warned about and skipped rather than
-// failing the walk, which shouldn't fail on what it was racing. Any other failure,
-// and any failure under a parent the configuration named, ends it.
-func underEach(parents []string, noun string, walked bool, diags *diag.Diagnostics, each func(parent string, d *diag.Diagnostics) bool) bool {
-	for _, parent := range parents {
-		var d diag.Diagnostics
-		ok := each(parent, &d)
-		switch {
-		case ok:
-			diags.Append(d...)
-		case walked && parentGone(d):
-			diags.AddWarning(fmt.Sprintf("The %s %q went away during the search", noun, parent),
-				fmt.Sprintf("It was listed, then answered 404 to the list under it, so nothing under %s %q is in "+
-					"the results.", noun, parent))
-		default:
-			diags.Append(d...)
-			return false
-		}
-	}
-	return true
-}
-
-func parentGone(d diag.Diagnostics) bool {
-	errs := d.Errors()
-	if len(errs) == 0 {
-		return false
-	}
-	for _, e := range errs {
-		switch e.Summary() {
-		case noSuchNetwork, noSuchVPC, noSuchScope, noSuchServiceAccount:
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 func vpcsIn(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.VPC, bool) {

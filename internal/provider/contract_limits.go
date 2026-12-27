@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -136,3 +137,44 @@ func poolKeys() validator.Map {
 func idList(what string) validator.List {
 	return describedList{listvalidator.ValueStringsAre(idValidators()...), "each " + what + " " + idRule}
 }
+
+// clusterTypeSentPath reports the path a `cluster_type` value carries when the
+// create sends it verbatim, and false when the value isn't URL-shaped enough to have
+// one. Unlike refPath it doesn't tidy the value: the platform's create parses what
+// was sent, trailing slash and all.
+func clusterTypeSentPath(ref string) (string, bool) {
+	u, err := url.Parse(ref)
+	if err != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return u.Path, true
+}
+
+// clusterTypeURIRegion reports the region a reference's path names, and false when
+// the path is not a form the platform's create accepts.
+//
+// The rule is the platform's own, so the plan refuses exactly what a create would: the
+// path is /v1/regions/{region}/compute/cluster-types/{id}, with no `/` and nothing
+// empty in the region or the id, and an optional /versions/{version_id}.
+func clusterTypeURIRegion(path string) (region string, ok bool) {
+	const middle = "/compute/cluster-types/"
+	const versions = "/versions/"
+	rest, ok := strings.CutPrefix(path, clusterTypeRefRegionsPrefix)
+	// The platform's parse would take a query or a fragment as part of the id,
+	// which no ClusterType has, so the create fails on it either way.
+	if !ok || strings.ContainsAny(rest, "?#") {
+		return "", false
+	}
+	region, tail, _ := strings.Cut(rest, middle)
+	slug, version, pinned := strings.Cut(tail, versions)
+	if pinned && (version == "" || strings.Contains(version, "/")) {
+		return "", false
+	}
+	if region == "" || slug == "" || strings.Contains(region, "/") || strings.Contains(slug, "/") {
+		return "", false
+	}
+	return region, true
+}
+
+// The optional path element that pins a ClusterType version.
+const versionsSegment = "/versions/"

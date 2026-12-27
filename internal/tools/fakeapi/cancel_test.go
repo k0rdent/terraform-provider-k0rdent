@@ -92,24 +92,7 @@ func TestACancelWindsDownThenSettlesFailedAndThenItDeletes(t *testing.T) {
 		t.Fatalf("delete while cancelling: %d %v", code, out)
 	}
 
-	settled := false
-	for range settleAfter + 1 {
-		if _, got := read(t, s); got["state"] == "failed" {
-			settled = true
-			if got["stateReason"] != "CANCELLED" || object(t, got["operation"])["status"] != "cancelled" {
-				t.Fatalf("settled = %v", got)
-			}
-			break
-		}
-	}
-	if !settled {
-		t.Fatal("the cancel never settled")
-	}
-	for range 5 {
-		if _, got := read(t, s); got["state"] != "failed" {
-			t.Fatalf("a cancelled cluster moved on to %v", got["state"])
-		}
-	}
+	checkCancelledClusterSettles(t, s)
 
 	if code, out := call(t, s.deleteCluster, http.MethodDelete, "c", ""); code != http.StatusNoContent {
 		t.Fatalf("delete after cancel: %d %v", code, out)
@@ -353,61 +336,70 @@ func TestACancelThatLosesTheRaceSettlesActiveAndSucceeded(t *testing.T) {
 // targetNodeCount and an upgrade its target version. Afterwards the pool keeps
 // its old count and the cluster its old version.
 func TestACancelKeepsTheTargetsUntilItSettles(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		start func(t *testing.T, s *state) (int, map[string]any)
-	}{
+	for _, tc := range []cancelTargetsCase{
 		{"scale", func(t *testing.T, s *state) (int, map[string]any) {
 			return call(t, s.scaleCluster, http.MethodPost, "c", `{"nodePools":[{"id":"workers","nodeCount":3}]}`)
 		}},
 		{"upgrade", func(t *testing.T, s *state) (int, map[string]any) { return upgrade(t, s, inferenceV4) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newState()
-			createAt(t, s, inferenceV2, 2)
-			call(t, s.updateCluster, http.MethodPatch, "c", `{"displayName":"`+neverSettles+`"}`)
-			if code, out := tc.start(t, s); code != http.StatusOK {
-				t.Fatalf("%s: %d %v", tc.name, code, out)
-			}
-			if code, out := cancelNow(t, s); code != http.StatusAccepted {
-				t.Fatalf("cancel: %d %v", code, out)
-			}
-			_, winding := read(t, s)
-			workers := func(out map[string]any) map[string]any {
-				pools, ok := out["nodePools"].([]any)
-				if !ok {
-					t.Fatalf("nodePools = %v", out["nodePools"])
-				}
-				for _, p := range pools {
-					if pool := object(t, p); pool["id"] == "workers" {
-						return pool
-					}
-				}
-				t.Fatalf("no workers pool: %v", out)
-				return nil
-			}
-			if tc.name == "scale" && workers(winding)["targetNodeCount"] != float64(3) {
-				t.Errorf("winding down, the pool reads %v", workers(winding))
-			}
-			if tc.name == "upgrade" && winding["targetClusterTypeVersionId"] != inferenceV4 {
-				t.Errorf("winding down, the target version reads %v", winding["targetClusterTypeVersionId"])
-			}
-
-			out := settleNow(t, s)
-			// API v1.3.1 settles a scale stopped before it changed the cluster
-			// `active`, and a cancelled upgrade still `failed`.
-			want := map[string]string{"scale": "active", "upgrade": "failed"}[tc.name]
-			if out["state"] != want {
-				t.Fatalf("settled: %v", out)
-			}
-			if pool := workers(out); pool["nodeCount"] != float64(2) || pool["targetNodeCount"] != nil {
-				t.Errorf("settled, the pool reads %v", pool)
-			}
-			if out["targetClusterTypeVersionId"] != nil || !strings.HasSuffix(fmt.Sprint(out["clusterType"]), inferenceV2) {
-				t.Errorf("settled bound to %v, target %v", out["clusterType"], out["targetClusterTypeVersionId"])
-			}
+			checkCancellationTargets(t, tc)
 		})
 	}
+}
+
+type cancelTargetsCase struct {
+	name  string
+	start func(t *testing.T, s *state) (int, map[string]any)
+}
+
+func checkCancellationTargets(t *testing.T, tc cancelTargetsCase) {
+	t.Helper()
+	s := newState()
+	createAt(t, s, inferenceV2, 2)
+	call(t, s.updateCluster, http.MethodPatch, "c", `{"displayName":"`+neverSettles+`"}`)
+	if code, out := tc.start(t, s); code != http.StatusOK {
+		t.Fatalf("%s: %d %v", tc.name, code, out)
+	}
+	if code, out := cancelNow(t, s); code != http.StatusAccepted {
+		t.Fatalf("cancel: %d %v", code, out)
+	}
+	_, winding := read(t, s)
+	if tc.name == "scale" && workersPool(t, winding)["targetNodeCount"] != float64(3) {
+		t.Errorf("winding down, the pool reads %v", workersPool(t, winding))
+	}
+	if tc.name == "upgrade" && winding["targetClusterTypeVersionId"] != inferenceV4 {
+		t.Errorf("winding down, the target version reads %v", winding["targetClusterTypeVersionId"])
+	}
+
+	out := settleNow(t, s)
+	// API v1.3.1 settles a scale stopped before it changed the cluster
+	// `active`, and a cancelled upgrade still `failed`.
+	want := map[string]string{"scale": "active", "upgrade": "failed"}[tc.name]
+	if out["state"] != want {
+		t.Fatalf("settled: %v", out)
+	}
+	if pool := workersPool(t, out); pool["nodeCount"] != float64(2) || pool["targetNodeCount"] != nil {
+		t.Errorf("settled, the pool reads %v", pool)
+	}
+	if out["targetClusterTypeVersionId"] != nil || !strings.HasSuffix(fmt.Sprint(out["clusterType"]), inferenceV2) {
+		t.Errorf("settled bound to %v, target %v", out["clusterType"], out["targetClusterTypeVersionId"])
+	}
+}
+
+func workersPool(t *testing.T, out map[string]any) map[string]any {
+	t.Helper()
+	pools, ok := out["nodePools"].([]any)
+	if !ok {
+		t.Fatalf("nodePools = %v", out["nodePools"])
+	}
+	for _, p := range pools {
+		if pool := object(t, p); pool["id"] == "workers" {
+			return pool
+		}
+	}
+	t.Fatalf("no workers pool: %v", out)
+	return nil
 }
 
 // API v1.3.1: a scale stopped before it changed the cluster settles `active`
@@ -416,41 +408,48 @@ func TestACancelKeepsTheTargetsUntilItSettles(t *testing.T) {
 // again is answered 200 with that cluster. When the platform can't confirm the
 // scale left the cluster unchanged, it settles `failed` with reason CANCELLED.
 func TestACancelledScaleSettlesActiveUnlessUnconfirmed(t *testing.T) {
-	for _, tc := range []struct {
-		marker, state, reason, message string
-	}{
+	for _, tc := range []cancelledScaleCase{
 		{"", "active", "", scaleCancelledUnchanged},
 		{scaleCancelUnconfirmed, "failed", "CANCELLED", "the in-flight operation was cancelled"},
 	} {
 		t.Run(tc.state, func(t *testing.T) {
-			s := newState()
-			createAt(t, s, inferenceV2, 2)
-			call(t, s.updateCluster, http.MethodPatch, "c", `{"displayName":"`+neverSettles+` `+tc.marker+`"}`)
-			if code, out := call(t, s.scaleCluster, http.MethodPost, "c", `{"nodePools":[{"id":"workers","nodeCount":3}]}`); code != http.StatusOK {
-				t.Fatalf("scale: %d %v", code, out)
-			}
-			code, accepted := cancelNow(t, s)
-			if code != http.StatusAccepted {
-				t.Fatalf("cancel: %d %v", code, accepted)
-			}
-			out := settleNow(t, s)
-			op := object(t, out["operation"])
-			var reason any
-			if tc.reason != "" {
-				reason = tc.reason
-			}
-			if out["state"] != tc.state || out["stateReason"] != reason || out["stateMessage"] != tc.message ||
-				op["status"] != "cancelled" || op["reason"] != "CANCELLED" || op["message"] != tc.message {
-				t.Fatalf("settled: state %v reason %v message %v, operation %v", out["state"], out["stateReason"], out["stateMessage"], op)
-			}
-			if out["nodeCount"] != float64(3) {
-				t.Errorf("the cancelled scale changed the node count: %v", out["nodeCount"])
-			}
-			same := fmt.Sprintf(`{"executionId":%q}`, object(t, accepted["operation"])["executionId"])
-			if code, again := call(t, s.cancelCluster, http.MethodPost, "c", same); code != http.StatusOK || again["state"] != tc.state {
-				t.Errorf("the same cancel once settled: %d %v", code, again)
-			}
+			checkCancelledScale(t, tc)
 		})
+	}
+}
+
+type cancelledScaleCase struct {
+	marker, state, reason, message string
+}
+
+func checkCancelledScale(t *testing.T, tc cancelledScaleCase) {
+	t.Helper()
+	s := newState()
+	createAt(t, s, inferenceV2, 2)
+	call(t, s.updateCluster, http.MethodPatch, "c", `{"displayName":"`+neverSettles+` `+tc.marker+`"}`)
+	if code, out := call(t, s.scaleCluster, http.MethodPost, "c", `{"nodePools":[{"id":"workers","nodeCount":3}]}`); code != http.StatusOK {
+		t.Fatalf("scale: %d %v", code, out)
+	}
+	code, accepted := cancelNow(t, s)
+	if code != http.StatusAccepted {
+		t.Fatalf("cancel: %d %v", code, accepted)
+	}
+	out := settleNow(t, s)
+	op := object(t, out["operation"])
+	var reason any
+	if tc.reason != "" {
+		reason = tc.reason
+	}
+	if out["state"] != tc.state || out["stateReason"] != reason || out["stateMessage"] != tc.message ||
+		op["status"] != "cancelled" || op["reason"] != "CANCELLED" || op["message"] != tc.message {
+		t.Fatalf("settled: state %v reason %v message %v, operation %v", out["state"], out["stateReason"], out["stateMessage"], op)
+	}
+	if out["nodeCount"] != float64(3) {
+		t.Errorf("the cancelled scale changed the node count: %v", out["nodeCount"])
+	}
+	same := fmt.Sprintf(`{"executionId":%q}`, object(t, accepted["operation"])["executionId"])
+	if code, again := call(t, s.cancelCluster, http.MethodPost, "c", same); code != http.StatusOK || again["state"] != tc.state {
+		t.Errorf("the same cancel once settled: %d %v", code, again)
 	}
 }
 
@@ -499,25 +498,9 @@ func TestFakeOperationsAreUniqueAndStampedNow(t *testing.T) {
 				break
 			}
 		}
-		startedAt, _ := op["startedAt"].(string) //nolint:errcheck // a missing one fails the parse
-		started, err := time.Parse(time.RFC3339Nano, startedAt)
-		if err != nil || started.Before(before) {
-			t.Errorf("startedAt %v (%v) isn't a real start after %s", op["startedAt"], err, before)
-		}
-		completedAt, _ := op["completedAt"].(string) //nolint:errcheck // a missing one fails the parse
-		completed, err := time.Parse(time.RFC3339Nano, completedAt)
-		if err != nil || !completed.After(started) {
-			t.Errorf("completedAt %v (%v) doesn't follow startedAt %s", op["completedAt"], err, started)
-		}
+		checkOperationTimestamps(t, before, op)
 		executions = append(executions, op["executionId"])
-		if code, out := call(t, s.deleteCluster, http.MethodDelete, "c", ""); code != http.StatusNoContent {
-			t.Fatalf("delete: %d %v", code, out)
-		}
-		for range 40 {
-			if code, _ := read(t, s); code == http.StatusNotFound {
-				break
-			}
-		}
+		deleteBetweenExecutions(t, s)
 	}
 	if executions[0] == executions[1] {
 		t.Errorf("the cluster made again under its id reused execution %v", executions[0])
@@ -538,5 +521,54 @@ func TestFakeGroupExecutionsAreUnique(t *testing.T) {
 	}
 	if executions[0] == executions[1] {
 		t.Errorf("both groups run execution %v", executions[0])
+	}
+}
+
+func checkCancelledClusterSettles(t *testing.T, s *state) {
+	t.Helper()
+	settled := false
+	for range settleAfter + 1 {
+		if _, got := read(t, s); got["state"] == "failed" {
+			settled = true
+			if got["stateReason"] != "CANCELLED" || object(t, got["operation"])["status"] != "cancelled" {
+				t.Fatalf("settled = %v", got)
+			}
+			break
+		}
+	}
+	if !settled {
+		t.Fatal("the cancel never settled")
+	}
+	for range 5 {
+		if _, got := read(t, s); got["state"] != "failed" {
+			t.Fatalf("a cancelled cluster moved on to %v", got["state"])
+		}
+	}
+
+}
+
+func checkOperationTimestamps(t *testing.T, before time.Time, op map[string]any) {
+	t.Helper()
+	startedAt, _ := op["startedAt"].(string) //nolint:errcheck // a missing one fails the parse
+	started, err := time.Parse(time.RFC3339Nano, startedAt)
+	if err != nil || started.Before(before) {
+		t.Errorf("startedAt %v (%v) isn't a real start after %s", op["startedAt"], err, before)
+	}
+	completedAt, _ := op["completedAt"].(string) //nolint:errcheck // a missing one fails the parse
+	completed, err := time.Parse(time.RFC3339Nano, completedAt)
+	if err != nil || !completed.After(started) {
+		t.Errorf("completedAt %v (%v) doesn't follow startedAt %s", op["completedAt"], err, started)
+	}
+}
+
+func deleteBetweenExecutions(t *testing.T, s *state) {
+	t.Helper()
+	if code, out := call(t, s.deleteCluster, http.MethodDelete, "c", ""); code != http.StatusNoContent {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	for range 40 {
+		if code, _ := read(t, s); code == http.StatusNotFound {
+			break
+		}
 	}
 }

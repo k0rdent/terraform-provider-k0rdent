@@ -4,7 +4,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 // NewPlatformTransport is the connection pool one configured provider sends
@@ -64,4 +68,51 @@ func (t *regionMismatchTransport) RoundTrip(req *http.Request) (*http.Response, 
 		return resp, err
 	}
 	return t.annotate(req, resp), nil
+}
+
+// route is an operation's path template from the generated table, split
+// into segments, so a path the contract moves moves with it.
+type route []string
+
+// routeOf is operation id's route. An id the client doesn't have is a
+// programming error.
+func routeOf(id string) route {
+	op, ok := k0rdent.Operations[id]
+	if !ok {
+		panic("the client has no operation " + id)
+	}
+	return strings.Split(strings.Trim(op.Path, "/"), "/")
+}
+
+// params matches a path, or a reference such as a self_link, against r, and
+// returns its parameters by name. The route has to match the end of the
+// path, so a reference that carries the endpoint's own prefix still matches.
+// The path is read escaped, so an id carrying an escaped slash stays one
+// segment.
+func (r route) params(ref string) (map[string]string, bool) {
+	u, err := url.Parse(ref)
+	if err != nil {
+		return nil, false
+	}
+	got := strings.Split(strings.Trim(u.EscapedPath(), "/"), "/")
+	if len(got) < len(r) {
+		return nil, false
+	}
+	got = got[len(got)-len(r):]
+	out := map[string]string{}
+	for i, want := range r {
+		name, isParam := strings.CutPrefix(want, "{")
+		if !isParam {
+			if want != got[i] {
+				return nil, false
+			}
+			continue
+		}
+		v, err := url.PathUnescape(got[i])
+		if err != nil || v == "" {
+			return nil, false
+		}
+		out[strings.TrimSuffix(name, "}")] = v
+	}
+	return out, true
 }

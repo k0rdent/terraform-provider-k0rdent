@@ -226,9 +226,10 @@ func walkTypeFields(typ attr.Type, prefix string, flags attributeFlags, fn func(
 	}
 }
 
-// Runs the gate over every schema the provider registers: its own block, each
-// resource, data source, ephemeral resource, list resource and action. Each finding
-// names the surface. surfaces is how many schemas were walked.
+// SchemaCredentialFindings runs the gate over every schema the provider
+// registers: its own block, each resource, data source, ephemeral resource, list
+// resource and action. Each finding names the surface. surfaces is how many
+// schemas were walked.
 func SchemaCredentialFindings(ctx context.Context) (findings []string, surfaces int) {
 	p := New("credential-gate")()
 	add := func(kind, name string, surface SchemaSurface, schema any) {
@@ -297,10 +298,11 @@ func SchemaCredentialFindings(ctx context.Context) (findings []string, surfaces 
 	return findings, surfaces
 }
 
-// The persisted-surface gate, with the cluster's provenance filter understood.
-// `create_token` proves which apply created an object rather than authorizing an API
-// call, and this exception is scoped to that one list filter so another token or
-// another resource stays refused.
+// ListResourceCredentialViolations is the persisted-surface gate, with the
+// cluster's provenance filter understood. `create_token` proves which apply
+// created an object rather than authorizing an API call, and this exception is
+// scoped to that one list filter so another token or another resource stays
+// refused.
 func ListResourceCredentialViolations(typeName string, schema any) []string {
 	violations := CredentialViolations(PersistedSurface, schema)
 	if typeName != ResourceName(clusterResourceSuffix) {

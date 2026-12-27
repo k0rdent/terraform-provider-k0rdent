@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net/netip"
 	"regexp"
 	"strconv"
@@ -156,32 +155,6 @@ func refusePlatformOwned(ctx context.Context, attribute, owned string, sent []st
 			"and destroys the rest as usual.",
 			attribute, value, what, undo),
 	)
-}
-
-// planTagsAllOwned is planTagsAll for a kind the platform can own. One it
-// owns keeps the tags it has, as a VPC peering does (planTagsAllAtCreation),
-// because the platform refuses the write that applying default_tags would be.
-// The plan warns when they'd change its tags.
-func planTagsAllOwned(ctx context.Context, meta *Meta, noun, attribute, owned string, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	value, ok := platformOwner(ctx, attribute, owned, req.State)
-	if !ok || req.Plan.Raw.IsNull() {
-		planTagsAll(ctx, meta, req, resp)
-		return
-	}
-	var prior types.Map
-	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("tags"), &prior)...)
-	tags, want, held, ok := holdTagsAll(ctx, meta, req, resp)
-	// A change to `tags` itself is refused by refusePlatformOwned instead.
-	if !ok || !tags.Equal(prior) || maps.Equal(stringElements(want), stringElements(held)) {
-		return
-	}
-	// Local: decided from the provider block and prior state.
-	resp.Diagnostics.AddAttributeWarning(path.Root(tagsAllAttribute),
-		fmt.Sprintf("The provider's default_tags aren't applied to a %s the platform owns", noun),
-		fmt.Sprintf("The provider's `%s` would give this %s %s, and it has %s. `%s` is %q, so the platform "+
-			"owns it and refuses any change from this provider. Its tags are left as they are, and "+
-			"nothing is sent for it. Nothing needs to change.",
-			defaultTagsAttribute, noun, describeTags(want), describeTags(held), attribute, value))
 }
 
 // forgetPlatformOwned reports whether Delete should drop the resource from

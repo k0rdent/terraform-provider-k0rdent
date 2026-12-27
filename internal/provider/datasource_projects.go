@@ -17,8 +17,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*projectsDataSource)(nil)
 )
 
-const projectsDataSourceSuffix = "projects"
-
 func newProjectsDataSource() datasource.DataSource { return &projectsDataSource{} }
 
 type projectsDataSource struct{ meta *Meta }

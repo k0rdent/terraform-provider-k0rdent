@@ -32,45 +32,7 @@ func TestAReadRefusedWith403KeepsTheResource(t *testing.T) {
 		meta := testClusterMeta(t, server.URL, time.Minute)
 
 		for _, newResource := range (&aiProvider{}).Resources(context.Background()) {
-			r := newResource()
-			var md resource.MetadataResponse
-			r.Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: ProviderTypeName}, &md)
-
-			configurable, ok := r.(resource.ResourceWithConfigure)
-			if !ok {
-				t.Fatalf("%s takes no provider data, so it has no client to read with", md.TypeName)
-			}
-			configurable.Configure(context.Background(), resource.ConfigureRequest{ProviderData: meta}, &resource.ConfigureResponse{})
-
-			raw, s := testValue(t, r, identityOf(t, r))
-			st := tfsdk.State{Raw: raw, Schema: s.Schema}
-			resp := resource.ReadResponse{State: st}
-			r.Read(context.Background(), resource.ReadRequest{State: st}, &resp)
-
-			switch status {
-			case http.StatusForbidden:
-				if !resp.Diagnostics.HasError() {
-					t.Errorf("%s: a 403 on refresh reported no error", md.TypeName)
-				}
-				if resp.State.Raw.IsNull() {
-					t.Errorf("%s: a 403 on refresh dropped the resource from state", md.TypeName)
-				}
-			case http.StatusNotFound:
-				if readsAList[md.TypeName] {
-					// A 404 on the list says the list is missing, not the
-					// subscription, so it's an error that keeps the resource.
-					// That error is the proof the Read asked.
-					if !resp.Diagnostics.HasError() || resp.State.Raw.IsNull() {
-						t.Errorf("%s: a 404 on the list read as the resource being gone: %v",
-							md.TypeName, resp.Diagnostics)
-					}
-					continue
-				}
-				if !resp.State.Raw.IsNull() {
-					t.Errorf("%s: a 404 on refresh kept the resource, so this test can't tell a 403 apart: %v",
-						md.TypeName, resp.Diagnostics)
-				}
-			}
+			checkRefusedResourceRead(t, newResource(), meta, status)
 		}
 		server.Close()
 	}
@@ -99,4 +61,51 @@ func identityOf(t *testing.T, r resource.Resource) map[string]tftypes.Value {
 		}
 	}
 	return out
+}
+
+func checkRefusedResourceRead(t *testing.T, r resource.Resource, meta *Meta, status int) {
+	t.Helper()
+	var md resource.MetadataResponse
+	r.Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: ProviderTypeName}, &md)
+
+	configurable, ok := r.(resource.ResourceWithConfigure)
+	if !ok {
+		t.Fatalf("%s takes no provider data, so it has no client to read with", md.TypeName)
+	}
+	configurable.Configure(context.Background(), resource.ConfigureRequest{ProviderData: meta}, &resource.ConfigureResponse{})
+
+	raw, s := testValue(t, r, identityOf(t, r))
+	st := tfsdk.State{Raw: raw, Schema: s.Schema}
+	resp := resource.ReadResponse{State: st}
+	r.Read(context.Background(), resource.ReadRequest{State: st}, &resp)
+
+	checkRefusedReadState(t, status, md.TypeName, resp)
+}
+
+func checkRefusedReadState(t *testing.T, status int, typeName string, resp resource.ReadResponse) {
+	t.Helper()
+	switch status {
+	case http.StatusForbidden:
+		if !resp.Diagnostics.HasError() {
+			t.Errorf("%s: a 403 on refresh reported no error", typeName)
+		}
+		if resp.State.Raw.IsNull() {
+			t.Errorf("%s: a 403 on refresh dropped the resource from state", typeName)
+		}
+	case http.StatusNotFound:
+		if readsAList[typeName] {
+			// A 404 on the list says the list is missing, not the
+			// subscription, so it's an error that keeps the resource.
+			// That error is the proof the Read asked.
+			if !resp.Diagnostics.HasError() || resp.State.Raw.IsNull() {
+				t.Errorf("%s: a 404 on the list read as the resource being gone: %v",
+					typeName, resp.Diagnostics)
+			}
+			return
+		}
+		if !resp.State.Raw.IsNull() {
+			t.Errorf("%s: a 404 on refresh kept the resource, so this test can't tell a 403 apart: %v",
+				typeName, resp.Diagnostics)
+		}
+	}
 }

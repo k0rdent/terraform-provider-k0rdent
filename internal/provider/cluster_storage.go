@@ -81,12 +81,6 @@ func storageLowered(plan, state clusterModel) (from, to int64, down bool) {
 	return s.ValueInt64(), p.ValueInt64(), lowered(s, p)
 }
 
-// lowered is a size that goes down, when both values are known: the one
-// change the cluster's storage ceiling and a file store's capacity refuse.
-func lowered(from, to types.Int64) bool {
-	return !from.IsNull() && !from.IsUnknown() && !to.IsNull() && !to.IsUnknown() && to.ValueInt64() < from.ValueInt64()
-}
-
 // storageRequest is the ceiling as a request body carries it, nil for none.
 func storageRequest(v types.Int64) *k0rdent.ClusterStorage {
 	if v.IsNull() || v.IsUnknown() {

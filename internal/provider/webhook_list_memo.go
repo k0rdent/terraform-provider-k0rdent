@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -27,42 +26,6 @@ import (
 // the long-running walk, so a list read at its start doesn't answer for its
 // end.
 const webhookListFresh = 10 * time.Second
-
-// webhookListMemo is the last subscription list this process read, shared by
-// every lookup of one subscription.
-//
-// No lock is held across the network. The first lookup that finds nothing
-// fresh sends the list request, and lookups that arrive while it's in flight
-// wait for that one request and take its answer, an error included. So a
-// platform answering 503 through a minute of retries costs a refresh one
-// minute, however many subscriptions it reads, rather than a minute each.
-//
-// Every write this provider makes to a subscription forgets the list
-// afterwards. forget also detaches the request in flight, so a lookup after
-// the write sends its own, and a list that was in flight while the write
-// landed is never stored. A create's own read therefore always sees the
-// create. A failed list answers only the lookups that shared it, and the next
-// one asks again.
-type webhookListMemo struct {
-	mu     sync.Mutex
-	rows   []k0rdent.WebhookSubscription
-	at     time.Time
-	held   bool
-	flight *webhookListFlight
-	// writes counts forget calls, so a request that was in flight across
-	// one isn't stored.
-	writes uint64
-
-	// now is the clock, for tests. Nil is time.Now.
-	now func() time.Time
-}
-
-// webhookListFlight is one list request and everyone waiting on it.
-type webhookListFlight struct {
-	done  chan struct{}
-	rows  []k0rdent.WebhookSubscription
-	diags diag.Diagnostics
-}
 
 func (m *webhookListMemo) clock() time.Time {
 	if m.now != nil {
@@ -121,3 +84,7 @@ func (m *webhookListMemo) forget() {
 	m.rows, m.held, m.flight = nil, false, nil
 	m.writes++
 }
+
+// webhookListOf is the subscription list this run read last, shared by every
+// lookup of one subscription.
+func webhookListOf(m *Meta) *webhookListMemo { return &m.caches.webhookList }

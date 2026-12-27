@@ -147,11 +147,7 @@ func TestNothingSendsThroughTheSharedTransport(t *testing.T) {
 			return err
 		}
 		if d.IsDir() {
-			name := d.Name()
-			if path != root && (strings.HasPrefix(name, ".") || name == "vendor" || name == "testdata") {
-				return filepath.SkipDir
-			}
-			return nil
+			return skipSharedTransportDirectory(root, path, d.Name())
 		}
 		if !strings.HasSuffix(path, ".go") {
 			return nil
@@ -180,6 +176,13 @@ func TestNothingSendsThroughTheSharedTransport(t *testing.T) {
 	}
 }
 
+func skipSharedTransportDirectory(root, path, name string) error {
+	if path != root && (strings.HasPrefix(name, ".") || name == "vendor" || name == "testdata") {
+		return filepath.SkipDir
+	}
+	return nil
+}
+
 // sharedTransportUses lists each place in one file that sends, or lets a
 // client send, through http.DefaultTransport.
 func sharedTransportUses(path, rel string, src any) ([]string, error) {
@@ -188,22 +191,9 @@ func sharedTransportUses(path, rel string, src any) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	httpName, k0rdentName := "", ""
-	for _, imp := range file.Imports {
-		p, err := strconv.Unquote(imp.Path.Value)
-		if err != nil {
-			return nil, err
-		}
-		name := filepath.Base(p)
-		if imp.Name != nil {
-			name = imp.Name.Name
-		}
-		switch p {
-		case "net/http":
-			httpName = name
-		case k0rdentClientImport:
-			k0rdentName = name
-		}
+	httpName, k0rdentName, err := sharedTransportImportNames(file)
+	if err != nil {
+		return nil, err
 	}
 	if httpName == "" && k0rdentName == "" {
 		return nil, nil
@@ -216,52 +206,96 @@ func sharedTransportUses(path, rel string, src any) ([]string, error) {
 		}
 		out = append(out, rel+":"+strconv.Itoa(fset.Position(n.Pos()).Line)+": "+why)
 	}
-	is := func(e ast.Expr, pkg, name string) bool {
-		sel, ok := e.(*ast.SelectorExpr)
-		if !ok || pkg == "" {
-			return false
-		}
-		id, ok := sel.X.(*ast.Ident)
-		return ok && id.Name == pkg && sel.Sel.Name == name
-	}
-
 	for _, decl := range file.Decls {
 		fn := ""
 		if f, ok := decl.(*ast.FuncDecl); ok {
 			fn = f.Name.Name
 		}
-		ast.Inspect(decl, func(n ast.Node) bool {
-			switch n := n.(type) {
-			case *ast.SelectorExpr:
-				switch {
-				case is(n, httpName, "DefaultTransport"):
-					report(n, fn, "names http.DefaultTransport")
-				case is(n, httpName, "DefaultClient"):
-					report(n, fn, "names http.DefaultClient, which sends through http.DefaultTransport")
-				case is(n, httpName, "Get"), is(n, httpName, "Head"), is(n, httpName, "Post"), is(n, httpName, "PostForm"):
-					report(n, fn, "calls http."+n.Sel.Name+", which sends through http.DefaultTransport")
-				}
-			case *ast.CompositeLit:
-				if is(n.Type, httpName, "Client") && !setsTransport(n) {
-					report(n, fn, noTransport)
-				}
-			case *ast.ValueSpec:
-				if is(n.Type, httpName, "Client") && len(n.Values) == 0 {
-					report(n, fn, noTransport)
-				}
-			case *ast.CallExpr:
-				switch {
-				case isBuiltinNew(n) && is(n.Args[0], httpName, "Client"):
-					report(n, fn, noTransport)
-				case (is(n.Fun, k0rdentName, "NewClient") || is(n.Fun, k0rdentName, "NewClientWithResponses")) &&
-					!passesOption(n, k0rdentName, "WithHTTPClient"):
-					report(n, fn, "builds a generated k0rdent client without k0rdent.WithHTTPClient, which falls back to http.DefaultTransport")
-				}
-			}
-			return true
+		inspectSharedTransport(decl, httpName, k0rdentName, func(n ast.Node, why string) {
+			report(n, fn, why)
 		})
 	}
 	return out, nil
+}
+
+func sharedTransportImportNames(file *ast.File) (string, string, error) {
+	httpName, k0rdentName := "", ""
+	for _, imp := range file.Imports {
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			return "", "", err
+		}
+		name := filepath.Base(p)
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		switch p {
+		case "net/http":
+			httpName = name
+		case k0rdentClientImport:
+			k0rdentName = name
+		}
+	}
+	return httpName, k0rdentName, nil
+}
+
+func usesImportName(e ast.Expr, pkg, name string) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok || pkg == "" {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == pkg && sel.Sel.Name == name
+}
+
+func inspectSharedTransport(decl ast.Decl, httpName, k0rdentName string, report func(ast.Node, string)) {
+	ast.Inspect(decl, func(n ast.Node) bool {
+		if why := sharedTransportProblem(n, httpName, k0rdentName); why != "" {
+			report(n, why)
+		}
+		return true
+	})
+}
+
+func sharedTransportProblem(n ast.Node, httpName, k0rdentName string) string {
+	switch n := n.(type) {
+	case *ast.SelectorExpr:
+		return sharedTransportSelector(n, httpName)
+	case *ast.CompositeLit:
+		if usesImportName(n.Type, httpName, "Client") && !setsTransport(n) {
+			return noTransport
+		}
+	case *ast.ValueSpec:
+		if usesImportName(n.Type, httpName, "Client") && len(n.Values) == 0 {
+			return noTransport
+		}
+	case *ast.CallExpr:
+		return sharedTransportCall(n, httpName, k0rdentName)
+	}
+	return ""
+}
+
+func sharedTransportCall(n *ast.CallExpr, httpName, k0rdentName string) string {
+	switch {
+	case isBuiltinNew(n) && usesImportName(n.Args[0], httpName, "Client"):
+		return noTransport
+	case (usesImportName(n.Fun, k0rdentName, "NewClient") || usesImportName(n.Fun, k0rdentName, "NewClientWithResponses")) &&
+		!passesOption(n, k0rdentName, "WithHTTPClient"):
+		return "builds a generated k0rdent client without k0rdent.WithHTTPClient, which falls back to http.DefaultTransport"
+	}
+	return ""
+}
+
+func sharedTransportSelector(n *ast.SelectorExpr, httpName string) string {
+	switch {
+	case usesImportName(n, httpName, "DefaultTransport"):
+		return "names http.DefaultTransport"
+	case usesImportName(n, httpName, "DefaultClient"):
+		return "names http.DefaultClient, which sends through http.DefaultTransport"
+	case usesImportName(n, httpName, "Get"), usesImportName(n, httpName, "Head"), usesImportName(n, httpName, "Post"), usesImportName(n, httpName, "PostForm"):
+		return "calls http." + n.Sel.Name + ", which sends through http.DefaultTransport"
+	}
+	return ""
 }
 
 // noTransport is why an http.Client built with no Transport is flagged.

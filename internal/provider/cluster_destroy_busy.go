@@ -12,8 +12,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 // The platform deletes a cluster only from `active` or `failed`, and its 409
@@ -73,15 +71,6 @@ func keepDestroySettings(ctx context.Context, plan clusterModel, st *tfsdk.State
 	diags.Append(st.SetAttribute(ctx, path.Root(onDestroyBusyAttribute), plan.OnDestroyBusy)...)
 	diags.Append(st.SetAttribute(ctx, path.Root(onFailedAttribute), plan.OnFailed)...)
 	diags.Append(st.SetAttribute(ctx, path.Root("timeouts"), plan.Timeouts)...)
-}
-
-// onlyProviderSettingsChanged says an update changes nothing the platform holds.
-// The metadata fields are the caller's to compare, since it already has.
-func onlyProviderSettingsChanged(plan, state clusterModel) bool {
-	change, _ := classifyRefChange(plan.ClusterType.ValueString(), boundRef(state),
-		k0rdent.ClusterState(state.State.ValueString()))
-	return change == refUnchanged && plan.NodePool.Equal(state.NodePool) &&
-		!securityGroupsChanged(plan, state) && !storageRaised(plan, state)
 }
 
 // planOverPrior is the state an update that sends nothing writes: the plan,

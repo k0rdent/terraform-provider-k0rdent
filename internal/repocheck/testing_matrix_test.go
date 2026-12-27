@@ -23,6 +23,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -115,57 +116,80 @@ func matrixAttributes(t *testing.T, resourceType string) []matrixAttr {
 	if !ok {
 		t.Fatalf("%s isn't registered", resourceType)
 	}
-	var out []matrixAttr
-	var walk func(attrs map[string]rschema.Attribute, blocks map[string]rschema.Block, prefix string, parent replaces, top bool)
-	walk = func(attrs map[string]rschema.Attribute, blocks map[string]rschema.Block, prefix string, parent replaces, top bool) {
-		for name, a := range attrs {
-			r := max(parent, replacementOf(a))
-			if top && (name == "region" || name == "project") {
-				r = replacesAlways // replaced from ModifyPlan, not a modifier (scope.go)
-			}
-			m := matrixAttr{Path: prefix + name, Kind: kindOf(a), Replaces: r,
-				Needs: map[cell]bool{cellImport: true}, whyNoCell: map[cell]string{}}
-			switch {
-			case m.Kind == "computed":
-				m.whyNoCell[cellUpdate] = "computed only"
-			case r == replacesAlways:
-				m.whyNoCell[cellUpdate] = "always replaces"
-			default:
-				m.Needs[cellUpdate] = true
-			}
-			out = append(out, m)
-			if n, ok := a.(rschema.NestedAttribute); ok {
-				obj, ok := n.GetNestedObject().(rschema.NestedAttributeObject)
-				if !ok {
-					t.Fatalf("%s %s: a nested object of type %T", resourceType, m.Path, n.GetNestedObject())
-				}
-				walk(obj.Attributes, nil, m.Path+".", r, false)
-			}
+	w := &matrixWalk{t: t, resourceType: resourceType}
+	w.walk(s.Attributes, s.Blocks, "", replacesNever, true)
+	sort.Slice(w.out, func(i, j int) bool { return w.out[i].Path < w.out[j].Path })
+	return w.out
+}
+
+// matrixWalk gathers one resource's matrix attributes from its schema.
+type matrixWalk struct {
+	t            *testing.T
+	resourceType string
+	out          []matrixAttr
+}
+
+// walk adds attrs and everything nested in them or in blocks. parent is how
+// the enclosing attribute replaces, which its children inherit.
+func (w *matrixWalk) walk(attrs map[string]rschema.Attribute, blocks map[string]rschema.Block, prefix string, parent replaces, top bool) {
+	for name, a := range attrs {
+		r := max(parent, replacementOf(a))
+		if top && (name == "region" || name == "project") {
+			r = replacesAlways // replaced from ModifyPlan, not a modifier (scope.go)
 		}
-		for name, b := range blocks {
-			obj := b.GetNestedObject()
-			nested := map[string]rschema.Attribute{}
-			for k, v := range obj.GetAttributes() {
-				a, ok := v.(rschema.Attribute)
-				if !ok {
-					t.Fatalf("%s %s%s.%s: an attribute of type %T", resourceType, prefix, name, k, v)
-				}
-				nested[k] = a
+		m := newMatrixAttr(prefix+name, a, r)
+		w.out = append(w.out, m)
+		if n, ok := a.(rschema.NestedAttribute); ok {
+			obj, ok := n.GetNestedObject().(rschema.NestedAttributeObject)
+			if !ok {
+				w.t.Fatalf("%s %s: a nested object of type %T", w.resourceType, m.Path, n.GetNestedObject())
 			}
-			nb := map[string]rschema.Block{}
-			for k, v := range obj.GetBlocks() {
-				blk, ok := v.(rschema.Block)
-				if !ok {
-					t.Fatalf("%s %s%s.%s: a block of type %T", resourceType, prefix, name, k, v)
-				}
-				nb[k] = blk
-			}
-			walk(nested, nb, prefix+name+".", parent, false)
+			w.walk(obj.Attributes, nil, m.Path+".", r, false)
 		}
 	}
-	walk(s.Attributes, s.Blocks, "", replacesNever, true)
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out
+	for name, b := range blocks {
+		nested, nestedBlocks := w.blockContents(b, prefix+name)
+		w.walk(nested, nestedBlocks, prefix+name+".", parent, false)
+	}
+}
+
+// newMatrixAttr is the cells one attribute needs. Import always. Update
+// unless it's computed only or always replaced.
+func newMatrixAttr(path string, a rschema.Attribute, r replaces) matrixAttr {
+	m := matrixAttr{Path: path, Kind: kindOf(a), Replaces: r,
+		Needs: map[cell]bool{cellImport: true}, whyNoCell: map[cell]string{}}
+	switch {
+	case m.Kind == "computed":
+		m.whyNoCell[cellUpdate] = "computed only"
+	case r == replacesAlways:
+		m.whyNoCell[cellUpdate] = "always replaces"
+	default:
+		m.Needs[cellUpdate] = true
+	}
+	return m
+}
+
+// blockContents is a block's attributes and blocks, as the resource schema
+// types they have to be.
+func (w *matrixWalk) blockContents(b rschema.Block, path string) (map[string]rschema.Attribute, map[string]rschema.Block) {
+	obj := b.GetNestedObject()
+	attrs := map[string]rschema.Attribute{}
+	for k, v := range obj.GetAttributes() {
+		a, ok := v.(rschema.Attribute)
+		if !ok {
+			w.t.Fatalf("%s %s.%s: an attribute of type %T", w.resourceType, path, k, v)
+		}
+		attrs[k] = a
+	}
+	blocks := map[string]rschema.Block{}
+	for k, v := range obj.GetBlocks() {
+		blk, ok := v.(rschema.Block)
+		if !ok {
+			w.t.Fatalf("%s %s.%s: a block of type %T", w.resourceType, path, k, v)
+		}
+		blocks[k] = blk
+	}
+	return attrs, blocks
 }
 
 func kindOf(a rschema.Attribute) string {
@@ -254,12 +278,7 @@ func readRecord(file string, attrs map[string][]matrixAttr) (cov coverage, unnam
 		return nil, nil, fmt.Errorf("reading the matrix record: %w", err)
 	}
 	defer func() { _ = f.Close() }()
-	byPath := map[string]matrixAttr{}
-	for typ, as := range attrs {
-		for _, a := range as {
-			byPath[typ+" "+a.Path] = a
-		}
-	}
+	byPath := attrsByPath(attrs)
 	cov = coverage{}
 	var skipped []string
 	seenUnnamed := map[string]bool{}
@@ -281,27 +300,12 @@ func readRecord(file string, attrs map[string][]matrixAttr) (cov coverage, unnam
 			continue
 		}
 		if l.Test == testmatrix.UnknownTest {
-			if !seenUnnamed[l.Resource] {
-				unnamed = append(unnamed, l.Resource)
-				seenUnnamed[l.Resource] = true
-			}
+			seenUnnamed[l.Resource] = true
 			continue
 		}
-		a, ok := byPath[l.Resource+" "+l.Path]
-		if !ok {
-			continue
+		if a, ok := byPath[l.Resource+" "+l.Path]; ok {
+			cov.addRecorded(l, a)
 		}
-		c, how := cell(l.Cell), ""
-		switch {
-		case c == testmatrix.CellReplace && a.Replaces == replacesSometimes:
-			c, how = cellUpdate, "replace"
-		case c == cellUpdate && a.Replaces == replacesSometimes:
-			how = "update"
-		}
-		if !a.Needs[c] {
-			continue
-		}
-		cov.add(cellKey{l.Resource, l.Path, c}, l.Test, how)
 	}
 	if err := sc.Err(); err != nil {
 		return nil, nil, err
@@ -312,8 +316,34 @@ func readRecord(file string, attrs map[string][]matrixAttr) (cov coverage, unnam
 	if !finished {
 		return nil, nil, errors.New(unfinished(file, skipped))
 	}
-	sort.Strings(unnamed)
-	return cov, unnamed, nil
+	return cov, slices.Sorted(maps.Keys(seenUnnamed)), nil
+}
+
+// attrsByPath indexes every resource's attributes by "<type> <path>".
+func attrsByPath(attrs map[string][]matrixAttr) map[string]matrixAttr {
+	byPath := map[string]matrixAttr{}
+	for typ, as := range attrs {
+		for _, a := range as {
+			byPath[typ+" "+a.Path] = a
+		}
+	}
+	return byPath
+}
+
+// addRecorded counts one recorded line toward the cell it fills, if any. A
+// replacement counts as a change only to an attribute that sometimes
+// replaces, and the cell says which change it saw.
+func (c coverage) addRecorded(l testmatrix.Line, a matrixAttr) {
+	k, how := cell(l.Cell), ""
+	switch {
+	case k == testmatrix.CellReplace && a.Replaces == replacesSometimes:
+		k, how = cellUpdate, "replace"
+	case k == cellUpdate && a.Replaces == replacesSometimes:
+		how = "update"
+	}
+	if a.Needs[k] {
+		c.add(cellKey{l.Resource, l.Path, k}, l.Test, how)
+	}
 }
 
 // unfinished says why a record with no finished line isn't the suite's.
@@ -354,25 +384,16 @@ func matrixProblems(attrs map[string][]matrixAttr, cov coverage, gaps map[cellKe
 		problems = append(problems, fmt.Sprintf("a provider binary recorded %s cells without being told its test: "+
 			"append matrixTestEnv(t) to the environment of the command that runs it", r))
 	}
-	needed := map[cellKey]bool{}
-	for typ, as := range attrs {
-		for _, a := range as {
-			for _, c := range pageCells {
-				k := cellKey{typ, a.Path, c}
-				if !a.Needs[c] {
-					continue
-				}
-				needed[k] = true
-				tests := cov.names(k)
-				switch {
-				case len(tests) == 0 && !gaps[k]:
-					problems = append(problems, fmt.Sprintf("%s: no test covers it and %s doesn't list it. "+
-						"Write a test that does, or add the line `%s` there", k, matrixGapsFile, k))
-				case len(tests) > 0 && gaps[k]:
-					problems = append(problems, fmt.Sprintf("%s: listed as a gap, but %s covers it: drop its line from %s",
-						k, strings.Join(tests, ", "), matrixGapsFile))
-				}
-			}
+	needed := neededCells(attrs)
+	for k := range needed {
+		tests := cov.names(k)
+		switch {
+		case len(tests) == 0 && !gaps[k]:
+			problems = append(problems, fmt.Sprintf("%s: no test covers it and %s doesn't list it. "+
+				"Write a test that does, or add the line `%s` there", k, matrixGapsFile, k))
+		case len(tests) > 0 && gaps[k]:
+			problems = append(problems, fmt.Sprintf("%s: listed as a gap, but %s covers it: drop its line from %s",
+				k, strings.Join(tests, ", "), matrixGapsFile))
 		}
 	}
 	for k := range gaps {
@@ -383,6 +404,21 @@ func matrixProblems(attrs map[string][]matrixAttr, cov coverage, gaps map[cellKe
 	}
 	sort.Strings(problems)
 	return problems
+}
+
+// neededCells is every page cell the schema needs.
+func neededCells(attrs map[string][]matrixAttr) map[cellKey]bool {
+	needed := map[cellKey]bool{}
+	for typ, as := range attrs {
+		for _, a := range as {
+			for _, c := range pageCells {
+				if a.Needs[c] {
+					needed[cellKey{typ, a.Path, c}] = true
+				}
+			}
+		}
+	}
+	return needed
 }
 
 // sourceNames is a covered cell's text: its sources, and for an attribute
@@ -429,21 +465,7 @@ How to read a row:
 	b.WriteString("| Resource | Attributes | Cells | Covered | Gaps |\n| --- | --- | --- | --- | --- |\n")
 	totals := [4]int{}
 	for _, typ := range types {
-		n := [4]int{len(attrs[typ]), 0, 0, 0}
-		for _, a := range attrs[typ] {
-			for _, c := range pageCells {
-				k := cellKey{typ, a.Path, c}
-				switch {
-				case !a.Needs[c]:
-				case len(cov[k]) > 0:
-					n[1]++
-					n[2]++
-				default:
-					n[1]++
-					n[3]++
-				}
-			}
-		}
+		n := summaryCounts(typ, attrs[typ], cov)
 		for i := range n {
 			totals[i] += n[i]
 		}
@@ -461,22 +483,46 @@ How to read a row:
 			}
 			row := []string{"`" + a.Path + "`", a.Kind, changes}
 			for _, c := range pageCells {
-				k := cellKey{typ, a.Path, c}
-				switch {
-				case !a.Needs[c]:
-					row = append(row, "n/a ("+a.whyNoCell[c]+")")
-				case len(cov[k]) > 0:
-					row = append(row, sourceNames(cov, k))
-				case gaps[k]:
-					row = append(row, "**gap**")
-				default:
-					row = append(row, "**missing**")
-				}
+				row = append(row, cellText(a, c, cellKey{typ, a.Path, c}, cov, gaps))
 			}
 			b.WriteString("| " + strings.Join(row, " | ") + " |\n")
 		}
 	}
 	return b.String()
+}
+
+// summaryCounts is one summary row's numbers: attributes, cells, covered and
+// gaps.
+func summaryCounts(typ string, attrs []matrixAttr, cov coverage) [4]int {
+	n := [4]int{len(attrs), 0, 0, 0}
+	for _, a := range attrs {
+		for _, c := range pageCells {
+			if !a.Needs[c] {
+				continue
+			}
+			n[1]++
+			if len(cov[cellKey{typ, a.Path, c}]) > 0 {
+				n[2]++
+			} else {
+				n[3]++
+			}
+		}
+	}
+	return n
+}
+
+// cellText is what one cell of an attribute's row says.
+func cellText(a matrixAttr, c cell, k cellKey, cov coverage, gaps map[cellKey]bool) string {
+	switch {
+	case !a.Needs[c]:
+		return "n/a (" + a.whyNoCell[c] + ")"
+	case len(cov[k]) > 0:
+		return sourceNames(cov, k)
+	case gaps[k]:
+		return "**gap**"
+	default:
+		return "**missing**"
+	}
 }
 
 // pageDiff is the lines only one side has, in order, for a failure message.

@@ -38,10 +38,7 @@ func TestAMalformedClusterTypeIsRefusedOnBothCreates(t *testing.T) {
 	}
 	for name, create := range creates {
 		for _, ref := range refs {
-			code, out := in(t, create.h, http.MethodPost, "r", "p", nil, strings.Replace(create.body, "%s", ref, 1))
-			if code != http.StatusUnprocessableEntity || errorMessage(out) != "validation: clusterType is not a valid ClusterType URI" {
-				t.Errorf("%s with %q: %d %v", name, ref, code, out)
-			}
+			checkMalformedClusterType(t, create.h, create.body, name, ref)
 		}
 	}
 
@@ -67,5 +64,13 @@ func TestAMalformedClusterTypeIsRefusedOnBothCreates(t *testing.T) {
 		if code != http.StatusCreated {
 			t.Errorf("%s with a valid reference: %d %v", name, code, out)
 		}
+	}
+}
+
+func checkMalformedClusterType(t *testing.T, create http.HandlerFunc, body, name, ref string) {
+	t.Helper()
+	code, out := in(t, create, http.MethodPost, "r", "p", nil, strings.Replace(body, "%s", ref, 1))
+	if code != http.StatusUnprocessableEntity || errorMessage(out) != "validation: clusterType is not a valid ClusterType URI" {
+		t.Errorf("%s with %q: %d %v", name, ref, code, out)
 	}
 }

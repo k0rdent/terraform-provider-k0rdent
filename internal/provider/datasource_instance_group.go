@@ -17,8 +17,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*instanceGroupDataSource)(nil)
 )
 
-const instanceGroupDataSourceSuffix = "instance_group"
-
 func newInstanceGroupDataSource() datasource.DataSource { return &instanceGroupDataSource{} }
 
 // instanceGroupDataSource reads a group of bare hosts this configuration does
@@ -88,8 +86,8 @@ func (d *instanceGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 				MarkdownDescription: "The bound ClusterType version, whose pools describe the hardware " +
 					"this group is provisioned from.",
 			},
-			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
-			"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read."},
+			"display_name": readDisplayNameAttribute(),
+			"description":  readDescriptionAttribute(),
 			"self_link": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this instance group.",

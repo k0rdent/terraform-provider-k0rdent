@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -726,6 +727,44 @@ func (c convergingCreate) pause(ctx context.Context, n int) error {
 func (c convergingCreate) lostRace(a createAnswer) bool {
 	var refusal *k0rdent.APIError
 	return errors.As(k0rdent.CheckResponse(a.resp, a.body), &refusal) && slices.ContainsFunc(c.retryOn, refusal.HasReason)
+}
+
+// An exact, nonempty token proves provenance, and apply needs a UID before it
+// can record the row.
+func matchesCreateToken(configured, actual string) bool {
+	return configured != "" && actual == configured
+}
+
+func refuseAdoptionWithoutUID(diags *diag.Diagnostics, uid string) bool {
+	if uid != "" {
+		return false
+	}
+	diags.AddError("Could not confirm the cluster's identity", "The token-matched cluster lookup returned no UID. Nothing was adopted. Plan again.")
+	return true
+}
+
+// replaceAdvice is the way out of a failed object: create it again, or delete it.
+// `allow_replace` is there because replacing a cluster without this provider's
+// create token, such as an imported one, is refused without it
+// (create_guard.go). Only a cluster reaches it: it's the only kind with
+// `waitsOutFailed` and a provisional create failure without a `reportWait`.
+func replaceAdvice(kind, resourceName string) string {
+	return fmt.Sprintf("To create the %s again, set `allow_replace = true` on this resource, run "+
+		"`terraform apply -replace=<address>` with this resource's address, such as %s.example, then "+
+		"remove `allow_replace`. To delete it, run `terraform destroy`.", kind, resourceName)
+}
+
+// aKind is kind with its indefinite article, capitalized: "A cluster".
+func aKind(kind string) string {
+	if kind != "" && strings.ContainsRune("aeiou", rune(kind[0])) {
+		return "An " + kind
+	}
+	return "A " + kind
+}
+
+func aKindMidSentence(kind string) string {
+	s := aKind(kind)
+	return strings.ToLower(s[:1]) + s[1:]
 }
 
 // refuseAdoptedDrift refuses to record an object this create adopted by its

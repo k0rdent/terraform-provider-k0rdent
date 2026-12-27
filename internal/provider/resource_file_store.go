@@ -30,6 +30,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
+const fileStoreKind = "file store"
+
 var (
 	_ resource.Resource                   = (*fileStoreResource)(nil)
 	_ resource.ResourceWithConfigure      = (*fileStoreResource)(nil)
@@ -39,8 +41,6 @@ var (
 	_ resource.ResourceWithValidateConfig = (*fileStoreResource)(nil)
 	_ resource.ResourceWithUpgradeState   = (*fileStoreResource)(nil)
 )
-
-const fileStoreResourceSuffix = "file_store"
 
 func newFileStoreResource() resource.Resource {
 	return &fileStoreResource{}
@@ -774,7 +774,7 @@ func (r *fileStoreResource) Create(ctx context.Context, req resource.CreateReque
 	// generated id proves a store found after a lost answer is this one.
 	key, err := newCreateKey(plan.ID, false)
 	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, "file store", err)
+		addCreateKeyError(&resp.Diagnostics, fileStoreKind, err)
 		return
 	}
 	body := k0rdent.FileStoreCreateRequest{
@@ -791,7 +791,7 @@ func (r *fileStoreResource) Create(ctx context.Context, req resource.CreateReque
 	// `details[].metadata.fileStoreId`. That store is recorded and waited out,
 	// because a retry would answer CONFLICT_DUPLICATE and nothing would own it.
 	create := convergingCreate{
-		key: key, kind: "file store", what: "create the file store",
+		key: key, kind: fileStoreKind, what: "create the file store",
 		resourceName: ResourceName(fileStoreResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
@@ -899,7 +899,10 @@ func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateReque
 	}
 
 	body := updateRequest(ctx, plan, state, md, grants.sends(), &resp.Diagnostics)
-	applied := r.patch(ctx, target, id, body, grants, restChanged, state, resp.Private, &resp.Diagnostics)
+	applied := r.patch(ctx, fileStorePatch{
+		target: target, id: id, body: body, grants: grants,
+		restChanged: restChanged, prior: state, private: resp.Private,
+	}, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -1016,24 +1019,38 @@ func (g grantChange) sends() bool { return g.changed || len(g.drifted) > 0 }
 
 func (g grantChange) driftOnly() bool { return !g.changed && len(g.drifted) > 0 }
 
+// fileStorePatch is one update of one store: the request, the grant change
+// it carries, and the state it starts from.
+type fileStorePatch struct {
+	target clusterTarget
+	id     string
+	body   k0rdent.FileStoreUpdateRequest
+	grants grantChange
+	// restChanged is set when anything besides the grants changes.
+	restChanged bool
+	// prior is the store as state holds it.
+	prior   fileStoreModel
+	private privateWriter
+}
+
 // patch sends the change and reports whether the platform applied any of it.
 //
 // A store that isn't yet updatable is waited out first: see sendUpdate. A 422
 // to a re-send that only drift asked for is the one refusal it settles
 // itself, when a member is one the platform cannot vouch for. The rest of the
 // change still goes, and the refusal is remembered so the next plan doesn't
-// propose the same re-send forever. prior is the store as state holds it.
-func (r *fileStoreResource) patch(ctx context.Context, target clusterTarget, id string, body k0rdent.FileStoreUpdateRequest, g grantChange, restChanged bool, prior fileStoreModel, private privateWriter, diags *diag.Diagnostics) bool {
-	updated, sent, err := r.sendUpdate(ctx, target, id, &body, g, prior, diags)
+// propose the same re-send forever.
+func (r *fileStoreResource) patch(ctx context.Context, p fileStorePatch, diags *diag.Diagnostics) bool {
+	updated, sent, err := r.sendUpdate(ctx, p.target, p.id, &p.body, p.grants, p.prior, diags)
 	if !sent {
 		return false
 	}
-	if g.driftOnly() && err == nil && updated.StatusCode() == http.StatusUnprocessableEntity {
-		return r.patchWithoutResend(ctx, target, id, body, g, restChanged, updated, private, diags)
+	if p.grants.driftOnly() && err == nil && updated.StatusCode() == http.StatusUnprocessableEntity {
+		return r.patchWithoutResend(ctx, p, updated, diags)
 	}
-	if len(g.drifted) > 0 {
-		g.refusals.forget(g.drifted)
-		diags.Append(writeRefused(ctx, private, g.refusals)...)
+	if len(p.grants.drifted) > 0 {
+		p.grants.refusals.forget(p.grants.drifted)
+		diags.Append(writeRefused(ctx, p.private, p.grants.refusals)...)
 	}
 	return updateAccepted(updated, err, diags)
 }
@@ -1148,18 +1165,19 @@ func etagAfterWait(ctx context.Context, fresh *k0rdent.FileStore, prior fileStor
 // change without `consumers` is accepted. If that is refused too, its answer
 // is the one about the user's change, so it's what gets reported, and nothing
 // is remembered.
-func (r *fileStoreResource) patchWithoutResend(ctx context.Context, target clusterTarget, id string, body k0rdent.FileStoreUpdateRequest, g grantChange, restChanged bool, refused *k0rdent.UpdateFileStoreResponse, private privateWriter, diags *diag.Diagnostics) bool {
-	if restChanged {
-		body.Consumers = nil
-		retried, err := r.meta.Client.UpdateFileStoreWithResponse(ctx, target.region, target.project, id, body)
+func (r *fileStoreResource) patchWithoutResend(ctx context.Context, p fileStorePatch, refused *k0rdent.UpdateFileStoreResponse, diags *diag.Diagnostics) bool {
+	if p.restChanged {
+		p.body.Consumers = nil
+		retried, err := r.meta.Client.UpdateFileStoreWithResponse(ctx, p.target.region, p.target.project, p.id, p.body)
 		if !updateAccepted(retried, err, diags) {
 			return false
 		}
 	}
+	g := p.grants
 	g.refusals.remember(g.report, g.drifted)
-	diags.Append(writeRefused(ctx, private, g.refusals)...)
+	diags.Append(writeRefused(ctx, p.private, g.refusals)...)
 	diags.Append(refusedResendWarning(g.drifted, refusalMessage(refused.HTTPResponse, refused.Body))...)
-	return restChanged
+	return p.restChanged
 }
 
 func updateAccepted(updated *k0rdent.UpdateFileStoreResponse, err error, diags *diag.Diagnostics) bool {
@@ -1408,9 +1426,7 @@ func (r *fileStoreResource) awaitDeletable(ctx context.Context, target clusterTa
 // follows. Once the PATCH is accepted, any failure also says the consumers
 // were detached.
 func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterTarget, id string, capacity int64, record func(k0rdent.FileStore), diags *diag.Diagnostics) bool {
-	if record == nil {
-		record = func(k0rdent.FileStore) {}
-	}
+	const action = "detach the file store's consumers before deleting it"
 	// Capacity goes in the body unchanged because the contract requires at
 	// least one updatable field and an etag-only body is a 400. No etag: on the
 	// way to a delete there is nothing left to protect, and a stale one would
@@ -1433,10 +1449,10 @@ func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterT
 	})
 	switch {
 	case waitErr != nil:
-		busy.report(diags, "detach the file store's consumers before deleting it", detached.HTTPResponse, detached.Body, waitErr)
+		busy.report(diags, action, detached.HTTPResponse, detached.Body, waitErr)
 		return false
 	case err != nil:
-		addAPIError(diags, "detach the file store's consumers before deleting it", nil, nil, err)
+		addAPIError(diags, action, nil, nil, err)
 		return false
 	case isNotFound(detached.HTTPResponse, detached.Body):
 		// Proceed: the DELETE answers 404 too if the store has gone, and that
@@ -1444,12 +1460,14 @@ func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterT
 		// state without ever sending the DELETE.
 		return true
 	case detached.JSON200 == nil:
-		addAPIError(diags, "detach the file store's consumers before deleting it",
+		addAPIError(diags, action,
 			detached.HTTPResponse, detached.Body, nil)
 		addConcurrentEditHint(detached.HTTPResponse, detached.Body, diags)
 		return false
 	}
-	record(*detached.JSON200)
+	if record != nil {
+		record(*detached.JSON200)
+	}
 
 	// The delete is refused while a change is still being applied, so this
 	// waits for the revocations too, not only for the desired list to empty.
@@ -1464,7 +1482,9 @@ func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterT
 		if got.JSON200 == nil {
 			return false, k0rdent.CheckResponse(got.HTTPResponse, got.Body)
 		}
-		record(*got.JSON200)
+		if record != nil {
+			record(*got.JSON200)
+		}
 		return detachSettled(*got.JSON200), nil
 	})
 	if err != nil {
@@ -1521,7 +1541,7 @@ func (r *fileStoreResource) IdentitySchema(_ context.Context, _ resource.Identit
 }
 
 func (r *fileStoreResource) read(ctx context.Context, target clusterTarget, id string, prior fileStoreModel) (fileStoreModel, bool, diag.Diagnostics) {
-	got, diags := readObject(ctx, "file store", r.reader(target, id))
+	got, diags := readObject(ctx, fileStoreKind, r.reader(target, id))
 	if got == nil {
 		return fileStoreModel{}, false, diags
 	}
@@ -1546,7 +1566,7 @@ func (r *fileStoreResource) reader(target clusterTarget, id string) stateRead[k0
 }
 
 var fileStoreStates = stateKind[k0rdent.FileStore]{
-	name:     "file store",
+	name:     fileStoreKind,
 	resource: fileStoreResourceSuffix,
 	deleting: string(k0rdent.FileStoreStateDeleting),
 	state: func(fs k0rdent.FileStore) (string, bool) {

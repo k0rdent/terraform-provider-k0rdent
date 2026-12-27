@@ -367,36 +367,7 @@ func TestEveryListResourceFindsWhatItsOperationReturns(t *testing.T) {
 		covered[tc.suffix] = true
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			api := listAPI(t, tc.routes(t))
-			got, diags := runList(t, api.URL, tc.suffix, tc.set, false, 100)
-			if errs := diagnosticErrors(diags); len(errs) > 0 {
-				t.Fatalf("the list failed: %v", errs)
-			}
-			var keys, displays []string
-			for _, r := range got {
-				keys = append(keys, r.key())
-				displays = append(displays, r.display)
-				if r.resource.Type() != nil {
-					t.Errorf("%s carries the resource, which nothing asked for", r.key())
-				}
-			}
-			var want []string
-			for _, id := range tc.want {
-				want = append(want, listedResult{identity: id}.key())
-			}
-			sort.Strings(keys)
-			sort.Strings(want)
-			if !slices.Equal(keys, want) {
-				t.Errorf("found\n  %v\nwant\n  %v", keys, want)
-			}
-			if tc.displays != nil {
-				sort.Strings(displays)
-				wantDisplays := slices.Clone(tc.displays)
-				sort.Strings(wantDisplays)
-				if !slices.Equal(displays, wantDisplays) {
-					t.Errorf("display names %q, want %q", displays, wantDisplays)
-				}
-			}
+			checkListCase(t, tc)
 		})
 	}
 	for _, s := range listSpecs() {
@@ -483,45 +454,7 @@ func TestIncludeResourceIsWhatAnImportReads(t *testing.T) {
 	typeName := ResourceName(securityGroupResourceSuffix)
 	stateType := schemas.ResourceSchemas[typeName].ValueType()
 	for _, listed := range got {
-		if listed.resource.IsNull() || !listed.resource.IsKnown() {
-			t.Fatalf("%s carries no resource", listed.key())
-		}
-		identity, err := tfprotov6.NewDynamicValue(identityType(t, server, typeName), identityValue(t, server, typeName, listed.identity))
-		if err != nil {
-			t.Fatal(err)
-		}
-		imported, err := server.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{
-			TypeName: typeName, Identity: &tfprotov6.ResourceIdentityData{IdentityData: &identity},
-		})
-		if err != nil || len(diagnosticErrors(imported.Diagnostics)) > 0 || len(imported.ImportedResources) != 1 {
-			t.Fatalf("import: %v %v", err, diagnosticErrors(imported.Diagnostics))
-		}
-		read, err := server.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
-			TypeName: typeName, CurrentState: imported.ImportedResources[0].State,
-			CurrentIdentity: imported.ImportedResources[0].Identity, Private: imported.ImportedResources[0].Private,
-		})
-		if err != nil || len(diagnosticErrors(read.Diagnostics)) > 0 {
-			t.Fatalf("read: %v %v", err, diagnosticErrors(read.Diagnostics))
-		}
-		want, err := read.NewState.Unmarshal(stateType)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if diffs, err := listed.resource.Diff(want); err != nil || len(diffs) > 0 {
-			t.Errorf("%s: the listed object and the imported one differ: %v %v", listed.key(), err, diffs)
-		}
-		var attrs map[string]tftypes.Value
-		if err := listed.resource.As(&attrs); err != nil {
-			t.Fatal(err)
-		}
-		var display string
-		if err := attrs["display_name"].As(&display); err != nil || display != "Group "+listed.identity["id"] {
-			t.Errorf("%s: display_name %q, which isn't what the read answered", listed.key(), display)
-		}
-		var ingress []tftypes.Value
-		if err := attrs["ingress"].As(&ingress); err != nil || len(ingress) != 1 {
-			t.Errorf("%s: %d ingress rules, want the one the read answered: %v", listed.key(), len(ingress), err)
-		}
+		checkListedImport(t, ctx, server, typeName, stateType, listed)
 	}
 }
 
@@ -757,5 +690,87 @@ func TestANetworkOfAnUnknownKindIsNamedAndLeftOut(t *testing.T) {
 	}
 	if !warned {
 		t.Error("nothing named the network left out")
+	}
+}
+
+func checkListCase(t *testing.T, tc listCase) {
+	t.Helper()
+	api := listAPI(t, tc.routes(t))
+	got, diags := runList(t, api.URL, tc.suffix, tc.set, false, 100)
+	if errs := diagnosticErrors(diags); len(errs) > 0 {
+		t.Fatalf("the list failed: %v", errs)
+	}
+	var keys, displays []string
+	for _, r := range got {
+		keys = append(keys, r.key())
+		displays = append(displays, r.display)
+		if r.resource.Type() != nil {
+			t.Errorf("%s carries the resource, which nothing asked for", r.key())
+		}
+	}
+	var want []string
+	for _, id := range tc.want {
+		want = append(want, listedResult{identity: id}.key())
+	}
+	sort.Strings(keys)
+	sort.Strings(want)
+	if !slices.Equal(keys, want) {
+		t.Errorf("found\n  %v\nwant\n  %v", keys, want)
+	}
+	if tc.displays != nil {
+		sort.Strings(displays)
+		wantDisplays := slices.Clone(tc.displays)
+		sort.Strings(wantDisplays)
+		if !slices.Equal(displays, wantDisplays) {
+			t.Errorf("display names %q, want %q", displays, wantDisplays)
+		}
+	}
+}
+
+func checkListedImport(t *testing.T, ctx context.Context, server tfprotov6.ProviderServer, typeName string, stateType tftypes.Type, listed listedResult) {
+	t.Helper()
+	if listed.resource.IsNull() || !listed.resource.IsKnown() {
+		t.Fatalf("%s carries no resource", listed.key())
+	}
+	identity, err := tfprotov6.NewDynamicValue(identityType(t, server, typeName), identityValue(t, server, typeName, listed.identity))
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported, err := server.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{
+		TypeName: typeName, Identity: &tfprotov6.ResourceIdentityData{IdentityData: &identity},
+	})
+	if err != nil || len(diagnosticErrors(imported.Diagnostics)) > 0 || len(imported.ImportedResources) != 1 {
+		t.Fatalf("import: %v %v", err, diagnosticErrors(imported.Diagnostics))
+	}
+	read, err := server.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+		TypeName: typeName, CurrentState: imported.ImportedResources[0].State,
+		CurrentIdentity: imported.ImportedResources[0].Identity, Private: imported.ImportedResources[0].Private,
+	})
+	if err != nil || len(diagnosticErrors(read.Diagnostics)) > 0 {
+		t.Fatalf("read: %v %v", err, diagnosticErrors(read.Diagnostics))
+	}
+	want, err := read.NewState.Unmarshal(stateType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diffs, err := listed.resource.Diff(want); err != nil || len(diffs) > 0 {
+		t.Errorf("%s: the listed object and the imported one differ: %v %v", listed.key(), err, diffs)
+	}
+	checkListedSecurityGroupFields(t, listed)
+}
+
+func checkListedSecurityGroupFields(t *testing.T, listed listedResult) {
+	t.Helper()
+	var attrs map[string]tftypes.Value
+	if err := listed.resource.As(&attrs); err != nil {
+		t.Fatal(err)
+	}
+	var display string
+	if err := attrs["display_name"].As(&display); err != nil || display != "Group "+listed.identity["id"] {
+		t.Errorf("%s: display_name %q, which isn't what the read answered", listed.key(), display)
+	}
+	var ingress []tftypes.Value
+	if err := attrs["ingress"].As(&ingress); err != nil || len(ingress) != 1 {
+		t.Errorf("%s: %d ingress rules, want the one the read answered: %v", listed.key(), len(ingress), err)
 	}
 }

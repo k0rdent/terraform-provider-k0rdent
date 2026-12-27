@@ -22,16 +22,7 @@ func response(status int, body string, header http.Header) *http.Response {
 // the contract envelope. The reasons and detail shapes are the ones named in
 // the contract's own descriptions, so a change upstream shows up here.
 func TestAPIError_ContractEnvelope(t *testing.T) {
-	tests := []struct {
-		name       string
-		status     int
-		body       string
-		wantCode   int
-		wantMsg    string
-		wantReason string
-		wantDetail []string
-		wantReqID  string
-	}{
+	tests := []contractErrorCase{
 		{
 			name:     "400 bad request",
 			status:   http.StatusBadRequest,
@@ -86,47 +77,68 @@ func TestAPIError_ContractEnvelope(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := CheckResponse(response(tc.status, tc.body, nil), []byte(tc.body))
-			if err == nil {
-				t.Fatalf("CheckResponse returned nil for status %d", tc.status)
-			}
-			var e *APIError
-			if !errors.As(err, &e) {
-				t.Fatalf("error is %T, want *APIError", err)
-			}
-			if e.Envelope != EnvelopeContract {
-				t.Errorf("Envelope = %q, want %q", e.Envelope, EnvelopeContract)
-			}
-			if e.StatusCode != tc.status {
-				t.Errorf("StatusCode = %d, want %d", e.StatusCode, tc.status)
-			}
-			if e.Code != tc.wantCode {
-				t.Errorf("Code = %d, want %d", e.Code, tc.wantCode)
-			}
-			if e.Message != tc.wantMsg {
-				t.Errorf("Message = %q, want %q", e.Message, tc.wantMsg)
-			}
-			if e.Reason != tc.wantReason {
-				t.Errorf("Reason = %q, want %q", e.Reason, tc.wantReason)
-			}
-			if e.RequestID != tc.wantReqID {
-				t.Errorf("RequestID = %q, want %q", e.RequestID, tc.wantReqID)
-			}
-			got := e.DetailReasons()
-			if len(got) != len(tc.wantDetail) {
-				t.Fatalf("DetailReasons() = %v, want %v", got, tc.wantDetail)
-			}
-			for i := range got {
-				if got[i] != tc.wantDetail[i] {
-					t.Errorf("DetailReasons()[%d] = %q, want %q", i, got[i], tc.wantDetail[i])
-				}
-			}
-			for _, want := range append([]string{tc.wantReason}, tc.wantDetail...) {
-				if want != "" && !e.HasReason(want) {
-					t.Errorf("HasReason(%q) = false, want true", want)
-				}
-			}
+			checkContractError(t, tc)
 		})
+	}
+}
+
+type contractErrorCase struct {
+	name       string
+	status     int
+	body       string
+	wantCode   int
+	wantMsg    string
+	wantReason string
+	wantDetail []string
+	wantReqID  string
+}
+
+func checkContractError(t *testing.T, tc contractErrorCase) {
+	t.Helper()
+	err := CheckResponse(response(tc.status, tc.body, nil), []byte(tc.body))
+	if err == nil {
+		t.Fatalf("CheckResponse returned nil for status %d", tc.status)
+	}
+	var e *APIError
+	if !errors.As(err, &e) {
+		t.Fatalf("error is %T, want *APIError", err)
+	}
+	if e.Envelope != EnvelopeContract {
+		t.Errorf("Envelope = %q, want %q", e.Envelope, EnvelopeContract)
+	}
+	if e.StatusCode != tc.status {
+		t.Errorf("StatusCode = %d, want %d", e.StatusCode, tc.status)
+	}
+	if e.Code != tc.wantCode {
+		t.Errorf("Code = %d, want %d", e.Code, tc.wantCode)
+	}
+	if e.Message != tc.wantMsg {
+		t.Errorf("Message = %q, want %q", e.Message, tc.wantMsg)
+	}
+	if e.Reason != tc.wantReason {
+		t.Errorf("Reason = %q, want %q", e.Reason, tc.wantReason)
+	}
+	if e.RequestID != tc.wantReqID {
+		t.Errorf("RequestID = %q, want %q", e.RequestID, tc.wantReqID)
+	}
+	checkContractReasons(t, e, tc.wantReason, tc.wantDetail)
+}
+
+func checkContractReasons(t *testing.T, e *APIError, reason string, details []string) {
+	t.Helper()
+	got := e.DetailReasons()
+	if len(got) != len(details) {
+		t.Fatalf("DetailReasons() = %v, want %v", got, details)
+	}
+	for i := range got {
+		if got[i] != details[i] {
+			t.Errorf("DetailReasons()[%d] = %q, want %q", i, got[i], details[i])
+		}
+	}
+	for _, want := range append([]string{reason}, details...) {
+		if want != "" && !e.HasReason(want) {
+			t.Errorf("HasReason(%q) = false, want true", want)
+		}
 	}
 }
 
@@ -143,33 +155,37 @@ func TestAPIError_GatewayEnvelope(t *testing.T) {
 		http.StatusUnprocessableEntity,
 		http.StatusInternalServerError,
 	}
-	const body = `{"message":"You cannot consume this service"}`
-
 	for _, status := range statuses {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			err := CheckResponse(response(status, body, nil), []byte(body))
-			var e *APIError
-			if !errors.As(err, &e) {
-				t.Fatalf("error is %T, want *APIError", err)
-			}
-			if e.Envelope != EnvelopeGateway {
-				t.Errorf("Envelope = %q, want %q", e.Envelope, EnvelopeGateway)
-			}
-			if e.Message != "You cannot consume this service" {
-				t.Errorf("Message = %q, want the gateway message", e.Message)
-			}
-			if e.StatusCode != status {
-				t.Errorf("StatusCode = %d, want %d", e.StatusCode, status)
-			}
-			// The gateway envelope carries no code; do not synthesise one
-			// from the status, or a caller cannot tell what the server said.
-			if e.Code != 0 {
-				t.Errorf("Code = %d, want 0 for the gateway envelope", e.Code)
-			}
-			if !strings.Contains(e.Error(), "You cannot consume this service") {
-				t.Errorf("Error() = %q, want it to carry the message", e.Error())
-			}
+			checkGatewayError(t, status)
 		})
+	}
+}
+
+func checkGatewayError(t *testing.T, status int) {
+	t.Helper()
+	const body = `{"message":"You cannot consume this service"}`
+	err := CheckResponse(response(status, body, nil), []byte(body))
+	var e *APIError
+	if !errors.As(err, &e) {
+		t.Fatalf("error is %T, want *APIError", err)
+	}
+	if e.Envelope != EnvelopeGateway {
+		t.Errorf("Envelope = %q, want %q", e.Envelope, EnvelopeGateway)
+	}
+	if e.Message != "You cannot consume this service" {
+		t.Errorf("Message = %q, want the gateway message", e.Message)
+	}
+	if e.StatusCode != status {
+		t.Errorf("StatusCode = %d, want %d", e.StatusCode, status)
+	}
+	// The gateway envelope carries no code; do not synthesise one
+	// from the status, or a caller cannot tell what the server said.
+	if e.Code != 0 {
+		t.Errorf("Code = %d, want 0 for the gateway envelope", e.Code)
+	}
+	if !strings.Contains(e.Error(), "You cannot consume this service") {
+		t.Errorf("Error() = %q, want it to carry the message", e.Error())
 	}
 }
 

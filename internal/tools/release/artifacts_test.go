@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
 const testManifest = `{"version": 1, "metadata": {"protocol_versions": ["6.0"]}}` + "\n"
@@ -81,7 +83,7 @@ func must(t *testing.T, err error) {
 func validateArtifactsIn(t *testing.T, dist string, e env) error {
 	t.Helper()
 	var out bytes.Buffer
-	return validateArtifacts(filepath.Dir(dist), dist, e, &out)
+	return validateArtifacts(filepath.Dir(dist), dist, e, cliout.New(&out))
 }
 
 // rewriteSums recomputes the SHA256SUMS file from the files it lists, after a

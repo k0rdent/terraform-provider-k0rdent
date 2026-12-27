@@ -161,17 +161,7 @@ func TestEveryTimeoutsBlockGetsASection(t *testing.T) {
 			continue
 		}
 		withBlock++
-		hardware := s.kind == "resource" &&
-			(s.name == ResourceName(clusterResourceSuffix) || s.name == ResourceName(instanceGroupResourceSuffix))
-		for _, op := range ops {
-			def := DefaultOperationTimeout
-			if hardware && (op.name == "create" || op.name == "delete") {
-				def = DefaultLongOperationTimeout
-			}
-			if want := "- `" + op.name + "` (default `" + shortDuration(def) + "`)"; !strings.Contains(got, want) {
-				t.Errorf("%s: Timeouts section doesn't contain %q", page, want)
-			}
-		}
+		checkDocumentedTimeoutDefaults(t, page, got, s, ops)
 	}
 	if withBlock < 10 {
 		t.Fatalf("only %d surfaces have a timeouts block", withBlock)
@@ -230,6 +220,21 @@ func TestTimeoutsRefuseNonPositiveDurations(t *testing.T) {
 		}
 		if resp.Diagnostics.HasError() != wantError {
 			t.Errorf("timeouts.create = %q: error %v, want %v (%v)", value, resp.Diagnostics.HasError(), wantError, resp.Diagnostics)
+		}
+	}
+}
+
+func checkDocumentedTimeoutDefaults(t *testing.T, page, got string, s docSurface, ops []documentedTimeout) {
+	t.Helper()
+	hardware := s.kind == "resource" &&
+		(s.name == ResourceName(clusterResourceSuffix) || s.name == ResourceName(instanceGroupResourceSuffix))
+	for _, op := range ops {
+		def := DefaultOperationTimeout
+		if hardware && (op.name == "create" || op.name == "delete") {
+			def = DefaultLongOperationTimeout
+		}
+		if want := "- `" + op.name + "` (default `" + shortDuration(def) + "`)"; !strings.Contains(got, want) {
+			t.Errorf("%s: Timeouts section doesn't contain %q", page, want)
 		}
 	}
 }

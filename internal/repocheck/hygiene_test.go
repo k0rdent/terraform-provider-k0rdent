@@ -240,60 +240,41 @@ func TestNoTrackedFileIsIgnored(t *testing.T) {
 	t.Error(b.String())
 }
 
+// hygieneRepo is a committed repository of files and kept.txt, with force
+// added past the ignore rules.
+func hygieneRepo(t *testing.T, files map[string]string, force ...string) string {
+	t.Helper()
+	files["kept.txt"] = "ok\n"
+	dir := writeTree(t, files)
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	if len(force) > 0 {
+		gitIn(t, dir, append([]string{"add", "-f"}, force...)...)
+	}
+	gitIn(t, dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "t")
+	return dir
+}
+
+// manyFiles is n files under cache/ of size bytes each.
+func manyFiles(n, size int) map[string]string {
+	files := map[string]string{}
+	for i := range n {
+		files[fmt.Sprintf("cache/f%d", i)] = strings.Repeat("x", size)
+	}
+	return files
+}
+
+// anyContains says whether any problem holds want.
+func anyContains(problems []string, want string) bool {
+	return slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, want) })
+}
+
 // Each hygiene gate fires on a repository built to trip it, and passes a
 // clean one, so neither is simply always red or always green.
 func TestHygieneGatesFire(t *testing.T) {
 	t.Parallel()
-	repo := func(t *testing.T, files map[string]string, force ...string) string {
-		t.Helper()
-		files["kept.txt"] = "ok\n"
-		dir := writeTree(t, files)
-		gitIn(t, dir, "init", "-q")
-		gitIn(t, dir, "add", "-A")
-		if len(force) > 0 {
-			gitIn(t, dir, append([]string{"add", "-f"}, force...)...)
-		}
-		gitIn(t, dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "t")
-		return dir
-	}
-	many := func(n, size int) map[string]string {
-		files := map[string]string{}
-		for i := range n {
-			files[fmt.Sprintf("cache/f%d", i)] = strings.Repeat("x", size)
-		}
-		return files
-	}
-	contains := func(problems []string, want string) bool {
-		return slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, want) })
-	}
-
-	t.Run("a tracked file an ignore rule covers", func(t *testing.T) {
-		t.Parallel()
-		dir := repo(t, map[string]string{".gitignore": "*.log\n", "thing.log": "cached\n"}, "thing.log")
-		if got := trackedIgnored(t, dir); !slices.Equal(got, []string{"thing.log"}) {
-			t.Fatalf("an ignored-but-tracked file was accepted: %v", got)
-		}
-	})
-	t.Run("a tree with nothing forced past a rule", func(t *testing.T) {
-		t.Parallel()
-		if got := trackedIgnored(t, repo(t, map[string]string{".gitignore": "*.log\n"})); len(got) > 0 {
-			t.Fatalf("a tree with no tracked ignored file was rejected: %v", got)
-		}
-	})
-	// Many small files rather than one big one, which a size cap alone would
-	// not catch.
-	t.Run("a file-count explosion", func(t *testing.T) {
-		t.Parallel()
-		if p := hygieneProblems(t, repo(t, many(60, 2)), 20, maxTrackedBytes); !contains(p, "tracked files exceeds") {
-			t.Fatalf("a file-count explosion was accepted: %v", p)
-		}
-	})
-	t.Run("total size, with every file small", func(t *testing.T) {
-		t.Parallel()
-		if p := hygieneProblems(t, repo(t, many(10, 20000)), maxTrackedFiles, 50000); !contains(p, "tracked content is") {
-			t.Fatalf("an oversized tree was accepted: %v", p)
-		}
-	})
+	checkTrackedIgnoreGate(t)
+	checkTreeSizeGates(t)
 	// Each per-file rule names the file and the rule. The limits are the
 	// real ones, so a tree must break only the rule under test.
 	for _, c := range []struct {
@@ -308,14 +289,14 @@ func TestHygieneGatesFire(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			if p := hygieneProblems(t, repo(t, map[string]string{c.path: c.body}), maxTrackedFiles, maxTrackedBytes); !contains(p, c.want) {
+			if p := hygieneProblems(t, hygieneRepo(t, map[string]string{c.path: c.body}), maxTrackedFiles, maxTrackedBytes); !anyContains(p, c.want) {
 				t.Fatalf("%s was accepted, want %q in %v", c.path, c.want, p)
 			}
 		})
 	}
 	t.Run("the generated client past 2 MB", func(t *testing.T) {
 		t.Parallel()
-		big := repo(t, map[string]string{"internal/k0rdent/client.gen.go": strings.Repeat("x", 3<<20)})
+		big := hygieneRepo(t, map[string]string{"internal/k0rdent/client.gen.go": strings.Repeat("x", 3<<20)})
 		if p := hygieneProblems(t, big, maxTrackedFiles, maxTrackedBytes); len(p) > 0 {
 			t.Fatalf("the exempt generated client was rejected: %v", p)
 		}
@@ -323,14 +304,49 @@ func TestHygieneGatesFire(t *testing.T) {
 	t.Run("names like the rules that the rules don't cover", func(t *testing.T) {
 		t.Parallel()
 		near := map[string]string{"docs/dist/page.md": "x", "campaign/k0rdent-clients.md": "x", "tools/zip.go": "x", "x.tfstate.md": "x"}
-		if p := hygieneProblems(t, repo(t, near), maxTrackedFiles, maxTrackedBytes); len(p) > 0 {
+		if p := hygieneProblems(t, hygieneRepo(t, near), maxTrackedFiles, maxTrackedBytes); len(p) > 0 {
 			t.Fatalf("a file no rule covers was rejected: %v", p)
 		}
 	})
 	t.Run("a clean tree", func(t *testing.T) {
 		t.Parallel()
-		if p := hygieneProblems(t, repo(t, map[string]string{}), maxTrackedFiles, maxTrackedBytes); len(p) > 0 {
+		if p := hygieneProblems(t, hygieneRepo(t, map[string]string{}), maxTrackedFiles, maxTrackedBytes); len(p) > 0 {
 			t.Fatalf("a clean tree was rejected: %v", p)
+		}
+	})
+}
+
+func checkTrackedIgnoreGate(t *testing.T) {
+	t.Helper()
+	t.Run("a tracked file an ignore rule covers", func(t *testing.T) {
+		t.Parallel()
+		dir := hygieneRepo(t, map[string]string{".gitignore": "*.log\n", "thing.log": "cached\n"}, "thing.log")
+		if got := trackedIgnored(t, dir); !slices.Equal(got, []string{"thing.log"}) {
+			t.Fatalf("an ignored-but-tracked file was accepted: %v", got)
+		}
+	})
+	t.Run("a tree with nothing forced past a rule", func(t *testing.T) {
+		t.Parallel()
+		if got := trackedIgnored(t, hygieneRepo(t, map[string]string{".gitignore": "*.log\n"})); len(got) > 0 {
+			t.Fatalf("a tree with no tracked ignored file was rejected: %v", got)
+		}
+	})
+}
+
+func checkTreeSizeGates(t *testing.T) {
+	t.Helper()
+	// Many small files rather than one big one, which a size cap alone would
+	// not catch.
+	t.Run("a file-count explosion", func(t *testing.T) {
+		t.Parallel()
+		if p := hygieneProblems(t, hygieneRepo(t, manyFiles(60, 2)), 20, maxTrackedBytes); !anyContains(p, "tracked files exceeds") {
+			t.Fatalf("a file-count explosion was accepted: %v", p)
+		}
+	})
+	t.Run("total size, with every file small", func(t *testing.T) {
+		t.Parallel()
+		if p := hygieneProblems(t, hygieneRepo(t, manyFiles(10, 20000)), maxTrackedFiles, 50000); !anyContains(p, "tracked content is") {
+			t.Fatalf("an oversized tree was accepted: %v", p)
 		}
 	})
 }
@@ -353,32 +369,41 @@ func docCommentProblems(t *testing.T, root string, paths []string) []string {
 		if !filepath.IsAbs(file) {
 			file = filepath.Join(root, path)
 		}
-		f, err := os.Open(file) //nolint:gosec // a tracked page, or one make doc-commands FILES= names
-		if err != nil {
-			t.Fatal(err)
-		}
-		fence, shell := "", false
-		scanner := bufio.NewScanner(f)
-		scanner.Buffer(nil, 1<<20)
-		for n := 1; scanner.Scan(); n++ {
-			line := strings.TrimSuffix(scanner.Text(), "\r")
-			if m := fenceLine.FindStringSubmatch(line); m != nil {
-				switch {
-				case fence == "":
-					fence, shell = m[1], slices.Contains([]string{"sh", "bash", "shell", "zsh"}, m[2])
-				case m[1][0] == fence[0] && len(m[1]) >= len(fence):
-					fence, shell = "", false
-				}
-				continue
+		problems = append(problems, fileCommentProblems(t, file, path)...)
+	}
+	return problems
+}
+
+// fileCommentProblems is each # comment in a shell block of one Markdown
+// file, named by path.
+func fileCommentProblems(t *testing.T, file, path string) []string {
+	t.Helper()
+	f, err := os.Open(file) //nolint:gosec // a tracked page, or one make doc-commands FILES= names
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	var problems []string
+	fence, shell := "", false
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(nil, 1<<20)
+	for n := 1; scanner.Scan(); n++ {
+		line := strings.TrimSuffix(scanner.Text(), "\r")
+		if m := fenceLine.FindStringSubmatch(line); m != nil {
+			switch {
+			case fence == "":
+				fence, shell = m[1], slices.Contains([]string{"sh", "bash", "shell", "zsh"}, m[2])
+			case m[1][0] == fence[0] && len(m[1]) >= len(fence):
+				fence, shell = "", false
 			}
-			if shell && shellHashe.MatchString(line) {
-				problems = append(problems, fmt.Sprintf("::error file=%s,line=%d::a # comment in a shell block breaks when pasted into zsh. Move it into the prose\n%s:%d: %s", path, n, path, n, line))
-			}
+			continue
 		}
-		_ = f.Close()
-		if err := scanner.Err(); err != nil {
-			t.Fatalf("%s: %v", path, err)
+		if shell && shellHashe.MatchString(line) {
+			problems = append(problems, fmt.Sprintf("::error file=%s,line=%d::a # comment in a shell block breaks when pasted into zsh. Move it into the prose\n%s:%d: %s", path, n, path, n, line))
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("%s: %v", path, err)
 	}
 	return problems
 }
@@ -410,6 +435,7 @@ func TestDocShellBlockCommentsAreRefused(t *testing.T) {
 		{"a # that isn't a comment", page("sh", `echo "${#list[@]}" https://example.com/#anchor`), false},
 		{"a comment in a block that isn't shell", page("hcl", `prefix = "jdoe" # yours`), false},
 		{"a shell block shown inside another block", "Text.\n\n````md\n```sh\nls  # nested\n```\n````\n", false},
+		{"a heading after a shell block ends", page("sh", "ls") + "\n# Next\n", false},
 	} {
 		root := writeTree(t, map[string]string{"page.md": c.page})
 		if got := len(docCommentProblems(t, root, []string{"page.md"})) > 0; got != c.refused {

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -53,7 +52,7 @@ import (
 
 // releasedInputs reports whether a body read in this state may answer blank
 // for what the create sent, because a delete has released it.
-func (k stateKind[T]) releasedInputs(body T) bool {
+func releasedInputs[T any](k stateKind[T], body T) bool {
 	state, ok := k.state(body)
 	return ok && slices.Contains(k.released, state)
 }
@@ -85,14 +84,6 @@ func recordReleased(ctx context.Context, private privateWriter, held bool) diag.
 func wasReleased(ctx context.Context, private privateState) bool {
 	held, _ := releasedKey.get(ctx, private)
 	return held
-}
-
-// vpcTeardownMemo records the VPC a released owner stopped reporting in this
-// provider run. A data source whose id comes from the owner's vpc, or that
-// depends_on the owner, reads after the owner records the held id.
-type vpcTeardownMemo struct {
-	mu  sync.Mutex
-	ids map[string]struct{}
 }
 
 func vpcTeardownKey(target clusterTarget, id string) string {
@@ -128,7 +119,7 @@ func (m *vpcTeardownMemo) held(target clusterTarget, id string) bool {
 // owner's missing VPC remains drift and a missing id remains a data error.
 func holdVPCThroughTeardown(meta *Meta, target clusterTarget, released bool, read, prior types.String) types.String {
 	value, held := heldThroughTeardown(released, read.IsNull(), read, prior)
-	meta.vpcTeardown.record(target, prior.ValueString(), held)
+	vpcTeardownOf(meta).record(target, prior.ValueString(), held)
 	return value
 }
 
@@ -168,7 +159,7 @@ func warnHeldVPCWrite(ctx context.Context, meta *Meta, req resource.ModifyPlanRe
 				continue
 			}
 		}
-		if !meta.vpcTeardown.held(at, id) {
+		if !vpcTeardownOf(meta).held(at, id) {
 			continue
 		}
 		resp.Diagnostics.AddAttributeWarning(path.Root(attribute),
@@ -227,3 +218,6 @@ func addMissingVPCError(diags *diag.Diagnostics, what apiCall, target clusterTar
 			id, at.project, at.region, attribute)))
 	return true
 }
+
+// vpcTeardownOf is each VPC an owner stopped reporting during teardown.
+func vpcTeardownOf(m *Meta) *vpcTeardownMemo { return &m.caches.vpcTeardown }

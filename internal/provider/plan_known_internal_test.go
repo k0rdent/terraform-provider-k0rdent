@@ -572,42 +572,48 @@ func TestEveryComputedAttributeIsPlanned(t *testing.T) {
 			continue
 		}
 		kind := strings.TrimPrefix(s.name, ResourcePrefix())
-		var walk func(m reflect.Value, prefix string)
-		walk = func(m reflect.Value, prefix string) {
-			if !m.IsValid() || m.Kind() != reflect.Map {
-				return
-			}
-			for _, k := range m.MapKeys() {
-				v := concrete(m.MapIndex(k))
-				if !v.IsValid() {
-					continue
-				}
-				name := prefix + k.String()
-				computed := boolField(v, "Computed")
-				if computed && len(listField(v, "PlanModifiers")) == 0 && !hasDefault(v) {
-					why, ok := computedDecisions[name]
-					switch {
-					case !ok:
-						t.Errorf("%s.%s: Computed, with no plan modifier and no entry in computedDecisions", s.name, name)
-					case name == "state" && !slices.Contains(settledStateKinds, kind):
-						t.Errorf("%s.state: %s, and the kind isn't in settledStateKinds", s.name, why)
-					}
-				}
-				// What a computed parent plans covers everything inside it.
-				if computed {
-					continue
-				}
-				for _, nested := range nestedMaps(v) {
-					walk(nested, name+".")
-				}
-			}
+		checkComputedPlanModifiers(t, s.name, kind, s.attributes, "")
+		checkComputedPlanModifiers(t, s.name, kind, s.blocks, "")
+	}
+}
+
+func checkComputedPlanModifiers(t *testing.T, resourceName, kind string, m reflect.Value, prefix string) {
+	t.Helper()
+	if !m.IsValid() || m.Kind() != reflect.Map {
+		return
+	}
+	for _, k := range m.MapKeys() {
+		v := concrete(m.MapIndex(k))
+		if !v.IsValid() {
+			continue
 		}
-		walk(s.attributes, "")
-		walk(s.blocks, "")
+		name := prefix + k.String()
+		computed := boolField(v, "Computed")
+		if computed && len(listField(v, "PlanModifiers")) == 0 && !hasDefault(v) {
+			checkComputedDecision(t, resourceName, kind, name)
+		}
+		// What a computed parent plans covers everything inside it.
+		if computed {
+			continue
+		}
+		for _, nested := range nestedMaps(v) {
+			checkComputedPlanModifiers(t, resourceName, kind, nested, name+".")
+		}
 	}
 }
 
 func hasDefault(v reflect.Value) bool {
 	f := v.FieldByName("Default")
 	return f.IsValid() && f.Kind() == reflect.Interface && !f.IsNil()
+}
+
+func checkComputedDecision(t *testing.T, resourceName, kind, name string) {
+	t.Helper()
+	why, ok := computedDecisions[name]
+	switch {
+	case !ok:
+		t.Errorf("%s.%s: Computed, with no plan modifier and no entry in computedDecisions", resourceName, name)
+	case name == "state" && !slices.Contains(settledStateKinds, kind):
+		t.Errorf("%s.state: %s, and the kind isn't in settledStateKinds", resourceName, why)
+	}
 }
