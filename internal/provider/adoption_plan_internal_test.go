@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -90,13 +91,21 @@ func TestProviderAdoptionMixedPlan(t *testing.T) {
 		t.Fatal("expected an object configuration")
 	}
 	run := &protocolRun{t: t, ps: server, typeName: ResourceName(clusterResourceSuffix), obj: obj, config: cfg}
-	held, private := importProtocolCluster(t, run, "test/test/c1")
-	plan := run.plan(held, private)
+	held, imported := importProtocolCluster(t, run, "test/test/c1")
+	plan := run.plan(held, imported)
 	if len(plan.replace) != 0 {
 		t.Fatalf("the import would replace the cluster: %v", plan.replace)
 	}
-	if _, errs := run.replanTainted(); !strings.Contains(strings.Join(errs, "\n"), "Adopt-only cannot create or replace a cluster") {
+	// Terraform plans a tainted row once, as a create, in a plan of its own.
+	run.ps, _ = adoptionPlanServer(t, true, api.handle)
+	tainted, errs := run.replanTainted()
+	if len(errs) != 0 {
 		t.Fatalf("tainted replacement: %v", errs)
+	}
+	// Its delete goes by the mark that the plan left, and sends nothing.
+	var private map[string][]byte
+	if err := json.Unmarshal(tainted.private, &private); err != nil || string(private[adoptOnlyPlanKey.name]) != `"test/test/c1"` {
+		t.Fatalf("the plan's private data is %s: %v", tainted.private, err)
 	}
 	null := &tfprotov6.DynamicValue{JSON: []byte("null")}
 	checkAdoptionChange(t, server, run.typeName, run.dynamic(held), null, "Adopt-only cannot delete")

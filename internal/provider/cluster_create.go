@@ -63,7 +63,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 
 func (r *clusterResource) createScoped(ctx context.Context, target clusterTarget, plan clusterModel, req resource.CreateRequest, resp *resource.CreateResponse) {
 	if plan.AdoptOnly.ValueBool() {
-		resp.Diagnostics.AddError("Adopt-only cannot create or replace a cluster", "Adoption requires an untainted state row or an import block.")
+		r.adopt(ctx, target, plan, req, resp)
 		return
 	}
 	key := clusterCreateKey(ctx, req.Config, plan, &resp.Diagnostics)

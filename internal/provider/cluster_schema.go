@@ -63,7 +63,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 		Attributes: map[string]schema.Attribute{
 			nameRegion:              regionAttribute(),
 			nameProject:             projectAttribute(),
-			"id":                    hardwareIDAttribute("Cluster"),
+			"id":                    clusterIDAttribute(),
 			"uid":                   uidAttribute(nameCluster),
 			tokenDigestAttribute:    tokenDigestSchema(nameCluster),
 			takeoverShrinkAttribute: takeoverShrinkSchema(),

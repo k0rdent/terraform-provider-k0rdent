@@ -104,6 +104,9 @@ func (u *clusterUpdate) preflight(ctx context.Context) bool {
 }
 
 func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	if refuseAdoptOnlyReplacement(ctx, req, resp) {
+		return // The row stays as it was, without what the plan has for it.
+	}
 	defer func() {
 		rememberClusterVersionIntent(ctx, req.Plan, req.Private, resp)
 	}()

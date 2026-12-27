@@ -163,25 +163,3 @@ func (fields unknownPoolFields) fill(ctx context.Context, resp *resource.ModifyP
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, p.AtName(nameEffectiveTaints), types.ListNull(nodeTaintObjectType()))...)
 	}
 }
-
-func (r *clusterResource) planAdoptOnly(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	r.checkAdoptOnly(ctx, resp.Plan, req.State, req.Config, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	planNoUsersWhenLeftOut(ctx, req, resp)
-	planAdoptedCluster(req, resp)
-	// Core presents a tainted replacement as a create. An import, in
-	// contrast, has a prior row by the time Core asks us to plan it.
-	if req.State.Raw.IsNull() || len(resp.RequiresReplace) != 0 {
-		resp.Diagnostics.AddError("Adopt-only cannot create or replace a cluster",
-			"Adoption requires an untainted state row or an import block. A replacement could delete the cluster first. Setting keep does not clear an existing taint.")
-		return
-	}
-	if createUnsettled(ctx, req.Private) && priorState(ctx, req.State) == stateDeleting {
-		planCreateTeardown(ctx, req, resp)
-	}
-	if priorState(ctx, req.State) == failedState {
-		resp.Diagnostics.AddWarning("Adopt-only keeps a failed cluster", "This plan sends no create request. Recording the existing cluster does not repair it.")
-	}
-}

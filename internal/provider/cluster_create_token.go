@@ -32,15 +32,15 @@ func matchesCreateToken(configured, actual string) bool {
 func adoptOnlySchemaAttribute() schema.BoolAttribute {
 	return schema.BoolAttribute{
 		Optional: true,
-		MarkdownDescription: "Keep an existing cluster unchanged during recovery. Requires a non-empty `create_token` and `on_create_timeout = \"keep\"`. " +
-			"Direct adopt-only creation always fails, even with an exact token match, because another row could still authorize deletion. " +
-			"If state has no row, verify the cluster and check for another owner first. " +
-			"Explicit import establishes the state row and records the platform UID and current state, including `creating` or `failed`. " +
-			"Use the `" + ResourceName(clusterDataSourceSuffix+"s") + "` lookup with import and resource `for_each`, as the recovery guide shows. " +
-			"This skips absent clusters. With an existing untainted row and matching ownership evidence, an adopt-only apply sends no platform writes and skips the wait. " +
-			"The plan keeps the observed values and warns about configured changes, including a different `cluster_type` version. " +
-			"Missing or different provenance is refused. A later destroy checks the recorded UID. " +
-			"After state loss, a copied token cannot prove the original UID.",
+		MarkdownDescription: "Record the cluster and change nothing. An apply with `adopt_only = true` sends no create, update or delete, and doesn't wait. " +
+			"It records the cluster under `id`, also one that is `creating` or `failed`, if `create_token` or `adopt_uid` shows that it's this configuration's. " +
+			"If there is no cluster, or nothing shows that, it saves a row whose `uid` is null. The next refresh drops that row, and its destroy sends nothing. " +
+			"So a teardown can run `terraform apply` with `adopt_only = true` and then `terraform destroy`, even if the state was lost. " +
+			"It needs no import and no lookup before it. A read that fails is still an error.\n\n" +
+			"With a row in state, the row's `uid` decides, and neither proof is needed. An apply over a tainted row clears the taint and keeps the cluster. " +
+			"With `create_before_destroy`, that takes `create_token` or `adopt_uid`. " +
+			"A change that needs another cluster, such as a different `id`, is refused. The plan warns about every setting that differs from the cluster, " +
+			"and the next apply without `adopt_only` sends those. The value has to be known at plan time.",
 	}
 }
 

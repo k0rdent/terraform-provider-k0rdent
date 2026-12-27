@@ -456,6 +456,7 @@ type Meta struct {
 	caches     familyCaches
 	plannedIDs plannedIDs
 	takeovers  *takeovers
+	adoptions  adoptions
 
 	plannedShrinks plannedShrinks
 

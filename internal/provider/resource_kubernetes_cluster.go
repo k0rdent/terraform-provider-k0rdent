@@ -35,18 +35,20 @@ func (r *clusterResource) MoveState(context.Context) []resource.StateMover {
 }
 
 func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if planOverEmptyRow(ctx, req, resp) {
+		return
+	}
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	ctx = withClusterPlanRead(ctx)
 	ctx = withPoolCatalogPlanRead(ctx)
+	if r.planAdoptOnly(ctx, req, resp) {
+		return
+	}
 	defer guardPlan(ctx, r, clusterTenantState, req, resp)
 	defer r.planConfiguredPoolMetadata(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	planOneAddress(ctx, req, resp, r.meta, projectScoped(clusterResourceSuffix))
 	notePendingVPCOwner(ctx, r.meta, req, resp)
-	if !resp.Plan.Raw.IsNull() && isAdoptOnly(ctx, req.Config) {
-		r.planAdoptOnly(ctx, req, resp)
-		return
-	}
 	planUnconfiguredClusterMetadata(ctx, req, resp)
 	planClusterCreateDefaults(ctx, req, resp)
 	planTaintsRemovedWithNodePool(ctx, req, resp)
@@ -136,10 +138,17 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	defer cancel()
+	if emptyRow(ctx, state, req.Private) {
+		return
+	}
 	// Terraform discards prior private data when it plans a tainted replacement.
 	// The prior attributes still describe the instance being deleted.
 	h := heldCluster{r.meta.Client, target, state.ID.ValueString(), cmp.Or(heldUID(ctx, req.Private), state.UID.ValueString())}
-	if r.names().stops(ctx, req, &resp.Diagnostics) {
+	if planned, adopts := adoptOnlyPlanKey.get(ctx, req.Private); adopts {
+		r.letGo(ctx, h, planned, req, resp)
+		return
+	}
+	if r.names().stops(ctx, req, &resp.Diagnostics) || r.refuseUnprovenDelete(h, resp) || r.refuseStrandedDelete(ctx, h, req, resp) {
 		return
 	}
 	if shrink, planned := plannedShrinkKey.get(ctx, req.Private); planned {

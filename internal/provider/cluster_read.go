@@ -24,6 +24,10 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
+	if emptyRow(ctx, prior, req.Private) {
+		resp.State.RemoveResource(ctx)
+		return
+	}
 	h := heldCluster{r.meta.Client, target, prior.ID.ValueString(), cmp.Or(heldUID(ctx, req.Private), prior.UID.ValueString())}
 	importing := explicitImport(ctx, req.Private)
 	if h.uid == "" && !importing {
