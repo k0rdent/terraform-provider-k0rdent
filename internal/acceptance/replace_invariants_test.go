@@ -536,6 +536,10 @@ func shortKind(typ string) string {
 // some changes to do, and the list here is both.
 func TestReplacementRulesNameEveryDocumentedAttribute(t *testing.T) {
 	t.Parallel()
+	if os.Getenv("TF_ACC") != "" {
+		t.Log("docs-check verifies the replacement rules")
+		return
+	}
 	paragraph := regexp.MustCompile(`\*\*What replaces it\.\*\*( Changing (.*?) cannot be done in place[^.]*\.)?( Some changes to (.*?) replace )?`)
 	quoted := regexp.MustCompile("`([a-z_]+)`")
 	for _, k := range invKinds() {

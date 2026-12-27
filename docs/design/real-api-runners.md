@@ -1,12 +1,12 @@
 # Real API runners
 
-This doc covers `internal/realapi` and its command `internal/tools/realapi`: the real-API check, hardware mode, `make live` and `make live-storage`, and the record CI holds every pull request to. It keeps only the platform behavior and design reasons a contributor changing these runs would otherwise get wrong. TESTING.md says which make target runs which subcommand and what each reads.
+The `internal/realapi` package and `internal/tools/realapi` command run the real-API check, hardware mode, `make live` and `make live-storage`. The real-API record job verifies the recorded run when CI selects it. TESTING.md describes the make targets and their inputs.
 
 ## The record
 
 The record holds two hashes, because it vouches for two things.
 
-- The fake hash covers what decides whether the fake answers like the real API: the fake, the API client and its spec, fakedrift, the accepted differences, the lifecycle and this check. Every pull request is held to it, with the API version, so a provider-only change needs no new run.
+- The fake hash covers the fake, the API client and its spec, fakedrift, the accepted differences, the lifecycle and the record check. The real-API record job checks that hash and the API version. A provider-only change can use the existing record.
 - The code hash adds the provider, `make live` and the walkthroughs. Only a release is held to it, so each release has run end to end without every merge asking for a run.
 
 `ci/real-api/paths` is read from the tree being hashed, so a release branch's tag is hashed by that branch's own lists. `readPathLists` rejects an entry that isn't exactly one path matching a file, because a typo or trailing comment would otherwise shrink what a hash covers, silently.

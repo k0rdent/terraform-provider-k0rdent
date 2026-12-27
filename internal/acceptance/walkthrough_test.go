@@ -29,7 +29,6 @@ func TestAccWalkthrough_ApplyAndDestroy(t *testing.T) { //nolint:paralleltest //
 	if err != nil {
 		t.Fatal(err)
 	}
-	step(t, "page", func(t *testing.T) { checkWalkthroughPage(t, root) })
 	work := t.TempDir()
 	env, answers := walkthroughShell(t, root, work)
 	look := copyWalkthrough(t, root, "look", work, env)
@@ -143,29 +142,6 @@ func matching(rules []string, match func(string, string) bool, s string) int {
 		}
 	}
 	return n
-}
-
-// checkWalkthroughPage holds the page and the directories to each other.
-func checkWalkthroughPage(t *testing.T, root string) {
-	page, err := os.ReadFile("../../docs/walkthrough-hardware.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, d := range []string{"look", "cluster", "cluster-own-project", "nodes", "network", "full", "setup.sh", "walkthrough.sh"} {
-		if !strings.Contains(string(page), "examples/walkthrough/"+d) {
-			t.Errorf("the page never names examples/walkthrough/%s", d)
-		}
-		if _, err := os.Stat(filepath.Join(root, d, "main.tf")); err != nil && !strings.HasSuffix(d, ".sh") {
-			t.Errorf("examples/walkthrough/%s/main.tf is missing", d)
-		}
-	}
-	// terraform.tfvars ships empty, so nobody applies someone else's ids, and the plan refuses until it's filled in.
-	shipsValue := regexp.MustCompile(`(?m)^(prefix|region|project|organization|cluster_type|allowed_cidrs?|webhook_url) += +\[? *"[^"]`)
-	for _, d := range []string{"cluster", "cluster-own-project", "nodes", "network", "full"} {
-		if body, err := os.ReadFile(filepath.Join(root, d, "terraform.tfvars")); err != nil || shipsValue.Match(body) { //nolint:gosec // the tree's own example
-			t.Errorf("examples/walkthrough/%s/terraform.tfvars ships a value, or can't be read: %v", d, err)
-		}
-	}
 }
 
 // walkthroughShell builds this tree where docs/build-from-source.md puts the

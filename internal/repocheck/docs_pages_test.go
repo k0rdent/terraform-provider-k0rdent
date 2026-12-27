@@ -16,6 +16,10 @@ import (
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 	"github.com/zclconf/go-cty/cty/function/stdlib"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
 
 // Checks that hold a serviceability page to the files it describes. A page
@@ -512,6 +516,109 @@ func TestDemoGuideDocumentsDisposableDirectory(t *testing.T) {
 	for _, name := range []string{".terraform", ".terraform.lock.hcl", "terraform.tfstate", "terraform.tfstate.backup"} {
 		if !strings.Contains(page, "`"+name+"`") {
 			t.Errorf("the cleanup list doesn't name %s", name)
+		}
+	}
+}
+
+func TestTheAdoptOnlyGuideUsesTheTestedModule(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	doc, err := os.ReadFile(filepath.Join(root, "templates", "guides", "import.md.tmpl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := testutil.AdoptOnlyConfig(provider.ResourceName("kubernetes_cluster"),
+		"/v1/regions/us-texas-1/compute/cluster-types/gpu-training", "gpu-workers")
+	if !strings.Contains(string(doc), strings.TrimSpace(config)) {
+		t.Fatal("the guide's adopt-only HCL differs from the module the acceptance tests execute")
+	}
+	for page, promises := range map[string][]string{
+		"guides/import.md": {
+			"A create kept after a timeout or unconfirmed read can fail later.",
+			"The next plan proposes an in-place update.",
+			"The following plan calls for replacement.",
+			"A readback that answers another UID or none warns the same way",
+		},
+		"resources/kubernetes_cluster.md": {
+			"operation completion time", "missing execution ID or completion time",
+			"Terraform's own `-replace` and taint-driven replacement are outside that guard",
+			"A create kept after a timeout or unconfirmed read can fail later.",
+			"The next plan proposes an in-place update.",
+			"A subsequent plan calls for replacement.",
+			"a read that answers another UID or none, which is never recorded as a failure",
+		},
+	} {
+		raw, err := os.ReadFile(filepath.Join(root, "docs", filepath.FromSlash(page)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.Join(strings.Fields(string(raw)), " ")
+		for _, promise := range promises {
+			if !strings.Contains(text, promise) {
+				t.Errorf("%s doesn't say %q", page, promise)
+			}
+		}
+	}
+}
+
+func TestAPIWalkthroughPaths(t *testing.T) {
+	t.Parallel()
+	page, err := os.ReadFile(filepath.Join(repoRoot(t), "docs", "walkthrough-api.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths, err := walkthrough.APIPaths(string(page), "http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range paths {
+		if !strings.Contains(p, "=http://127.0.0.1:1\n") || !strings.Contains(p, `"$FAKE_CLIENT_SECRET"`) || strings.Contains(p, "read -rs") ||
+			strings.Contains(p, "<") || strings.Contains(p, "sleep 30") {
+			t.Errorf("a path still has what a reader fills in, or the page's wait:\n%s", p)
+		}
+	}
+	if !strings.Contains(paths["cancel"], "cancelling") || strings.Contains(paths["lifecycle"], "cancelling") {
+		t.Error("only the cancel path cancels")
+	}
+	for refusal, edit := range map[string]func(string) string{
+		"9 of them": func(s string) string { return s },
+		"8 of them": func(s string) string { return strings.Replace(s, "```sh\n", "```text\n", 1) },
+		"step 1 no longer says \"export": func(s string) string {
+			name := provider.EnvVar("ENDPOINT")
+			return strings.Replace(s, "export "+name+"=https://<the gateway's host>", "unset "+name, 1)
+		},
+		"no longer says": func(s string) string { return strings.Replace(s, "<region id>", "<a region>", 1) },
+		"no longer reads the": func(s string) string {
+			return strings.Replace(s, "read -rs "+provider.EnvVar("CLIENT_SECRET"), "read -r "+provider.EnvVar("CLIENT_SECRET"), 1)
+		},
+	} {
+		_, err := walkthrough.APIPaths(edit(string(page)), "u")
+		if (refusal == "9 of them") != (err == nil) || (err != nil && !strings.Contains(err.Error(), refusal)) {
+			t.Errorf("%s: %v", refusal, err)
+		}
+	}
+}
+
+func TestWalkthroughPageMatchesExamples(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	page, err := os.ReadFile(filepath.Join(root, "docs", "walkthrough-hardware.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"look", "cluster", "cluster-own-project", "nodes", "network", "full", "setup.sh", "walkthrough.sh"} {
+		if !strings.Contains(string(page), "examples/walkthrough/"+d) {
+			t.Errorf("the page never names examples/walkthrough/%s", d)
+		}
+		if _, err := os.Stat(filepath.Join(root, "examples", "walkthrough", d, "main.tf")); err != nil && !strings.HasSuffix(d, ".sh") {
+			t.Errorf("examples/walkthrough/%s/main.tf is missing", d)
+		}
+	}
+	// terraform.tfvars ships empty, so nobody applies someone else's ids, and the plan refuses until it's filled in.
+	shipsValue := regexp.MustCompile(`(?m)^(prefix|region|project|organization|cluster_type|allowed_cidrs?|webhook_url) += +\[? *"[^"]`)
+	for _, d := range []string{"cluster", "cluster-own-project", "nodes", "network", "full"} {
+		if body, err := os.ReadFile(filepath.Join(root, "examples", "walkthrough", d, "terraform.tfvars")); err != nil || shipsValue.Match(body) { //nolint:gosec // the tree's own example
+			t.Errorf("examples/walkthrough/%s/terraform.tfvars ships a value, or can't be read: %v", d, err)
 		}
 	}
 }

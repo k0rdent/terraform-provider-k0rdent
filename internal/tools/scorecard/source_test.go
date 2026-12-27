@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -15,8 +16,12 @@ func TestCIAggregateRejectsCommentOnlyFailureScript(t *testing.T) {
     steps:
       - env:
           JOB_RESULTS: ${{ toJSON(needs) }}
+          EXPECTED: ${{ needs.changes.outputs.jobs }}
         run: |
-          # .value.result != "success"
+          # .value.result as $result
+          # $expected[$job] as $required
+          # $required and $result != "success"
+          # if [[ -n "$not_ok" ]]
           # exit 1
 `
 	var ci workflow
@@ -26,6 +31,25 @@ func TestCIAggregateRejectsCommentOnlyFailureScript(t *testing.T) {
 	want := []string{"CI does not always fail when a required job fails or is skipped"}
 	if got := ci.aggregateFailures(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("comment-only aggregate returned %v, want %v", got, want)
+	}
+}
+
+func TestScorecardRecognizesTheCheckedInCISelection(t *testing.T) {
+	var ci workflow
+	if err := readYAML(os.DirFS("../../.."), ciPath, &ci); err != nil {
+		t.Fatal(err)
+	}
+	if failures := ci.aggregateFailures(); len(failures) > 0 {
+		t.Error(failures)
+	}
+	if !ci.hasCommand("test", "make test-unit") || !ci.hasLintAction() {
+		t.Error("the selected unit and lint jobs must run their required checks")
+	}
+	job := ci.Jobs["test"]
+	job.If = strings.Replace(job.If, "['test']", "['docs']", 1)
+	ci.Jobs["test"] = job
+	if ci.hasCommand("test", "make test-unit") {
+		t.Error("the unit gate accepted a different job's selection condition")
 	}
 }
 
