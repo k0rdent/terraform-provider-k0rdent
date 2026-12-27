@@ -38,7 +38,7 @@ This covers the platform behavior the fake API in `internal/tools/fakeapi` copie
 - A cluster's or group's workflow creates its VPC. There's no create or delete call for one, so only the harness can drop one while its owner remains (`dropVPCHarness`), as an interrupted platform teardown can.
 - An object made again under a deleted one's id gets a new `uid` (`newUID`).
 - An unknown request field is a 400, since the contract's bodies set `additionalProperties: false`.
-- The seeded `demo` project starts with the VPC, networks and subnet an earlier cluster's workflow leaves on a landscape with hardware. Their owning cluster is absent on purpose, so nothing resolves their `clusterId` (`seedLeftoverCluster`).
+- The seeded `demo` project starts with the VPC, networks and subnet an earlier cluster's workflow leaves on a deployment with hardware. Their owning cluster is absent on purpose, so nothing resolves their `clusterId` (`seedLeftoverCluster`).
 
 ## Cluster types
 

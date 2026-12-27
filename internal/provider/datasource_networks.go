@@ -203,10 +203,8 @@ func (d *subnetsDataSource) Metadata(_ context.Context, _ datasource.MetadataReq
 
 func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every subnet inside one network, including the ones a cluster " +
-			"created.\n\n" +
-			"This is how a configuration learns the CIDR a cluster was given, which is the value " +
-			"a firewall rule or a peering has to be written against.",
+		MarkdownDescription: "Every subnet inside one network, including the ones a cluster created.\n\nRead this data source " +
+			"for the CIDR the platform gave a cluster. Use that CIDR in a firewall rule or peering.",
 		Attributes: map[string]schema.Attribute{
 			nameRegion:  dataSourceRegionAttribute(),
 			nameProject: dataSourceProjectAttribute(),

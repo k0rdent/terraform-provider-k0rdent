@@ -37,13 +37,13 @@ data "k0rdent_projects" "ml" {
 ### Optional
 
 - `display_name_regex` (String) Return only the projects whose `display_name` matches this regular expression, in the RE2 syntax Terraform's own `regex` function takes. The match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One with no `display_name` never matches. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Must be a regular expression in RE2 syntax.
-- `organization_id` (String) Only return projects in this organization. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `organization_id` (String) Only return projects in this organization. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `status` (String) Return only the projects whose `status` is this value. Sent to the platform as the list operation's own filter, and checked again on what comes back. **Constraints:** Value must be one of: ["active" "suspended" "disabled" "deleting"].
 
 ### Read-Only
 
 - `ids` (List of String) Just the slugs, for `for_each` and `contains`. Same order as `projects`: sorted by `id`, then `organization_id`.
-- `projects` (Attributes List) The projects. Sorted by `id`, then `organization_id`. That order is stable across reads but not across insertions, so a new project can shift every index after it: address them with `for_each` rather than `projects[0]`. (see [below for nested schema](#nestedatt--projects))
+- `projects` (Attributes List) The projects. Sorted by `id`, then `organization_id`. The order is stable across reads. Inserting a project shifts the indexes after it. Use `for_each` for stable keys. An index such as `projects[0]` can refer to a different entry later. (see [below for nested schema](#nestedatt--projects))
 
 <a id="nestedatt--projects"></a>
 ### Nested Schema for `projects`

@@ -59,6 +59,7 @@ func create504(t *testing.T, id tftypes.Value, echo bool) resource.CreateRespons
 		}
 		got := peeringBody("active")
 		got["id"] = r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		got["uid"] = "00000000-0000-4000-8000-000000000001"
 		if echo {
 			got["tags"] = sent
 		}

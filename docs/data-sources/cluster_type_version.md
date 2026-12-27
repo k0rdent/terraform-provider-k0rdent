@@ -4,14 +4,14 @@ page_title: "k0rdent_cluster_type_version Data Source - k0rdent"
 subcategory: ""
 description: |-
   One version of a ClusterType, as it was at that version.
-  The difference from k0rdent_cluster_type is that this reads a named version rather than the latest, and its self_link is version-scoped. A cluster created against that link stays on this version when a newer one is published; one created against the head link does not.
+  The difference from k0rdent_cluster_type is that this reads a named version rather than the latest, and its self_link is version-scoped. A cluster created against that link stays on this version when a newer one is published. The head link can resolve to a later version.
 ---
 
 # k0rdent_cluster_type_version (Data Source)
 
 One version of a ClusterType, as it was at that version.
 
-The difference from `k0rdent_cluster_type` is that this reads a named version rather than the latest, and its `self_link` is version-scoped. A cluster created against that link stays on this version when a newer one is published; one created against the head link does not.
+The difference from `k0rdent_cluster_type` is that this reads a named version rather than the latest, and its `self_link` is version-scoped. A cluster created against that link stays on this version when a newer one is published. The head link can resolve to a later version.
 
 ## Example Usage
 
@@ -42,12 +42,12 @@ output "pool_ids" {
 
 ### Required
 
-- `cluster_type` (String) The ClusterType's id, its slug in the region's catalog. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `cluster_type` (String) The ClusterType's id, its slug in the region's catalog. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `version_id` (String) UUID of the version to read, from `k0rdent_cluster_type_versions`. **Constraints:** Must be a ClusterType version id, which is a UUID.
 
 ### Optional
 
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 

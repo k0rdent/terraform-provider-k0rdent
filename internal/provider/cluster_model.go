@@ -97,8 +97,6 @@ func (m clusterModel) scoped() scopedFields {
 	}
 }
 
-const failedState = string(k0rdent.ClusterStateFailed)
-
 func (f failedRead) waits() bool {
 	return f.Reason != string(k0rdent.StateReasonCANCELLED)
 }

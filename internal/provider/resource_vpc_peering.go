@@ -76,28 +76,23 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 	replaceString := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 
 	resp.Schema = scopedCreateDeleteSchema(ctx, stateHistories[vpcPeeringResourceSuffix].version(),
-		"One side of a peering between two VPCs in the same region.\n\n"+
-			"**Creating this does not connect anything on its own.** The project that owns "+
-			"`remote_vpc` has to declare its own mirrored peering pointing back, and until it "+
-			"does the peering is half-open. That is a normal state, not an error, and this side's "+
-			"`state` can't show it. The mirror is listed under `remote_vpc`, so after a create the "+
-			"provider lists that VPC's peerings: when it finds an `active` one pointing back it says "+
-			"nothing, and otherwise it warns, saying what it found. It reads only a `remote_vpc` in "+
-			"this peering's own region and project. For one anywhere else, or one whose read is "+
-			"refused, the warning says so and the far side has to be confirmed out of band.\n\n"+
-			"**A peering outlives the VPC it points at.** If the remote VPC's owning cluster is "+
-			"deleted, this object survives, still `active`, naming a VPC that is gone, carrying "+
-			"no traffic. The platform will not remove it on the strength of another project's "+
-			"delete. Destroying it, or destroying the owner of the local VPC, is what clears it.\n\n"+
-			"If a destroy stops after the cluster or instance group that owns `vpc` or `remote_vpc` "+
-			"has taken that VPC with it, a later plan that reads the owner as deleting, or failed "+
-			"after a teardown, warns on each peering it would create against that VPC. If the VPC is "+
-			"still gone when the apply runs, the apply fails with an error naming the VPC. Running "+
-			"`terraform destroy` finishes the teardown.\n\n"+
-			"Requires `region` and `project` on the provider.",
-		"Peering name, unique within the project. Omit it and the "+
-			"provider generates one, `tf-` and 16 hex digits, so that a create whose answer "+
-			"is lost can be read back rather than sent twice.",
+		"One side of a peering between two VPCs in the same region.\n\n**Creating this does not connect "+
+			"anything on its own.** The project that owns `remote_vpc` has to declare its own mirrored "+
+			"peering pointing back, and until it does the peering is half-open. That is a normal state, not "+
+			"an error, and this side's `state` can't show it. After create, the provider lists the peerings "+
+			"on `remote_vpc`. It warns if it can't find an `active` peering pointing back. It reads only a "+
+			"`remote_vpc` in this peering's own region and project. For one anywhere else, or one whose "+
+			"read is refused, the warning says so and the far side has to be confirmed out of band.\n\n**A "+
+			"peering outlives the VPC it points at.** If the remote VPC's owning cluster is deleted, this "+
+			"object survives, still `active`, naming a VPC that is gone, carrying no traffic. The platform "+
+			"will not remove it on the strength of another project's delete. Destroying it, or destroying "+
+			"the owner of the local VPC, is what clears it.\n\nA cluster or instance group can take `vpc` or "+
+			"`remote_vpc` with it during destroy. If the plan sees the owner deleting or failed after "+
+			"teardown, it warns for each peering it would create on that VPC. If the VPC is still gone when "+
+			"the apply runs, the apply fails with an error naming the VPC. Running `terraform destroy` "+
+			"finishes the teardown.\n\nRequires `region` and `project` on the provider.",
+		"Peering name, unique within the project. Omit it to generate an ID from `tf-` and 16 hex "+
+			"digits. The provider can use that ID to look up a create whose reply was lost.",
 		map[string]schema.Attribute{
 			"vpc": schema.StringAttribute{
 				Required: true,
@@ -109,21 +104,18 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 			},
 			nameRemoteVPC: schema.StringAttribute{
 				Required: true,
-				MarkdownDescription: "The counterpart VPC: its id, for one in this peering's own " +
-					"region and project, or its `self_link`, for one anywhere else.\n\n" +
-					"Name a VPC in the same project by id, through the `vpc` attribute of the " +
-					"cluster or instance group that brought it. That stays known while the owner " +
+				MarkdownDescription: "The counterpart VPC: its id, for one in this peering's own region and project, or its " +
+					"`self_link`, for one anywhere else.\n\nName a VPC in the same project by id, through the `vpc` " +
+					"attribute of the cluster or instance group that brought it. That stays known while the owner " +
 					"changes, so renaming it replaces no peering. A `self_link` read from the `" +
-					ResourceName(vpcDataSourceSuffix) + "` data source does not: Terraform reads the " +
-					"data source during the apply when the owner has a change pending, and a value " +
-					"it doesn't know at plan replaces the peering. The provider sends an id as the " +
-					"URI the API takes, built from the contract's path for a VPC. Moving between an " +
-					"id, a `self_link`, and a path or absolute URL that name the same VPC replaces " +
-					"nothing: the plan is an in-place update, and the apply only reads the peering " +
-					"back.\n\n" +
-					"It must be an `active` VPC in the same region, and not the local one. It may " +
-					"be in a project you have no permission on, because declaring this side is " +
-					"not by itself enough to establish the peering.",
+					ResourceName(vpcDataSourceSuffix) +
+					"` data source does not: If the VPC owner has a pending change, Terraform reads the data source " +
+					"at apply. An unknown VPC ID at plan time forces replacement of the peering. The provider sends " +
+					"an id as the URI the API takes, built from the contract's path for a VPC. An ID, `self_link`, " +
+					"path or absolute URL can identify the same VPC. Switching between them plans an update in " +
+					"place. Apply only reads the peering back.\n\nIt must be an `active` VPC in the same region, and " +
+					"not the local one. It may be in a project you have no permission on, because declaring this " +
+					"side is not by itself enough to establish the peering.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(remoteVPCRequiresReplace,
 					"Replaces the peering unless the new value names the same VPC.",
 					"Replaces the peering unless the new value names the same VPC.")},
@@ -146,9 +138,9 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 				PlanModifiers:       []planmodifier.Map{replaceTagsIfTheyChange(r.defaults)},
 				Validators:          []validator.Map{reservedTags},
 			},
-			tagsAllAttribute: tagsAllSchemaAttribute(" The API sets a peering's tags only at creation, " +
-				"so a change to the provider's `" + defaultTagsAttribute + "` reaches a new peering and leaves " +
-				"one that exists as it is, with a warning in the plan."),
+			tagsAllAttribute: tagsAllSchemaAttribute(" The API sets VPC peering tags only at creation. A change to `" +
+				defaultTagsAttribute +
+				"` reaches new peerings. The plan warns that existing peerings keep their tags."),
 
 			"local_vpc": schema.StringAttribute{
 				Computed: true,
@@ -216,7 +208,7 @@ func (r *vpcPeeringResource) Create(ctx context.Context, req resource.CreateRequ
 		Tags:        key.tagged(md.Tags),
 	}
 	create := convergingCreate{
-		key: key, kind: vpcPeeringKind, what: "create the VPC peering",
+		key: key, kind: vpcPeeringKind, what: "create the VPC peering", claims: r.meta.claims,
 		resourceName: ResourceName(vpcPeeringResourceSuffix),
 		importID:     nestedScopedImportID(target, vpc),
 		send: func(ctx context.Context) createAnswer {

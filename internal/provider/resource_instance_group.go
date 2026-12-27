@@ -102,7 +102,12 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 		Version: stateHistories[instanceGroupResourceSuffix].version(),
 		MarkdownDescription: "A group of bare hosts provisioned from a ClusterType's node pools, without a " +
 			"Kubernetes control plane.\n\nRequires `region` and `project`, on the provider " +
-			"block or on this resource.",
+			"block or on this resource.\n\n" +
+			"An interrupted replacement may finish creating the group after Terraform exits. " +
+			"If the next plan proposes create for the same ID, it warns when the group already exists. " +
+			"Check that the existing group belongs to this configuration, then run the import command " +
+			"from the warning before applying again. If another configuration manages the group, " +
+			"choose a different ID.",
 		Blocks: map[string]schema.Block{
 			nameTimeouts: hardwareTimeouts(ctx),
 		},
@@ -117,8 +122,8 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 					"to provision. The `/versions/{id}` segment is optional. " +
 					"See `cluster_type_resolved`, and the note on the `kubernetes_cluster` " +
 					"resource's equivalent attribute." +
-					knownGap("A tenant can't read the hardware or the image behind a ClusterType's machine types, "+
-						"so choosing a ClusterType for its hardware means writing one an operator named."),
+					knownGap("Tenants can't inspect the hardware or image behind a ClusterType's machine types. "+
+						"To choose particular hardware, use a ClusterType named by an operator."),
 				PlanModifiers: []planmodifier.String{clusterTypeRefReplacement()},
 				Validators:    []validator.String{clusterTypeRefForm},
 			},
@@ -140,26 +145,23 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			nameNodePool: schema.MapNestedAttribute{
 				Optional: true,
 				Computed: true,
-				MarkdownDescription: "Host counts per pool, keyed by the ClusterType node pool's id.\n\n" +
-					"As on a cluster, this is a **sparse override set**, not the full pool list. The " +
-					"platform creates every pool on the bound ClusterType version, using each pool's " +
-					"default size where this map does not name it. Only the pools named here are in " +
-					"state and drift-checked. The `" + ResourceName(instanceGroupDataSourceSuffix) +
-					"` data source's `node_pools` lists them all.\n\n" +
-					"Growing a pool scales in place. **Shrinking a pool replaces the whole group**, " +
-					"because the API implements scale up only and rejects everything else on this field " +
-					"with `409 CONFLICT_IMMUTABLE`. Adding a pool to this map compares it with the size " +
-					"the platform reports for it: the same size sends nothing, a larger one scales, and a " +
-					"smaller one replaces the group. A pool the group doesn't have fails the plan. " +
-					"Removing a pool from this map stops managing it and leaves it on the group. An " +
-					"import reads every pool, so a configuration that names fewer plans an update that " +
-					"drops the rest from state.\n\n" +
-					"A scale waits, within the `update` timeout, while another operation on the group " +
-					"finishes or its quota accounting settles. A pool whose desired size disagrees with " +
-					"the hosts it holds cannot be scaled until that is corrected, and a plan that grows " +
-					"one warns before the apply fails." +
-					knownGap("A pool's machine type is readable only as a name, not as hardware, "+
-						"so choosing a pool for its hardware means writing its id as a literal."),
+				MarkdownDescription: "Host counts per pool, keyed by the ClusterType node pool's id.\n\nAs on a cluster, this is a " +
+					"**sparse override set**, not the full pool list. The platform creates every pool on the bound " +
+					"ClusterType version, using each pool's default size where this map does not name it. Only the " +
+					"pools named here are in state and drift-checked. The `" +
+					ResourceName(instanceGroupDataSourceSuffix) +
+					"` data source's `node_pools` lists them all.\n\nGrowing a pool scales in place. **Shrinking a " +
+					"pool replaces the whole group**, because the API implements scale up only and rejects " +
+					"everything else on this field with `409 CONFLICT_IMMUTABLE`. The plan compares a newly listed " +
+					"pool with its size on the platform. An unchanged size sends nothing. A larger size scales the " +
+					"pool, and a smaller size replaces the group. A pool the group doesn't have fails the plan. " +
+					"Removing a pool from this map stops managing it and leaves it on the group. An import reads " +
+					"every pool, so a configuration that names fewer plans an update that drops the rest from " +
+					"state.\n\nA scale waits, within the `update` timeout, while another operation on the group " +
+					"finishes or its quota accounting settles. The platform can't scale a pool when its desired " +
+					"size differs from the hosts it holds. A plan that grows the pool warns before the apply fails." +
+					knownGap("The platform exposes the machine type by name only. "+
+						"To choose a pool for its hardware, write the pool ID as a literal."),
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"size": schema.Int64Attribute{
@@ -214,10 +216,11 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			},
 			"vpc": schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "Id of the VPC this instance group brought with it. Name the VPC through " +
-					"this rather than a data source: it stays known while the instance group changes, so " +
-					"a peering or a security-group binding that names it is not replaced. A peering takes it " +
-					"as `vpc`, and a peering in this project that points at it takes it as `remote_vpc`.",
+				MarkdownDescription: "Id of the VPC this instance group brought with it. Name the VPC through this attribute. " +
+					"A data source can leave the ID unknown at plan time. This attribute stays known during an update, " +
+					"so dependent peerings and security group bindings avoid replacement. A peering takes it as " +
+					"`vpc`, and a peering in this project that " +
+					"points at it takes it as `remote_vpc`.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 		},
@@ -621,7 +624,7 @@ func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarge
 		pools = append(pools, entry)
 	}
 	body.NodePools = &pools
-	return true, r.scaleOnce(ctx, target, id, body)
+	return true, r.scaleOnce(ctx, target, id, state.UID.ValueString(), body)
 }
 
 type instanceGroupPoolSize struct {
@@ -645,7 +648,7 @@ func checkedGroupPoolSizes(counts map[string]int64, diags *diag.Diagnostics) []i
 }
 
 // A lifecycle 409 is waited out. A 503 is tolerated only for the provisional window, since some never clear.
-func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTarget, id string, body k0rdent.InstanceGroupScaleRequest) diag.Diagnostics {
+func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTarget, id, uid string, body k0rdent.InstanceGroupScaleRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	var scaled *k0rdent.ScaleInstanceGroupResponse
@@ -666,27 +669,16 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 				return false, nil, answeredWithout(resp, instanceGroupKind)
 			}
 			switch {
+			case refusal.StatusCode == http.StatusUnprocessableEntity && r.confirmedGroupScale(ctx, target, id, uid, body):
+				return true, nil, nil
 			case refusal.StatusCode == http.StatusServiceUnavailable:
 				logScaleRetry(ctx, id, attempt, refusal)
 				return false, refusal, provisionalFailure{err: refusal}
 			case isLifecycleConflict(refusal):
-				group, _, _, readErr := r.reader(target, id)(ctx)
-				if readErr != nil {
-					return false, nil, readErr
-				}
-				state, reported := instanceGroupStates.stateOf(group)
-				if !reported {
-					return false, nil, refusal
-				}
-				switch k0rdent.InstanceGroupState(state) {
-				case k0rdent.InstanceGroupStateActive, k0rdent.InstanceGroupStateCreating,
-					k0rdent.InstanceGroupStateUpdating:
-				case k0rdent.InstanceGroupStateFailed, k0rdent.InstanceGroupStateDeleting,
-					k0rdent.InstanceGroupStateDeleted:
-					blocked = state
-					return false, nil, refusal
-				default:
-					return false, nil, unknownStateError(instanceGroupKind, state)
+				var err error
+				blocked, err = r.checkGroupScaleConflict(ctx, target, id, refusal)
+				if err != nil {
+					return false, nil, err
 				}
 			default:
 				return false, nil, refusal
@@ -699,6 +691,56 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 	}
 	addAdvisedError(&diags, "Could not scale the instance group", scaleAdvice(err, blocked), err)
 	return diags
+}
+
+func (r *instanceGroupResource) checkGroupScaleConflict(ctx context.Context, target clusterTarget, id string, refusal *k0rdent.APIError) (string, error) {
+	group, _, _, err := r.reader(target, id)(ctx)
+	if err != nil {
+		return "", err
+	}
+	state, reported := instanceGroupStates.stateOf(group)
+	if !reported {
+		return "", refusal
+	}
+	switch k0rdent.InstanceGroupState(state) {
+	case k0rdent.InstanceGroupStateActive, k0rdent.InstanceGroupStateCreating, k0rdent.InstanceGroupStateUpdating:
+		return "", nil
+	case k0rdent.InstanceGroupStateFailed, k0rdent.InstanceGroupStateDeleting, k0rdent.InstanceGroupStateDeleted:
+		return state, refusal
+	default:
+		return "", unknownStateError(instanceGroupKind, state)
+	}
+}
+
+func (r *instanceGroupResource) confirmedGroupScale(ctx context.Context, target clusterTarget, id, uid string, body k0rdent.InstanceGroupScaleRequest) bool {
+	requested := derefOrNil(body.NodePools)
+	if len(requested) == 0 {
+		return false
+	}
+	group, _, _, err := r.reader(target, id)(ctx)
+	if err != nil || group == nil || group.State == nil || group.NodePools == nil {
+		return false
+	}
+	switch *group.State {
+	case k0rdent.InstanceGroupStateActive, k0rdent.InstanceGroupStateUpdating:
+	default:
+		return false
+	}
+	if uid != "" && uidOf(group.Uid) != uid {
+		return false
+	}
+	pools := make(map[string]k0rdent.NodePool, len(*group.NodePools))
+	for _, pool := range *group.NodePools {
+		pools[pool.NodePool] = pool
+	}
+	for _, want := range requested {
+		pool, ok := pools[want.NodePool]
+		if !ok || pool.DesiredCount != want.Size || pool.ReadyCount == nil || pool.NotReadyCount == nil ||
+			int64(*pool.ReadyCount)+int64(*pool.NotReadyCount) != int64(want.Size) {
+			return false
+		}
+	}
+	return true
 }
 
 func logScaleRetry(ctx context.Context, id string, attempt int, refusal *k0rdent.APIError) {
@@ -994,6 +1036,7 @@ var instanceGroupStates = stateKind[k0rdent.InstanceGroup]{
 	detail: func(g k0rdent.InstanceGroup) string {
 		return stateDetail(g.StateMessage, reasonString(g.StateReason))
 	},
+	reason: func(g k0rdent.InstanceGroup) string { return reasonString(g.StateReason) },
 	settle: stateTable{
 		missing: stateRule{verdict: settled},
 		states: map[string]stateRule{

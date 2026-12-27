@@ -4,17 +4,17 @@ page_title: "k0rdent_network Data Source - k0rdent"
 subcategory: ""
 description: |-
   One network, by name, read rather than managed.
-  Unlike the resource, this reads a cluster-provisioned network as readily as a tenant one. Those carry a cluster_id, cannot be written through the tenant API at all, and are what a module has to find when it needs to place a workload beside a cluster's own subnet.
-  The fabric-specific values are flattened rather than nested by kind, because a reader is asking what this network resolved to rather than declaring which kind to build.
+  Unlike the resource, this reads a cluster-provisioned network as readily as a tenant one. These networks carry a cluster_id. The tenant API can't write them. Look them up to place a workload beside a cluster's own subnet.
+  The data source flattens fabric-specific values. It reports the resolved settings for an existing network.
 ---
 
 # k0rdent_network (Data Source)
 
 One network, by name, read rather than managed.
 
-Unlike the resource, this reads a cluster-provisioned network as readily as a tenant one. Those carry a `cluster_id`, cannot be written through the tenant API at all, and are what a module has to find when it needs to place a workload beside a cluster's own subnet.
+Unlike the resource, this reads a cluster-provisioned network as readily as a tenant one. These networks carry a `cluster_id`. The tenant API can't write them. Look them up to place a workload beside a cluster's own subnet.
 
-The fabric-specific values are flattened rather than nested by kind, because a reader is asking what this network resolved to rather than declaring which kind to build.
+The data source flattens fabric-specific values. It reports the resolved settings for an existing network.
 
 ## Example Usage
 
@@ -46,12 +46,12 @@ check "network_is_ours_to_manage" {
 
 ### Required
 
-- `id` (String) The network's name. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) The network's name. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 

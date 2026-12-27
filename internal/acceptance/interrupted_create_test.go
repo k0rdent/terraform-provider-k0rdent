@@ -187,7 +187,8 @@ func TestAccLifecycle_KilledCreateIsTakenBackByTheImportItsErrorGives(t *testing
 		t.Fatalf("the apply over the killed run's cluster passed:\n%s", out)
 	}
 	mustSay(t, "the apply", out, "already exists", "an apply stopped before it could save state",
-		"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
+		"terraform import <address> "+accRegion+"/"+accProject+"/"+name,
+		"only when `create_token` was set before the first apply")
 
 	importID := regexp.MustCompile(`terraform import <address> (\S+)`).FindStringSubmatch(
 		strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " "))

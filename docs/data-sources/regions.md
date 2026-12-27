@@ -4,14 +4,14 @@ page_title: "k0rdent_regions Data Source - k0rdent"
 subcategory: ""
 description: |-
   Every region the token can reach.
-  Region ids are operator-declared and there is no published list, so without this the only way to fill in the provider's region is to be told one.
+  Operators define region IDs. There's no published list. Use this data source to find an ID for the provider's region.
 ---
 
 # k0rdent_regions (Data Source)
 
 Every region the token can reach.
 
-Region ids are operator-declared and there is no published list, so without this the only way to fill in the provider's `region` is to be told one.
+Operators define region IDs. There's no published list. Use this data source to find an ID for the provider's `region`.
 
 ## Example Usage
 
@@ -38,7 +38,7 @@ output "region_ids" {
 - `project_region_ids` (List of String) The ids of the regions that host projects, sorted: the values a `k0rdent_project`'s `region` takes. The contract asks a client offering a choice of project region to offer these, not the `regional` ones.
 - `regions` (Attributes List) The regions. Sorted by `id`.
 
-That order holds when the platform returns the same regions in a different order, but not when a region is added: one sorting ahead of the rest shifts every index after it. Prefer `for_each` over `[0]`. (see [below for nested schema](#nestedatt--regions))
+The order stays the same when the platform reorders the response. Adding a region shifts the indexes of any regions that sort after it. Prefer `for_each` over `[0]`. (see [below for nested schema](#nestedatt--regions))
 
 <a id="nestedatt--regions"></a>
 ### Nested Schema for `regions`

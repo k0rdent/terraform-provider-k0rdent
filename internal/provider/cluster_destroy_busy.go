@@ -25,19 +25,18 @@ func onDestroyBusySchemaAttribute() schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:   true,
 		Validators: []validator.String{stringvalidator.OneOf(destroyCancels, destroyWaits)},
-		MarkdownDescription: "What a destroy does when the cluster is `creating` or `updating`, which the " +
-			"platform refuses to delete. `cancel`, the default when unset, cancels the running operation " +
-			"and then deletes the cluster. Whatever that operation was doing doesn't finish, and a cancelled " +
-			"upgrade leaves the cluster `failed`. `wait` waits for the operation to finish and then deletes " +
-			"the cluster, within the delete timeout. If another operation starts in the meantime, it waits " +
-			"for that one too. An operation that outlasts the timeout fails the destroy with nothing " +
-			"deleted, so a cluster wedged mid-operation needs `cancel`.\n\n" +
-			"Never sent to the platform. A destroy reads it from state, like `timeouts`, so change it in " +
-			"an apply before the destroy that should use it. That apply sends nothing and doesn't wait, " +
-			"even while the cluster is mid-operation. A create that stops waiting or fails records it, so " +
-			"the destroy of that cluster follows it too. To change it on a tainted cluster, run " +
-			"`terraform untaint` on the cluster first: otherwise the apply plans a new cluster in its " +
-			"place, and the destroy of this one reads the value already in state.",
+		MarkdownDescription: "What a destroy does when the cluster is `creating` or `updating`, which the platform refuses " +
+			"to delete. `cancel`, the default when unset, cancels the running operation and then deletes " +
+			"the cluster. Whatever that operation was doing doesn't finish, and a cancelled upgrade leaves " +
+			"the cluster `failed`. `wait` waits for the operation to finish and then deletes the cluster, " +
+			"within the delete timeout. If another operation starts in the meantime, it waits for that one " +
+			"too. An operation that outlasts the timeout fails the destroy with nothing deleted, so a " +
+			"cluster wedged mid-operation needs `cancel`.\n\nNever sent to the platform. A destroy reads it " +
+			"from state, like `timeouts`, so change it in an apply before the destroy that should use it. " +
+			"That apply sends nothing and doesn't wait, even while the cluster is mid-operation. A create " +
+			"that stops waiting or fails records it, so the destroy of that cluster follows it too. Run " +
+			"`terraform untaint` before changing this value on a tainted cluster. Otherwise Terraform plans " +
+			"a replacement, and the destroy uses the value already in state.",
 	}
 }
 

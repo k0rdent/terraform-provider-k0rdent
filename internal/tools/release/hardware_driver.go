@@ -120,7 +120,10 @@ func newHardwareReleaseDriver(e env, report io.Writer) (*hardwareReleaseDriver, 
 	if e["REAL_API_CONFIRM"] != endpoint.Host {
 		return nil, errors.New("set REAL_API_CONFIRM to the exact hardware endpoint host")
 	}
-	for _, name := range []string{"K0RDENT_REGION", "K0RDENT_PROJECT", "REAL_API_KUBE_CONTEXT", "RELEASE_PROOF_DIR", "RELEASE_CLI_DIR"} {
+	for _, name := range []string{
+		"K0RDENT_REGION", "K0RDENT_PROJECT", "REAL_API_KUBE_CONTEXT", "RELEASE_PROOF_DIR", "RELEASE_CLI_DIR",
+		"ACC_REAL_CLUSTER_TYPE", "ACC_REAL_WORKER_POOL",
+	} {
 		if e[name] == "" {
 			return nil, fmt.Errorf("set %s before running release hardware checks", name)
 		}
@@ -131,7 +134,7 @@ func newHardwareReleaseDriver(e env, report io.Writer) (*hardwareReleaseDriver, 
 	if scopeErr := requirePipelineScopeProject(e); scopeErr != nil {
 		return nil, scopeErr
 	}
-	outputDir, cliDir, commit, err := releaseRunInputs(e, proofHardware)
+	outputDir, cliDir, tree, err := releaseRunInputs(e, proofHardware)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +149,7 @@ func newHardwareReleaseDriver(e env, report io.Writer) (*hardwareReleaseDriver, 
 	return &hardwareReleaseDriver{
 		do: e, directory: outputDir, cliDir: cliDir, report: report,
 		progress: hardwareProgress{Scope: fmt.Sprintf("%x", scope), Receipt: releaseReceipt{
-			Version: 1, Environment: proofHardware, Commit: commit,
+			Version: treeReceiptVersion, Environment: proofHardware, Tree: tree,
 		}},
 	}, nil
 }
@@ -185,14 +188,20 @@ func (d *hardwareReleaseDriver) restoreProgress(from string) error {
 		return errors.New("this proof directory contains a previous run. Set FROM to resume it or choose a new directory")
 	}
 	var progress hardwareProgress
-	if err := json.Unmarshal(body, &progress); err != nil {
-		return fmt.Errorf("decode previous hardware progress: %w", err)
+	if decodeErr := json.Unmarshal(body, &progress); decodeErr != nil {
+		return fmt.Errorf("decode previous hardware progress: %w", decodeErr)
 	}
-	if progress.Scope != d.progress.Scope || progress.Receipt.Commit != d.progress.Receipt.Commit ||
-		progress.Receipt.Environment != proofHardware || progress.Receipt.Version != 1 {
-		return errors.New("the previous hardware progress belongs to a different scope or commit")
+	if progress.Scope != d.progress.Scope || progress.Receipt.Environment != proofHardware {
+		return errors.New("the previous hardware progress belongs to a different scope")
 	}
-	d.progress = progress
+	tree, err := progress.Receipt.testedTree("")
+	if err != nil {
+		return fmt.Errorf("read the previous hardware progress tree: %w", err)
+	}
+	if tree != d.progress.Receipt.Tree {
+		return errors.New("the previous hardware progress belongs to a different tree")
+	}
+	d.progress.Receipt.Steps = progress.Receipt.Steps
 	return nil
 }
 

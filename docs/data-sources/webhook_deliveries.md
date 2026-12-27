@@ -4,7 +4,7 @@ page_title: "k0rdent_webhook_deliveries Data Source - k0rdent"
 subcategory: ""
 description: |-
   One webhook subscription's recent delivery attempts, newest first.
-  The subscription's own consecutive_failures and failing_since say whether the endpoint is failing. This says which deliveries failed, what the endpoint answered, and whether the platform will try again: a failed delivery with retry_scheduled false has been dead-lettered and won't be retried.
+  The subscription's own consecutive_failures and failing_since say whether the endpoint is failing. The data source reports failed deliveries, endpoint responses and whether the platform will retry. A failed delivery with retry_scheduled false has been dead-lettered. The platform won't retry it.
   status applies to the newest limit deliveries only: an older delivery with that status isn't returned.
   A delivery carries no request or response body, no headers, no signature and never the signing secret.
 ---
@@ -13,7 +13,7 @@ description: |-
 
 One webhook subscription's recent delivery attempts, newest first.
 
-The subscription's own `consecutive_failures` and `failing_since` say whether the endpoint is failing. This says which deliveries failed, what the endpoint answered, and whether the platform will try again: a `failed` delivery with `retry_scheduled` false has been dead-lettered and won't be retried.
+The subscription's own `consecutive_failures` and `failing_since` say whether the endpoint is failing. The data source reports failed deliveries, endpoint responses and whether the platform will retry. A `failed` delivery with `retry_scheduled` false has been dead-lettered. The platform won't retry it.
 
 `status` applies to the newest `limit` deliveries only: an older delivery with that status isn't returned.
 
@@ -67,7 +67,7 @@ Read-Only:
 - `attempts` (Number) How many times the platform has tried this delivery, counting a try that failed on the platform's side before anything was sent.
 - `created_at` (String) When the delivery was queued, as RFC 3339.
 - `id` (String) The delivery's id, a UUID.
-- `last_error` (String) The platform's account of the last failed attempt. Null when no attempt has failed, and once the delivery succeeds, even after failed attempts. The platform never reads the endpoint's answer, so no response body is here. A connection failure is reported in the network's own words, which can name the endpoint's URL, as `url` on the subscription does, or a URL the endpoint redirected to.
+- `last_error` (String) The platform's account of the last failed attempt. Null when no attempt has failed, and once the delivery succeeds, even after failed attempts. The platform never reads the endpoint's answer, so no response body is here. The service reports the network's connection error. It can include the endpoint from the subscription's `url` or the URL that the endpoint redirected to.
 - `next_attempt_at` (String) When the next retry is due, as RFC 3339. Null unless `retry_scheduled` is true.
 - `response_code` (Number) The HTTP status the endpoint answered the last attempt with. Null when none was received.
 - `retry_scheduled` (Boolean) Whether a failed delivery will be retried. False on a `failed` delivery means it was dead-lettered and won't be tried again.

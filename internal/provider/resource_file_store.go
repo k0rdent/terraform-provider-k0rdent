@@ -127,19 +127,15 @@ func fileStoreExportLocationType() attr.Type {
 func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Version: stateHistories[fileStoreResourceSuffix].version(),
-		MarkdownDescription: "An account-level file store: a shared filesystem provisioned from a " +
-			"capability class, exported to the addresses and instance groups named in " +
-			"`consumers`.\n\n" +
-			"This is storage the platform allocates and the tenant mounts. Storage *inside* a " +
-			"cluster is a CSI concern and is driven through the cluster's kubeconfig, not " +
-			"here.\n\n" +
-			"`capacity_gib` is expand-only and `share_type` is fixed for the life of the store. " +
-			"A store that still lists consumers cannot be deleted, so this resource empties them " +
-			"first, including any the platform lists that the configuration doesn't, and names " +
-			"those in a warning. If the destroy then fails, state records the consumers as detached, " +
-			"because they have lost access: running the destroy again carries on, and an apply " +
-			"grants them again. See the note on `consumers`.\n\n" +
-			"Requires `region` and `project` on the provider.",
+		MarkdownDescription: "An account-level file store: a shared filesystem provisioned from a capability class, exported " +
+			"to the addresses and instance groups named in `consumers`.\n\nThis is storage the platform " +
+			"allocates and the tenant mounts. Storage *inside* a cluster is a CSI concern and is driven " +
+			"through the cluster's kubeconfig, not here.\n\n`capacity_gib` is expand-only and `share_type` is " +
+			"fixed for the life of the store. The API won't delete a store while it lists consumers. The " +
+			"provider detaches all consumers first. It warns when it detaches consumers that aren't in the " +
+			"configuration. If destroy fails after detaching consumers, state records the detach because " +
+			"the consumers lost access. Another destroy continues the teardown. An apply grants access " +
+			"again. See the note on `consumers`.\n\nRequires `region` and `project` on the provider.",
 		Blocks: map[string]schema.Block{
 			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{
 				Create: true, Update: true, Delete: true,
@@ -165,12 +161,10 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			// Not RequiresReplace, which would destroy a store that holds data. ModifyPlan refuses a shrink.
 			nameCapacityGiB: schema.Int64Attribute{
 				Required: true,
-				MarkdownDescription: "Declared capacity in binary gibibytes. **Expand-only**: " +
-					"raising it grows the store, and lowering it is refused at plan time because " +
-					"releasing capacity means creating a smaller store and migrating the data.\n\n" +
-					"**Not enforced as a quota.** The storage behind this API does not currently " +
-					"cap consumption at this figure, so it is a declaration for planning and " +
-					"accounting.",
+				MarkdownDescription: "Declared capacity in binary gibibytes. **Expand-only**: Raise the capacity to grow the store. " +
+					"The plan refuses a decrease. To release capacity, create a smaller store and migrate the data.\n" +
+					"\n**Not enforced as a quota.** The storage behind this API does not currently cap consumption " +
+					"at this figure, so it is a declaration for planning and accounting.",
 				Validators: []validator.Int64{int64validator.Between(
 					k0rdent.FileStoreCreateRequestCapacityGiBMinimum, k0rdent.FileStoreCreateRequestCapacityGiBMaximum)},
 			},
@@ -185,38 +179,32 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 
 			"consumers": schema.MapNestedAttribute{
 				Optional: true,
-				MarkdownDescription: "Who may mount the store, keyed by `ref`: the address for an " +
-					"`ipAddress` entry, or the instance group's id for an `instanceGroup` entry. This " +
-					"is the desired set, replaced wholesale on every change: to attach one, add an " +
-					"entry; to detach one, remove it.\n\n" +
-					"An empty or absent map is a store mountable by nobody, which is the " +
-					"intended default.\n\n" +
-					"Entries are resolved before the store is accepted. An `instanceGroup` entry " +
-					"fails the whole create when it resolves to no address. On API v1.3.1 it also " +
-					"fails when a member outside the states below has no address where `network` " +
-					"selects one. On API v1.3.0 this per-member failure applies to every member " +
-					"unless `network` names one interface. A host still being provisioned may have " +
-					"none yet. From API v1.3.1 a member whose `state` on the `" + ResourceName(instancesDataSourceSuffix) +
-					"` data source is `not_provisioned`, `provisioning`, `deprovisioning` or " +
-					"`degraded` isn't required to have an address. It contributes any IPv4 address " +
-					"it already has on the interfaces `network` selects, and a missing address " +
-					"doesn't refuse the entry. Other member states keep the per-member checks. A " +
-					"`deleting` member is left out. Grant progress and the addresses it resolved to " +
-					"are in `consumer_status`, whose `state` says whether they are enforced yet.\n\n" +
-					"An `instanceGroup` entry is resolved to addresses when it is sent, and the " +
-					"platform resolves it again by itself when the group no longer matches what the " +
-					"entry resolved to. When " +
-					"that repair is off or does not stick, `consumer_status` reports " +
-					"`GROUP_MEMBERSHIP_DRIFTED` and the next plan proposes sending the entry again. " +
-					"If the platform refuses that, the rest of the change is applied and plans stop " +
+				MarkdownDescription: "Who may mount the store, keyed by `ref`: the address for an `ipAddress` entry, or the instance " +
+					"group's id for an `instanceGroup` entry. This is the desired set, replaced wholesale on every " +
+					"change. To attach a consumer, add an entry. To detach a consumer, remove its entry.\n\nAn empty or absent map is a " +
+					"store mountable by nobody, which is the intended default.\n\nEntries are resolved before the " +
+					"store is accepted. An `instanceGroup` entry fails the whole create when it resolves to no " +
+					"address. On API v1.3.1 it also fails when a member outside the states below has no address " +
+					"where `network` selects one. On API v1.3.0 this per-member failure applies to every member " +
+					"unless `network` names one interface. A host still being provisioned may have none yet. From " +
+					"API v1.3.1 a member whose `state` on the `" +
+					ResourceName(instancesDataSourceSuffix) +
+					"` data source is `not_provisioned`, `provisioning`, `deprovisioning` or `degraded` isn't " +
+					"required to have an address. It contributes any IPv4 address it already has on the interfaces " +
+					"`network` selects, and a missing address doesn't refuse the entry. Other member states keep " +
+					"the per-member checks. A `deleting` member is left out. Grant progress and the addresses it " +
+					"resolved to are in `consumer_status`, whose `state` says whether they are enforced yet.\n\nThe " +
+					"platform resolves an `instanceGroup` entry to addresses when it's sent. The platform resolves " +
+					"it again when the group's membership changes. When that repair is off or does not stick, " +
+					"`consumer_status` reports `GROUP_MEMBERSHIP_DRIFTED` and the next plan proposes sending the " +
+					"entry again. If the platform refuses that, the rest of the change is applied and plans stop " +
 					"proposing the re-send until its report changes. A group reported as " +
-					"`GROUP_NO_LONGER_GRANTABLE` is gone or now names a different group. Until its " +
-					"entry is removed, the plan warns, and an apply that changes the store in place fails " +
-					"without changing it. A replacement forced with `-replace` or `replace_triggered_by` " +
-					"deletes the store and creates the new one with the entry, so remove the entry first.\n\n" +
-					"A key taken from another resource's attribute that is not known until apply " +
-					"hides the whole map from the plan. Set the instance group's `id` in " +
-					"configuration so a reviewer can see who is granted access.",
+					"`GROUP_NO_LONGER_GRANTABLE` is gone or now names a different group. Until its entry is " +
+					"removed, the plan warns, and an apply that changes the store in place fails without changing " +
+					"it. A replacement forced with `-replace` or `replace_triggered_by` deletes the store and " +
+					"creates the new one with the entry, so remove the entry first.\n\nA key taken from another " +
+					"resource's attribute that is not known until apply hides the whole map from the plan. Set the " +
+					"instance group's `id` in configuration so a reviewer can see who is granted access.",
 				Validators: []validator.Map{mapvalidator.SizeAtMost(k0rdent.FileStoreCreateRequestConsumersMaxItems)},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
@@ -240,11 +228,9 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 						},
 						"mount_path": schema.StringAttribute{
 							Optional: true,
-							MarkdownDescription: "Advisory mount point, recorded so configuration " +
-								"management on the host has one place to read it from. The " +
-								"platform publishes it and never acts on it: it does not mount the " +
-								"store, and a host mounted elsewhere is not drift the platform " +
-								"reports. Must be a clean absolute POSIX path.",
+							MarkdownDescription: "Advisory mount point, recorded so configuration management on the host has one place to read " +
+								"it from. The platform publishes the mount path. It doesn't mount the store or report drift " +
+								"when a host mounts it elsewhere. Must be a clean absolute POSIX path.",
 							Validators: []validator.String{
 								stringvalidator.LengthAtMost(k0rdent.ConsumerMountPathMaxLength),
 								stringvalidator.RegexMatches(mountPathPattern, "must be an absolute path with no "+
@@ -257,8 +243,7 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 								"the address to grant. Required on an `instanceGroup` entry and " +
 								"refused on an `ipAddress` entry, where `ref` already is the " +
 								"address.\n\n" +
-								"The operator names the fabric; the platform never infers it, " +
-								"because a member machine sits on several at once.",
+								"Name the fabric because a machine can sit on several fabrics at once. The platform can't infer it.",
 							Attributes: map[string]schema.Attribute{
 								"type": schema.StringAttribute{
 									Required:            true,
@@ -296,18 +281,13 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 						"while every grant is an active one to an address.",
 					settledBy: fileStoreStates.settle,
 				}},
-				MarkdownDescription: "Observed state of each grant, keyed by `ref`, as last read. A **superset** of " +
-					"`consumers`: an entry being revoked appears here as `deleting` after it has " +
-					"left `consumers`.\n\n" +
-					"`active` means the grant is enforced on the backing storage, not merely " +
-					"recorded, so this is what says whether a host can mount.\n\n" +
-					"**A `failed` entry is not necessarily an outage.** " +
-					"`GROUP_MEMBERSHIP_DRIFTED` is reported as `failed` while the grant still " +
-					"covers the machines it was written against: the group no longer matches what " +
-					"the entry resolved to and the platform's own repair did not happen or did not " +
-					"stick. An entry being " +
-					"repaired reads `creating` with no reason. Alert on " +
-					"`state == \"failed\" && state_reason != \"GROUP_MEMBERSHIP_DRIFTED\"`.",
+				MarkdownDescription: "Observed state of each grant, keyed by `ref`, as last read. A **superset** of `consumers`: an " +
+					"entry being revoked appears here as `deleting` after it has left `consumers`.\n\n`active` means " +
+					"the backing storage enforces the grant and the host can mount.\n\n**A `failed` entry is not necessarily an outage.** " +
+					"`GROUP_MEMBERSHIP_DRIFTED` appears as `failed` while the grant still covers its original " +
+					"machines. The group membership has changed, and the platform's repair hasn't run or didn't " +
+					"take effect. An entry being repaired reads `creating` with no reason. Alert on `state == " +
+					"\"failed\" && state_reason != \"GROUP_MEMBERSHIP_DRIFTED\"`.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						nameState: schema.StringAttribute{
@@ -1150,6 +1130,19 @@ func (r *fileStoreResource) waitForSettled(ctx context.Context, target clusterTa
 func (r *fileStoreResource) reader(target clusterTarget, id string) stateRead[k0rdent.FileStore] {
 	return func(ctx context.Context) (*k0rdent.FileStore, *http.Response, []byte, error) {
 		return readJSON200(r.meta.Client.GetFileStoreWithResponse(ctx, target.region, target.project, id))
+	}
+}
+
+func (r *fileStoreResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, diags *diag.Diagnostics) {
+	found, ok := readPlanned(ctx, r.meta, plan, fileStoreKind, fileStoreResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
+		got, _, _, err := r.reader(target, id)(ctx)
+		if got == nil {
+			return "", false, err
+		}
+		return stateString(got.State), true, nil
+	})
+	if ok {
+		found.warnImport(diags, scopedImportID(found.target)(found.id))
 	}
 }
 

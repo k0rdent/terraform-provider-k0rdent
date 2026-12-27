@@ -3,13 +3,13 @@
 page_title: "k0rdent_project List Resource - k0rdent"
 subcategory: ""
 description: |-
-  Finds every k0rdent_project a terraform query can adopt, by its identity. With include_resource = true, or under -generate-config-out, each result also carries the object as an import of that identity would read it, so the generated configuration is what an import plans against. Terraform 1.14 and later.
+  Finds every k0rdent_project a terraform query can adopt, by its identity. With include_resource = true or -generate-config-out, each result includes the object as an import would read it. The generated configuration uses the same values as a plan after import. Terraform 1.14 and later.
   Every project the provider's credential can see, in one organization or in all of them. An object being deleted is left out: adopting it plans against something about to be gone.
 ---
 
 # k0rdent_project (List Resource)
 
-Finds every `k0rdent_project` a `terraform query` can adopt, by its identity. With `include_resource = true`, or under `-generate-config-out`, each result also carries the object as an import of that identity would read it, so the generated configuration is what an import plans against. Terraform 1.14 and later.
+Finds every `k0rdent_project` a `terraform query` can adopt, by its identity. With `include_resource = true` or `-generate-config-out`, each result includes the object as an import would read it. The generated configuration uses the same values as a plan after import. Terraform 1.14 and later.
 
 Every project the provider's credential can see, in one organization or in all of them. An object being deleted is left out: adopting it plans against something about to be gone.
 
@@ -31,7 +31,7 @@ list "k0rdent_project" "acme" {
 
 ### Optional
 
-- `organization_id` (String) Organization to search. Left out, every organization the credential can see is searched. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
+- `organization_id` (String) Organization to search. Left out, every organization the credential can see is searched. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 
 ## Related
 

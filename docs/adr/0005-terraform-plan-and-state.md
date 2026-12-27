@@ -8,7 +8,7 @@ Terraform requires an apply's result to match the values its plan knew. An omitt
 
 ## Decision
 
-Model Terraform null and unknown values separately from API zero values. Keep prior state only when the answer carries no information. Plan a value as unknown when a later apply can change it. Keep identity, import and state history aligned with each resource's Terraform model.
+Model Terraform null and unknown values separately from API zero values. Keep prior state only when the answer carries no information. Plan a value as unknown when a later apply can change it. Use the same Terraform model for each resource's identity, import and state history.
 
 ## Mapping and imports
 

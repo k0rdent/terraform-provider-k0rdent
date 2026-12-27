@@ -34,6 +34,7 @@ func adoptCluster(ctx context.Context, c convergingCreate) (createOutcome, creat
 	if refuseAdoptionWithoutUID(&diags, nameCluster, l.uid) {
 		return createFailed, createdAs{}, diags
 	}
+	c.claims.remember(l.uid)
 	diags.AddWarning(
 		fmt.Sprintf("Adopting the existing %s", c.kind),
 		fmt.Sprintf("The platform's %s %q has the exact `create_token` this configuration supplied. "+

@@ -96,6 +96,9 @@ func buildRepoAuditFixture(t *testing.T, root string) string {
 func TestReleaseWorkflowAudit(t *testing.T) {
 	root := startReleaseToolTest(t)
 	gate := buildRepoAuditFixture(t, root)
+	if os.Getenv("CARGO_TARGET_DIR") == "" {
+		t.Setenv("CARGO_TARGET_DIR", t.TempDir())
+	}
 	for _, variable := range []string{"GH_TOKEN", "GITHUB_TOKEN", "ZIZMOR_GITHUB_TOKEN"} {
 		t.Setenv(variable, "")
 		if err := os.Unsetenv(variable); err != nil {
@@ -123,6 +126,10 @@ func TestReleaseWorkflowAudit(t *testing.T) {
 			if err := os.CopyFS(filepath.Join(dir, ".github"), os.DirFS(filepath.Join(root, ".github"))); err != nil {
 				t.Fatal(err)
 			}
+			const lock = "ci/zizmor/Cargo.lock"
+			const toolchain = "ci/zizmor/rust-toolchain.toml"
+			writeReleaseFixture(t, dir, lock, readReleaseFixture(t, root, lock), 0o600)
+			writeReleaseFixture(t, dir, toolchain, readReleaseFixture(t, root, toolchain), 0o600)
 			if test.file != "" {
 				replaceReleaseFixture(t, dir, test.file, test.pattern, test.replacement)
 			}
@@ -132,8 +139,18 @@ func TestReleaseWorkflowAudit(t *testing.T) {
 			}
 		})
 	}
-	t.Run("changed cached archive", func(t *testing.T) {
-		refuseChangedReleaseArchive(t, initReleaseFixture(t), gate, "workflows", "zizmor-*.tar.gz", 1, "want")
+	t.Run("invalid dependency lock", func(t *testing.T) {
+		dir := initReleaseFixture(t)
+		const toolchain = "ci/zizmor/rust-toolchain.toml"
+		writeReleaseFixture(t, dir, toolchain, readReleaseFixture(t, root, toolchain), 0o600)
+		writeReleaseFixture(t, dir, "ci/zizmor/Cargo.lock", "[invalid", 0o600)
+		out := expectReleaseTool(t, []int{1}, dir, gate, "workflows")
+		if !strings.Contains(out, "failed to parse lock file") {
+			t.Fatalf("zizmor build should refuse the invalid dependency lock\n%s", out)
+		}
+	})
+	t.Run("changed cached crate", func(t *testing.T) {
+		refuseChangedReleaseArchive(t, initReleaseFixture(t), gate, "workflows", "zizmor-*.crate", 1, "want")
 	})
 }
 
@@ -160,7 +177,7 @@ func TestReleaseSecretScan(t *testing.T) {
 	gate := buildRepoAuditFixture(t, root)
 	canBeClean := []int{0}
 	expectFinding := []int{1}
-	for _, name := range []string{".gitleaks.toml", ".github/public-text/denylist.txt", ".github/public-text/allowlist.txt", ".github/public-text/hashed.txt"} {
+	for _, name := range []string{".gitleaks.toml", ".go-release-version", "ci/gitleaks/go.mod", "ci/gitleaks/go.sum", ".github/public-text/denylist.txt", ".github/public-text/allowlist.txt", ".github/public-text/hashed.txt"} {
 		writeReleaseFixture(t, dir, name, readReleaseFixture(t, root, name), 0o600)
 	}
 	writeReleaseFixture(t, dir, "clean.go", "package x\n", 0o600)
@@ -194,7 +211,18 @@ func TestReleaseSecretScan(t *testing.T) {
 	gitIn(t, dir, "add", "planted.go")
 	expectReleaseTool(t, expectFinding, dir, filepath.Join(root, "scripts", "hooks", "pre-commit"))
 	expectReleaseTool(t, []int{2}, dir, gate, "secrets", "--bogus")
-	refuseChangedReleaseArchive(t, dir, gate, "secrets", "gitleaks*.tar.gz", 2, "has checksum")
+	const sums = "ci/gitleaks/go.sum"
+	const sumPattern = `(?m)^(github\.com/zricethezav/gitleaks/v8 v\S+ h1:)[A-Za-z0-9+/=]+$`
+	sumsText := readReleaseFixture(t, dir, sums)
+	mismatched := regexp.MustCompile(sumPattern).ReplaceAllString(sumsText, "${1}"+strings.Repeat("A", 43)+"=")
+	if mismatched == sumsText {
+		t.Fatal("the gitleaks checksum control did not change the manifest")
+	}
+	writeReleaseFixture(t, dir, sums, mismatched, 0o600)
+	out := expectReleaseTool(t, []int{2}, dir, gate, "secrets")
+	if !strings.Contains(out, "checksum mismatch") {
+		t.Fatalf("gitleaks build should refuse the planted checksum\n%s", out)
+	}
 }
 
 func TestReleaseTools(t *testing.T) {

@@ -283,6 +283,79 @@ func TestAFailedWaitKeepsEveryKindInState(t *testing.T) {
 	}
 }
 
+type createUIDCase struct {
+	name, created, read, held string
+	wantError                 bool
+}
+
+func TestCreateKeepsTheUIDFromItsAnswer(t *testing.T) {
+	const answered = "00000000-0000-4000-8000-0000000000aa"
+	const other = "00000000-0000-4000-8000-0000000000bb"
+	kinds := pendingKinds()
+	for _, kind := range []string{"instance group", "file store", "network", "subnet", "security group", "VPC peering"} {
+		k := kinds[kind]
+		for _, tc := range []createUIDCase{
+			{name: "matching readback", created: answered, read: answered, held: answered},
+			{name: "different readback", created: answered, read: other, held: answered, wantError: true},
+			{name: "UID learned from the readback", read: answered, held: answered},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) { checkCreateUID(t, k, tc) })
+		}
+	}
+}
+
+func checkCreateUID(t *testing.T, k pendingKind, tc createUIDCase) {
+	t.Helper()
+	ctx := t.Context()
+	meta := testClusterMeta(t, "http://localhost", time.Minute)
+	meta.Client = testHandlerClient(t, createUIDFixture(t, k.body, tc))
+	r := k.build(meta)
+	raw, schema := testValue(t, r, k.plan(t, r))
+	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: schema.Schema}}
+	freshPrivate(t, &resp.Private, nil)
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: schema.Schema}}, &resp)
+	if resp.Diagnostics.HasError() != tc.wantError || (tc.wantError && !strings.Contains(diagText(resp.Diagnostics), "another object under that ID")) {
+		t.Errorf("create diagnostics = %s, want identity error: %t", diagText(resp.Diagnostics), tc.wantError)
+	}
+	if got := heldUID(ctx, resp.Private); got != tc.held {
+		t.Errorf("recorded UID = %q, want %q", got, tc.held)
+	}
+	var state types.String
+	if diags := resp.State.GetAttribute(ctx, path.Root("state"), &state); diags.HasError() {
+		t.Fatal(diagText(diags))
+	}
+	if active := state.ValueString() == "active"; active == tc.wantError {
+		t.Errorf("state = %s, want active: %t", state, !tc.wantError)
+	}
+}
+
+func createUIDFixture(t *testing.T, fixture map[string]any, tc createUIDCase) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body := make(map[string]any, len(fixture)+1)
+		for key, value := range fixture {
+			if key != "uid" {
+				body[key] = value
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case http.MethodPost:
+			if tc.created != "" {
+				body["uid"] = tc.created
+			}
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			body["uid"], body["state"] = tc.read, "active"
+		default:
+			t.Errorf("unexpected %s during create", req.Method)
+		}
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			t.Errorf("write create fixture: %v", err)
+		}
+	})
+}
+
 // A create whose wait fails keeps the uid of what it made, so the tainted row
 // stays bound to it. Without it, the next refresh would take whatever it found
 // under the id, a cluster another tool made there after this one was deleted

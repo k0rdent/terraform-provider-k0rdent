@@ -211,20 +211,20 @@ has to change to remove it. In short:
 
 ## What can't be managed at all
 
-- **Network access to the Kubernetes API endpoint.** The API has no allowlist
+- Network access to the Kubernetes API endpoint. The API has no allowlist
   or source ranges.
-- **VPCs.** The platform creates them from the cluster type. The provider
+- VPCs. The platform creates them from the cluster type. The provider
   reads them.
-- **Service accounts, their keys, and the roles they hold.** The platform
+- Service accounts, their keys, and the roles they hold. The platform
   lets only a signed-in person create, change or delete them, and the
   provider signs in as a service account or with an API key. The
   `k0rdent_service_accounts` and `k0rdent_service_account_credentials` data
   sources can read them.
-- **Node pools on their own.** A cluster's pools come from its cluster type.
+- Node pools on their own. A cluster's pools come from its cluster type.
   You can change a pool's size and metadata only.
-- **Node labels and taints.** They're set in the cluster type by its
+- Node labels and taints. They're set in the cluster type by its
   operator. A cluster's `tags` don't reach the nodes.
-- **The Kubernetes version, directly.** It comes from the cluster type
+- The Kubernetes version, directly. It comes from the cluster type
   version, and `kubernetes_version` is read-only.
   - Pinning `cluster_type` to a later version upgrades the cluster in place,
     one version per step.

@@ -106,9 +106,9 @@ func webhookSubscriptionViewAttributes() map[string]schema.Attribute {
 		},
 		nameIsActive: schema.BoolAttribute{
 			Computed: true,
-			MarkdownDescription: "Whether the platform delivers events to the subscription's `url`. It reads " +
-				"`false` once the platform has turned the subscription off because deliveries there kept failing, which can't be " +
-				"undone: only deleting it and creating it again gets deliveries going.",
+			MarkdownDescription: "Whether the platform delivers events to the subscription's `url`. `false` means the platform " +
+				"turned the subscription off after repeated delivery failures. Delete and recreate it to resume " +
+				"delivery.",
 		},
 		nameCreatedAt: schema.StringAttribute{
 			Computed:            true,
@@ -145,10 +145,10 @@ func webhookSubscriptionViewAttributes() map[string]schema.Attribute {
 	}
 }
 
-const webhookDisabledAtDescription = "When the platform turned the subscription off because deliveries to its " +
-	"`url` kept failing, as RFC 3339. `is_active` then reads `false`. Null while it hasn't been. A " +
-	"subscription turned off is never delivered to again and can't be turned back on: fix the endpoint, then " +
-	"delete the subscription and create it again."
+const webhookDisabledAtDescription = "When the platform turned the subscription off because deliveries to its `url` kept failing, as " +
+	"RFC 3339. `is_active` then reads `false`. Null while it hasn't been. You can't reenable a " +
+	"subscription once the platform turns it off. Fix the endpoint, then delete and recreate the " +
+	"subscription to resume delivery."
 
 func (d *webhookSubscriptionDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
 	resp.TypeName = ResourceName(webhookSubscriptionDataSourceSuffix)
@@ -212,11 +212,10 @@ func (d *webhookSubscriptionsDataSource) Metadata(_ context.Context, _ datasourc
 
 func (d *webhookSubscriptionsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every webhook subscription the credential's organization has, with each " +
-			"endpoint's delivery health.\n\n" +
-			"Set `url` to find the subscriptions to one endpoint. That's the way back from a create " +
-			"whose answer was lost: the platform picks a subscription's id, so the list is the only " +
-			"place to find it, and an import adopts it.",
+		MarkdownDescription: "Every webhook subscription the credential's organization has, with each endpoint's delivery " +
+			"health.\n\nSet `url` to find the subscriptions to one endpoint. Look here when a create reply is " +
+			"lost. The platform chooses the subscription ID and returns it in the list. Use that ID to " +
+			"import the subscription.",
 		Attributes: map[string]schema.Attribute{
 			"url": schema.StringAttribute{
 				Optional: true,

@@ -27,6 +27,7 @@ var clusterStates = stateKind[k0rdent.Cluster]{
 	detail: func(c k0rdent.Cluster) string {
 		return stateDetail(c.StateMessage, reasonString(c.StateReason))
 	},
+	reason: func(c k0rdent.Cluster) string { return reasonString(c.StateReason) },
 	final: func(c k0rdent.Cluster) bool {
 		return !failedRead{Reason: reasonString(c.StateReason)}.waits()
 	},
@@ -85,8 +86,8 @@ func classifyRefChange(configured, bound string, state k0rdent.ClusterState) (re
 }
 
 func clusterTypeVersionGuard() planmodifier.String {
-	const desc = "replaced only when the new reference names a different ClusterType, and " +
-		"another version of the same one is upgraded in place or refused"
+	const desc = "only a different ClusterType can replace the cluster. A new version of the same ClusterType " +
+		"upgrades in place or is refused"
 	return stringplanmodifier.RequiresReplaceIf(func(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
 		if isAdoptOnly(ctx, req.Config) {
 			return

@@ -4,14 +4,14 @@ page_title: "k0rdent_vpc_peering Data Source - k0rdent"
 subcategory: ""
 description: |-
   One VPC peering, by name, read rather than managed.
-  A peering joins two VPCs, and a VPC comes with a cluster or an instance group rather than being created directly, so the two sides of a peering routinely belong to different configurations. This is how the side that did not create it sees whether it is established.
+  A peering joins two VPCs. The platform creates each VPC with a cluster or instance group. The two sides often belong to different configurations. This is how the side that did not create it sees whether it is established.
 ---
 
 # k0rdent_vpc_peering (Data Source)
 
 One VPC peering, by name, read rather than managed.
 
-A peering joins two VPCs, and a VPC comes with a cluster or an instance group rather than being created directly, so the two sides of a peering routinely belong to different configurations. This is how the side that did not create it sees whether it is established.
+A peering joins two VPCs. The platform creates each VPC with a cluster or instance group. The two sides often belong to different configurations. This is how the side that did not create it sees whether it is established.
 
 ## Example Usage
 
@@ -36,13 +36,13 @@ check "peering_is_up" {
 
 ### Required
 
-- `id` (String) The peering's name. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `vpc` (String) The VPC the peering is read from. A peering is addressed under one of its two VPCs. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) The peering's name. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `vpc` (String) The VPC the peering is read from. A peering is addressed under one of its two VPCs. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 

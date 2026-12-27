@@ -83,7 +83,7 @@ A `cluster_type` naming another version of the same ClusterType is upgraded in p
 
 ## SSH access
 
-`Cluster` doesn't carry `sshAccess`. It's read from `listClusterSshAccess`, which not every landscape serves. A 404 can mean the router lacks the route or deletion raced the read. A 405 or 501 indicates the read is unsupported. These responses preserve the prior users without a warning. The provider checks the status even when the body cannot be decoded, so a router's 404 still takes that path. Other read errors preserve the prior users and add a warning.
+`Cluster` doesn't carry `sshAccess`. It's read from `listClusterSshAccess`, which not every deployment serves. A 404 can mean the router lacks the route or deletion raced the read. A 405 or 501 indicates the read is unsupported. These responses preserve the prior users without a warning. The provider checks the status even when the body cannot be decoded, so a router's 404 still takes that path. Other read errors preserve the prior users and add a warning.
 
 The contract makes the users immutable after create ("cannot be changed or removed from a running cluster"), so a change replaces the cluster, but only when the private `ssh_access_recorded` flag says state matches the nodes. Without it, as after an import where the path is missing, a change is recorded in place with a warning. Null and `[]` are the same, and so are users the platform released at teardown and none.
 

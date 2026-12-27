@@ -4,20 +4,20 @@ page_title: "k0rdent_project Data Source - k0rdent"
 subcategory: ""
 description: |-
   One project, read rather than managed.
-  Use it to name a project another configuration owns, from the state boundary that holds the clusters and networks inside it. status is what to read on that side: a project at deleting still answers reads and still holds its name, and a cluster created in one is refused.
+  Use it to name a project another configuration owns, from the state boundary that holds the clusters and networks inside it. Read status before creating a cluster in the project. A deleting project still answers reads and holds its name, but the platform refuses cluster creation.
   Unlike every other data source here it takes no region and no project. A project lives on the global control-plane tier and is addressed inside an organization. A project's id is normally held by one organization, so organization_id can be left out and is then looked up. If more than one organization holds the id, the read is refused and organization_id has to be set.
-  A credential scoped to a project can read that project, with or without organization_id. The platform refuses such a credential a project's read by id, because it checks that read against the organization, so the provider reads the project from the project list instead, which shows the credential its own projects.
+  A credential scoped to a project can read that project, with or without organization_id. The API checks a project read by ID against the organization and refuses a project-scoped credential. The provider reads the project list, which includes projects visible to that credential.
 ---
 
 # k0rdent_project (Data Source)
 
 One project, read rather than managed.
 
-Use it to name a project another configuration owns, from the state boundary that holds the clusters and networks inside it. `status` is what to read on that side: a project at `deleting` still answers reads and still holds its name, and a cluster created in one is refused.
+Use it to name a project another configuration owns, from the state boundary that holds the clusters and networks inside it. Read `status` before creating a cluster in the project. A `deleting` project still answers reads and holds its name, but the platform refuses cluster creation.
 
 Unlike every other data source here it takes no `region` and no `project`. A project lives on the global control-plane tier and is addressed inside an organization. A project's `id` is normally held by one organization, so `organization_id` can be left out and is then looked up. If more than one organization holds the id, the read is refused and `organization_id` has to be set.
 
-A credential scoped to a project can read that project, with or without `organization_id`. The platform refuses such a credential a project's read by id, because it checks that read against the organization, so the provider reads the project from the project list instead, which shows the credential its own projects.
+A credential scoped to a project can read that project, with or without `organization_id`. The API checks a project read by ID against the organization and refuses a project-scoped credential. The provider reads the project list, which includes projects visible to that credential.
 
 ## Example Usage
 
@@ -53,11 +53,11 @@ provider "k0rdent" {
 
 ### Required
 
-- `id` (String) Project id. This is the value the provider block's `project` takes. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) Project id. This is the value the provider block's `project` takes. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `organization_id` (String) The organization the project is in. Looked up from `id` when left out, in the one list request that reads the project. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `organization_id` (String) The organization the project is in. Looked up from `id` when left out, in the one list request that reads the project. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 
@@ -66,7 +66,7 @@ provider "k0rdent" {
 - `display_name` (String) Human-friendly name. Null when the project has none.
 - `region` (String) The region the project is locked to. Every regional resource in the project has to be in it, so it's the value their `region`, or the provider's, takes. Null for a project made before regions were required.
 - `self_link` (String) Platform-defined reference to this project.
-- `status` (String) Lifecycle status. `active` is usable. `suspended` and `disabled` are steady states the platform can hold a project in. `deleting` means a teardown has been accepted and the project takes no new work, so a configuration that is about to build inside it should check for it rather than discover it as a 409 part way through an apply.
+- `status` (String) Lifecycle status. `active` is usable. `suspended` and `disabled` are steady states the platform can hold a project in. `deleting` means the platform accepted teardown and the project takes no new work. Check before deploying there to avoid a 409 during apply.
 
 ## Related
 

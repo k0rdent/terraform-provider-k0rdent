@@ -41,12 +41,11 @@ func (d *serviceAccountDataSource) Metadata(_ context.Context, _ datasource.Meta
 
 func (d *serviceAccountDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One service account, read rather than managed.\n\n" +
-			"Use it to hand a pipeline's `client_id` to the configuration that needs it, or to check the " +
-			"account is still `active`, without putting its destroy in this state file. Like the resource, " +
-			"it takes no `region` and no `project`, and is addressed inside an organization. Unlike a " +
-			"project's, the organization can't be looked up from the id: the platform lists service " +
-			"accounts only within a scope.",
+		MarkdownDescription: "One service account, read rather than managed.\n\nUse this data source to supply a pipeline's " +
+			"`client_id` or check that the account is still `active`. The account's destroy stays outside " +
+			"this state file. Like the resource, it takes no `region` and no `project`, and is addressed " +
+			"inside an organization. Unlike a project's, the organization can't be looked up from the id: " +
+			"the platform lists service accounts only within a scope.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Required:            true,

@@ -9,51 +9,35 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
+	"slices"
+	"strings"
 )
 
 type auditArchive struct {
 	url, filename, sha string
 }
 
-func pinnedArchive(tool string) (auditArchive, error) {
-	platform := runtime.GOOS + "/" + runtime.GOARCH
-	var p auditArchive
-	switch tool {
-	case "gitleaks":
-		const version = "8.30.1"
-		platforms := map[string][2]string{
-			"linux/amd64":  {"linux_x64", "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"},
-			"linux/arm64":  {"linux_arm64", "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"},
-			"darwin/amd64": {"darwin_x64", "dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709"},
-			"darwin/arm64": {"darwin_arm64", "b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5"},
-		}
-		spec := platforms[platform]
-		p.filename, p.sha = "gitleaks_"+version+"_"+spec[0]+".tar.gz", spec[1]
-		p.url = "https://github.com/gitleaks/gitleaks/releases/download/v" + version + "/" + p.filename
-	case workflowAuditTool:
-		const version = "1.33.1"
-		platforms := map[string][2]string{
-			"linux/amd64":  {"x86_64-unknown-linux-gnu", "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43"},
-			"linux/arm64":  {"aarch64-unknown-linux-gnu", "aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35"},
-			"darwin/amd64": {"x86_64-apple-darwin", "8b609d38243c6dd6ddd29bf93d02d886eb507383fe4735b1cde73e66e4de4f29"},
-			"darwin/arm64": {"aarch64-apple-darwin", "68516d45723aac36e9c87c47d56e8418009fcb919c6ceb44514d85b9d0c1c011"},
-		}
-		spec := platforms[platform]
-		platformArchive := spec[0] + ".tar.gz"
-		p.filename, p.sha = "zizmor-"+version+"-"+platformArchive, spec[1]
-		p.url = "https://github.com/zizmorcore/zizmor/releases/download/v" + version + "/zizmor-" + platformArchive
+func (a auditSystem) install(tool string) (string, error) {
+	if tool == workflowAuditTool {
+		return a.buildZizmor()
 	}
-	if p.sha == "" {
-		return p, fmt.Errorf("no %s build for %s", tool, platform)
+	packages := map[string]string{
+		"gitleaks": "github.com/zricethezav/gitleaks/v8",
+		gosecAudit: "github.com/securego/gosec/v2/cmd/gosec",
+		osvAudit:   "github.com/google/osv-scanner/v2/cmd/osv-scanner",
 	}
-	return p, nil
+	if pkg := packages[tool]; pkg != "" {
+		return a.buildGoTool(tool, pkg)
+	}
+	return "", fmt.Errorf("unknown scanner %q", tool)
 }
 
-func (a auditSystem) install(tool string) (string, error) {
-	pin, err := pinnedArchive(tool)
-	if err != nil {
-		return "", err
+func (a auditSystem) buildZizmor() (string, error) {
+	const filename = "zizmor-1.33.1.crate"
+	pin := auditArchive{
+		url:      "https://static.crates.io/crates/zizmor/" + filename,
+		filename: filename,
+		sha:      "82f8a58633fbe8fb57b45c54ff2e1a00b055c825716dab2230c7ee86f5d2c61e",
 	}
 	cache, err := a.openCache()
 	if err != nil {
@@ -64,13 +48,68 @@ func (a auditSystem) install(tool string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// #nosec G204 -- unpack only the known binary from verified bytes into this run's private directory.
-	unpack := exec.Command("tar", "-xzf", "-", "-C", a.temp, tool)
+	// #nosec G204 -- extract the checksum-verified crate into this run's private directory.
+	unpack := exec.Command("tar", "-xzf", "-", "-C", a.temp, "--strip-components=1")
 	unpack.Stdin = bytes.NewReader(archive)
 	if code, err := a.command(unpack); code != 0 || err != nil {
-		return "", fmt.Errorf("couldn't unpack %s", tool)
+		return "", errors.New("couldn't unpack the zizmor crate")
 	}
-	return filepath.Join(a.temp, tool), nil
+	if err := a.copyZizmorBuildFiles(); err != nil {
+		return "", err
+	}
+	// #nosec G204 G702 -- Cargo reads the verified crate and tracked lock in the private directory and installs there.
+	build := exec.Command("cargo", "install", "--locked", "--no-track", "--bin", "zizmor", "--path", ".", "--root", a.temp)
+	a.root = a.temp
+	build.Env = slices.DeleteFunc(os.Environ(), func(value string) bool {
+		key, _, _ := strings.Cut(value, "=")
+		return slices.Contains([]string{"GH_TOKEN", "GITHUB_TOKEN", "ZIZMOR_GITHUB_TOKEN", "RUSTUP_TOOLCHAIN"}, key)
+	})
+	if code, err := a.command(build); code != 0 || err != nil {
+		return "", fmt.Errorf("couldn't build zizmor with the pinned Rust toolchain: exit %d: %v", code, err)
+	}
+	return filepath.Join(a.temp, "bin", "zizmor"), nil
+}
+
+func (a auditSystem) copyZizmorBuildFiles() error {
+	repo, err := os.OpenRoot(a.root)
+	if err != nil {
+		return err
+	}
+	defer repo.Close()
+	private, err := os.OpenRoot(a.temp)
+	if err != nil {
+		return err
+	}
+	defer private.Close()
+	for _, name := range []string{"Cargo.lock", "rust-toolchain.toml"} {
+		data, err := repo.ReadFile("ci/zizmor/" + name)
+		if err != nil {
+			return err
+		}
+		if err := private.WriteFile(name, data, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a auditSystem) buildGoTool(tool, pkg string) (string, error) {
+	repo, err := os.OpenRoot(a.root)
+	if err != nil {
+		return "", err
+	}
+	defer repo.Close()
+	version, err := repo.ReadFile(".go-release-version")
+	if err != nil {
+		return "", err
+	}
+	binary := filepath.Join(a.temp, tool)
+	build := exec.Command("go", "-C", filepath.Join("ci", tool), "build", "-mod=readonly", "-trimpath", "-o", binary, pkg) // #nosec G204 G702 -- install selects the tracked tool module and package, and the output is in this run's private directory.
+	build.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=0", "GOTOOLCHAIN=go"+strings.TrimSpace(string(version)))
+	if code, err := a.command(build); code != 0 || err != nil {
+		return "", fmt.Errorf("couldn't build %s: exit %d: %v", tool, code, err)
+	}
+	return binary, nil
 }
 
 func (a auditSystem) openCache() (*os.Root, error) {

@@ -2,24 +2,22 @@
 page_title: "Hardcoded values: known gaps"
 subcategory: ""
 description: |-
-  The values a configuration still has to write as literals, because no read a
-  tenant credential can make supplies them, and the side that has to change.
+  Values a tenant credential can't read, sources for the literals, and what needs to change.
 ---
 
 # Hardcoded values: known gaps
 
 Most values a configuration needs can be read with a data source, such as
 `k0rdent_regions`, `k0rdent_cluster_types`, `k0rdent_cluster_type_versions`,
-`k0rdent_organizations` and `k0rdent_instances`. The values on this page can't
-be read by a tenant, so you write them as literals, from your operator or the
-console.
+`k0rdent_organizations` and `k0rdent_instances`. The values below still need
+literals from your operator or the console.
 
 Each row names the side that has to change before you can read it:
 
-- **API**: the k0rdent AI API has to add a read.
-- **Provider**: the API has the read, and this provider has to wrap it.
-- **Product**: a decision about who may read what.
-- **Platform**: the running platform or its seed data.
+- API: the k0rdent AI API has to add a read.
+- Provider: the API has the read, and this provider has to wrap it.
+- Product: a decision about who may read what.
+- Platform: the running platform or its seed data.
 
 ## The attributes
 
@@ -41,12 +39,12 @@ Each row names the side that has to change before you can read it:
 
 ## Machine types, GPU types and images
 
-You never set a machine type or image directly. You pick a ClusterType, and
-each of its node pools names a machine type. You can read the machine type's
-name, but not what hardware or image it is.
-
-Ask your operator which ClusterType and pool have the hardware you need. Then
-write those ids, or filter `node_pools` by machine type name.
+| Value | Source |
+| --- | --- |
+| Machine type and image settings | The ClusterType supplies both. Each node pool names its machine type. |
+| Machine type details visible to tenants | Only the name in `node_pools.machine_type`. |
+| Hardware, GPU model and image for a machine type | The operator identifies the ClusterType and pool with the required hardware. |
+| ClusterType and pool IDs in configuration | Literal IDs or a filter on `node_pools` by machine type name. |
 
 ## Fabric partitions
 
@@ -54,15 +52,17 @@ write those ids, or filter `node_pools` by machine type name.
 - An NVLink network may set `nvlink.partition`, or leave it out and let the
   fabric pick one.
 
-Your operator defines the partitions, and no API lists them, so ask them.
+Your operator defines the partitions. The platform API has no partition catalog.
 
 ## An organization with no project yet
 
-`k0rdent_project` needs `organization_id`, and the provider can't create an
-organization. `k0rdent_projects` shows the organization of each project you
-can see. With an API key the organization list may be empty, so the first
-project in an organization needs the id as a literal. Use
-`k0rdent_organization` to check it's `active` before creating the project.
+| Value | Source |
+| --- | --- |
+| Organization ID for a visible project | The project's `organization_id` in `k0rdent_projects`. |
+| Organization list | `k0rdent_organizations` lists organizations visible to the credential. With an API key the list can be empty. |
+| Required organization ID for the first project | If the list is empty, the project's `organization_id` takes a literal from the console or operator. |
+| Organization readiness | The `status` on `k0rdent_organization` is `active` when the organization is usable. |
+| Organization creation | The platform creates organizations. The provider manages projects within an organization. |
 
 ## Event types
 
@@ -85,11 +85,11 @@ out and read the `type` of each event your endpoint receives.
 
 ## Now read through a data source
 
-- **A machine's interface on a file store grant.** A grant to an instance
+- A machine's interface on a file store grant. A grant to an instance
   group can narrow the address to one interface, by `mac_address` (Ethernet)
-  or `guid` (InfiniBand). Read them from `network_interfaces` on
-  `k0rdent_instances` or `k0rdent_instance`. Or leave both out:
-  `network.type` alone grants the members' addresses on that fabric.
+  or `guid` (InfiniBand). The `network_interfaces` field on `k0rdent_instances`
+  or `k0rdent_instance` carries these identifiers. With only `network.type`,
+  the grant uses the members' addresses on that fabric.
 
 ## Values no attribute takes
 

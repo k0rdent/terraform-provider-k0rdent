@@ -12,6 +12,27 @@ Every managed resource can be imported, so you can adopt anything built in the
 console or through the API without rebuilding it. The provider doesn't claim
 ownership, so you can keep using the API alongside it.
 
+## Retry an interrupted create
+
+When a runner stops before it saves state, run `terraform plan` again with
+the same configuration. A Kubernetes cluster or network recovers without an
+import when its configuration set `create_token` before the first apply.
+Apply records the existing resource if the token matches exactly and the
+platform returns its UID. Keep the same token, `id`, `region` and `project`
+on every retry.
+
+Without a `create_token`, every create sends a random token, so a retry
+can't match it. A retry with an explicit `id` then fails with "already
+exists" and gives the import command. Subnets, security groups and VPC
+peerings have no `create_token`, so their retries with an explicit `id` take
+that path.
+
+If the plan lists a replacement, apply deletes the existing resource and
+creates another. Instance groups, file stores and projects can't hold create
+tokens. If a retry plans a create for one of those resources and its `id` is
+already in use, the plan gives the import command. Check which state manages
+the resource before importing it.
+
 ## Three ways to import
 
 On Terraform 1.12 and later, an `import` block can name the resource by
@@ -33,10 +54,10 @@ import {
   security group binding takes only `vpc`, and a project takes
   `organization_id` and `id`. Each resource's page lists its identity.
 - Under OpenTofu, write only literal values in `identity`, or `each.key`
-  with `for_each`. OpenTofu 1.12 and 1.13 don't wait for anything else
-  `identity` refers to: a data source's attribute fails the plan with
-  `Invalid import identity argument`, and a variable can be read before
-  it's set. For a value from a data source or a variable, use `id` in place
+  with `for_each`. OpenTofu 1.12 and 1.13 evaluate other `identity` references
+  without waiting for their values. A data source reference fails the plan with
+  `Invalid import identity argument`. OpenTofu can read a variable before it's
+  set. For a value from a data source or a variable, use `id` in place
   of `identity`.
 
 On Terraform 1.5 and later, an `import` block can take a string id:
@@ -85,23 +106,23 @@ Some values only the configuration knows, so the plan after an import shows an
 in-place update for them. None of these is a replacement, and the apply
 changes nothing on the platform:
 
-- **A cluster's `node_pool`**, when you name only some pools. The import
+- A cluster's `node_pool`, when you name only some pools. The import
   adopts every pool. Naming every pool, or leaving `node_pool` out, plans
   clean.
-- **An InfiniBand network's requested `pkey`.** The import records the
+- An InfiniBand network's requested `pkey`. The import records the
   allocated value.
-- **A subnet's `allocate_gateway`** on a pool that isn't routable.
-- **A `cluster_type` pinned to the newest available version.** The import
+- A subnet's `allocate_gateway` on a pool that isn't routable.
+- A `cluster_type` pinned to the newest available version. The import
   records the unversioned reference (the cluster type's `self_link`) when the
   cluster is on the newest version, and the pinned version otherwise.
   `cluster_type_resolved` always holds the bound version.
-- **A tag set both in `tags` and in the provider's `default_tags`**, to the
+- A tag set both in `tags` and in the provider's `default_tags`, to the
   same value. The import gives it to the defaults.
-- **`allow_replace` and `timeouts`**, which never reach the platform.
-- **SSH keys written in a user's `ssh_public_keys`**, on a cluster or an
-  instance group. The platform answers references to the keys, not the keys,
-  so the import records the configured keys once it has checked them against
-  the platform (see below). Write the keys in `ssh_public_keys_wo` instead and
+- `allow_replace` and `timeouts`, which never reach the platform.
+- SSH keys written in a user's `ssh_public_keys`, on a cluster or an
+  instance group. The platform returns key references only. Import checks the
+  configured keys against those references before it records the keys. See the
+  SSH key import steps below. Write the keys in `ssh_public_keys_wo` instead and
   the plan is empty.
 
 `ssh_public_keys_wo` is write-only, so it needs Terraform 1.11 or OpenTofu
@@ -180,10 +201,10 @@ pool and the allocated VLAN id. Edit it down rather than writing from scratch.
 
 ## What can't be imported
 
-- **Data sources.** They only read, and have no state.
-- **The `k0rdent_cluster_kubeconfig` ephemeral resource.** Ephemeral
+- Data sources. They only read, and have no state.
+- The `k0rdent_cluster_kubeconfig` ephemeral resource. Ephemeral
   resources are never saved to state.
-- **Anything the provider doesn't manage**, such as VPCs, node pools on their
+- Anything the provider doesn't manage, such as VPCs, node pools on their
   own, cluster types, machine types, address pools, servers and reservations.
   See the known limitations page.
 
@@ -204,7 +225,8 @@ values since then, that apply records nothing and changes nothing on the
 cluster. Recording the platform's values would taint the row, since they differ
 from the plan, and the next plan would replace the cluster. The apply's error
 gives each platform value as HCL. Set the configuration to those values and
-apply again. A delete flow can adopt before destroy without creating an
+apply again. [What happens during an apply](apply-lifecycle.md) explains how retry works.
+A delete flow can adopt before destroy without creating an
 absent cluster, with no query commands, extra workspaces, import commands or
 state edits. Put this module around the managed resource:
 
@@ -348,17 +370,16 @@ fails with a provider error.
 
 When the platform fails a create, `keep` leaves the cluster untainted with
 its UID and `state = "failed"`. The provider warns with the platform reason
-and message, and the postcondition fails the normal apply. If the create
-waited through the provisional failure window, the next normal plan replaces
-the cluster only while the same UID and create execution still report
-`failed` and the operation's `completedAt` is unchanged. A saved retry checks all three again
+and message, and the postcondition fails the normal apply. If the create waited
+through the provisional failure window, the next plan checks the UID, create
+execution and `completedAt`. It replaces the cluster only if all three still
+match and the cluster reports `failed`. A saved retry rechecks those values
 before deleting. If any changed, plan again. If the cluster recovered to
-`active`, the next plan is empty. A create kept after a timeout or an
-unconfirmed read that the platform fails later takes one more run once the
-failure window has passed: the next normal plan is an in-place update whose
-apply waits until the cluster has stayed `failed` for the window, counted from
-its operation's `completedAt`, warns that the platform failed the create and
-records it, and the plan after that replaces the cluster. An apply whose
+`active`, the next plan is empty. A create kept after a timeout or unconfirmed
+read can fail later. The next plan proposes an in-place update. Apply waits for
+the cluster to stay `failed` through the failure window, measured from the
+operation's `completedAt`. It then warns and records the failed create. The
+following plan calls for replacement. An apply whose
 `timeouts.create` ends first deletes nothing, and a same-configuration plan
 tries again, so a create timeout shorter than the window still converges. A later completion time prevents
 replacement even when the execution ID is unchanged. A missing execution ID

@@ -45,7 +45,7 @@ func readbackCreateReport(f *createVerdictFixture) createVerdict {
 	advanced := advance(createEvidence(f.record), event)
 	state := cmp.Or(f.readbackState, f.state)
 	intent := createReadbackIntent{state: state, keep: f.keep, adopt: f.adopt, created: f.created}
-	return readbackVerdict(f.id, intent, f.failure, f.diagnostics, event, advanced)
+	return readbackVerdict(f.id, intent, f.failure, nil, f.diagnostics, event, advanced)
 }
 
 func resumedCreateReport(f *createVerdictFixture) createVerdict {

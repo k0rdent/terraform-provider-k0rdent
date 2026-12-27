@@ -48,81 +48,72 @@ func (e *clusterKubeconfigEphemeral) Metadata(_ context.Context, _ ephemeral.Met
 
 func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.SchemaRequest, resp *ephemeral.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "A kubeconfig for a cluster, fetched for the length of the run and " +
-			"never written to state.\n\n" +
-			"For a cluster created in the same apply, pass `cluster_id = <cluster>.state != null ? " +
-			"<cluster>.id : null`. Terraform opens an ephemeral resource during the plan whenever its " +
-			"arguments are known, `depends_on` or not, and the cluster's `id` is known from configuration, " +
-			"so plain `.id` opens it before the cluster exists. `state` is unknown until the create runs, " +
-			"which holds the open until the apply.\n\n" +
-			"The token in it is minted for the caller when this opens, carries the caller's own " +
-			"roles (an API key gets the key's roles, not its owner's) and is short-lived (minutes " +
-			"rather than hours). The platform can't renew it, and Terraform can't hand a new one to a " +
-			"kubernetes or helm provider it has already configured. Its lifetime starts when this opens, " +
-			"which in the apply that creates the cluster is as soon as the cluster is active, not when the " +
-			"in-cluster work starts. So without `relay`, in-cluster work that runs past it fails with " +
-			"`401 Unauthorized`, and the next run opens a new one.\n\n" +
-			"With `relay = true`, this provider runs a proxy on `127.0.0.1` for the length of the run, " +
-			"and `host`, `cluster_ca_certificate`, `token` and `raw` point at it. It sends each request " +
-			"to the cluster with the platform's current token, so the kubernetes and helm providers keep " +
-			"working after the first token expires. Set it when in-cluster work can run past the token, " +
-			"such as a long Helm install or a rollout wait. It needs nothing installed on the cluster or " +
-			"this machine.\n\n" +
-			"A minute before the token expires (a quarter of its lifetime for a token under 4 minutes), " +
-			"the next request starts a fetch of a new kubeconfig. Requests keep the current token until " +
-			"the new one arrives. Only a request after the token has expired waits.\n\n" +
-			"If the API server still refuses the token with `401`, the relay fetches once and resends " +
-			"the request. It doesn't resend when the `401` could come after the request ran (from a pod, " +
-			"service or node behind a `proxy` path, or from an admission webhook), when the body is over " +
-			"4 MiB, or when the token was fetched after a `401` less than a minute ago.\n\n" +
-			"If the platform won't issue a new kubeconfig, for example because the credential was " +
-			"revoked, the request fails with `502` and the platform's reason. A fetch has the open's time " +
-			"limit (`timeouts.open` or `operation_timeout`), and fetches are at least 10 seconds apart, " +
-			"or a quarter of the token's lifetime when that's shorter.\n\n" +
-			"The kubernetes and helm providers work through the relay, and so do `kubectl` and `helm` " +
-			"run from `local-exec`, including watches, `exec`, `attach` and `port-forward`. The relay " +
-			"connects with the kubeconfig's CA, client certificate, `tls-server-name` and `proxy-url` " +
-			"(else `HTTPS_PROXY` and `NO_PROXY`), and always checks the cluster's certificate, even with " +
-			"`insecure-skip-tls-verify`.\n\n" +
-			"The relay works only on the machine running Terraform. A container started from " +
-			"`local-exec`, or anything run by `remote-exec`, can't reach it. It stops when Terraform " +
-			"closes this resource, and each plan and apply starts a new one, so a kubeconfig saved from " +
-			"`raw` stops working after the run. A kubeconfig with only a client certificate isn't " +
-			"relayed: the result connects to the cluster directly, with a warning.\n\n" +
-			"The relay listens only on `127.0.0.1`, over TLS with a CA made for the run, and accepts " +
-			"only requests carrying `token`, a random secret made for the run. The platform's token " +
-			"never leaves this provider, and neither it nor the secret is logged. During the run, any " +
-			"process on this machine holding `token` can reach the cluster with your roles.\n\n" +
-			"`host`, `cluster_ca_certificate` and `token` are the kubeconfig's current context, parsed " +
-			"and named as the kubernetes and helm providers name their own arguments, so each goes " +
-			"into those providers' configuration as it is. With no `current-context`, a kubeconfig " +
-			"with exactly one context uses that one, a leniency kubectl doesn't share.\n\n" +
-			"The parse fails closed and never fails the open. When the context can't be chosen " +
-			"(several and none current, or one that names a cluster or user the file lacks), or the " +
-			"user carries no credential this provider hands over (an exec plugin, an auth provider, " +
-			"a token or certificate file), every parsed attribute is null, `host` included, and " +
-			"Terraform shows a warning that says what it found. A null `host` keeps a local credential from being sent " +
-			"to this cluster, but it doesn't stop the kubernetes and helm providers: given a null " +
-			"`host` they fall back to `KUBE_HOST`, `KUBE_TOKEN`, `KUBE_CONFIG_PATH(S)`, `KUBE_CTX` and " +
-			"the rest, and reach whatever cluster those name. To stop the run instead, give this " +
-			"block `lifecycle { postcondition { condition = self.host != null && self.token != null } }` " +
-			"(with an `error_message`). For an exec plugin, wire the kubernetes provider's own `exec` " +
-			"block from `yamldecode(raw)`. `raw` is set whatever the parse makes of it.\n\n" +
-			"The platform issues a cluster's kubeconfig shortly after the cluster becomes active, so " +
-			"this waits while the cluster is creating or updating, bounded by `timeouts.open` or the " +
-			"provider's `operation_timeout`. When `cluster_id` is known at plan time this opens during " +
-			"the plan, so that bound holds a plan too.\n\n" +
-			"An active cluster with no kubeconfig, and a `failed` cluster, are tolerated for two " +
-			"minutes and then reported. It fails at once when " +
-			"the cluster does not exist or is being deleted, when the platform cannot mint a token, " +
-			"and when the read answers 404 without the service's error envelope, because then the " +
-			"request didn't reach the service.\n\n" +
-			"When the cluster's API answers `401 Unauthorized` to this kubeconfig, the kubernetes or " +
-			"helm provider reports it. Without `relay`, this provider never sees it: a run that outlives " +
-			"the token gets that answer, and running again opens a new one. A `401` on a fresh token: report it to your platform " +
-			"operator with the cluster's id and the time.\n\n" +
-			"It can't be imported, because there's nothing to import into: an ephemeral resource " +
-			"keeps no state. Open it again in each run instead.",
+		MarkdownDescription: "A kubeconfig for a cluster, fetched for the length of the run and never written to state.\n\nFor " +
+			"a cluster created in the same apply, pass `cluster_id = <cluster>.state != null ? <cluster>.id " +
+			": null`. Terraform opens an ephemeral resource at plan time when its arguments are known, even " +
+			"with `depends_on`. The cluster's `id` comes from configuration. A plain `.id` reference can " +
+			"open the resource before the cluster exists. `state` is unknown until the create runs, which " +
+			"holds the open until the apply.\n\nThe platform mints a token for the caller as the resource " +
+			"opens. It lasts minutes and carries the caller's roles. With an API key, those are the key's " +
+			"roles. The platform can't renew it, and Terraform can't hand a new one to a kubernetes or helm " +
+			"provider it has already configured. The lifetime starts when the resource opens. During " +
+			"cluster creation, this happens as soon as the cluster becomes active. In-cluster work may " +
+			"start later. So without `relay`, in-cluster work that runs past it fails with `401 " +
+			"Unauthorized`, and the next run opens a new one.\n\nWith `relay = true`, this provider runs a " +
+			"proxy on `127.0.0.1` for the length of the run, and `host`, `cluster_ca_certificate`, `token` " +
+			"and `raw` point at it. It sends each request to the cluster with the platform's current token, " +
+			"so the kubernetes and helm providers keep working after the first token expires. Set it when " +
+			"in-cluster work can run past the token, such as a long Helm install or a rollout wait. It " +
+			"needs nothing installed on the cluster or this machine.\n\nA request triggers a new kubeconfig " +
+			"fetch in the last minute of the token's lifetime. For lifetimes under 4 minutes, it uses the " +
+			"last quarter instead. Requests keep the current token until the new one arrives. Only a " +
+			"request after the token has expired waits.\n\nIf the API server still refuses the token with " +
+			"`401`, the relay fetches once and resends the request. The relay won't retry if the `401` " +
+			"could arrive after the request ran. This includes replies from a pod, service or node on a " +
+			"`proxy` path, or an admission webhook. It also skips retry for bodies over 4 MiB or when it " +
+			"fetched a token after `401` less than a minute ago.\n\nIf the platform won't issue a new " +
+			"kubeconfig, for example because the credential was revoked, the request fails with `502` and " +
+			"the platform's reason. Each fetch uses the open timeout from `timeouts.open` or " +
+			"`operation_timeout`. Fetches are at least 10 seconds apart, or a quarter of the token lifetime " +
+			"apart if that interval is shorter.\n\nThe kubernetes and helm providers work through the relay, " +
+			"and so do `kubectl` and `helm` run from `local-exec`, including watches, `exec`, `attach` and " +
+			"`port-forward`. The relay connects with the kubeconfig's CA, client certificate, " +
+			"`tls-server-name` and `proxy-url` (else `HTTPS_PROXY` and `NO_PROXY`), and always checks the " +
+			"cluster's certificate, even with `insecure-skip-tls-verify`.\n\nThe relay works only on the " +
+			"machine running Terraform. A container started from `local-exec`, or anything run by " +
+			"`remote-exec`, can't reach it. The relay stops when Terraform closes the resource. Each plan " +
+			"and apply starts its own relay. A kubeconfig saved from `raw` stops working after the run. A " +
+			"kubeconfig with only a client certificate isn't relayed: the result connects to the cluster " +
+			"directly, with a warning.\n\nThe relay listens only on `127.0.0.1` and uses TLS with a CA made " +
+			"for the run. It accepts requests carrying `token`, a secret generated for that run. The " +
+			"platform's token never leaves this provider, and neither it nor the secret is logged. During " +
+			"the run, any process on this machine holding `token` can reach the cluster with your roles.\n\n" +
+			"The provider parses `host`, `cluster_ca_certificate` and `token` from the current kubeconfig " +
+			"context. Use the values as arguments of the same name in the Kubernetes and Helm providers. " +
+			"With no `current-context`, a kubeconfig with exactly one context uses that one, a leniency " +
+			"kubectl doesn't share.\n\nThe parse fails closed and never fails the open. All parsed " +
+			"attributes, including `host`, are null if the context or credential can't be used. A context " +
+			"may be missing, ambiguous or refer to a missing cluster or user. Unsupported credentials " +
+			"include exec plugins, auth providers and token or certificate files. Terraform warns with the " +
+			"reason. A null `host` prevents this configuration from sending a local credential to this " +
+			"cluster. Given a null `host`, the Kubernetes and Helm providers fall back to environment " +
+			"settings. These include `KUBE_HOST`, `KUBE_TOKEN`, `KUBE_CONFIG_PATH(S)` and `KUBE_CTX`. Those " +
+			"settings can point to another cluster. To stop the run instead, give this block `lifecycle { " +
+			"postcondition { condition = self.host != null && self.token != null } }` (with an " +
+			"`error_message`). For an exec plugin, wire the kubernetes provider's own `exec` block from " +
+			"`yamldecode(raw)`. `raw` is set whatever the parse makes of it.\n\nThe platform issues a " +
+			"kubeconfig shortly after a cluster becomes active. The resource waits while the cluster is " +
+			"creating or updating, up to `timeouts.open` or the provider's `operation_timeout`. When " +
+			"`cluster_id` is known at plan time this opens during the plan, so that bound holds a plan too.\n" +
+			"\nAn active cluster with no kubeconfig, and a `failed` cluster, are tolerated for two minutes " +
+			"and then reported. The resource fails immediately if the cluster is missing or being deleted. " +
+			"It also fails immediately if the platform can't mint a token. A 404 without the service error " +
+			"envelope fails immediately because the request never reached the service.\n\nWhen the cluster's API answers `401 " +
+			"Unauthorized` to this kubeconfig, the kubernetes or helm provider reports it. Without `relay`, " +
+			"this provider never sees it: a run that outlives the token gets that answer, and running again " +
+			"opens a new one. A `401` on a fresh token: report it to your platform operator with the " +
+			"cluster's id and the time.\n\nIt can't be imported, because there's nothing to import into: an " +
+			"ephemeral resource keeps no state. Open it again in each run instead.",
 		Blocks: map[string]schema.Block{
 			nameTimeouts: timeouts.Block(ctx),
 		},
@@ -157,11 +148,11 @@ func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.Sch
 			},
 			"host": schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "The API server URL of the kubeconfig's current context, for the " +
-					"`host` of the kubernetes and helm providers. Null whenever there's no credential to go " +
-					"with it. Those providers fall back to `KUBE_HOST` and the other `KUBE_*` variables when " +
-					"it's null, so a postcondition that it isn't is what keeps them off another cluster. " +
-					"With `relay`, the relay's `https://127.0.0.1:<port>`, which works only on this machine.",
+				MarkdownDescription: "The API server URL of the kubeconfig's current context, for the `host` of the kubernetes and " +
+					"helm providers. Null whenever there's no credential to go with it. When the value is null, " +
+					"those providers fall back to `KUBE_HOST` and other `KUBE_*` variables. Require a non-null " +
+					"value in a postcondition to prevent a connection to another cluster. With `relay`, the relay's " +
+					"`https://127.0.0.1:<port>`, which works only on this machine.",
 			},
 			"cluster_ca_certificate": schema.StringAttribute{
 				Computed: true,

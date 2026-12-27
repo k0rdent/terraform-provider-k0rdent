@@ -27,11 +27,11 @@ Apply times leave out how long the platform takes to build each object. The
 
 Split into several configurations, each with its own state:
 
-1. **Shared networking:** networks, subnets, security groups and VPC
+1. Shared networking: networks, subnets, security groups and VPC
    peerings.
-2. **One per cluster or instance group**, with its file stores and VPC
+2. One per cluster or instance group, with its file stores and VPC
    security group bindings.
-3. **Notifications:** webhook subscriptions.
+3. Notifications: webhook subscriptions.
 
 A configuration reads what another manages through data sources
 (`k0rdent_networks`, `k0rdent_security_groups`, `k0rdent_vpcs` and others),
@@ -65,8 +65,8 @@ Measured against the local fake, 3ms a request:
 
 ## Not covered
 
-- **A real platform at this size.** No run at 1,000 has been made against a
+- A real platform at this size. No run at 1,000 has been made against a
   real deployment yet.
-- **Timeouts at size.** Each timeout is tested on its own in unit tests.
-- **Data sources.** The figures cover none. A list data source reads every
+- Timeouts at size. Each timeout is tested on its own in unit tests.
+- Data sources. The figures cover none. A list data source reads every
   page of its collection on each plan.

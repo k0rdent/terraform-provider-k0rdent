@@ -110,13 +110,17 @@ func TestTheAdoptOnlyGuideUsesTheTestedModule(t *testing.T) {
 	}
 	for page, promises := range map[string][]string{
 		"guides/import.md": {
-			"unconfirmed read that the platform fails later takes one more run",
+			"A create kept after a timeout or unconfirmed read can fail later.",
+			"The next plan proposes an in-place update.",
+			"The following plan calls for replacement.",
 			"A readback that answers another UID or none warns the same way",
 		},
 		"resources/kubernetes_cluster.md": {
 			"operation completion time", "missing execution ID or completion time",
 			"Terraform's own `-replace` and taint-driven replacement are outside that guard",
-			"which the platform fails later, takes one more run",
+			"A create kept after a timeout or unconfirmed read can fail later.",
+			"The next plan proposes an in-place update.",
+			"A subsequent plan calls for replacement.",
 			"a read that answers another UID or none, which is never recorded as a failure",
 		},
 	} {

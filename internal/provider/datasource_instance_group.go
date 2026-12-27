@@ -59,11 +59,11 @@ func (d *instanceGroupDataSource) Metadata(_ context.Context, _ datasource.Metad
 
 func (d *instanceGroupDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One instance group, read rather than managed.\n\n" +
-			"Use it to reference a group another configuration owns. It carries the per-pool ready " +
-			"counts and the reservation phase, which is how far provisioning has actually got: the " +
-			"`" + ResourceName(instanceGroupResourceSuffix) + "` resource cannot carry those " +
-			"without reporting drift every time hardware moves underneath it.",
+		MarkdownDescription: "One instance group, read rather than managed.\n\nUse it to reference a group another " +
+			"configuration owns. The data source reports each pool's ready count and reservation phase. The " +
+			"`" +
+			ResourceName(instanceGroupResourceSuffix) +
+			"` resource leaves out those changing values so provisioning progress doesn't appear as drift.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Required:            true,

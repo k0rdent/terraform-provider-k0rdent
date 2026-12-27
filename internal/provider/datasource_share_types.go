@@ -98,22 +98,20 @@ func (d *shareTypesDataSource) Metadata(_ context.Context, _ datasource.Metadata
 
 func (d *shareTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every storage capability class offered in a region.\n\n" +
-			"A class is what a `" + ResourceName(fileStoreResourceSuffix) + "` is provisioned " +
-			"from, and its id is that resource's `share_type`. Classes are operator-authored and " +
-			"there is no published list, so this is how a configuration discovers them rather " +
-			"than hard-coding an id that may not exist in the region it is applied to.\n\n" +
-			"Region-scoped, not project-scoped: a class serves every project in its region.",
+		MarkdownDescription: "Every storage capability class offered in a region.\n\nA class is what a `" +
+			ResourceName(fileStoreResourceSuffix) +
+			"` is provisioned from, and its id is that resource's `share_type`. Operators define share " +
+			"classes. There is no published list. Use this data source to find classes in the configured " +
+			"region before choosing an ID.\n\nRegion-scoped, not project-scoped: a class serves every project " +
+			"in its region.",
 		Attributes: map[string]schema.Attribute{
 			nameRegion:           dataSourceRegionAttribute(),
 			nameDisplayNameRegex: displayNameRegexAttribute("classes"),
 			nameState:            stateFilterAttribute("classes", nameState, shareTypeStatesFilter, false),
 			"share_types": schema.ListNestedAttribute{
 				Computed: true,
-				MarkdownDescription: "The classes. Sorted by `id`.\n\n" +
-					"That order is stable when the platform reorders the catalog, but not when it " +
-					"gains a class: one sorting ahead of the rest shifts every index after it. Prefer " +
-					"`for_each` over `[0]`.",
+				MarkdownDescription: "The classes. Sorted by `id`.\n\nThe order survives a catalog reorder. Adding a class shifts " +
+					"indexes for any classes that sort after it. Prefer `for_each` over `[0]`.",
 				NestedObject: schema.NestedAttributeObject{Attributes: shareTypeEntryAttributes()},
 			},
 			"ids": schema.ListAttribute{

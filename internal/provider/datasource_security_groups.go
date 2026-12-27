@@ -122,11 +122,9 @@ func (d *securityGroupsDataSource) Schema(_ context.Context, _ datasource.Schema
 			nameState:            stateFilterAttribute("groups", nameState, securityGroupStatesFilter, true),
 			nameSecurityGroups: schema.ListNestedAttribute{
 				Computed: true,
-				MarkdownDescription: "The groups, sorted by `id`, which is the group's name and " +
-					"never changes. That order is stable under a reorder upstream but not under " +
-					"an insertion: a new group sorting ahead of one you read shifts every later " +
-					"index, so drive dependent resources with `for_each` rather than " +
-					"`security_groups[0]`.",
+				MarkdownDescription: "The groups, sorted by `id`, which is the group's name and never changes. The order survives an " +
+					"upstream reorder. Inserting a group shifts every later index. Drive dependent resources with " +
+					"`for_each`. An index such as `security_groups[0]` can point at another group later.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"id":            schema.StringAttribute{Computed: true, MarkdownDescription: "The group's name."},
@@ -223,15 +221,13 @@ func (d *effectiveSecurityGroupsDataSource) Metadata(_ context.Context, _ dataso
 
 func (d *effectiveSecurityGroupsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "The security groups that actually filter one object's interfaces, " +
-			"merged and in the order the fabric applies them.\n\n" +
-			"A `cluster` or `instance_group` read returns the merged set: the object's own " +
-			"binding plus the floor of every VPC created with it. A `vpc` read returns only that " +
-			"VPC's own binding, because the owner's groups filter traffic there too and are read " +
-			"from the owner.\n\n" +
-			"An empty list for a VPC means nothing filters interfaces in it. That is not an " +
-			"error, and it is always the case on a fabric backend with no security-group " +
-			"construct behind it, where neither binding can be enforced.",
+		MarkdownDescription: "The security groups that actually filter one object's interfaces, merged and in the order the " +
+			"fabric applies them.\n\nA `cluster` or `instance_group` read returns the merged set: the " +
+			"object's own binding plus the floor of every VPC created with it. A `vpc` read returns only " +
+			"that VPC's own binding, because the owner's groups filter traffic there too and are read from " +
+			"the owner.\n\nAn empty list for a VPC means nothing filters interfaces in it. An empty result is " +
+			"valid. Fabrics without security group support always return empty, because they can't enforce " +
+			"either binding.",
 		Attributes: map[string]schema.Attribute{
 			nameRegion:  dataSourceRegionAttribute(),
 			nameProject: dataSourceProjectAttribute(),
@@ -336,10 +332,9 @@ func (d *vpcPeeringsDataSource) Metadata(_ context.Context, _ datasource.Metadat
 
 func (d *vpcPeeringsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every peering declared under one VPC.\n\n" +
-			"**Only the ones this project created.** A counterpart's peering naming your VPC as " +
-			"its remote is that project's own resource and never appears here, so this cannot " +
-			"tell you whether a peering is half-open.",
+		MarkdownDescription: "Every peering declared under one VPC.\n\n**Only the ones this project created.** The remote " +
+			"project's peering does not appear in this list, even when it points to your VPC. The list " +
+			"can't confirm whether both sides exist.",
 		Attributes: map[string]schema.Attribute{
 			nameRegion:  dataSourceRegionAttribute(),
 			nameProject: dataSourceProjectAttribute(),

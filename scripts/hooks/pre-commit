@@ -13,7 +13,7 @@ trap 'rm -rf "$bin"' EXIT
 # Built from the clone that holds this hook, and run in the repository being
 # committed to, which is the same one unless a test points a scratch
 # repository's hooks here.
-go build -C "$repo" -o "$bin/" ./internal/tools/publictext ./internal/tools/repoaudit
+go build -C "$repo" -buildvcs=false -o "$bin/" ./internal/tools/publictext ./internal/tools/repoaudit
 "$bin/publictext" --staged
 "$bin/repoaudit" secrets --staged
 make -C "$repo" --no-print-directory hygiene-staged STAGED_REPO="$(pwd)"

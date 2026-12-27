@@ -2,35 +2,26 @@
 page_title: "Authenticating a pipeline"
 subcategory: ""
 description: |-
-  Which credential to ask for, and how to supply it without writing it down.
+  Set up and rotate the credentials your pipeline uses to run Terraform.
 ---
 
 # Authenticating a pipeline
 
-The provider reads its credential from the environment and never writes it
-anywhere.
+Use a service account to give the pipeline an identity of its own. See
+[why the provider reads credentials from the environment](credential-identity.md).
 
-## Ask for a service account, not an API key
+## Get a credential
 
-- A **service account** is its own identity with its own roles. It keeps
-  working when people leave, and it can hold several credentials at once, so
-  you can rotate without downtime.
-- An **API key** acts as the person who created it, limited to their current
-  roles. When they leave or their roles change, the pipeline breaks. The
-  provider warns when you use one.
+Ask a tenant administrator to create a service account and give you its
+client ID and client secret. Capture the secret when the platform shows it.
+The provider can't create credentials, and the platform shows the secret only once.
 
-The platform's audit log records each call under the identity you
-authenticate as, so a service account also gives you a readable audit trail.
+Grant the service account only the roles the pipeline needs. For SSH key
+checks during import, see the role in the [import guide](import.md#after-the-import-run-a-plan).
 
-## Getting one
+## Pass the credential to Terraform
 
-The provider can't create a credential. Ask a tenant administrator to create
-a service account and give you its client id and client secret. The secret is
-shown only once.
-
-## Supplying it
-
-The provider block has no credential argument. Set it in the environment:
+Set the credential in your shell before you run Terraform.
 
 ```bash
 export K0RDENT_CLIENT_ID='sa-terraform-provider@vendor.iam'
@@ -49,40 +40,19 @@ provider "k0rdent" {
 }
 ```
 
-- An API key goes in `K0RDENT_API_KEY` instead.
-- In a pipeline, keep both values in the runner's secret store and expose them
-  as environment variables to the Terraform step.
-- Never put them in a tfvars file, a variable file or version control.
+For a service account, store both values in the runner's secret store.
+Expose both as environment variables to the Terraform step. For an API key,
+set only `K0RDENT_API_KEY`. Keep credentials out of tfvars files, variable
+files and version control.
 
-## Rotation
+If a service account token request fails with 401, check the client ID and secret.
+See the [credential reference](credential-reference.md) for access and state details.
+
+## Rotate a service account secret
 
 1. Create a new credential on the service account.
 2. Update the pipeline's secret.
 3. Confirm a run works.
 4. Revoke the old credential.
 
-No configuration changes. Tokens are renewed during a run, so a long cluster
-create doesn't fail when one expires.
-
-If a token request fails with 401, check the client id and secret.
-
-## What the credential can reach
-
-Exactly what its roles allow through the API, nothing more. To limit what a
-pipeline can do, limit the service account's roles.
-
-One read needs a role beyond the compute ones: importing a cluster or
-instance group whose configuration sets SSH keys reads each key's
-fingerprint, which needs `credentials.metadata.read` bound in the resource's
-project. The [import guide](import.md) shows the narrowest role for it.
-
-## Nothing is written to state
-
-- No credential, certificate or kubeconfig is saved in Terraform state.
-- The `k0rdent_cluster_kubeconfig` ephemeral resource returns the kubeconfig
-  for the length of the run only.
-- Readiness comes from `state` on the `k0rdent_kubernetes_cluster` resource or
-  data source. The deprecated `k0rdent_cluster_kubeconfig` data source is
-  removed in v1.0.0.
-- The provider writes no files of its own and doesn't log headers or request
-  bodies.
+The Terraform configuration stays the same.

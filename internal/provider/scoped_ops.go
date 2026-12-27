@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -151,10 +152,30 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if claimedByReplacement(o.meta.claims, &resp.Diagnostics, o.states.name, s.id, func() (string, bool) {
+		return o.replacementDeleteUID(ctx, target, state, cmp.Or(heldUID(ctx, req.Private), s.uid), &resp.Diagnostics)
+	}) {
+		return
+	}
 	if o.states.destroy(ctx, o.meta.Wait, send(target, state), o.reader(target, state), &resp.Diagnostics) == deleteRefused &&
 		o.refused != nil {
 		o.refused(ctx, target, state, &resp.Diagnostics)
 	}
+}
+
+func (o scopedOps[M, B]) replacementDeleteUID(ctx context.Context, target clusterTarget, state M, uid string, diags *diag.Diagnostics) (string, bool) {
+	if uid != "" {
+		return uid, true
+	}
+	current, found, readDiags := o.read(ctx, target, state, state)
+	if readDiags.HasError() {
+		diags.Append(readDiags...)
+		return "", false
+	}
+	if !found {
+		return "", true
+	}
+	return current.scoped().uid, true
 }
 
 func (o scopedOps[M, B]) resume(ctx context.Context, t clusterTarget, plan, state M, what string,

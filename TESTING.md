@@ -80,7 +80,7 @@ scope test checks that a matching token cannot claim a resource in that project.
   Under a three-node budget, a type with one control-plane node and an
   empty worker pool for the cluster can leave two nodes for the group.
 - The hardware results journal records the outcome and tier for each step.
-  Set `FROM` to the failed step to resume on the same commit and landscape.
+  Set `FROM` to the failed step to resume with the same Git tree and landscape.
   For a step on another CLI, qualify it as `smoke:tofu/1.13.11` or
   `pipeline:terraform/1.17.2`. The journal names measured Tier 3 hardware
   failures and the checks waiting to be rerun. Tiers 1 and 2 and the final
@@ -88,15 +88,16 @@ scope test checks that a matching token cannot claim a resource in that project.
 
 To supply the release dispatcher with proof, add the two generated receipts
 under `ci/real-api/release-proof/` in a signed commit whose only parent is
-the tested release commit. Keep that proof commit on a separate branch. Pass
+the tagged release commit. Keep that proof commit on a separate branch. Pass
 its hash as `proof_commit` to **Dispatch signed provider release**. The
-dispatcher verifies the signature, source commit, required CLI versions and
-all required steps before building release artifacts.
+dispatcher checks the proof signature and compares the receipt trees with
+the tagged tree. It verifies the required CLI versions and steps before
+building release artifacts.
 
 When a Tier 3 check is waiting for hardware, rerun it after capacity returns.
 If the release needs to go ahead first, the release operator can set
 `accept_tier_3_hardware_wait` in the dispatch. The dispatcher still requires
-passing kind proof for all five CLIs on the same commit.
+passing kind proof for all five CLIs on the tagged tree.
 
 ## Set up
 
@@ -424,17 +425,20 @@ is local, and the HTTP backend runs in process on loopback with basic auth.
 | Set the configured token on an existing cluster, then adopt the same UID from fresh state | `TestAccPipeline_TokenToAnOlderCluster` |
 | Upgrade state written by the previous release, scale and set its create token, then adopt and destroy the same UID from a fresh HTTP backend | `TestAccPipeline_UpgradeFromPreviousRelease` |
 
+With Terraform on Unix, `make testacc` also runs
+`TestAccInstanceGroup_RecoversAnInterruptedReplacement` against the local fake.
+It holds the replacement create until after the apply exits, then checks that
+the retry plan shows the import command and that importing keeps the new UID.
+
 - The repository check requires a named pipeline acceptance test for each
   step and a row for every pipeline acceptance test.
 - The previous-release workflow runs in the separate upgrade stage under
   [`make upgrade-test`](#make-upgrade-test) or
   [`make upgrade-test-real`](#make-upgrade-test-real).
-- The second-state create, killed update, unanswered write and saved destroy
-  over a reused name depend on the fake. Against a real API,
-  `make testacc-pipeline-real` skips those cases and the failed-create subtests
-  that also depend on the fake. The scale case uses the configured worker pool
-  on a real API and scales down when the landscape provides reservations.
-  See [`make testacc-real`](#make-testacc-real) for what it needs.
+- The kind and hardware release runners check the indexed pipeline cases
+  against the API. Some cases need reservations. The scale case uses the
+  configured worker pool and scales down when reservations are available.
+  See [`make testacc-real`](#make-testacc-real) for setup.
 - The real token scope case checks that a different ID or project cannot adopt
   the cluster and that a regional cluster type mismatch fails at plan. Its
   project check needs a second authorized project in the same region.

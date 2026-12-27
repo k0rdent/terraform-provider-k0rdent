@@ -32,29 +32,26 @@ var (
 		loses: "A file store holds tenant data, and a replacement deletes the store and the data " +
 			"on it before an empty one is created."}
 	subnetTenantState = tenantState{noun: nameSubnet,
-		loses: "A subnet holds the address allocation the workloads on it use. The API has no " +
-			"update for a subnet, so any change deletes it and allocates a new one from the " +
-			"pool, which can get a different CIDR and gateway."}
+		loses: "A subnet holds the address allocation the workloads on it use. The API can't update a subnet. " +
+			"A change deletes it and allocates another from the pool. The new subnet can have a different " +
+			"CIDR or gateway."}
 	networkTenantState = tenantState{noun: nameNetwork,
 		loses: "A network carries the subnets and interfaces tenant workloads attach to, and a " +
 			"replacement deletes it and allocates a new fabric segment."}
 	projectTenantState = tenantState{noun: nameProject,
-		loses: "A project contains the tenant's clusters, networks, subnets and API keys. A " +
-			"replacement deletes it and creates another. What the old one held stays under its id " +
-			"and still counts against quota, so a new id leaves it behind and the same id gets it " +
-			"all back."}
+		loses: "A project contains the tenant's clusters, networks, subnets and API keys. A replacement " +
+			"deletes it and creates another. Objects stay under the old project's ID and count against " +
+			"quota. A different ID leaves them there. Reusing the ID restores access to them."}
 )
 
 func allowReplaceSchemaAttribute(what tenantState) schema.BoolAttribute {
 	return schema.BoolAttribute{
 		Optional: true,
-		MarkdownDescription: fmt.Sprintf("Permit a plan that replaces this %[1]s. Left out or `false`, "+
-			"a change that cannot be made in place fails the plan, naming the attribute that forces "+
-			"the replacement, instead of destroying the %[1]s and creating another. Set it to `true` "+
-			"in the same configuration as the change to let the replacement go ahead, and remove it "+
-			"afterwards to put the guard back. It is read from the configuration being planned and "+
-			"must be known at plan time. It is never sent to the platform: setting or removing it on "+
-			"its own is an update that changes nothing there.", what.noun),
+		MarkdownDescription: fmt.Sprintf("Permit a plan that replaces this %s. By default or with `false`, "+
+			"the provider refuses a change that requires replacement. The plan names the attribute that would "+
+			"force it. Set it to `true` alongside the change to permit replacement. Remove the setting afterwards "+
+			"to restore the guard. The value must be known at plan time. Setting or removing it on its own "+
+			"changes Terraform state only.", what.noun),
 	}
 }
 

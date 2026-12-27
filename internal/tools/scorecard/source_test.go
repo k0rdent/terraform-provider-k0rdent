@@ -7,6 +7,27 @@ import (
 	"testing/fstest"
 )
 
+func TestDependabotSchedulesTheProviderAndScannerModules(t *testing.T) {
+	const config = `updates:
+  - package-ecosystem: gomod
+    directories: [/, /ci/gosec, /ci/gitleaks, /ci/osv-scanner]
+    schedule: {interval: weekly}
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: weekly}
+`
+	tree := fstest.MapFS{dependabot: {Data: []byte(config)}}
+	findings, err := dependabotFailures(tree)
+	if err != nil || len(findings) != 0 {
+		t.Fatalf("scheduled source trees returned %v, %v", findings, err)
+	}
+	tree[dependabot].Data = []byte(strings.Replace(config, ", /ci/gosec", "", 1))
+	findings, err = dependabotFailures(tree)
+	if err != nil || !reflect.DeepEqual(findings, []string{"Dependabot has no scheduled gomod updates for /ci/gosec"}) {
+		t.Fatalf("missing scanner schedule returned %v, %v", findings, err)
+	}
+}
+
 func TestSourceEvidenceDistinguishesDirectSleepFromAPassedClock(t *testing.T) {
 	tree := fstest.MapFS{
 		"internal/covered/source.go": {Data: []byte("package covered; func execute() {}")},
@@ -158,6 +179,36 @@ func exercise(t, other *testing.T, reason string) {
 	want := []string{"skip_test.go:6", "skip_test.go:7", "skip_test.go:8", "skip_test.go:14", "skip_test.go:16"}
 	if evidence.skipSites != 9 || !reflect.DeepEqual(evidence.skips, want) {
 		t.Errorf("reasonless skips = %v out of %d, want %v out of 9", evidence.skips, evidence.skipSites, want)
+	}
+}
+
+func TestNativeGosecBudgetPinsPackageConstants(t *testing.T) {
+	t.Parallel()
+	const name = "fixture.go"
+	const declaration = `const ExampleTag = "platform/example-tag"`
+	const content = "package fixture\n" + declaration + " // #nosec G101 -- This is a platform tag.\n"
+	budget := map[gosecSite]string{{file: name, statement: declaration}: "G101"}
+	for _, tc := range []struct {
+		name, src string
+		allowed   bool
+	}{
+		{"exact", content, true},
+		{"changed value", strings.Replace(content, "example-tag", "other-tag", 1), false},
+		{"different constant", strings.Replace(content, "ExampleTag", "OtherTag", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evidence, err := inspectSource(fstest.MapFS{name: {Data: []byte(tc.src)}}, []string{name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules, failures := checkGosecBudget(evidence.gosec, budget)
+			if tc.allowed && (rules != 1 || len(failures) != 0) {
+				t.Fatalf("checked %d rules with failures %v, want one approved rule", rules, failures)
+			}
+			if !tc.allowed && !strings.Contains(strings.Join(failures, "\n"), "has no approved statement") {
+				t.Fatalf("failures = %v, want an unapproved declaration", failures)
+			}
+		})
 	}
 }
 

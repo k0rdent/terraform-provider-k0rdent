@@ -70,13 +70,11 @@ func (d *networkDataSource) Metadata(_ context.Context, _ datasource.MetadataReq
 
 func (d *networkDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One network, by name, read rather than managed.\n\n" +
-			"Unlike the resource, this reads a cluster-provisioned network as readily as a tenant " +
-			"one. Those carry a `cluster_id`, cannot be written through the tenant API at all, and " +
-			"are what a module has to find when it needs to place a workload beside a cluster's own " +
-			"subnet.\n\n" +
-			"The fabric-specific values are flattened rather than nested by kind, because a reader " +
-			"is asking what this network resolved to rather than declaring which kind to build.",
+		MarkdownDescription: "One network, by name, read rather than managed.\n\nUnlike the resource, this reads a " +
+			"cluster-provisioned network as readily as a tenant one. These networks carry a `cluster_id`. " +
+			"The tenant API can't write them. Look them up to place a workload beside a cluster's own " +
+			"subnet.\n\nThe data source flattens fabric-specific values. It reports the resolved settings for " +
+			"an existing network.",
 		Attributes: map[string]schema.Attribute{
 			"id":        schema.StringAttribute{Required: true, MarkdownDescription: "The network's name.", Validators: []validator.String{urlSafeIdentifier}},
 			nameRegion:  dataSourceRegionAttribute(),
@@ -208,10 +206,9 @@ func (d *subnetDataSource) Metadata(_ context.Context, _ datasource.MetadataRequ
 
 func (d *subnetDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One subnet, by name, read rather than managed.\n\n" +
-			"The CIDR is what this is usually read for: the block is chosen by the platform from " +
-			"an address pool, so a configuration that has to route to a subnet somebody else " +
-			"created cannot know it any other way.",
+		MarkdownDescription: "One subnet, by name, read rather than managed.\n\nRead this data source to find the subnet's " +
+			"CIDR. The platform selects it from an address pool. A configuration routing to an existing " +
+			"subnet can read the assigned block here.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Required: true, MarkdownDescription: "The subnet's name.", Validators: []validator.String{urlSafeIdentifier}},
 			nameNetwork: schema.StringAttribute{
@@ -340,17 +337,15 @@ func (d *securityGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 		return
 	}
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One security group, by name, read rather than managed.\n\n" +
-			"`owner_kind` is the attribute to read before doing anything with the result. `vpc` " +
-			"marks a VPC's default group, which the platform owns: it cannot be changed or " +
-			"deleted, and it can be bound only to the VPC named by `owner_id`. Binding it back to " +
-			"that VPC is how to keep it alongside your own groups; binding it anywhere else is " +
-			"refused at apply rather than at plan.\n\n" +
-			"`ingress` and `egress` are the group's own rules, in the order they're matched. " +
-			"A VPC's default group can't be managed, so this is how to read what it allows. " +
-			"A group is rarely all that filters an interface: the `" +
-			ResourceName("effective_security_groups") + "` data source says which groups reach " +
-			"one, and in what order.",
+		MarkdownDescription: "One security group, by name, read rather than managed.\n\n`owner_kind` is the attribute to read " +
+			"before doing anything with the result. `vpc` marks a platform-owned default group. You can't " +
+			"change or delete it. Bind it only to the VPC named by `owner_id`. Bind it back to its own VPC " +
+			"to keep it alongside your groups. Apply refuses a binding to any other VPC.\n\n`ingress` and " +
+			"`egress` are the group's own rules, in the order they're matched. A VPC's default group can't " +
+			"be managed, so this is how to read what it allows. A group is rarely all that filters an " +
+			"interface: the `" +
+			ResourceName("effective_security_groups") +
+			"` data source says which groups reach one, and in what order.",
 		Attributes: map[string]schema.Attribute{
 			"id":            schema.StringAttribute{Required: true, MarkdownDescription: "The group's name.", Validators: []validator.String{urlSafeIdentifier}},
 			nameRegion:      dataSourceRegionAttribute(),
@@ -468,11 +463,9 @@ func (d *vpcPeeringDataSource) Metadata(_ context.Context, _ datasource.Metadata
 
 func (d *vpcPeeringDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One VPC peering, by name, read rather than managed.\n\n" +
-			"A peering joins two VPCs, and a VPC comes with a cluster or an instance group " +
-			"rather than being created directly, so the two sides of a peering routinely belong " +
-			"to different configurations. This is how the side that did not create it sees whether " +
-			"it is established.",
+		MarkdownDescription: "One VPC peering, by name, read rather than managed.\n\nA peering joins two VPCs. The platform " +
+			"creates each VPC with a cluster or instance group. The two sides often belong to different " +
+			"configurations. This is how the side that did not create it sees whether it is established.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Required: true, MarkdownDescription: "The peering's name.", Validators: []validator.String{urlSafeIdentifier}},
 			"vpc": schema.StringAttribute{

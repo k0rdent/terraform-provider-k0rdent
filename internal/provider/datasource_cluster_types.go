@@ -69,9 +69,8 @@ func (d *clusterTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			},
 			"include_deprecated": schema.BoolAttribute{
 				Optional: true,
-				MarkdownDescription: "Include the ClusterTypes the platform hides by default: the `deprecated` " +
-					"ones, and on a platform that lists each type at its latest `available` version, " +
-					"every one with no `available` version.",
+				MarkdownDescription: "Include the `deprecated` ClusterTypes the platform hides by default. If it lists types at " +
+					"their latest `available` version, this also includes types with no `available` version.",
 			},
 			nameDisplayNameRegex: displayNameRegexAttribute("ClusterTypes"),
 			nameStatus: func() schema.StringAttribute {
@@ -84,9 +83,9 @@ func (d *clusterTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			}(),
 			"cluster_types": schema.ListNestedAttribute{
 				Computed: true,
-				MarkdownDescription: "The catalog. Sorted by `id`, then `self_link`. The order holds " +
-					"across reads, but a new entry sorting above an existing one shifts every index " +
-					"below it, so iterate with `for_each` rather than reading `cluster_types[0]`.",
+				MarkdownDescription: "The catalog. Sorted by `id`, then `self_link`. The order holds across reads. Inserting an " +
+					"entry shifts all later indexes. Use `for_each` for stable keys. An index such as " +
+					"`cluster_types[0]` can refer to a different entry later.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"id": schema.StringAttribute{
@@ -218,15 +217,13 @@ func (d *clusterTypeDataSource) Metadata(_ context.Context, _ datasource.Metadat
 
 func (d *clusterTypeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One ClusterType, including its node pools.\n\n" +
-			"The catalog list does not carry node pools, and pool ids are what a cluster's " +
-			"`node_pool` map is keyed by, so this is the data source that tells you which pools " +
-			"exist, what they are for, and what node counts they accept.\n\n" +
-			"It reads the ClusterType at its latest `available` version, the one a cluster " +
-			"created from `self_link` binds. A ClusterType with no `available` version is read " +
-			"at its latest version, `status` shows that version's `draft` or `deprecated`, and a " +
-			"cluster can't be created from its `self_link`. Platform API 1.3 reads every " +
-			"ClusterType at its latest version, whatever its status.",
+		MarkdownDescription: "One ClusterType, including its node pools.\n\nThe catalog list omits node pools. This data " +
+			"source gives the pool IDs, purposes and allowed node counts. Use the IDs as keys in the " +
+			"cluster's `node_pool` map.\n\nIt reads the ClusterType at its latest `available` version, the " +
+			"one a cluster created from `self_link` binds. Without an `available` version, " +
+			"the provider reads the latest version. `status` shows whether it's `draft` or `deprecated`. You can't " +
+			"create a cluster from that version's `self_link`. Platform API 1.3 reads every ClusterType at " +
+			"its latest version, whatever its status.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Required:            true,

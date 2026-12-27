@@ -4,7 +4,7 @@ page_title: "k0rdent_share_types Data Source - k0rdent"
 subcategory: ""
 description: |-
   Every storage capability class offered in a region.
-  A class is what a k0rdent_file_store is provisioned from, and its id is that resource's share_type. Classes are operator-authored and there is no published list, so this is how a configuration discovers them rather than hard-coding an id that may not exist in the region it is applied to.
+  A class is what a k0rdent_file_store is provisioned from, and its id is that resource's share_type. Operators define share classes. There is no published list. Use this data source to find classes in the configured region before choosing an ID.
   Region-scoped, not project-scoped: a class serves every project in its region.
 ---
 
@@ -12,7 +12,7 @@ description: |-
 
 Every storage capability class offered in a region.
 
-A class is what a `k0rdent_file_store` is provisioned from, and its id is that resource's `share_type`. Classes are operator-authored and there is no published list, so this is how a configuration discovers them rather than hard-coding an id that may not exist in the region it is applied to.
+A class is what a `k0rdent_file_store` is provisioned from, and its id is that resource's `share_type`. Operators define share classes. There is no published list. Use this data source to find classes in the configured region before choosing an ID.
 
 Region-scoped, not project-scoped: a class serves every project in its region.
 
@@ -42,7 +42,7 @@ data "k0rdent_share_types" "eu" {
 ### Optional
 
 - `display_name_regex` (String) Return only the classes whose `display_name` matches this regular expression, in the RE2 syntax Terraform's own `regex` function takes. The match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One with no `display_name` never matches. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Must be a regular expression in RE2 syntax.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `state` (String) Return only the classes whose `state` is this value. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Value must be one of: ["creating" "active" "deleting" "failed"].
 
 ### Read-Only
@@ -50,7 +50,7 @@ data "k0rdent_share_types" "eu" {
 - `ids` (List of String) Just the ids, for `for_each` and `contains`. Sorted by `id` alongside `share_types`, so `ids[i]` is the id of `share_types[i]`.
 - `share_types` (Attributes List) The classes. Sorted by `id`.
 
-That order is stable when the platform reorders the catalog, but not when it gains a class: one sorting ahead of the rest shifts every index after it. Prefer `for_each` over `[0]`. (see [below for nested schema](#nestedatt--share_types))
+The order survives a catalog reorder. Adding a class shifts indexes for any classes that sort after it. Prefer `for_each` over `[0]`. (see [below for nested schema](#nestedatt--share_types))
 
 <a id="nestedatt--share_types"></a>
 ### Nested Schema for `share_types`

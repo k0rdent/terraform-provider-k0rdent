@@ -16,12 +16,13 @@ import (
 )
 
 const (
-	ciPath        = ".github/workflows/ci.yml"
-	dependabot    = ".github/dependabot.yml"
-	workflowPins  = "TestWorkflowActionsPassThisRepository"
-	pipelineIndex = "TestPipelineAcceptanceTestsAreIndexed"
-	releaseConfig = "TestReleasePublishingAcceptsCurrentConfig"
-	releaseSign   = "TestProtectedReleaseSigningAcceptsCurrentWorkflows"
+	ciPath         = ".github/workflows/ci.yml"
+	dependabot     = ".github/dependabot.yml"
+	workflowPins   = "TestWorkflowActionsPassThisRepository"
+	pipelineIndex  = "TestPipelineAcceptanceTestsAreIndexed"
+	releaseConfig  = "TestReleasePublishingAcceptsCurrentConfig"
+	releaseSign    = "TestProtectedReleaseSigningAcceptsCurrentWorkflows"
+	goModEcosystem = "gomod"
 )
 
 type workflow struct {
@@ -53,21 +54,9 @@ func assess(tree fs.FS, paths []string, source sourceEvidence, tests repoTests) 
 	if err := readYAML(tree, ciPath, &ci); err != nil {
 		return nil, err
 	}
-	var deps struct {
-		Updates []struct {
-			Ecosystem string            `yaml:"package-ecosystem"`
-			Directory string            `yaml:"directory"`
-			Schedule  map[string]string `yaml:"schedule"`
-		} `yaml:"updates"`
-	}
-	if err := readYAML(tree, dependabot, &deps); err != nil {
+	dependencyFailures, err := dependabotFailures(tree)
+	if err != nil {
 		return nil, err
-	}
-	ecosystems := map[string]bool{}
-	for _, update := range deps.Updates {
-		if update.Directory == "/" && update.Schedule["interval"] != "" {
-			ecosystems[update.Ecosystem] = true
-		}
 	}
 	publicCount, invalidNames, err := publicTypeNames(tree, paths)
 	if err != nil {
@@ -81,7 +70,8 @@ func assess(tree fs.FS, paths []string, source sourceEvidence, tests repoTests) 
 	)
 	unitAndAcceptance = append(unitAndAcceptance, raceTestFailures(executeChecker)...)
 	nativeRules, gosecFailures := checkGosecBudget(source.gosec, gosecBudget)
-	suppressionFailures := slices.Concat(source.nolint, gosecFailures, ci.missingCommands("test", "make nolint-check"))
+	suppressionFailures := slices.Concat(source.nolint, gosecFailures,
+		ci.missingCommands("gosec-budget", "make nolint-check", "gosec-budget", "make gosec-check"))
 	return []result{
 		{"Test strength / no direct sleeps in Go tests", 12, fmt.Sprintf("AST found %d direct time.Sleep calls.", len(source.sleeps)), source.sleeps},
 		{"Test strength / Go packages have runnable tests", 12, fmt.Sprintf("%d of %d testable Go packages declare a runnable Test or Fuzz entry point.", source.packages-len(source.untested), source.packages), source.untested},
@@ -91,13 +81,13 @@ func assess(tree fs.FS, paths []string, source sourceEvidence, tests repoTests) 
 		{"Gate integrity / all CI jobs count toward CI", 9, ciPath + " requires every job and checks each result for success.", ci.aggregateFailures()},
 		{"Gate integrity / real API and pipeline checks", 8, "Checks the real API record and its negative control in CI, and runs the TESTING.md index test.",
 			append(ci.missingCommands("real-api-record", "make real-api-record-check", "real-api-record", "make real-api-check-test"), tests.failures(pipelineIndex)...)},
-		{"Gate integrity / lint reasons and native gosec exception budget", 8,
-			fmt.Sprintf("Checked %d Go lint directives and %d native gosec rule exceptions.", source.suppressions, nativeRules),
+		{"Gate integrity / lint reasons, native gosec and exception budget", 8,
+			fmt.Sprintf("Checked %d Go lint directives and %d native gosec rule exceptions, and verified the native scan runs in CI.", source.suppressions, nativeRules),
 			suppressionFailures},
 		{"Supply chain / GitHub Actions pins and checkout credentials", 8, "Checks action pins, checkout credentials, lint beyond go vet and an enforced Go formatter.",
 			slices.Concat(ci.missingCommands("release-validation", "make workflow-actions-test"), tests.failures(workflowPins), quality)},
-		{"Supply chain / dependency updates and vulnerability scanning", 8, dependabot + " schedules gomod and github-actions, with govulncheck wired in CI.",
-			append(ci.missingCommands("vulncheck", "make vulncheck"), missingEcosystems(ecosystems)...)},
+		{"Supply chain / dependency updates and vulnerability scanning", 8, dependabot + " schedules the provider, Go scanner modules and GitHub Actions, with govulncheck and OSV-Scanner in CI.",
+			append(ci.missingCommands("vulncheck", "make vulncheck", "osv", "make osv-check", "osv", "make osv-test"), dependencyFailures...)},
 		{"Supply chain / secret and workflow scanners with negative controls", 5, ciPath + " runs gitleaks and zizmor with their negative-control targets.",
 			ci.missingCommands("secrets", "make secrets-check", "secrets", "make secrets-test", "hygiene", "make zizmor", "hygiene", "make zizmor-test")},
 		{"Supply chain / release evidence and signing", 4, "Runs repository tests for publishing settings, signed checksums, SBOMs and the protected signing workflow.",
@@ -157,14 +147,33 @@ func (ci workflow) aggregateFailures() []string {
 	return append(failures, "CI does not always fail when a required job fails or is skipped")
 }
 
-func missingEcosystems(ecosystems map[string]bool) []string {
-	var findings []string
-	for _, kind := range []string{"gomod", "github-actions"} {
-		if !ecosystems[kind] {
-			findings = append(findings, "Dependabot has no scheduled updates for "+kind)
+func dependabotFailures(tree fs.FS) ([]string, error) {
+	var deps struct {
+		Updates []struct {
+			Ecosystem   string            `yaml:"package-ecosystem"`
+			Directory   string            `yaml:"directory"`
+			Directories []string          `yaml:"directories"`
+			Schedule    map[string]string `yaml:"schedule"`
+		} `yaml:"updates"`
+	}
+	if err := readYAML(tree, dependabot, &deps); err != nil {
+		return nil, err
+	}
+	scheduled := make(map[string][]string)
+	for _, update := range deps.Updates {
+		if update.Schedule["interval"] != "" {
+			scheduled[update.Ecosystem] = append(scheduled[update.Ecosystem], update.Directory)
+			scheduled[update.Ecosystem] = append(scheduled[update.Ecosystem], update.Directories...)
 		}
 	}
-	return findings
+	required := [][2]string{{goModEcosystem, "/"}, {goModEcosystem, "/ci/gosec"}, {goModEcosystem, "/ci/gitleaks"}, {goModEcosystem, "/ci/osv-scanner"}, {"github-actions", "/"}}
+	var findings []string
+	for _, scope := range required {
+		if !slices.Contains(scheduled[scope[0]], scope[1]) {
+			findings = append(findings, fmt.Sprintf("Dependabot has no scheduled %s updates for %s", scope[0], scope[1]))
+		}
+	}
+	return findings, nil
 }
 
 type repoTests struct {

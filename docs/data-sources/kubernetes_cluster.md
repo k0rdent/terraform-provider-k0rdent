@@ -4,7 +4,7 @@ page_title: "k0rdent_kubernetes_cluster Data Source - k0rdent"
 subcategory: ""
 description: |-
   One Kubernetes cluster, read rather than managed.
-  Use it to reference a cluster another configuration owns, without taking ownership of it. It carries more than the k0rdent_kubernetes_cluster resource does: health, the control plane's state, the platform's state message and the current operation all change without the configuration changing, so the resource cannot carry them without reporting drift on every refresh, and a read-only form can.
+  Use it to reference a cluster another configuration owns, without taking ownership of it. The data source reports health, control plane state, the platform's state message and the current operation. The k0rdent_kubernetes_cluster resource omits these observations so changes don't appear as drift.
   An upgrade in progress shows as upgrade_target_version_id, with its phase and start time under operation.
   It does not return the control plane's CA certificate yet. The k0rdent_cluster_kubeconfig ephemeral resource carries it.
 ---
@@ -13,7 +13,7 @@ description: |-
 
 One Kubernetes cluster, read rather than managed.
 
-Use it to reference a cluster another configuration owns, without taking ownership of it. It carries more than the `k0rdent_kubernetes_cluster` resource does: health, the control plane's state, the platform's state message and the current operation all change without the configuration changing, so the resource cannot carry them without reporting drift on every refresh, and a read-only form can.
+Use it to reference a cluster another configuration owns, without taking ownership of it. The data source reports health, control plane state, the platform's state message and the current operation. The `k0rdent_kubernetes_cluster` resource omits these observations so changes don't appear as drift.
 
 An upgrade in progress shows as `upgrade_target_version_id`, with its phase and start time under `operation`.
 
@@ -74,12 +74,12 @@ output "api_endpoint" {
 
 ### Required
 
-- `id` (String) The cluster's name, which is its id. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) The cluster's name, which is its id. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 
@@ -89,7 +89,7 @@ output "api_endpoint" {
 - `control_plane_desired_replicas` (Number) Control plane replicas the hosted control plane's spec asks for. Null whenever `control_plane_state` is.
 - `control_plane_message` (String) Why `control_plane_state` is what it is. Free text to show, not to parse. Null whenever `control_plane_state` is.
 - `control_plane_ready_replicas` (Number) Control plane replicas passing their readiness probe, to read against `control_plane_desired_replicas`. Null whenever `control_plane_state` is, and a 0 here is a real reading.
-- `control_plane_state` (String) The platform's judgement of a hosted control plane: `ready`, `provisioning`, `progressing`, `degraded`, `unavailable`, `deleting` or `unknown`. `ready` means the tenant API server answers. `progressing` covers both a scale and a version rollout; compare `control_plane_version` with the bound ClusterType version to tell them apart. Null until a hosted control plane has been observed, and always null on a standalone one.
+- `control_plane_state` (String) The platform's judgement of a hosted control plane: `ready`, `provisioning`, `progressing`, `degraded`, `unavailable`, `deleting` or `unknown`. `ready` means the tenant API server answers. `progressing` covers both a scale and a version rollout. Compare `control_plane_version` with the bound ClusterType version to tell them apart. Null until a hosted control plane has been observed, and always null on a standalone one.
 - `control_plane_version` (String) The version the hosted control plane is actually running. It lags the bound ClusterType version while an upgrade rolls out. Empty until a replica is ready, and null whenever `control_plane_state` is.
 - `description` (String) Free-form text describing it, for people to read.
 - `display_name` (String) Human-friendly name, for display only.
@@ -107,7 +107,7 @@ output "api_endpoint" {
 - `state_reason` (String) Machine-readable cause of a `failed` state, such as `INSUFFICIENT_CAPACITY`. Stable enough to branch on, unlike `state_message`. Null when no failure is recorded.
 - `tags` (Map of String) User-defined labels, as key-value pairs.
 - `uid` (String) The platform's unique id for this cluster, a UUID. Unlike `id`, it's never reused: another cluster created later under the same `id` gets a different one.
-- `upgrade_target_version_id` (String) Id of the ClusterType version an upgrade in flight is moving to. Null when no upgrade is in flight. On success `cluster_type` moves to it; on failure this is cleared and `cluster_type` stays where it was.
+- `upgrade_target_version_id` (String) Id of the ClusterType version an upgrade in flight is moving to. Null when no upgrade is in flight. On success, `cluster_type` moves to this version. On failure, the target clears and `cluster_type` stays at the prior version.
 
 <a id="nestedatt--node_pools"></a>
 ### Nested Schema for `node_pools`

@@ -161,17 +161,23 @@ type gosecDirective struct {
 const (
 	repoAuditInstallPath = "internal/tools/repoaudit/install.go"
 	repoAuditMainPath    = "internal/tools/repoaudit/main.go"
+	checkedCommandRules  = "G204 G702"
 )
 
-// Keep the native gosec rules pinned to their AST targets. The line of a
-// target can move. A different statement needs its own review.
+// Pin the native gosec rules to statements so moving a line needs no budget change.
 var gosecBudget = map[gosecSite]string{
-	{repoAuditInstallPath, "(auditSystem).install", `unpack := exec.Command("tar", "-xzf", "-", "-C", a.temp, tool)`}:                                         "G204",
-	{repoAuditInstallPath, "(auditSystem).openCache", "if err := os.MkdirAll(override, 0o750); err != nil {\n\treturn nil, err\n}"}:                           "G703",
-	{repoAuditInstallPath, "(auditSystem).verifiedArchive", `download := exec.Command("curl", "-fsSL", "--retry", "3", "-o", dst, "--", pin.url)`}:            "G204",
-	{repoAuditMainPath, "(auditSystem).secretArgs", `copyIndex := exec.Command("git", "checkout-index", "--all", "--prefix="+tree+string(os.PathSeparator))`}: "G204",
-	{repoAuditMainPath, "(auditSystem).resolveCommit", `cmd := exec.Command("git", "rev-parse", "--verify", "--end-of-options", revision+"^{commit}")`}:       "G204 G702",
-	{repoAuditMainPath, "(auditSystem).invokeAudit", `return a.command(exec.Command(binary, args...))`}:                                                       "G204 G702",
+	{repoAuditInstallPath, "(auditSystem).buildGoTool", `build := exec.Command("go", "-C", filepath.Join("ci", tool), "build", "-mod=readonly", "-trimpath", "-o", binary, pkg)`}:  checkedCommandRules,
+	{repoAuditInstallPath, "(auditSystem).buildZizmor", `unpack := exec.Command("tar", "-xzf", "-", "-C", a.temp, "--strip-components=1")`}:                                        "G204",
+	{repoAuditInstallPath, "(auditSystem).buildZizmor", `build := exec.Command("cargo", "install", "--locked", "--no-track", "--bin", "zizmor", "--path", ".", "--root", a.temp)`}: checkedCommandRules,
+	{repoAuditInstallPath, "(auditSystem).openCache", "if err := os.MkdirAll(override, 0o750); err != nil {\n\treturn nil, err\n}"}:                                                "G703",
+	{repoAuditInstallPath, "(auditSystem).verifiedArchive", `download := exec.Command("curl", "-fsSL", "--retry", "3", "-o", dst, "--", pin.url)`}:                                 "G204",
+	{repoAuditMainPath, "(auditSystem).secretArgs", `copyIndex := exec.Command("git", "checkout-index", "--all", "--prefix="+tree+string(os.PathSeparator))`}:                      "G204",
+	{repoAuditMainPath, "(auditSystem).resolveCommit", `cmd := exec.Command("git", "rev-parse", "--verify", "--end-of-options", revision+"^{commit}")`}:                            checkedCommandRules,
+	{repoAuditMainPath, "(auditSystem).runAudit", `return a.command(exec.Command(binary, args...))`}:                                                                               checkedCommandRules,
+	{
+		file:      "internal/provider/create_converge.go",
+		statement: "const createTokenRetryAdvice = \"A retry recovers an interrupted create without an import only when `create_token` was set before the first apply.\"",
+	}: "G101",
 }
 
 var gosecComment = regexp.MustCompile(`^//[ \t]*#nosec[ \t]+(G[0-9]{3}(?:[ \t]+G[0-9]{3})*)[ \t]+--[ \t]+\S.*$`)
@@ -183,7 +189,7 @@ func (e *sourceEvidence) inspectGosec(set *token.FileSet, file *ast.File, name s
 				text := comment.Text
 				if strings.Contains(text, "#nosec") || strings.Contains(text, "gosec:disable") {
 					line := fmt.Sprintf("%s:%d", name, set.PositionFor(comment.Pos(), false).Line)
-					site := gosecTarget(file, name, target)
+					site := gosecTarget(file, name, target, comment)
 					e.gosec = append(e.gosec, gosecDirective{site: site, line: line, rules: gosecRules(text)})
 				}
 			}
@@ -201,7 +207,10 @@ func gosecRules(text string) string {
 	return strings.Join(rules, " ")
 }
 
-func gosecTarget(file *ast.File, name string, target ast.Node) gosecSite {
+func gosecTarget(file *ast.File, name string, target ast.Node, comment *ast.Comment) gosecSite {
+	if declaration := gosecPackageConstant(file, comment); declaration != "" {
+		return gosecSite{file: name, statement: declaration}
+	}
 	statement, ok := target.(ast.Stmt)
 	if !ok {
 		return gosecSite{file: name}
@@ -217,6 +226,22 @@ func gosecTarget(file *ast.File, name string, target ast.Node) gosecSite {
 		}
 	}
 	return gosecSite{file: name}
+}
+
+func gosecPackageConstant(file *ast.File, comment *ast.Comment) string {
+	for _, decl := range file.Decls {
+		group, ok := decl.(*ast.GenDecl)
+		if !ok || group.Tok != token.CONST || group.Lparen.IsValid() || len(group.Specs) != 1 {
+			continue
+		}
+		spec, ok := group.Specs[0].(*ast.ValueSpec)
+		if !ok || len(spec.Names) != 1 || spec.Comment == nil || !slices.Contains(spec.Comment.List, comment) {
+			continue
+		}
+		value := &ast.ValueSpec{Names: spec.Names, Type: spec.Type, Values: spec.Values}
+		return canonicalGoNode(&ast.GenDecl{Tok: token.CONST, Specs: []ast.Spec{value}})
+	}
+	return ""
 }
 
 func gosecFunction(fn *ast.FuncDecl) string {

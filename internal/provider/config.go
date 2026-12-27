@@ -448,6 +448,8 @@ type Meta struct {
 
 	caches familyCaches
 
+	claims *replacementClaims
+
 	DeleteNonemptyProjects bool
 }
 

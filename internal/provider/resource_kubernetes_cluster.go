@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -54,51 +55,49 @@ func (r *clusterResource) MoveState(context.Context) []resource.StateMover {
 func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Version: stateHistories[clusterResourceSuffix].version(),
-		MarkdownDescription: "A Kubernetes cluster, created from a ClusterType in a project.\n\n" +
-			"Requires `region` and `project`, on the provider block or on this resource. " +
-			"Create, scale and destroy are asynchronous on the platform; this resource waits for " +
-			"each to settle, bounded by its `timeouts` block. Create and delete default to `" +
-			shortDuration(DefaultLongOperationTimeout) + "`, the rest to the provider's `operation_timeout`.\n\n" +
-			"A wait that times out, or a run that is interrupted, does not stop the operation, which keeps " +
-			"running on the platform. By default a create that stops waiting fails, and Terraform taints " +
-			"the cluster. `on_create_timeout = \"keep\"` instead records a timed-out create untainted with " +
-			"the last lifecycle state it read, usually `creating`. A postcondition on that state can fail " +
-			"the run, and the next apply waits for the same cluster. With `keep` or a `create_token`, an " +
-			"interrupted create is recorded the same way. Otherwise, run `terraform untaint` " +
-			"on it and then `terraform apply`, which waits for the same cluster. " +
-			"A plan that would replace it instead warns before the approval, in whatever state the " +
-			"platform reports, that applying it cancels what's still being built, or deletes the " +
-			"cluster, and creates it again. A failed cluster's delete can fail too. " +
-			"A create of an `id` the platform holds for a cluster without this provider's create token, " +
-			"such as one made outside Terraform, is refused unless `allow_replace = true`. One with the " +
-			"token passes, since only an apply can tell whether this state holds it: if another state " +
-			"does, the create fails with \"already exists\" and nothing is deleted. " +
-			"A destroy that stops waiting leaves the cluster in state, and the next `terraform destroy` " +
-			"waits for the same delete without sending another. " +
-			"A tainted cluster without the token, such as an imported one, refuses `terraform destroy` too, " +
-			"since destroy runs that plan first: run `terraform untaint` on it, then `terraform destroy`. " +
-			"If the state doesn't hold it, `terraform destroy -refresh=false` skips that plan. " +
-			"A run killed before the create returns, such as by `kill -9` or a lost CI runner, saves no managed object. " +
-			"The cluster keeps being built with nothing in state: `terraform destroy` finds nothing to " +
-			"destroy. With the same durable `create_token` on the next apply, it adopts that cluster and " +
-			"records its UID. A supplied durable token that doesn't match is refused without import advice. " +
-			"If no durable token is configured and the name is taken, the provider can give a `terraform import` command.\n\n" +
-			"A failed create retained with [`on_create_timeout = \"keep\"`](#on_create_timeout) is an exception " +
-			"to the provider's replacement guard. It can plan replacement without `allow_replace` while its recorded " +
-			"UID and failed create operation still match the platform. Terraform's own `-replace` and taint-driven " +
-			"replacement are outside that guard.\n\n" +
-			"The platform deletes a cluster only once nothing is running on it, so destroying one that " +
-			"is still `creating` or `updating` " +
-			"cancels that operation first and warns that it did, all within the delete timeout. A plan " +
-			"that destroys the cluster, or replaces one that isn't tainted, warns before the approval too " +
-			"when the last refresh saw the operation, because an operation cancelled that way does not " +
-			"finish: a cancelled upgrade leaves the cluster `failed`. A plan that replaces a tainted " +
-			"cluster warns from the platform's read, since Terraform doesn't show the provider the " +
-			"tainted one. " +
-			"Only a destroy cancels an operation, the one that starts an apply replacing the cluster " +
-			"included, and `on_destroy_busy = \"wait\"` makes a destroy wait for the operation to finish " +
-			"instead. To cancel it and keep the cluster, invoke the `" +
-			ResourceName(clusterCancelOperationActionSuffix) + "` action.",
+		MarkdownDescription: "A Kubernetes cluster, created from a ClusterType in a project.\n\nRequires `region` and " +
+			"`project`, on the provider block or on this resource. Create, scale and destroy run " +
+			"asynchronously. The resource waits for each to settle, up to its " +
+			"`timeouts` block. Create and delete default to `" +
+			shortDuration(DefaultLongOperationTimeout) +
+			"`, the rest to the provider's `operation_timeout`.\n\nA wait that times out, or a run that is " +
+			"interrupted, does not stop the operation, which keeps running on the platform. By default a " +
+			"create that stops waiting fails, and Terraform taints the cluster. `on_create_timeout = " +
+			"\"keep\"` instead records a timed-out create untainted with the last lifecycle state it read, " +
+			"usually `creating`. A postcondition on that state can fail the run, and the next apply waits " +
+			"for the same cluster. With `keep` or a `create_token`, an interrupted create is recorded the " +
+			"same way. Otherwise, run `terraform untaint` on it and then `terraform apply`, which waits for " +
+			"the same cluster. A replacement plan warns before approval. The warning explains whether apply " +
+			"will cancel an operation still in progress or delete the cluster before creating it again. A " +
+			"failed cluster's delete can fail too. If another cluster holds `id` without the provider's create " +
+			"token, the plan refuses the create unless `allow_replace = true`. This includes clusters created " +
+			"outside Terraform. A cluster with the token can pass the plan. Apply " +
+			"checks for ownership. If another state holds the cluster, the create fails with \"already " +
+			"exists\" and deletes nothing. A destroy that stops waiting leaves the cluster in state, and the " +
+			"next `terraform destroy` waits for the same delete without sending another. `terraform " +
+			"destroy` runs the same plan first and may refuse a tainted cluster without a token. Imported " +
+			"clusters can hit this case. Run `terraform untaint` on the cluster, then run `terraform " +
+			"destroy`. If the state doesn't hold it, `terraform destroy -refresh=false` skips that plan. A " +
+			"run killed before the create returns, such as by `kill -9` or a lost CI runner, saves no " +
+			"managed object. The cluster keeps being built with nothing in state: `terraform destroy` finds " +
+			"nothing to destroy. With the same durable `create_token` on the next apply, it adopts that " +
+			"cluster and records its UID. A supplied durable token that doesn't match is refused without " +
+			"import advice. If no durable token is configured and the name is taken, the provider can give " +
+			"a `terraform import` command.\n\nA failed create retained with [`on_create_timeout = " +
+			"\"keep\"`](#on_create_timeout) is an exception to the provider's replacement guard. It can plan " +
+			"replacement without `allow_replace` while its recorded UID and failed create operation still " +
+			"match the platform. Terraform's own `-replace` and taint-driven replacement are outside that " +
+			"guard.\n\nThe platform deletes a cluster once its operation stops. If the cluster is `creating` " +
+			"or `updating`, destroy first cancels the operation and reports the cancellation. Both steps " +
+			"share the delete timeout. If the last refresh saw an operation, a plan that destroys the cluster " +
+			"warns before approval. So does a plan that replaces an untainted cluster. Cancellation stops " +
+			"the operation. A cancelled upgrade leaves the cluster `failed`. A plan that replaces a tainted cluster warns from the " +
+			"platform's read, since Terraform doesn't show the provider the tainted one. Destroy is the " +
+			"only operation that cancels work. This includes the destroy in a replacement. Set " +
+			"`on_destroy_busy = \"wait\"` to wait for the work to finish. To cancel it and keep the cluster, " +
+			"invoke the `" +
+			ResourceName(clusterCancelOperationActionSuffix) +
+			"` action.",
 		Blocks: map[string]schema.Block{
 			nameTimeouts: hardwareTimeouts(ctx),
 		},
@@ -109,58 +108,51 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"uid":       uidAttribute(nameCluster),
 			nameClusterType: schema.StringAttribute{
 				Required: true,
-				MarkdownDescription: "Reference to the ClusterType to create this cluster from, as returned in a " +
-					"cluster type's `self_link`, for example `" + exampleClusterTypeRef + "`. " +
-					"The `/versions/{id}` segment is optional: omit it to bind the ClusterType's " +
-					"current version, include it to pin one. Both a path and an absolute URL are " +
-					"accepted. Changing it to another ClusterType replaces the cluster.\n\n" +
-					"Pinning a later `available` version of the same ClusterType upgrades the cluster " +
-					"in place, one version per step: the plan says how many steps it takes, and the " +
-					"apply waits out each before the next, skipping any `draft` or `deprecated` " +
-					"version between. The update timeout bounds the whole apply. If a step fails, the " +
-					"apply stops, state records the version the cluster reached, and nothing is " +
-					"deleted. The platform does not retry an upgrade from `failed`, so while it " +
-					"reports the cluster `failed`, pinning another version of its ClusterType is " +
-					"refused, whatever `on_failed` and `allow_replace` say. That includes the " +
-					"configuration after a failed step, until you set `cluster_type` back to the " +
-					"version in `cluster_type_resolved`, the one the refusal names. Set `on_failed = \"keep\"` " +
-					"too, or the next apply waits for the `failed` cluster, as `on_failed` says, and fails if " +
-					"it stays `failed`. Pin the later " +
-					"version again once the platform reports the cluster `active`.\n\n" +
-					"Node count changes in the same apply are made before or after each step, " +
-					"wherever the versions' node pool bounds admit them, since a scale is checked " +
-					"against the version the cluster is on and an upgrade against the one it moves " +
-					"to. A version change is refused when no order works, and for an earlier version, " +
-					"one that isn't `available`, a version the ClusterType doesn't have, or a " +
-					"BMaaS-only version in the way. A refused version change plans with the warning \"" +
-					versionRefusal + "\", and the apply fails with it before changing anything on the " +
-					"cluster. `terraform destroy` still works. See `cluster_type_resolved` for what the " +
-					"platform bound." +
-					knownGap("A tenant can't read the hardware or the image behind a ClusterType's machine types, "+
-						"so choosing a ClusterType for its hardware means writing one an operator named."),
+				MarkdownDescription: "Reference to the ClusterType to create this cluster from, as returned in a cluster type's " +
+					"`self_link`, for example `" +
+					exampleClusterTypeRef +
+					"`. The `/versions/{id}` segment is optional: omit it to bind the ClusterType's current " +
+					"version, include it to pin one. Both a path and an absolute URL are accepted. Changing it to " +
+					"another ClusterType replaces the cluster.\n\nPin a later `available` version of the same " +
+					"ClusterType to upgrade in place. The plan counts the version steps. Apply waits after each " +
+					"step and skips any `draft` or `deprecated` versions in between. The update timeout bounds the " +
+					"whole apply. If a step fails, the apply stops, state records the version the cluster reached, " +
+					"and nothing is deleted. The platform won't retry an upgrade from `failed`. While the cluster " +
+					"reports `failed`, the provider refuses a different ClusterType version regardless of " +
+					"`on_failed` or `allow_replace`. That includes the configuration after a failed step, until you " +
+					"set `cluster_type` back to the version in `cluster_type_resolved`, the one the refusal names. " +
+					"Set `on_failed = \"keep\"` too, or the next apply waits for the `failed` cluster, as `on_failed` " +
+					"says, and fails if it stays `failed`. Pin the later version again once the platform reports " +
+					"the cluster `active`.\n\nApply schedules node count changes before or after each upgrade step, " +
+					"where the pool bounds allow them. The API checks scaling against the current version and " +
+					"checks upgrades against the target version. The plan warns if no order works. It also warns " +
+					"for earlier, non-`available` or missing target versions, and if a BMaaS-only version blocks " +
+					"the upgrade. A refused version change warns \"" + versionRefusal +
+					"\" at plan time. Apply fails with the same message before changing the cluster. `terraform destroy` " +
+					"still works. See `cluster_type_resolved` for what the platform bound." +
+					knownGap("Tenants can't inspect the hardware or image behind a ClusterType's machine types. "+
+						"To choose particular hardware, use a ClusterType named by an operator."),
 				PlanModifiers: []planmodifier.String{clusterTypeVersionGuard()},
 				Validators:    []validator.String{clusterTypeRefForm, clusterTypeVersionRef},
 			},
 			"cluster_type_resolved": schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "The `clusterType` value the platform returned, verbatim. " +
-					"It may differ from `cluster_type`: the platform may resolve an unversioned " +
-					"reference to a pinned `/versions/{id}` one, and it may answer with a path " +
-					"where an absolute URL was given. This attribute exists so that resolution is " +
-					"visible in state rather than hidden by the provider's comparison.",
+				MarkdownDescription: "The `clusterType` value the platform returned, verbatim. The platform's value can differ from " +
+					"`cluster_type`. It can resolve an unversioned reference to a pinned `/versions/{id}` reference " +
+					"or return a path for an absolute URL. This attribute exists so that resolution is visible in " +
+					"state rather than hidden by the provider's comparison.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			nameKubernetesVersion: schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "The Kubernetes version the bound ClusterType version carries, " +
-					"such as `v1.35.1+k0s.0`, read from that version's `k8s.k0sVersion`. It's read-only: " +
-					"the platform versions a cluster by its ClusterType version and ignores a declared " +
-					"Kubernetes version, so pinning `cluster_type` to a later version is how it changes. " +
-					"A plan that upgrades shows the version the upgrade reaches. It's the version the " +
-					"cluster is bound to, not a reading of what runs: while an upgrade rolls out, the " +
-					"`" + ResourceName(clusterDataSourceSuffix) + "` data source's `control_plane_version` " +
-					"is what the control plane runs. Null when the bound version carries no Kubernetes " +
-					"configuration, or the platform no longer finds it.",
+				MarkdownDescription: "The Kubernetes version the bound ClusterType version carries, such as `v1.35.1+k0s.0`, read " +
+					"from that version's `k8s.k0sVersion`. The Kubernetes version is read only. The platform " +
+					"chooses it from the ClusterType version. Change it by pinning `cluster_type` to a later " +
+					"version. A plan that upgrades shows the version the upgrade reaches. This is the bound " +
+					"version. During an upgrade, the `" +
+					ResourceName(clusterDataSourceSuffix) +
+					"` data source's `control_plane_version` reports what the control plane currently runs. Null " +
+					"when the bound version carries no Kubernetes configuration, or the platform no longer finds it.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			nameDisplayName: schema.StringAttribute{
@@ -186,17 +178,14 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.Map{mapplanmodifier.UseStateForUnknown()},
-				MarkdownDescription: "Per-pool node counts, keyed by the ClusterType node pool's id.\n\n" +
-					"This is a **sparse override set**, not the full pool list. The platform " +
-					"creates one pool for every pool on the bound ClusterType version, using " +
-					"each pool's default count where this map does not name it, so naming one pool " +
-					"here does not remove the others. A pool named here is managed by Terraform: " +
-					"changing its count scales the cluster. A pool left out is left to the " +
-					"ClusterType's default and is not drift-checked.\n\n" +
-					"Omit the attribute entirely and the platform's counts are read " +
-					"into state as-is." +
-					knownGap("A pool's machine type is readable only as a name, not as hardware, "+
-						"so choosing a pool for its hardware means writing its id as a literal."),
+				MarkdownDescription: "Per-pool node counts, keyed by the ClusterType node pool's id.\n\nThis is a **sparse override " +
+					"set**, not the full pool list. The platform creates every pool on the bound ClusterType " +
+					"version. Pools absent from this map use their default counts. A pool named here is managed by " +
+					"Terraform: changing its count scales the cluster. A pool left out is left to the ClusterType's " +
+					"default and is not drift-checked.\n\nOmit the attribute entirely and the platform's counts are " +
+					"read into state as-is." +
+					knownGap("The platform exposes the machine type by name only. "+
+						"To choose a pool for its hardware, write the pool ID as a literal."),
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						nameNodeCount: schema.Int64Attribute{
@@ -216,13 +205,12 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			},
 			nameState: schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "Lifecycle state as last read. This resource waits for a settled state, " +
-					"so it is normally `active`. A plan on a cluster the platform reports `failed` warns with " +
-					"the platform's reason, and plans an update that waits for the cluster to come back " +
-					"unless `on_failed` is `keep`. A failed create retained with " +
-					"[`on_create_timeout = \"keep\"`](#on_create_timeout) is an exception to the provider's replacement guard. " +
-					"It can plan replacement without `allow_replace` while its recorded UID and failed create operation " +
-					"still match the platform.",
+				MarkdownDescription: "Lifecycle state as last read. This resource waits for a settled state, so it is normally " +
+					"`active`. If the platform reports `failed`, the plan warns with the platform's reason. It " +
+					"plans an update that waits for recovery unless `on_failed` is `keep`. A failed create retained " +
+					"with [`on_create_timeout = \"keep\"`](#on_create_timeout) is an exception to the provider's " +
+					"replacement guard. It can plan replacement without `allow_replace` while its recorded UID and " +
+					"failed create operation still match the platform.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			nameSelfLink: schema.StringAttribute{
@@ -232,17 +220,18 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			},
 			nameAPIEndpoint: schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: apiEndpointDescription() + " A refresh reads it from the platform, so a URL " +
-					"that appears after the create, or changes later, reaches state without planning a change " +
-					"to the cluster.",
+				MarkdownDescription: apiEndpointDescription() +
+					" Refresh reads the URL from the platform. A URL that arrives after create or changes later " +
+					"updates state without planning a cluster change.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"vpc": schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "Id of the VPC this cluster brought with it. Name the VPC through " +
-					"this rather than a data source: it stays known while the cluster changes, so " +
-					"a peering or a security-group binding that names it is not replaced. A peering takes it " +
-					"as `vpc`, and a peering in this project that points at it takes it as `remote_vpc`.",
+				MarkdownDescription: "Id of the VPC this cluster brought with it. Name the VPC through this attribute. " +
+					"A data source can leave the ID unknown at plan time. This attribute stays known during an update, " +
+					"so dependent peerings and security group bindings avoid replacement. A peering takes it as " +
+					"`vpc`, and a peering in this project that points at it takes it " +
+					"as `remote_vpc`.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			nameSecurityGroups:    clusterSecurityGroupsAttribute(),
@@ -250,22 +239,21 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			nameSSHAccess: schema.SetNestedAttribute{
 				Optional: true,
 				Computed: true,
-				MarkdownDescription: "Linux users written onto every node when the cluster is provisioned, each " +
-					"with the public keys allowed to log in as that user. Up to " +
-					fmt.Sprint(k0rdent.ClusterCreateRequestSshAccessMaxItems) + " users. Only public keys go " +
-					"here. Keys reach a node as it's provisioned, so SSH answers before the cluster is `active`.\n\n" +
-					"A refresh reads the users the platform reports, so an import fills this in and a " +
-					"difference from the configuration shows in the plan. Where the platform doesn't report " +
-					"them, state keeps what the provider sent.\n\n" +
-					"**Changing it replaces the cluster**, because the platform won't change a running cluster's users. " +
-					"Left out, it's read from the platform and changes nothing, so an import without it plans " +
-					"clean. `[]` asks for no users. A user's keys can go in `ssh_public_keys_wo` in place of its " +
-					"`ssh_public_keys`, so an import with the same configuration plans clean too. " +
-					"Where the platform doesn't report the users, a cluster that was imported, or created by an " +
-					"earlier version of the provider, has no record of them: a change is recorded without " +
-					"replacing anything, the nodes keep the users they have, and the plan warns. To put new users " +
-					"on such a cluster's nodes, set `allow_replace = true`, run `terraform apply -replace`, then " +
-					"remove `allow_replace`.",
+				MarkdownDescription: "Linux users written onto every node when the cluster is provisioned, each with the public keys " +
+					"allowed to log in as that user. Up to " +
+					fmt.Sprint(k0rdent.ClusterCreateRequestSshAccessMaxItems) +
+					" users. Only public keys go here. Keys reach a node as it's provisioned, so SSH answers before " +
+					"the cluster is `active`.\n\nA refresh reads the users the platform reports, so an import fills " +
+					"this in and a difference from the configuration shows in the plan. Where the platform doesn't " +
+					"report them, state keeps what the provider sent.\n\n**Changing it replaces the cluster**, " +
+					"because the platform won't change a running cluster's users. Left out, it's read from the " +
+					"platform and changes nothing, so an import without it plans clean. `[]` asks for no users. A " +
+					"user's keys can go in `ssh_public_keys_wo` in place of its `ssh_public_keys`, so an import " +
+					"with the same configuration plans clean too. The platform may omit users for an imported " +
+					"cluster or one created by an earlier provider version. A change records the new configuration " +
+					"without replacing the cluster. The existing users stay on the nodes, and the plan warns. To put new " +
+					"users on such a cluster's nodes, set `allow_replace = true`, run `terraform apply -replace`, " +
+					"then remove `allow_replace`.",
 				Validators: []validator.Set{setvalidator.SizeAtMost(k0rdent.ClusterCreateRequestSshAccessMaxItems)},
 				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown(), keepRefsByUsername, setplanmodifier.RequiresReplaceIf(clusterSSHAccessRequiresReplace,
 					"replaced when it changes, unless state has no record of the nodes' users",
@@ -299,28 +287,26 @@ func clusterSecurityGroupsAttribute() schema.ListAttribute {
 					k0rdent.ClusterCreateRequestSecurityGroupsItemMaxLength),
 				stringvalidator.RegexMatches(pathSegment, "must be a security group id: lower-case "+
 					"letters, digits and hyphens, starting with a letter and not ending with a hyphen"),
-			), fmt.Sprintf("each security group id must be lower-case letters, digits and hyphens, starting "+
-				"with a letter, not ending with a hyphen, and from %d to %d characters long",
+			), fmt.Sprintf("each security group ID uses lowercase letters, digits and hyphens. "+
+				"Start with a letter and end with a letter or digit. Use %d to %d characters",
 				k0rdent.ClusterCreateRequestSecurityGroupsItemMinLength,
 				k0rdent.ClusterCreateRequestSecurityGroupsItemMaxLength)},
 		},
-		MarkdownDescription: "Ids of the security groups that filter this cluster's machines, in the " +
-			"order the fabric applies them. Order is significant: a group listed earlier takes " +
-			"precedence over one listed later, so reordering the list is a change. At most " +
-			fmt.Sprint(k0rdent.ClusterCreateRequestSecurityGroupsMaxItems) + ", " +
-			"each named once.\n\n" +
-			"Changing the list updates the cluster in place: the provider sends the new list on its " +
-			"own and waits for the cluster to settle. The cluster is never replaced for it.\n\n" +
+		MarkdownDescription: "Ids of the security groups that filter this cluster's machines, in the order the fabric " +
+			"applies them. Order is significant: a group listed earlier takes precedence over one listed " +
+			"later, so reordering the list is a change. At most " +
+			fmt.Sprint(k0rdent.ClusterCreateRequestSecurityGroupsMaxItems) +
+			", each named once.\n\nChanging the list updates the cluster in place: the provider sends the new " +
+			"list on its own and waits for the cluster to settle. The cluster is never replaced for it.\n\n" +
 			"**Leaving it out and writing `[]` differ.** Left out, the provider sends nothing, never " +
-			"detaches anything, and reads whatever groups the platform reports into state without " +
-			"treating them as drift. Removing the attribute from a configuration that had set it " +
-			"therefore leaves the groups attached. Written as `[]`, the provider detaches every " +
-			"group on the cluster, including any attached outside Terraform.\n\n" +
-			"The platform answers 422 when an id is unknown or in another project, when it names a " +
-			"VPC's platform-managed default group, or when no node pool on the cluster type has an " +
-			"interface on a network in a `nico`-backed VPC for the groups to go on. A group a cluster " +
-			"holds can't be deleted until it is detached.\n\n" +
-			"These groups filter the machines' network interfaces, not the Kubernetes API address.",
+			"detaches anything, and reads whatever groups the platform reports into state without treating " +
+			"them as drift. Removing the attribute from a configuration that had set it therefore leaves " +
+			"the groups attached. Written as `[]`, the provider detaches every group on the cluster, " +
+			"including any attached outside Terraform.\n\nThe platform answers 422 for an unknown ID, an ID " +
+			"in another project or a VPC's default group. It also returns 422 if no pool has a network " +
+			"interface in a `nico`-backed VPC. A group a cluster holds can't be deleted until it is " +
+			"detached.\n\nThese groups filter the machines' network interfaces, not the Kubernetes API " +
+			"address.",
 	}
 }
 
@@ -493,10 +479,12 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 			}
 			return a
 		},
-		lookup:    clusterCreateLookup(heldCluster{client: r.meta.Client, target: target}, &observed),
-		timeoutID: timeoutID,
-		retryOn:   []string{conflictVersion},
-		retryWait: r.meta.Wait,
+		lookup:       clusterCreateLookup(heldCluster{client: r.meta.Client, target: target}, &observed),
+		timeoutID:    timeoutID,
+		retryOn:      []string{conflictVersion},
+		retryWait:    r.meta.Wait,
+		tokenSetting: true,
+		claims:       r.meta.claims,
 	}
 	r.finishClusterCreate(ctx, create, target, req.Plan, plan, &observed, resp)
 	keepDestroySettings(ctx, plan, &resp.State, &resp.Diagnostics)
@@ -919,6 +907,9 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	}
 	defer cancel()
 	h := heldCluster{r.meta.Client, target, state.ID.ValueString(), heldUID(ctx, req.Private)}
+	if claimedByReplacement(r.meta.claims, &resp.Diagnostics, nameCluster, h.id, func() (string, bool) { return cmp.Or(h.uid, state.UID.ValueString()), true }) {
+		return
+	}
 	record := loadCreateRecord(ctx, req.Private, h.uid)
 	if !r.startDelete(ctx, h, destroyBusyOf(state.OnDestroyBusy), record.recoversUnattended(state.OnCreateTimeout), record, &resp.Diagnostics) {
 		return
@@ -937,6 +928,12 @@ func securityGroupsChanged(plan, state clusterModel) bool {
 }
 
 func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
+	if !replacementAllowed(ctx, config) {
+		r.checkExistingCreate(ctx, plan, config, diags)
+	}
+}
+
+func (r *clusterResource) checkExistingCreate(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
 	configuredToken := configuredCreateToken(ctx, config, diags)
 	if diags.HasError() {
 		return
@@ -960,14 +957,14 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 		return
 	}
 	found.tagged, found.keeps = true, onCreate.ValueString() == createTimeoutKeeps
-	found.busyNote = " With `on_destroy_busy = \"wait\"`, it waits for the operation to finish instead of " +
-		"cancelling it."
 	r.reportExistingCreate(ctx, plan, diags, found, a, configuredToken, adoptOnly)
 }
 
 func (r *clusterResource) reportExistingCreate(ctx context.Context, plan tfsdk.Plan, diags *diag.Diagnostics,
 	found existing, a clusterAnswer, configuredToken types.String, adoptOnly types.Bool) {
 	id, token := found.id, createTokenOf(presentMap(a.cluster.Tags))
+	found.busyNote = " With `on_destroy_busy = \"wait\"`, it waits for the operation to finish instead of " +
+		"cancelling it."
 	if configuredToken.IsUnknown() {
 		diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The create token for cluster %q isn't known at plan time", id),
 			"If this plan lists a create for it, applying requires the original token before it can adopt. If it lists a replace, applying deletes the cluster first.")

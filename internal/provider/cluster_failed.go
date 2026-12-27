@@ -24,28 +24,28 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:   true,
 		Validators: []validator.String{stringvalidator.OneOf(failedWaits, failedKept)},
-		MarkdownDescription: "What a plan does with a cluster the platform reports `failed`. `wait`, the " +
-			"default when unset, plans replacement if a create used `on_create_timeout = \"keep\"`, waited " +
-			"through the provisional failure window, and the same UID and create execution still report `failed` with an unchanged operation completion time. " +
-			"Otherwise `wait` plans an update and warns with the platform's reason: the apply waits " +
-			"up to " + shortDuration(DefaultProvisionalFailureWindow) + " for the platform to bring the " +
-			"cluster back to `active`, and fails, deleting nothing, if it doesn't. That time counts from when the " +
-			"operation that failed the cluster completed, by the platform's clock, so a cluster that failed " +
-			"longer ago fails the apply at its first read. A create kept after a " +
-			"timeout or an unconfirmed read that the platform then failed under its own operation is the " +
-			"exception: that apply waits until the cluster has stayed `failed` for the window, counted from " +
-			"its operation's completion time, and then records the failed create and deletes nothing, and the " +
-			"next plan calls for replacement. An apply whose `timeouts.create` ends first deletes nothing, and " +
-			"a same-configuration plan tries again. `keep` warns and plans " +
-			"nothing, for a cluster you keep as it is, such as one whose upgrade failed: the platform " +
-			"doesn't scale or upgrade a `failed` cluster, though its `tags`, `display_name` and " +
-			"`description` can still change. With either value, an apply that pins another version of " +
-			"its ClusterType fails, changing nothing on the cluster, until `cluster_type` is set back to " +
-			"the version in `cluster_type_resolved`, as `cluster_type` says. The plan only warns, so " +
-			"`terraform destroy` still works. A different execution or completion time, or a missing execution ID or completion time, prevents replacement. An adopt-only " +
-			"plan doesn't replace a failed create. A cluster left `failed` by the `" +
-			ResourceName(clusterCancelOperationActionSuffix) + "` action plans nothing either way.\n\n" +
-			"Never sent to the platform.",
+		MarkdownDescription: "What a plan does with a cluster the platform reports `failed`. `wait` is the default. When a " +
+			"create uses `on_create_timeout = \"keep\"` and waits through the provisional failure window, the " +
+			"next plan may replace it. Replacement requires the same UID, create execution and completion " +
+			"time, with the cluster still `failed`. Otherwise `wait` plans an update and warns with the " +
+			"platform's reason. Apply waits up to " + shortDuration(DefaultProvisionalFailureWindow) +
+			" for the cluster to return to `active`. It fails without deleting the cluster if recovery " +
+			"takes longer. The window starts when the operation that failed the cluster completes, using the " +
+			"platform's clock. If the window already elapsed, apply fails on its first read. The exception is " +
+			"a create kept after a timeout or unconfirmed read that then fails under its own operation. Apply " +
+			"waits until it has stayed `failed` through the window, measured from the operation's completion time. It " +
+			"records the failed create and deletes nothing. The next plan calls for replacement. An apply " +
+			"whose `timeouts.create` ends first deletes nothing, and a same-configuration plan tries again. " +
+			"Use `keep` to retain a failed cluster, for example after a failed upgrade. The plan warns and " +
+			"proposes no recovery change. The platform doesn't scale or upgrade a `failed` cluster. You can " +
+			"still change `tags`, `display_name` and `description`. With either value, changing the " +
+			"ClusterType version fails before apply changes the cluster. Set `cluster_type` back to the " +
+			"version in `cluster_type_resolved`. See `cluster_type` for the version pin requirements. The " +
+			"plan only warns, so `terraform destroy` still works. A different execution or completion time, " +
+			"or a missing execution ID or completion time, prevents replacement. An adopt-only plan doesn't " +
+			"replace a failed create. A cluster left `failed` by the `" +
+			ResourceName(clusterCancelOperationActionSuffix) +
+			"` action plans nothing either way.\n\nNever sent to the platform.",
 	}
 }
 

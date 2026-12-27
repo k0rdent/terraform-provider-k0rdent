@@ -37,9 +37,8 @@ func (d *regionsDataSource) Metadata(_ context.Context, _ datasource.MetadataReq
 
 func (d *regionsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every region the token can reach.\n\n" +
-			"Region ids are operator-declared and there is no published list, so without this " +
-			"the only way to fill in the provider's `region` is to be told one.",
+		MarkdownDescription: "Every region the token can reach.\n\nOperators define region IDs. There's no published list. Use " +
+			"this data source to find an ID for the provider's `region`.",
 		Attributes: map[string]schema.Attribute{
 			"include_global": schema.BoolAttribute{
 				Optional: true,
@@ -49,10 +48,9 @@ func (d *regionsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			},
 			"regions": schema.ListNestedAttribute{
 				Computed: true,
-				MarkdownDescription: "The regions. Sorted by `id`.\n\n" +
-					"That order holds when the platform returns the same regions in a different " +
-					"order, but not when a region is added: one sorting ahead of the rest shifts " +
-					"every index after it. Prefer `for_each` over `[0]`.",
+				MarkdownDescription: "The regions. Sorted by `id`.\n\nThe order stays the same when the platform reorders the " +
+					"response. Adding a region shifts the indexes of any regions that sort after it. Prefer " +
+					"`for_each` over `[0]`.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"id": schema.StringAttribute{

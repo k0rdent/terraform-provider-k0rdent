@@ -4,7 +4,7 @@ page_title: "k0rdent_organization Data Source - k0rdent"
 subcategory: ""
 description: |-
   One organization, read by id.
-  Use it to check that the organization_id a k0rdent_project names is a real organization, and that it is active, before a project is created in it. k0rdent_organizations is where to find the id.
+  Before creating a k0rdent_project, use this data source to verify that its organization_id exists. Check that it reports active. k0rdent_organizations is where to find the id.
   Like k0rdent_project it takes no region and no project: an organization lives on the global control-plane tier.
 ---
 
@@ -12,7 +12,7 @@ description: |-
 
 One organization, read by id.
 
-Use it to check that the `organization_id` a `k0rdent_project` names is a real organization, and that it is `active`, before a project is created in it. `k0rdent_organizations` is where to find the id.
+Before creating a `k0rdent_project`, use this data source to verify that its `organization_id` exists. Check that it reports `active`. `k0rdent_organizations` is where to find the id.
 
 Like `k0rdent_project` it takes no `region` and no `project`: an organization lives on the global control-plane tier.
 
@@ -43,7 +43,7 @@ resource "k0rdent_project" "research" {
 
 ### Required
 
-- `id` (String) The organization's id. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
+- `id` (String) The organization's id. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 
 ### Read-Only
 
@@ -51,7 +51,7 @@ resource "k0rdent_project" "research" {
 - `description` (String) Free-form text describing it, for people to read. Null for an organization created before the platform required a description.
 - `display_name` (String) Human-friendly name. Null for an organization created before the platform required one.
 - `self_link` (String) Platform-defined reference to this organization.
-- `status` (String) Lifecycle status. `active` is usable. `suspended` and `disabled` are states the platform holds an organization in, `provisioning` and `failed` belong to its creation, and `deleting` means a teardown has been accepted.
+- `status` (String) Lifecycle status. `active` is usable. The platform can hold an organization in `suspended` or `disabled`. Creation reports `provisioning` or `failed`. `deleting` means the platform accepted a teardown.
 
 ## Related
 

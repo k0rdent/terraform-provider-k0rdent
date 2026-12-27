@@ -57,14 +57,30 @@ func (v proofCommitVerification) verify(tag, proof string) error {
 	if err != nil {
 		return err
 	}
-	return verifyReleaseProof(tag, clis, func(environment string) ([]byte, error) {
+	return verifyReleaseProof(tag, v.dir, clis, func(environment string) ([]byte, error) {
 		return v.git("cat-file", "blob", proof+":"+proofDirectory+environment+".json")
 	}, v.acceptWait)
 }
 
 func (v proofCommitVerification) git(args ...string) ([]byte, error) {
+	return proofGit(v.dir, args...)
+}
+
+func releaseTree(dir, commit string) (string, error) {
+	raw, err := proofGit(dir, "rev-parse", "--verify", commit+"^{tree}")
+	if err != nil {
+		return "", fmt.Errorf("resolve the release tree: %w", err)
+	}
+	tree := strings.TrimSpace(string(raw))
+	if !proofCommit.MatchString(tree) {
+		return "", errors.New("could not read the full release tree SHA")
+	}
+	return tree, nil
+}
+
+func proofGit(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", append([]string{"--no-replace-objects"}, args...)...)
-	cmd.Dir = v.dir
+	cmd.Dir = dir
 	return cmd.Output()
 }
 

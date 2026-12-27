@@ -4,7 +4,7 @@ page_title: "k0rdent_address_pools Data Source - k0rdent"
 subcategory: ""
 description: |-
   Every AddressPool in a region.
-  Pools are operator-authored and there is no published list, so without this the only way to fill in a subnet's address_pool is to be told the URI.
+  Operators define the pools. There is no published list. Use this data source to find the URI for a subnet's address_pool.
   Region-scoped, not project-scoped: a pool serves every project in its region.
 ---
 
@@ -12,7 +12,7 @@ description: |-
 
 Every AddressPool in a region.
 
-Pools are operator-authored and there is no published list, so without this the only way to fill in a subnet's `address_pool` is to be told the URI.
+Operators define the pools. There is no published list. Use this data source to find the URI for a subnet's `address_pool`.
 
 Region-scoped, not project-scoped: a pool serves every project in its region.
 
@@ -59,12 +59,12 @@ resource "k0rdent_subnet" "pods" {
 
 - `display_name_regex` (String) Return only the pools whose `display_name` matches this regular expression, in the RE2 syntax Terraform's own `regex` function takes. The match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One with no `display_name` never matches. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Must be a regular expression in RE2 syntax.
 - `only_routable` (Boolean) Return only pools whose subnets are reachable from outside the tenant VPC. Filtered in the provider, because the list operation takes no filter, so every pool is fetched either way.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `state` (String) Return only the pools whose `state` is this value. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Value must be one of: ["creating" "active" "updating" "deleting" "failed"].
 
 ### Read-Only
 
-- `address_pools` (Attributes List) The pools, sorted by `id`. The order survives a reorder upstream but not an insertion: a new pool sorting ahead of the others shifts every index after it, so reach for `for_each` rather than `[0]`. (see [below for nested schema](#nestedatt--address_pools))
+- `address_pools` (Attributes List) The pools, sorted by `id`. The order survives an upstream reorder. Inserting a pool shifts the indexes after it. Use `for_each` to address pools without depending on an index such as `[0]`. (see [below for nested schema](#nestedatt--address_pools))
 - `ids` (List of String) Just the ids, for `for_each` and `contains`. Sorted by `id`, the same order as `address_pools`.
 
 <a id="nestedatt--address_pools"></a>
@@ -77,7 +77,7 @@ Read-Only:
 - `exclude_ranges` (List of String) Addresses inside `prefixes` the operator has reserved. A subnet allocated from this pool will never contain them. Sorted lexically by range.
 - `id` (String) The pool's name.
 - `ip_version` (String) IP family of every prefix in the pool. IPv4 only, today.
-- `max_prefix_length` (Number) Largest `prefix_length` a subnet may ask this pool for. Defaults to `30` on IPv4; `/32` is permitted where the operator has raised it, for a single-host case such as a control-plane VIP.
+- `max_prefix_length` (Number) Largest `prefix_length` a subnet may ask this pool for. Defaults to `30` on IPv4. If the operator raises the limit to `/32`, a subnet can hold one address, such as a control-plane VIP.
 - `min_prefix_length` (Number) Smallest `prefix_length` a subnet may ask this pool for. Defaults to `8` on IPv4.
 - `prefixes` (List of String) The blocks subnets are allocated from. Sorted lexically by prefix.
 - `routable` (Boolean) Whether subnets from this pool are reachable from outside the tenant VPC. A subnet's `allocate_gateway` only takes effect on a routable pool.

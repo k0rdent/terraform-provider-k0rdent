@@ -114,15 +114,15 @@ resource "k0rdent_security_group" "office_access" {
 - `display_name` (String) Human-friendly name. Free text, not unique.
 - `egress` (Block List) Rules filtering traffic leaving the instance, in evaluation order.
 
-Rules are stateless, with one exception the platform applies on the `nico` fabric: an egress `tcp` or `udp` rule with a `destination_port_range` and no `source_port_range` is made stateful, so return traffic does not need a matching ingress rule. It is a property of the enforcement and is not reported back, so nothing in this schema can show it. (see [below for nested schema](#nestedblock--egress))
-- `id` (String) Group name, unique in the project among live groups. Omit it and the provider generates one, `tf-` and 16 hex digits, so that a create whose answer is lost can be read back rather than sent twice.
+Rules are stateless by default. On the `nico` fabric, an egress `tcp` or `udp` rule with a `destination_port_range` and no `source_port_range` is stateful. Return traffic for that rule needs no matching ingress rule. It is a property of the enforcement and is not reported back, so nothing in this schema can show it. (see [below for nested schema](#nestedblock--egress))
+- `id` (String) Group name, unique in the project among live groups. Omit it to generate an ID from `tf-` and 16 hex digits. The provider can use that ID to look up a create whose reply was lost.
 
-A group mid-teardown keeps its name: recreating one with the same `id` is refused with `409` until the old one has finished deleting. **Forces replacement**. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
+A group mid-teardown keeps its name: recreating one with the same `id` is refused with `409` until the old one has finished deleting. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 - `ingress` (Block List) Rules filtering traffic arriving at the instance, in evaluation order. (see [below for nested schema](#nestedblock--ingress))
-- `project` (String) Project this resource belongs to. Defaults to the provider's `project`. It's part of the resource's API path, so a resource can't move between projects. **Forces replacement**. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement**: when `project` changes with it, to a project in the new region. A change to `region` alone is refused. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `tags` (Map of String) User-defined labels. The contract types tag values as freeform JSON; this schema accepts strings, because a Terraform map has one element type and a string is the only one every value round-trips through. **Constraints:** The key `terraform-provider-k0rdent/create-token` is the provider's own.
-- `timeouts` (Block, Optional) How long each operation may take before it fails. Each operation left out defaults to the provider's `operation_timeout`, which is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. (see [below for nested schema](#nestedblock--timeouts))
+- `project` (String) Project this resource belongs to. Defaults to the provider's `project`. It's part of the resource's API path, so a resource can't move between projects. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement**: when `project` changes with it, to a project in the new region. A change to `region` alone is refused. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `tags` (Map of String) User-defined labels. The API accepts freeform JSON tag values. A Terraform map has one element type. This schema uses strings because every API value can round-trip through a string. **Constraints:** The key `terraform-provider-k0rdent/create-token` is the provider's own.
+- `timeouts` (Block, Optional) How long each operation may take before it fails. Each operation left out defaults to the provider's `operation_timeout`. That timeout is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. (see [below for nested schema](#nestedblock--timeouts))
 
 ### Read-Only
 
@@ -130,7 +130,7 @@ A group mid-teardown keeps its name: recreating one with the same `id` is refuse
 - `rule_count` (Number) Rules in the group, ingress plus egress, as the platform counts them. A write is refused when it would push this above 256.
 - `self_link` (String) Platform-defined reference to this group.
 - `state` (String) Lifecycle state as last read from the platform.
-- `tags_all` (Map of String) Every tag the platform holds for this resource: the provider's `default_tags` with this resource's own `tags` on top, a resource tag winning over a default with the same key. Known at plan whenever both are, so the plan shows the result. The provider's create token never appears here.
+- `tags_all` (Map of String) All tags the platform holds for this resource. The provider merges `default_tags` with the resource's `tags`. The resource value wins if both set the same key. Known at plan whenever both are, so the plan shows the result. The provider's create token never appears here.
 
 <a id="nestedblock--egress"></a>
 ### Nested Schema for `egress`
@@ -140,7 +140,7 @@ Required:
 - `action` (String) `permit` or `deny`. Lowercase: an uppercase spelling is rejected, not normalised. **Constraints:** Value must be one of: ["permit" "deny"].
 - `destination_prefix` (String) Destination range in CIDR notation. See `source_prefix`. **Constraints:** Must be a CIDR prefix with all host bits zero, such as `10.0.0.0/24`.
 - `protocol` (String) `tcp`, `udp`, `icmp`, `icmp6` or `any`. `icmp6` is distinct from `icmp`: a rule written for one does not match the other. Only `tcp` and `udp` may carry ports. **Constraints:** Value must be one of: ["tcp" "udp" "icmp" "icmp6" "any"].
-- `source_prefix` (String) Source range in CIDR notation, with host bits zero. Both prefixes are required: a rule that constrains one side is written with `0.0.0.0/0` or `::/0` on the other, so the intent is in the rule rather than in an omission. **Constraints:** Must be a CIDR prefix with all host bits zero, such as `10.0.0.0/24`.
+- `source_prefix` (String) Source range in CIDR notation, with host bits zero. Both prefixes are required. Use `0.0.0.0/0` or `::/0` on a side the rule leaves unrestricted. **Constraints:** Must be a CIDR prefix with all host bits zero, such as `10.0.0.0/24`.
 
 Optional:
 
@@ -157,7 +157,7 @@ Required:
 - `action` (String) `permit` or `deny`. Lowercase: an uppercase spelling is rejected, not normalised. **Constraints:** Value must be one of: ["permit" "deny"].
 - `destination_prefix` (String) Destination range in CIDR notation. See `source_prefix`. **Constraints:** Must be a CIDR prefix with all host bits zero, such as `10.0.0.0/24`.
 - `protocol` (String) `tcp`, `udp`, `icmp`, `icmp6` or `any`. `icmp6` is distinct from `icmp`: a rule written for one does not match the other. Only `tcp` and `udp` may carry ports. **Constraints:** Value must be one of: ["tcp" "udp" "icmp" "icmp6" "any"].
-- `source_prefix` (String) Source range in CIDR notation, with host bits zero. Both prefixes are required: a rule that constrains one side is written with `0.0.0.0/0` or `::/0` on the other, so the intent is in the rule rather than in an omission. **Constraints:** Must be a CIDR prefix with all host bits zero, such as `10.0.0.0/24`.
+- `source_prefix` (String) Source range in CIDR notation, with host bits zero. Both prefixes are required. Use `0.0.0.0/0` or `::/0` on a side the rule leaves unrestricted. **Constraints:** Must be a CIDR prefix with all host bits zero, such as `10.0.0.0/24`.
 
 Optional:
 

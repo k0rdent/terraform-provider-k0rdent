@@ -58,10 +58,9 @@ func (d *projectsDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 			nameStatus:           stateFilterAttribute("projects", nameStatus, projectStatusesFilter, true),
 			"projects": schema.ListNestedAttribute{
 				Computed: true,
-				MarkdownDescription: "The projects. Sorted by `id`, then `organization_id`. " +
-					"That order is stable across reads but not across insertions, so a new " +
-					"project can shift every index after it: address them with `for_each` " +
-					"rather than `projects[0]`.",
+				MarkdownDescription: "The projects. Sorted by `id`, then `organization_id`. The order is stable across reads. " +
+					"Inserting a project shifts the indexes after it. Use `for_each` for stable keys. An index such " +
+					"as `projects[0]` can refer to a different entry later.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"id": schema.StringAttribute{

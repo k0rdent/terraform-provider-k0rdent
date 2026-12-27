@@ -13,9 +13,9 @@ The record holds two hashes, because it vouches for two things.
 
 `Hashing` versions how `TreeHash` and `ListHash` hash. A record is checked by the version it names, since a release branch's tag is checked by main's code. Version 2 hashes Go files by tokens, so a comment-only change needs no new run, but directives such as `//go:build` still count. Changing the hashing needs a new version.
 
-`CheckRecord` for a release names the resources only kind ran and those a hardware record covers, but doesn't fail on them. The release decides. `mergeHardwareRecord` keeps the union of runs on the same code, because a landscape whose quota fits only part of the walkthrough runs it in pieces.
+`CheckRecord` for a release names the resources only kind ran and those a hardware record covers, but doesn't fail on them. The release decides. `mergeHardwareRecord` keeps the union of runs on the same code, because a deployment whose quota fits only part of the walkthrough runs it in pieces.
 
-## Kind stack and landscape gaps
+## Kind stack and deployment gaps
 
 A kind stack allocates no subnet from a pool, runs no storage service and has no host for an instance group. `kindGaps` changes the copied walkthroughs for each gap `REAL_API_WALKTHROUGH_GAPS` names, and fails when the line it changes has moved.
 
@@ -25,7 +25,7 @@ A kind stack allocates no subnet from a pool, runs no storage service and has no
 
 Gaps that turn a resource off change both sides' copies. Otherwise the fake records requests the stack never got and the compare reads them as drift.
 
-The check compares with `-landscape kind`, and hardware mode with `-partial -landscape hardware`, so an accepted line for the other landscape is neither matched nor stale. Hardware mode covers only a slice of the operations, so an unseen accepted line is listed, not failed. The kind run keeps the list current.
+The check compares with `-landscape kind`, and hardware mode with `-partial -landscape hardware`, so an accepted line for the other deployment is neither matched nor stale. Hardware mode covers only a slice of the operations, so an unseen accepted line is listed, not failed. The kind run keeps the list current.
 
 A skipped step proves nothing, so a `SKIP` in `.live/results.txt` fails the check.
 
@@ -35,19 +35,19 @@ A credential gets ten token mints a minute, and `make live` mints one per comman
 
 ## Hardware mode
 
-Hardware mode runs look/ and full-everything on a landscape with hardware to cover what kind can't. It creates real hosts for hours.
+Hardware mode runs look/ and full-everything on a deployment with hardware to cover what kind can't. It creates real hosts for hours.
 
 - `webhook` and `own_project` stay off: kind covers both, a webhook to an address nobody serves gets turned off partway through a long run, and a project of its own needs organizations-admin.
-- `REAL_API_BUILD_OFF=cluster` allows a group-only run, because a landscape can hold more pools than its quota gives servers for a cluster and a group at once. `grow` then adds a host to the group's pool, read from state, through `worker_counts`.
+- `REAL_API_BUILD_OFF=cluster` allows a group-only run, because a deployment can hold more pools than its quota gives servers for a cluster and a group at once. `grow` then adds a host to the group's pool, read from state, through `worker_counts`.
 - Both sides put "Terraform provider automated test" in display names and descriptions, so what a killed run leaves reads as safe to delete.
 - `LandscapeAPIVersion` fails when `REAL_API_KUBE_CONTEXT` and `REAL_API_VERSION` are both set and differ, or neither is set, so no run reads as proof for an API it didn't run.
 - Terraform 1.16.0 to 1.16.4 can crash on one interrupt while two creates wait, and empty the state file (hashicorp/terraform#39287, fixed in 1.16.5). The cleanup interrupts Terraform and the state is all that says which hosts it made, so `newHardwareRun` refuses those versions.
-- `cleanup` destroys against the landscape directly, not through the recorder, which may be gone. `summary` also asks the landscape for objects with this run's id, because state can miss what the platform made after a crash or kill.
+- `cleanup` destroys against the deployment directly, not through the recorder, which may be gone. `summary` also asks the deployment for objects with this run's id, because state can miss what the platform made after a crash or kill.
 
 ## make live
 
 - The create pins the oldest cluster type version, because the unversioned reference binds the latest and leaves nothing to upgrade to. The upgrade then pins the newest, which must update in place and never replace, and moves to the unversioned reference.
-- The pool starts as low as the cluster type allows, usually zero, since growing from zero needs no node reservation. `LIVE_WORKERS=1` or more tests the reservation path. A landscape that needs a reservation to resize a pool with nodes, or a kind stack with no inventory, makes the scale step a skip, not a failure.
+- The pool starts as low as the cluster type allows, usually zero, since growing from zero needs no node reservation. `LIVE_WORKERS=1` or more tests the reservation path. A deployment that needs a reservation to resize a pool with nodes, or a kind stack with no inventory, makes the scale step a skip, not a failure.
 - Import resolves the project the way the provider block does, so the id names its region and project. While the import step has the cluster out of state, cleanup imports it back first or the destroy can't find it.
 - `writeKeptVars` saves a kept cluster's final variables so a later command doesn't plan it back to its starting size, type or version.
 - `removeState` deletes state files after a destroy, because leftover backups show up in the name audit.

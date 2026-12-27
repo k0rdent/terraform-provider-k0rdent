@@ -71,8 +71,8 @@ func fallsBack(suffix, def string) string {
 func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages k0rdent AI infrastructure through the k0rdent AI API.\n\n" +
-			"Credentials are read from the environment and cannot be set here — see the " +
-			"provider documentation for why, and for how to obtain a service account.\n\n" +
+			"Set credentials in the environment. The provider block can't take them. See the authentication " +
+			"guide for service account setup.\n\n" +
 			"A few values still have to be written as literals, because no read a tenant " +
 			"credential can make supplies them. The [hardcoded values](" + HardcodedValuesIndexLink +
 			") guide names each known gap and the side that has to change.",
@@ -80,20 +80,21 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 			"endpoint": schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Base URL of the k0rdent AI API, for example `" + DefaultEndpoint + "`. " +
-					fallsBack(envEndpoint, DefaultEndpoint) + ", which is the contract's declared server and has not been " +
-					"verified against any landscape.",
+					fallsBack(envEndpoint, DefaultEndpoint) + ". This default comes from the API contract. The default hasn't been verified against a deployment.",
 			},
 			nameRegion: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Region id for regional resources, used as the `{region}` URL segment. " +
-					fallsBack(envRegion, "") + ". " +
-					"Ids are operator-declared and deployment-specific; read them from `" + regionsOperation + "`, " +
-					"where each entry's `id` is this value. It's also the region a new `" +
-					ResourceName(projectResourceSuffix) + "` defaults to, so in practice it's the region your " +
-					"project lives in. `" + globalRegion + "` is the control-plane tier, which the provider " +
-					"addresses on its own for authentication and IAM, and is a region only on an installation " +
-					"that runs compute under it, where the regions list reports it with `hosts_projects`. " +
-					"Optional, because discovering a valid id requires a configured provider.",
+					fallsBack(envRegion, "") +
+					". Operators define IDs for each deployment. Read the available IDs from `" +
+					regionsOperation +
+					"`, where each entry's `id` is this value. It's also the region a new `" +
+					ResourceName(projectResourceSuffix) +
+					"` defaults to, so in practice it's the region your project lives in. `" +
+					globalRegion +
+					"` is the control-plane tier. The provider uses it directly for authentication and IAM. It's a " +
+					"region only on installations that run compute there. The regions list then reports it with " +
+					"`hosts_projects`. Optional, because discovering a valid id requires a configured provider.",
 			},
 			nameProject: schema.StringAttribute{
 				Optional: true,
@@ -104,47 +105,45 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 			},
 			"operation_timeout": schema.StringAttribute{
 				Optional: true,
-				MarkdownDescription: "How long to wait for an asynchronous change — a cluster create, a scale, " +
-					"a destroy — to settle before giving up. A Go duration string such as `45m`. " +
-					fallsBack(envOperationTimeout, DefaultOperationTimeout.String()) + ".\n\n" +
-					"Unset, a cluster's and an instance group's create and delete wait up to `" +
-					shortDuration(DefaultLongOperationTimeout) + "` instead, because building or freeing hardware can take " +
-					"more than 2 hours. Set, it applies to those too.\n\n" +
-					"A wait that runs out stops nothing on the platform. A create that stops waiting fails " +
-					"and Terraform taints it: `terraform untaint` and then `terraform apply` wait for it. A " +
-					"delete that stops waiting stays in state, and the next `terraform destroy` waits for it.",
+				MarkdownDescription: "How long to wait for an asynchronous operation to settle. A Go duration string such as `45m`. " +
+					fallsBack(envOperationTimeout, DefaultOperationTimeout.String()) +
+					".\n\nWhen unset, cluster and instance group creates and deletes wait up to `" +
+					shortDuration(DefaultLongOperationTimeout) +
+					"`. Building or freeing hardware can take more than 2 hours. Set, it applies to those too.\n\nA " +
+					"wait that runs out stops nothing on the platform. A create that stops waiting fails and " +
+					"Terraform taints it: `terraform untaint` and then `terraform apply` wait for it. A delete that " +
+					"stops waiting stays in state, and the next `terraform destroy` waits for it.",
 			},
 			defaultTagsAttribute: schema.MapAttribute{
 				Optional:    true,
 				ElementType: types.StringType,
-				MarkdownDescription: "Tags for every resource this provider manages that carries `tags`. " +
-					"Each of those resources shows the result in its computed `tags_all`: these with the " +
-					"resource's own `tags` on top, a resource tag winning over a default with the same key. " +
-					"Changing one here updates each resource in place, and removing one removes it, except " +
-					"on a VPC peering, whose tags the API sets only at creation, and on a network or security " +
-					"group the platform owns, which keeps its tags, with a warning. A value that isn't known " +
-					"until apply is allowed. It leaves `tags_all` unknown in the plan, so every cluster, and every " +
-					"network and security group the platform doesn't own, plans an in-place update, and at apply " +
-					"one whose tags come out the same as before sends nothing. A VPC peering plans nothing. The key `" +
-					createTokenTag() + "` is the provider's own and is refused.",
+				MarkdownDescription: "Tags for every resource this provider manages that carries `tags`. Each resource reports the " +
+					"merged tags in `tags_all`. When its own `tags` share a key with a default tag, the resource's " +
+					"value wins. Changing or removing a default tag updates each resource in place, with two " +
+					"exceptions. The API sets VPC peering tags only at creation. A platform-owned network or security " +
+					"group keeps its tags and the plan warns. A value that isn't known until apply is allowed. The " +
+					"plan leaves `tags_all` unknown. It plans updates for clusters and for networks and security " +
+					"groups that the platform doesn't own. Apply sends an update only if the resolved tags differ. " +
+					"A VPC peering plans nothing. The key `" +
+					createTokenTag() +
+					"` is the provider's own and is refused.",
 				Validators: []validator.Map{reservedTags},
 			},
 			deleteNonemptyAttribute: schema.BoolAttribute{
 				Optional: true,
-				MarkdownDescription: "Let a destroy delete a `" + ResourceName(projectResourceSuffix) + "` that still " +
-					"holds clusters, instance groups, networks, security groups or file stores. " +
-					fallsBack(envDeleteNonempty, "false") + ".\n\n" +
-					"Left `false`, a project's destroy first lists what the project holds and fails, naming each " +
+				MarkdownDescription: "Let a destroy delete a `" +
+					ResourceName(projectResourceSuffix) +
+					"` that still holds clusters, instance groups, networks, security groups or file stores. " +
+					fallsBack(envDeleteNonempty, "false") +
+					".\n\nLeft `false`, a project's destroy first lists what the project holds and fails, naming each " +
 					"object, when anything is left. A VPC's default security group and a cluster's own network go " +
 					"with their owner and don't count. It also fails when a list can't be read. Terraform deletes " +
 					"what a configuration manages before the project, so whatever is left was most likely made " +
-					"outside it.\n\n" +
-					"It exists because deleting a project doesn't delete what it holds. The API keeps a deleted " +
-					"project's objects under its id, a project made again with that id gets them back, and " +
-					"deleting the project doesn't free the quota they use. Set it to `true` to delete the " +
-					"project anyway. The destroy then names what's left in a warning and carries on.\n\n" +
-					"It's read when the destroy runs, so it can be set in the same run as the destroy, without " +
-					"an apply first.",
+					"outside it.\n\nIt exists because deleting a project doesn't delete what it holds. The API keeps " +
+					"a deleted project's objects under its ID, and they still count against quota. Creating a " +
+					"project with the same ID restores access to those objects. Set it to `true` to delete the " +
+					"project anyway. The destroy then names what's left in a warning and carries on.\n\nIt's read " +
+					"when the destroy runs, so it can be set in the same run as the destroy, without an apply first.",
 			},
 			"poll_interval": schema.StringAttribute{
 				Optional: true,
@@ -349,6 +348,7 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 		Region:                 s.Region,
 		Project:                s.Project,
 		DeleteNonemptyProjects: s.DeleteNonemptyProjects,
+		claims:                 &replacementClaims{},
 		Wait: waitConfig{
 			Timeout:                  s.OperationTimeout,
 			Long:                     s.LongOperationTimeout,

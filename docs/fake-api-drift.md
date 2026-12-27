@@ -9,7 +9,7 @@ The recorder returns its listening URL on the first line of standard output.
 It captures each method, path, status and the request and response JSON field
 paths and types. Array elements share the path marked `[]`. JSON field values
 are omitted. If an exchange cannot be written, the proxy fails that request
-so a successful run cannot quietly lose evidence.
+so a run fails if it would lose evidence.
 
 The comparison groups the two recordings by method, OpenAPI path template and
 HTTP status. For operations present on both sides it reports field presence
@@ -20,6 +20,6 @@ exception records why the difference is expected, such as an optional field
 missing from the fixture data. An exception that matches nothing fails a
 full comparison.
 
-An exception with a landscape applies only to that real API run. An exception
-with no landscape applies to both kind and hardware. The hardware and kind
+An exception with a deployment applies only to that real API run. An exception
+with no deployment applies to both kind and hardware. The hardware and kind
 runs each keep their own exceptions current.

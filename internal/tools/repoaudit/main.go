@@ -24,6 +24,8 @@ import (
 const (
 	secretsAudit      = "secrets"
 	workflowAuditTool = "zizmor"
+	osvAudit          = "osv-scanner"
+	gosecAudit        = "gosec"
 )
 
 func main() {
@@ -38,8 +40,8 @@ func run(args []string, out, errOut io.Writer) int {
 		}
 		return 0
 	}
-	if len(args) == 0 || (args[0] != secretsAudit && args[0] != "workflows" && args[0] != "test-hcl" && args[0] != "provider-lint" && args[0] != "examples-lint") {
-		fmt.Fprintln(errOut, "usage: repoaudit workflows [options] | secrets [--staged | --range BASE..HEAD] | test-hcl <terraform> <terrafmt> | provider-lint <tfproviderlint> | examples-lint <tflint>")
+	if len(args) == 0 || !slices.Contains([]string{secretsAudit, "workflows", osvAudit, gosecAudit, repoAdvisoryAudit, "test-hcl", "provider-lint", "examples-lint"}, args[0]) {
+		fmt.Fprintln(errOut, "usage: repoaudit workflows [options] | secrets [--staged | --range BASE..HEAD] | osv-scanner [--test] | gosec BASE_DIRECTORY | repo-advisories [DIRECTORY] | test-hcl <terraform> <terrafmt> | provider-lint <tfproviderlint> | examples-lint <tflint>")
 		return 2
 	}
 	name, options := args[0], args[1:]
@@ -78,6 +80,12 @@ func (a auditSystem) run(name string, args []string) (int, error) {
 	switch name {
 	case secretsAudit:
 		return a.secrets(args)
+	case osvAudit:
+		return a.osv(args)
+	case gosecAudit:
+		return a.gosec(args)
+	case repoAdvisoryAudit:
+		return a.repositoryAdvisories(args)
 	case "test-hcl":
 		return a.testHCL(args)
 	case "provider-lint":
@@ -179,7 +187,11 @@ func (a auditSystem) invokeAudit(tool string, args ...string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	// #nosec G204 G702 -- install extracts the fixed tool name from a SHA-256-pinned archive into this run's private directory.
+	return a.runAudit(binary, args...)
+}
+
+func (a auditSystem) runAudit(binary string, args ...string) (int, error) {
+	// #nosec G204 G702 -- The caller selects a scanner built in this run's private directory.
 	return a.command(exec.Command(binary, args...))
 }
 

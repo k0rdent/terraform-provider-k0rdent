@@ -15,8 +15,8 @@ You need:
   tests.
   Not Terraform 1.16.0 to 1.16.4, which can empty the state file when an
   apply is interrupted.
-- A service account's client id and secret. The authentication guide says how
-  to get them.
+- A service account's client ID and secret. See
+  [how to get a credential](authentication.md#get-a-credential).
 
 ## 1. Configure the provider
 
@@ -159,8 +159,9 @@ a bug.
 
 ## Next
 
-- **Authentication**: service accounts, rotation, and what a credential can
-  reach.
-- **Import**: adopt clusters created in the console.
-- **Known limitations**: where a plan can't tell you what the apply will do.
+- [Authenticate a pipeline](authentication.md) and rotate its credentials.
+- [Import clusters](import.md) created in the console.
+- [What happens during an apply](apply-lifecycle.md) explains interrupted
+  creates and replacements.
+- Known limitations: where a plan can't tell you what the apply will do.
   Read it before your first large configuration.

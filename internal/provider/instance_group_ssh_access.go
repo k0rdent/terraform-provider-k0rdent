@@ -34,11 +34,11 @@ var sshKeyPattern = regexp.MustCompile(`^\S(.*\S)?$`)
 var (
 	sshUsernameDescription = "Linux username to provision on every host. Must match " +
 		"`" + k0rdent.SshUserUsernamePattern + "`."
-	sshPublicKeysDescription = fmt.Sprintf("Public keys, each one `authorized_keys` line, allowed to log in as this "+
-		"user. From %d to %d. The platform accepts `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, "+
-		"`ssh-rsa` of at least 2048 bits, and the `sk-` security-key variants. Kept in the order written. "+
-		"A key must not start or end with whitespace, since the platform trims it: read one from a file "+
-		"with `trimspace(file(...))`, because `file()` keeps the trailing newline.",
+	sshPublicKeysDescription = fmt.Sprintf("Public keys, each one `authorized_keys` line, allowed to log in as this user. From %d to %d. "+
+		"The platform accepts `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, `ssh-rsa` of at least 2048 "+
+		"bits, and the `sk-` security-key variants. Kept in the order written. The platform trims "+
+		"leading and trailing whitespace from keys. Use `trimspace(file(...))` to read a key from disk. "+
+		"`file()` keeps the trailing newline.",
 		k0rdent.SshUserSshPublicKeysMinItems, k0rdent.SshUserSshPublicKeysMaxItems)
 )
 
@@ -46,7 +46,7 @@ const (
 	sshCredentialsDescription = "References to the `ssh_public_key` credentials holding this user's keys, as " +
 		"the platform reports them. Keys given as text are registered as credentials when the cluster or " +
 		"group is created, and read back here. Give references instead of keys to use credentials that " +
-		"already exist; an import fills them in."
+		"already exist. Import fills in the references."
 	sshSudoDescription        = "A sudo fragment granting this user privileges, such as `ALL=(ALL) NOPASSWD:ALL`."
 	sshDisplayNameDescription = "Human-friendly name for this entry."
 )
@@ -259,8 +259,8 @@ func sshUserNestedObject() schema.NestedAttributeObject {
 				Required:            true,
 				MarkdownDescription: sshUsernameDescription,
 				Validators: []validator.String{stringvalidator.RegexMatches(sshUsernamePattern,
-					"must start with a lowercase letter or an underscore, then up to 31 lowercase "+
-						"letters, digits, underscores or hyphens")},
+					"start with a lowercase letter or `_`. Then use up to 31 lowercase "+
+						"letters, digits, `_` or `-`")},
 			},
 			nameSSHPublicKeys: schema.ListAttribute{
 				Optional:            true,
@@ -484,16 +484,14 @@ func sshPublicKeysWOAttribute() schema.MapAttribute {
 		Optional:    true,
 		WriteOnly:   true,
 		ElementType: types.ListType{ElemType: types.StringType},
-		MarkdownDescription: "Public keys for the users in `ssh_access`, by username, sent on the create " +
-			"and never stored. Requires Terraform 1.11 or OpenTofu 1.11 or later. Use it in place of a " +
-			"user's `ssh_public_keys` so that an import with the same configuration plans no changes: " +
-			"the platform reports only references to the keys, which state holds as " +
-			"`ssh_public_key_refs`. A changed key is found by its fingerprint and planned as a change " +
-			"to `ssh_access`. After a create the provider checks against the " +
-			"keys it sent. After an import it reads each key's fingerprint from the platform, which needs " +
-			"`credentials.metadata.read` bound in the project. " +
-			"Without it, the plan warns and the apply stops: it never plans no change " +
-			"over keys it can't check.",
+		MarkdownDescription: "Public keys for the users in `ssh_access`, by username, sent on the create and never stored. " +
+			"Requires Terraform 1.11 or OpenTofu 1.11 or later. For an import that plans no changes, use " +
+			"this in place of the user's `ssh_public_keys`. The platform reports key references only. State " +
+			"keeps them as `ssh_public_key_refs`. A changed key is found by its fingerprint and planned as " +
+			"a change to `ssh_access`. After a create the provider checks against the keys it sent. After " +
+			"an import it reads each key's fingerprint from the platform, which needs " +
+			"`credentials.metadata.read` bound in the project. Without it, the plan warns and the apply " +
+			"stops: it never plans no change over keys it can't check.",
 	}
 }
 

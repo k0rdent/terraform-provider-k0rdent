@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +18,79 @@ func fixtureHardwareSteps() []releaseStep {
 		{hardwareTerraform, "pipeline"}, {"terraform/1.17.2", "smoke"},
 		{"tofu/1.13.11", "smoke"}, {"terraform/1.17.2", "pipeline"},
 		{hardwareTerraform, "storage"}, {hardwareTerraform, "rest"}, {hardwareTerraform, "sweep"},
+	}
+}
+
+func TestHardwareReleaseRequiresPipelineInputsBeforeCheckingCLIs(t *testing.T) {
+	t.Parallel()
+	for _, missing := range []string{"ACC_REAL_CLUSTER_TYPE", "ACC_REAL_WORKER_POOL"} {
+		t.Run(missing, func(t *testing.T) {
+			t.Parallel()
+			directory := t.TempDir()
+			settings := env{
+				"K0RDENT_ENDPOINT":             "https://hardware.invalid",
+				"K0RDENT_REGION":               "region",
+				"K0RDENT_PROJECT":              "project",
+				"REAL_API_CONFIRM":             "hardware.invalid",
+				"REAL_API_KUBE_CONTEXT":        "hardware-fixture",
+				"RELEASE_CLI_DIR":              directory,
+				"RELEASE_PROOF_DIR":            directory,
+				"ACC_REAL_TOKEN_SCOPE_PROJECT": "second-project",
+				"ACC_REAL_CLUSTER_TYPE":        "cluster-type",
+				"ACC_REAL_WORKER_POOL":         "workers",
+			}
+			delete(settings, missing)
+			var stdout, stderr bytes.Buffer
+			if code := run([]string{"hardware"}, settings, &stdout, &stderr); code != 1 ||
+				!strings.Contains(stderr.String(), "set "+missing+" before running release hardware checks") {
+				t.Fatalf("release hardware returned %d: %s", code, stderr.String())
+			}
+		})
+	}
+}
+
+func TestHardwareReleaseResumesOnTheTestedTree(t *testing.T) {
+	repo := t.TempDir()
+	proofDir := t.TempDir()
+	t.Chdir(repo)
+	testGit(t, repo, "init", "-q")
+	testGit(t, repo, "commit", "--allow-empty", "-qm", "Provider source")
+	testedCommit := testGit(t, repo, "rev-parse", "HEAD")
+	testedTree := testGit(t, repo, "rev-parse", "HEAD^{tree}")
+	preflight := releaseProofRow{releaseStep: releaseStep{hardwareTerraform, stepPreflight}, Status: proofPassed}
+	oldProgress := hardwareProgress{Scope: "fixture-scope", Receipt: releaseReceipt{
+		Version: 1, Environment: proofHardware, Commit: testedCommit, Steps: []releaseProofRow{preflight},
+	}}
+	if err := writeHardwareJSON(filepath.Join(proofDir, hardwareProgressFile), oldProgress); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, repo, "commit", "--amend", "--allow-empty", "-qm", "Prepare provider source for landing")
+	if commit := testGit(t, repo, "rev-parse", "HEAD"); commit == testedCommit {
+		t.Fatal("fixture kept the original commit")
+	}
+	newDriver := func() hardwareReleaseDriver {
+		tree := testGit(t, repo, "rev-parse", "HEAD^{tree}")
+		return hardwareReleaseDriver{directory: proofDir, progress: hardwareProgress{
+			Scope: oldProgress.Scope, Receipt: releaseReceipt{Version: treeReceiptVersion, Environment: proofHardware, Tree: tree},
+		}}
+	}
+	driver := newDriver()
+	if err := driver.restoreProgress(stepUpgrade); err != nil {
+		t.Fatal(err)
+	}
+	receipt := driver.progress.Receipt
+	if receipt.Version != treeReceiptVersion || receipt.Tree != testedTree || !slices.Equal(receipt.Steps, []releaseProofRow{preflight}) {
+		t.Fatalf("restored the wrong progress: %+v", receipt)
+	}
+
+	if err := os.WriteFile(filepath.Join(repo, "source.txt"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, repo, "add", "source.txt")
+	testGit(t, repo, "commit", "--amend", "-qm", "Prepare changed provider source")
+	changed := newDriver()
+	if err := changed.restoreProgress(stepUpgrade); err == nil || !strings.Contains(err.Error(), "different tree") {
+		t.Fatalf("expected a different-tree error, got %v", err)
 	}
 }
 
