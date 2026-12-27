@@ -23,16 +23,6 @@ const (
 	msgClusterState          = "Cluster %s is %s."
 )
 
-// The cancel action, Terraform 1.14 and later.
-//
-// Before it, a cluster's operation was cancelled only as part of a destroy,
-// and a wedged create, scale or upgrade could be stopped only by deleting the
-// cluster. Cancelling from an ordinary apply would stop an operation the user
-// asked for, so no plan or apply does it. An action is the other way: it runs
-// only when a configuration invokes it by name, with `terraform apply
-// -invoke`, or binds it to a resource with `action_trigger`. Nothing in a
-// plan or an apply reaches it otherwise.
-
 var (
 	_ action.Action               = (*clusterCancelOperationAction)(nil)
 	_ action.ActionWithConfigure  = (*clusterCancelOperationAction)(nil)
@@ -110,8 +100,6 @@ func (a *clusterCancelOperationAction) Schema(ctx context.Context, _ action.Sche
 					ResourceName(clusterResourceSuffix) + "` resource's `id`.",
 				Validators: []validator.String{urlSafeIdentifier},
 			},
-			// A cluster can be created outside the provider's scope, so the
-			// cancel has to reach it there too, as the kubeconfig does.
 			nameRegion: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: descClusterRegion,
@@ -128,8 +116,7 @@ func (a *clusterCancelOperationAction) Schema(ctx context.Context, _ action.Sche
 					"names it. When set, the action cancels this operation only, and refuses when the " +
 					"cluster is running another. Left out, it cancels whatever the cluster is running " +
 					"when the action reads it.",
-				// Empty would read as "whatever is running" and cancel an
-				// operation the configuration meant to pin.
+				// "" would cancel whatever is running, not the operation the configuration meant to pin.
 				Validators: []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 		},
@@ -144,9 +131,6 @@ func (a *clusterCancelOperationAction) Configure(_ context.Context, req action.C
 	a.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
 }
 
-// ModifyPlan reads the cluster and says which operation the invoke will
-// cancel, so it's in front of the approval. It sends no cancel, and a cluster
-// it can't read yet, such as one this run creates, is left to the invoke.
 func (a *clusterCancelOperationAction) ModifyPlan(ctx context.Context, req action.ModifyPlanRequest, resp *action.ModifyPlanResponse) {
 	if a.meta == nil {
 		return
@@ -168,13 +152,9 @@ func (a *clusterCancelOperationAction) ModifyPlan(ctx context.Context, req actio
 	if err != nil || !now.found || cancelStepFor(now, data.ExecutionID.ValueString()) != cancelSends {
 		return
 	}
-	// Local: decided from the read, no cancel sent. The ids are the
-	// platform's words, so they're escaped.
 	after := cancelledSettles + " An operation that finishes before the invoke runs leaves nothing to cancel, " +
 		"and the invoke says so."
 	if data.ExecutionID.IsNull() {
-		// Unpinned, the invoke reads the cluster again and cancels whatever
-		// runs then, which may be an operation that started after this plan.
 		resp.Diagnostics.AddWarning(
 			redactDiagnosticText(fmt.Sprintf("Invoking this cancels whatever cluster %s is running, now %s", id, now.execution)),
 			redactDiagnosticText(fmt.Sprintf("The cluster is `%s` as of this plan, running `%s`. With no "+
@@ -191,8 +171,6 @@ func (a *clusterCancelOperationAction) ModifyPlan(ctx context.Context, req actio
 			"doing won't finish. %s", now.state, now.execution, after)))
 }
 
-// cancelledSettles is where the platform leaves a cancelled cluster, which a
-// plan that invokes the action says before anything is cancelled.
 const cancelledSettles = "A cancelled create or upgrade leaves the cluster `failed`, which the platform neither " +
 	"scales nor upgrades, and so does a scale it can't confirm it stopped before it changed the cluster. From " +
 	"API v1.3.1, a scale it stopped in time leaves the cluster `active` with its old node counts."
@@ -222,20 +200,16 @@ func (a *clusterCancelOperationAction) Invoke(ctx context.Context, req action.In
 	run.cancel(ctx)
 }
 
-// cancelRun is one invocation of the cancel action.
 type cancelRun struct {
 	client *k0rdent.ClientWithResponses
 	wait   waitConfig
 	target clusterTarget
 	id     string
-	// want is the operation the configuration names, "" for whatever runs.
-	want  string
-	send  func(action.InvokeProgressEvent)
-	diags *diag.Diagnostics
+	want   string
+	send   func(action.InvokeProgressEvent)
+	diags  *diag.Diagnostics
 }
 
-// say streams one progress line to Terraform, which shows it as it arrives,
-// and logs it too.
 func (c cancelRun) say(ctx context.Context, format string, args ...any) {
 	msg := redactDiagnosticText(fmt.Sprintf(format, args...))
 	tflog.Info(ctx, msg, map[string]any{nameCluster: c.id})
@@ -244,9 +218,6 @@ func (c cancelRun) say(ctx context.Context, format string, args ...any) {
 	}
 }
 
-// nothingToCancel ends a run that found no operation to stop. It's a
-// success, because that's what the action is for, and a warning, because the
-// user asked for a cancel and none was sent.
 func (c cancelRun) nothingToCancel(ctx context.Context, detail string) {
 	c.say(ctx, "Nothing to cancel on cluster %s.", c.id)
 	c.diags.AddWarning(redactDiagnosticText("Nothing to cancel on cluster "+c.id), redactDiagnosticText(detail))
@@ -280,60 +251,49 @@ func (c cancelRun) cancel(ctx context.Context) {
 	c.say(ctx, "Cancelling operation %s.", now.execution)
 	got, err := c.client.CancelClusterWithResponse(ctx, c.target.region, c.target.project, c.id,
 		k0rdent.CancelClusterJSONRequestBody{ExecutionId: now.execution})
-	switch {
-	case err != nil:
-		// No answer: the request was cut off, by Ctrl-C, the invoke timeout
-		// or the connection, and may have reached the platform before it was.
+	if err != nil {
 		addAdvisedError(c.diags, msgCancelOperationFailed, c.mayHaveLanded(now), err)
 		return
-	case got.JSON200 != nil, got.JSON202 != nil:
-		// 202 is the stop requested and the run still winding down, 200 a
-		// cancel that had already settled. settle waits out either.
+	}
+	reply := classifyClusterCancel(got)
+	switch reply {
+	case clusterCancelAccepted:
 		c.settle(ctx, now)
 		return
-	case isNotFound(got.HTTPResponse, got.Body):
+	case clusterCancelGone:
 		c.nothingToCancel(ctx, fmt.Sprintf("Cluster `%s` was deleted before the cancel arrived, so the "+
 			"platform answered 404 and there's no operation left to cancel.", c.id))
 		return
 	}
-
-	refusal := k0rdent.CheckResponse(got.HTTPResponse, got.Body)
-	if refusal == nil {
-		refusal = answeredWithout(got.HTTPResponse, nameCluster)
-	}
 	advice := c.refusalAdvice(now, got.HTTPResponse)
-	if got.HTTPResponse != nil && got.HTTPResponse.StatusCode == http.StatusConflict {
-		// The operation may have finished on its own since the read, a delete
-		// may have started, or the cluster may have begun another operation,
-		// which the id read before can't name. Reading again tells which.
+	if reply == clusterCancelConflict {
 		again, readErr := readClusterNow(ctx, c.client, c.target, c.id)
+		step := cancelStepFor(again, now.execution)
 		switch {
 		case readErr != nil:
 		case !again.found:
 			c.nothingToCancel(ctx, fmt.Sprintf("Cluster `%s` was deleted before the cancel arrived, so "+
 				"there's no operation left to cancel.", c.id))
 			return
-		case cancelStepFor(again, now.execution) == cancelNothingRunning:
+		case step == cancelNothingRunning:
 			c.nothingToCancel(ctx, fmt.Sprintf("Operation `%s` finished before the cancel arrived: the "+
 				"platform refused the cancel with 409, and cluster `%s` now reads `%s` with nothing in flight. "+
 				"Nothing was cancelled.", now.execution, c.id, again.state))
 			return
-		case cancelStepFor(again, now.execution) == cancelAlreadyCancelled:
+		case step == cancelAlreadyCancelled:
 			c.nothingToCancel(ctx, fmt.Sprintf("Operation `%s` was already cancelled when this cancel arrived, "+
 				"and cluster `%s` reads `%s`.", now.execution, c.id, again.state))
 			return
-		case cancelStepFor(again, now.execution) == cancelOtherOperation:
+		case step == cancelOtherOperation:
 			advice = fmt.Sprintf("The cancel named `%s`, and cluster `%s` began another operation, `%s`, before "+
 				"it arrived. The platform cancels only the operation a request names, and this action cancels "+
 				"only the one it read, so `%s` is still running. Nothing was cancelled. To cancel `%s` too, "+
 				"invoke the action again.", now.execution, c.id, again.execution, again.execution, again.execution)
 		}
 	}
-	addAdvisedError(c.diags, msgCancelOperationFailed, advice, refusal)
+	addAdvisedError(c.diags, msgCancelOperationFailed, advice, clusterCancelError(got))
 }
 
-// refusalAdvice says what a refused cancel means, by who refused it and why.
-// Only a 5xx can have changed anything.
 func (c cancelRun) refusalAdvice(now clusterNow, resp *http.Response) string {
 	was := fmt.Sprintf("The cluster was `%s`, running `%s`. ", now.state, now.execution)
 	status := 0
@@ -356,8 +316,6 @@ func (c cancelRun) refusalAdvice(now clusterNow, resp *http.Response) string {
 	return was + "The platform refused the cancel. Nothing was cancelled."
 }
 
-// mayHaveLanded is the advice for a cancel that got no answer, or a 5xx: it
-// may have reached the platform, so the cluster says what happened.
 func (c cancelRun) mayHaveLanded(now clusterNow) string {
 	return fmt.Sprintf("The cluster was `%s`, running `%s`. The cancel may have landed before the request "+
 		"failed. Read the cluster before invoking the action again: `operation.status` `cancelled` means it "+
@@ -365,8 +323,6 @@ func (c cancelRun) mayHaveLanded(now clusterNow) string {
 		"ends in a warning, not another cancel.", now.state, now.execution)
 }
 
-// decide says whether to send the cancel for a cluster read as now, and
-// otherwise ends the run with what it found.
 func (c cancelRun) decide(ctx context.Context, now clusterNow, want string) bool {
 	switch cancelStepFor(now, want) {
 	case cancelSends:
@@ -399,30 +355,18 @@ func (c cancelRun) decide(ctx context.Context, now clusterNow, want string) bool
 	return false
 }
 
-// settle waits for the cluster to come to rest after an accepted cancel,
-// saying each state it reads and, during a long wait, that it's still
-// waiting.
 func (c cancelRun) settle(ctx context.Context, was clusterNow) {
 	c.say(ctx, "The platform accepted the cancel of %s.", was.execution)
 	var last k0rdent.ClusterState
 	var lastSaid time.Time
-	var final clusterNow
-	gone := false
-	err := waitFor(ctx, c.wait, "the cluster whose operation was cancelled", func(ctx context.Context) (bool, error) {
-		after, readErr := readClusterNow(ctx, c.client, c.target, c.id)
-		if readErr != nil {
-			return false, readErr
-		}
-		final = after
-		if !after.found {
-			gone = true
-			return true, nil
-		}
+	read := func(ctx context.Context) (clusterNow, error) {
+		return readClusterNow(ctx, c.client, c.target, c.id)
+	}
+	final, err := waitForClusterOperation(ctx, c.wait, "the cluster whose operation was cancelled", read, func(after clusterNow) {
 		if after.state != last || time.Since(lastSaid) >= cancelProgressEvery {
 			c.say(ctx, msgClusterState, c.id, after.state)
 			last, lastSaid = after.state, time.Now()
 		}
-		return probeVerdict(settledAfterCancel(after.state))
 	})
 	if err != nil {
 		addAdvisedError(c.diags, "The cluster did not settle after its operation was cancelled",
@@ -432,18 +376,12 @@ func (c cancelRun) settle(ctx context.Context, was clusterNow) {
 		return
 	}
 	switch {
-	case gone:
-		// Nothing is left to read the operation from, so the action can't say
-		// the cancel stopped it.
+	case !final.found:
 		c.say(ctx, "Cluster %s is gone, so how the cancel of %s ended can't be read.", c.id, was.execution)
 		c.diags.AddWarning(redactDiagnosticText("Can't tell whether the cancel of "+was.execution+" stopped it"),
 			redactDiagnosticText(fmt.Sprintf("The platform accepted the cancel of `%s`. %s", was.execution,
 				unknownCancelEnd(final))))
-	case last == k0rdent.ClusterStateDeleting || last == k0rdent.ClusterStateDeleted:
-		// Something else started a delete after the cancel was accepted. The
-		// action doesn't stop a delete, which has no cancel, so it says so
-		// rather than call the cluster settled, and says what the cancel did
-		// only when the operation still reads it.
+	case final.state == k0rdent.ClusterStateDeleting || final.state == k0rdent.ClusterStateDeleted:
 		ending := "The cluster now reports the delete, so how the cancel ended can't be read from it."
 		if cancelEndOf(was, final) == cancelEndCancelled {
 			ending = "The operation reads `cancelled`: whatever it was doing did not finish."
@@ -460,10 +398,6 @@ func (c cancelRun) settle(ctx context.Context, was clusterNow) {
 	}
 }
 
-// ended says how an accepted cancel ended, from the operation the settled
-// cluster reports. Only `cancelled` is a cancel that stopped anything. One
-// that finished or failed first succeeds with a warning that nothing was
-// cancelled, as an operation that ended before the cancel was sent does.
 func (c cancelRun) ended(ctx context.Context, was, after clusterNow) {
 	switch cancelEndOf(was, after) {
 	case cancelEndCancelled:
@@ -487,6 +421,4 @@ func (c cancelRun) ended(ctx context.Context, was, after clusterNow) {
 	}
 }
 
-// cancelProgressEvery is how often a wait with nothing new to say still says
-// it's waiting, so a long wait doesn't look hung.
 const cancelProgressEvery = 30 * time.Second

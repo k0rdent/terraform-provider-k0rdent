@@ -224,13 +224,7 @@ var createTransitions = [createEventKindCount][4]createTransition{
 
 func advance(prior createEvidence, event createEvent) evidenceResult {
 	record := createRecord(prior)
-	if event == nil {
-		return evidenceResult{record: record, finding: createIdentityUnconfirmed, event: createEventUnknown}
-	}
 	key := createTransitionKey{evidence: createEvidenceFinding(record), event: event.kind(record)}
-	if key.event >= createEventKindCount {
-		key.event = createEventUnknown
-	}
 	transition := createTransitions[key.event][key.evidence]
 	record = transition.record(record, event.snapshot())
 	finding := transition.finding
@@ -498,3 +492,7 @@ var clusterTenantState = tenantState{noun: nameCluster,
 	letsThrough: func(ctx context.Context, p path.Path, private privateState) bool {
 		return p.Equal(failedCreateReplacementPath) && loadCreateRecord(ctx, private, heldUID(ctx, private)).failed()
 	}}
+
+func addClusterIdentityError(ctx context.Context, diags *diag.Diagnostics) {
+	diags.AddError("Could not confirm the cluster's identity", writtenSoFar(ctx)+" Plan again.")
+}

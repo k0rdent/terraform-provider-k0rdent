@@ -1,6 +1,8 @@
 package acceptance
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -141,16 +143,41 @@ output "catalog_size" { value = length(data.%[1]s_cluster_types.catalog.cluster_
 	})
 }
 
-// fakeLogCount counts the lines of the fake's log that match re, after a
-// moment for the log to reach its file through a pipe.
+// The fake logs each request before answering it. Wait until the pipe has
+// carried a later probe to the file before counting earlier requests.
 func fakeLogCount(t *testing.T, re string) int {
 	t.Helper()
-	time.Sleep(300 * time.Millisecond)
-	body, err := os.ReadFile(fakeLogPath)
+	marker := "/acceptance-log-probe/" + pipelineRandomHex(t, 8)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+marker, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return len(regexp.MustCompile(re).FindAll(body, -1))
+	reply, err := harnessHTTP.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reply.Body.Close()
+	if reply.StatusCode != http.StatusNotFound {
+		t.Fatalf("request-log probe got status %d", reply.StatusCode)
+	}
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		body, err := os.ReadFile(fakeLogPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(body, []byte(marker+" ")) {
+			return len(regexp.MustCompile(re).FindAll(body, -1))
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("the fake's request-log probe did not reach the log file")
+		}
+	}
 }
 
 // schemaFindings holds the schema the CLI read from the shipped binary, the

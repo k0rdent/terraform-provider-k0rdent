@@ -47,7 +47,6 @@ func (d *regionsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 					"compute. Left out, `global` is listed only where it hosts projects, which is the " +
 					"all-in-one install that runs compute under it.",
 			},
-			// See ADR 0006.
 			"regions": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The regions. Sorted by `id`.\n\n" +
@@ -115,16 +114,12 @@ func (d *regionsDataSource) Read(ctx context.Context, req datasource.ReadRequest
 
 	includeGlobal := !data.IncludeGlobal.IsNull() && data.IncludeGlobal.ValueBool()
 
-	// Sorted before either collection is built from it, so a reordered response
-	// does not move the element a dependent resource reads by index.
 	regions := got.JSON200.Regions
 	sort.SliceStable(regions, func(i, j int) bool { return regions[i].Id < regions[j].Id })
 
 	data.Regions = []regionEntryModel{}
 	ids := []string{}
 	for _, r := range regions {
-		// `global` is the control-plane tier, and a region only where it
-		// hosts projects.
 		if r.Id == globalRegion && !includeGlobal && !r.HostsProjects {
 			continue
 		}

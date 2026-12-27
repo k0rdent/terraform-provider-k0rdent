@@ -20,31 +20,16 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
 
-// Hardware mode. A kind stack allocates no subnet from a pool, runs no
-// storage service and has no host for an instance group, so those resources
-// never meet the real API in run. hardware runs look/ and full-everything on
-// a landscape with hardware, against the fake too, through the same recorder.
-// TESTING.md lists what it reads.
-
-// hwBuildOn are full/'s build switches hardware mode turns on. cluster can be
-// turned off with REAL_API_BUILD_OFF, for a run of the instance group alone: a
-// landscape can hold more pools than its quota gives servers for a cluster and
-// a group at once.
 var hwBuildOn = []string{"cluster", "network", "security_group", "vpc_security_groups", "instance_group", "file_store", "vpc_peering"}
 
-// hwKindCovers stay off: kind covers both, a webhook to an address nobody
-// serves gets turned off partway through a long run, and a project of its own
-// needs organizations-admin.
 var hwKindCovers = []string{"webhook", "own_project"}
 
-// hwSwitchResources are the resources each switch builds.
 var hwSwitchResources = map[string][]string{
 	"cluster": {"kubernetes_cluster"}, "network": {"network", "subnet"}, "security_group": {"security_group"},
 	"vpc_security_groups": {"vpc_security_groups"}, "instance_group": {"instance_group"},
 	"file_store": {"file_store"}, "vpc_peering": {"vpc_peering"},
 }
 
-// hwRun is one hardware run.
 type hwRun struct {
 	o                                       *output
 	id, dir, results, lock                  string
@@ -58,10 +43,7 @@ type hwRun struct {
 }
 
 const (
-	// realAPIDir is the repo's directory for real API runs.
-	realAPIDir = ".real-api"
-	// comparedMarker ends the line of fakedrift's report that counts the
-	// operations it compared.
+	realAPIDir     = ".real-api"
 	comparedMarker = "operations compared"
 	stepFakeDrift  = "fake drift"
 	filterActive   = "state=active"
@@ -69,11 +51,6 @@ const (
 
 func (hw *hwRun) on(s string) bool { return slices.Contains(hw.onSwitches, s) }
 
-// switches turns full/'s build switches this run turns on on, and every other
-// one off, and on the landscape's side builds from REAL_API_ADDRESS_POOL. Both
-// sides say in their display names and descriptions that a Terraform provider
-// automated test made them, so what a killed run leaves reads as safe to
-// delete.
 func (hw *hwRun) switches(f *walkthrough.Tfvars, sd side) {
 	f.OnlyBuild, f.Build = true, map[string]bool{}
 	for _, s := range hw.onSwitches {
@@ -85,11 +62,6 @@ func (hw *hwRun) switches(f *walkthrough.Tfvars, sd side) {
 	f.Settings["test_purpose"] = "Terraform provider automated test"
 }
 
-// grow adds one to the instance group's worker pool in dir's
-// terraform.tfvars, for a run with no cluster: the next apply grows the group
-// by one host. The pool and its size come from state, so the runner needs no
-// knowledge of the cluster type's pools, and worker_counts is the one knob
-// full/ sizes a pool with on both sides of the run.
 func (hw *hwRun) grow(r *tfRun, dir string) error {
 	s, err := showState(r, dir)
 	if err != nil {
@@ -115,10 +87,6 @@ func (hw *hwRun) grow(r *tfRun, dir string) error {
 	return errors.New("no instance group with a pool in state")
 }
 
-// LandscapeAPIVersion is a landscape with hardware's API version, read from
-// the API's images in REAL_API_KUBE_CONTEXT or stated in REAL_API_VERSION, and
-// where it came from. It fails when both are set and differ, or neither is,
-// so no run on a landscape reads as proof for an API it didn't run.
 func LandscapeAPIVersion() (version, source string, err error) {
 	stated, kube := os.Getenv("REAL_API_VERSION"), os.Getenv("REAL_API_KUBE_CONTEXT")
 	if kube != "" {
@@ -145,8 +113,6 @@ var (
 	resultLine    = regexp.MustCompile(`^(PASS|FAIL|STOP|SKIP) `)
 )
 
-// newHardwareRun checks what hardware mode reads, before it builds or creates
-// anything.
 func newHardwareRun(o *output, repo, bin string) (*hwRun, error) {
 	hw := &hwRun{o: o, endpoint: getenv("ENDPOINT")}
 	if hw.endpoint == "" {
@@ -154,7 +120,6 @@ func newHardwareRun(o *output, repo, bin string) (*hwRun, error) {
 	}
 	hw.host = host(hw.endpoint)
 	if loopbackHosts.MatchString(hw.host) && os.Getenv("REAL_API_HARDWARE_TEST_LOOPBACK") != "1" {
-		// The test stands a fake in for a landscape on loopback.
 		return nil, fail("%s is %s, on this machine. Hardware mode runs against a landscape with hardware. For a kind stack, run make real-api-check", envVar("ENDPOINT"), hw.endpoint)
 	}
 	if !encrypted(hw.endpoint) {
@@ -189,10 +154,7 @@ func newHardwareRun(o *output, repo, bin string) (*hwRun, error) {
 	if !hw.on("cluster") && hw.on("vpc_peering") {
 		return nil, errors.New("REAL_API_BUILD_OFF names cluster but not vpc_peering, and a peering needs the cluster's VPC. Turn vpc_peering off too")
 	}
-	// Terraform 1.16.0 to 1.16.4 can crash on one interrupt while two creates
-	// wait, and empty the state file (hashicorp/terraform#39287, fixed in
-	// 1.16.5). This run's cleanup interrupts Terraform, and the state is all
-	// that says which hosts it made.
+	// hashicorp/terraform#39287: 1.16.0 to 1.16.4 can empty the state on one interrupt.
 	if v := cliVersion(bin); crashingTF.MatchString(v) {
 		return nil, fail("%s can lose the whole state when a run is interrupted, and this run's cleanup interrupts it. Use Terraform 1.16.5 or later, or OpenTofu, with TF_BIN=<path>", v)
 	}
@@ -213,9 +175,6 @@ func newHardwareRun(o *output, repo, bin string) (*hwRun, error) {
 	return hw, err
 }
 
-// hardware is make real-api-check-hardware. It creates real clusters and
-// hosts, for hours, and writes ci/real-api/hardware-record.json when every
-// step passes.
 func hardware(ctx context.Context, o *output, repo string) (err error) {
 	if err = need("go", "ssh-keygen"); err != nil {
 		return err
@@ -297,8 +256,6 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 		return err
 	}
 	hw.r.result("PASS", "build", "")
-	// What the cleanup destroys with, against the landscape itself: the
-	// recorder may be gone by then.
 	hw.r.env = env(map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", envVar("ENDPOINT"): hw.endpoint,
 		envVar("CLIENT_ID"): hw.clientID, envVar("CLIENT_SECRET"): hw.secret}, envVar("REGION"), envVar("PROJECT"), envVar("API_KEY"))
 
@@ -335,17 +292,11 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 		return err
 	}
 	servers = append(servers, land)
-	// As a reader runs the walkthrough: the endpoint and the credential only.
 	if err := walkthroughs(ctx, side("real", land.url, hw.clientID, hw.secret, pace), repo, hwReal, hw); err != nil {
 		return err
 	}
 
 	o.step("Fake drift: compare")
-	// -partial: this run covers a slice of the operations, so an accepted
-	// line it didn't see is listed, not failed. The run on kind keeps the
-	// list current. -landscape hardware: this run's real recording is the
-	// landscape's, so an accepted line for the kind landscape is neither
-	// matched nor stale.
 	compared, ok := compare(ctx, t.drift, repo, hw.dir, "hardware", true)
 	if ok {
 		o.good("%s", firstLine(compared, comparedMarker))
@@ -386,8 +337,6 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	return nil
 }
 
-// covered is each resource type the landscape created, from the real side's
-// apply log.
 func (hw *hwRun) covered() []string {
 	raw := []byte(readText(filepath.Join(hw.dir, "real", "full-everything-apply.log")))
 	out := []string{}
@@ -397,8 +346,6 @@ func (hw *hwRun) covered() []string {
 	return slices.Compact(slices.Sorted(slices.Values(out)))
 }
 
-// preflight reads the landscape and creates nothing, so a missing piece fails
-// in seconds, not an hour into a create.
 func (hw *hwRun) preflight(ctx context.Context) error {
 	o := hw.o
 	o.step("Preflight: read the landscape, create nothing")
@@ -506,15 +453,11 @@ func (hw *hwRun) preflight(ctx context.Context) error {
 	return nil
 }
 
-// sides are the landscape side's directories that can hold what the run
-// made, in the order the cleanup destroys them.
 func (hw *hwRun) sides() []string {
 	return []string{filepath.Join(hw.dir, "real", "full-everything"), filepath.Join(hw.dir, "real", "look")}
 }
 
-// holds is whether dir's state still holds a managed resource, or can't be
-// read: a destroy of an empty state does nothing, and a skipped one can leave
-// hardware running.
+// A state that cannot be read counts as holding something, so its destroy is not skipped.
 func (hw *hwRun) holds(dir string) bool {
 	if _, err := os.Stat(filepath.Join(dir, "terraform.tfstate")); err != nil {
 		return false
@@ -531,9 +474,6 @@ func (hw *hwRun) holds(dir string) bool {
 	return false
 }
 
-// cleanup destroys what the landscape side still holds, unless
-// REAL_API_KEEP=1, against the landscape itself, without the recorder, which
-// may be gone.
 func (hw *hwRun) cleanup(ctx context.Context) {
 	if os.Getenv("REAL_API_KEEP") == "1" || hw.r == nil {
 		return
@@ -555,9 +495,6 @@ func (hw *hwRun) cleanup(ctx context.Context) {
 	}
 }
 
-// summary prints one screen: what ran, the drift result, the record, how
-// long it took, and what's left on the landscape with the commands that
-// remove it.
 func (hw *hwRun) summary() {
 	o := hw.o
 	o.step(fmt.Sprintf("Summary: hardware run %s on %s, API %s, %s", hw.id, hw.label, hw.api, took(time.Since(hw.start))))
@@ -598,8 +535,7 @@ func (hw *hwRun) summary() {
 		anyLeft = true
 		o.warn("Terraform crashed in %s. Its state may miss what it made.", strings.Join(crashed, " "))
 	}
-	// State can miss what the platform made, after a crash or a kill, so ask
-	// the landscape too.
+	// State can miss what the platform made, after a crash or a kill, so ask the landscape too.
 	left, unread := hw.landscapeLeft()
 	if len(unread) > 0 {
 		anyLeft = true
@@ -622,7 +558,6 @@ func (hw *hwRun) summary() {
 	o.note("Results: %s", hw.results)
 }
 
-// held prints each managed resource a state module holds, with its id.
 func (hw *hwRun) held(m jsonModule) {
 	for _, r := range m.Resources {
 		if r.Mode == "managed" {
@@ -634,9 +569,6 @@ func (hw *hwRun) held(m jsonModule) {
 	}
 }
 
-// landscapeLeft is each object in the project whose id starts with this
-// run's id, as "<kind> <id>", read from the landscape, not from state, and
-// what couldn't be read.
 func (hw *hwRun) landscapeLeft() (left, unread []string) {
 	api, err := client(hw.endpoint, k0rdent.NewServiceAccountCredential(hw.clientID, hw.secret, nil))
 	if err != nil {

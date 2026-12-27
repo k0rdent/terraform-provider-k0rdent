@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -22,22 +23,10 @@ var (
 	_ datasource.DataSourceWithConfigure = (*webhookDeliveriesDataSource)(nil)
 )
 
-// The bounds on how much of a delivery history one read takes.
-//
-// A history is a log, not a catalog: it grows with every event the endpoint
-// is sent, and the contract gives no retention. So this reads the newest
-// deliveries rather than every page, which would fail on the provider's own
-// page bound once an endpoint had been busy long enough.
 const (
-	// webhookDeliveriesDefault is the contract's default page, so a
-	// configuration that sets nothing sees what the platform shows first.
-	webhookDeliveriesDefault = 50
-	// webhookDeliveriesMax bounds one read at five full pages.
-	webhookDeliveriesMax = 1000
-	// webhookDeliveryPageSize is the contract's largest `limit`. A larger one
-	// is a 400, not a clamp.
-	webhookDeliveryPageSize = 200
-	// Three no-progress pages tolerate isolated duplicates while bounding a faulty read.
+	webhookDeliveriesDefault          = 50
+	webhookDeliveriesMax              = 1000
+	webhookDeliveryPageSize           = 200
 	webhookDeliveriesNoProgressBudget = 3
 )
 
@@ -45,26 +34,6 @@ func newWebhookDeliveriesDataSource() datasource.DataSource {
 	return &webhookDeliveriesDataSource{}
 }
 
-// webhookDeliveriesDataSource is one subscription's recent delivery attempts,
-// newest first: what the subscription's rolled-up health doesn't say, which
-// deliveries failed, what the endpoint answered, and whether a retry is still
-// coming.
-//
-// # What it carries
-//
-// Every field the contract gives a delivery. None is a credential: a delivery
-// has no request or response body, no headers and no signature, and the
-// signing secret is never part of it. `last_error` is the platform's own text
-// for a failure, kept as it's reported, the way `state_message` is on the
-// objects that have one.
-//
-// # Why it reads the subscription list first
-//
-// The operation answers an empty page, not a 404, for an id the caller's
-// organization doesn't have. A mistyped id would then read as an endpoint
-// with no deliveries, forever. The list is the one this run shares across
-// subscription lookups (webhook_list_memo.go), so the check costs at most one
-// read every webhookListFresh.
 type webhookDeliveriesDataSource struct{ meta *Meta }
 
 type webhookDeliveriesModel struct {
@@ -74,7 +43,6 @@ type webhookDeliveriesModel struct {
 	Deliveries     []webhookDeliveryModel `tfsdk:"deliveries"`
 }
 
-// webhookDeliveryModel is one delivery attempt.
 type webhookDeliveryModel struct {
 	ID             types.String `tfsdk:"id"`
 	Status         types.String `tfsdk:"status"`
@@ -87,11 +55,6 @@ type webhookDeliveryModel struct {
 	RetryScheduled types.Bool   `tfsdk:"retry_scheduled"`
 }
 
-// webhookDeliveryModelFrom reports `next_attempt_at` only while a retry is
-// scheduled. The platform keeps a time on every delivery and doesn't clear it
-// when the delivery settles: when it was queued, when a worker's claim on it
-// lapses, or when its last retry was due. `retry_scheduled` is the platform's
-// own rule for when the time is a retry's.
 func webhookDeliveryModelFrom(row k0rdent.WebhookDelivery) webhookDeliveryModel {
 	next := types.StringNull()
 	if row.RetryScheduled {
@@ -217,14 +180,12 @@ func (d *webhookDeliveriesDataSource) Read(ctx context.Context, req datasource.R
 		return
 	}
 	if !found {
-		// Local: the list answered without it.
 		resp.Diagnostics.AddAttributeError(path.Root("subscription_id"), "No such webhook subscription",
 			fmt.Sprintf("The subscriptions this credential's organization has don't include %q.", id))
 		return
 	}
 	subscription, err := uuid.Parse(id)
 	if err != nil {
-		// Local: the validator lets only a UUID through, so this is a bug.
 		resp.Diagnostics.AddAttributeError(path.Root("subscription_id"), "Not a subscription id", err.Error())
 		return
 	}
@@ -247,68 +208,64 @@ func (d *webhookDeliveriesDataSource) Read(ctx context.Context, req datasource.R
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// newest reads the subscription's newest want deliveries, following the
-// cursor until it has them or the history ends. On false, diags says why and
-// nothing is returned.
-//
-// The contract doesn't promise a page holds `limit` rows, so the bound is on
-// rows rather than pages. A keyset cursor the contract calls best-effort can
-// hand back a delivery already read, so rows are deduplicated. A repeated
-// cursor or three consecutive pages with no new rows stops the read early.
-// That early stop warns because later pages can still hold new deliveries.
 func (d *webhookDeliveriesDataSource) newest(ctx context.Context, id openapi_types.UUID, want int, diags *diag.Diagnostics) ([]k0rdent.WebhookDelivery, bool) {
 	const noun = "webhook deliveries"
 	var (
-		all        []k0rdent.WebhookDelivery
-		cursor     *string
-		ended      bool
-		seen       = map[string]bool{}
-		noProgress int
+		all            []k0rdent.WebhookDelivery
+		cursor         *string
+		seenCursors    = map[string]bool{}
+		seenDeliveries = map[openapi_types.UUID]bool{}
+		noProgress     int
 	)
 	for len(all) < want {
 		size := min(webhookDeliveryPageSize, want-len(all))
 		got, err := d.meta.Client.ListWebhookDeliveriesWithResponse(ctx, id,
 			&k0rdent.ListWebhookDeliveriesParams{Limit: &size, Cursor: cursor})
+		page, err := listPageFromResponse(got, err, func(payload *k0rdent.WebhookDeliveryPage) page[k0rdent.WebhookDelivery] {
+			return page[k0rdent.WebhookDelivery]{items: payload.Deliveries, next: payload.NextCursor}
+		})
 		if err != nil {
 			addListError(diags, noun, err)
 			return nil, false
 		}
-		if got.JSON200 == nil {
-			addListError(diags, noun, unreadPage(got.HTTPResponse, got.Body))
-			return nil, false
-		}
 		before := len(all)
-		all = firstOfEach(append(all, got.JSON200.Deliveries...),
-			func(row k0rdent.WebhookDelivery) string { return row.Id.String() })
+		fresh := slices.DeleteFunc(page.items, func(row k0rdent.WebhookDelivery) bool {
+			duplicate := seenDeliveries[row.Id]
+			seenDeliveries[row.Id] = true
+			return duplicate
+		})
+		all = append(all, fresh...)
+		if len(all) >= want {
+			return all[:want], true
+		}
 		if len(all) == before {
 			noProgress++
 		} else {
 			noProgress = 0
 		}
-		next := got.JSON200.NextCursor
+		next := page.next
 		if next == nil || *next == "" {
-			ended = true
 			break
 		}
-		if seen[*next] || noProgress >= webhookDeliveriesNoProgressBudget {
+		if noProgress >= webhookDeliveriesNoProgressBudget {
+			warnIncompleteWebhookHistory(diags, len(all), want, fmt.Sprintf(
+				"The platform returned %d consecutive pages with no new deliveries", webhookDeliveriesNoProgressBudget))
 			break
 		}
-		seen[*next] = true
+		if seenCursors[*next] {
+			warnIncompleteWebhookHistory(diags, len(all), want, "The platform repeated a cursor")
+			break
+		}
+		seenCursors[*next] = true
 		cursor = next
 	}
-	if len(all) > want {
-		all = all[:want]
-	}
-	if len(all) < want && !ended {
-		reason := "The platform repeated a cursor"
-		if noProgress >= webhookDeliveriesNoProgressBudget {
-			reason = fmt.Sprintf("The platform returned %d consecutive pages with no new deliveries", webhookDeliveriesNoProgressBudget)
-		}
-		diags.AddWarning(
-			"Webhook delivery history may be incomplete",
-			fmt.Sprintf("Read %d of the %d newest webhook deliveries requested. %s before the end of the "+
-				"history, so later deliveries may be missing. Run the read again to retry.", len(all), want, reason),
-		)
-	}
 	return all, true
+}
+
+func warnIncompleteWebhookHistory(diags *diag.Diagnostics, read, want int, reason string) {
+	diags.AddWarning(
+		"Webhook delivery history may be incomplete",
+		fmt.Sprintf("Read %d of the %d newest webhook deliveries requested. %s before the end of the "+
+			"history, so later deliveries may be missing. Run the read again to retry.", read, want, reason),
+	)
 }

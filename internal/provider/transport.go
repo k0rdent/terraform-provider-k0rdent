@@ -1,7 +1,10 @@
 package provider
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -11,31 +14,14 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// NewPlatformTransport is the connection pool one configured provider sends
-// every request through: a clone of http.DefaultTransport, so the proxy, dial,
-// TLS handshake and keep-alive settings are exactly Go's defaults, but a pool
-// nothing else in the process holds. It's exported for the acceptance
-// harness, which needs a pool of its own for the same reason.
-//
-// Sharing http.DefaultTransport itself would hand every other user of it the
-// power to break this provider's requests. Its CloseIdleConnections races a
-// request that has just picked up an idle connection, which then fails with
-// "http: CloseIdleConnections called", and a DELETE or POST isn't replayed by
-// net/http after that. httptest.Server.Close calls it on the default transport
-// every time, which is how a unit test failed at random while a parallel
-// test's server shut down. A pool of the provider's own is closed by nobody.
+// Use a separate pool so closing the shared idle connections cannot abort provider requests.
 func NewPlatformTransport() *http.Transport {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		return base.Clone()
 	}
-	// Something in the process replaced the default with a RoundTripper that
-	// can't be cloned. Nothing in this repository does, but the provider
-	// still gets Go's defaults rather than whatever was put there.
 	return goDefaultTransport()
 }
 
-// goDefaultTransport is http.DefaultTransport as net/http declares it, built
-// fresh. TestTheFallbackTransportIsGoDefaults keeps it matching the clone.
 func goDefaultTransport() *http.Transport {
 	return &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -51,31 +37,13 @@ func goDefaultTransport() *http.Transport {
 	}
 }
 
-// errNoBase is what a wrapper answers when it was built with nothing under it
-// to send through. Falling back to http.DefaultTransport is the bug
-// NewPlatformTransport exists to prevent, and a panic would end an apply
-// with a stack trace instead of a diagnostic.
 func errNoBase(wrapper string) error {
 	return fmt.Errorf("the provider's %s has no transport under it to send the request through. "+
 		"This is a bug in the provider", wrapper)
 }
 
-// RoundTrip passes the request on and lets annotate read a refusal. See
-// region_mismatch.go.
-func (t *regionMismatchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.next.RoundTrip(req)
-	if err != nil {
-		return resp, err
-	}
-	return t.annotate(req, resp), nil
-}
-
-// route is an operation's path template from the generated table, split
-// into segments, so a path the contract moves moves with it.
 type route []string
 
-// routeOf is operation id's route. An id the client doesn't have is a
-// programming error.
 func routeOf(id string) route {
 	op, ok := k0rdent.Operations[id]
 	if !ok {
@@ -84,11 +52,7 @@ func routeOf(id string) route {
 	return strings.Split(strings.Trim(op.Path, "/"), "/")
 }
 
-// params matches a path, or a reference such as a self_link, against r, and
-// returns its parameters by name. The route has to match the end of the
-// path, so a reference that carries the endpoint's own prefix still matches.
-// The path is read escaped, so an id carrying an escaped slash stays one
-// segment.
+// Match the escaped path suffix so endpoint prefixes and escaped slashes work.
 func (r route) params(ref string) (map[string]string, bool) {
 	u, err := url.Parse(ref)
 	if err != nil {
@@ -116,3 +80,52 @@ func (r route) params(ref string) (map[string]string, bool) {
 	}
 	return out, true
 }
+
+type regionMismatchTransport struct {
+	next   http.RoundTripper
+	lookup func(ctx context.Context, project string) (string, bool)
+}
+
+// Replay bytes and any read error after inspecting the refusal.
+func (t *regionMismatchTransport) annotate(req *http.Request, resp *http.Response) *http.Response {
+	if resp.StatusCode != http.StatusConflict || t.lookup == nil {
+		return resp
+	}
+	id, _ := k0rdent.OperationIDFromContext(req.Context())
+	if _, ok := k0rdent.Operations[id]; !ok {
+		return resp
+	}
+	p, ok := routeOf(id).params(req.URL.EscapedPath())
+	if !ok || p[nameRegion] == "" || p[nameProject] == "" {
+		return resp
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), failingReader{readErr}))
+		return resp
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	if !k0rdent.NewAPIError(resp, body).HasReason(regionMismatch) {
+		return resp
+	}
+	asked, project := p[nameRegion], p[nameProject]
+	resp.Header.Set(mismatchProjectHeader, project)
+	resp.Header.Set(mismatchAskedHeader, asked)
+	if region, ok := t.lookup(req.Context(), project); ok {
+		resp.Header.Set(mismatchRegionHeader, region)
+	}
+	return resp
+}
+
+func (t *regionMismatchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	return t.annotate(req, resp), nil
+}
+
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }

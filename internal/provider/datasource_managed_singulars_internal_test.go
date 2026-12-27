@@ -57,9 +57,6 @@ func TestSecurityGroupDataNamesTheOwningVPC(t *testing.T) {
 	}
 }
 
-// The rules, as k0rdent API v1.3.0-rc.3 answered them for a VPC's default
-// group with two subnet prefixes, trimmed to one rule a side, then a tenant
-// rule carrying every optional field.
 func TestSecurityGroupDataReadsTheRules(t *testing.T) {
 	var data securityGroupDataSourceModel
 	data.fill(decodeInto[k0rdent.SecurityGroup](t, `{"id":"vpc-a-6484e673-default","ownerKind":"vpc",
@@ -79,7 +76,6 @@ func TestSecurityGroupDataReadsTheRules(t *testing.T) {
 	if len(data.Ingress) != 2 || data.Ingress[0] != want {
 		t.Fatalf("ingress = %+v, want %+v first", data.Ingress, want)
 	}
-	// Absent optional fields are null, and present ones are as sent.
 	tenant := data.Ingress[1]
 	if !tenant.Name.IsNull() || tenant.SourcePortRange.ValueString() != "1024-65535" ||
 		tenant.DestinationPortRange.ValueString() != "22" || tenant.Action.ValueString() != "deny" {
@@ -91,9 +87,6 @@ func TestSecurityGroupDataReadsTheRules(t *testing.T) {
 	}
 }
 
-// A group with no rules, such as the default group API v1.3.0-rc.3 made for a
-// VPC with no subnet prefixes, reads as two empty lists, not null, so length()
-// on them is 0 rather than an error.
 func TestSecurityGroupDataReadsAnEmptyGroupAsEmptyLists(t *testing.T) {
 	var data securityGroupDataSourceModel
 	data.fill(decodeInto[k0rdent.SecurityGroup](t, `{"id":"vpc-b-a7b5b819-default","ownerKind":"vpc",
@@ -103,9 +96,6 @@ func TestSecurityGroupDataReadsAnEmptyGroupAsEmptyLists(t *testing.T) {
 	}
 }
 
-// The data source's rule attributes are the resource's, read only: the same
-// names, each a string, with the same description. The resource's docs add
-// the constraints its validators check, which a read has no use for.
 func TestSecurityGroupDataRulesMatchTheResource(t *testing.T) {
 	ctx := context.Background()
 	var ds datasource.SchemaResponse

@@ -16,5 +16,7 @@ ADRs record decisions that span many files, with their reasons and the alternati
 | [0010](0010-acceptance-fake-fidelity.md) | Make the acceptance fake disagree with the provider when necessary |
 | [0011](0011-public-provider-identity.md) | Keep public provider identity stable |
 | [0012](0012-repository-quality-gates.md) | Put compatibility rules in executable repository checks |
+| [0013](0013-resolved-provider-configuration.md) | Resolve provider settings before building the client |
+| [0014](0014-provider-transport-isolation.md) | Isolate each provider's HTTP transport |
 
 A new ADR takes the next number. A superseded one stays, with its status naming the ADR that replaced it.

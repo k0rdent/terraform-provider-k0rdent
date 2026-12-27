@@ -22,42 +22,6 @@ var (
 
 func newProjectDataSource() datasource.DataSource { return &projectDataSource{} }
 
-// projectDataSource reads one project this configuration does not manage.
-//
-// # Why the plural data source beside it is not enough
-//
-// `projects` answers a discovery question: what can this token reach. Selecting
-// one from it means filtering a list by an attribute you already know, which is
-// a workaround for a singular form rather than a use of a plural one, and it
-// reads every page of the catalog to return one row.
-//
-// The question this answers is the other half of the read-only-form
-// requirement, the half about crossing a state boundary. A configuration that
-// creates clusters inside a project somebody else's configuration owns has to
-// name that project and get back something it can assert on. Passing the slug
-// across as a bare string works and tells the reader nothing, least of all
-// whether the project is still `active`.
-//
-// # Why `organization_id` is optional
-//
-// The id alone names one project while only one organization holds it, and
-// the lookup refuses an id that more than one does. Without the organization,
-// the project is the row the project list has for that exact id: a list row is
-// the same Project a read by id answers. Given the organization, the read is
-// one GET.
-//
-// The list is also the only project read a credential scoped to a project can
-// make. The platform checks the read by id against the organization, where a
-// role bound to a project doesn't count, so it refuses that credential its own
-// project with a bare 403. That 403 falls back to the list, filtered to the
-// organization and the id.
-//
-// # What it carries that the resource does not
-//
-// `created_at`. A read-only form is re-read every run and compared against
-// nothing, so it can carry a field that would only ever be noise in a resource
-// schema. It is also the field an operator looking at an inherited estate
-// actually asks for first.
 type projectDataSource struct{ meta *Meta }
 
 type projectDataSourceModel struct {
@@ -158,8 +122,6 @@ func (d *projectDataSource) Read(ctx context.Context, req datasource.ReadRequest
 
 	var p k0rdent.Project
 	if data.OrganizationID.IsNull() {
-		// The list row is the project, so this is one request, and it's one a
-		// credential scoped to the project can make.
 		row, found := findProject(ctx, d.meta, data.ID.ValueString(), &resp.Diagnostics)
 		if !found {
 			return
@@ -178,10 +140,6 @@ func (d *projectDataSource) Read(ctx context.Context, req datasource.ReadRequest
 	data.Description = textOrNull(p.Description)
 	data.SelfLink = stringOrNull(p.SelfLink)
 
-	// `organizationId` is taken from the request where the response omits it,
-	// for the reason projectStateFrom gives: every field on Project is a
-	// pointer because the whole type is readOnly, and this is the one the
-	// caller definitely knows because it was in the URL.
 	if p.OrganizationId != nil {
 		data.OrganizationID = types.StringValue(*p.OrganizationId)
 	}
@@ -200,11 +158,6 @@ func (d *projectDataSource) Read(ctx context.Context, req datasource.ReadRequest
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// readInOrg reads the project by id inside the organization. The platform
-// checks that read against the organization, so a credential scoped to the
-// project is refused it, with a bare 403. That credential can still see the
-// project in the project list, so a 403 is answered from the list when it
-// shows the project in that organization, and reported as it came otherwise.
 func (d *projectDataSource) readInOrg(ctx context.Context, org, id string, diags *diag.Diagnostics) (k0rdent.Project, bool) {
 	got, err := d.meta.Client.GetProjectInOrgWithResponse(ctx, org, id)
 	if err == nil && got.JSON200 != nil {
@@ -226,16 +179,10 @@ func (d *projectDataSource) readInOrg(ctx context.Context, org, id string, diags
 		addAdvisedError(diags, "Could not read the project", advice, k0rdent.CheckResponse(httpResp, body))
 		return k0rdent.Project{}, false
 	}
-	// A 404 is an error here, where it removes the resource from state in
-	// the resource's Read. A data source naming something absent is a
-	// broken configuration, not drift to reconcile.
 	addAPIError(diags, "read the project", httpResp, body, err)
 	return k0rdent.Project{}, false
 }
 
-// listedProject is the project the list shows with this id in this
-// organization. found is false when the list doesn't show it, and err is set
-// when the list couldn't be read.
 func listedProject(ctx context.Context, meta *Meta, org, id string) (p k0rdent.Project, found bool, err error) {
 	search := id
 	rows, err := readProjects(ctx, meta, k0rdent.ListProjectsParams{OrganizationId: &org, Search: &search})

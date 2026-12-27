@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -14,14 +15,29 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// Names one operation for error messages, e.g. "create the cluster". Every
-// resource method funnels its failures through addAPIError, so a user sees the same
-// three things each time: what the provider tried, what the platform answered, and
-// the request id to quote in a support ticket.
 type apiCall string
 
-// addAPIError that also hides a secret the call sent, such as a webhook's signing
-// secret, which redactDiagnosticText doesn't know.
+type json200Response[T any] interface {
+	k0rdent.HTTPResulter
+	GetJSON200() *T
+}
+
+func readJSON200[T any](got json200Response[T], err error) (*T, *http.Response, []byte, error) {
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	resp, raw := got.HTTPResult()
+	return got.GetJSON200(), resp, raw, nil
+}
+
+func rawWriteResult(response k0rdent.HTTPResulter, err error) (*http.Response, []byte, error) {
+	if err != nil {
+		return nil, nil, err
+	}
+	httpResponse, body := response.HTTPResult()
+	return httpResponse, body, nil
+}
+
 func addAPIErrorHiding(diags *diag.Diagnostics, secret string, what apiCall, resp *http.Response, body []byte, transportErr error) {
 	var got diag.Diagnostics
 	addAPIError(&got, what, resp, body, transportErr)
@@ -39,18 +55,11 @@ func addAPIErrorHiding(diags *diag.Diagnostics, secret string, what apiCall, res
 	}
 }
 
-// addAPIError turns a transport error or a non-2xx response into a diagnostic.
-//
-// It does not interpret the status (ADR D4 keeps that out of the client): a 409 on
-// a cluster means "a workflow is running", a 409 on a security group something
-// else. That is a resource-level decision, taken where the lifecycle is known.
 func addAPIError(diags *diag.Diagnostics, what apiCall, resp *http.Response, body []byte, transportErr error) {
 	if transportErr != nil {
 		if addMintError(diags, fmt.Sprintf("Could not %s", what), transportErr) {
 			return
 		}
-		// A refused wait reaches here as a transport error with the
-		// platform's answer inside it.
 		diags.AddError(
 			fmt.Sprintf("Could not %s", what),
 			redactDiagnosticText("The request did not complete: "+withoutInlineRequestID(transportErr)+
@@ -61,10 +70,7 @@ func addAPIError(diags *diag.Diagnostics, what apiCall, resp *http.Response, bod
 
 	err := k0rdent.CheckResponse(resp, body)
 	if err == nil {
-		// The caller believed this response was a failure and the status says
-		// otherwise. The body is never quoted: a successful answer is where the
-		// platform puts what it shows once, a webhook's signing secret for one,
-		// and a diagnostic reaches the console, TF_LOG and a CI log.
+		// A successful body can carry a one-time secret. See ADR 7.
 		status, contentType, id := "no response", "", ""
 		if resp != nil {
 			status, contentType, id = resp.Status, resp.Header.Get("Content-Type"), k0rdent.RequestIDFromHeader(resp.Header)
@@ -89,8 +95,6 @@ func addAPIError(diags *diag.Diagnostics, what apiCall, resp *http.Response, bod
 	diags.AddError(fmt.Sprintf("Could not %s", what), apiErrorDetail(apiErr))
 }
 
-// Unwrapped so the diagnostic carries the code and request id like any other, and
-// so the raw string is redacted rather than reaching the console.
 func addWaitError(diags *diag.Diagnostics, summary string, err error) {
 	if addMintError(diags, summary, err) {
 		return
@@ -103,9 +107,6 @@ func addWaitError(diags *diag.Diagnostics, summary string, err error) {
 	diags.AddError(summary, redactDiagnosticText(err.Error()+requestIDLine(requestIDIn(err))))
 }
 
-// With a closing paragraph of advice for refusals where the platform's message
-// names the cause but not the way out. It may refer to that message as "above".
-// Empty advice adds nothing.
 func addAdvisedError(diags *diag.Diagnostics, summary, advice string, err error) {
 	if addMintError(diags, summary, err) {
 		return
@@ -121,11 +122,6 @@ func addAdvisedError(diags *diag.Diagnostics, summary, advice string, err error)
 	diags.AddError(summary, detail)
 }
 
-// Reports a request that was never sent because the provider couldn't get an
-// access token, and reports whether err was one. A bad credential fails every
-// operation the same way, so the summary names the credential and the operation's
-// own advice is left out. Only a 401 or 403 from the token endpoint is a refusal of
-// the credential; any other mint failure says so without blaming it.
 func addMintError(diags *diag.Diagnostics, summary string, err error) bool {
 	if !errors.Is(err, k0rdent.ErrTokenMint) {
 		return false
@@ -160,13 +156,8 @@ func addMintError(diags *diag.Diagnostics, summary string, err error) bool {
 	return true
 }
 
-// How many token requests the platform allows one credential in a minute by
-// default, refused ones included.
 const mintsPerMinute = 10
 
-// The next step for a 429 on the token request, after the transport's retries. The
-// platform's per-credential limit sends Retry-After; the gateway's limit on one
-// client address never does.
 func mintThrottledAdvice(err error, apiErr *k0rdent.APIError) string {
 	var waits string
 	next := "Run again in a minute."
@@ -193,8 +184,6 @@ func apiErrorDetail(apiErr *k0rdent.APIError) string {
 	return apiErrorDetailGuided(apiErr, true)
 }
 
-// With guidanceFor as the next step when guided is set. A caller with advice of its
-// own leaves it out, so a diagnostic never gives two next steps.
 func apiErrorDetailGuided(apiErr *k0rdent.APIError, guided bool) string {
 	var next string
 	if guided {
@@ -229,7 +218,7 @@ func apiErrorDetailNext(apiErr *k0rdent.APIError, next string) string {
 	case apiErr.Envelope == k0rdent.EnvelopeGateway:
 		b.WriteString("\n\nThe API gateway answered this, so the request didn't reach the service. " +
 			"The gateway's answers describe an authentication, authorization or routing decision.")
-	case apiErr.StatusCode == http.StatusNotFound && !serviceSaysMissing(apiErr):
+	case apiErr.StatusCode == http.StatusNotFound && !apiErr.IsServiceNotFound():
 		b.WriteString("\n\nThis 404 came without the service's error envelope, so a router or region " +
 			"guard in front of the service answered it and the request didn't reach the service.")
 	}
@@ -237,7 +226,6 @@ func apiErrorDetailNext(apiErr *k0rdent.APIError, next string) string {
 	return redactDiagnosticText(b.String())
 }
 
-// One details[] entry of a QUOTA_EXCEEDED answer.
 type quotaRefusal struct {
 	Dimension    string `json:"dimension"`
 	Requested    int64  `json:"requested"`
@@ -252,8 +240,6 @@ type quotaRefusal struct {
 	} `json:"scopes"`
 }
 
-// Decodes the metadata of every QUOTA_EXCEEDED detail; an entry that doesn't
-// decode is skipped.
 func quotaRefusals(apiErr *k0rdent.APIError) []quotaRefusal {
 	var out []quotaRefusal
 	for _, d := range apiErr.Details {
@@ -286,25 +272,11 @@ func writeQuotaRefusals(b *strings.Builder, apiErr *k0rdent.APIError) {
 	}
 }
 
-// isNotFound reports whether a response says the resource does not exist.
-//
-// The client deliberately does not collapse 404s into a nil result (ADR D4), so
-// every caller that cares has to ask. Only the service that owns a resource can say
-// it is missing, and it says so with the contract's error envelope: a 404 without
-// one stopped short of the service, and taking it as "gone" would drop a live
-// resource from state or end a destroy without sending the DELETE.
+// Only the owning service can prove absence. See ADR 2.
 func isNotFound(resp *http.Response, body []byte) bool {
-	return serviceSaysMissing(apiErrorOf(resp, body))
+	return apiErrorOf(resp, body).IsServiceNotFound()
 }
 
-// The one rule for a 404 meaning the resource is gone: it came from the service, in
-// the contract's error envelope. isNotFound applies it to a response and
-// apiErrorDetail to a decoded error, so the two can't disagree.
-func serviceSaysMissing(apiErr *k0rdent.APIError) bool {
-	return apiErr != nil && apiErr.StatusCode == http.StatusNotFound && apiErr.FromService()
-}
-
-// Decodes a failed response, or returns nil when it is not one.
 func apiErrorOf(resp *http.Response, body []byte) *k0rdent.APIError {
 	var apiErr *k0rdent.APIError
 	if errors.As(k0rdent.CheckResponse(resp, body), &apiErr) {
@@ -313,9 +285,6 @@ func apiErrorOf(resp *http.Response, body []byte) *k0rdent.APIError {
 	return nil
 }
 
-// A response that isn't a failure and carries nothing the caller can use. Not an
-// *k0rdent.APIError, since a caller branching on one mustn't see it, but it keeps
-// the request id so the diagnostic can name the answer.
 type answerError struct {
 	status, requestID, says string
 }
@@ -329,14 +298,10 @@ func newAnswerError(resp *http.Response, says string) error {
 	return &answerError{status: resp.Status, requestID: k0rdent.RequestIDFromHeader(resp.Header), says: says}
 }
 
-// The error for a success with no body, e.g. "the platform answered 200 OK with no
-// cluster".
 func answeredWithout(resp *http.Response, what string) error {
 	return newAnswerError(resp, " with no "+what)
 }
 
-// Finds the request id of whatever answer err carries, so a diagnostic built from
-// an error rather than a response can still name it.
 func requestIDIn(err error) string {
 	var apiErr *k0rdent.APIError
 	if errors.As(err, &apiErr) {
@@ -349,9 +314,6 @@ func requestIDIn(err error) string {
 	return ""
 }
 
-// err's text with the request id left out of the platform's answer inside it, since
-// the diagnostic gives the id its own line and one copy is what a support ticket
-// needs.
 func withoutInlineRequestID(err error) string {
 	var apiErr *k0rdent.APIError
 	if !errors.As(err, &apiErr) {
@@ -360,7 +322,6 @@ func withoutInlineRequestID(err error) string {
 	return strings.Replace(err.Error(), apiErr.Error(), apiErr.ErrorWithoutRequestID(), 1)
 }
 
-// The closing line apiErrorDetail writes, for details built some other way.
 func requestIDLine(id string) string {
 	if id == "" {
 		return ""
@@ -368,7 +329,6 @@ func requestIDLine(id string) string {
 	return "\n\nRequest id: " + id
 }
 
-// oneLine is escapeControl without its exception for newline and tab.
 func oneLine(text string) string {
 	escaped := func(r rune) bool { return unicode.IsControl(r) || isEscapedControl(r) }
 	if strings.IndexFunc(text, escaped) < 0 {
@@ -386,11 +346,26 @@ func oneLine(text string) string {
 	return b.String()
 }
 
-// A response the caller cannot use, as an error that keeps the platform's code,
-// message and request id.
 func responseError(resp *http.Response, body []byte) error {
 	if err := k0rdent.CheckResponse(resp, body); err != nil {
 		return err
 	}
 	return newAnswerError(resp, ", which this provider does not know how to read")
+}
+
+type refusedWaitError struct {
+	what, method, path string
+	wait               time.Duration
+	limit              string
+	answer             error
+}
+
+func (e *refusedWaitError) Error() string {
+	return fmt.Sprintf("%s on %s %s: %s: %v", e.what, e.method, e.path, e.waits(), e.answer)
+}
+
+func (e *refusedWaitError) Unwrap() error { return e.answer }
+
+func (e *refusedWaitError) waits() string {
+	return fmt.Sprintf("the platform asked for a wait of %s, longer than %s", e.wait, e.limit)
 }

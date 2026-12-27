@@ -33,6 +33,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"go.yaml.in/yaml/v3"
 	"google.golang.org/protobuf/encoding/protowire"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 type relayCluster struct {
@@ -321,28 +323,30 @@ func TestTheRelayFetchesBeforeTheTokenExpires(t *testing.T) {
 
 func waitForRelayFetchErr(t *testing.T, r *kubeconfigRelay) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if !testwait.Until(ctx, 5*time.Millisecond, func() bool {
 		r.mu.Lock()
-		err := r.fetchErr
-		r.mu.Unlock()
-		if err != nil {
-			return
-		}
+		defer r.mu.Unlock()
+		got := r.fetchErr
+		return got != nil
+	}) {
+		t.Fatal("the fetch never failed")
 	}
-	t.Fatal("the fetch never failed")
 }
 
 func waitForRelayToken(t *testing.T, r *kubeconfigRelay, token string) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if !testwait.Until(ctx, 5*time.Millisecond, func() bool {
 		r.mu.Lock()
+		defer r.mu.Unlock()
 		got := r.up.conn.Token
-		r.mu.Unlock()
-		if got == token {
-			return
-		}
+		return got == token
+	}) {
+		t.Fatal("the fetch never replaced the token")
 	}
-	t.Fatal("the fetch never replaced the token")
 }
 
 func TestASlowFetchHoldsBackOnlyRequestsWithAnExpiredToken(t *testing.T) {
@@ -476,11 +480,12 @@ func TestTheRelayReportsAFetchThePlatformRefuses(t *testing.T) {
 		r := startTestRelay(t, cl, first, f, clock)
 		client := relayClient(t, r)
 
-		// Due but not expired: the fetch fails, and the token's last minute still works.
+		// The token still works while the due refresh runs in the background.
 		clock.advance(14*time.Minute + 30*time.Second)
 		if code, body := relayDo(t, client, http.MethodGet, r.host+"/api", "Bearer "+r.secret, ""); code != http.StatusOK {
 			t.Fatalf("with a minute left: got %d %s", code, body)
 		}
+		waitForRelayFetchErr(t, r)
 		clock.advance(31 * time.Second)
 		cl.revoke(first)
 		for range 3 {
@@ -528,45 +533,43 @@ func TestConcurrentRequestsShareOneFetch(t *testing.T) {
 	cl.allow(second)
 	f := &relayFetcher{tokens: []string{second}, gate: make(chan struct{})}
 	r := startTestRelay(t, cl, first, f, clock)
-	client := relayClient(t, r)
 	clock.advance(15 * time.Minute)
 
 	const n = 20
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	waiting := make(chan struct{}, n)
 	var wg sync.WaitGroup
-	codes := make(chan int, n)
 	for range n {
 		wg.Go(func() {
-			req, err := http.NewRequest(http.MethodGet, r.host+"/api", nil)
-			if err != nil {
-				codes <- 0
-				return
-			}
+			requestCtx := &waitObservedContext{Context: ctx, waiting: waiting}
+			req := httptest.NewRequestWithContext(requestCtx, http.MethodGet, r.host+"/api", nil)
 			req.Header.Set("Authorization", "Bearer "+r.secret)
-			resp, err := client.Do(req)
+			resp, err := r.roundTrip(req)
 			if err != nil {
-				codes <- 0
+				t.Error(err)
 				return
 			}
 			defer func() { _ = resp.Body.Close() }()
 			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-				codes <- 0
-				return
+				t.Error(err)
 			}
-			codes <- resp.StatusCode
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("a request got %d", resp.StatusCode)
+			}
 		})
 	}
-	for f.calls.Load() == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	time.Sleep(50 * time.Millisecond)
-	close(f.gate)
-	wg.Wait()
-	close(codes)
-	for code := range codes {
-		if code != http.StatusOK {
-			t.Errorf("a request got %d", code)
+waiters:
+	for range n {
+		select {
+		case <-waiting:
+		case <-ctx.Done():
+			t.Error("the requests did not all join the in-flight kubeconfig fetch")
+			break waiters
 		}
 	}
+	close(f.gate)
+	wg.Wait()
 	if got := f.calls.Load(); got != 1 {
 		t.Errorf("%d fetches for %d concurrent requests, want 1", got, n)
 	}
@@ -807,7 +810,7 @@ func TestTheEphemeralResultPointsAtTheRelay(t *testing.T) {
 		ClusterCACertificate: got.ClusterCACertificate.ValueString(), Token: got.Token.ValueString()}) {
 		t.Errorf("raw doesn't hand over what the attributes do: %v", warnings)
 	}
-	if names := currentKubeconfigNames(got.Raw.ValueString()); names != (kubeconfigNames{
+	if names := namesFromConfig(t, got.Raw.ValueString()); names != (kubeconfigNames{
 		context: "training", cluster: "training", user: "training-user", namespace: "jobs"}) {
 		t.Errorf("raw's names are %+v, want the platform kubeconfig's", names)
 	}
@@ -1497,7 +1500,7 @@ users: [{name: u, user: {token: platform-token}}]
 		"a current-context":                  {twoContexts, "training"},
 		"one context and no current-context": {single, "only"},
 	} {
-		raw, err := relayKubeconfig(currentKubeconfigNames(tc.body), "https://127.0.0.1:1", testCAPEM, "secret")
+		raw, err := relayKubeconfig(namesFromConfig(t, tc.body), "https://127.0.0.1:1", testCAPEM, "secret")
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -1559,4 +1562,10 @@ func TestASlowFailingFetchFailsTheRequestOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+func namesFromConfig(t *testing.T, raw string) kubeconfigNames {
+	t.Helper()
+	_, _, names := parseKubeconfigDetails(raw, false)
+	return names
 }

@@ -10,32 +10,6 @@ import (
 	"time"
 )
 
-// Instances are the hosts an instance group holds. The contract has no create
-// for one: the platform makes them when a group is created or scaled. So the fake
-// stores none and derives them on every read from what each group holds, the
-// way the platform reads them from the infrastructure service on every request.
-//
-// What this follows from the contract, because the provider branches on each:
-//
-//   - A group holds hosts only once it has provisioned, so a group still
-//     `creating` has no instances.
-//   - `pageSize` is capped at 200 and a larger one is a 422, not a clamp.
-//   - Each host reports one Ethernet interface, carrying `macAddress`, and one
-//     InfiniBand interface, carrying `guid`, in the spellings a file store
-//     grant's narrowed selector takes.
-//   - A host's Ethernet address is the one a grant to its group resolves to,
-//     so a grant narrowed to its MAC address grants exactly that address.
-//
-// ASSUMPTION: every host is `running` and `healthy`. The fake has no host
-// lifecycle of its own, and nothing the provider does with an instance
-// branches on either. There are two exceptions. An instance whose group was
-// deleted, which the contract keeps as a `deleted` record that only
-// `showDeleted` or `inStates=deleted` returns. And a host of the pool a
-// createFailsFired group kept, whose provisioning failed part-way: it reads
-// `degraded`, with the stateMessage API v1.3.1 gives that case
-// (instance_state_matrix.go, InstanceStateRuleProvisionFailed). A group's
-// scale can't release a host: the contract refuses a shrink.
-
 type fakeInstance struct {
 	id, uid       string
 	group         *instanceGroup
@@ -44,14 +18,10 @@ type fakeInstance struct {
 	mac, guid     string
 	ethernet, ibA string
 	deleted       bool // the record of an instance whose group was deleted
-	// degraded is a host whose provisioning failed part-way. ASSUMPTION: it
-	// never got an address, so its interfaces carry none.
-	degraded bool
-	// powerError is the host's lastPowerActionError, "" for none.
-	powerError string
+	degraded      bool
+	powerError    string
 }
 
-// instancesOf derives the hosts a group holds now. The caller holds s.mu.
 func (o *objects) instancesOf(g *instanceGroup) []fakeInstance {
 	pools := make([]string, 0, len(g.held))
 	for p := range g.held {
@@ -59,8 +29,6 @@ func (o *objects) instancesOf(g *instanceGroup) []fakeInstance {
 	}
 	sort.Strings(pools)
 
-	// The same octet resolveGroupConsumer grants from, so a host's address
-	// here is one a group grant resolves to.
 	octet := len(g.id)%200 + 10
 	var out []fakeInstance
 	member := 0
@@ -90,10 +58,6 @@ func (o *objects) instancesOf(g *instanceGroup) []fakeInstance {
 	return out
 }
 
-// release keeps a deleted record of each instance a deleted group held.
-// A record gets an id of its own, since a group of the same id created
-// later derives the same ids for its new instances, and the platform's are
-// new UUIDs each generation. The caller holds s.mu.
 func (o *objects) release(g *instanceGroup) {
 	for _, in := range o.instancesOf(g) {
 		delete(o.power, in.id)
@@ -105,8 +69,6 @@ func (o *objects) release(g *instanceGroup) {
 	}
 }
 
-// allInstances is every host in the scope, sorted by id, and with deleted,
-// the deleted records too. The caller holds s.mu.
 func (o *objects) allInstances(deleted ...bool) []fakeInstance {
 	var out []fakeInstance
 	for _, g := range instanceGroupKind.under(o, "") {
@@ -119,11 +81,8 @@ func (o *objects) allInstances(deleted ...bool) []fakeInstance {
 	return out
 }
 
-// instanceState is every host's state here. Nothing in the fake stops,
-// degrades or loses a host, so the one state it reports is the settled one.
 const instanceState = "running"
 
-// provisionFailedPartWay is a degraded host's stateMessage.
 const provisionFailedPartWay = "provisioning of the host failed part-way; deprovision the instance to release what the host still holds"
 
 func (in fakeInstance) state() string {
@@ -181,8 +140,6 @@ func (s *state) listInstances(w http.ResponseWriter, r *http.Request) {
 	o := s.in(r)
 
 	group, pool := q.Get("instanceGroupId"), q.Get("nodePool")
-	// `inStates` repeats, one state each, and a host in any of them matches.
-	// Asking for `deleted` turns `showDeleted` on, as the contract says.
 	states := q["inStates"]
 	showDeleted := q.Get("showDeleted") == "true" || slices.Contains(states, "deleted")
 	var matched []fakeInstance
@@ -215,7 +172,6 @@ func (s *state) getInstance(w http.ResponseWriter, r *http.Request) {
 		if in.id != id {
 			continue
 		}
-		// A deleted record is a 410 unless asked for, as the contract says.
 		if in.deleted && r.URL.Query().Get("showDeleted") != "true" {
 			instanceGone(w, id)
 			return
@@ -226,19 +182,13 @@ func (s *state) getInstance(w http.ResponseWriter, r *http.Request) {
 	apiError(w, http.StatusNotFound, "NOT_FOUND", "not found: instance \""+id+"\"")
 }
 
-// instanceGone is the service's answer for an instance that was deleted: an
-// id is never reused, so it's a 410 and not a 404.
 func instanceGone(w http.ResponseWriter, id string) {
 	apiError(w, http.StatusGone, "GONE", "instance \""+id+"\" was deleted")
 }
 
-// narrowedAddresses resolves a selector that names one interface by its
-// hardware identifier. The contract checks it group-wide: it must match an
-// interface somewhere in the group, and a member it does not match contributes
-// nothing. The caller holds s.mu.
-func (o *objects) narrowedAddresses(g *instanceGroup, n fakeConsumerNetwork) ([]string, bool) {
+func narrowedAddresses(instances []fakeInstance, n fakeConsumerNetwork) ([]string, bool) {
 	var out []string
-	for _, in := range o.instancesOf(g) {
+	for _, in := range instances {
 		switch {
 		case in.degraded:
 			// Not checked on API v1.3.1, and it has no address to give.
@@ -251,49 +201,21 @@ func (o *objects) narrowedAddresses(g *instanceGroup, n fakeConsumerNetwork) ([]
 	return out, len(out) > 0
 }
 
-// What the fake follows from executeInstancePowerAction's contract, because
-// the provider branches on each:
-//
-//   - A 202 is "submitted, not settled", and answers the instance as it was
-//     when the action was submitted. Nothing in the fake changes the host's
-//     state afterwards, as nothing on the platform models machine power yet.
-//   - A second action on the same machine inside the guard interval is a 409
-//     with `POWER_ACTION_IN_FLIGHT`, the remaining wait in `Retry-After` and
-//     in details[0].metadata.retryAfterSeconds.
-//   - A failure the platform learns of later is the instance's
-//     `lastPowerActionError`. A host whose group's display name carries
-//     powerFails reports one once an action has been accepted for it.
-//   - A machine with no power control is a permanent 409 with
-//     `POWER_ACTION_UNSUPPORTED`. A group whose display name carries
-//     powerUnsupported holds only such machines.
-//   - An instance that isn't there is the service's 404, and one that was
-//     deleted its 410, which the service answers although the contract
-//     doesn't list it for this operation.
-//
-// The guard interval is the service's default. The contract makes it
-// configurable and gives none.
 const (
 	powerGuard       = 10 * time.Minute
 	powerFails       = "fake-power-fails"
 	powerUnsupported = "fake-power-unsupported"
 )
 
-// powerFailure is the lastPowerActionError a powerFails host reports.
-// ASSUMPTION: the wording. The contract says only that it explains why.
 const powerFailure = "the machine's power controller refused the action"
 
-// powerActions is the contract's single-machine power vocabulary.
 var powerActions = []string{"powerOn", "powerOff", "powerCycle", "gracefulShutdown", "gracefulRestart", "forceRestart"}
 
-// powered is the last power action accepted for one host.
 type powered struct {
 	action string
 	at     time.Time
 }
 
-// executeInstancePowerAction accepts a power action for one instance.
-// ASSUMPTION: an action outside the vocabulary is a 400, as the contract's
-// only 4xx for a request it can't read.
 func (s *state) executeInstancePowerAction(w http.ResponseWriter, r *http.Request) {
 	region, project, id, verb := r.PathValue("region"), r.PathValue("project"), r.PathValue("id"), r.PathValue("action")
 	if !slices.Contains(powerActions, verb) {

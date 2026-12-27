@@ -499,14 +499,6 @@
     "side": "real",
     "reason": "Not read: VPC.SystemTags (types.gen.go:11988) has no use in internal/provider."
   },
-
-
-  {
-    "operation": "GET /v1/regions/{region}/storage/share-types 200",
-    "field": "response $.shareTypes[]*",
-    "side": "fake",
-    "reason": "Landscape data: the stack runs no storage service (the no-file-store gap the run names), so every real page was `shareTypes: []`. Read at datasource_share_types.go:160-312 (ShareType, types.gen.go:11476). The fake's catalog is what the acceptance tests read."
-  },
   {
     "operation": "GET /v1/regions/{region}/projects/{project}/compute/instance-groups/{id} 200",
     "field": "response $.nodePools[].notReadyCount",

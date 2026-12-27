@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"sort"
 
@@ -119,7 +120,6 @@ func (d *securityGroupsDataSource) Schema(_ context.Context, _ datasource.Schema
 			"tags":               tagsFilterAttribute("groups"),
 			nameDisplayNameRegex: displayNameRegexAttribute("groups"),
 			nameState:            stateFilterAttribute("groups", nameState, securityGroupStatesFilter, true),
-			// See ADR 0006.
 			nameSecurityGroups: schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The groups, sorted by `id`, which is the group's name and " +
@@ -139,7 +139,6 @@ func (d *securityGroupsDataSource) Schema(_ context.Context, _ datasource.Schema
 					},
 				},
 			},
-			// Same positions as `security_groups`.
 			"ids": schema.ListAttribute{
 				Computed:    true,
 				ElementType: types.StringType,
@@ -171,7 +170,6 @@ func (d *securityGroupsDataSource) Read(ctx context.Context, req datasource.Read
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// The one filter this operation takes. The rest are applied below.
 	var params k0rdent.ListSecurityGroupsParams
 	if filter.state != "" {
 		state := k0rdent.ListSecurityGroupsParamsState(filter.state)
@@ -183,16 +181,13 @@ func (d *securityGroupsDataSource) Read(ctx context.Context, req datasource.Read
 		return
 	}
 
-	// Sorted once so `security_groups` and `ids` share positions: a reorder
-	// upstream would otherwise read as every element having changed.
 	sort.SliceStable(groups, func(i, j int) bool { return groups[i].Id < groups[j].Id })
 
-	onlyTenant := !data.OnlyTenantOwned.IsNull() && data.OnlyTenantOwned.ValueBool()
+	onlyTenant := data.OnlyTenantOwned.ValueBool()
 
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
 	data.SecurityGroups = []securityGroupSummaryModel{}
-	ids := []string{}
 	for _, g := range groups {
 		if onlyTenant && g.OwnerKind != nil {
 			continue
@@ -201,26 +196,18 @@ func (d *securityGroupsDataSource) Read(ctx context.Context, req datasource.Read
 		if !filter.keeps(filterSubject{tags: tags.tags, displayName: g.DisplayName, state: stateString(g.State)}) {
 			continue
 		}
-		entry := securityGroupSummaryModel{
+		data.SecurityGroups = append(data.SecurityGroups, securityGroupSummaryModel{
 			ID:          types.StringValue(g.Id),
 			DisplayName: stringOrNull(g.DisplayName),
 			Tags:        tags.forList(),
 			RuleCount:   int64OrNull(g.RuleCount),
-			OwnerKind:   types.StringNull(),
-			State:       types.StringNull(),
+			OwnerKind:   enumOrNull(g.OwnerKind),
+			State:       enumOrNull(g.State),
 			SelfLink:    stringOrNull(g.SelfLink),
-		}
-		if g.OwnerKind != nil {
-			entry.OwnerKind = types.StringValue(string(*g.OwnerKind))
-		}
-		if g.State != nil {
-			entry.State = types.StringValue(string(*g.State))
-		}
-		data.SecurityGroups = append(data.SecurityGroups, entry)
-		ids = append(ids, g.Id)
+		})
 	}
 
-	list, diags := types.ListValueFrom(ctx, types.StringType, ids)
+	list, diags := listedIDs(ctx, data.SecurityGroups, func(g securityGroupSummaryModel) types.String { return g.ID })
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -234,14 +221,6 @@ func (d *effectiveSecurityGroupsDataSource) Metadata(_ context.Context, _ dataso
 	resp.TypeName = ResourceName(effectiveSecurityGroupsDataSourceSuffix)
 }
 
-// This is the only read that answers "what actually filters this thing".
-//
-// Every other surface reports one binding: the group's own rules, a VPC's
-// floor, a cluster's own list. What reaches an interface is the merge of the
-// owner's groups and each of its VPCs' floors, deduplicated, in fabric order.
-// Reconstructing that from the parts is where a reader gets it wrong, and the
-// order is precedence rather than presentation, so getting it wrong changes
-// what a person believes is permitted.
 func (d *effectiveSecurityGroupsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "The security groups that actually filter one object's interfaces, " +
@@ -267,8 +246,6 @@ func (d *effectiveSecurityGroupsDataSource) Schema(_ context.Context, _ datasour
 				MarkdownDescription: "Id of the object to report on.",
 				Validators:          idValidators(),
 			},
-			// `vpcs` carries no precedence, so it is sorted. The groups inside
-			// it do, so they are left as the fabric ordered them.
 			"vpcs": schema.ListNestedAttribute{
 				Computed:            true,
 				MarkdownDescription: "One block per VPC the object's interfaces sit in, sorted by `id`.",
@@ -331,8 +308,6 @@ func (d *effectiveSecurityGroupsDataSource) Read(ctx context.Context, req dataso
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
 	data.VPCs = []effectiveVPCModel{}
-	// Sorted on identity because a VPC block's position means nothing, unlike
-	// the position of a group inside it.
 	sort.SliceStable(got.JSON200.Vpcs, func(i, j int) bool {
 		return got.JSON200.Vpcs[i].Id < got.JSON200.Vpcs[j].Id
 	})
@@ -376,7 +351,6 @@ func (d *vpcPeeringsDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"tags":               tagsFilterAttribute("peerings"),
 			nameDisplayNameRegex: displayNameRegexAttribute("peerings"),
 			nameState:            stateFilterAttribute("peerings", nameState, peeringStatesFilter, false),
-			// A List for the same reason as every other catalog here.
 			"peerings": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The peerings, sorted by `id`, then `remote_vpc`. Stable " +
@@ -431,30 +405,25 @@ func (d *vpcPeeringsDataSource) Read(ctx context.Context, req datasource.ReadReq
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
 	data.Peerings = []peeringSummaryModel{}
-	// `id` is optional in the response, so `remote_vpc` makes the order total.
 	sort.SliceStable(peerings, func(i, j int) bool {
-		if a, b := deref(peerings[i].Id), deref(peerings[j].Id); a != b {
-			return a < b
-		}
-		return deref(peerings[i].RemoteVpc) < deref(peerings[j].RemoteVpc)
+		return cmp.Or(
+			cmp.Compare(deref(peerings[i].Id), deref(peerings[j].Id)),
+			cmp.Compare(deref(peerings[i].RemoteVpc), deref(peerings[j].RemoteVpc)),
+		) < 0
 	})
 	for _, p := range peerings {
 		tags := tagAnswerOf(p.Tags)
 		if !filter.keeps(filterSubject{tags: tags.tags, displayName: p.DisplayName, state: stateString(p.State)}) {
 			continue
 		}
-		entry := peeringSummaryModel{
+		data.Peerings = append(data.Peerings, peeringSummaryModel{
 			ID:          types.StringValue(deref(p.Id)),
 			DisplayName: stringOrNull(p.DisplayName),
 			Tags:        tags.forList(),
 			RemoteVPC:   stringOrNull(p.RemoteVpc),
-			State:       types.StringNull(),
+			State:       enumOrNull(p.State),
 			SelfLink:    stringOrNull(p.SelfLink),
-		}
-		if p.State != nil {
-			entry.State = types.StringValue(string(*p.State))
-		}
-		data.Peerings = append(data.Peerings, entry)
+		})
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)

@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // TestHardwareAgainstAStandIn runs hardware mode against the fake standing in
@@ -366,19 +368,22 @@ func (sc *scenario) read(side, log string) string {
 // when the run exits first without printing it.
 func (sc *scenario) waitFor(file, text string) {
 	sc.t.Helper()
-	for deadline := time.Now().Add(5 * time.Minute); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+	if testwait.Within(sc.t.Context(), 5*time.Minute, 200*time.Millisecond, func() bool {
 		if b := []byte(readText(file)); bytes.Contains(b, []byte(text)) {
-			return
+			return true
 		}
 		select {
 		case code := <-sc.done:
 			sc.done <- code
 			if b := []byte(readText(file)); bytes.Contains(b, []byte(text)) {
-				return
+				return true
 			}
 			sc.t.Fatalf("the run exited %d before %s said %q:\n%s", code, file, text, sc.output())
 		default:
 		}
+		return false
+	}) {
+		return
 	}
 	sc.t.Fatalf("%s never said %q:\n%s", file, text, sc.output())
 }

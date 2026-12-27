@@ -1,9 +1,12 @@
 package provider
 
 import (
+	"context"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -13,17 +16,9 @@ type clusterResource struct {
 	meta *Meta
 }
 
-// clusterModel is the Terraform state shape, not an API type. Nothing here is
-// serialised to the platform: every request and response body comes from the
-// generated types, so a hand-written struct cannot drift from the contract.
 type clusterModel struct {
-	// OnDestroyBusy is what a destroy does with a cluster mid-operation. It is
-	// never sent to the platform: see cluster_destroy_busy.go.
-	OnDestroyBusy types.String `tfsdk:"on_destroy_busy"`
-	// OnFailed is what a plan does with a cluster read `failed`. It is never
-	// sent to the platform: see cluster_failed.go.
-	OnFailed types.String `tfsdk:"on_failed"`
-	// OnCreateTimeout is what a create wait does at its deadline.
+	OnDestroyBusy   types.String `tfsdk:"on_destroy_busy"`
+	OnFailed        types.String `tfsdk:"on_failed"`
 	OnCreateTimeout types.String `tfsdk:"on_create_timeout"`
 
 	ID                  types.String   `tfsdk:"id"`
@@ -52,38 +47,24 @@ type clusterModel struct {
 	Timeouts            timeouts.Value `tfsdk:"timeouts"`
 	AllowReplace        types.Bool     `tfsdk:"allow_replace"`
 
-	// uid is the platform's uid for the cluster read, which own_object.go
-	// keeps in private state. UID is the same value as an attribute.
-	uid string
-	// failed is what the platform said about a cluster read `failed`, which
-	// cluster_failed.go keeps in private state. Not an attribute: it moves
-	// without a write.
-	failed failedRead
-	// createToken is the token the platform's tag held at this read, for
-	// cluster_token_tag.go. Never an attribute: it stays out of state.
+	uid         string
+	failed      failedRead
 	createToken string
 }
 
-// failedRead is what the platform said about a cluster read `failed`.
 type failedRead struct {
-	// Reason is `stateReason`, and Detail it with `stateMessage` as
-	// stateDetail words them.
 	Reason string `json:"reason"`
 	Detail string `json:"detail"`
 }
 
 type clusterNow struct {
-	found bool
-	state k0rdent.ClusterState
-	// execution is `operation.executionId`, the id a cancel has to name.
-	execution string
-	// status is `operation.status`, which reads `cancelled` once a cancel
-	// has settled the cluster.
+	found       bool
+	state       k0rdent.ClusterState
+	execution   string
 	status      k0rdent.OperationStatus
 	completed   time.Time
 	uid, reason string
-	// another is the uid of a cluster under the id that isn't the row's,
-	// which a destroy reads as its own being gone.
+	// another is the uid of a different cluster now under this id.
 	another string
 }
 
@@ -107,3 +88,59 @@ func snapshotOfCluster(c k0rdent.Cluster) clusterNow {
 }
 
 var clusterResumeMetadata = []string{nameDisplayName, nameDescription, "tags"}
+
+func (m clusterModel) scoped() scopedFields {
+	return scopedFields{
+		region: m.Region, project: m.Project, id: m.ID.ValueString(), uid: m.uid,
+		state: m.State, timeouts: m.Timeouts,
+	}
+}
+
+const failedState = string(k0rdent.ClusterStateFailed)
+
+func (f failedRead) waits() bool {
+	return f.Reason != string(k0rdent.StateReasonCANCELLED)
+}
+
+func clusterPoolsFromModel(ctx context.Context, m types.Map) (map[string]int, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	out := map[string]int{}
+	if m.IsNull() || m.IsUnknown() {
+		return out, diags
+	}
+	var pools map[string]clusterNodePoolModel
+	diags.Append(m.ElementsAs(ctx, &pools, false)...)
+	for id, p := range pools {
+		if p.NodeCount.IsNull() || p.NodeCount.IsUnknown() {
+			continue
+		}
+		out[id] = int(p.NodeCount.ValueInt64())
+	}
+	return out, diags
+}
+
+func executionOf(c *k0rdent.Cluster) string {
+	if c.Operation == nil || c.Operation.ExecutionId == nil {
+		return ""
+	}
+	return *c.Operation.ExecutionId
+}
+
+type clusterNodePoolModel struct {
+	NodeCount types.Int64 `tfsdk:"node_count"`
+}
+
+func clusterNodePoolObjectType() types.ObjectType {
+	return types.ObjectType{AttrTypes: map[string]attr.Type{
+		nameNodeCount: types.Int64Type,
+	}}
+}
+
+func (m clusterModel) metadata() tenantMetadata {
+	return tenantMetadata{
+		DisplayName: m.DisplayName,
+		Description: m.Description,
+		Tags:        m.Tags,
+		TagsAll:     m.TagsAll,
+	}
+}

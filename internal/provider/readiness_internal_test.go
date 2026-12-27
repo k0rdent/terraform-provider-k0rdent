@@ -185,6 +185,28 @@ func testTransport(t *testing.T) *http.Transport {
 	return tr
 }
 
+func testHandlerClient(t *testing.T, handler http.Handler) *k0rdent.ClientWithResponses {
+	t.Helper()
+	client, err := k0rdent.NewClientWithResponses("http://127.0.0.1", k0rdent.WithHTTPClient(doerFunc(func(req *http.Request) (*http.Response, error) {
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		if req.Body == nil {
+			req.Body = http.NoBody
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		return rec.Result(), nil
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
 func testClusterMeta(t *testing.T, endpoint string, timeout time.Duration) *Meta {
 	t.Helper()
 	client, err := k0rdent.New(endpoint, k0rdent.WithTransport(testTransport(t)))

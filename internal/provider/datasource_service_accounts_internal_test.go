@@ -46,8 +46,6 @@ func ids[T any](rows []T, id func(T) string) []string {
 	return out
 }
 
-// With no scope, the search is the organization's own accounts and every
-// project's, in id order, each found once.
 func TestServiceAccountsSearchTheOrganizationAndEveryProject(t *testing.T) {
 	t.Parallel()
 	views, resp := readAccounts(t, map[string]http.HandlerFunc{
@@ -83,7 +81,6 @@ func TestServiceAccountsSearchTheOrganizationAndEveryProject(t *testing.T) {
 	}
 }
 
-// A named scope is searched alone.
 func TestServiceAccountsAtOneScope(t *testing.T) {
 	t.Parallel()
 	views, resp := readAccounts(t, map[string]http.HandlerFunc{
@@ -102,8 +99,6 @@ func TestServiceAccountsAtOneScope(t *testing.T) {
 	}
 }
 
-// A project the project list found and that's gone by the time its accounts
-// are listed is skipped and named in a warning, not a failure.
 func TestServiceAccountsSkipAProjectThatWentAway(t *testing.T) {
 	t.Parallel()
 	views, resp := readAccounts(t, map[string]http.HandlerFunc{
@@ -140,8 +135,6 @@ func TestServiceAccountsSkipAProjectThatWentAway(t *testing.T) {
 	}
 }
 
-// One account's credentials, without the expired ones unless asked, and
-// never anything secret.
 func TestServiceAccountCredentialsOfOneAccount(t *testing.T) {
 	t.Parallel()
 	routes := map[string]http.HandlerFunc{
@@ -178,7 +171,6 @@ func TestServiceAccountCredentialsOfOneAccount(t *testing.T) {
 	}
 }
 
-// Without an account, the credentials of every account the scope finds.
 func TestServiceAccountCredentialsOfEveryAccountAtAScope(t *testing.T) {
 	t.Parallel()
 	views, resp := readCredentials(t, map[string]http.HandlerFunc{
@@ -223,9 +215,6 @@ func validate(t *testing.T, ds datasource.DataSourceWithValidateConfig, set map[
 	return out
 }
 
-// A search whose scope can't be searched as written is refused before
-// anything is sent, and one from a variable, unknown at validate and maybe
-// null later, is let through.
 func TestAServiceAccountScopeMustBeSearchable(t *testing.T) {
 	t.Parallel()
 	unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)

@@ -61,8 +61,7 @@ type instanceGroupModel struct {
 	NodePool            types.Map    `tfsdk:"node_pool"`
 	SSHAccess           types.Set    `tfsdk:"ssh_access"`
 	SSHPublicKeysWO     types.Map    `tfsdk:"ssh_public_keys_wo"`
-	// SSHAccessHeld is a read's note that it kept ssh_access the platform
-	// answered blank. Not stored in state: see teardown_read.go.
+	// SSHAccessHeld marks a read that kept ssh_access the platform blanked. See teardown_read.go.
 	SSHAccessHeld bool           `tfsdk:"-"`
 	State         types.String   `tfsdk:"state"`
 	SelfLink      types.String   `tfsdk:"self_link"`
@@ -70,8 +69,6 @@ type instanceGroupModel struct {
 	Timeouts      timeouts.Value `tfsdk:"timeouts"`
 	AllowReplace  types.Bool     `tfsdk:"allow_replace"`
 
-	// uid is the platform's uid for the instance group read, which own_object.go
-	// keeps in private state. UID is the same value as an attribute.
 	uid string
 }
 
@@ -96,33 +93,14 @@ func (r *instanceGroupResource) Metadata(_ context.Context, _ resource.MetadataR
 	resp.TypeName = ResourceName(instanceGroupResourceSuffix)
 }
 
-// UpgradeState migrates a state written at an earlier schema version. See
-// state_history.go.
 func (r *instanceGroupResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
 	return stateHistories[instanceGroupResourceSuffix].upgraders()
 }
 
-// MoveState accepts a `moved` block from the type this resource was
-// registered under before the provider name settled.
 func (r *instanceGroupResource) MoveState(context.Context) []resource.StateMover {
 	return stateHistories[instanceGroupResourceSuffix].movers()
 }
 
-// Schema declares the resource.
-//
-// An instance group cannot carry tags where a cluster can, and tags have nowhere
-// to go in the API. The platform echoes `sshAccess`, so `ssh_access` is in the
-// schema and drift-checked: the users come back sorted by username with each
-// user's keys in the order sent, so the users are a set and each user's keys a
-// list, and a change replaces the group since the contract makes the field
-// immutable.
-//
-// `node_pool` is where this resource differs most from its twin. The contract
-// calls `InstanceGroup.nodePools` immutable in the same document that defines
-// `scaleInstanceGroup`, which mutates exactly that field, so taking the wording
-// literally would destroy a running group to change a node count. The operations
-// support scale up only, so this resource scales up in place and replaces for
-// anything else.
 func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Version: stateHistories[instanceGroupResourceSuffix].version(),
@@ -130,8 +108,6 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			"Kubernetes control plane.\n\nRequires `region` and `project`, on the provider " +
 			"block or on this resource.",
 		Blocks: map[string]schema.Block{
-			// Create, update and delete each wait. Read does not. Create
-			// and delete provision and free hosts, and default longer.
 			nameTimeouts: hardwareTimeouts(ctx),
 		},
 		Attributes: map[string]schema.Attribute{
@@ -165,8 +141,6 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 				Optional:            true,
 				MarkdownDescription: "Free-form description. The other mutable field.",
 			},
-			// Optional+Computed. See the same attribute on the cluster: an
-			// unnamed pool is created by the platform and not drift-checked.
 			nameNodePool: schema.MapNestedAttribute{
 				Optional: true,
 				Computed: true,
@@ -195,9 +169,7 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 						"size": schema.Int64Attribute{
 							Required:            true,
 							MarkdownDescription: "Number of hosts to provision in this pool.",
-							// The contract's int32, so a larger number can't
-							// wrap on its way to the platform.
-							Validators: []validator.Int64{int64validator.Between(0, math.MaxInt32)},
+							Validators:          []validator.Int64{int64validator.Between(0, math.MaxInt32)},
 						},
 					},
 				},
@@ -205,8 +177,6 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 					describedMap{mapvalidator.SizeAtLeast(1), "must name at least one pool"},
 					poolKeys(),
 				},
-				// Left out, the update sends no scale, so the pools read
-				// back as they were.
 				PlanModifiers: []planmodifier.Map{
 					mapplanmodifier.UseStateForUnknown(),
 					mapplanmodifier.RequiresReplaceIf(
@@ -259,18 +229,7 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 	declareReplacementGuard(&resp.Schema, instanceGroupTenantState)
 }
 
-// instanceGroupPoolsRequireReplace decides between a scale and a replacement.
-//
-// Scale up is the only in-place change the API offers on this field, so a smaller
-// size has to be a replacement, and saying so in the plan is what stops an apply
-// failing halfway with a 409 or a 422 after the user approved it. The platform
-// creates every pool on the ClusterType, so a pool left out stays on the group
-// and dropping one only stops managing it. A pool state doesn't hold is decided
-// against the platform's count, in planAddedPools.
 func instanceGroupPoolsRequireReplace(ctx context.Context, req planmodifier.MapRequest, resp *mapplanmodifier.RequiresReplaceIfFuncResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
-		return
-	}
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return // the platform's counts are being adopted, not changed
 	}
@@ -281,14 +240,12 @@ func instanceGroupPoolsRequireReplace(ctx context.Context, req planmodifier.MapR
 		return
 	}
 
-	// Pool ids are map keys, so they are known even when a size is not.
 	want := req.ConfigValue.Elements()
 	for id, pool := range want {
 		current, known := have[id]
 		if !known {
 			continue
 		}
-		// A size known only at apply is decided again once it is known.
 		if size, ok := poolSize(pool); ok && size < current {
 			resp.RequiresReplace = true
 			return
@@ -318,8 +275,6 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// After the scope resolves the region, so a cluster type from another
-	// region is refused here rather than by the create.
 	refuseClusterTypeRegionMove(ctx, resp.Plan, &resp.Diagnostics, instanceGroupKind)
 	checkConfiguredKeys(ctx, req, &resp.Diagnostics)
 	planNoUsersWhenLeftOut(ctx, req, resp)
@@ -328,8 +283,6 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 		return
 	}
 	planNoChangeOverUnreadAttributes(req, resp)
-	// A create an earlier apply stopped waiting for plans an update that
-	// waits for it, though nothing in the configuration moved.
 	planResume(ctx, req, resp)
 	replaceOnChangedKeys(ctx, req, resp)
 	if sameButOptIn(resp.Plan.Raw, req.State.Raw) {
@@ -340,36 +293,18 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	r.warnDivergedPools(ctx, req, resp)
 }
 
-// planAddedPools decides each pool the configuration names and state doesn't
-// hold against what the platform reports. At its size nothing is sent, larger is
-// a scale, and smaller is a replacement, since there is no in-place shrink. A
-// pool the group doesn't have is refused here rather than by a 422 at apply. If
-// the group can't be read, the apply reads it again and decides there.
+// If the group can't be read here, the apply reads it again and decides there.
 func (r *instanceGroupResource) planAddedPools(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if r.meta == nil || r.meta.Client == nil {
+	planned, prior, known := groupPoolAttributes(ctx, resp.Plan, req.State)
+	if !known || planned.IsNull() || planned.IsUnknown() {
 		return
 	}
-	var planned, prior types.Map
-	if resp.Plan.GetAttribute(ctx, path.Root(nameNodePool), &planned).HasError() ||
-		req.State.GetAttribute(ctx, path.Root(nameNodePool), &prior).HasError() ||
-		planned.IsNull() || planned.IsUnknown() {
-		return
-	}
-	var added []string
-	for _, id := range sortedKeys(planned.Elements()) {
-		if _, ok := prior.Elements()[id]; !ok {
-			added = append(added, id)
-		}
-	}
+	wanted := planned.Elements()
+	added := addedPoolIDs(wanted, prior.Elements())
 	if len(added) == 0 {
 		return
 	}
-	var state, plan instanceGroupModel
-	var scratch diag.Diagnostics
-	if req.State.Get(ctx, &state).HasError() || resp.Plan.Get(ctx, &plan).HasError() || replacedOtherwise(plan, state) {
-		return // a new group is created with these pools, whatever this one has
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &scratch)
+	state, target, ok := existingGroupForPoolPlan(ctx, req.State, resp.Plan, r.meta)
 	if !ok {
 		return
 	}
@@ -385,11 +320,63 @@ func (r *instanceGroupResource) planAddedPools(ctx context.Context, req resource
 			addNoPoolError(&resp.Diagnostics, state.ID.ValueString(), id, held)
 			continue
 		}
-		if size, known := poolSize(planned.Elements()[id]); known && size < current {
+		if size, known := poolSize(wanted[id]); known && size < current {
 			resp.RequiresReplace = append(resp.RequiresReplace, path.Root(nameNodePool))
 			return
 		}
 	}
+}
+
+func groupPoolAttributes(ctx context.Context, plan tfsdk.Plan, state tfsdk.State) (planned, prior types.Map, known bool) {
+	pools := path.Root(nameNodePool)
+	if plan.GetAttribute(ctx, pools, &planned).HasError() || state.GetAttribute(ctx, pools, &prior).HasError() {
+		return planned, prior, false
+	}
+	return planned, prior, true
+}
+
+func groupPoolCounts(ctx context.Context, planned, prior types.Map) (want, have map[string]int64, diags diag.Diagnostics) {
+	want, first := instanceGroupPoolsFrom(ctx, planned)
+	have, second := instanceGroupPoolsFrom(ctx, prior)
+	diags.Append(first...)
+	diags.Append(second...)
+	return want, have, diags
+}
+
+func retainedPoolChanges(want, have map[string]int64) (grown map[string]int64, shrank bool) {
+	grown = make(map[string]int64)
+	for id, size := range want {
+		current, known := have[id]
+		if !known || size == current {
+			continue
+		}
+		if size < current {
+			shrank = true
+			continue
+		}
+		grown[id] = size
+	}
+	return grown, shrank
+}
+
+func existingGroupForPoolPlan(ctx context.Context, prior tfsdk.State, next tfsdk.Plan, meta *Meta) (instanceGroupModel, clusterTarget, bool) {
+	var state, plan instanceGroupModel
+	var scratch diag.Diagnostics
+	if prior.Get(ctx, &state).HasError() || next.Get(ctx, &plan).HasError() || replacedOtherwise(plan, state) {
+		return state, clusterTarget{}, false
+	}
+	target, ok := resolveScope(meta, state.Region, state.Project, &scratch)
+	return state, target, ok
+}
+
+func addedPoolIDs[W, H any](want map[string]W, have map[string]H) []string {
+	var added []string
+	for _, id := range sortedKeys(want) {
+		if _, known := have[id]; !known {
+			added = append(added, id)
+		}
+	}
+	return added
 }
 
 func addNoPoolError(diags *diag.Diagnostics, group, pool string, held map[string]int64) {
@@ -408,9 +395,7 @@ func quoteEach(ids []string) string {
 	return strings.Join(q, ", ")
 }
 
-// replacedOtherwise reports whether something other than `node_pool` changes in a
-// way that can replace the group. Attribute-level replacements are not visible in
-// resp.RequiresReplace in ModifyPlan, so this compares directly.
+// ModifyPlan can't see attribute-level replacements in resp.RequiresReplace, so this compares directly.
 func replacedOtherwise(plan, state instanceGroupModel) bool {
 	return !plan.ClusterType.Equal(state.ClusterType) || !plan.ID.Equal(state.ID) ||
 		!plan.Region.Equal(state.Region) || !plan.Project.Equal(state.Project) ||
@@ -436,19 +421,11 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan instanceGroupModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, plan.Region, plan.Project, &resp.Diagnostics)
+	ctx, cancel, target, ok := beginScoped(ctx, req.Plan.Get, timeouts.Value.Create, &resp.Diagnostics, r.meta, instanceGroupStates, &plan)
 	if !ok {
 		return
 	}
-	ctx, cancel := withTimeout(ctx, plan.Timeouts.Create, instanceGroupStates.timeout(r.meta.Wait), &resp.Diagnostics)
 	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
 
 	pools, diags := instanceGroupPoolsFrom(ctx, plan.NodePool)
 	resp.Diagnostics.Append(diags...)
@@ -456,7 +433,6 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	if len(pools) == 0 {
-		// Local: configuration validation, no request made.
 		resp.Diagnostics.AddError(
 			"An instance group needs at least one node pool",
 			"`node_pool` is empty. The platform creates every pool on the ClusterType, but "+
@@ -466,12 +442,9 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 
-	// An instance group has no tags, so it carries no create token, and its id
-	// comes from configuration, so a group found after a lost answer can't be
-	// shown to be this one: that's reported with the import command.
-	key, err := newCreateKey(plan.ID, false)
-	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, instanceGroupKind, err)
+	// No tags, so no create token: a group found after a lost answer can't be shown to be this one.
+	key, ok := checkedCreateKey(plan.ID, false, instanceGroupKind, &resp.Diagnostics)
+	if !ok {
 		return
 	}
 	writeOnly, _, diags := configuredWriteOnlyKeys(ctx, req.Config)
@@ -491,10 +464,6 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 	body.DisplayName, body.Description = md.DisplayName, md.Description
 	for _, poolID := range sortedKeys(pools) {
 		entry := zeroElem(body.NodePools)
-		// The contract sets `format: int32` on this count and not on the
-		// cluster twin's, so the generated widths differ. Narrowing here rather
-		// than in the model keeps the Terraform type int64, which is the only
-		// integer Terraform has.
 		size := int32(pools[poolID]) //nolint:gosec // bounded by the ClusterType's nodeCountMax
 		entry.NodePool = poolID
 		entry.Size = &size
@@ -506,34 +475,23 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 		resourceName: ResourceName(instanceGroupResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
-			created, err := r.meta.Client.CreateInstanceGroupWithResponse(ctx, target.region, target.project, body)
-			if err != nil {
-				return createAnswer{err: err}
-			}
-			a := createAnswer{resp: created.HTTPResponse, body: created.Body}
-			if created.JSON201 != nil {
-				a.id, a.uid = created.JSON201.Id, uidOf(created.JSON201.Uid)
-			}
-			return a
+			response, err := r.meta.Client.CreateInstanceGroupWithResponse(ctx, target.region, target.project, body)
+			return createAnswerFrom(response, err, func(created *k0rdent.InstanceGroup) (string, string) {
+				return created.Id, uidOf(created.Uid)
+			})
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
-			got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
-			if err != nil {
-				return createLookup{err: err}
-			}
-			return lookupFrom(got.HTTPResponse, got.Body, got.JSON200 != nil,
-				func() (string, string) { return "", uidOf(got.JSON200.Uid) })
+			return lookupCreate(ctx, r.reader(target, id), func(found *k0rdent.InstanceGroup) (string, string) {
+				return "", uidOf(found.Uid)
+			})
 		},
 		timeoutID: timeoutMetadataID("instanceGroupId"),
-		// An address pool changed while the create ran. The contract says to
-		// retry the create.
+		// An address pool changed during the create, and the contract says to retry it.
 		retryOn:   []string{conflictVersion},
 		retryWait: r.meta.Wait,
 	}
-	// The last body the wait read, so a failure's advice reads the reason the
-	// platform reported rather than the provider's wording of it.
 	var last *k0rdent.InstanceGroup
-	created, found := createFinish[instanceGroupModel]{
+	createFinish[instanceGroupModel]{
 		operation: "createInstanceGroup", target: target,
 		reportWait: func(diags *diag.Diagnostics, summary string, err error) {
 			addAdvisedError(diags, summary, missingSSHAccessAdvice(plan.SSHAccess, last), err)
@@ -555,9 +513,6 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 			return m, found, diags
 		},
 	}.run(ctx, create, req.Plan, &resp.State, resp.Private, &resp.Diagnostics)
-	if found {
-		resp.Diagnostics.Append(recordUID(ctx, resp.Private, created.uid)...)
-	}
 	if !resp.State.Raw.IsNull() {
 		resp.Diagnostics.Append(saveFingerprints(ctx, resp.Private, fingerprintsOf(sentKeys(sshAccess)))...)
 	}
@@ -584,32 +539,15 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 	if refuseUncheckedKeys(ctx, req.Private, &resp.Diagnostics) {
 		return
 	}
-	var plan, state instanceGroupModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
+	o := r.ops()
+	update, ok := beginScopedUpdate(ctx, o, req, resp, "the instance group to finish provisioning")
 	if !ok {
 		return
 	}
+	defer update.cancel()
+	ctx, plan, state, target := update.ctx, update.plan, update.prior, update.target
 	id := state.ID.ValueString()
-	o := r.ops()
-	if o.resume(ctx, target, plan, state, "the instance group to finish provisioning", req, resp) {
-		return
-	}
-	ctx, cancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
-	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	md, changed, diags := plan.metadata().patch(ctx, state.metadata())
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
+	md, changed := update.metadata, update.changed
 	leftFailed := false
 	if changed {
 		updated, err := r.meta.Client.UpdateInstanceGroupWithResponse(ctx, target.region, target.project, id,
@@ -622,9 +560,7 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 			addAPIError(&resp.Diagnostics, "update the instance group", httpResp, respBody, err)
 			return
 		}
-		// The platform leaves a `failed` group `failed` through this PATCH.
-		// One that failed since the plan read it is still waited on, which
-		// reports why.
+		// The PATCH leaves a failed group failed. One that failed since the plan is still waited on.
 		leftFailed = state.State.ValueString() == string(k0rdent.InstanceGroupStateFailed) &&
 			updated.JSON200 != nil && updated.JSON200.State != nil &&
 			*updated.JSON200.State == k0rdent.InstanceGroupStateFailed
@@ -636,9 +572,6 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	// A change that sent nothing, such as dropping `ssh_access` a failed group
-	// no longer has, has nothing to wait for, and a failed group would never
-	// settle. A scale is always waited on.
 	if scaled || (changed && !leftFailed) {
 		if err := r.waitForSettled(ctx, target, id, "the instance group to settle"); err != nil {
 			addWaitError(&resp.Diagnostics, "The instance group did not settle after the change", err)
@@ -649,27 +582,13 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 	o.readBack(ctx, target, plan, state, "the instance group to settle", "The instance group did not settle after the change", resp)
 }
 
-// scaleUp grows the pools whose size increased and reports whether it sent a
-// scale. A shrink never reaches here, since the plan turns it into a
-// replacement. A pool state doesn't hold is measured against the platform's
-// count.
 func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarget, id string, plan, state instanceGroupModel) (bool, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
-	want, d := instanceGroupPoolsFrom(ctx, plan.NodePool)
-	diags.Append(d...)
-	have, d := instanceGroupPoolsFrom(ctx, state.NodePool)
-	diags.Append(d...)
+	want, have, diags := groupPoolCounts(ctx, plan.NodePool, state.NodePool)
 	if diags.HasError() {
 		return false, diags
 	}
 
-	var added []string
-	for _, poolID := range sortedKeys(want) {
-		if _, known := have[poolID]; !known {
-			added = append(added, poolID)
-		}
-	}
+	added := addedPoolIDs(want, have)
 	if len(added) > 0 {
 		held, err := r.platformPools(ctx, target, id)
 		if err != nil {
@@ -699,14 +618,11 @@ func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarge
 
 	var body k0rdent.InstanceGroupScaleRequest
 	pools := derefOrNil(body.NodePools)
-	for _, poolID := range sortedKeys(want) {
-		size, current := want[poolID], have[poolID]
-		if size <= current {
-			continue
-		}
+	grown, _ := retainedPoolChanges(want, have)
+	for _, poolID := range sortedKeys(grown) {
 		entry := zeroElem(pools)
 		entry.NodePool = poolID
-		entry.Size = int32(size) //nolint:gosec // bounded by the ClusterType's nodeCountMax
+		entry.Size = int32(grown[poolID]) //nolint:gosec // bounded by the ClusterType's nodeCountMax
 		pools = append(pools, entry)
 	}
 	if len(pools) == 0 {
@@ -716,16 +632,7 @@ func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarge
 	return true, r.scaleOnce(ctx, target, id, body)
 }
 
-// scaleOnce sends one scale and waits until the platform admits it.
-//
-// Two answers are a wait rather than a refusal, and the platform writes nothing
-// on either, so resending is safe. A lifecycle 409 (isLifecycleConflict) on an
-// active group is its quota accounting settling, which the contract says clears
-// within seconds, and on a creating or updating group it is another operation in
-// flight, which clears when that finishes. A 503 is a pool size the platform
-// could not confirm, which it says clears on its own, but the service also
-// answers 503 for causes that never clear, so one is tolerated only for the
-// provisional window. Everything else is the answer.
+// A lifecycle 409 is waited out. A 503 is tolerated only for the provisional window, since some never clear.
 func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTarget, id string, body k0rdent.InstanceGroupScaleRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 
@@ -737,10 +644,7 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 			attempt++
 			var err error
 			scaled, err = r.meta.Client.ScaleInstanceGroupWithResponse(ctx, target.region, target.project, id, body)
-			if err != nil {
-				return nil, nil, err
-			}
-			return scaled.HTTPResponse, scaled.Body, nil
+			return rawWriteResult(scaled, err)
 		},
 		func(ctx context.Context, resp *http.Response, raw []byte) (bool, *k0rdent.APIError, error) {
 			if scaled.JSON200 != nil {
@@ -755,22 +659,23 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 				logScaleRetry(ctx, id, attempt, refusal)
 				return false, refusal, provisionalFailure{err: refusal}
 			case isLifecycleConflict(refusal):
-				got, readErr := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
+				group, _, _, readErr := r.reader(target, id)(ctx)
 				if readErr != nil {
 					return false, nil, readErr
 				}
-				if got.JSON200 == nil || got.JSON200.State == nil {
+				state, reported := instanceGroupStates.stateOf(group)
+				if !reported {
 					return false, nil, refusal
 				}
-				switch state := *got.JSON200.State; state {
+				switch k0rdent.InstanceGroupState(state) {
 				case k0rdent.InstanceGroupStateActive, k0rdent.InstanceGroupStateCreating,
 					k0rdent.InstanceGroupStateUpdating:
 				case k0rdent.InstanceGroupStateFailed, k0rdent.InstanceGroupStateDeleting,
 					k0rdent.InstanceGroupStateDeleted:
-					outcome.blocked = string(state)
+					outcome.blocked = state
 					return false, nil, refusal
 				default:
-					return false, nil, unknownStateError(instanceGroupKind, string(state))
+					return false, nil, unknownStateError(instanceGroupKind, state)
 				}
 			default:
 				return false, nil, refusal
@@ -804,16 +709,10 @@ type scaleOutcome struct {
 	interrupted bool   // the timeout ran out with a scale request on its way
 }
 
-// isLifecycleConflict reports the 409 of another operation in flight or of
-// quota accounting still settling. API v1.3's contract calls it reason-less,
-// and the service writes details[].reason CONFLICT_IN_USE. v1.4 writes
-// CONFLICT_IN_USE and CONFLICT_STATE, at the top level too.
 func isLifecycleConflict(e *k0rdent.APIError) bool {
 	return e.StatusCode == http.StatusConflict && onlyReasons(e, conflictInUse, conflictState)
 }
 
-// advice says what to do about a scale the platform refused or one that may have
-// landed. e is nil when no answer arrived.
 func (o scaleOutcome) advice(e *k0rdent.APIError) string {
 	switch {
 	case o.interrupted:
@@ -888,49 +787,21 @@ func quotaAdvice(refusals []quotaRefusal) string {
 		unchanged
 }
 
-// warnDivergedPools warns when the plan grows a pool whose desired size and held
-// hosts disagree, because the platform refuses to scale it. It warns rather than
-// correcting, since the correction lowers a number that is the user's to change.
 func (r *instanceGroupResource) warnDivergedPools(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if r.meta == nil || r.meta.Client == nil {
+	planned, prior, known := groupPoolAttributes(ctx, req.Plan, req.State)
+	if !known {
 		return
 	}
-	var planned, prior types.Map
-	if req.Plan.GetAttribute(ctx, path.Root(nameNodePool), &planned).HasError() ||
-		req.State.GetAttribute(ctx, path.Root(nameNodePool), &prior).HasError() {
+	want, have, diags := groupPoolCounts(ctx, planned, prior)
+	if diags.HasError() {
 		return
 	}
-	want, d1 := instanceGroupPoolsFrom(ctx, planned)
-	have, d2 := instanceGroupPoolsFrom(ctx, prior)
-	if d1.HasError() || d2.HasError() {
-		return
-	}
-	grown := map[string]bool{}
-	for poolID, size := range want {
-		current, known := have[poolID]
-		if !known {
-			continue // sized against the platform by planAddedPools
-		}
-		if size < current {
-			return // a replacement, not a scale
-		}
-		if size > current {
-			grown[poolID] = true
-		}
-	}
-	if len(grown) == 0 {
+	grown, shrank := retainedPoolChanges(want, have)
+	if shrank || len(grown) == 0 {
 		return
 	}
 
-	var state, plan instanceGroupModel
-	var scratch diag.Diagnostics
-	if req.State.Get(ctx, &state).HasError() || req.Plan.Get(ctx, &plan).HasError() {
-		return
-	}
-	if replacedOtherwise(plan, state) {
-		return
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &scratch)
+	state, target, ok := existingGroupForPoolPlan(ctx, req.State, req.Plan, r.meta)
 	if !ok {
 		return
 	}
@@ -948,15 +819,19 @@ func (r *instanceGroupResource) warnDivergedPools(ctx context.Context, req resou
 	if got.JSON200.State == nil || *got.JSON200.State != k0rdent.InstanceGroupStateActive {
 		return
 	}
-	for _, p := range *got.JSON200.NodePools {
-		if !grown[p.NodePool] || p.ReadyCount == nil || p.NotReadyCount == nil {
+	warnDivergedGroupPools(got.JSON200, grown, &resp.Diagnostics)
+}
+
+func warnDivergedGroupPools(group *k0rdent.InstanceGroup, grown map[string]int64, diags *diag.Diagnostics) {
+	for _, p := range *group.NodePools {
+		if _, growing := grown[p.NodePool]; !growing || p.ReadyCount == nil || p.NotReadyCount == nil {
 			continue
 		}
 		held := *p.ReadyCount + *p.NotReadyCount
 		if held == p.DesiredCount {
 			continue
 		}
-		resp.Diagnostics.AddAttributeWarning(path.Root(nameNodePool).AtMapKey(p.NodePool),
+		diags.AddAttributeWarning(path.Root(nameNodePool).AtMapKey(p.NodePool),
 			fmt.Sprintf("Pool %q cannot be scaled until its desired size is corrected", p.NodePool),
 			fmt.Sprintf("The platform says this pool asks for %d hosts and holds %d, usually after a scale "+
 				"that could not find hosts. It refuses to scale a pool in that state (POOL_COUNT_MISMATCH), "+
@@ -970,11 +845,7 @@ func (r *instanceGroupResource) warnDivergedPools(ctx context.Context, req resou
 func (r *instanceGroupResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at instanceGroupModel) func(context.Context) (*http.Response, []byte, error) {
 		return func(ctx context.Context) (*http.Response, []byte, error) {
-			deleted, err := r.meta.Client.DeleteInstanceGroupWithResponse(ctx, t.region, t.project, at.ID.ValueString())
-			if err != nil {
-				return nil, nil, err
-			}
-			return deleted.HTTPResponse, deleted.Body, nil
+			return rawWriteResult(r.meta.Client.DeleteInstanceGroupWithResponse(ctx, t.region, t.project, at.ID.ValueString()))
 		}
 	})
 }
@@ -1002,7 +873,6 @@ func (r *instanceGroupResource) ImportState(ctx context.Context, req resource.Im
 	}, req, resp)
 }
 
-// IdentitySchema is what an import block's `identity` takes.
 func (r *instanceGroupResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
 	resp.IdentitySchema = scopedIdentitySchema("id", "")
 }
@@ -1046,8 +916,7 @@ func instanceGroupStateFrom(ctx context.Context, g k0rdent.InstanceGroup, prior 
 		UID:                 uidValue(g.Uid),
 		ClusterTypeResolved: types.StringValue(g.ClusterType),
 		State:               types.StringNull(),
-		// Write-only: never held in state.
-		SSHPublicKeysWO: types.MapNull(types.ListType{ElemType: types.StringType}),
+		SSHPublicKeysWO:     types.MapNull(types.ListType{ElemType: types.StringType}),
 	}
 	if g.State != nil {
 		out.State = types.StringValue(string(*g.State))
@@ -1079,9 +948,6 @@ func instanceGroupStateFrom(ctx context.Context, g k0rdent.InstanceGroup, prior 
 		out.ClusterType = types.StringValue(g.ClusterType)
 	}
 
-	// `desiredCount` is the response's name for the requested `size`, and it is
-	// required, so 0 is a real size. The live counts beside it move with
-	// hardware and stay out of a managed resource.
 	if g.NodePools == nil && !prior.NodePool.IsNull() && !prior.NodePool.IsUnknown() {
 		out.NodePool = prior.NodePool
 		diags.AddWarning(
@@ -1091,10 +957,7 @@ func instanceGroupStateFrom(ctx context.Context, g k0rdent.InstanceGroup, prior 
 		)
 		return out, diags
 	}
-	// The platform creates every pool on the ClusterType, named or not, so keep
-	// to the pools state already holds: one nobody configured then neither
-	// appears after a create nor plans a change. An import knows none, so it
-	// takes them all.
+	// The platform creates every pool on the ClusterType, so only the pools state holds are kept. An import takes all.
 	known := prior.NodePool.Elements()
 	narrow := !prior.NodePool.IsNull() && !prior.NodePool.IsUnknown()
 	pools := map[string]instanceGroupPoolModel{}
@@ -1119,11 +982,7 @@ func (r *instanceGroupResource) waitForSettled(ctx context.Context, target clust
 
 func (r *instanceGroupResource) reader(target clusterTarget, id string) stateRead[k0rdent.InstanceGroup] {
 	return func(ctx context.Context) (*k0rdent.InstanceGroup, *http.Response, []byte, error) {
-		got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return got.JSON200, got.HTTPResponse, got.Body, nil
+		return readJSON200(r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil))
 	}
 }
 
@@ -1131,15 +990,9 @@ var instanceGroupStates = stateKind[k0rdent.InstanceGroup]{
 	name:     instanceGroupKind,
 	resource: instanceGroupResourceSuffix,
 	long:     true,
-	// "the group is in `updating` or `deleting` and cannot be deleted yet."
 	deleting: string(k0rdent.InstanceGroupStateDeleting),
-	// "Clients SHOULD retry after the group reaches `active` or `failed`." A
-	// delete of a `creating` group cancels the create instead, so only one
-	// being updated is waited out.
+	// A delete of a creating group cancels the create, so only an updating one is waited out.
 	busy: []string{string(k0rdent.InstanceGroupStateUpdating)},
-	// StartInstanceGroupDelete soft-deletes the SSH users as it moves the
-	// group to `deleting`, and a failed teardown settles `failed` with them
-	// still gone. See teardown_read.go.
 	released: []string{string(k0rdent.InstanceGroupStateDeleting), string(k0rdent.InstanceGroupStateFailed),
 		string(k0rdent.InstanceGroupStateDeleted)},
 	state: func(g k0rdent.InstanceGroup) (string, bool) {
@@ -1154,8 +1007,7 @@ var instanceGroupStates = stateKind[k0rdent.InstanceGroup]{
 	settle: stateTable{
 		missing: stateRule{verdict: settled},
 		states: map[string]stateRule{
-			// `active` can carry the reason a previous scale failed. The group
-			// is usable either way, so that does not fail the wait.
+			// active can carry the reason an earlier scale failed, which doesn't fail the wait.
 			string(k0rdent.InstanceGroupStateActive):   {verdict: settled},
 			string(k0rdent.InstanceGroupStateCreating): {verdict: keepWaiting},
 			string(k0rdent.InstanceGroupStateUpdating): {verdict: keepWaiting},
@@ -1164,18 +1016,14 @@ var instanceGroupStates = stateKind[k0rdent.InstanceGroup]{
 			string(k0rdent.InstanceGroupStateDeleted):  {verdict: failsTerminally},
 		},
 	},
-	// See the cluster's delete table: the four state sets, not two.
 	delete: stateTable{
 		missing: stateRule{verdict: keepWaiting},
 		states: map[string]stateRule{
 			string(k0rdent.InstanceGroupStateDeleted):  {verdict: settled},
 			string(k0rdent.InstanceGroupStateDeleting): {verdict: keepWaiting},
-			// A delete accepted while the group is creating cancels the create,
-			// and the group reads creating, then briefly failed, then 404.
+			// A delete that cancels a create reads creating, then briefly failed, then 404.
 			string(k0rdent.InstanceGroupStateCreating): {verdict: keepWaiting},
-			// A failed teardown also reads failed, and stays there, so failed
-			// is tolerated for the provisional window rather than waited on for
-			// the timeout.
+			// A failed teardown stays failed, so failed is tolerated only for the provisional window.
 			string(k0rdent.InstanceGroupStateFailed):   {verdict: failsProvisionally, detail: true},
 			string(k0rdent.InstanceGroupStateActive):   {verdict: failsTerminally, says: afterDelete},
 			string(k0rdent.InstanceGroupStateUpdating): {verdict: failsTerminally, says: afterDelete},
@@ -1200,10 +1048,6 @@ func instanceGroupPoolsFrom(ctx context.Context, m types.Map) (map[string]int64,
 	return out, diags
 }
 
-// refuseExisting is createGuard for an instance group. It has no tags to carry a
-// create token, so it passes on its state alone, since refusing one would block
-// the destroy of a tainted group. A group this state doesn't hold fails at apply
-// instead, by the create's 409, and nothing is deleted first.
 func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, diags *diag.Diagnostics) {
 	found, ok := readPlanned(ctx, r.meta, plan, instanceGroupKind, instanceGroupResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
 		got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)

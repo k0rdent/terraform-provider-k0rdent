@@ -15,48 +15,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// The replacement guard.
-//
-// Terraform plans a change that cannot be made in place as a destroy and a
-// create, and the only sign of it is "must be replaced" in a plan an automated
-// pipeline may never show a person. On a resource that holds tenant data or runs
-// tenant workloads that is the failure to prevent, so on those resources the plan
-// fails instead, names the attribute that forces the replacement, and says how to
-// permit it.
-//
-// `allow_replace = true` permits it, read from the configuration being planned
-// rather than from state, so the same plan that makes the change can carry the
-// permission and removing the line puts the guard back on the next plan. It is an
-// ordinary stored attribute, since write-only attributes need Terraform 1.11 and
-// this provider supports 1.10, so setting or removing it on its own is an in-place
-// update that changes nothing on the platform. Terraform's own
-// `lifecycle { prevent_destroy = true }` is the other way round, protection the
-// configuration has to ask for. This guard is on by default. `terraform apply
-// -replace=ADDR` and `terraform taint` are not refused, since each is an explicit
-// request for exactly this replacement.
-//
-// The guard runs from ModifyPlan, when every attribute has its final planned
-// value, and asks each attribute's replacement modifiers again, because the
-// framework collects RequiresReplace before ModifyPlan and does not show it which
-// paths it collected, and a modifier such as UseStateForUnknown can put a prior
-// value back after a RequiresReplace said yes to an unknown. Terraform replaces
-// only when the final planned value differs, so trusting the first yes would
-// refuse changes Terraform makes in place. Region and project are decided in
-// ModifyPlan itself (scope.go).
-//
-// A resource is guarded by declaring the attribute and taking the shared steps
-// in replace_guard_resource.go.
-
-const allowReplaceAttribute = "allow_replace"
-
 type tenantState struct {
-	noun string
-	// loses says what a replacement destroys, as a sentence.
-	loses string
-	// letsThrough is a replacement of the attribute at p the kind allows
-	// without allow_replace.
+	noun        string
+	loses       string
 	letsThrough func(ctx context.Context, p path.Path, private privateState) bool
 }
 
@@ -81,9 +45,6 @@ var (
 			"all back."}
 )
 
-// allowReplaceSchemaAttribute is the opt-in, optional and not Computed so that
-// left out it stays null in state and no existing configuration plans a change
-// when it appears in the schema.
 func allowReplaceSchemaAttribute(what tenantState) schema.BoolAttribute {
 	return schema.BoolAttribute{
 		Optional: true,
@@ -97,26 +58,17 @@ func allowReplaceSchemaAttribute(what tenantState) schema.BoolAttribute {
 	}
 }
 
-// declareReplacementGuard adds the opt-in to a tenant-state resource's schema,
-// says in its description which attributes replace it, and writes each
-// attribute's schema facts into its description (schema_docs.go).
 func declareReplacementGuard(s *schema.Schema, what tenantState) {
 	s.MarkdownDescription += replacementParagraph(*s, what)
 	s.Attributes[allowReplaceAttribute] = allowReplaceSchemaAttribute(what)
 	documentResourceSchema(s)
 }
 
-// describeReplacement is the documentation half alone, for a resource that holds
-// no tenant state and so is replaced without asking.
 func describeReplacement(s *schema.Schema, noun string) {
 	s.MarkdownDescription += replacementParagraph(*s, tenantState{noun: noun})
 	documentResourceSchema(s)
 }
 
-// replacementParagraph lists what replaces the resource, region and project
-// included where it has them: first the attributes any change to replaces, then
-// those only some changes do, each with the changes its modifier names, so a
-// change it leaves out reads as made in place.
 func replacementParagraph(s schema.Schema, what tenantState) string {
 	var always, sometimes, conditions []string
 	for _, name := range ReplacingAttributes(s) {
@@ -133,22 +85,14 @@ func replacementParagraph(s schema.Schema, what tenantState) string {
 		sometimes = append(sometimes, name)
 		conditions = append(conditions, fmt.Sprintf("`%s`: %s.", name, when))
 	}
-	if len(always)+len(sometimes) == 0 {
-		return ""
-	}
 	out := "\n\n**What replaces it.**"
 	if len(always) > 0 {
 		out += fmt.Sprintf(" Changing %s cannot be done in place and replaces the %s.", orList(always), what.noun)
 	}
 	if len(sometimes) > 0 {
-		object := "it too"
-		if len(always) == 0 {
-			object = "the " + what.noun
-		}
-		out += fmt.Sprintf(" Some changes to %s replace %s, and the others are made in place. %s",
-			orList(sometimes), object, strings.Join(conditions, " "))
+		out += fmt.Sprintf(" Some changes to %s replace it too, and the others are made in place. %s",
+			orList(sometimes), strings.Join(conditions, " "))
 	}
-	// modifyScopePlan refuses a region the project isn't in, opt-in or not.
 	if _, inProject := s.Attributes[nameProject]; inProject && slices.Contains(always, nameRegion) {
 		out += " A project is locked to one region, so a plan that changes `region` fails unless `project` " +
 			"changes with it, to a project in that region."
@@ -188,10 +132,6 @@ func attributeAt(s schema.Schema, name string) schema.Attribute {
 	return a
 }
 
-// ReplacingAttributes lists the attributes whose change can replace a resource:
-// every attribute carrying a RequiresReplace modifier, at the top level or inside
-// a single nested object, and region and project where the resource has them.
-// Sorted.
 func ReplacingAttributes(s schema.Schema) []string {
 	var out []string
 	for _, scope := range []string{nameRegion, nameProject} {
@@ -252,23 +192,6 @@ func anySlice[M any](mods []M) []any {
 	return out
 }
 
-// IsReplacementModifier reports whether a plan modifier is one of the framework's
-// RequiresReplace family, which share one unexported type per attribute kind. The
-// name is the framework's, so TestReplacementModifiersAreRecognised pins it: an
-// upgrade that renames the type fails that test rather than quietly unguarding
-// every resource.
-func IsReplacementModifier(m any) bool {
-	t := reflect.TypeOf(m)
-	if t == nil {
-		return false
-	}
-	return t.Name() == "requiresReplaceIfModifier" &&
-		strings.HasPrefix(t.PkgPath(), "github.com/hashicorp/terraform-plugin-framework/resource/schema/")
-}
-
-// replacementAllowed reads the opt-in from the configuration being planned. A
-// null or unknown value is a refusal, since an unknown cannot be shown to be
-// true.
 func replacementAllowed(ctx context.Context, config tfsdk.Config) bool {
 	var allow types.Bool
 	if d := config.GetAttribute(ctx, path.Root(allowReplaceAttribute), &allow); d.HasError() {
@@ -277,11 +200,6 @@ func replacementAllowed(ctx context.Context, config tfsdk.Config) bool {
 	return allow.ValueBool()
 }
 
-// guardReplacement refuses every replacement in this plan unless the
-// configuration permits it. The guarded resource's ModifyPlan calls it after the
-// resource's own, so region and project are already resolved and the plan is
-// final. It runs on a plan the resource has already failed, too, so the refusal
-// is reported with the resource's own errors rather than only once they're fixed.
 func guardReplacement(ctx context.Context, what tenantState, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || resp.Plan.Raw.IsNull() {
 		return // a create or a destroy
@@ -291,8 +209,6 @@ func guardReplacement(ctx context.Context, what tenantState, req resource.Modify
 	}
 	replacing, ok := plannedReplacements(ctx, req, resp)
 	if !ok {
-		// Local: fails closed. Unreachable while every resource is built from
-		// resource/schema, and a plan that cannot be checked is not let through.
 		resp.Diagnostics.AddError("The replacement guard could not read this resource's schema",
 			fmt.Sprintf("The plan was refused because the provider cannot tell whether it replaces this %s.", what.noun))
 		return
@@ -310,11 +226,6 @@ type plannedReplacement struct {
 	from, to attr.Value
 }
 
-// plannedReplacements lists every attribute whose change in this plan replaces
-// the resource, the way Terraform will decide it: region and project from
-// ModifyPlan's own response, and every other attribute by asking its replacement
-// modifiers again against its final planned value. ok is false when the schema
-// can't be read, so a caller can fail closed.
 func plannedReplacements(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) (out []plannedReplacement, ok bool) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return nil, true
@@ -324,10 +235,7 @@ func plannedReplacements(ctx context.Context, req resource.ModifyPlanRequest, re
 		return nil, false
 	}
 
-	// ModifyPlan's own decisions: a moved region or project.
 	for _, p := range resp.RequiresReplace {
-		// Any type: today only region and project arrive here, but a replacement a
-		// resource plans on a number or a block is refused by name too.
 		var prior, planned attr.Value
 		resp.Diagnostics.Append(req.State.GetAttribute(ctx, p, &prior)...)
 		resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, p, &planned)...)
@@ -356,12 +264,9 @@ func refuseReplacement(diags *diag.Diagnostics, p path.Path, from, to attr.Value
 	name := p.String()
 	changed := fmt.Sprintf("`%s` goes from %s to %s.", name, describeValue(from), describeValue(to))
 	if onlyReferencesUnknown(from, to) {
-		// Only references moved: a configured key differs from the nodes'
-		// by fingerprint, which state doesn't show.
 		changed = fmt.Sprintf("A configured SSH key, or a key reference, differs from the keys this "+
 			"%s's nodes were made with.", what.noun)
 	}
-	// Local: decided from configuration and prior state, no request made.
 	diags.AddAttributeError(p,
 		fmt.Sprintf("Changing `%s` would replace this %s", name, what.noun),
 		fmt.Sprintf("%s That cannot be done in place, so Terraform would "+
@@ -374,8 +279,6 @@ func refuseReplacement(diags *diag.Diagnostics, p path.Path, from, to attr.Value
 			what.noun, allowReplaceAttribute, name, destroyRefreshFalse))
 }
 
-// destroyRefreshFalse is the way past a plan-time refusal that stops
-// `terraform destroy`, which plans a refresh first.
 const destroyRefreshFalse = "If you ran `terraform destroy`: Terraform plans a refresh before every destroy as if " +
 	"applying, and this refusal stops that plan. Run `terraform destroy -refresh=false` to " +
 	"destroy from state as it is."
@@ -404,9 +307,7 @@ func values[V any](in probeInput, p path.Path, config, plan, state *V) bool {
 	return !diags.HasError()
 }
 
-// replaces runs an attribute's replacement modifiers against its final planned
-// value, each into a throwaway response, and reports whether one still asks for a
-// replacement.
+// Each modifier is asked again on the final plan: the framework's own answers are hidden and can be stale.
 func (in probeInput) replaces(a schema.Attribute, p path.Path) (from, to attr.Value, replaces bool) {
 	for _, m := range replacementModifiers(a) {
 		if from, to, replaces = in.probe(m, p); replaces {
@@ -416,8 +317,6 @@ func (in probeInput) replaces(a schema.Attribute, p path.Path) (from, to attr.Va
 	return nil, nil, false
 }
 
-// probe runs one replacement modifier. One case per modifier kind, because the
-// framework's modifier interfaces differ only in their names.
 func (in probeInput) probe(m any, p path.Path) (from, to attr.Value, replaces bool) {
 	r := in.req
 	switch m := m.(type) {
@@ -481,9 +380,6 @@ func (in probeInput) probe(m any, p path.Path) (from, to attr.Value, replaces bo
 	return nil, nil, false
 }
 
-// probeWith reads the attribute's config, plan and state values as V and
-// answers the prior and planned values when run asks for a replacement. A value
-// that can't be read as V asks for none.
 func probeWith[V attr.Value](in probeInput, p path.Path, run func(config, plan, state V) bool) (from, to attr.Value, replaces bool) {
 	var c, pl, st V
 	if !values(in, p, &c, &pl, &st) || !run(c, pl, st) {
@@ -492,8 +388,6 @@ func probeWith[V attr.Value](in probeInput, p path.Path, run func(config, plan, 
 	return st, pl, true
 }
 
-// onlyReferencesUnknown reports whether two `ssh_access` values differ only
-// in references planned unknown by replaceOnChangedKeys.
 func onlyReferencesUnknown(from, to attr.Value) bool {
 	f, okFrom := from.(types.Set)
 	t, okTo := to.(types.Set)
@@ -514,4 +408,49 @@ func onlyReferencesUnknown(from, to attr.Value) bool {
 	fs, ok1 := strip(f)
 	ts, ok2 := strip(t)
 	return ok1 && ok2 && fs.Equal(ts)
+}
+
+func refusePlatformOwned(ctx context.Context, attribute, owned string, sent []string, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	value, ok := platformOwner(ctx, attribute, owned, req.State)
+	if !ok {
+		return
+	}
+	replacing, known := plannedReplacements(ctx, req, resp)
+	var changed []string
+	for _, r := range replacing {
+		changed = append(changed, "`"+r.path.String()+"`")
+	}
+	var plan, prior map[string]tftypes.Value
+	readable := known && resp.Plan.Raw.As(&plan) == nil && req.State.Raw.As(&prior) == nil
+	for _, name := range sent {
+		if readable && !plan[name].Equal(prior[name]) {
+			changed = append(changed, "`"+name+"`")
+		}
+	}
+	if readable && len(changed) == 0 {
+		return
+	}
+	what, undo := "it", "undo the change"
+	switch n := len(changed); {
+	case n == 1:
+		what, undo = changed[0], "undo that change"
+	case n > 1:
+		what, undo = strings.Join(changed[:n-1], ", ")+" and "+changed[n-1], "undo those changes"
+	}
+	resp.Diagnostics.AddError(
+		"This object is owned by the platform, not by the tenant",
+		fmt.Sprintf("`%s` is %q, which means the platform provisioned this object and the tenant "+
+			"API rejects any write to it. This plan would change %s, so the plan is refused and "+
+			"nothing's changed.\n\n"+
+			"To keep managing it here, %s in the configuration. To stop managing it, "+
+			"remove its block from the configuration and run `terraform state rm` with its address.\n\n"+
+			"`terraform destroy` plans first, so while the change is in the configuration it fails "+
+			"here too. If you're destroying the whole configuration, run `terraform destroy "+
+			"-refresh=false` instead. It removes this object from state, leaves it on the platform, "+
+			"and destroys the rest as usual.",
+			attribute, value, what, undo),
+	)
 }

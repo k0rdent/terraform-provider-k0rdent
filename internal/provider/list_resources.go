@@ -17,67 +17,20 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// List resources, Terraform 1.14 and later.
-//
-// `terraform query` runs the `list` blocks in a `.tfquery.hcl` file and shows
-// what each one finds. With `-generate-config-out` it also writes an `import`
-// block and a `resource` block for every object found. For a tenant adopting a
-// project built in the console, that's the whole estate as reviewable
-// configuration in one command, where the import guide used to ask for a
-// hand-written block per object.
-//
-// Each list resource finds objects with the same paged list calls the plural
-// data sources use, and names each one by its managed resource's identity, so
-// the import block it leads to is the identity form. Terraform before 1.14
-// never asks for one.
-//
-// The full object, which `include_resource` asks for and which
-// `-generate-config-out` always asks for, is the state an import of that
-// identity would land: the managed resource's own ImportState, then its own
-// Read. That costs a read per object on top of the list, and it's what keeps
-// the generated configuration honest. The import acceptance tests already
-// hold every resource's generated configuration to validating and planning
-// with no change, and this goes through exactly the code they test, rather
-// than a second mapping from a list row that could drift from Read.
-
 type listedObject struct {
-	// identity is the managed resource's identity, every attribute set.
 	identity map[string]string
-	// display is the name `terraform query` shows for it.
-	display string
+	display  string
 }
 
-// listSpec is everything that differs between one list resource and another.
 type listSpec struct {
-	// suffix is the managed resource's, since a list resource shares its name.
-	suffix string
-	// newResource makes the managed resource, for include_resource.
+	suffix      string
 	newResource func() resource.Resource
-	// description is the page's opening, after the generic part.
 	description string
-	// attributes are the filters a `config` block takes.
-	attributes map[string]listschema.Attribute
-	// find reads every object the filters match. Diagnostics with an error
-	// mean nothing is returned. A warning names something left out.
-	find func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject
-	// validate checks a configuration before anything is sent. Optional.
-	validate func(config listConfig, diags *diag.Diagnostics)
+	attributes  map[string]listschema.Attribute
+	find        func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject
+	validate    func(config listConfig, diags *diag.Diagnostics)
 }
 
-// listResources is every list resource, in the order Resources registers
-// their managed resources.
-func listResources() []func() list.ListResource {
-	specs := listSpecs()
-	out := make([]func() list.ListResource, 0, len(specs))
-	for _, spec := range specs {
-		out = append(out, func() list.ListResource { return &listResource{spec: spec} })
-	}
-	return out
-}
-
-// listResource is one list resource. Every one of them is this type with a
-// different spec, so the rules every list has to follow (the limit, the
-// order, what a vanished object does) have one implementation.
 type listResource struct {
 	spec listSpec
 	meta *Meta
@@ -113,8 +66,12 @@ func (l *listResource) ListResourceConfigSchema(_ context.Context, _ list.ListRe
 }
 
 func (l *listResource) ValidateListResourceConfig(_ context.Context, req list.ValidateConfigRequest, resp *list.ValidateConfigResponse) {
+	l.validate(listConfig{config: req.Config}, &resp.Diagnostics)
+}
+
+func (l *listResource) validate(config listConfig, diags *diag.Diagnostics) {
 	if l.spec.validate != nil {
-		l.spec.validate(listConfig{config: req.Config}, &resp.Diagnostics)
+		l.spec.validate(config, diags)
 	}
 }
 
@@ -125,13 +82,12 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 		return
 	}
 	config := listConfig{config: req.Config}
-	if l.spec.validate != nil {
-		l.spec.validate(config, &diags)
+	l.validate(config, &diags)
+	if diags.HasError() {
+		stream.Results = list.ListResultsStreamDiagnostics(diags)
+		return
 	}
-	var found []listedObject
-	if !diags.HasError() {
-		found = l.spec.find(ctx, l.meta, config, &diags)
-	}
+	found := l.spec.find(ctx, l.meta, config, &diags)
 	if diags.HasError() {
 		stream.Results = list.ListResultsStreamDiagnostics(diags)
 		return
@@ -139,36 +95,33 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 	sortListed(found)
 
 	stream.Results = func(push func(list.ListResult) bool) {
-		// A warning from the list, such as an object of a kind this build
-		// can't read, goes first and on its own: the framework passes a
-		// result with no identity through when it carries only diagnostics.
-		if len(diags) > 0 && !push(list.ListResult{Diagnostics: diags}) {
+		l.emitResults(ctx, req, found, diags, push)
+	}
+}
+
+func (l *listResource) emitResults(ctx context.Context, req list.ListRequest, found []listedObject, diags diag.Diagnostics, push func(list.ListResult) bool) {
+	if len(diags) > 0 && !push(list.ListResult{Diagnostics: diags}) {
+		return
+	}
+	sent := int64(0)
+	for i, obj := range found {
+		if req.Limit > 0 && sent == req.Limit {
+			push(list.ListResult{Diagnostics: limitReached(req.Limit, len(found)-i)})
 			return
 		}
-		// The limit counts results, not objects found: one dropped below
-		// doesn't take a place. Counting here rather than cutting the slice
-		// first is also what stops the reads at the limit.
-		sent := int64(0)
-		for i, obj := range found {
-			if req.Limit > 0 && sent == req.Limit {
-				push(list.ListResult{Diagnostics: limitReached(req.Limit, len(found)-i)})
-				return
-			}
-			result, outcome := l.result(ctx, req, obj)
-			if outcome == resultGone {
-				continue
-			}
-			if !push(result) || result.Diagnostics.HasError() {
-				return
-			}
-			if outcome == resultFound {
-				sent++
-			}
+		result, outcome := l.result(ctx, req, obj)
+		if outcome == resultGone {
+			continue
+		}
+		if !push(result) || result.Diagnostics.HasError() {
+			return
+		}
+		if outcome == resultFound {
+			sent++
 		}
 	}
 }
 
-// limitReached is the warning for a list cut short by its block's `limit`.
 func limitReached(limit int64, left int) diag.Diagnostics {
 	var diags diag.Diagnostics
 	diags.AddWarning(fmt.Sprintf("Stopped at the limit of %d", limit),
@@ -181,11 +134,7 @@ type resultOutcome int
 
 const (
 	resultFound resultOutcome = iota
-	// resultGone is an object deleted between the list and its read. An
-	// import of it would fail, so it's left out without a word.
 	resultGone
-	// resultUnread is an object whose read failed. The result carries only
-	// a warning naming it, and the rest of the list goes on.
 	resultUnread
 )
 
@@ -200,8 +149,6 @@ func (l *listResource) result(ctx context.Context, req list.ListRequest, obj lis
 	}
 	state, identity, diags := l.importAndRead(ctx, req, result.Identity)
 	if diags.HasError() {
-		// One object the credential can't read, or the platform fails on,
-		// shouldn't hide the rest of a project. It's named, with why.
 		var unread diag.Diagnostics
 		var why []string
 		for _, d := range diags.Errors() {
@@ -223,13 +170,7 @@ func (l *listResource) result(ctx context.Context, req list.ListRequest, obj lis
 	return result, resultFound
 }
 
-// importAndRead is what Terraform does for an `import` block naming this
-// identity: the resource's ImportState, then its Read on what that wrote.
-//
-// Private state is left nil on both. The framework hands an import an empty
-// store, no ImportState here writes to it, and every Read that touches it
-// checks for nil first. A result carries no private state anyway: Terraform's
-// own import and read after it build that.
+// List results pass nil private state to ImportState and Read.
 func (l *listResource) importAndRead(ctx context.Context, req list.ListRequest, identity *tfsdk.ResourceIdentity) (tfsdk.State, *tfsdk.ResourceIdentity, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	r := l.spec.newResource()
@@ -240,8 +181,6 @@ func (l *listResource) importAndRead(ctx context.Context, req list.ListRequest, 
 	}
 	importer, ok := r.(resource.ResourceWithImportState)
 	if !ok {
-		// Local: a list resource registered for a resource with no import.
-		// listSpecs is held to that by a test, so this is a broken build.
 		diags.AddError("This resource has no import",
 			fmt.Sprintf("%s can't be read for a list result. This is always a bug in the provider.", ResourceName(l.spec.suffix)))
 	}
@@ -252,10 +191,6 @@ func (l *listResource) importAndRead(ctx context.Context, req list.ListRequest, 
 	empty := tfsdk.State{Raw: tftypes.NewValue(req.ResourceSchema.Type().TerraformType(ctx), nil), Schema: req.ResourceSchema}
 	imported := resource.ImportStateResponse{State: empty, Identity: copyIdentity(identity)}
 	importer.ImportState(ctx, resource.ImportStateRequest{Identity: copyIdentity(identity)}, &imported)
-	// Only the errors. The one warning an import gives is to repeat a scope
-	// the provider block doesn't name in the resource block, and a result
-	// carries its scope in its identity and in the object, which is where
-	// the generated configuration writes it from.
 	diags.Append(imported.Diagnostics.Errors()...)
 	if diags.HasError() {
 		return tfsdk.State{}, nil, diags
@@ -280,10 +215,6 @@ func copyIdentity(identity *tfsdk.ResourceIdentity) *tfsdk.ResourceIdentity {
 	return &tfsdk.ResourceIdentity{Raw: identity.Raw.Copy(), Schema: identity.Schema}
 }
 
-// sortListed puts the results in a fixed order: by display name, then by
-// identity. The list operations promise no order, and `terraform query`
-// output and the generated configuration read better when a second run
-// matches the first.
 func sortListed(found []listedObject) {
 	key := func(o listedObject) string {
 		parts := make([]string, 0, len(o.identity))
@@ -300,11 +231,8 @@ func sortListed(found []listedObject) {
 	})
 }
 
-// displayName is how a result is shown: the object's display name with its id
-// beside it, or the id alone when there's no display name or it's the id.
 func displayName(display *string, id string) string {
-	// Both halves are platform text on their way to the terminal, and the
-	// result is one line, so newline and tab are escaped too.
+	// Escaping newline and tab keeps each terminal result on one line.
 	d, id := oneLine(strings.TrimSpace(deref(display))), oneLine(id)
 	if d == "" || d == id {
 		return id
@@ -312,10 +240,8 @@ func displayName(display *string, id string) string {
 	return fmt.Sprintf("%s (%s)", d, id)
 }
 
-// listConfig reads a list block's `config`.
 type listConfig struct{ config tfsdk.Config }
 
-// str is a string filter, null when it's absent or the block has no config.
 func (c listConfig) str(name string, diags *diag.Diagnostics) types.String {
 	var v types.String
 	if c.config.Raw.IsNull() {
@@ -325,7 +251,6 @@ func (c listConfig) str(name string, diags *diag.Diagnostics) types.String {
 	return v
 }
 
-// flag is a boolean filter, false when it's absent.
 func (c listConfig) flag(name string, diags *diag.Diagnostics) bool {
 	var v types.Bool
 	if c.config.Raw.IsNull() {
@@ -334,9 +259,6 @@ func (c listConfig) flag(name string, diags *diag.Diagnostics) bool {
 	diags.Append(c.config.GetAttribute(context.Background(), path.Root(name), &v)...)
 	return v.ValueBool()
 }
-
-// Filter attributes. A list block's `config` is written by hand, so each one
-// says what leaving it out means.
 
 func listRegionAttribute() listschema.StringAttribute {
 	return listschema.StringAttribute{
@@ -363,7 +285,6 @@ func listPlatformOwnedAttribute(what, marker string) listschema.BoolAttribute {
 	}
 }
 
-// scopedAttributes are the filters every project-scoped list takes.
 func scopedAttributes(extra map[string]listschema.Attribute) map[string]listschema.Attribute {
 	attrs := map[string]listschema.Attribute{
 		nameRegion:  listRegionAttribute(),
@@ -375,8 +296,6 @@ func scopedAttributes(extra map[string]listschema.Attribute) map[string]listsche
 	return attrs
 }
 
-// listScope resolves a list's region and project the way a data source
-// does: the block's own, then the provider's.
 func listScope(meta *Meta, config listConfig, diags *diag.Diagnostics) (clusterTarget, bool) {
 	region, project := config.str(nameRegion, diags), config.str(nameProject, diags)
 	if diags.HasError() {
@@ -385,8 +304,6 @@ func listScope(meta *Meta, config listConfig, diags *diag.Diagnostics) (clusterT
 	return resolveScope(meta, region, project, diags)
 }
 
-// scopedIdentity is the identity of an object named by region, project and id,
-// plus any parent ids.
 func scopedIdentity(target clusterTarget, key, id string, parents ...string) map[string]string {
 	out := map[string]string{nameRegion: target.region, nameProject: target.project, key: id}
 	for i := 0; i+1 < len(parents); i += 2 {

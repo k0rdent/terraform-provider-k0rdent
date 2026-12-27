@@ -3,11 +3,13 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -55,6 +57,10 @@ func scaleGroupWithin(t *testing.T, server *httptest.Server, timeout, window tim
 	t.Helper()
 	meta := testClusterMeta(t, server.URL, timeout)
 	meta.Wait.ProvisionalFailureWindow = window
+	return scaleGroupWithMeta(meta)
+}
+
+func scaleGroupWithMeta(meta *Meta) diag.Diagnostics {
 	r := &instanceGroupResource{meta: meta}
 	var body k0rdent.InstanceGroupScaleRequest
 	pools := derefOrNil(body.NodePools)
@@ -139,6 +145,28 @@ func TestInstanceGroupScaleStopsOnAnUnknownState(t *testing.T) {
 	}
 }
 
+// A conflict can't be judged when the read reports no state, so the refusal
+// is the answer and the scale isn't sent again.
+func TestInstanceGroupScaleReportsTheConflictWhenTheReadHasNoState(t *testing.T) {
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body := `{"id":"g1","clusterType":"/v1/regions/test/compute/cluster-types/t","nodePools":[]}`
+		if r.Method == http.MethodPost && posts.Add(1) == 1 {
+			w.WriteHeader(http.StatusConflict)
+			body = settlingBody
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	diags := scaleGroup(t, server, time.Minute)
+	if !diags.HasError() || posts.Load() != 1 || !strings.Contains(diagText(diags), "Request id: req-1") {
+		t.Errorf("posts=%d diags=%s", posts.Load(), diagText(diags))
+	}
+}
+
 // Waiting out the window has a limit, and when it is reached the diagnostic is
 // the platform's refusal, not only a timeout.
 func TestInstanceGroupScaleTimeoutReportsTheRefusal(t *testing.T) {
@@ -183,31 +211,51 @@ func TestInstanceGroupScaleGivesUpOnAPersistent503(t *testing.T) {
 // When the timeout runs out while a scale is on its way, the platform may have
 // admitted it, so the diagnostic must not say nothing was scaled.
 func TestInstanceGroupScaleCutOffMidRequestMayHaveLanded(t *testing.T) {
-	var posts atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodPost && posts.Add(1) > 1 {
-			time.Sleep(300 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		var posts atomic.Int32
+		meta := &Meta{
+			Client: testHandlerClient(t, scaleRequestHeldAtDeadline(t, &posts)),
+			Region: "test", Project: "test",
+			Wait: waitConfig{
+				Timeout: 100 * time.Millisecond, Interval: time.Microsecond,
+				ProvisionalFailureWindow: time.Minute,
+			},
 		}
-		if r.Method == http.MethodPost {
-			w.WriteHeader(http.StatusConflict)
-			if _, err := w.Write([]byte(settlingBody)); err != nil {
+		text := diagText(scaleGroupWithMeta(meta))
+		if got := posts.Load(); got != 2 {
+			t.Fatalf("scale sent %d requests, want the refusal then a retry held in flight", got)
+		}
+		if strings.Contains(text, "Nothing was scaled") || !strings.Contains(text, "-refresh-only") ||
+			!strings.Contains(text, "may have") {
+			t.Errorf("diagnostic:\n%s", text)
+		}
+	})
+}
+
+func scaleRequestHeldAtDeadline(t *testing.T, posts *atomic.Int32) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			if err := json.NewEncoder(w).Encode(map[string]any{
+				"id": "g1", "clusterType": "/v1/regions/test/compute/cluster-types/t", "state": "active",
+			}); err != nil {
 				t.Errorf("write: %v", err)
 			}
 			return
 		}
-		if err := json.NewEncoder(w).Encode(map[string]any{
-			"id": "g1", "clusterType": "/v1/regions/test/compute/cluster-types/t", "state": "active",
-		}); err != nil {
+		if posts.Add(1) > 1 {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Errorf("read scale request: %v", err)
+				return
+			}
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusConflict)
+		if _, err := w.Write([]byte(settlingBody)); err != nil {
 			t.Errorf("write: %v", err)
 		}
-	}))
-	defer server.Close()
-	text := diagText(scaleGroup(t, server, 100*time.Millisecond))
-	if strings.Contains(text, "Nothing was scaled") || !strings.Contains(text, "-refresh-only") ||
-		!strings.Contains(text, "may have") {
-		t.Errorf("diagnostic:\n%s", text)
-	}
+	})
 }
 
 // The service builds some quota refusals with no binding scope, and the advice
@@ -393,6 +441,18 @@ func TestInstanceGroupPlanDoesNotWarnWithoutADivergence(t *testing.T) {
 				t.Errorf("diags=%s", diagText(diags))
 			}
 		})
+	}
+}
+
+func TestInstanceGroupPlanDoesNotWarnWhenAnotherPoolShrinks(t *testing.T) {
+	group := &instanceGroupResource{}
+	plan := map[string]tftypes.Value{
+		"node_pool":     poolValue(t, group, map[string]int64{"workers": 8, "control-plane": 1}),
+		"allow_replace": tftypes.NewValue(tftypes.Bool, true),
+	}
+	diags := planGrowthFrom(t, "active", 3, 1, plan, map[string]int64{"control-plane": 2})
+	if len(diags) != 0 {
+		t.Errorf("a replacement plan reported a scale warning: %s", diagText(diags))
 	}
 }
 

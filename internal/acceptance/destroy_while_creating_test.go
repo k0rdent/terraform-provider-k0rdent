@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // The platform refuses a DELETE of a subnet, a security group, a VPC peering
@@ -112,7 +114,7 @@ resource %[9]q "slow" {
 	// Each object is read once it's there and not again, since every read is
 	// a step of the fake's settle.
 	seen := map[string]bool{}
-	for deadline := time.Now().Add(2 * time.Minute); len(seen) < len(slow); time.Sleep(100 * time.Millisecond) {
+	if !testwait.Within(t.Context(), 2*time.Minute, 100*time.Millisecond, func() bool {
 		for addr, path := range slow {
 			if seen[addr] {
 				continue
@@ -121,9 +123,9 @@ resource %[9]q "slow" {
 				seen[addr] = true
 			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("only %v were accepted, and stopping the apply said: %v\n%s", seen, apply.Process.Kill(), out.String())
-		}
+		return len(seen) == len(slow)
+	}) {
+		t.Fatalf("only %v were accepted, and stopping the apply said: %v\n%s", seen, apply.Process.Kill(), out.String())
 	}
 	if err := apply.Process.Signal(os.Interrupt); err != nil {
 		t.Fatalf("interrupt: %v", err)

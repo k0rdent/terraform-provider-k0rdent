@@ -9,10 +9,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// loggingTransport writes one TRACE line per request: method, path, status,
-// duration and the platform's correlation id. TRACE rather than DEBUG, which is
-// where a user looks at their own configuration. Headers, bodies and query strings
-// are never logged: the mint and kubeconfig bodies carry credentials.
+// Never log headers, bodies or query strings: the mint and kubeconfig bodies carry credentials.
 type loggingTransport struct{ base http.RoundTripper }
 
 func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -45,8 +42,6 @@ func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		nameStatus: resp.StatusCode,
 		"duration": elapsed.String(),
 	}
-	// On a failure the id also reaches the operator through the diagnostic; on a
-	// success this is the only place it goes.
 	if id := k0rdent.RequestIDFromHeader(resp.Header); id != "" {
 		fields["request_id"] = id
 	}
@@ -55,8 +50,6 @@ func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// withRequestID adds the platform's request id to fields. The error body's id wins
-// over the header's, since the contract says it mirrors the headers.
 func withRequestID(fields map[string]any, resp *http.Response, body []byte) map[string]any {
 	if resp == nil {
 		return fields

@@ -26,6 +26,8 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // Where the upgrade test applies: the suite's fake, a kind stack on this
@@ -341,14 +343,15 @@ func requirePrevious(previous string) string {
 func retry(t *testing.T, what string, try func() error) {
 	t.Helper()
 	var err error
-	for n := 1; n <= 3; n++ {
+	if !testwait.Retry(t.Context(), 3, 0, func(attempt int) (bool, time.Duration) {
 		if err = try(); err == nil {
-			return
+			return true, 0
 		}
-		t.Logf("%s, try %d of 3: %v", what, n, err)
-		time.Sleep(time.Duration(n*5) * time.Second)
+		t.Logf("%s, try %d of 3: %v", what, attempt, err)
+		return false, time.Duration(attempt*5) * time.Second
+	}) {
+		t.Fatalf("%s: %v", what, err)
 	}
-	t.Fatalf("%s: %v", what, err)
 }
 
 // mirrorRelease downloads the previous release once, into a filesystem mirror

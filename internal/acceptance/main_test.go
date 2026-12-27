@@ -74,7 +74,7 @@ func TestMain(m *testing.M) {
 		// Every resource.Test skips itself without it, so no control plane is
 		// needed. The checks that do not want one still run.
 		fmt.Println("acceptance: TF_ACC is not set, running only the checks that need no fake")
-		os.Exit(m.Run())
+		os.Exit(runWithCLIProvider(m))
 	}
 	if realAPIRequested() {
 		if err := configureRealAPI(); err != nil {
@@ -108,6 +108,11 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	os.Exit(code)
+}
+
+func runWithCLIProvider(m *testing.M) int {
+	defer acceptanceProviderBuild.cleanup()
+	return m.Run()
 }
 
 func run(m *testing.M) (int, error) {
@@ -175,7 +180,7 @@ func run(m *testing.M) (int, error) {
 	if tfErr != nil {
 		return 0, tfErr
 	}
-	code := m.Run()
+	code := runWithCLIProvider(m)
 
 	// Checked whether or not the suite passed: a leak is likeliest on an error
 	// path, where messages get formatted.

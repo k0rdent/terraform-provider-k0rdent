@@ -23,7 +23,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-// env is the process's environment with set added and unset taken out.
 func env(set map[string]string, unset ...string) []string {
 	var out []string
 	for _, kv := range os.Environ() {
@@ -43,7 +42,6 @@ func isLoopbackIP(h string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// terraformBin is TF_BIN, or terraform, or tofu, whichever is on PATH first.
 func terraformBin() (string, error) {
 	if b := os.Getenv("TF_BIN"); b != "" {
 		return b, nil
@@ -56,7 +54,6 @@ func terraformBin() (string, error) {
 	return "", errors.New("neither terraform nor tofu is on PATH. On macOS: brew install terraform")
 }
 
-// cliVersion is the first line of the CLI's version, or "" when it has none.
 func cliVersion(bin string) string {
 	out, err := exec.Command(bin, "version").Output() //nolint:gosec // the CLI under test
 	if err != nil {
@@ -66,8 +63,6 @@ func cliVersion(bin string) string {
 	return line
 }
 
-// readText is a file of the run's as text, or "" when it can't be read:
-// every caller reads a log or a list that may not have been written yet.
 func readText(path string) string {
 	b, err := os.ReadFile(path) //nolint:gosec // a file of the run's own
 	if err != nil {
@@ -76,8 +71,6 @@ func readText(path string) string {
 	return string(b)
 }
 
-// seconds reads the environment variable name as a number of seconds, or def
-// when it's unset.
 func seconds(name string, def int) (time.Duration, error) {
 	v := os.Getenv(name)
 	if v == "" {
@@ -90,8 +83,6 @@ func seconds(name string, def int) (time.Duration, error) {
 	return time.Duration(n) * time.Second, nil
 }
 
-// buildProvider builds the provider into dir/plugins and writes dir/terraform.rc
-// with a dev_overrides block that points Terraform at it.
 func buildProvider(ctx context.Context, o *output, repo, dir, version string) (string, error) {
 	platform, err := exec.Command("go", "env", "GOOS", "GOARCH").Output()
 	if err != nil {
@@ -114,7 +105,6 @@ func buildProvider(ctx context.Context, o *output, repo, dir, version string) (s
 		provider.RegistryNamespace+"/"+provider.ProviderTypeName, bin), 0o600)
 }
 
-// goBuild builds the tool at pkg, a path under repo, into dir.
 func goBuild(ctx context.Context, repo, dir, pkg string) (string, error) {
 	out := filepath.Join(dir, filepath.Base(pkg))
 	cmd := exec.CommandContext(ctx, "go", "build", "-o", out, "./"+pkg)
@@ -125,10 +115,6 @@ func goBuild(ctx context.Context, repo, dir, pkg string) (string, error) {
 	return out, nil
 }
 
-// privateDir makes dir a directory only this user can enter, and refuses a
-// symlink or another user's directory, which anyone can plant first under a
-// shared /tmp. The mode is read back, since a filesystem that ignores modes
-// lets chmod succeed and change nothing.
 func privateDir(dir string) error {
 	if st, err := os.Lstat(dir); err == nil && st.Mode()&os.ModeSymlink != 0 {
 		return fail("%s is a symlink. Refusing to use it as a private directory; remove it, or point at another path", dir)
@@ -152,11 +138,6 @@ func privateDir(dir string) error {
 	return nil
 }
 
-// tfRun runs Terraform for a run: each command's output in a log under dir,
-// and its exit status in dir/steps. With results set, it also says when a
-// command starts and ends, with a line every heartbeat while it runs, and
-// adds the step's result to results. pace is how long to wait before each
-// command that signs in: a credential gets ten token mints a minute.
 type tfRun struct {
 	o         *output
 	bin, dir  string
@@ -165,15 +146,10 @@ type tfRun struct {
 	results   string
 	heartbeat time.Duration
 	inventory *destroyInventory
-	// ownGroup runs Terraform in a process group of its own, so a
-	// terminal's ctrl-C reaches only this run, which sends Terraform one
-	// interrupt. Two make it exit at once, which can lose the state of
-	// what it's creating.
+	// Two interrupts make Terraform exit at once and can lose state, so ctrl-C reaches only the runner.
 	ownGroup bool
 }
 
-// errStopped is a step a signal stopped.
-// The Terraform flags the runs pass.
 const (
 	flagAutoApprove      = "-auto-approve"
 	flagDetailedExitcode = "-detailed-exitcode"
@@ -183,12 +159,10 @@ const (
 
 var errStopped = errors.New("stopped")
 
-// sayAt says a line about a step, stamped with the time of day.
 func (r *tfRun) sayAt(format string, args ...any) {
 	r.o.say("%s[%s]%s "+format, append([]any{r.o.dim, time.Now().Format("15:04:05"), r.o.rset}, args...)...)
 }
 
-// step runs Terraform with args in sub, as step name, and returns its error.
 func (r *tfRun) step(ctx context.Context, name, sub string, args ...string) error {
 	if err := sleep(ctx, r.pace); err != nil {
 		return errStopped
@@ -261,8 +235,6 @@ func (r *tfRun) step(ctx context.Context, name, sub string, args ...string) erro
 	return nil
 }
 
-// output runs Terraform in dir for what it prints, such as show -json. It
-// isn't a step.
 func (r *tfRun) output(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command(r.bin, args...) //nolint:gosec // the CLI under test
 	cmd.Dir, cmd.Env = dir, r.env
@@ -295,7 +267,6 @@ func appendLine(path, line string) {
 	_, _ = fmt.Fprintln(f, line)
 }
 
-// sleep waits d, or until ctx is done.
 func sleep(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
@@ -310,7 +281,6 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// took is a duration such as 1h52m, 12m or 40s.
 func took(d time.Duration) string {
 	s := int(d.Seconds())
 	switch {
@@ -327,8 +297,6 @@ var (
 	doneLine  = regexp.MustCompile(`^(\S+): (Creation|Destruction|Modifications|Read) complete`)
 )
 
-// stillDoing names what Terraform's "Still creating..." lines in log say
-// it's waiting on, or says it hasn't named anything yet.
 func stillDoing(log string) string {
 	f, err := os.Open(log) //nolint:gosec // under the run's own directory
 	if err != nil {
@@ -354,7 +322,6 @@ func stillDoing(log string) string {
 	return "still " + strings.Join(parts, ", ")
 }
 
-// firstErrors is the first n error lines of a Terraform log.
 func firstErrors(log string, n int) []string {
 	var out []string
 	for _, l := range strings.Split(readText(log), "\n") {
@@ -365,16 +332,11 @@ func firstErrors(log string, n int) []string {
 	return out
 }
 
-// client is the provider's own API client for endpoint, with cred.
 func client(endpoint string, cred k0rdent.Credential) (*k0rdent.ClientWithResponses, error) {
 	return k0rdent.New(endpoint, k0rdent.WithCredential(cred), k0rdent.WithTimeout(30*time.Second),
 		k0rdent.WithUserAgent(provider.ProviderTypeName+"-real-api-check"))
 }
 
-// get runs one call of the generated client and returns the body of its 2xx
-// answer. A 429, on the call or on the token mint before it, is waited out as
-// Retry-After asks, twice at most, so a busy credential and a refused one read
-// differently.
 func get(ctx context.Context, call func(context.Context) (*http.Response, error)) ([]byte, error) {
 	for try := 1; ; try++ {
 		resp, err := call(ctx)

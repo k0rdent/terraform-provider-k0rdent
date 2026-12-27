@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -46,10 +47,20 @@ func TestTheClusterAPIRefusesATokenOnceItExpires(t *testing.T) {
 	if code := get("not-a-real-token-unknown"); code != http.StatusUnauthorized {
 		t.Errorf("a token it never minted got %d", code)
 	}
-	time.Sleep(400 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
 	for _, tok := range []string{jwt, opaque} {
-		if code := get(tok); code != http.StatusUnauthorized {
-			t.Errorf("an expired token got %d", code)
+		for code := get(tok); code != http.StatusUnauthorized; code = get(tok) {
+			if code != http.StatusOK {
+				t.Fatalf("token returned %d while waiting for expiry", code)
+			}
+			select {
+			case <-tick.C:
+			case <-ctx.Done():
+				t.Fatalf("an expired token still returned %d", code)
+			}
 		}
 	}
 }

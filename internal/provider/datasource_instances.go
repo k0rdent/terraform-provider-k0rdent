@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"slices"
 	"sort"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -17,30 +18,10 @@ var (
 	_ datasource.DataSourceWithConfigure = (*instancesDataSource)(nil)
 )
 
-// instancePageSize is listInstances' own ceiling. Every instance on a page is
-// read from the infrastructure service in one batch, so the operation caps
-// `pageSize` at 200 and answers 422 above it rather than clamping.
 const instancePageSize = 200
 
 func newInstancesDataSource() datasource.DataSource { return &instancesDataSource{} }
 
-// instancesDataSource lists the hosts an instance group holds.
-//
-// # Why it exists
-//
-// A file store grant to an instance group can narrow the address it grants to
-// one interface, by `mac_address` on Ethernet or `guid` on InfiniBand. Those
-// are a machine's hardware identifiers, and the platform reports them on an
-// instance, in `networkConfiguration`. Without a read over instances the value
-// came from outside Terraform. This reads listInstances, which the contract
-// marks public, and carries each interface's identifiers under the names the
-// file store grant takes.
-//
-// # What it deliberately does not carry
-//
-// The host's hardware inventory. No argument anywhere in the provider takes a
-// value from it, and its GPU and hardware fields are catalog values, which the
-// hardcoded values check would require to be listed on the hardcoded values guide.
 type instancesDataSource struct{ meta *Meta }
 
 type instancesModel struct {
@@ -53,8 +34,6 @@ type instancesModel struct {
 	IDs           types.List           `tfsdk:"ids"`
 }
 
-// instanceEntryModel is one instance, in the list and, embedded, in the
-// singular data source.
 type instanceEntryModel struct {
 	ID                types.String             `tfsdk:"id"`
 	UID               types.String             `tfsdk:"uid"`
@@ -78,8 +57,6 @@ type instanceInterfaceModel struct {
 	IPAddresses []types.String `tfsdk:"ip_addresses"`
 }
 
-// instanceAttributes is every computed attribute of one instance. id is left
-// to the caller, because the list computes it and the singular takes it.
 func instanceAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"uid": schema.StringAttribute{
@@ -136,8 +113,6 @@ func instanceAttributes() map[string]schema.Attribute {
 			Computed:            true,
 			MarkdownDescription: "Platform-defined reference to this instance.",
 		},
-		// A List in the platform's order: an interface has no id of its own to
-		// sort by, and the order is the host's.
 		"network_interfaces": schema.ListNestedAttribute{
 			Computed: true,
 			MarkdownDescription: "The host's runtime network interfaces, as the infrastructure " +
@@ -173,7 +148,6 @@ func instanceAttributes() map[string]schema.Attribute {
 	}
 }
 
-// instanceEntryOf turns one instance into its state.
 func instanceEntryOf(in k0rdent.Instance) instanceEntryModel {
 	e := instanceEntryModel{
 		ID:                stringOrNull(in.Id),
@@ -257,7 +231,6 @@ func (d *instancesDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 					"`instances[0]`.",
 				NestedObject: schema.NestedAttributeObject{Attributes: entry},
 			},
-			// Same positions as `instances`.
 			"ids": schema.ListAttribute{
 				Computed:            true,
 				ElementType:         types.StringType,
@@ -283,40 +256,22 @@ func (d *instancesDataSource) Read(ctx context.Context, req datasource.ReadReque
 		return
 	}
 
-	var params k0rdent.ListInstancesParams
-	if !data.InstanceGroup.IsNull() && !data.InstanceGroup.IsUnknown() {
-		v := data.InstanceGroup.ValueString()
-		params.InstanceGroupId = &v
+	params := k0rdent.ListInstancesParams{
+		InstanceGroupId: optionalString(data.InstanceGroup),
+		NodePool:        optionalString(data.NodePool),
 	}
-	if !data.NodePool.IsNull() && !data.NodePool.IsUnknown() {
-		v := data.NodePool.ValueString()
-		params.NodePool = &v
-	}
-	filter, diags := readObjectFilter(ctx, types.MapNull(types.StringType), types.StringNull(), data.State)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	// `deleted` needs no `showDeleted` beside it: the contract turns that on
-	// for `inStates=deleted`, since only a deleted instance is in that state.
-	if filter.state != "" {
-		params.InStates = &[]k0rdent.ListInstancesParamsInStates{k0rdent.ListInstancesParamsInStates(filter.state)}
+	state := data.State.ValueString()
+	if state != "" {
+		params.InStates = &[]k0rdent.ListInstancesParamsInStates{k0rdent.ListInstancesParamsInStates(state)}
 	}
 
-	// This reads the deprecated cursor, though the operation also documents
-	// `offset` and `limit`. A cursor page can run short while a token is still
-	// set, which listByTokenAt follows: only the token says the list is over.
 	instances, ok := listByTokenAt(&resp.Diagnostics, cappedPager(instancePageSize), "instances",
 		func(token *string, size *int) (page[k0rdent.Instance], error) {
 			params.PageToken, params.PageSize = token, size
 			got, err := d.meta.Client.ListInstancesWithResponse(ctx, target.region, target.project, &params)
-			if err != nil {
-				return page[k0rdent.Instance]{}, err
-			}
-			if got.JSON200 == nil {
-				return page[k0rdent.Instance]{}, unreadPage(got.HTTPResponse, got.Body)
-			}
-			return page[k0rdent.Instance]{items: got.JSON200.Instances, next: got.JSON200.NextPageToken}, nil
+			return listPageFromResponse(got, err, func(payload *k0rdent.InstancePage) page[k0rdent.Instance] {
+				return page[k0rdent.Instance]{items: payload.Instances, next: payload.NextPageToken}
+			})
 		})
 	if !ok {
 		return
@@ -324,27 +279,21 @@ func (d *instancesDataSource) Read(ctx context.Context, req datasource.ReadReque
 
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
-	data.Instances = make([]instanceEntryModel, 0, len(instances))
-	for _, in := range instances {
-		if !filter.keeps(filterSubject{state: stateString(in.State)}) {
-			continue
-		}
-		data.Instances = append(data.Instances, instanceEntryOf(in))
+	if state != "" {
+		instances = slices.DeleteFunc(instances, func(in k0rdent.Instance) bool {
+			return stateString(in.State) != state
+		})
+	}
+	data.Instances = make([]instanceEntryModel, len(instances))
+	for i, in := range instances {
+		data.Instances[i] = instanceEntryOf(in)
 	}
 
-	// The operation orders by `uid`, and the schema promises `id` order, so a
-	// dependent resource reading `instances[i]` sees the order it was told.
 	sort.SliceStable(data.Instances, func(i, j int) bool {
 		return data.Instances[i].ID.ValueString() < data.Instances[j].ID.ValueString()
 	})
 
-	ids := make([]string, 0, len(data.Instances))
-	for _, in := range data.Instances {
-		if !in.ID.IsNull() {
-			ids = append(ids, in.ID.ValueString())
-		}
-	}
-	list, diags := types.ListValueFrom(ctx, types.StringType, ids)
+	list, diags := listedIDs(ctx, data.Instances, func(in instanceEntryModel) types.String { return in.ID })
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return

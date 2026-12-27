@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
@@ -200,8 +201,9 @@ resource %q "test" {
 			},
 			{
 				// A new store, so a smaller capacity is not a shrink.
-				Config: permitReplace(config("high-speed", 256), fileStoreType),
-				Check:  resource.TestCheckResourceAttr(fileStoreAddr, "share_type", "high-speed"),
+				Config:           permitReplace(config("high-speed", 256), fileStoreType),
+				ConfigPlanChecks: expect(fileStoreAddr, plancheck.ResourceActionReplace),
+				Check:            resource.TestCheckResourceAttr(fileStoreAddr, "share_type", "high-speed"),
 			},
 		},
 	})

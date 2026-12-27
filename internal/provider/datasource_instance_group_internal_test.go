@@ -46,8 +46,6 @@ func TestInstanceGroupDataLeavesWhatIsAbsentNull(t *testing.T) {
 	}
 }
 
-// The data source reads what the platform echoes: the users and, inside each,
-// the keys in the order they were sent. A group with none reads null.
 func TestInstanceGroupDataReadsTheSSHAccess(t *testing.T) {
 	data := filledInstanceGroup(t, `{"id":"g","clusterType":"/ct","securityGroups":[],
 		"sshAccess":[{"username":"adam","sshPublicKeys":["abe"],"displayName":"Adam"},

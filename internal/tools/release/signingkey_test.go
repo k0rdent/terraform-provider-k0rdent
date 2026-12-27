@@ -84,14 +84,20 @@ func TestSigningKeyCheck(t *testing.T) {
 	}
 	addSubkey := func(home, algo, usage, expiry string) {
 		t.Helper()
-		gpg(home, "", "--quick-add-key", fprOf(home), algo, usage, expiry)
+		var newest int64
+		for _, key := range listing(home) {
+			newest = max(newest, key.created)
+		}
+		timestamp := strconv.FormatInt(newest+1, 10) + "!"
+		gpg(home, "", "--faked-system-time", timestamp, "--quick-add-key", fprOf(home), algo, usage, expiry)
 	}
-	// makeKey is a parent that only certifies, 10 years, and a signing
-	// subkey, 2 years, the shape the release key has.
+	// makeKey creates a certifying parent and a signing subkey, like the release key.
+	// Start in the past so later subkeys can have distinct timestamps.
 	makeKey := func(name, algo, parentExpiry, subkeyExpiry string) string {
 		t.Helper()
 		home := newHome(name)
-		gpg(home, "", "--quick-generate-key", fmt.Sprintf("throwaway %s <%s@example.invalid>", name, name), algo, "cert", parentExpiry)
+		timestamp := strconv.FormatInt(time.Now().Add(-time.Hour).Unix(), 10) + "!"
+		gpg(home, "", "--faked-system-time", timestamp, "--quick-generate-key", fmt.Sprintf("throwaway %s <%s@example.invalid>", name, name), algo, "cert", parentExpiry)
 		addSubkey(home, "rsa2048", "sign", subkeyExpiry)
 		return home
 	}
@@ -196,7 +202,6 @@ func TestSigningKeyCheck(t *testing.T) {
 	// A rotation that reached only one side. The new subkey is made a second
 	// later, so it's the newest.
 	oldSecret := secretSubkeys(good)
-	time.Sleep(time.Second)
 	addSubkey(good, "rsa2048", "sign", "2y")
 	rotated := public(good, "rotated.asc")
 	refused(secret(rotated, oldSecret, goodFpr), "an old subkey in GitHub", "GitHub has an old subkey")
@@ -207,10 +212,8 @@ func TestSigningKeyCheck(t *testing.T) {
 	// revoked. A newer subkey made for encryption, or a newer signing subkey
 	// that was revoked, doesn't count.
 	otherSign := subkeys(other)[0].fpr
-	time.Sleep(time.Second)
 	addSubkey(other, "rsa2048", "encr", "2y")
 	passes(check(plain, "public", public(other, "other-encr.asc")), "a key with an encryption subkey", "signing subkey "+otherSign)
-	time.Sleep(time.Second)
 	addSubkey(other, "rsa2048", "sign", "2y")
 	gpg(other, "key 3\nrevkey\ny\n0\n\ny\nsave\n", "--command-fd", "0", "--status-fd", "2", "--edit-key", fprOf(other))
 	revokedPub := public(other, "other-revoked.asc")
@@ -222,7 +225,6 @@ func TestSigningKeyCheck(t *testing.T) {
 	// An ECC signing subkey under an RSA parent. The registry verifies with
 	// the subkey that signed, so it's refused both ways, and the secret check
 	// says GitHub signs with it.
-	time.Sleep(time.Second)
 	addSubkey(good, "ed25519", "sign", "2y")
 	eccSub := public(good, "ecc-sub.asc")
 	refused(check(plain, "public", eccSub), "an ECC signing subkey", "The signing subkey")

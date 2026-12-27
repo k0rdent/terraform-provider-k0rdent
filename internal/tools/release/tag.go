@@ -16,22 +16,21 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
-// Strict SemVer with an optional prerelease and no build metadata.
 var semver = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)` +
 	`(-(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$`)
 
-// branchRule is one rule of a branch's ruleset, as GitHub's API returns it.
 type branchRule struct {
 	Type       string `json:"type"`
 	Parameters struct {
-		Approvals *int `json:"required_approving_review_count"`
-		Checks    []struct {
-			Context string `json:"context"`
-		} `json:"required_status_checks"`
+		Approvals *int                `json:"required_approving_review_count"`
+		Checks    []branchStatusCheck `json:"required_status_checks"`
 	} `json:"parameters"`
 }
 
-// pullRequest is a pull request a commit belongs to.
+type branchStatusCheck = struct {
+	Context string `json:"context"`
+}
+
 type pullRequest struct {
 	Number   int     `json:"number"`
 	MergedAt *string `json:"merged_at"`
@@ -47,9 +46,6 @@ type pullRequest struct {
 	} `json:"head"`
 }
 
-// tagValidation is release-dispatch.yml's validate step: it reads RELEASE_TAG,
-// ALLOW_MAJOR, GITHUB_REF, GITHUB_REPOSITORY and GITHUB_OUTPUT from env, runs
-// git in dir, the checkout of main, and asks GitHub through gh.
 type tagValidation struct {
 	env env
 	gh  gh
@@ -57,7 +53,6 @@ type tagValidation struct {
 	out *cliout.Writer
 }
 
-// refuse prints a workflow error and returns the step's failing exit code.
 func (v tagValidation) refuse(title, format string, args ...any) int {
 	v.out.Printf("::error title=%s::%s\n", title, fmt.Sprintf(format, args...))
 	return 1
@@ -71,12 +66,6 @@ func (v tagValidation) git(args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// onOwnHistory is whether commit is on ref's own history, its first parents.
-// main takes squash merges, and a release branch takes squash merges and
-// backports pushed by fast-forward, so today that's every commit either
-// holds. A merge commit, which older history has, makes every commit of the
-// merged branch reachable, including one a later commit on that branch undid
-// before review saw the result, and only its first parents count.
 func (v tagValidation) onOwnHistory(commit, ref string) bool {
 	history, err := v.git("rev-list", "--first-parent", ref)
 	return err == nil && slices.Contains(strings.Split(history, "\n"), commit)
@@ -97,8 +86,6 @@ func (v tagValidation) api(repo, path string, paginate bool, into any) error {
 	return decodePages(out, into)
 }
 
-// decodePages decodes one JSON array, or several back to back, into the
-// slice into points at.
 func decodePages(out []byte, into any) error {
 	dec := json.NewDecoder(bytes.NewReader(out))
 	var all []json.RawMessage
@@ -120,7 +107,6 @@ func decodePages(out []byte, into any) error {
 	return json.Unmarshal(raw, into)
 }
 
-// mainRef is main as fetched from GitHub.
 const mainRef = "origin/main"
 
 func validateTag(v tagValidation) int {
@@ -138,21 +124,12 @@ func validateTag(v tagValidation) int {
 	}
 	repo := v.env["GITHUB_REPOSITORY"]
 
-	// A tag is built from main's own history, or from its own minor's release
-	// branch: v0.1.0-rc.2 and v0.1.1 from release-v0.1.x. Release branches
-	// never merge back into main, so a tag that is reachable from main but
-	// not on its own history takes the release-branch path below and has to
-	// pass it.
 	if !v.onOwnHistory(tagCommit, mainRef) {
 		if code := v.validateReleaseBranch(repo, tag, tagCommit, fmt.Sprintf("release-v%s.%s.x", m[1], m[2])); code != 0 {
 			return code
 		}
 	}
 
-	// A major version is a decision, not a step. A major counts as released
-	// only once this workflow has published it: not a draft, and made by
-	// this workflow's token rather than by hand. A tag alone doesn't count,
-	// since a mistaken one can never be deleted.
 	var releases []struct {
 		Tag    string `json:"tag_name"`
 		Draft  bool   `json:"draft"`
@@ -190,17 +167,6 @@ func validateTag(v tagValidation) int {
 	return 0
 }
 
-// reviewed requires commit to have landed on branch through a pull request
-// into it, approved by someone other than its author at the head that
-// merged. The commit is either the pull request's merge, which a squash
-// merge makes, or one of its commits when its head was pushed to the branch
-// by fast-forward, which is how a backport of several cherry-picks lands.
-// The approval has to be of that head: GitHub keeps an approval through later
-// pushes unless stale reviews are dismissed, so an approval of an earlier head
-// proves nothing about what merged. The rule may have been added, or
-// validateReleaseBranch checks a tag that isn't on main's own history is on
-// its own minor's release branch, which GitHub protects like main and whose
-// every commit landed through an approved pull request.
 func (v tagValidation) validateReleaseBranch(repo, tag, tagCommit, branch string) int {
 	remote := "origin/" + branch
 	if _, rerr := v.git("rev-parse", "--verify", "--quiet", "refs/remotes/"+remote); rerr != nil || !v.onOwnHistory(tagCommit, remote) {
@@ -209,8 +175,6 @@ func (v tagValidation) validateReleaseBranch(repo, tag, tagCommit, branch string
 			tag, tagCommit, branch)
 	}
 
-	// The branch's rules, as GitHub enforces them now. Every one main
-	// has, plus no deletion. A failed or empty answer stops here.
 	var rules []branchRule
 	if err := v.api(repo, "rules/branches/"+branch, false, &rules); err != nil {
 		v.out.Println(err)
@@ -220,12 +184,6 @@ func (v tagValidation) validateReleaseBranch(repo, tag, tagCommit, branch string
 		return v.refuse("Release branch is not protected", "%s %s", branch, gap)
 	}
 
-	// Rules say what GitHub refuses from now on, not how the branch got
-	// its commits. A pull_request rule doesn't stop the push that creates
-	// a branch, so a branch could start with commits nobody reviewed. The
-	// branch has to start from main's own history, and every commit on its
-	// own history since then has to have landed through an approved pull
-	// request into it.
 	branchPoint, err := v.git("merge-base", mainRef, remote)
 	if err != nil || !v.onOwnHistory(branchPoint, mainRef) {
 		return v.refuse("Release branch doesn't start from main", "%s leaves main at %s, which is not a commit of main's own history.", branch, branchPoint)
@@ -243,37 +201,25 @@ func (v tagValidation) validateReleaseBranch(repo, tag, tagCommit, branch string
 	return 0
 }
 
-// protectionGap says what a release branch's rules lack, finishing a sentence
-// that starts with the branch's name, or is "" when nothing.
 func protectionGap(rules []branchRule) string {
-	for _, want := range []string{"pull_request", "required_signatures", "required_status_checks", "non_fast_forward", "deletion"} {
-		if !slices.ContainsFunc(rules, func(r branchRule) bool {
-			return r.Type == want
-		}) {
-			return "has no " + want + " rule. Protect it like main before releasing from it."
+	for _, kind := range []string{"pull_request", "required_signatures", "required_status_checks", "non_fast_forward", "deletion"} {
+		if !slices.ContainsFunc(rules, func(r branchRule) bool { return r.Type == kind }) {
+			return "has no " + kind + " rule. Protect it like main before releasing from it."
 		}
 	}
-	approvals, ci := 0, false
-	for _, r := range rules {
-		if r.Type == "pull_request" && r.Parameters.Approvals != nil {
-			approvals = max(approvals, *r.Parameters.Approvals)
-		}
-		if r.Type == "required_status_checks" {
-			for _, c := range r.Parameters.Checks {
-				ci = ci || c.Context == "CI"
-			}
-		}
-	}
-	if approvals < 1 {
+	if !slices.ContainsFunc(rules, func(r branchRule) bool {
+		return r.Type == "pull_request" && r.Parameters.Approvals != nil && *r.Parameters.Approvals > 0
+	}) {
 		return "lets a pull request merge without an approval."
 	}
-	if !ci {
+	if !slices.ContainsFunc(rules, func(r branchRule) bool {
+		return r.Type == "required_status_checks" && slices.ContainsFunc(r.Parameters.Checks, func(check branchStatusCheck) bool { return check.Context == "CI" })
+	}) {
 		return "doesn't require the CI check."
 	}
 	return ""
 }
 
-// loosened, after the pull request merged, so this asks anyway.
 func (v tagValidation) reviewed(repo, branch, commit string) int {
 	var pulls []pullRequest
 	if err := v.api(repo, "commits/"+commit+"/pulls", false, &pulls); err != nil {
@@ -308,8 +254,6 @@ func (v tagValidation) reviewed(repo, branch, commit string) int {
 		v.out.Println(err)
 		return 1
 	}
-	// Each reviewer's last word on the merged head counts, so an approval
-	// they followed with changes requested doesn't.
 	last := map[string]string{}
 	for _, r := range reviews {
 		if r.User.Login != pull.User.Login && r.CommitID == pull.Head.SHA && (r.State == "APPROVED" || r.State == "CHANGES_REQUESTED") {
@@ -325,10 +269,6 @@ func (v tagValidation) reviewed(repo, branch, commit string) int {
 		"%s on %s merged pull request #%d, whose merged head %s nobody but its author approved.", commit, branch, pull.Number, pull.Head.SHA)
 }
 
-// fastForwarded is the index in pulls of a pull request merged into branch
-// whose head is on the branch's own history and holds commit, one of the
-// pull request's own commits: its head landed by fast-forward. It's -1 when
-// there is none.
 func (v tagValidation) fastForwarded(repo, branch, commit string, pulls []pullRequest) (int, error) {
 	for i, p := range pulls {
 		if p.MergedAt == nil || p.Base.Ref != branch || p.Head.SHA == "" || !v.onOwnHistory(p.Head.SHA, "origin/"+branch) {
@@ -352,19 +292,6 @@ func (v tagValidation) fastForwarded(repo, branch, commit string, pulls []pullRe
 	return -1, nil
 }
 
-// majorGate refuses a tag whose major version is higher than any published
-// release, until somebody decides to make it.
-//
-// A new major is a compatibility claim to every user, and v1 is also the
-// point at which the repository has to be public for the registry to serve
-// it. Those are decisions, not steps. A release within an already released
-// major is routine and passes. The release dispatch's allow_major input
-// clears it.
-//
-// Only a release the release workflow published counts: a tag proves
-// nothing, since pushing one starts nothing and the tag ruleset keeps a
-// mistaken one forever. Counted, a v1.0.0-rc.1 pushed by mistake would wave
-// every later v1 through, with nobody deciding anything.
 func majorGate(tag string, published []string, allow bool, stdout, stderr *cliout.Writer) bool {
 	m := semver.FindStringSubmatch(tag)
 	if m == nil {
@@ -392,8 +319,6 @@ func majorGate(tag string, published []string, allow bool, stdout, stderr *cliou
 		return true
 	}
 	stderr.Printf("::error title=Major version release is gated::%s raises the major version from %d to %d. It needs a decision, not a tag.\n", tag, latest, major)
-	// Printed rather than linked, because the person holding the tag is the
-	// person who needs the list.
 	if latest == 0 {
 		stderr.Print(`
 Still open, and each one is harder to undo after the publish than before it:

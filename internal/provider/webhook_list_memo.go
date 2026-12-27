@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -10,21 +11,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// webhookListFresh is how long one read of the subscription list answers for
-// every subscription looked up after it.
-//
-// The contract has no read of one subscription, so finding one is the whole
-// list filtered by id. Done per subscription, a configuration of n of them
-// makes n lists of n rows on every plan, and that's quadratic in the very
-// dimension that matters for scale. One provider process serves one plan or
-// one apply, so a list shared across that process's lookups makes a refresh
-// read it at most once every webhookListFresh.
-//
-// Shared, it's at most this old. A lookup answered from it is the same as a
-// lookup made that much earlier, and a refresh's reads are spread over its
-// whole walk anyway, so nothing a plan decides moves. The bound is there for
-// the long-running walk, so a list read at its start doesn't answer for its
-// end.
 const webhookListFresh = 10 * time.Second
 
 func (m *webhookListMemo) clock() time.Time {
@@ -34,9 +20,6 @@ func (m *webhookListMemo) clock() time.Time {
 	return time.Now()
 }
 
-// list answers the subscription list, from the one this process read last
-// when that's fresh enough and no write has happened since, or from the
-// request already in flight.
 func (m *webhookListMemo) list(ctx context.Context, meta *Meta) ([]k0rdent.WebhookSubscription, diag.Diagnostics) {
 	m.mu.Lock()
 	if m.held && m.clock().Sub(m.at) < webhookListFresh {
@@ -74,10 +57,7 @@ func (m *webhookListMemo) list(ctx context.Context, meta *Meta) ([]k0rdent.Webho
 	return slices.Clone(f.rows), f.diags
 }
 
-// forget drops the remembered list and detaches the request in flight. Every
-// create, rotation and delete calls it once the platform has answered,
-// whatever the answer was, since a write that failed on the way back may
-// still have landed.
+// Invalidate even after a failed response because the write may have taken effect.
 func (m *webhookListMemo) forget() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -85,6 +65,25 @@ func (m *webhookListMemo) forget() {
 	m.writes++
 }
 
-// webhookListOf is the subscription list this run read last, shared by every
-// lookup of one subscription.
 func webhookListOf(m *Meta) *webhookListMemo { return &m.caches.webhookList }
+
+// An omitted list could make refresh drop every subscription.
+func listWebhookSubscriptions(ctx context.Context, meta *Meta) ([]k0rdent.WebhookSubscription, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	got, err := meta.Client.ListWebhookSubscriptionsWithResponse(ctx)
+	if err != nil {
+		addAPIError(&diags, "list the webhook subscriptions", nil, nil, err)
+		return nil, diags
+	}
+	if got.JSON200 == nil {
+		addAPIError(&diags, "list the webhook subscriptions", got.HTTPResponse, got.Body, nil)
+		return nil, diags
+	}
+	if got.JSON200.Subscriptions == nil {
+		diags.AddError("Could not list the webhook subscriptions",
+			fmt.Sprintf("listWebhookSubscriptions answered %d without `subscriptions`.", got.StatusCode()))
+		return nil, diags
+	}
+	rows := slices.DeleteFunc(got.JSON200.Subscriptions, func(s k0rdent.WebhookSubscription) bool { return s.Id == nil })
+	return rows, diags
+}

@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // One Ctrl-C while several creates wait, through the real CLI. Every create
@@ -58,20 +61,18 @@ resource %q "test" {
 	if err := apply.Start(); err != nil {
 		t.Fatal(err)
 	}
-	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(100 * time.Millisecond) {
-		accepted := 0
+	accepted := 0
+	if !testwait.Within(t.Context(), 2*time.Minute, 100*time.Millisecond, func() bool {
+		accepted = 0
 		for _, name := range names {
 			if status, _, err := readFake(clusterAPIPath(name)); err == nil && status == http.StatusOK {
 				accepted++
 			}
 		}
-		if accepted == n {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%d of %d creates were accepted, and stopping the apply said: %v",
-				accepted, n, apply.Process.Kill())
-		}
+		return accepted == n
+	}) {
+		t.Fatalf("%d of %d creates were accepted, and stopping the apply said: %v",
+			accepted, n, apply.Process.Kill())
 	}
 	if err := apply.Process.Signal(os.Interrupt); err != nil {
 		t.Fatalf("interrupt: %v", err)
@@ -160,7 +161,7 @@ func TestAccAKilledCreateIsTakenBackByTheImportItsErrorGives(t *testing.T) {
 	c.write(slowObject(clusterType, name, createsSlowly, `create = "10m"`))
 	t.Cleanup(func() { removeFromFake(t, name) })
 
-	killAfterAcceptedCreate(t, c, name, os.Kill, 0)
+	killAfterAcceptedCreate(t, c, name, os.Kill)
 	checkFakeStateNow(t, name, "creating")
 
 	out, ok := c.run("destroy", "-auto-approve")
@@ -277,27 +278,28 @@ func cancelAndRemoveClusterFromFake(t *testing.T, path string) {
 			t.Logf("cleanup of %s: %v", path, err)
 		}
 	}
-	for range 200 {
+	if !testwait.Retry(context.WithoutCancel(t.Context()), 200, 0, func(_ int) (bool, time.Duration) {
 		status, body, err := callFake(http.MethodDelete, path)
 		if status == http.StatusNotFound {
-			return
+			return true, 0
 		}
 		if status >= 200 && status < 300 {
 			awaitFakeGone(t, path)
-			return
+			return true, 0
 		}
 		if err != nil || status != http.StatusConflict {
 			t.Logf("cleanup of %s: %d %s %v", path, status, body, err)
-			return
+			return true, 0
 		}
 		// The fake advances cancellation on reads. DELETE alone can't settle it.
 		if _, _, err := readFake(path); err != nil {
 			t.Errorf("reading %s during cleanup: %v", path, err)
-			return
+			return true, 0
 		}
-		time.Sleep(20 * time.Millisecond)
+		return false, 20 * time.Millisecond
+	}) {
+		t.Errorf("timed out deleting %s", path)
 	}
-	t.Errorf("timed out deleting %s", path)
 }
 
 // removeFromFake deletes a cluster a test left on the fake, if it's there.
@@ -306,9 +308,13 @@ func removeFromFake(t *testing.T, name string) {
 	status, body, err := callFake(http.MethodDelete, clusterAPIPath(name))
 	// A real cluster refuses a delete with a 409 while it's still being
 	// created, and nothing else would remove it.
-	for deadline := time.Now().Add(3 * time.Minute); realAPI && err == nil && status == http.StatusConflict && time.Now().Before(deadline); {
-		time.Sleep(5 * time.Second)
-		status, body, err = callFake(http.MethodDelete, clusterAPIPath(name))
+	if realAPI && err == nil && status == http.StatusConflict {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 3*time.Minute)
+		defer cancel()
+		testwait.Retry(ctx, 36, 5*time.Second, func(_ int) (bool, time.Duration) {
+			status, body, err = callFake(http.MethodDelete, clusterAPIPath(name))
+			return err != nil || status != http.StatusConflict, 5 * time.Second
+		})
 	}
 	if err != nil || (status >= 300 && status != http.StatusNotFound && status != http.StatusConflict) {
 		t.Logf("cleanup of %s: %d %s %v", name, status, body, err)

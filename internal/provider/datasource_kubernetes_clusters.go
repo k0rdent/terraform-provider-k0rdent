@@ -17,8 +17,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*clusterCandidatesDataSource)(nil)
 )
 
-// Finds an existing cluster without treating absence as an error. Provenance stays
-// on the managed resource, where the durable token can be write-only.
 type clusterCandidatesDataSource struct{ meta *Meta }
 
 type clusterCandidatesDataSourceModel struct {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 )
@@ -127,5 +128,63 @@ func TestARefusalTheKindExplainsIsReportedOnce(t *testing.T) {
 	}
 	if got := summaries(diags.Errors()); len(got) != 1 || got[0] != "The kind's own refusal" {
 		t.Errorf("errors = %v, want only the kind's own refusal", got)
+	}
+}
+
+const idTaken = `{"error":{"code":409,"message":"cluster already exists in project"}}`
+
+// A 409 on an object this create can show it made is adopted at once. busy
+// waits out a refusal that made nothing, and this create landed, so what it
+// depends on isn't read before the adoption.
+func TestA409OnThisCreatesOwnObjectIsAdoptedWithoutWaiting(t *testing.T) {
+	c, sends, _ := submissionCreate(
+		submissionAnswer(http.StatusConflict, conflictV14("CONFLICT_DUPLICATE")),
+		createLookup{found: true, token: "t", uid: "u1"})
+	waited := 0
+	c.busy = newBusyRetry("createSecurityGroup", waitConfig{Interval: time.Millisecond}, dependency{
+		name: `the security group "g1"`, busy: []string{"deleting"},
+		state: func(context.Context) (string, bool, error) {
+			waited++
+			return "active", true, nil
+		},
+	})
+	outcome, made, diags := c.run(context.Background())
+	if outcome != createDone || made.uid != "u1" || diags.HasError() {
+		t.Fatalf("outcome %v, made %+v, diags %v, want this create's own object adopted", outcome, made, summaries(diags))
+	}
+	if *sends != 1 || waited != 0 {
+		t.Errorf("sends %d, reads of what the create depends on %d, want one send and no read", *sends, waited)
+	}
+}
+
+// A kind that carries a create token is shown to be this create's by the
+// token alone. A generated id doesn't stand in for it, so an object found
+// under that id without the token is refused, and the refusal says what it
+// lacks.
+func TestAGeneratedIDDoesNotStandInForTheCreateToken(t *testing.T) {
+	c, _, _ := submissionCreate(submissionAnswer(http.StatusConflict, idTaken), createLookup{found: true, uid: "u1"})
+	outcome, made, diags := c.run(context.Background())
+	if outcome != createFailed || made.id != "" {
+		t.Fatalf("outcome %v, made %+v, want a refusal with nothing made", outcome, made)
+	}
+	const why = "since it carries no create token from this apply, so it is not taken over."
+	if errs := diags.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Detail(), why) {
+		t.Errorf("errors = %v, want one that says %q", errs, why)
+	}
+}
+
+// A kind with no tags is shown to be this create's by its generated id, and
+// the warning on adopting it says so.
+func TestA409UnderAGeneratedIDIsAdoptedAndSaysWhy(t *testing.T) {
+	c, _, _ := submissionCreate(submissionAnswer(http.StatusConflict, idTaken), createLookup{found: true, uid: "u1"})
+	c.key.token = ""
+	outcome, made, diags := c.run(context.Background())
+	if outcome != createDone || made.uid != "u1" || diags.HasError() {
+		t.Fatalf("outcome %v, made %+v, diags %v, want the generated id adopted", outcome, made, summaries(diags))
+	}
+	const want = `The create for cluster "tf-0123456789abcdef" answered 409. Reading it back found it, and ` +
+		"its id is the random one this apply generated, so this apply carries on with it rather than creating another."
+	if warned := diags.Warnings(); len(warned) != 1 || warned[0].Detail() != want {
+		t.Errorf("warnings = %v, want one that says:\n%s", warned, want)
 	}
 }

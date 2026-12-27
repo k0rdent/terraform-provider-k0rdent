@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // Leaving `node_pool` out reads every pool the platform created into state,
@@ -112,21 +115,20 @@ func scaleClusterOutOfBand(id, pool string, count int) error {
 	}
 	// The fake settles in a few reads. A real cluster settles in its own
 	// time, so a real-API run waits for it, five minutes at most.
-	tries := 10
+	tries, delay := 10, time.Duration(0)
 	if realAPI {
-		tries = 100
+		tries, delay = 100, 3*time.Second
 	}
-	for range tries {
+	var readErr error
+	if testwait.Retry(context.Background(), tries, 0, func(_ int) (bool, time.Duration) {
 		_, body, err := readFake(path)
 		if err != nil {
-			return err
+			readErr = err
+			return true, 0
 		}
-		if strings.Contains(string(body), `"state":"active"`) {
-			return nil
-		}
-		if realAPI {
-			time.Sleep(3 * time.Second)
-		}
+		return strings.Contains(string(body), `"state":"active"`), delay
+	}) {
+		return readErr
 	}
 	return fmt.Errorf("%s did not settle after the scale", id)
 }

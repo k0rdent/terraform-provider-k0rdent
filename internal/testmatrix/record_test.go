@@ -320,6 +320,14 @@ func TestEachWorkingDirectoryKeepsItsOwnConfiguration(t *testing.T) {
 	expect(t, "two directories", recorded(t, file))
 }
 
+func TestReadOnlyCommandPreservesThePreviousConfiguration(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "record.jsonl")
+	start(t, file).apply("vpc-a", "", "default")
+	start(t, file).read("vpc-a")
+	start(t, file).planGroup("vpc-a", "", "new", "new")
+	expect(t, "update after a read-only command", recorded(t, file), "update security_groups")
+}
+
 // An import in another working directory isn't this one's: a plan here
 // with -refresh=false doesn't follow it.
 func TestAnImportInAnotherDirectoryIsNotThisOnes(t *testing.T) {

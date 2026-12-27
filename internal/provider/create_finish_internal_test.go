@@ -26,6 +26,11 @@ type finishModel struct {
 	Project types.String `tfsdk:"project"`
 	Name    types.String `tfsdk:"name"`
 	State   types.String `tfsdk:"state"`
+	uid     string
+}
+
+func (m finishModel) scoped() scopedFields {
+	return scopedFields{region: m.Region, project: m.Project, id: m.ID.ValueString(), uid: m.uid, state: m.State}
 }
 
 var finishSchema = schema.Schema{Attributes: map[string]schema.Attribute{
@@ -166,6 +171,9 @@ func TestCreateFinish(t *testing.T) {
 
 			plan := finishPlan(t)
 			state := tfsdk.State{Schema: plan.Schema, Raw: tftypes.NewValue(plan.Raw.Type(), nil)}
+			const readUID = "00000000-0000-4000-8000-0000000000bb"
+			resp := resource.CreateResponse{}
+			freshPrivate(t, &resp.Private, nil)
 			var diags diag.Diagnostics
 			got, ok := createFinish[finishModel]{
 				operation:  "createThing",
@@ -187,13 +195,16 @@ func TestCreateFinish(t *testing.T) {
 					return finishModel{
 						ID: types.StringValue(read), Network: types.StringValue("n1"),
 						Region: types.StringValue("test"), Project: types.StringValue("elsewhere"),
-						Name: types.StringValue("web"), State: types.StringValue("active"),
+						Name: types.StringValue("web"), State: types.StringValue("active"), uid: readUID,
 					}, tc.readFound, readDiags
 				},
-			}.run(ctx, create, plan, &state, nil, &diags)
+			}.run(ctx, create, plan, &state, resp.Private, &diags)
 
 			if ok != tc.wantOK {
 				t.Errorf("ok = %t, want %t: %v", ok, tc.wantOK, diags)
+			}
+			if ok && heldUID(ctx, resp.Private) != readUID {
+				t.Errorf("recorded uid = %q, want readback uid %q", heldUID(ctx, resp.Private), readUID)
 			}
 			if ok && got.ID.ValueString() != key.id {
 				t.Errorf("returned id = %s, want %q", got.ID, key.id)

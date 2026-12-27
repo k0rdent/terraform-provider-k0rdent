@@ -20,9 +20,6 @@ import (
 
 const opDeleteCluster = "delete the cluster"
 
-// Nothing is undone on a failed wait, so the operation keeps running. Only a
-// destroy and the cancel action cancel it. A create whose wait stops is
-// resume.go's to report.
 var (
 	changeKeepsRunning = "The change is still running on the platform, and the provider does not " +
 		"cancel it on a failed wait. The next plan reads where it got to. `terraform destroy` cancels " +
@@ -32,8 +29,6 @@ var (
 		"v1.3.1, `active` with its old node counts after a scale it stopped before it changed the cluster."
 )
 
-// A wait that stopped on `failed` isn't on a running change, so the plan's
-// warning for a `failed` cluster gives the ways out instead.
 func addClusterWaitError(diags *diag.Diagnostics, summary, advice string, err error) {
 	if failedWhenStopped(err) {
 		addAdvisedError(diags, summary, "Nothing was deleted. While the cluster is still `failed`, "+
@@ -47,15 +42,8 @@ func addClusterWaitError(diags *diag.Diagnostics, summary, advice string, err er
 	addWaitError(diags, summary, err)
 }
 
-// warnOnBusyDestroy says before the approval what the destroy will do with the
-// operation the cluster is running, since whatever it was doing won't finish.
-// It reads state as of the last refresh, so an operation started since is only
-// reported by the apply. A tainted cluster being replaced can't be seen either:
-// Terraform plans that with a null prior state, so it looks like a create, and
-// createGuard names the cancel.
 func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, record createRecord, diags *diag.Diagnostics) {
 	var prior, id, onBusy, onCreate types.String
-	// Not worth failing a plan over: a state that can't be read warns nobody.
 	if st.GetAttribute(ctx, path.Root(nameState), &prior).HasError() ||
 		st.GetAttribute(ctx, path.Root("id"), &id).HasError() ||
 		st.GetAttribute(ctx, path.Root(onDestroyBusyAttribute), &onBusy).HasError() ||
@@ -67,7 +55,6 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, record createRecord,
 		return
 	}
 	if destroyBusyOf(onBusy) == destroyWaits {
-		// Local: decided from prior state, no request made.
 		diags.AddWarning(redactDiagnosticText(fmt.Sprintf("Destroying %s will wait for the operation it is running", id.ValueString())),
 			redactDiagnosticText(fmt.Sprintf("The cluster was `%s` at the last refresh. The platform deletes a cluster "+
 				"only once it is `active` or `failed`, and `on_destroy_busy` is `wait`, so the destroy waits for "+
@@ -75,7 +62,6 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, record createRecord,
 				"operation does, up to the delete timeout. If the operation outlasts it, nothing is deleted.", from)))
 		return
 	}
-	// The id is the platform's word, so it's escaped.
 	diags.AddWarning(redactDiagnosticText(fmt.Sprintf("Destroying %s will cancel the operation it is running", id.ValueString())),
 		redactDiagnosticText(fmt.Sprintf("The cluster was `%s` at the last refresh. The platform deletes a cluster "+
 			"only once it is `active` or `failed`, so the destroy cancels the running operation first and "+
@@ -87,10 +73,6 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, record createRecord,
 			busyUntaintAdvice(record.recoversUnattended(onCreate)))))
 }
 
-// startDelete sends deleteCluster and reports whether there is a delete to
-// wait for. Only Delete calls this: no plan, refresh or update ever cancels. A
-// delete is asked at most maxDeleteAsks times, but one that follows a wait for
-// an operation doesn't count, since another run can start an operation in the gap.
 func (r *clusterResource) startDelete(ctx context.Context, h heldCluster, onBusy string, keep bool, mark createRecord, diags *diag.Diagnostics) bool {
 	d := &clusterDelete{r: r, h: h, onBusy: onBusy, keep: keep, mark: mark, diags: diags}
 	d.read = h.nowReader(d.observe)
@@ -102,9 +84,6 @@ func (r *clusterResource) startDelete(ctx context.Context, h heldCluster, onBusy
 	return d.ask(ctx)
 }
 
-// clusterDelete is one destroy's delete. It owns the reads, the bounded asks,
-// the waits that don't count against them and whether an operation was
-// already cancelled, so none of that outlives the Delete call.
 type clusterDelete struct {
 	r      *clusterResource
 	h      heldCluster
@@ -117,21 +96,15 @@ type clusterDelete struct {
 	asked, waits int
 	cancelled    bool
 	refused      *k0rdent.DeleteClusterResponse
-	// another is the UID of a cluster read under the id that isn't this one,
-	// and gone a read that found none. Either ends the destroy.
-	another string
-	gone    bool
+	another      string
+	gone         bool
 }
 
-// deleteNext is what one step of a destroy leaves it to do.
 type deleteNext uint8
 
 const (
-	// deleteNextStop has nothing to wait for, deleted or refused.
 	deleteNextStop deleteNext = iota
-	// deleteNextWait has a delete under way to wait out.
 	deleteNextWait
-	// deleteNextAsk sends deleteCluster (again).
 	deleteNextAsk
 )
 
@@ -160,11 +133,6 @@ func (d *clusterDelete) reportAnother() {
 	}
 }
 
-// preread reads the cluster before any DELETE. A destroy that stopped waiting
-// left the cluster `deleting`, and another DELETE is answered 409, so that
-// delete is waited out. Without a held UID a failed read is left to the
-// DELETE, but with one the read is what tells this cluster from another made
-// under the id.
 func (d *clusterDelete) preread(ctx context.Context) deleteNext {
 	now, err := d.read(ctx)
 	switch {
@@ -183,8 +151,6 @@ func (d *clusterDelete) preread(ctx context.Context) deleteNext {
 	return deleteNextAsk
 }
 
-// ask sends deleteCluster until the platform takes it, refuses it for good or
-// the cluster under the id stops being this one.
 func (d *clusterDelete) ask(ctx context.Context) bool {
 	for d.asked < maxDeleteAsks {
 		if d.another != "" || d.gone {
@@ -219,11 +185,6 @@ func (d *clusterDelete) send(ctx context.Context) deleteNext {
 	return d.afterConflict(ctx)
 }
 
-// confirmUnanswered reads the held UID after a DELETE the platform didn't
-// answer. The transport doesn't resend this (confirmBeforeResend), so the read
-// says what it did: settled under it means nothing landed and the DELETE goes
-// again, and one that did land is answered 409. It reports false when the
-// answer is left to the ordinary handling.
 func (d *clusterDelete) confirmUnanswered(ctx context.Context, deleted *k0rdent.DeleteClusterResponse, err error) (deleteNext, bool) {
 	var answer *http.Response
 	if deleted != nil {
@@ -233,8 +194,7 @@ func (d *clusterDelete) confirmUnanswered(ctx context.Context, deleted *k0rdent.
 		return deleteNextStop, false
 	}
 	current, readErr := d.read(ctx)
-	// Only a 504 or a drop is sent again here: the transport already
-	// resent a 429 or a 503 as far as it would.
+	// Not a 429 or a 503: the transport already resent those as far as it would.
 	settled := (current.state == k0rdent.ClusterStateActive || current.state == k0rdent.ClusterStateFailed) &&
 		gatewayOrDrop(answer, err)
 	switch {
@@ -257,9 +217,6 @@ func (d *clusterDelete) confirmUnanswered(ctx context.Context, deleted *k0rdent.
 	return deleteNextStop, false
 }
 
-// afterConflict reads the cluster again once the platform refused the delete
-// with a 409, and cancels or waits out a running operation as
-// `on_destroy_busy` says.
 func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	current, err := d.read(ctx)
 	if err != nil {
@@ -295,8 +252,6 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	return deleteNextAsk
 }
 
-// gatewayOrDrop is an answer that doesn't say whether the platform acted: a
-// 502, a 504 or a connection dropped before any answer.
 func gatewayOrDrop(resp *http.Response, err error) bool {
 	if err != nil {
 		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)
@@ -311,15 +266,8 @@ func deleteAnswer(resp *http.Response, deleted *k0rdent.DeleteClusterResponse, e
 	return k0rdent.CheckResponse(resp, deleted.Body)
 }
 
-// maxDeleteAsks is how many deleteCluster calls a destroy sends before it
-// reports the refusal, not counting those that follow a wait.
 const maxDeleteAsks = 3
 
-// awaitOperation waits for a `creating` or `updating` cluster to finish its
-// operation, for a destroy told not to cancel it, and reports whether the delete
-// can be asked again. Where it lands isn't judged: `active` and `failed` are both
-// states the platform deletes from, and each wait after the first pauses longer,
-// jittered.
 func (r *clusterResource) awaitOperation(ctx context.Context, id string, read func(context.Context) (clusterNow, error), now clusterNow, waited int, keep bool, diags *diag.Diagnostics) bool {
 	const summary = "The cluster's operation did not finish before the destroy timed out"
 	advice := awaitTimedOutAdvice(string(now.state), keep)
@@ -331,13 +279,7 @@ func (r *clusterResource) awaitOperation(ctx context.Context, id string, read fu
 	}
 	tflog.Info(ctx, "waiting for the cluster's in-flight operation to finish so that it can be deleted",
 		map[string]any{nameCluster: id, nameState: string(now.state), nameExecution: now.execution, "waited": waited})
-	err := waitFor(ctx, r.meta.Wait, "the cluster's operation to finish", func(ctx context.Context) (bool, error) {
-		after, readErr := read(ctx)
-		if readErr != nil || !after.found {
-			return !after.found, readErr
-		}
-		return probeVerdict(settledAfterCancel(after.state))
-	})
+	_, err := waitForClusterOperation(ctx, r.meta.Wait, "the cluster's operation to finish", read, nil)
 	if err != nil {
 		addClusterWaitError(diags, summary, advice, err)
 		return false
@@ -345,27 +287,44 @@ func (r *clusterResource) awaitOperation(ctx context.Context, id string, read fu
 	return true
 }
 
-// cancelOperation cancels the operation a `creating` or `updating` cluster is
-// running, waits for it to settle, and reports whether the delete can be asked
-// again. The platform cancels only the operation a request names by execution id,
-// and a cluster that began another refuses the stale id with a 409, so the
-// destroy cancels the one now running, once.
+type destroyCancelNext int
+
+const (
+	reportCancelRefusal destroyCancelNext = iota
+	proceedAfterCancel
+	cancelAlreadySettled
+	cancelMoved
+)
+
+func cancelAfterConflict(now, again clusterNow, readErr error) destroyCancelNext {
+	switch {
+	case readErr != nil:
+		return reportCancelRefusal
+	case again.another != "":
+		return proceedAfterCancel
+	case !again.found || !cancellable(again.state):
+		return cancelAlreadySettled
+	case again.execution != "" && again.execution != now.execution:
+		return cancelMoved
+	default:
+		return reportCancelRefusal
+	}
+}
+
 func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTarget, id string, read func(context.Context) (clusterNow, error), now clusterNow, diags *diag.Diagnostics) bool {
-	from := now.state
-	fields := map[string]any{nameCluster: id, nameState: string(from), nameExecution: now.execution}
+	fields := map[string]any{nameCluster: id, nameState: string(now.state), nameExecution: now.execution}
 	tflog.Info(ctx, "cancelling the cluster's in-flight operation so that it can be deleted", fields)
 
 	refusedOnce := false
 	for {
 		if now.execution == "" {
-			// The contract requires an id, and a cancel without one is a 400.
 			addAdvisedError(diags, "Could not cancel the cluster's in-flight operation", fmt.Sprintf(
 				"The cluster is `%s`, and the platform deletes a cluster only once it is `active` or `failed`, "+
 					"so the destroy cancels the running operation first. The platform cancels an operation only "+
 					"by the id in the cluster's `operation.executionId`, and the cluster names none, so there "+
 					"was nothing to cancel. Nothing was deleted and the cluster stays in state. Once the "+
-					"cluster names its operation, or settles, the destroy can be run again.", from),
-				fmt.Errorf("the cluster is %s and reports no operation.executionId", from))
+					"cluster names its operation, or settles, the destroy can be run again.", now.state),
+				fmt.Errorf("the cluster is %s and reports no operation.executionId", now.state))
 			return false
 		}
 		got, err := r.meta.Client.CancelClusterWithResponse(ctx, target.region, target.project, id,
@@ -374,64 +333,52 @@ func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTar
 			addAPIError(diags, "cancel the cluster's in-flight operation", nil, nil, err)
 			return false
 		}
-		// 202 is the stop requested, with the cluster still winding down; 200
-		// is a retry of a cancel that already settled. The wait below covers
-		// both.
-		if got.JSON200 != nil || got.JSON202 != nil {
-			break
-		}
-		if isNotFound(got.HTTPResponse, got.Body) {
+		var moved clusterNow
+		switch classifyClusterCancel(got) {
+		case clusterCancelAccepted:
+			tflog.Info(ctx, "the platform accepted the cancel of the cluster's in-flight operation", fields)
+			return r.awaitDestroyCancel(ctx, read, now, diags)
+		case clusterCancelGone:
 			return false
-		}
-		advice := fmt.Sprintf("The cluster is `%s`, and the platform deletes a cluster only once it is `active` "+
-			"or `failed`, so the destroy cancels the running operation first. The platform refused the cancel. "+
-			"Nothing was deleted and the cluster stays in state, so the destroy can be run again.", from)
-		if got.HTTPResponse != nil && got.HTTPResponse.StatusCode == http.StatusConflict {
-			// The operation may have finished on its own, another delete may have
-			// started, or the cluster may run another operation the stale id can't name.
+		case clusterCancelConflict:
 			again, readErr := read(ctx)
-			if readErr == nil && again.another != "" {
-				return true // another cluster holds the id: the caller stops
-			}
-			if readErr == nil && (!again.found || !cancellable(again.state)) {
+			switch cancelAfterConflict(now, again, readErr) {
+			case proceedAfterCancel:
+				return true
+			case cancelAlreadySettled:
 				tflog.Info(ctx, "the operation ended before it could be cancelled", fields)
 				return true
-			}
-			if readErr == nil && again.execution != "" && again.execution != now.execution {
-				if !refusedOnce {
-					tflog.Info(ctx, "the cluster began another operation before the cancel, cancelling that one",
-						map[string]any{nameCluster: id, "was": now.execution, "now": again.execution})
-					refusedOnce = true
-					now = again
-					from = again.state
-					continue
-				}
-				advice = fmt.Sprintf("The cluster is `%s`. The destroy cancels the running operation first, and "+
-					"the platform cancels only the operation a request names. The cluster began another "+
-					"operation twice while the provider was cancelling: it now runs `%s`. Nothing was deleted "+
-					"and the cluster stays in state. Wait for the cluster to settle, then run the destroy "+
-					"again.", again.state, again.execution)
+			case cancelMoved:
+				moved = again
 			}
 		}
-		refusal := k0rdent.CheckResponse(got.HTTPResponse, got.Body)
-		if refusal == nil {
-			refusal = answeredWithout(got.HTTPResponse, nameCluster)
+		if moved.execution != "" && !refusedOnce {
+			tflog.Info(ctx, "the cluster began another operation before the cancel, cancelling that one",
+				map[string]any{nameCluster: id, "was": now.execution, "now": moved.execution})
+			refusedOnce = true
+			now = moved
+			continue
 		}
-		addAdvisedError(diags, "Could not cancel the cluster's in-flight operation", advice, refusal)
+		addAdvisedError(diags, "Could not cancel the cluster's in-flight operation", destroyCancelAdvice(now, moved), clusterCancelError(got))
 		return false
 	}
+}
 
-	tflog.Info(ctx, "the platform accepted the cancel of the cluster's in-flight operation", fields)
+func destroyCancelAdvice(now, moved clusterNow) string {
+	if moved.execution != "" {
+		return fmt.Sprintf("The cluster is `%s`. The destroy cancels the running operation first, and "+
+			"the platform cancels only the operation a request names. The cluster began another "+
+			"operation twice while the provider was cancelling: it now runs `%s`. Nothing was deleted "+
+			"and the cluster stays in state. Wait for the cluster to settle, then run the destroy "+
+			"again.", moved.state, moved.execution)
+	}
+	return fmt.Sprintf("The cluster is `%s`, and the platform deletes a cluster only once it is `active` "+
+		"or `failed`, so the destroy cancels the running operation first. The platform refused the cancel. "+
+		"Nothing was deleted and the cluster stays in state, so the destroy can be run again.", now.state)
+}
 
-	var after clusterNow
-	err := waitFor(ctx, r.meta.Wait, "the cancelled cluster to settle", func(ctx context.Context) (bool, error) {
-		var readErr error
-		after, readErr = read(ctx)
-		if readErr != nil || !after.found {
-			return !after.found, readErr
-		}
-		return probeVerdict(settledAfterCancel(after.state))
-	})
+func (r *clusterResource) awaitDestroyCancel(ctx context.Context, read clusterNowRead, now clusterNow, diags *diag.Diagnostics) bool {
+	after, err := waitForClusterOperation(ctx, r.meta.Wait, "the cancelled cluster to settle", read, nil)
 	if err != nil {
 		addAdvisedError(diags, "The cluster did not settle after its operation was cancelled", fmt.Sprintf(
 			"The platform accepted the cancel of `%s`, and that isn't undone. Nothing was deleted, and the "+
@@ -440,26 +387,17 @@ func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTar
 		return false
 	}
 	if after.another == "" {
-		warnCancelEnded(diags, from, now, after)
+		warnCancelEnded(diags, now.state, now, after)
 	}
 	return true
 }
 
-// cancelEnd is how an accepted cancel ended, read from the operation the settled
-// cluster reports. An accepted cancel can still lose the race: API v1.3.0-rc.2
-// answered one 202 `cancelling`, then settled the cluster `active`.
 type cancelEnd int
 
 const (
-	// cancelEndUnknown is a cluster that's gone, or that names another
-	// operation or no status, so how the cancel ended can't be read.
 	cancelEndUnknown cancelEnd = iota
-	// cancelEndCancelled is an operation that reads `cancelled`: it stopped.
 	cancelEndCancelled
-	// cancelEndFinished is one that reads `succeeded`: it finished before
-	// the cancel took effect.
 	cancelEndFinished
-	// cancelEndFailed is one that reads `failed`: it failed on its own first.
 	cancelEndFailed
 )
 
@@ -479,8 +417,6 @@ func cancelEndOf(was, after clusterNow) cancelEnd {
 	}
 }
 
-// warnCancelEnded reports how the cancel ended. The destroy deletes the cluster
-// either way, so each ends in a warning.
 func warnCancelEnded(diags *diag.Diagnostics, from k0rdent.ClusterState, was, after clusterNow) {
 	asked := fmt.Sprintf("The cluster was `%s`, and the platform deletes a cluster only once nothing is running "+
 		"on it, so the provider asked it to cancel that operation (`%s`) before deleting the cluster. ",
@@ -527,31 +463,17 @@ func readClusterNow(ctx context.Context, client *k0rdent.ClientWithResponses, ta
 	})(ctx)
 }
 
-// deleteStep is what a destroy does once the platform has refused the delete
-// with a 409 and the cluster has been read again.
 type deleteStep int
 
 const (
-	// deleteUnrecognised is a state the contract does not name.
 	deleteUnrecognised deleteStep = iota
-	// deleteWaits is a delete already running, which the destroy waits for.
 	deleteWaits
-	// deleteAsksAgain is a cluster that has settled since the refusal.
 	deleteAsksAgain
-	// deleteCancelsFirst is an operation in flight. The platform deletes a
-	// cluster only from `active` or `failed`, and its 409 names cancelCluster
-	// as the remedy.
 	deleteCancelsFirst
-	// deleteGivesUp is an operation in flight after one was already
-	// cancelled, so the refusal is the answer.
 	deleteGivesUp
-	// deleteAwaitsOperation is an operation in flight that the destroy was
-	// told to wait for, with `on_destroy_busy = "wait"`, rather than cancel.
 	deleteAwaitsOperation
 )
 
-// cancelled says whether this destroy has cancelled an operation already, and
-// onBusy is what `on_destroy_busy` asks of an operation in flight.
 func afterRefusedDelete(state k0rdent.ClusterState, cancelled bool, onBusy string) deleteStep {
 	switch state {
 	case k0rdent.ClusterStateDeleting, k0rdent.ClusterStateDeleted:

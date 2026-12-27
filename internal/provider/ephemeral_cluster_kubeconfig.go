@@ -46,15 +46,6 @@ func (e *clusterKubeconfigEphemeral) Metadata(_ context.Context, _ ephemeral.Met
 	resp.TypeName = ResourceName(kubeconfigDataSourceSuffix)
 }
 
-// A kubeconfig is a credential, and everything a data source or resource returns
-// is written to state in plain text. `Sensitive: true` hides it from the console,
-// not from the file. An ephemeral resource is the only surface that never
-// persists, so this is where the credential itself belongs. The deprecated data
-// source reads metadata until v1.0.0.
-//
-// There is no Renew. Terraform's renewal extends a lease on the value it already
-// handed out, and RenewResponse carries no new result, so a fresh token could
-// never reach the provider configured from the old one. `relay` handles that.
 func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.SchemaRequest, resp *ephemeral.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "A kubeconfig for a cluster, fetched for the length of the run and " +
@@ -141,8 +132,6 @@ func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.Sch
 				MarkdownDescription: "The cluster to fetch a kubeconfig for.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			// A cluster can be created outside the provider's scope, so the
-			// credential has to be reachable there too.
 			nameRegion: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: descClusterRegion,
@@ -166,10 +155,6 @@ func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.Sch
 				MarkdownDescription: "The kubeconfig YAML. With `relay`, a kubeconfig for the relay. It keeps the " +
 					"platform's cluster, context and user names, for `kubectl` and `helm` in `local-exec`.",
 			},
-			// The connection, parsed once here and named as the kubernetes and
-			// helm providers name their own configuration, so a configuration
-			// hands each one over directly instead of decoding the YAML itself
-			// and indexing into whichever entry happens to come first.
 			"host": schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The API server URL of the kubeconfig's current context, for the " +
@@ -240,7 +225,7 @@ func (e *clusterKubeconfigEphemeral) Open(ctx context.Context, req ephemeral.Ope
 	}
 
 	data.Raw = types.StringValue(raw)
-	conn, warnings := parseKubeconfigConnectionFor(raw, data.Relay.ValueBool())
+	conn, warnings, names := parseKubeconfigDetails(raw, data.Relay.ValueBool())
 	for _, w := range warnings {
 		resp.Diagnostics.AddWarning("The kubeconfig's connection is incomplete", redactDiagnosticText(w))
 	}
@@ -252,7 +237,7 @@ func (e *clusterKubeconfigEphemeral) Open(ctx context.Context, req ephemeral.Ope
 
 	if data.Relay.ValueBool() {
 		// Terraform calls Close only after a successful open.
-		if id := e.openRelay(ctx, &data, conn, target, clusterID, resp); id != "" {
+		if id := e.openRelay(ctx, &data, conn, names, target, clusterID, resp); id != "" {
 			defer func() {
 				if resp.Diagnostics.HasError() {
 					e.closeRelay(id)
@@ -269,10 +254,8 @@ func (e *clusterKubeconfigEphemeral) Open(ctx context.Context, req ephemeral.Ope
 
 const relayPrivateKey = "relay"
 
-// openRelay points the result at a new relay and returns its id, or "" when
-// there's no token to relay or the kubeconfig couldn't be parsed.
 func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, data *clusterKubeconfigEphemeralModel,
-	conn kubeconfigConnection, target clusterTarget, clusterID string, resp *ephemeral.OpenResponse) string {
+	conn kubeconfigConnection, names kubeconfigNames, target clusterTarget, clusterID string, resp *ephemeral.OpenResponse) string {
 	switch {
 	case conn.Host == "":
 		return ""
@@ -316,7 +299,7 @@ func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, data *cluste
 				"directly.", clusterID, redactDiagnosticText(err.Error())))
 		return ""
 	}
-	raw, err := relayKubeconfig(currentKubeconfigNames(data.Raw.ValueString()), relay.host, relay.caPEM, relay.secret)
+	raw, err := relayKubeconfig(names, relay.host, relay.caPEM, relay.secret)
 	if err != nil {
 		relay.close()
 		resp.Diagnostics.AddError(msgKubeconfigRelayStartFailed,
@@ -340,7 +323,6 @@ func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, data *cluste
 	return id
 }
 
-// Close stops the relay Open started, if any.
 func (e *clusterKubeconfigEphemeral) Close(ctx context.Context, req ephemeral.CloseRequest, resp *ephemeral.CloseResponse) {
 	b, diags := req.Private.GetKey(ctx, relayPrivateKey)
 	resp.Diagnostics.Append(diags...)
@@ -360,5 +342,4 @@ func (e *clusterKubeconfigEphemeral) closeRelay(id string) {
 	}
 }
 
-// relaysOf lets the kubeconfig ephemeral's Close find its relay.
 func relaysOf(m *Meta) *relayRegistry { return &m.caches.relays }

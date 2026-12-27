@@ -17,24 +17,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// Plans that show only what changes.
-//
-// On any update the framework plans every Computed attribute the
-// configuration leaves out as unknown, so a rename shows a network's state and
-// a security group's rule count as "known after apply", though neither can
-// move. What's here puts back what the apply is certain to return, and only
-// that: a planned value the apply then contradicts fails it with "Provider
-// produced inconsistent result after apply", which is worse than an unknown.
-//
-// Values that never change after a create take UseStateForUnknown. Values
-// that change only with particular inputs take keepUnlessChanged, or a
-// modifier below that works the new value out. A lifecycle state takes
-// planSettledState in ModifyPlan, and the update reads it back through
-// settledRead, which is what makes the planned value certain.
-
-// inputsChanged reports whether any of the named top-level attributes differs
-// between the plan and prior state. A value the plan doesn't know yet counts
-// as changed.
 func inputsChanged(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, inputs []string, diags *diag.Diagnostics) bool {
 	for _, name := range inputs {
 		var planned, prior attr.Value
@@ -50,22 +32,13 @@ func inputsChanged(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, inpu
 	return false
 }
 
-// keepUnless keeps an attribute's prior value through an update that leaves
-// every one of its inputs as they were. Build it with keepUnlessChanged.
 type keepUnless struct {
-	inputs []string
-	// nullOnly keeps the prior value only when it's null, for a value that
-	// can also move with time, such as a window that closes.
-	nullOnly bool
-	// settledBy keeps the prior value only when prior state's `state` is one
-	// this table settles on, for a value the platform fills in while the
-	// resource settles.
+	inputs    []string
+	nullOnly  bool
 	settledBy *stateTable
 }
 
-// keepUnlessChanged keeps the prior value unless one of the named top-level
-// attributes changes. Every input has to be one that the attribute can only
-// move with, through this resource's update.
+// The attribute must move only with these inputs, and only through this resource's update.
 func keepUnlessChanged(inputs ...string) keepUnless {
 	return keepUnless{inputs: inputs}
 }
@@ -75,8 +48,6 @@ func (k keepUnless) whileNull() keepUnless {
 	return k
 }
 
-// onceSettled keeps the prior value only once the resource has settled. One
-// imported while it was still being made can have a value still to come.
 func (k keepUnless) onceSettled(table stateTable) keepUnless {
 	k.settledBy = &table
 	return k
@@ -111,8 +82,6 @@ func (k keepUnless) keeps(ctx context.Context, plan tfsdk.Plan, state tfsdk.Stat
 	return !inputsChanged(ctx, plan, state, k.inputs, diags)
 }
 
-// recomputed is an update that plans the value unknown while its configuration
-// is known, the one case these modifiers plan.
 func recomputed(plan tfsdk.Plan, state tfsdk.State, config, planned attr.Value) bool {
 	return !state.Raw.IsNull() && !plan.Raw.IsNull() && planned.IsUnknown() && !config.IsUnknown()
 }
@@ -167,12 +136,7 @@ func (t stateTable) settles(state string) bool {
 	return false
 }
 
-// planSettledState plans `state` for an update, from ModifyPlan. Every update
-// reads the resource back through settledRead, so one that starts settled
-// ends settled, and the plan says which state that is rather than "known
-// after apply". A resource that starts anywhere else, or reported no state,
-// is left unknown. A create, a destroy and a plan with no change are left
-// alone.
+// Only for a resource whose update ends in settledRead, which makes the planned state certain.
 func planSettledState(ctx context.Context, table stateTable, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || sameButOptIn(resp.Plan.Raw, req.State.Raw) {
 		return
@@ -189,12 +153,6 @@ func planSettledState(ctx context.Context, table stateTable, req resource.Modify
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameState), planned)...)
 }
 
-// settledRead is the read an update ends with. A plan from planSettledState
-// promised a settled state, so a read that finds the resource busy, because
-// the platform took the change up after the wait last looked, waits for it to
-// settle and reads again rather than return a state the plan didn't promise.
-// A plan that left the state unknown promised nothing, and gets the first
-// read. The error is the wait's, for the caller to report its own way.
 func settledRead[M any](ctx context.Context, planned types.String, table stateTable,
 	read func(context.Context) (M, bool, diag.Diagnostics), stateOf func(M) types.String,
 	wait func(context.Context) error) (M, bool, diag.Diagnostics, error) {
@@ -213,10 +171,6 @@ func settledRead[M any](ctx context.Context, planned types.String, table stateTa
 	}
 }
 
-// ruleCount plans a security group's `rule_count`. The contract derives it as
-// the ingress list's length plus the egress list's on the same read, so a
-// change to the rules plans the new count. A group the platform reported no
-// count for stays unknown when its rules change.
 type ruleCount struct{ described }
 
 func (ruleCount) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
@@ -243,11 +197,6 @@ func (ruleCount) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Requ
 	resp.PlanValue = types.Int64Value(int64(total))
 }
 
-// attachedGroups plans a VPC binding's `attached`. The read writes what the
-// platform reports into `security_groups` whenever the list sent wasn't empty,
-// and Terraform holds that to the plan, so for a list with entries `attached`
-// is the list itself. An empty list is the VPC's default group, which only a
-// read can name, so that's kept only when the list was empty already.
 type attachedGroups struct{ described }
 
 func (attachedGroups) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
@@ -271,12 +220,6 @@ func (attachedGroups) PlanModifyList(ctx context.Context, req planmodifier.ListR
 	resp.PlanValue = groups
 }
 
-// keptGrantStatus plans a file store's `consumer_status` through an update that
-// sends no consumers and doesn't resize the store. It keeps the prior value
-// only for a settled store whose every consumer has an `active` grant to a
-// single address, and nothing else: a group's grant moves with the group's
-// membership, an entry that isn't `active` is one the platform is still
-// working on, and a store still being made has grants still to report.
 type keptGrantStatus struct {
 	described
 	settledBy stateTable
@@ -324,10 +267,6 @@ func activeAddressGrant(status, consumer attr.Value) bool {
 		kind.ValueString() == string(k0rdent.ConsumerTypeIpAddress)
 }
 
-// planNoChangeOverUnreadAttributes plans no change when the plan differs from
-// state only in unknown attributes the configuration leaves out. Leaving out
-// `ssh_access` makes the framework mark them, which planned an update on every
-// run for a group left `failed`.
 func planNoChangeOverUnreadAttributes(req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.Config.Raw.IsNull() || sameButOptIn(resp.Plan.Raw, req.State.Raw) {
 		return

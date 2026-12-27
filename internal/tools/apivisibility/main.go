@@ -1,52 +1,3 @@
-// Command apivisibility writes internal/apiaudit/data/visibility.json from
-// the pinned contract.
-//
-// Visibility is the difference between "the platform cannot do this" and "the
-// platform can do this and a tenant may not ask", and those need completely
-// different responses from completely different people. The contract records
-// it per operation as `x-visibility`; nothing downstream records it, because
-// the generated client is produced for one plane and simply omits the rest.
-//
-// # Why this parses YAML structure rather than searching text
-//
-// Two drafts got this wrong before it was right, in ways that both looked
-// plausible.
-//
-// `x-visibility` takes two forms, a scalar and a block sequence, and the
-// contract uses both. Handle only one and the reader falls silently through
-// to whatever it finds next.
-//
-// And "next" is the trap. Searching forward from an operationId without
-// bounding the window runs into the following operation and reports its
-// visibility as this one's. That produced `createAddressPool: public` and
-// `listAddressPools: internal`, which is backwards, and it survived a first
-// review because an API that lets tenants create a pool they cannot list is
-// odd but not impossible.
-//
-// Bounding the window forward is not enough either, because the description
-// that also states the visibility sits *before* operationId in some
-// operations and after it in others. A forward window then reads the next
-// operation's prose and reports seventeen contradictions that do not exist.
-//
-// So the contract is decoded as YAML, and both keys are read from the
-// mapping that holds operationId. The prose is then a real cross-check: every
-// operation states its visibility twice, and a genuine disagreement is a
-// contract defect worth reporting rather than silently resolving.
-//
-// Each operation's method and path template are recorded too, under
-// "routes": the method key that holds the operation, under a path key of the
-// top-level paths. The acceptance suite uses them to match every request the
-// provider sent against the operation it called, so a request to an
-// operator-only operation fails the run instead of passing unnoticed.
-//
-// The spec's sha256 and release tag are recorded beside the map, and a test
-// in internal/apiaudit fails when they no longer match the pinned spec.
-// Re-run from the repository root when the contract re-pins:
-//
-//	go run ./internal/tools/apivisibility [path/to/openapi.yaml]
-//
-// The default is a sibling k0rdent-clients checkout: the full contract,
-// which names operator-only operations too.
 package main
 
 import (
@@ -65,6 +16,8 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/openapi"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
@@ -151,7 +104,6 @@ func run(spec, out string, stdout io.Writer) error {
 var (
 	statedIn   = regexp.MustCompile(`\*\*Visibility:\*\*\s*([^\n]*?)\(x-visibility\)`)
 	backticked = regexp.MustCompile("`(\\w+)`")
-	methods    = []string{"get", "put", "post", "delete", "patch", "head", "options", "trace"}
 )
 
 func parse(raw []byte) (*visibility, error) {
@@ -167,101 +119,89 @@ func parse(raw []byte) (*visibility, error) {
 		return nil, errors.New("the contract isn't one YAML document")
 	}
 	root := doc.Content[0]
-	paths := get(root, "paths")
+	paths := openapi.Lookup(root, "paths")
 	if paths == nil {
 		return nil, errors.New("the contract has no paths")
 	}
-	// The operation mappings under paths, with the path and method that
-	// hold each.
+	v.recordOperations(root, operationRoutes(paths))
+	return v, nil
+}
+
+func (v *visibility) recordVisibility(name string, operation *yaml.Node) {
+	declared := set(declaredVisibility(openapi.Lookup(operation, "x-visibility")))
+	stated := set(describedVisibility(openapi.Scalar(openapi.Lookup(operation, "description"))))
+	switch {
+	case len(declared) != 0:
+		v.Operations[name] = declared
+		if len(stated) != 0 && !slices.Equal(declared, stated) {
+			v.disagreed = append(v.disagreed, fmt.Sprintf("%s: x-visibility says %q, its description says %q", name, declared, stated))
+		}
+	case len(stated) != 0:
+		v.Operations[name] = stated
+	default:
+		v.unresolved = append(v.unresolved, name)
+	}
+}
+
+func operationRoutes(paths *yaml.Node) map[*yaml.Node]route {
 	routes := map[*yaml.Node]route{}
-	for i := 0; i+1 < len(paths.Content); i += 2 {
-		path, item := paths.Content[i].Value, paths.Content[i+1]
-		if !strings.HasPrefix(path, "/") {
+	for path, item := range openapi.Entries(paths) {
+		if !strings.HasPrefix(path.Value, "/") {
 			continue
 		}
-		for j := 0; j+1 < len(item.Content); j += 2 {
-			if method := item.Content[j].Value; slices.Contains(methods, method) {
-				routes[item.Content[j+1]] = route{Method: strings.ToUpper(method), Path: path}
+		for method, operation := range openapi.Entries(item) {
+			if openapi.IsMethod(method.Value) {
+				routes[operation] = route{Method: strings.ToUpper(method.Value), Path: path.Value}
 			}
 		}
 	}
+	return routes
+}
 
-	// Every mapping with an operationId, in the contract's order: the
-	// operations under paths, and the ones under webhooks, which have no path.
-	// A schema property named operationId holds a mapping, not a name, and
-	// isn't one.
-	var operations []*yaml.Node
-	var walk func(n *yaml.Node)
-	walk = func(n *yaml.Node) {
-		if n.Kind == yaml.MappingNode && scalar(get(n, "operationId")) != "" {
-			operations = append(operations, n)
-		}
-		for _, c := range n.Content {
-			walk(c)
-		}
-	}
-	walk(root)
-
-	for _, op := range operations {
-		name := scalar(get(op, "operationId"))
-		if r, ok := routes[op]; ok {
+// recordOperations also finds operations under webhooks. An operationId property
+// in a schema holds a mapping rather than a scalar operation name.
+func (v *visibility) recordOperations(node *yaml.Node, routes map[*yaml.Node]route) {
+	if name := openapi.Scalar(openapi.Lookup(node, "operationId")); name != "" {
+		if r, ok := routes[node]; ok {
 			v.Routes[name] = r
 		} else {
 			v.unrouted = append(v.unrouted, name)
 		}
-
-		var declared []string
-		switch x := get(op, "x-visibility"); {
-		case x == nil:
-		case x.Kind == yaml.ScalarNode:
-			declared = []string{x.Value}
-		case x.Kind == yaml.SequenceNode:
-			for _, c := range x.Content {
-				declared = append(declared, scalar(c))
-			}
-		}
-		var stated []string
-		if d := statedIn.FindStringSubmatch(scalar(get(op, "description"))); d != nil {
-			for _, b := range backticked.FindAllStringSubmatch(d[1], -1) {
-				stated = append(stated, b[1])
-			}
-		}
-
-		if len(declared) == 0 && len(stated) == 0 {
-			v.unresolved = append(v.unresolved, name)
-			continue
-		}
-		declared, stated = set(declared), set(stated)
-		if len(declared) > 0 && len(stated) > 0 && !slices.Equal(declared, stated) {
-			v.disagreed = append(v.disagreed, fmt.Sprintf("%s: x-visibility says %q, its description says %q", name, declared, stated))
-		}
-		if len(declared) > 0 {
-			v.Operations[name] = declared
-		} else {
-			v.Operations[name] = stated
-		}
+		v.recordVisibility(name, node)
 	}
-	return v, nil
+	for _, child := range node.Content {
+		v.recordOperations(child, routes)
+	}
 }
 
-// get is the value of key in mapping m, or nil.
-func get(m *yaml.Node, key string) *yaml.Node {
-	if m == nil || m.Kind != yaml.MappingNode {
+func declaredVisibility(node *yaml.Node) []string {
+	if node == nil {
 		return nil
 	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1]
+	switch node.Kind {
+	case yaml.ScalarNode:
+		return []string{node.Value}
+	case yaml.SequenceNode:
+		var declared []string
+		for _, child := range node.Content {
+			declared = append(declared, openapi.Scalar(child))
 		}
+		return declared
+	default:
+		return nil
 	}
-	return nil
 }
 
-func scalar(n *yaml.Node) string {
-	if n == nil || n.Kind != yaml.ScalarNode {
-		return ""
+func describedVisibility(description string) []string {
+	section := statedIn.FindStringSubmatch(description)
+	if section == nil {
+		return nil
 	}
-	return n.Value
+	var stated []string
+	for _, label := range backticked.FindAllStringSubmatch(section[1], -1) {
+		stated = append(stated, label[1])
+	}
+	return stated
 }
 
 func set(s []string) []string {

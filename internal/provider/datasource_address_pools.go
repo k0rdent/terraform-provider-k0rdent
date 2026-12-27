@@ -31,18 +31,6 @@ func newAddressPoolDataSource() datasource.DataSource  { return &addressPoolData
 type addressPoolsDataSource struct{ meta *Meta }
 type addressPoolDataSource struct{ meta *Meta }
 
-// An AddressPool is the thing a subnet allocates out of, and until this existed
-// the only way to fill in a subnet's `address_pool` was to be handed the URI.
-// Two of the subnet's other arguments are constrained by the pool as well:
-// `prefix_length` has to land inside [minPrefixLength, maxPrefixLength], and
-// `allocate_gateway` does nothing unless the pool is routable. Neither of those
-// is checkable from inside the subnet resource, because Terraform cannot read
-// another object during validation, so publishing them is the closest the
-// provider can get to catching it before the apply.
-//
-// Read-only because the mutations are operator-only: createAddressPool is
-// declared `x-visibility: internal` and is not in the generated client at all.
-
 type addressPoolEntryModel struct {
 	ID              types.String `tfsdk:"id"`
 	DisplayName     types.String `tfsdk:"display_name"`
@@ -83,15 +71,11 @@ func addressPoolEntryAttributes() map[string]schema.Attribute {
 			Computed:            true,
 			MarkdownDescription: "IP family of every prefix in the pool. IPv4 only, today.",
 		},
-		// A List because the platform returns one and nothing here promises an
-		// order, so the provider sorts. Prefixes within a pool cannot overlap,
-		// so the value is its own identity and the order is total.
 		"prefixes": schema.ListAttribute{
 			Computed:            true,
 			ElementType:         types.StringType,
 			MarkdownDescription: "The blocks subnets are allocated from. Sorted lexically by prefix.",
 		},
-		// Same reasoning as `prefixes`.
 		nameExcludeRanges: schema.ListAttribute{
 			Computed:    true,
 			ElementType: types.StringType,
@@ -146,7 +130,6 @@ func (d *addressPoolsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			},
 			nameDisplayNameRegex: displayNameRegexAttribute("pools"),
 			nameState:            stateFilterAttribute("pools", nameState, addressPoolStatesFilter, false),
-			// See ADR 0006.
 			"address_pools": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The pools, sorted by `id`. The order survives a reorder " +
@@ -154,7 +137,6 @@ func (d *addressPoolsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 					"every index after it, so reach for `for_each` rather than `[0]`.",
 				NestedObject: schema.NestedAttributeObject{Attributes: addressPoolEntryAttributes()},
 			},
-			// Built from the same sorted slice, so `ids[i]` names `address_pools[i]`.
 			"ids": schema.ListAttribute{
 				Computed:    true,
 				ElementType: types.StringType,
@@ -186,8 +168,6 @@ func (d *addressPoolsDataSource) Read(ctx context.Context, req datasource.ReadRe
 		return
 	}
 
-	// Sorted once, before the filter, so `ids[i]` keeps naming `address_pools[i]`
-	// and neither moves when the platform returns the same pools in another order.
 	sort.SliceStable(pools, func(i, j int) bool {
 		return deref(pools[i].Id) < deref(pools[j].Id)
 	})
@@ -272,8 +252,6 @@ func (d *addressPoolDataSource) Read(ctx context.Context, req datasource.ReadReq
 		return
 	}
 	if isNotFound(got.HTTPResponse, got.Body) {
-		// A data source that cannot find what it was named is an error: the
-		// subnet about to be planned against it has nowhere to allocate from.
 		resp.Diagnostics.AddError(
 			"No such address pool",
 			fmt.Sprintf("No AddressPool named %q in region %q. Pools are operator-authored; `%s` "+
@@ -301,7 +279,6 @@ func (d *addressPoolDataSource) Read(ctx context.Context, req datasource.ReadReq
 func addressPoolEntryFrom(ctx context.Context, p k0rdent.AddressPool) (addressPoolEntryModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
-	// Copies, so sorting for a stable state does not reorder the response itself.
 	prefixValues := append([]string(nil), p.Prefixes...)
 	sort.Strings(prefixValues)
 	prefixes, d := types.ListValueFrom(ctx, types.StringType, prefixValues)

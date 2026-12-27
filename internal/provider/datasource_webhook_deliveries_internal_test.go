@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,32 +18,21 @@ import (
 
 const testDeliveriesSubscription = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
-// maxDeliveryRequests is more delivery requests than any read here needs.
-// Past it the server fails the test and answers an error, so a read that
-// doesn't stop fails at once rather than when the test times out.
 const maxDeliveryRequests = 10
 
-// deliveriesAPI serves one subscription and its delivery history, newest
-// first, at most page rows a page whatever `limit` asks for. It records the
-// `limit` and `cursor` of every delivery request.
 type deliveryPage struct {
 	deliveries []map[string]any
 	nextCursor string
+	status     int
 }
 
 type deliveriesAPI struct {
-	page       int
-	deliveries []map[string]any
-	// pages, when set, answers these pages in order instead of paging the
-	// delivery slice. It can repeat rows while advancing the cursor.
-	pages []deliveryPage
-	// repeat answers every page with the first one and a cursor, the way a
-	// server whose cursor doesn't advance would.
-	repeat bool
-	// freshCursors gives every response a cursor the read hasn't seen.
+	page         int
+	deliveries   []map[string]any
+	pages        []deliveryPage
+	repeat       bool
 	freshCursors bool
-	// overfill answers a full page whatever `limit` asks for.
-	overfill bool
+	overfill     bool
 
 	mu       sync.Mutex
 	limits   []int
@@ -100,6 +90,10 @@ func (a *deliveriesAPI) writeScriptedDeliveryPage(t *testing.T, w http.ResponseW
 		return
 	}
 	page := a.pages[requests-1]
+	if page.status != 0 {
+		writeTestError(t, w, page.status, "late delivery page denied")
+		return
+	}
 	body := map[string]any{"deliveries": page.deliveries}
 	if page.nextCursor != "" {
 		body["next_cursor"] = page.nextCursor
@@ -131,7 +125,6 @@ func (a *deliveriesAPI) writeDeliveryPage(t *testing.T, w http.ResponseWriter, c
 	writeTestJSON(t, w, http.StatusOK, body)
 }
 
-// testDeliveries is n deliveries, newest first, every third one failed.
 func testDeliveries(n int) []map[string]any {
 	out := make([]map[string]any, n)
 	for i := range out {
@@ -175,9 +168,6 @@ func deliveryIDs(m webhookDeliveriesModel) []string {
 	return ids
 }
 
-// Unset, `limit` is the platform's own default page of 50. The read follows
-// the cursor to get them, asks each page for no more than it still needs, and
-// keeps the platform's newest-first order.
 func TestWebhookDeliveriesFollowTheCursorToTheLimit(t *testing.T) {
 	t.Parallel()
 	api := &deliveriesAPI{page: 20, deliveries: testDeliveries(70)}
@@ -202,8 +192,6 @@ func TestWebhookDeliveriesFollowTheCursorToTheLimit(t *testing.T) {
 	}
 }
 
-// A limit past the contract's largest page asks for 200 at a time. A history
-// shorter than the limit ends where its cursor does, without a warning.
 func TestWebhookDeliveriesPageAtTheContractsMaximum(t *testing.T) {
 	t.Parallel()
 	api := &deliveriesAPI{page: 200, deliveries: testDeliveries(450)}
@@ -222,8 +210,6 @@ func TestWebhookDeliveriesPageAtTheContractsMaximum(t *testing.T) {
 	}
 }
 
-// `status` keeps the deliveries with that status among the newest `limit`,
-// rather than reading on until it has `limit` of them.
 func TestWebhookDeliveriesFilterOnStatusAmongTheNewest(t *testing.T) {
 	t.Parallel()
 	api := &deliveriesAPI{page: 4, deliveries: testDeliveries(30)}
@@ -240,9 +226,6 @@ func TestWebhookDeliveriesFilterOnStatusAmongTheNewest(t *testing.T) {
 	}
 }
 
-// A repeated page with a new cursor doesn't end the read. Later pages still
-// contribute their new rows, each delivery appears once, and reaching the
-// limit raises no warning.
 func TestWebhookDeliveriesReadPastARepeatedPage(t *testing.T) {
 	t.Parallel()
 	deliveries := testDeliveries(4)
@@ -268,7 +251,50 @@ func TestWebhookDeliveriesReadPastARepeatedPage(t *testing.T) {
 	}
 }
 
-// Empty pages with fresh cursors can't keep a read making requests forever.
+func TestWebhookDeliveriesKeepTheFirstVersionOfADuplicate(t *testing.T) {
+	t.Parallel()
+	rows := testDeliveries(3)
+	duplicate := testDeliveries(1)[0]
+	duplicate["attempts"] = 99
+	api := &deliveriesAPI{pages: []deliveryPage{
+		{deliveries: []map[string]any{rows[0], duplicate}, nextCursor: "later"},
+		{deliveries: []map[string]any{duplicate, rows[1], rows[2]}},
+	}}
+	got, resp := readDeliveries(t, api, map[string]tftypes.Value{"limit": tftypes.NewValue(tftypes.Number, 3)})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("read: %v", resp.Diagnostics.Errors())
+	}
+	ids := deliveryIDs(got)
+	if !slices.EqualFunc(ids, rows, func(id string, row map[string]any) bool { return row["id"] == id }) {
+		t.Fatalf("delivery IDs = %v, want the IDs in %v in first-seen order", ids, rows)
+	}
+	if attempts := got.Deliveries[0].Attempts.ValueInt64(); attempts != 1 {
+		t.Errorf("kept %d attempts from a duplicate delivery, want 1 from its first occurrence", attempts)
+	}
+	if !slices.Equal(api.limits, []int{3, 2}) {
+		t.Errorf("requested page limits = %v, want [3 2]", api.limits)
+	}
+}
+
+func TestWebhookDeliveriesPublishNoStateWhenALaterPageFails(t *testing.T) {
+	t.Parallel()
+	api := &deliveriesAPI{pages: []deliveryPage{
+		{deliveries: testDeliveries(1), nextCursor: "later"},
+		{status: http.StatusForbidden},
+	}}
+	_, resp := readDeliveries(t, api, nil)
+	if errors := resp.Diagnostics.Errors(); len(errors) != 1 || !strings.Contains(errors[0].Detail(), "late delivery page denied") {
+		t.Errorf("read errors = %v, want one for the late page denial", errors)
+	}
+	var state webhookDeliveriesModel
+	if diags := resp.State.Get(context.Background(), &state); diags.HasError() {
+		t.Fatalf("read state: %v", diags.Errors())
+	}
+	if state.Deliveries != nil {
+		t.Errorf("state published deliveries %v after a failed page", state.Deliveries)
+	}
+}
+
 func TestWebhookDeliveriesStopAfterEmptyPagesWithFreshCursors(t *testing.T) {
 	t.Parallel()
 	api := &deliveriesAPI{page: 1, repeat: true, freshCursors: true}
@@ -285,8 +311,6 @@ func TestWebhookDeliveriesStopAfterEmptyPagesWithFreshCursors(t *testing.T) {
 	}
 }
 
-// Duplicate-only pages with fresh cursors stop after three pages add nothing.
-// The rows already read stay in the result, and the short read warns.
 func TestWebhookDeliveriesStopAfterDuplicatePagesWithFreshCursors(t *testing.T) {
 	t.Parallel()
 	api := &deliveriesAPI{page: 2, deliveries: testDeliveries(2), repeat: true, freshCursors: true}
@@ -303,8 +327,6 @@ func TestWebhookDeliveriesStopAfterDuplicatePagesWithFreshCursors(t *testing.T) 
 	}
 }
 
-// A cursor that repeats ends the read rather than looping. The delivery read
-// twice is kept once, and the short read warns that later rows may be missing.
 func TestWebhookDeliveriesStopWhenCursorRepeats(t *testing.T) {
 	t.Parallel()
 	api := &deliveriesAPI{page: 3, deliveries: testDeliveries(10), repeat: true}
@@ -321,7 +343,6 @@ func TestWebhookDeliveriesStopWhenCursorRepeats(t *testing.T) {
 	}
 }
 
-// A page fuller than `limit` asked for is cut to the limit.
 func TestWebhookDeliveriesKeepNoMoreThanTheLimit(t *testing.T) {
 	t.Parallel()
 	api := &deliveriesAPI{page: 10, deliveries: testDeliveries(10), overfill: true}
@@ -334,9 +355,6 @@ func TestWebhookDeliveriesKeepNoMoreThanTheLimit(t *testing.T) {
 	}
 }
 
-// The operation answers an empty page for an id the organization doesn't
-// have, so the read checks the subscription is there first. A mistyped id is
-// an error on the attribute, not an endpoint that reads as never sent to.
 func TestWebhookDeliveriesOfAnUnknownSubscriptionIsAnError(t *testing.T) {
 	t.Parallel()
 	api := &deliveriesAPI{page: 2, deliveries: testDeliveries(2)}
@@ -354,11 +372,6 @@ func TestWebhookDeliveriesOfAnUnknownSubscriptionIsAnError(t *testing.T) {
 	}
 }
 
-// Every field the contract gives a delivery reaches the model, and the
-// optional ones it leaves out read as null. `next_attempt_at` reads as null
-// unless a retry is scheduled: the platform keeps one on every delivery, from
-// when it was queued or claimed, and doesn't clear it when the delivery
-// settles.
 func TestWebhookDeliveriesCarryEveryField(t *testing.T) {
 	t.Parallel()
 	api := &deliveriesAPI{page: 2, deliveries: []map[string]any{

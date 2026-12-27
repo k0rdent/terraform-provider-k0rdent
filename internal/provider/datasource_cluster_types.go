@@ -1,9 +1,10 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"net/http"
-	"sort"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -28,10 +29,6 @@ const (
 
 func newClusterTypesDataSource() datasource.DataSource { return &clusterTypesDataSource{} }
 func newClusterTypeDataSource() datasource.DataSource  { return &clusterTypeDataSource{} }
-
-// ---------------------------------------------------------------------------
-// The catalog
-// ---------------------------------------------------------------------------
 
 type clusterTypesDataSource struct{ meta *Meta }
 
@@ -85,7 +82,6 @@ func (d *clusterTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 					"only answer an empty list."
 				return a
 			}(),
-			// See ADR 0006.
 			"cluster_types": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The catalog. Sorted by `id`, then `self_link`. The order holds " +
@@ -147,74 +143,50 @@ func (d *clusterTypesDataSource) Read(ctx context.Context, req datasource.ReadRe
 		return
 	}
 	var params k0rdent.ListClusterTypesParams
-	if !data.IncludeDeprecated.IsNull() && !data.IncludeDeprecated.IsUnknown() {
+	switch {
+	case filter.state != "" && filter.state != string(k0rdent.ClusterTypeVersionStatusAvailable):
+		v := true
+		params.IncludeDeprecated = &v
+	case !data.IncludeDeprecated.IsNull() && !data.IncludeDeprecated.IsUnknown():
 		v := data.IncludeDeprecated.ValueBool()
 		params.IncludeDeprecated = &v
 	}
-	// The platform hides deprecated types unless asked, and one that lists
-	// each type at its latest `available` version hides every type without
-	// one, so a filter for any other status could come back empty. Those
-	// platforms take `includeDeprecated` as an alias of `includeUnavailable`.
-	if filter.state != "" && filter.state != string(k0rdent.ClusterTypeVersionStatusAvailable) {
-		v := true
-		params.IncludeDeprecated = &v
-	}
 
-	// Offset paging is the only way past the first page: a request without it
-	// answers the first page and no `nextPageToken`, and the cursor was never
-	// implemented here. The contract allows a missing collection, `null` and
-	// `[]`, and all three mean no cluster types, which is not an error.
 	listed, ok := listByOffset(&resp.Diagnostics, "cluster types",
 		func(ct k0rdent.ClusterTypeSummary) string { return deref(ct.Id) },
 		func(offset, limit int32) (page[k0rdent.ClusterTypeSummary], error) {
 			params.Offset, params.Limit = &offset, &limit
 			got, err := d.meta.Client.ListClusterTypesWithResponse(ctx, region, &params)
-			if err != nil {
-				return page[k0rdent.ClusterTypeSummary]{}, err
-			}
-			if got.JSON200 == nil {
-				return page[k0rdent.ClusterTypeSummary]{}, unreadPage(got.HTTPResponse, got.Body)
-			}
-			return page[k0rdent.ClusterTypeSummary]{items: got.JSON200.ClusterTypes, total: got.JSON200.TotalCount}, nil
+			return listPageFromResponse(got, err, func(payload *k0rdent.ClusterTypePage) page[k0rdent.ClusterTypeSummary] {
+				return page[k0rdent.ClusterTypeSummary]{items: payload.ClusterTypes, total: payload.TotalCount}
+			})
 		})
 	if !ok {
 		return
 	}
-	data.ClusterTypes = []clusterTypeEntryModel{}
+	listed = slices.DeleteFunc(listed, func(ct k0rdent.ClusterTypeSummary) bool {
+		return !filter.keeps(filterSubject{displayName: &ct.DisplayName, state: string(ct.Status)})
+	})
+	data.ClusterTypes = make([]clusterTypeEntryModel, 0, len(listed))
 	for _, ct := range listed {
-		if !filter.keeps(filterSubject{displayName: &ct.DisplayName, state: string(ct.Status)}) {
-			continue
-		}
-		entry := clusterTypeEntryModel{
+		data.ClusterTypes = append(data.ClusterTypes, clusterTypeEntryModel{
 			ID:          stringOrNull(ct.Id),
 			DisplayName: types.StringValue(ct.DisplayName),
 			Description: stringOrNull(ct.Description),
 			Status:      types.StringValue(string(ct.Status)),
 			SelfLink:    stringOrNull(ct.SelfLink),
-			Version:     types.Int64Null(),
-		}
-		if ct.Version != nil {
-			entry.Version = types.Int64Value(int64(*ct.Version))
-		}
-		data.ClusterTypes = append(data.ClusterTypes, entry)
+			Version:     int64OrNull(ct.Version),
+		})
 	}
 
-	// See ADR 0006.
-	sort.SliceStable(data.ClusterTypes, func(i, j int) bool {
-		a, b := data.ClusterTypes[i], data.ClusterTypes[j]
-		if a.ID.ValueString() != b.ID.ValueString() {
-			return a.ID.ValueString() < b.ID.ValueString()
-		}
-		return a.SelfLink.ValueString() < b.SelfLink.ValueString()
+	slices.SortStableFunc(data.ClusterTypes, func(a, b clusterTypeEntryModel) int {
+		return cmp.Or(cmp.Compare(a.ID.ValueString(), b.ID.ValueString()),
+			cmp.Compare(a.SelfLink.ValueString(), b.SelfLink.ValueString()))
 	})
 
 	data.Region = types.StringValue(region)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
-
-// ---------------------------------------------------------------------------
-// One ClusterType, with its node pools
-// ---------------------------------------------------------------------------
 
 type clusterTypeDataSource struct{ meta *Meta }
 
@@ -294,7 +266,6 @@ func (d *clusterTypeDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 					"Kubernetes-flavoured. There is no catalogue of supported versions, this is " +
 					"the version this type gives you.",
 			},
-			// See ADR 0006.
 			nameNodePools: schema.ListNestedAttribute{
 				Computed:            true,
 				MarkdownDescription: "Node pools defined at the version read. Sorted by `id`.",
@@ -305,8 +276,6 @@ func (d *clusterTypeDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 	documentDataSourceSchema(&resp.Schema)
 }
 
-// clusterTypePoolAttributes is the pool shape, shared by the head-version and
-// the pinned-version data sources.
 func clusterTypePoolAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"id": schema.StringAttribute{
@@ -362,17 +331,18 @@ func (d *clusterTypeDataSource) Read(ctx context.Context, req datasource.ReadReq
 		addAPIError(&resp.Diagnostics, "read the cluster type", httpResp, body, err)
 		return
 	}
-	ct := *got.JSON200
+	data = clusterTypeState(data.ID, region, *got.JSON200)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
 
+func clusterTypeState(id types.String, region string, ct k0rdent.ClusterType) clusterTypeModel {
+	data := clusterTypeModel{ID: id}
 	data.Region = types.StringValue(region)
 	data.DisplayName = types.StringValue(ct.DisplayName)
 	data.Description = stringOrNull(ct.Description)
 	data.Status = types.StringValue(string(ct.Status))
 	data.SelfLink = stringOrNull(ct.SelfLink)
-	data.Version = types.Int64Null()
-	if ct.Version != nil {
-		data.Version = types.Int64Value(int64(*ct.Version))
-	}
+	data.Version = int64OrNull(ct.Version)
 	data.K8sVersion = types.StringNull()
 	if ct.K8s != nil {
 		data.K8sVersion = types.StringValue(ct.K8s.K0sVersion)
@@ -390,18 +360,13 @@ func (d *clusterTypeDataSource) Read(ctx context.Context, req datasource.ReadReq
 			NodeCountMax:     int64OrNull(p.NodeCountMax),
 		})
 	}
-	// Pool ids are unique within a ClusterType, so sorting on one is a total
-	// order and an index into the list is stable across reads.
-	sort.SliceStable(data.NodePools, func(i, j int) bool {
-		return data.NodePools[i].ID.ValueString() < data.NodePools[j].ID.ValueString()
+	slices.SortStableFunc(data.NodePools, func(a, b clusterTypePoolEntryModel) int {
+		return cmp.Compare(a.ID.ValueString(), b.ID.ValueString())
 	})
-
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	return data
 }
 
-// includeUnavailable asks getClusterType for a ClusterType with no `available`
-// version. From API 1.4 the read answers 404 for one without it, which would
-// fail every plan, destroy included. API 1.3 ignores the parameter.
+// API 1.4 hides types without an available version unless explicitly requested.
 func includeUnavailable(_ context.Context, req *http.Request) error {
 	q := req.URL.Query()
 	q.Set("includeUnavailable", "true")
@@ -409,12 +374,6 @@ func includeUnavailable(_ context.Context, req *http.Request) error {
 	return nil
 }
 
-// ValidateConfig refuses `status = "deprecated"` beside
-// `include_deprecated = false`. The platform hides deprecated types unless
-// asked, so the pair can only ever answer an empty list, and a configuration
-// that wrote it meant one of the two. `draft` beside it is not refused: Read
-// asks for the hidden types anyway, and the status filter drops the
-// deprecated ones, so the pair answers the draft types.
 func (d *clusterTypesDataSource) ValidateConfig(ctx context.Context, req datasource.ValidateConfigRequest, resp *datasource.ValidateConfigResponse) {
 	var data clusterTypesModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
@@ -425,7 +384,6 @@ func (d *clusterTypesDataSource) ValidateConfig(ctx context.Context, req datasou
 		data.IncludeDeprecated.IsNull() || data.IncludeDeprecated.IsUnknown() || data.IncludeDeprecated.ValueBool() {
 		return
 	}
-	// Local: configuration validation, no request made.
 	resp.Diagnostics.AddAttributeError(path.Root("include_deprecated"), "Deprecated types excluded and asked for",
 		"`status = \"deprecated\"` asks for deprecated types only, and `include_deprecated = false` "+
 			"leaves them out, so the list would always be empty. Remove `include_deprecated`: "+

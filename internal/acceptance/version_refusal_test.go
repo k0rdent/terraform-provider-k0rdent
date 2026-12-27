@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // The version changes a cluster can't take: an earlier version, and any
@@ -65,15 +67,20 @@ var tokenThrottled = regexp.MustCompile(`(?s)couldn't get an access token.*429 T
 // stale.
 func (c *cliRun) runUnthrottled(again func(), args ...string) (string, int) {
 	c.t.Helper()
-	for attempt := 1; ; attempt++ {
-		out, code := c.runCode(args...)
+	var out string
+	var code int
+	testwait.Retry(c.t.Context(), 3, 0, func(attempt int) (bool, time.Duration) {
+		if attempt > 1 {
+			again()
+		}
+		out, code = c.runCode(args...)
 		if !realAPI || code == 0 || attempt == 3 || !tokenThrottled.MatchString(out) {
-			return out, code
+			return true, 0
 		}
 		c.t.Logf("terraform %v: the token mint was throttled, running it again in a minute", args)
-		time.Sleep(time.Minute)
-		again()
-	}
+		return false, time.Minute
+	})
+	return out, code
 }
 
 // clusterWrites counts every write the provider can send a cluster, from

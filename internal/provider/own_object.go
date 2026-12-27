@@ -15,30 +15,6 @@ import (
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
-// Which object a row is for.
-//
-// An id names an object only while it lives. The contract lets a create take the
-// id of a deleted cluster, instance group, project or security group, and says
-// nothing for the other kinds, so a row bound to the id alone would refresh into
-// whatever another apply made under it later, and a destroy would delete that.
-// The uid is never reused, so every kind with a configured id keeps the uid of
-// the object its row was made for, and a refresh that finds another one under the
-// id drops the row rather than adopting it. A webhook subscription's id is the
-// platform's own UUID, so it needs none of this.
-//
-// A create records the uid the moment the platform names it, in its answer or in
-// the read that claims it, before any wait, so a row whose wait fails is still
-// bound. A row with none recorded takes the first uid it reads: one an import or
-// an earlier version wrote, and a create whose answer couldn't be confirmed. A
-// cluster's destroy checks it too, at every read before a cancel or a delete,
-// since those go by id.
-//
-// The check rests on a live object keeping its uid. The contract says so for a
-// file store and a security group, and calls the uid the handle to record for the
-// rest. A kind that changed it would drop its rows with this warning and need an
-// import, and nothing would be deleted.
-
-// uidKey is the row's uid, as v0.1.0 wrote it.
 var uidKey = privateKey[string]{"uid", "the object's uid"}
 
 func recordUID(ctx context.Context, private privateWriter, uid string) diag.Diagnostics {
@@ -48,8 +24,6 @@ func recordUID(ctx context.Context, private privateWriter, uid string) diag.Diag
 	return uidKey.set(ctx, private, uid)
 }
 
-// heldObject reports whether uid is the object this row is for. A row that
-// holds none, or a read with no uid, is the same.
 func heldObject(ctx context.Context, private privateState, uid string) (string, bool) {
 	if uid == "" {
 		return "", true
@@ -94,11 +68,7 @@ func refreshedOwnObject(ctx context.Context, held privateState, resp *resource.R
 	return true
 }
 
-// droppedFor is each id a refresh in this provider process removed from state
-// because another object held it, mapped to that object's uid. The cluster's
-// create guard warns rather than refuses for that pair, since `terraform destroy`
-// runs the same plan first. Terraform runs a resource's refresh and plan in one
-// process.
+// Process-wide: Terraform runs a resource's refresh and plan in one process.
 var droppedFor sync.Map
 
 func wasDropped(id, uid string) bool {
@@ -125,10 +95,6 @@ func uidDescription(kind string) string {
 		"%s created later under the same `id` gets a different one.", kind, kind)
 }
 
-// uidAttribute is a resource's `uid`, read from the same answer as the uid the
-// row keeps in private state, so the two agree. A null there, from an earlier
-// version's state or a create whose wait failed, plans as unknown so the apply
-// reads one back.
 func uidAttribute(kind string) schema.StringAttribute {
 	return schema.StringAttribute{
 		Computed: true,

@@ -11,13 +11,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// The list reduces a row to identity when the credential's roles there don't
-// read the organization's settings. That row's description is "", whatever
-// the organization holds, so it reads as null rather than as a description
-// that's empty. An organization created before a name and a description were
-// required holds neither, and the platform sends "" for both. The row the
-// organization's admin would get, as the platform sent it on v1.3.0-rc.4,
-// keeps its text.
 func TestAReducedOrganizationRowReadsNoDescription(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/regions/global/organizations" {
@@ -61,8 +54,6 @@ func TestAReducedOrganizationRowReadsNoDescription(t *testing.T) {
 	}
 }
 
-// An organization read by id with no name or description reads null for
-// both, as the same organization does in the list.
 func TestAnOrganizationWithNoDescriptionReadsNull(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeTestJSON(t, w, http.StatusOK, map[string]any{
@@ -86,8 +77,6 @@ func TestAnOrganizationWithNoDescriptionReadsNull(t *testing.T) {
 	}
 }
 
-// projectRows answers the project list with one project that has a name and a
-// description and one that has neither, which the platform sends as "".
 func projectRows(t *testing.T) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -105,7 +94,6 @@ func projectRows(t *testing.T) *httptest.Server {
 	return server
 }
 
-// A project with no name or description reads null for both in the list.
 func TestAProjectWithNoNameOrDescriptionReadsNullInTheList(t *testing.T) {
 	resp := readTestDataSource(t, &projectsDataSource{meta: testClusterMeta(t, projectRows(t).URL, time.Minute)}, nil)
 	if resp.Diagnostics.HasError() {
@@ -155,7 +143,6 @@ func TestProjectIDsFollowTheSortedProjectRows(t *testing.T) {
 	}
 }
 
-// The same project read on its own reads null for both too.
 func TestAProjectWithNoNameOrDescriptionReadsNull(t *testing.T) {
 	resp := readTestDataSource(t, &projectDataSource{meta: testClusterMeta(t, projectRows(t).URL, time.Minute)},
 		map[string]tftypes.Value{"id": str("bare")})

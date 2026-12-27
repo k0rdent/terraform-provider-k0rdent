@@ -12,9 +12,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 )
 
-// A 404 on a VPC's peerings names the VPC where configuration named it. The
-// check on a peering's other side reads the same list and gets the
-// platform's own failure back, which its warning quotes.
 func TestAMissingVPCIsNamedOnlyWhereTheListReportsIt(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/regions/us-texas-1/projects/demo/networking/vpcs/edge/peerings" {

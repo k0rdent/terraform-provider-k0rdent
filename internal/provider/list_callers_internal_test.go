@@ -18,12 +18,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// twoPageList answers any list with one row per page over two pages, and
-// records the cursor and page size each request carried. A caller that drops
-// either gets the first page back forever, which the bound turns into an
-// error, or reads one row.
 type twoPageList struct {
-	key, kind string // the list field, and `type` for a union like Network
+	key, kind string
 	mu        sync.Mutex
 	asked     []string
 }
@@ -55,8 +51,6 @@ func (l *twoPageList) serve(t *testing.T) *httptest.Server {
 	return server
 }
 
-// readTestDataSource runs a data source's Read with every attribute null
-// except those in set.
 func readTestDataSource(t *testing.T, ds datasource.DataSource, set map[string]tftypes.Value) datasource.ReadResponse {
 	t.Helper()
 	ctx := context.Background()
@@ -79,18 +73,12 @@ func readTestDataSource(t *testing.T, ds datasource.DataSource, set map[string]t
 	return resp
 }
 
-// Each cursor list hands the module's token and page size to its own request.
-// The module's tests can't see that: they script the closure, and a closure
-// that dropped the token would pass them. These are the lists whose operations
-// document only the cursor.
 func TestEveryCursorListSendsTheCursorOn(t *testing.T) {
 	cases := []struct {
 		name, key, kind string
 		ds              func(*Meta) datasource.DataSource
 		set             map[string]tftypes.Value
-		// size is the page the operation takes, where it caps one below the
-		// catalog's and answers 422 to more.
-		size int
+		size            int
 	}{
 		{name: "instances", key: "instances", size: instancePageSize,
 			ds: func(m *Meta) datasource.DataSource { return &instancesDataSource{meta: m} }},
@@ -125,7 +113,6 @@ func TestEveryCursorListSendsTheCursorOn(t *testing.T) {
 	}
 }
 
-// The kubeconfig list is read inside a wait, through the module's error form.
 func TestTheKubeconfigListSendsTheCursorOn(t *testing.T) {
 	list := &twoPageList{key: "kubeconfigs"}
 	server := list.serve(t)
@@ -139,19 +126,12 @@ func TestTheKubeconfigListSendsTheCursorOn(t *testing.T) {
 	}
 }
 
-// offsetList answers a list the way the migrated operations do. A request
-// carrying any offset-style parameter gets the offset contract, one carrying
-// none is served the deprecated cursor, and one mixing the two is a 422. Rows
-// come one per page under a totalCount of two, so a caller that advanced
-// `offset` by the limit rather than by the rows it got would skip the second.
 type offsetList struct {
 	key, kind string
-	// repeat serves "a" again at offset 1, as a list sorted newest first does
-	// when a row is created between the two pages.
-	repeat bool
-	mu     sync.Mutex
-	asked  []string // offset/limit, as each offset request carried them
-	cursor int      // requests the cursor path served
+	repeat    bool
+	mu        sync.Mutex
+	asked     []string
+	cursor    int
 }
 
 func (l *offsetList) serve(t *testing.T) *httptest.Server {
@@ -169,8 +149,6 @@ func (l *offsetList) serve(t *testing.T) *httptest.Server {
 			return
 		}
 		if !offsetStyle {
-			// What a caller that fell back would get: a whole list on one
-			// cursor page, which reads as success unless the wire is checked.
 			l.cursor++
 			writeTestJSON(t, w, http.StatusOK, map[string]any{l.key: []any{l.offsetRow("a"), l.offsetRow("b")}})
 			return
@@ -201,9 +179,6 @@ func (l *offsetList) offsetRow(id string) map[string]any {
 	return out
 }
 
-// The lists whose operations document `offset` and `limit` send those and
-// nothing else: `offset` advances by the rows received, `limit` is the
-// contract's largest page, and no `pageToken` or `pageSize` goes out.
 var offsetCallers = []struct {
 	name, key, kind string
 	ds              func(*Meta) datasource.DataSource
@@ -236,8 +211,6 @@ func TestEveryOffsetListSendsOffsetAndLimit(t *testing.T) {
 			if resp.Diagnostics.HasError() {
 				t.Fatalf("read: %v", resp.Diagnostics.Errors())
 			}
-			// A caller back on the cursor reads both rows in one page, so the
-			// row count alone would pass. The path the server took wouldn't.
 			if list.cursor != 0 {
 				t.Errorf("%d requests went down the cursor path", list.cursor)
 			}
@@ -253,10 +226,6 @@ func TestEveryOffsetListSendsOffsetAndLimit(t *testing.T) {
 	}
 }
 
-// An offset is a position, not a row, so a row created ahead of the reader
-// pushes one already read onto the next page. Every offset list drops the
-// second copy: an `ids` list with one id in it twice breaks a configuration
-// that keys a map on it.
 func TestEveryOffsetListDropsARowItReadTwice(t *testing.T) {
 	for _, tc := range offsetCallers {
 		t.Run(tc.name, func(t *testing.T) {

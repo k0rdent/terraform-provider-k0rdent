@@ -4,17 +4,12 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strconv"
-	"strings"
 )
 
-// fakeEvent is one line of a cluster's runtime event log.
 type fakeEvent struct {
 	level, component, stage, message string
 }
 
-// record adds a line to the log of the cluster's current operation. A cluster
-// with no operation keeps no log.
 func (c *cluster) record(level, component, stage, message string) {
 	if c.op == nil {
 		return
@@ -22,21 +17,13 @@ func (c *cluster) record(level, component, stage, message string) {
 	c.events = append(c.events, fakeEvent{level: level, component: component, stage: stage, message: message})
 }
 
-// listClusterRuntimeEvents models the operation's default scope: the lines
-// recorded since the current or last operation started, oldest first, a page
-// of `limit` at a time behind a cursor that's valid only for this cluster.
-// `operation`, `stage` and `since` aren't modelled, because nothing in this
-// repository sends them.
 func (s *state) listClusterRuntimeEvents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit := 100
-	if raw := q.Get("limit"); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > 500 {
-			apiError(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "limit must be between 1 and 500, got "+raw)
-			return
-		}
-		limit = n
+	rawLimit := q.Get("limit")
+	limit, ok := requestLimit(rawLimit, 100, 500)
+	if !ok {
+		apiError(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "limit must be between 1 and 500, got "+rawLimit)
+		return
 	}
 	for _, level := range q["level"] {
 		if !slices.Contains([]string{"ok", "info", "warn", "error"}, level) {
@@ -51,15 +38,10 @@ func (s *state) listClusterRuntimeEvents(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	start := 0
-	if raw := q.Get("after"); raw != "" {
-		id, at, found := strings.Cut(raw, ":")
-		n, err := strconv.Atoi(at)
-		if !found || id != c.id || err != nil || n < 0 || n > len(c.events) {
-			apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "after is not a cursor this cluster issued")
-			return
-		}
-		start = n
+	start, ok := ownedCursor(q.Get("after"), c.id, len(c.events))
+	if !ok {
+		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "after is not a cursor this cluster issued")
+		return
 	}
 	page := []any{}
 	next := start

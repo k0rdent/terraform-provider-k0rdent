@@ -11,13 +11,6 @@ import (
 	"strings"
 )
 
-// The networking slice of the fake: tenant networks, the subnets allocated
-// inside them, and the read-only VPCs the cluster workflow creates.
-//
-// Same rule as the rest of the file: the fake must not agree with itself. Four
-// hazards are modelled here, each of them the reading that breaks a provider
-// which simply echoes what it was sent.
-
 type fakeNetwork struct {
 	id          string
 	uid         string
@@ -26,22 +19,18 @@ type fakeNetwork struct {
 	description *string
 	tags        map[string]string
 
-	// EVPN
 	serviceType string
 	mtu         *int
 	dhcpEnabled *bool
 	dnsServers  *[]string
 	vlanID      string // as written, "auto" included
 
-	// InfiniBand
 	partition string
 	pkey      string
 	index0    *bool
 	ipOverIB  *bool
 
-	clusterID string // non-empty when the cluster lifecycle owns this, not the tenant
-	// What a network the cluster lifecycle made carries beside clusterID: the
-	// UFO Vpc CR name it attaches to and the networkSchema entry it came from.
+	clusterID          string // non-empty when the cluster lifecycle owns this, not the tenant
 	vpc, schemaEntryID string
 	state              string
 	reads              int
@@ -73,28 +62,17 @@ type fakeVPC struct {
 	ownerUID       string
 	backend        string // "nico" carries security groups; "ufo" answers 409
 	securityGroups []string
-	// defaultGroup is the id of the VPC's own default security group, which
-	// an empty binding puts back. Empty on a `ufo` VPC, which has none.
-	defaultGroup string
-	state        string
-	reads        int
+	defaultGroup   string
+	state          string
+	reads          int
 }
 
-// vpcsSegment is the part of a VPC's path after its project.
 const vpcsSegment = "/networking/vpcs/"
 
-// networkPath is the API path of a network.
 func networkPath(id string) string { return "/v1/networking/networks/" + id }
 
-// vpcForOwner is how a VPC comes into being. There is no create operation: the
-// cluster and instance-group workflows make one, which is exactly why
-// the provider exposes VPCs as a data source and not a resource.
 func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 	vpc := "vpc-" + ownerID
-	// The fabric backend, which used to be the constant "nico" for every VPC.
-	// Only a `nico` VPC can carry security groups, the provider has a dedicated
-	// 409 handler that says so, and with one backend in the fake that handler
-	// could never fire. An owner id carrying the marker lands on `ufo` instead.
 	backend := "nico"
 	if strings.Contains(ownerID, ufoBackendMarker) {
 		backend = "ufo"
@@ -106,9 +84,6 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 	}
 	o.vpcs[at{id: vpc}] = v
 
-	// The network and subnet the workflow creates, unless the owner id
-	// asks for a VPC with none. Both are the platform's, not the tenant's, and
-	// the tenant API answers 409 to any write.
 	var prefixes []string
 	if !strings.Contains(ownerID, noSubnetsMarker) {
 		network, subnet := vpc+"-net", vpc+"-net-sub"
@@ -127,7 +102,6 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 		prefixes = append(prefixes, "10.90.0.0/24")
 	}
 
-	// The contract: "Only VPCs on the `nico` fabric backend get one."
 	if backend != "nico" {
 		return
 	}
@@ -141,34 +115,13 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 	v.securityGroups = []string{g.id}
 }
 
-// maxDefaultGroupPrefixes is the most distinct subnet prefixes a default
-// group's rules can cover on API v1.3.0-rc.4. The full mesh for 17 would be
-// 289 ingress rules, over the 256 a group holds.
 const maxDefaultGroupPrefixes = 16
 
-// defaultGroup is a VPC's default security group, as the k0rdent API
-// v1.3.0-rc.4 makes it: one per VPC, owned by it, and bound to it. It's nil
-// for a VPC with no subnet prefixes or more than maxDefaultGroupPrefixes,
-// which gets no default group and starts with an empty binding.
-//
-// The id is `<vpc id>-<8 random hex>-default`. It's random upstream so a
-// tenant group can't claim it first, which also means nothing can derive it:
-// read it off the VPC's binding, or find the group whose ownerId is the VPC's
-// uid. A provider or a test that wrote the id out would pass against a fixed
-// one and fail on a platform.
-//
-// The rules come from the VPC's subnet prefixes, deduplicated and sorted as
-// strings: an `intra-vpc-<i>` ingress permit for every pair of them, both
-// orders and each with itself, then one `intra-vpc-egress-<i>` egress permit
-// from 0.0.0.0/0 to each. No allow-all egress, which rc.3 dropped.
-//
-// It's made `active`. rc.3 makes it `creating` and settles it at once, and the
-// recorded read shows `active`.
 func defaultGroup(v *fakeVPC, prefixes []string) *fakeSecurityGroup {
 	const suffix = "-default"
 	random := make([]byte, 4)
+	// Random as upstream, so no provider or test can derive the id.
 	_, _ = rand.Read(random)
-	// The VPC id is cut to fit 63 characters, never the other two parts.
 	slug := v.id
 	if budget := 63 - len(suffix) - 8 - 1; len(slug) > budget {
 		slug = slug[:budget]
@@ -213,8 +166,6 @@ func defaultGroup(v *fakeVPC, prefixes []string) *fakeSecurityGroup {
 	}
 }
 
-// dropVPC takes a VPC away with its owner, and its default group with it:
-// "removed only when its VPC is". The caller holds s.mu.
 func (o *objects) dropVPC(id string) {
 	if v, ok := o.vpcs[at{id: id}]; ok && v.defaultGroup != "" {
 		delete(o.groupsSec, at{id: v.defaultGroup})
@@ -222,11 +173,6 @@ func (o *objects) dropVPC(id string) {
 	delete(o.vpcs, at{id: id})
 }
 
-// dropOwnerNetwork takes away the network and subnet vpcForOwner made for an
-// owner's VPC. On API v1.3.0-rc.7 on kind, the project's network list holds
-// none for a cluster or an instance group once it's gone. Only the platform's
-// own subnets go. A tenant's can't be there, since createSubnet refuses one under
-// an owner's network. The caller holds s.mu.
 func (o *objects) dropOwnerNetwork(vpc string) {
 	network := vpc + "-net"
 	n, ok := o.networks[at{id: network}]
@@ -243,9 +189,6 @@ func (o *objects) dropOwnerNetwork(vpc string) {
 	}
 }
 
-// refusePlatformWrite writes v1.3.0-rc.7's 409 for a tenant write to a network
-// or subnet a cluster made, and reports whether it did. Those are the
-// platform's: the cluster's workflow makes and removes them.
 func refusePlatformWrite(w http.ResponseWriter, clusterID, message string) bool {
 	if clusterID == "" {
 		return false
@@ -256,17 +199,16 @@ func refusePlatformWrite(w http.ResponseWriter, clusterID, message string) bool 
 
 func ptr[T any](v T) *T { return &v }
 
-func (s *state) listNetworks(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	o := s.in(r)
-	networks, _ := networkKind.list(w, r, o)
-
-	items := make([]any, 0, len(networks))
-	for _, n := range networks {
-		items = append(items, networkJSON(o, n))
+func orZero[T any](p *T) T {
+	if p == nil {
+		var zero T
+		return zero
 	}
-	networkList.serve(w, r, items)
+	return *p
+}
+
+func (s *state) listNetworks(w http.ResponseWriter, r *http.Request) {
+	serveObjects(s, w, r, networkKind, networkList, networkJSON, nil)
 }
 
 func (s *state) createNetwork(w http.ResponseWriter, r *http.Request) {
@@ -306,7 +248,7 @@ func (s *state) createNetwork(w http.ResponseWriter, r *http.Request) {
 			"type must be evpn, infiniband or nvlink, got "+body.Type)
 		return
 	}
-	if body.Type == "evpn" && (body.Evpn == nil || body.Evpn.Type == "") {
+	if body.Type == "evpn" && orZero(body.Evpn).Type == "" {
 		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "evpn.type is required on an evpn network")
 		return
 	}
@@ -326,41 +268,22 @@ func (s *state) createNetwork(w http.ResponseWriter, r *http.Request) {
 		id: id, uid: o.newUID("network", id), kind: body.Type,
 		displayName: body.DisplayName, description: body.Description,
 		mtu: body.MTU, dhcpEnabled: body.DhcpEnabled, dnsServers: body.DNSServers,
-		state: "creating",
-	}
-	if body.Tags != nil {
-		n.tags = *body.Tags
+		tags: orZero(body.Tags), state: "creating",
 	}
 
 	switch body.Type {
 	case "evpn":
 		n.serviceType = body.Evpn.Type
-		// vlan.id reads back as it was written, "auto" included. The API's
-		// network-create workflow reports only the network's id and status,
-		// so nothing writes an allocated VLAN back to the network, and a
-		// real-API run reads "auto" once the network is active.
 		n.vlanID = "auto"
-		if body.Vlan != nil && body.Vlan.ID != nil {
-			n.vlanID = *body.Vlan.ID
+		if vlan := orZero(body.Vlan).ID; vlan != nil {
+			n.vlanID = *vlan
 		}
 	case "infiniband":
-		if body.Infiniband != nil {
-			if body.Infiniband.Partition != nil {
-				n.partition = *body.Infiniband.Partition
-			}
-			n.index0, n.ipOverIB = body.Infiniband.Index0, body.Infiniband.IPOverIB
-		}
-		// The PKey reads back as it was written, and an omitted one stays
-		// omitted. The contract says the platform "may" allocate one, but the
-		// network-create workflow reports only the id and status, so nothing
-		// writes an allocated PKey back to the network.
-		if body.Infiniband != nil && body.Infiniband.Pkey != nil {
-			n.pkey = *body.Infiniband.Pkey
-		}
+		ib := orZero(body.Infiniband)
+		n.partition, n.pkey = orZero(ib.Partition), orZero(ib.Pkey)
+		n.index0, n.ipOverIB = ib.Index0, ib.IPOverIB
 	case "nvlink":
-		if body.Nvlink != nil && body.Nvlink.Partition != nil {
-			n.partition = *body.Nvlink.Partition
-		}
+		n.partition = orZero(orZero(body.Nvlink).Partition)
 	}
 
 	networkKind.put(o, "", id, n)
@@ -368,12 +291,7 @@ func (s *state) createNetwork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *state) getNetwork(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	o := s.in(r)
-	if n, ok := networkKind.read(w, r, o); ok {
-		writeJSON(w, http.StatusOK, networkJSON(o, n))
-	}
+	serveObject(s, w, r, networkKind, networkJSON)
 }
 
 func (s *state) updateNetwork(w http.ResponseWriter, r *http.Request) {
@@ -394,9 +312,6 @@ func (s *state) updateNetwork(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("network %q is provisioned by a cluster and cannot be modified", n.id)) {
 		return
 	}
-	// ASSUMPTION: updateNetwork is a PATCH like updateSecurityGroup, whose
-	// contract says only the fields present change and an empty value clears
-	// one. updateNetwork's own contract does not say how to clear a field.
 	n.displayName = patchString(n.displayName, body.DisplayName)
 	n.description = patchString(n.description, body.Description)
 	if body.Tags != nil {
@@ -405,9 +320,6 @@ func (s *state) updateNetwork(w http.ResponseWriter, r *http.Request) {
 			n.tags = nil
 		}
 	}
-	// v1.3.0-rc.3 writes the three fields in place, in any state, and starts
-	// no workflow, so the network keeps its state: a `failed` one stays
-	// `failed`.
 	writeJSON(w, http.StatusOK, networkJSON(o, n))
 }
 
@@ -422,9 +334,6 @@ func (s *state) deleteNetwork(w http.ResponseWriter, r *http.Request) {
 		!networkKind.admitDelete(w, where, n) {
 		return
 	}
-	// A network with subnets in it is not deletable. A silent cascade would
-	// hide an ordering bug in the provider's dependency graph until a real
-	// landscape returned the 409.
 	if held := subnetKind.under(o, n.id); len(held) > 0 {
 		apiError(w, http.StatusConflict, "CONFLICT",
 			"the network still holds subnet "+held[0].id)
@@ -435,31 +344,19 @@ func (s *state) deleteNetwork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *state) listSubnets(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	subnets, ok := subnetKind.list(w, r, s.in(r))
-	if !ok {
-		return
-	}
-	items := make([]any, 0, len(subnets))
-	for _, sub := range subnets {
-		items = append(items, subnetJSON(sub))
-	}
-	subnetList.serve(w, r, items)
+	serveObjects(s, w, r, subnetKind, subnetList, scopeIndependentJSON(subnetJSON), nil)
 }
 
 func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID              *string   `json:"id"`
-		AddressPool     string    `json:"addressPool"`
-		PrefixLength    int       `json:"prefixLength"`
-		AllocateGateway *bool     `json:"allocateGateway"`
-		ExcludeRanges   *[]string `json:"excludeRanges"`
-		DisplayName     *string   `json:"displayName"`
-		Description     *string   `json:"description"`
-		// The contract takes tags on a subnet's create. The provider sends
-		// only its create token there, and reads it back after a lost answer.
-		Tags *map[string]string `json:"tags"`
+		ID              *string            `json:"id"`
+		AddressPool     string             `json:"addressPool"`
+		PrefixLength    int                `json:"prefixLength"`
+		AllocateGateway *bool              `json:"allocateGateway"`
+		ExcludeRanges   *[]string          `json:"excludeRanges"`
+		DisplayName     *string            `json:"displayName"`
+		Description     *string            `json:"description"`
+		Tags            *map[string]string `json:"tags"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -468,17 +365,12 @@ func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "addressPool is required")
 		return
 	}
-	// Against the named pool's own bounds, not a global 1..32: a provider that
-	// never reads minPrefixLength has to fail here.
 	pool, ok := findAddressPool(body.AddressPool)
 	if !ok {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
 			"addressPool does not resolve in this region: "+body.AddressPool)
 		return
 	}
-	// Asserted rather than ignored: these come from the literal catalog above,
-	// so a failure here is a typo in this file and should say so loudly rather
-	// than silently validating against zero.
 	minLen, minOK := pool["minPrefixLength"].(int)
 	maxLen, maxOK := pool["maxPrefixLength"].(int)
 	prefixes, prefixesOK := pool["prefixes"].([]string)
@@ -510,33 +402,18 @@ func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.subnetSeq++
-	// ASSUMPTION: `excludeRanges` is not echoed on read, so nothing from
-	// body.ExcludeRanges is stored. The contract declares the field on the
-	// create request and on the resource and does not say the values
-	// round-trip; a provider that overwrote its state from the response would
-	// drop the user's ranges and propose recreating the subnet.
 	sub := &fakeSubnet{
 		id: id, uid: o.newUID("subnet", network+"/"+id), network: network, addressPool: body.AddressPool,
 		prefixLength: body.PrefixLength,
 		displayName:  body.DisplayName, description: body.Description,
-		tags: derefTags(body.Tags),
-		// The contract says the CIDR is "empty until `state=active`". A
-		// provider that writes the create response straight to state records
-		// an empty `cidr` and never corrects it.
+		tags:  orZero(body.Tags),
 		state: "creating",
 	}
-	// ASSUMPTION: `excludeRanges` is on the resource, so a read returns it, but
-	// the contract does not say in which of its three spellings. It comes back
-	// as `a-b` ranges, the reading that breaks a provider comparing strings.
 	if body.ExcludeRanges != nil {
 		sub.excludeRanges = asRanges(*body.ExcludeRanges)
 	}
-	// "Server-allocated from the AddressPool": a block inside the pool's
-	// prefix, so a subnet never reads back outside the pool it came from.
 	cidr, last := allocateInPool(prefixes[0], s.subnetSeq, body.PrefixLength)
 	sub.cidr = cidr
-	// "Server-populated when the parent AddressPool is routable and the create
-	// request set `allocateGateway: true`", the last usable host address.
 	if body.AllocateGateway != nil && *body.AllocateGateway && poolIsRoutable(body.AddressPool) {
 		sub.gateway = last
 	}
@@ -546,11 +423,7 @@ func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *state) getSubnet(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if sub, ok := subnetKind.read(w, r, s.in(r)); ok {
-		writeJSON(w, http.StatusOK, subnetJSON(sub))
-	}
+	serveObject(s, w, r, subnetKind, scopeIndependentJSON(subnetJSON))
 }
 
 func (s *state) deleteSubnet(w http.ResponseWriter, r *http.Request) {
@@ -569,47 +442,32 @@ func (s *state) deleteSubnet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *state) listVPCs(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	o := s.in(r)
-	vpcs, _ := vpcKind.list(w, r, o)
-
-	// The owner filters match the owner's uid, as the contract says.
-	items := make([]any, 0, len(vpcs))
-	for _, v := range vpcs {
-		if c := r.URL.Query().Get("clusterId"); c != "" && (v.ownerKind != "cluster" || v.ownerUID != c) {
-			continue
-		}
-		if g := r.URL.Query().Get("instanceGroupId"); g != "" && (v.ownerKind != "instance_group" || v.ownerUID != g) {
-			continue
-		}
-		items = append(items, vpcJSON(o.scope, v))
-	}
-	vpcList.serve(w, r, items)
+	// The owner filters match the owner's uid, not its id.
+	cluster := r.URL.Query().Get("clusterId")
+	group := r.URL.Query().Get("instanceGroupId")
+	serveObjects(s, w, r, vpcKind, vpcList, vpcJSON, func(v *fakeVPC) bool {
+		return (cluster == "" || (v.ownerKind == "cluster" && v.ownerUID == cluster)) &&
+			(group == "" || (v.ownerKind == "instance_group" && v.ownerUID == group))
+	})
 }
 
 func (s *state) getVPC(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	o := s.in(r)
-	if v, ok := vpcKind.read(w, r, o); ok {
-		writeJSON(w, http.StatusOK, vpcJSON(o.scope, v))
+	serveObject(s, w, r, vpcKind, vpcJSON)
+}
+
+func putNetworkField[T any](out map[string]any, key string, value *T) {
+	if value != nil {
+		out[key] = *value
 	}
 }
 
-// orEmpty is a stored optional string as the platform reads it back.
-func orEmpty(p *string) string {
-	if p == nil {
-		return ""
+func networkTags(tags map[string]string) map[string]string {
+	if tags == nil {
+		return map[string]string{}
 	}
-	return *p
+	return tags
 }
 
-// networkJSON is a network as API v1.3.0-rc.5 answers it (mapNetwork,
-// services/compute/internal/service/network.go:707-768, and the Network model,
-// services/compute/internal/model/model.go:1445-1470): `uid`, both timestamps
-// and the network's subnets always, `[]` on the create, and `vpc` and
-// `schemaEntryId` only on a network the cluster lifecycle made.
 func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 	subnets := []any{}
 	for _, sub := range subnetKind.under(o, n.id) {
@@ -624,8 +482,7 @@ func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 		"subnets":   subnets,
 		"createdAt": fixedTime,
 		"updatedAt": fixedTime,
-		// A server-owned tag alongside whatever the tenant set. The provider
-		// must not fold this into `tags`, or every plan proposes removing it.
+		// Populated on purpose: a provider that folds it into tags plans its removal.
 		"systemTags": map[string]string{"managed-by": "fakeapi"},
 	}
 	failureDetail(n.state, out)
@@ -634,35 +491,18 @@ func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 		out["vpc"] = n.vpc
 		out["schemaEntryId"] = n.schemaEntryID
 	}
-	// The platform answers an unset name or description as "", and unset tags
-	// as {}, not by leaving them out (the k0rdent API v1.3.0-dev.3 on kind). A
-	// provider that read those back as values fails its first apply on a
-	// configuration that set none of them.
-	out["displayName"] = orEmpty(n.displayName)
-	out["description"] = orEmpty(n.description)
-	out["tags"] = map[string]string{}
-	if n.tags != nil {
-		out["tags"] = n.tags
-	}
+	out["displayName"] = orZero(n.displayName)
+	out["description"] = orZero(n.description)
+	out["tags"] = networkTags(n.tags)
 
 	switch n.kind {
 	case "evpn":
 		out["evpn"] = map[string]any{"type": n.serviceType}
 		out["vlan"] = map[string]any{"id": n.vlanID}
-		if n.mtu != nil {
-			out["mtu"] = *n.mtu
-		}
-		if n.dhcpEnabled != nil {
-			out["dhcpEnabled"] = *n.dhcpEnabled
-		}
-		if n.dnsServers != nil {
-			out["dnsServers"] = *n.dnsServers
-		}
+		putNetworkField(out, "mtu", n.mtu)
+		putNetworkField(out, "dhcpEnabled", n.dhcpEnabled)
+		putNetworkField(out, "dnsServers", n.dnsServers)
 	case "infiniband":
-		// An unset attribute is left out, as the model's omitempty says
-		// (NetworkInfiniBand, services/compute/internal/model/model.go:1493):
-		// the schema's own infiniband entry answers an empty object, as the
-		// prod landscape's leftover InfiniBand network does.
 		ib := map[string]any{}
 		if n.pkey != "" {
 			ib["pkey"] = n.pkey
@@ -670,12 +510,8 @@ func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 		if n.partition != "" {
 			ib["partition"] = n.partition
 		}
-		if n.index0 != nil {
-			ib["index0"] = *n.index0
-		}
-		if n.ipOverIB != nil {
-			ib["ipOverIb"] = *n.ipOverIB
-		}
+		putNetworkField(ib, "index0", n.index0)
+		putNetworkField(ib, "ipOverIb", n.ipOverIB)
 		out["infiniband"] = ib
 	case "nvlink":
 		if n.partition != "" {
@@ -685,12 +521,6 @@ func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 	return out
 }
 
-// subnetJSON is a subnet as API v1.3.0-rc.5 answers it (mapSubnet,
-// services/compute/internal/service/network.go:778-840): `uid` and both
-// timestamps always, `schemaEntryId` only on a subnet the cluster lifecycle
-// made, and `ipVersion` beside the CIDR, which stay NULL until the create
-// settles `active` (services/compute/db/queries/subnets.sql:78,
-// subnet_callback.sql:37) and are left out until then.
 func subnetJSON(sub *fakeSubnet) map[string]any {
 	out := map[string]any{
 		"id":           sub.id,
@@ -715,33 +545,17 @@ func subnetJSON(sub *fakeSubnet) map[string]any {
 			out["gateway"] = sub.gateway
 		}
 	}
-	// Required since v1.3.0-dev.4: `[]` when none are excluded.
 	out["excludeRanges"] = []string{}
 	if sub.excludeRanges != nil {
 		out["excludeRanges"] = sub.excludeRanges
 	}
-	// "" when unset, as networkJSON. Kind answers unset tags and system tags
-	// as {}, and a create that sends tags gets them back.
-	out["displayName"] = orEmpty(sub.displayName)
-	out["description"] = orEmpty(sub.description)
-	if sub.tags != nil {
-		out["tags"] = sub.tags
-	} else {
-		out["tags"] = map[string]string{}
-	}
+	out["displayName"] = orZero(sub.displayName)
+	out["description"] = orZero(sub.description)
+	out["tags"] = networkTags(sub.tags)
 	out["systemTags"] = map[string]string{}
 	return out
 }
 
-// derefTags is a create's tags, nil when it sent none.
-func derefTags(p *map[string]string) map[string]string {
-	if p == nil {
-		return nil
-	}
-	return *p
-}
-
-// asRanges respells each exclude entry as `first-last`.
 func asRanges(items []string) []string {
 	out := make([]string, 0, len(items))
 	for _, item := range items {
@@ -762,46 +576,26 @@ func asRanges(items []string) []string {
 	return out
 }
 
-func vpcJSON(sc scope, v *fakeVPC) map[string]any {
+func vpcJSON(o *objects, v *fakeVPC) map[string]any {
+	sc := o.scope
 	return map[string]any{
-		"id":  v.id,
-		"uid": v.uid,
-		// The real API names an owned VPC after the networkSchema.vpcs[]
-		// entry it was made from: "fabric" for every VPC on the v1.3.0-rc.5
-		// kind stack, whose seed type has one entry of that id.
-		"displayName": "fabric",
-		"backend":     v.backend,
-		"ownerKind":   v.ownerKind,
-		"ownerId":     v.ownerUID,
-		// Never empty: clearing the binding reinstates the DEFAULT group, which
-		// is why the provider documents this list as always populated.
+		"id":             v.id,
+		"uid":            v.uid,
+		"displayName":    "fabric",
+		"backend":        v.backend,
+		"ownerKind":      v.ownerKind,
+		"ownerId":        v.ownerUID,
 		"securityGroups": v.securityGroups,
 		"state":          v.state,
-		// getVPC's path, which is the contract's example and remoteVpc's shape.
-		"selfLink":  projectPath(sc.region, sc.project) + vpcsSegment + v.id,
-		"ufoCrName": ufoCRName(v.id),
+		"selfLink":       projectPath(sc.region, sc.project) + vpcsSegment + v.id,
+		"ufoCrName":      ufoCRName(v.id),
 	}
 }
 
-// ufoCRName is the name of the UFO Vpc CR behind the VPC id: a VPC's
-// `ufoCrName`, and the `vpc` a network the cluster lifecycle made attaches to.
 func ufoCRName(vpc string) string {
 	return strings.ReplaceAll(vpc, "-", "_")
 }
 
-// The address pool catalog, deliberately more than one page. Every pool
-// answers `excludeRanges`, which v1.3.0-dev.4 makes required, as `[]` when it
-// excludes nothing. The three named pools carry descriptions, as a catalog a
-// landscape's admin has documented does (run rapi-hw-039727 answered one on 2
-// of 11 pools); a kind stack's pools carry none, so its record accepts the
-// difference.
-//
-// ASSUMPTION: nothing in the contract says a catalog is small enough to arrive
-// whole. A fake that returned everything in one page would let a provider that
-// reads the first page and stops pass, and that provider then silently loses
-// pools on any landscape with more of them. The provider asks for the offset
-// contract's largest page, 500, and gets exactly that, so the three named pools
-// are followed by 498 generated ones and the 501st is only on the second page.
 var addressPools = append([]map[string]any{
 	{
 		"id": "tenant", "displayName": "Tenant subnets", "description": "Subnets a tenant makes itself",
@@ -827,9 +621,6 @@ var addressPools = append([]map[string]any{
 	},
 }, generatedAddressPools(498)...)
 
-// generatedAddressPools makes n unroutable pools that exist only to fill pages.
-// Their ids sort between the named pools', so the provider's sorted list ends
-// on `vip` only when it has read every page.
 func generatedAddressPools(n int) []map[string]any {
 	out := make([]map[string]any, 0, n)
 	for i := range n {
@@ -853,9 +644,6 @@ func (s *state) listAddressPools(w http.ResponseWriter, r *http.Request) {
 	addressPoolList.serve(w, r, all)
 }
 
-// findAddressPool resolves the selfLink or the bare id a subnet was created
-// with. Both forms are accepted because the contract types the field as a URI
-// and the platform has been observed answering with a relative path.
 func findAddressPool(ref string) (map[string]any, bool) {
 	for _, pool := range addressPools {
 		if pool["selfLink"] == ref || pool["id"] == ref {
@@ -876,16 +664,8 @@ func (s *state) getAddressPool(w http.ResponseWriter, r *http.Request) {
 	apiError(w, http.StatusNotFound, "NOT_FOUND", "no such address pool")
 }
 
-// A peering create whose id carries this loses the race for its VPC's row
-// lock the first time it is sent, and answers the 503 the contract documents:
-// nothing is written and the create is safe to send again. Every later send
-// of the same id goes through. A real lost lock needs another writer on the
-// same VPC at the same moment, most often a run deleting the cluster that owns
-// it, which a fake cannot stage, so the trigger is a marker in the id.
 const vpcLockLostMarker = "fake-vpc-lock-lost"
 
-// loseVPCLockOnce reports whether this create is the first for its key, and
-// records it. The caller holds s.mu.
 func (s *state) loseVPCLockOnce(sc scope, key string) bool {
 	full := sc.region + "/" + sc.project + "/" + key
 	if s.lockLost[full] {
@@ -899,6 +679,7 @@ func (s *state) loseVPCLockOnce(sc scope, key string) bool {
 }
 
 type fakePeering struct {
+	uid         string
 	id          string
 	vpc         string
 	remoteVPC   string
@@ -910,17 +691,7 @@ type fakePeering struct {
 }
 
 func (s *state) listVPCPeerings(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	peerings, ok := peeringKind.list(w, r, s.in(r))
-	if !ok {
-		return
-	}
-	items := make([]any, 0, len(peerings))
-	for _, p := range peerings {
-		items = append(items, peeringJSON(p))
-	}
-	peeringList.serve(w, r, items)
+	serveObjects(s, w, r, peeringKind, peeringList, peeringJSON, nil)
 }
 
 func (s *state) createVPCPeering(w http.ResponseWriter, r *http.Request) {
@@ -930,22 +701,15 @@ func (s *state) createVPCPeering(w http.ResponseWriter, r *http.Request) {
 		DisplayName *string            `json:"displayName"`
 		Description *string            `json:"description"`
 		Tags        *map[string]string `json:"tags"`
-		// Declared so the fake can refuse them. The contract sets
-		// `additionalProperties: false` and says every server-owned field is
-		// rejected rather than ignored, so a provider that posted back a
-		// resource it had read would get a 400. Modelled because a fake that
-		// quietly accepted the round trip would hide that.
-		SelfLink  *string `json:"selfLink"`
-		State     *string `json:"state"`
-		LocalVpc  *string `json:"localVpc"`
-		ProjectID *string `json:"projectId"`
-		Region    *string `json:"region"`
+		SelfLink    *string            `json:"selfLink"`
+		State       *string            `json:"state"`
+		LocalVpc    *string            `json:"localVpc"`
+		ProjectID   *string            `json:"projectId"`
+		Region      *string            `json:"region"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
-	// In a fixed order, so a body carrying several is refused for the
-	// same one every time.
 	for _, f := range []struct {
 		name    string
 		present bool
@@ -971,24 +735,17 @@ func (s *state) createVPCPeering(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// The contract's shape, in the local VPC's region. A bare id isn't a
-	// URI the platform can resolve.
 	if !strings.HasPrefix(vpcPath(body.RemoteVpc), regionPath(o.scope.region)+"/projects/") ||
 		!strings.Contains(vpcPath(body.RemoteVpc), vpcsSegment) {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
 			"remoteVpc must be /v1/regions/{region}/projects/{project}/networking/vpcs/{id}, in this VPC's region")
 		return
 	}
-	// The whole project-scoped path, not the id: VPC ids repeat across
-	// projects, and the remote may be in another one.
 	if vpcPath(body.RemoteVpc) == projectPath(o.scope.region, o.scope.project)+vpcsSegment+vpc {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
 			"remoteVpc must not be the local VPC")
 		return
 	}
-	// A remote in this project is looked up, and one that isn't there is
-	// this 422, as v1.3.0 answers on kind. One in another project isn't
-	// modelled.
 	ownPrefix := projectPath(o.scope.region, o.scope.project) + vpcsSegment
 	if remote, own := strings.CutPrefix(vpcPath(body.RemoteVpc), ownPrefix); own {
 		if _, found := vpcKind.stateIn(o, remote); !found {
@@ -1000,8 +757,6 @@ func (s *state) createVPCPeering(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if body.ID != nil && strings.Contains(*body.ID, vpcLockLostMarker) && s.loseVPCLockOnce(o.scope, vpc+"/"+*body.ID) {
-		// The contract's body is deliberately generic and carries no
-		// Retry-After, so neither does this one.
 		errorEnvelope(w, http.StatusServiceUnavailable, "", "service temporarily unavailable", nil)
 		return
 	}
@@ -1012,26 +767,16 @@ func (s *state) createVPCPeering(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p := &fakePeering{
-		id: id, vpc: vpc, remoteVPC: body.RemoteVpc,
-		displayName: body.DisplayName, description: body.Description,
-		// ASSUMPTION: this side reaches `active` on its own, with no counterpart
-		// anywhere. That is what makes the half-open case invisible, and it is
-		// what the contract describes: `active` means this side's declaration is
-		// applied, never that traffic flows. A fake that withheld `active` until
-		// both sides existed would let a provider that waits for reachability
-		// pass, and that provider would hang forever on a real landscape.
+		uid: o.newUID("vpc_peering", vpc+"/"+id),
+		id:  id, vpc: vpc, remoteVPC: body.RemoteVpc,
+		displayName: body.DisplayName, description: body.Description, tags: orZero(body.Tags),
 		state: "creating",
-	}
-	if body.Tags != nil {
-		p.tags = *body.Tags
 	}
 	peeringKind.put(o, vpc, id, p)
 
-	writeJSON(w, http.StatusCreated, peeringJSON(p))
+	writeJSON(w, http.StatusCreated, peeringJSON(o, p))
 }
 
-// vpcPath is a VPC reference as a path, with any scheme and host taken off
-// the front, the way a gateway accepts what it issues.
 func vpcPath(ref string) string {
 	if i := strings.Index(ref, "://"); i >= 0 {
 		if j := strings.Index(ref[i+3:], "/"); j >= 0 {
@@ -1042,11 +787,7 @@ func vpcPath(ref string) string {
 }
 
 func (s *state) getVPCPeering(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if p, ok := peeringKind.read(w, r, s.in(r)); ok {
-		writeJSON(w, http.StatusOK, peeringJSON(p))
-	}
+	serveObject(s, w, r, peeringKind, peeringJSON)
 }
 
 func (s *state) deleteVPCPeering(w http.ResponseWriter, r *http.Request) {
@@ -1062,38 +803,29 @@ func (s *state) deleteVPCPeering(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func peeringJSON(p *fakePeering) map[string]any {
+func peeringJSON(o *objects, p *fakePeering) map[string]any {
+	sc := o.scope
+	local := projectPath(sc.region, sc.project) + vpcsSegment + p.vpc
 	out := map[string]any{
-		"id":        p.id,
-		"remoteVpc": p.remoteVPC,
-		"localVpc":  "/v1/networking/vpcs/" + p.vpc,
-		"state":     p.state,
-		"selfLink":  "/v1/networking/vpcs/" + p.vpc + "/peerings/" + p.id,
-		// Server-owned, and deliberately not the same key as `tags`: a provider
-		// that folded these in would propose removing them on every plan.
-		"systemTags": map[string]string{"managed-by": "fakeapi"},
+		"id":         p.id,
+		"uid":        p.uid,
+		"region":     sc.region,
+		"projectId":  sc.project,
+		"remoteVpc":  p.remoteVPC,
+		"localVpc":   local,
+		"state":      p.state,
+		"selfLink":   local + "/peerings/" + p.id,
+		"createdAt":  fixedTime,
+		"updatedAt":  fixedTime,
+		"systemTags": map[string]string{},
+		"tags":       networkTags(p.tags),
 	}
 	failureDetail(p.state, out)
-	// ASSUMPTION: kind has no VPC to peer from, so a real peering's read is
-	// unseen. Networks and subnets from the same service answer an unset name
-	// or description as "" and unset tags as {}, so a peering does too here.
-	out["displayName"] = orEmpty(p.displayName)
-	out["description"] = orEmpty(p.description)
-	out["tags"] = map[string]string{}
-	if p.tags != nil {
-		out["tags"] = p.tags
-	}
+	putNetworkField(out, "displayName", p.displayName)
+	putNetworkField(out, "description", p.description)
 	return out
 }
 
-// setVPCSecurityGroups replaces the whole binding.
-//
-// ASSUMPTION, and the one that matters: an empty list reinstates the default
-// group rather than clearing the binding, and the response reports that group
-// explicitly. The contract is unambiguous about it, and it is modelled because
-// the damaging reading is the intuitive one: a provider whose destroy sends
-// `[]` expecting an empty result would record an empty list in state and then
-// disagree with the platform forever.
 func (s *state) setVPCSecurityGroups(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		SecurityGroups *[]string `json:"securityGroups"`
@@ -1111,40 +843,30 @@ func (s *state) setVPCSecurityGroups(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	o := s.in(r)
 
-	// v1.3.0 on kind answers a binding on a missing VPC with NOT_FOUND in
-	// details, as a create under one does.
-	if _, ok := vpcKind.stateIn(o, r.PathValue("id")); !ok {
+	// NOT_FOUND in details, as recorded, which find's 404 leaves out.
+	target, found := o.vpcs[at{id: r.PathValue("id")}]
+	if !found {
 		vpcKind.missingOnCreate(w, r.PathValue("id"))
 		return
 	}
-	target, _, ok := vpcKind.find(w, r, o)
-	if !ok {
-		return
-	}
-	// The real reason a binding is refused, and the one the upstream message
-	// does not name. The provider attaches a warning saying which backend to
-	// check; this is what makes that path reachable.
 	if target.backend != "nico" {
 		apiError(w, http.StatusConflict, "CONFLICT",
 			"the VPC is not on a fabric backend that carries security groups")
 		return
 	}
 
-	// "A second binding change while this VPC is still `updating` is refused
-	// with `409` rather than queued." Without it a provider that wrote twice
-	// without waiting for the first render would pass here and fail on a
-	// platform.
 	if target.state == "updating" {
 		inUse(w, "the VPC already has a binding change in flight, so wait for it to settle and retry")
 		return
 	}
 
-	// Recorded on v1.3.0-rc.3: every unknown id at once, then another VPC's
-	// default, both with no reason and no details.
 	var unknown []string
+	foreign := ""
 	for _, group := range *body.SecurityGroups {
-		if _, ok := o.groupsSec[at{id: group}]; !ok {
+		if held, known := o.groupsSec[at{id: group}]; !known {
 			unknown = append(unknown, group)
+		} else if foreign == "" && held.ownerKind == "vpc" && held.ownerID != target.uid {
+			foreign = group
 		}
 	}
 	if len(unknown) > 0 {
@@ -1152,38 +874,28 @@ func (s *state) setVPCSecurityGroups(w http.ResponseWriter, r *http.Request) {
 			"validation: unknown security group(s): "+strings.Join(unknown, ", "), nil)
 		return
 	}
-	for _, group := range *body.SecurityGroups {
-		// A default group binds only to its own VPC.
-		if held := o.groupsSec[at{id: group}]; held.ownerKind == "vpc" && held.ownerID != target.uid {
-			errorEnvelope(w, http.StatusUnprocessableEntity, "", fmt.Sprintf(
-				"validation: security group %q is the platform-managed default of a different VPC and "+
-					"cannot be attached to vpc %q; send an empty list to reinstate this VPC's own default",
-				group, target.id), nil)
-			return
-		}
+	if foreign != "" {
+		errorEnvelope(w, http.StatusUnprocessableEntity, "", fmt.Sprintf(
+			"validation: security group %q is the platform-managed default of a different VPC and "+
+				"cannot be attached to vpc %q; send an empty list to reinstate this VPC's own default",
+			foreign, target.id), nil)
+		return
 	}
 
 	if len(*body.SecurityGroups) == 0 && target.defaultGroup == "" {
-		// Read on API v1.3.0-rc.4: a VPC with no default refuses rather than
-		// being left with no group.
 		inUse(w, fmt.Sprintf("conflict: vpc %q has no default security group to fall back to, so its "+
 			"groups cannot be cleared; attach a group explicitly", target.id))
 		return
 	}
 	target.securityGroups = *body.SecurityGroups
 	if len(target.securityGroups) == 0 {
-		// This VPC's own default, by id, which the response names.
 		target.securityGroups = []string{target.defaultGroup}
 	}
 	target.state, target.reads = "updating", 0
 
-	// 202, not 200: accepted, and rendered onto the owner's bundles after.
-	writeJSON(w, http.StatusAccepted, vpcJSON(o.scope, target))
+	writeJSON(w, http.StatusAccepted, vpcJSON(o, target))
 }
 
-// allocateInPool returns the seq-th block of the given length inside a pool's
-// prefix, wrapping when the prefix runs out, and that block's last usable
-// host address. A /31 or /32 has no host to spare, so no address.
 func allocateInPool(prefix string, seq, length int) (cidr, last string) {
 	base := netip.MustParsePrefix(prefix).Masked()
 	start := base.Addr().As4()
@@ -1202,7 +914,6 @@ func allocateInPool(prefix string, seq, length int) (cidr, last string) {
 	return cidr, last
 }
 
-// poolIsRoutable reads `routable` off the catalog entry a pool URI names.
 func poolIsRoutable(uri string) bool {
 	for _, pool := range addressPools {
 		if pool["selfLink"] == uri {

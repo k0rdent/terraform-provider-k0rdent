@@ -18,26 +18,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// The instance power action, Terraform 1.14 and later.
-//
-// Powering a machine off, on or through a restart is something to do once,
-// when asked, and never something a plan converges on, so it's an action and
-// not an attribute of the instance group: it runs only when a configuration
-// invokes it by name, or binds it to a resource with `action_trigger`.
-//
-// # Why it doesn't wait
-//
-// The cancel action waits for the cluster to settle, because the cluster
-// reports where it got to. An instance doesn't. The contract says a 202 is
-// "submitted, not settled", and that it's the last word the API ever gives
-// on an action that succeeds: the hardware controller behind it exposes no
-// power state and no task status to poll. The instance's `state` has
-// `stopping` and `stopped`, and the contract says nothing reaches them yet.
-// So a wait would have nothing to wait for, and every success would end in
-// a timeout. The action reports the 202 and says what it does and doesn't
-// mean. A failure the platform learns of later is the instance's
-// `last_power_action_error`.
-
 var (
 	_ action.Action               = (*instancePowerAction)(nil)
 	_ action.ActionWithConfigure  = (*instancePowerAction)(nil)
@@ -58,14 +38,8 @@ type instancePowerModel struct {
 	Timeouts   timeouts.Value `tfsdk:"timeouts"`
 }
 
-// powerActions are the contract's single-machine power verbs, in its order.
-// The generated client types the path's `action` as a plain string, so the
-// enum is written out here, and the spec constraint test holds it to the
-// contract's.
 var powerActions = []string{"powerOn", "powerOff", "powerCycle", "gracefulShutdown", "gracefulRestart", "forceRestart"}
 
-// The details[0].reason values a refusal of the action carries, from the
-// contract's 404 and 409.
 const (
 	powerTargetUnreachable  = "POWER_TARGET_UNREACHABLE"
 	powerActionInFlight     = "POWER_ACTION_IN_FLIGHT"
@@ -117,8 +91,6 @@ func (a *instancePowerAction) Schema(ctx context.Context, _ action.SchemaRequest
 					"the operating system to shut down or restart, and the others act on the power itself.",
 				Validators: []validator.String{stringvalidator.OneOf(powerActions...)},
 			},
-			// An instance can be in another scope than the provider's, so the
-			// action has to reach it there, as the instance data source does.
 			nameRegion: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Region the instance is in. Defaults to the provider's `region`.",
@@ -141,9 +113,6 @@ func (a *instancePowerAction) Configure(_ context.Context, req action.ConfigureR
 	a.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
 }
 
-// ModifyPlan reads the instance and says what the invoke will do to it, so
-// it's in front of the approval. It sends nothing, and an instance it can't
-// read yet, such as one this run creates, is left to the invoke.
 func (a *instancePowerAction) ModifyPlan(ctx context.Context, req action.ModifyPlanRequest, resp *action.ModifyPlanResponse) {
 	if a.meta == nil {
 		return
@@ -165,8 +134,6 @@ func (a *instancePowerAction) ModifyPlan(ctx context.Context, req action.ModifyP
 	if err != nil || got.JSON200 == nil {
 		return
 	}
-	// Local: decided from the read, nothing sent. The hostname and state
-	// are the platform's words, so they're escaped.
 	resp.Diagnostics.AddWarning(
 		redactDiagnosticText(fmt.Sprintf("Invoking this sends %s to instance %s", data.Action.ValueString(), id)),
 		redactDiagnosticText(fmt.Sprintf("Instance `%s` is `%s` on host `%s` as of this plan. The invoke "+
@@ -185,8 +152,6 @@ func (a *instancePowerAction) Invoke(ctx context.Context, req action.InvokeReque
 	if !ok {
 		return
 	}
-	// The action ends at the answer, so this bounds the one request, which
-	// otherwise waits as long as the platform holds it open.
 	ctx, cancel := withTimeout(ctx, data.Timeouts.Invoke, a.meta.Wait.Timeout, &resp.Diagnostics)
 	defer cancel()
 	if resp.Diagnostics.HasError() {
@@ -200,7 +165,6 @@ func (a *instancePowerAction) Invoke(ctx context.Context, req action.InvokeReque
 	run.power(ctx)
 }
 
-// powerRun is one invocation of the power action.
 type powerRun struct {
 	meta   *Meta
 	target clusterTarget
@@ -210,8 +174,6 @@ type powerRun struct {
 	diags  *diag.Diagnostics
 }
 
-// say streams one progress line to Terraform, which shows it as it arrives,
-// and logs it too.
 func (p powerRun) say(ctx context.Context, format string, args ...any) {
 	msg := redactDiagnosticText(fmt.Sprintf(format, args...))
 	tflog.Info(ctx, msg, map[string]any{"instance": p.id})
@@ -227,8 +189,6 @@ func (p powerRun) power(ctx context.Context) {
 	got, err := p.meta.Client.ExecuteInstancePowerActionWithResponse(ctx, p.target.region, p.target.project, p.id, p.action)
 	switch {
 	case err != nil:
-		// No answer: the request was cut off, by Ctrl-C, the invoke timeout
-		// or the connection, and may have reached the platform before it was.
 		addAdvisedError(p.diags, powerFailed, p.mayHaveLanded(), err)
 		return
 	case got.JSON202 != nil:
@@ -248,8 +208,6 @@ func (p powerRun) power(ctx context.Context) {
 	addAdvisedError(p.diags, powerFailed, p.refusalAdvice(got.HTTPResponse, got.Body), refusal)
 }
 
-// refusalAdvice says what a refused power action means, by who refused it
-// and why. Only a 5xx can have changed anything.
 func (p powerRun) refusalAdvice(resp *http.Response, body []byte) string {
 	apiErr := apiErrorOf(resp, body)
 	status := 0
@@ -296,12 +254,6 @@ func (p powerRun) refusalAdvice(resp *http.Response, body []byte) string {
 	return ""
 }
 
-// mayHaveLanded is the advice for an action that got no answer, or a 5xx: it
-// may have reached the platform. The platform's guard claims every action it
-// accepts, and keeps the claim when it can't tell whether the dispatch
-// started, so a second invoke can be refused although nothing ran. And with
-// the guard off, its own dedup is a fixed 60-second bucket, so a repeat isn't
-// reliably dropped either. Neither way is invoking again known to be safe.
 func (p powerRun) mayHaveLanded() string {
 	return fmt.Sprintf("`%s` may have reached the platform before the request failed, so it may or may not "+
 		"have run. The platform can refuse another power action on this machine for up to its guard "+
@@ -309,8 +261,6 @@ func (p powerRun) mayHaveLanded() string {
 		"`last_power_action_error` and check the host itself.", p.action)
 }
 
-// retryAfterSeconds is how long an in-flight refusal says to wait, from the
-// Retry-After header or, failing that, details[0].metadata.retryAfterSeconds.
 func retryAfterSeconds(resp *http.Response, apiErr *k0rdent.APIError) (int, bool) {
 	if resp != nil {
 		if n, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && n >= 0 {

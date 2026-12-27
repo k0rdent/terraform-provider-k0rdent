@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 func pipelineLateCreateFailure(t *testing.T) {
@@ -132,22 +134,21 @@ func (p *pipelineRun) originalTimedFailure(f *pipelineInitialFailure) *pipelineC
 	p.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	for ctx.Err() == nil {
-		row := p.read(ctx)
-		if row != nil && row.State == "failed" {
-			if row.UID == "" || row.UID != f.uid || f.execution == "" || row.Operation.ExecutionID != f.execution || row.Operation.Status != "failed" {
-				p.t.Fatalf("original create didn't settle failed: POST UID %q execution %q, failed GET UID %q operation %+v",
-					f.uid, f.execution, row.UID, row.Operation)
-			}
-			p.owned[row.UID] = true
-			p.failureCompletion(row)
-			p.requireCreates(1)
-			return row
-		}
-		time.Sleep(100 * time.Millisecond)
+	var row *pipelineCluster
+	if !testwait.Until(ctx, 100*time.Millisecond, func() bool {
+		row = p.read(ctx)
+		return row != nil && row.State == "failed"
+	}) {
+		p.t.Fatal("the original create didn't reach failed within 5 seconds")
 	}
-	p.t.Fatal("the original create didn't reach failed within 5 seconds")
-	return nil
+	if row.UID == "" || row.UID != f.uid || f.execution == "" || row.Operation.ExecutionID != f.execution || row.Operation.Status != "failed" {
+		p.t.Fatalf("original create didn't settle failed: POST UID %q execution %q, failed GET UID %q operation %+v",
+			f.uid, f.execution, row.UID, row.Operation)
+	}
+	p.owned[row.UID] = true
+	p.failureCompletion(row)
+	p.requireCreates(1)
+	return row
 }
 
 func (p *pipelineRun) failureCompletion(failed *pipelineCluster) time.Time {

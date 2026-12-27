@@ -18,13 +18,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// The list resources are driven through the plugin protocol, the way
-// `terraform query` reaches them, against a stub of the list operations. The
-// acceptance suite runs real `terraform query` against the fake, with
-// -generate-config-out, and that's where the generated configuration is held
-// to validating and planning clean.
-
-// listAPI is a stub API: the token mint, and whatever routes a test adds.
 func listAPI(t *testing.T, routes map[string]http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -39,8 +32,6 @@ func listAPI(t *testing.T, routes map[string]http.HandlerFunc) *httptest.Server 
 	return api
 }
 
-// paged serves rows one to a page, on the paging style the operation
-// documents, so a list that reads only the first page finds one row.
 func paged(t *testing.T, key string, offset bool, rows ...map[string]any) http.HandlerFunc {
 	t.Helper()
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -72,8 +63,6 @@ func paged(t *testing.T, key string, offset bool, rows ...map[string]any) http.H
 	}
 }
 
-// listServer is the provider's protocol server, configured for us-texas-1
-// and demo against api.
 func listServer(t *testing.T, api string) (tfprotov6.ProviderServer, *tfprotov6.GetProviderSchemaResponse) {
 	t.Helper()
 	ctx := context.Background()
@@ -96,8 +85,6 @@ func listServer(t *testing.T, api string) (tfprotov6.ProviderServer, *tfprotov6.
 	return server, schemas
 }
 
-// listConfigValue is a list block's config with the named values set and
-// everything else null.
 func listConfigValue(t *testing.T, schema *tfprotov6.Schema, set map[string]any) *tfprotov6.DynamicValue {
 	t.Helper()
 	if schema == nil {
@@ -205,8 +192,6 @@ func scopedID(id string, parents ...string) map[string]string {
 	return out
 }
 
-// listCase is one list resource's search: the routes it reads, what its
-// config sets, and what it should find, in order.
 type listCase struct {
 	name     string
 	suffix   string
@@ -351,15 +336,12 @@ func listCases() []listCase {
 					}})
 				}}
 			},
-			want: []map[string]string{{"id": "6f1c2a8e-4d3b-4c5a-9e7f-0a1b2c3d4e5f"}},
-			// The id, never the URL: a receiver URL can carry a token.
+			want:     []map[string]string{{"id": "6f1c2a8e-4d3b-4c5a-9e7f-0a1b2c3d4e5f"}},
 			displays: []string{"6f1c2a8e-4d3b-4c5a-9e7f-0a1b2c3d4e5f"},
 		},
 	}
 }
 
-// Each list resource finds what its list operation returns, every page of it,
-// named by its managed resource's identity, and leaves out what it should.
 func TestEveryListResourceFindsWhatItsOperationReturns(t *testing.T) {
 	t.Parallel()
 	covered := map[string]bool{}
@@ -377,10 +359,6 @@ func TestEveryListResourceFindsWhatItsOperationReturns(t *testing.T) {
 	}
 }
 
-// Every managed resource has a list resource of the same name, so
-// `terraform query` can adopt all of them. A resource added without one fails
-// here: its platform type either has a public list operation, and then it
-// needs the list resource, or it hasn't, and then this is where to say so.
 func TestEveryResourceHasAListResource(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -410,8 +388,6 @@ func TestEveryResourceHasAListResource(t *testing.T) {
 	}
 }
 
-// securityGroupAPI lists two groups and reads each. gone, when set, is a
-// group the list names and the read then finds deleted.
 func securityGroupAPI(t *testing.T, gone string) *httptest.Server {
 	t.Helper()
 	return listAPI(t, map[string]http.HandlerFunc{
@@ -435,9 +411,6 @@ func securityGroupAPI(t *testing.T, gone string) *httptest.Server {
 	})
 }
 
-// With include_resource, each result carries the object as an `import` block
-// naming the same identity lands it in state. That's the guarantee the
-// generated configuration rests on, so the two are compared value for value.
 func TestIncludeResourceIsWhatAnImportReads(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -477,7 +450,6 @@ func TestClusterListIncludesResourceWithoutPrivateState(t *testing.T) {
 	}
 }
 
-// identityValue is an identity object with the named strings set.
 func identityValue(t *testing.T, server tfprotov6.ProviderServer, typeName string, set map[string]string) tftypes.Value {
 	t.Helper()
 	obj, ok := identityType(t, server, typeName).(tftypes.Object)
@@ -495,8 +467,6 @@ func identityValue(t *testing.T, server tfprotov6.ProviderServer, typeName strin
 	return tftypes.NewValue(obj, values)
 }
 
-// An object deleted between the list and its read is left out, rather than
-// offered for an import that would fail.
 func TestAnObjectGoneBeforeItsReadIsLeftOut(t *testing.T) {
 	t.Parallel()
 	got, diags := runList(t, securityGroupAPI(t, "lab").URL, securityGroupResourceSuffix, nil, true, 100)
@@ -508,10 +478,6 @@ func TestAnObjectGoneBeforeItsReadIsLeftOut(t *testing.T) {
 	}
 }
 
-// The `limit` a list block sets, 100 by default, caps the results, counted
-// after an object gone before its read is dropped, so a vanished one doesn't
-// cost a place. With include_resource it caps the reads too, and a list cut
-// short says so.
 func TestAListStopsAtItsLimit(t *testing.T) {
 	t.Parallel()
 	var reads atomic.Int32
@@ -541,14 +507,12 @@ func TestAListStopsAtItsLimit(t *testing.T) {
 		t.Error("nothing said the list stopped at its limit")
 	}
 
-	// A list that fits its limit says nothing about it.
 	_, diags = runList(t, api.URL, securityGroupResourceSuffix, nil, false, 4)
 	if warned(diags, "limit") {
 		t.Error("a list that fit its limit warned about it")
 	}
 }
 
-// warned is whether any warning's summary or detail mentions want.
 func warned(diags []*tfprotov6.Diagnostic, want string) bool {
 	for _, d := range diags {
 		if d.Severity == tfprotov6.DiagnosticSeverityWarning && strings.Contains(d.Summary+" "+d.Detail, want) {
@@ -558,9 +522,6 @@ func warned(diags []*tfprotov6.Diagnostic, want string) bool {
 	return false
 }
 
-// A read that fails for one object names that object in a warning and the
-// rest of the list still comes back. One object the credential can't read
-// shouldn't hide a project's worth of others.
 func TestAFailedReadIsNamedAndTheRestListed(t *testing.T) {
 	t.Parallel()
 	api := listAPI(t, map[string]http.HandlerFunc{
@@ -589,17 +550,12 @@ func TestAFailedReadIsNamedAndTheRestListed(t *testing.T) {
 		t.Error("nothing named the group that couldn't be read")
 	}
 
-	// It doesn't take a place under the limit either: lab, then locked, which
-	// is left out, then office.
 	got, _ = runList(t, api.URL, securityGroupResourceSuffix, nil, true, 2)
 	if len(got) != 2 || got[1].identity["id"] != "office" {
 		t.Errorf("under a limit of 2 found %v, want lab and office", got)
 	}
 }
 
-// A walk over every network or VPC skips one being deleted, and one gone
-// between the parent list and its own is named and skipped rather than
-// failing the rest. The service account walk skips a project being deleted.
 func TestAWalkSkipsParentsGoingAwayOrGone(t *testing.T) {
 	t.Parallel()
 	refuse := func(what string) http.HandlerFunc {
@@ -654,7 +610,6 @@ func TestAWalkSkipsParentsGoingAwayOrGone(t *testing.T) {
 	})
 }
 
-// A list that fails says why, as the data source's would, and finds nothing.
 func TestAFailedListSaysWhy(t *testing.T) {
 	t.Parallel()
 	api := listAPI(t, map[string]http.HandlerFunc{
@@ -669,8 +624,6 @@ func TestAFailedListSaysWhy(t *testing.T) {
 	}
 }
 
-// A network of a kind this build doesn't know is named in a warning and left
-// out. It can't be imported either, and the rest of the project still can.
 func TestANetworkOfAnUnknownKindIsNamedAndLeftOut(t *testing.T) {
 	t.Parallel()
 	api := listAPI(t, map[string]http.HandlerFunc{

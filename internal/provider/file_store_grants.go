@@ -15,37 +15,21 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// Consumer grants on a file store: what the platform's report on each grant
-// asks of a plan or an update, the memory of re-sends the platform refused,
-// the `consumers` request body, and the warnings a grant raises.
-//
-// The verdicts and the warnings work on plain Go values, so they can be tested
-// without a schema. Only the adapters read framework types or private state:
-// grantReportOf, configuredRefs, readRefused, writeRefused and the two
-// warnOn functions the resource calls.
-
-// grantStatus is the platform's report on one consumer.
 type grantStatus struct {
 	state  string
 	reason string
-	// addresses are the ones the grant resolved to, sorted.
+
 	addresses []string
 }
 
-// grantReport is `consumer_status`, keyed by ref.
 type grantReport map[string]grantStatus
 
-// addressKey is what a refusal is remembered against: the addresses the
-// group had when it was refused, in an order that does not depend on how
-// they were read.
 func (g grantStatus) addressKey() string {
 	addrs := append([]string(nil), g.addresses...)
 	sort.Strings(addrs)
 	return strings.Join(addrs, ",")
 }
 
-// sortedRefs is the report's refs in order, so diagnostics come out the same
-// way every run.
 func (r grantReport) sortedRefs() []string {
 	refs := make([]string, 0, len(r))
 	for ref := range r {
@@ -55,8 +39,6 @@ func (r grantReport) sortedRefs() []string {
 	return refs
 }
 
-// grantReportOf decodes `consumer_status`. A null or unknown map is an empty
-// report.
 func grantReportOf(ctx context.Context, statuses types.Map, diags *diag.Diagnostics) grantReport {
 	if statuses.IsNull() || statuses.IsUnknown() {
 		return nil
@@ -78,8 +60,6 @@ func grantReportOf(ctx context.Context, statuses types.Map, diags *diag.Diagnost
 	return out
 }
 
-// configuredRefs is the keys of `consumers`. An entry not yet known still has
-// a key, and still gets a verdict.
 func configuredRefs(consumers types.Map) []string {
 	if consumers.IsNull() || consumers.IsUnknown() {
 		return nil
@@ -91,23 +71,14 @@ func configuredRefs(consumers types.Map) []string {
 	return refs
 }
 
-// grantVerdicts is what the platform's report asks of the configured
-// consumers.
 type grantVerdicts struct {
-	// resend are drifted groups whose entry goes again, forcing the immediate
-	// re-resolution that the platform otherwise runs on its freshness interval.
 	resend []string
-	// held are drifted groups whose re-send was refused, with addresses that
-	// have not moved since. Proposing them again would be refused again.
+
 	held []string
-	// ungrantable are groups whose entry must not go again: the id may now
-	// name machines the grant was never meant for.
+
 	ungrantable []string
 }
 
-// judgeGrants reads the report against the configured refs and the re-sends
-// already refused. An entry no longer configured is going anyway, so its
-// verdict asks nothing.
 func judgeGrants(report grantReport, configured []string, refused refusedResends) grantVerdicts {
 	wanted := make(map[string]bool, len(configured))
 	for _, ref := range configured {
@@ -133,17 +104,6 @@ func judgeGrants(report grantReport, configured []string, refused refusedResends
 	return v
 }
 
-// planDiagnostics is what a plan says about the verdicts: a warning for each
-// held re-send, then one for each ungrantable group, or a warning for each
-// re-send the plan proposes when nothing stops it.
-//
-// An ungrantable group comes from the platform's report, not the
-// configuration, and `terraform destroy` runs a normal plan first. So the plan
-// only warns of it, and Update refuses it before it sends anything. A
-// replacement the configuration causes is refused here, since its delete would
-// come before that refusal. One that Terraform forces, with `-replace` or
-// `replace_triggered_by`, reaches the provider as an update, so it only warns:
-// the store is deleted and the new one is created with the entry.
 func (v grantVerdicts) planDiagnostics(replacing bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for _, ref := range v.held {
@@ -153,12 +113,12 @@ func (v grantVerdicts) planDiagnostics(replacing bool) diag.Diagnostics {
 				"to resolve it again. Its grant still covers the machines it was written against. "+
 				"This plan does not propose the re-send again until the platform's report changes.", ref))
 	}
+	// Refused only here: `terraform destroy` plans too, and Update refuses before it sends.
 	if replacing {
 		diags.Append(v.ungrantableErrors()...)
 		return diags
 	}
 	for _, ref := range v.ungrantable {
-		// Local: the provider's reading of a verdict the API already reported.
 		diags.AddAttributeWarning(path.Root("consumers").AtMapKey(ref), ungrantableSummary,
 			ungrantableReason(ref)+" It can't be granted again. Remove the entry, or point it at the group "+
 				"that should hold the access. Until then, an apply that changes this file store in place "+
@@ -169,7 +129,6 @@ func (v grantVerdicts) planDiagnostics(replacing bool) diag.Diagnostics {
 		return diags
 	}
 	for _, ref := range v.resend {
-		// Local: the provider's reading of a verdict the API already reported.
 		diags.AddAttributeWarning(path.Root("consumers").AtMapKey(ref),
 			"A consumer group will be resolved again",
 			fmt.Sprintf("The instance group %q has changed since its grant was written, so some of its "+
@@ -179,18 +138,9 @@ func (v grantVerdicts) planDiagnostics(replacing bool) diag.Diagnostics {
 	return diags
 }
 
-// ungrantableErrors refuses each ungrantable group. An update raises it
-// before it sends anything, whether the plan warned of it or couldn't check it
-// because the keys were unknown, and so does a plan whose configuration
-// replaces the store.
-//
-// The update refuses whenever this does, even when the keys it resolved to
-// equal state. A drifted group in the same map still asks for a re-send, and
-// a re-send carries every entry, the ungrantable one with it.
 func (v grantVerdicts) ungrantableErrors() diag.Diagnostics {
 	var diags diag.Diagnostics
 	for _, ref := range v.ungrantable {
-		// Local: the provider's reading of a verdict the API already reported.
 		diags.AddAttributeError(path.Root("consumers").AtMapKey(ref), ungrantableSummary,
 			ungrantableReason(ref)+" Sending the entry again would resolve whatever group the id names "+
 				"now, so nothing is sent. Remove the entry, or point it at the group that should hold the access.")
@@ -200,17 +150,13 @@ func (v grantVerdicts) ungrantableErrors() diag.Diagnostics {
 
 const ungrantableSummary = "A consumer group can no longer be granted"
 
-// ungrantableReason is what the platform reports about the group.
 func ungrantableReason(ref string) string {
 	return fmt.Sprintf("The platform reports that the instance group %q is being deleted, or that its "+
 		"id now names a different group than the one the grant came from.", ref)
 }
 
-// refusedResendWarning reports a re-send the platform refused while the rest
-// of the change went through. reason is the platform's own message.
 func refusedResendWarning(refs []string, reason string) diag.Diagnostics {
 	var diags diag.Diagnostics
-	// Local: the platform's refusal is reported by its message alone.
 	diags.AddWarning("A consumer group could not be resolved again",
 		fmt.Sprintf("Sending the drifted entries %q again was refused: %s Their grants still "+
 			"cover the machines they were written against. Anything else in the change was "+
@@ -219,7 +165,6 @@ func refusedResendWarning(refs []string, reason string) diag.Diagnostics {
 	return diags
 }
 
-// refusalMessage is the platform's own message for a refusal, redacted.
 func refusalMessage(resp *http.Response, body []byte) string {
 	var apiErr *k0rdent.APIError
 	if errors.As(k0rdent.CheckResponse(resp, body), &apiErr) && apiErr.Message != "" {
@@ -228,19 +173,14 @@ func refusalMessage(resp *http.Response, body []byte) string {
 	return "the platform gave no reason."
 }
 
-// refusedResends holds, per ref, the addresses a drifted group still had when
-// sending it again was refused. It lives in private state between runs.
 type refusedResends map[string]string
 
-// remember adds refs to the refusals already recorded. A re-send carries
-// every entry, so one group's refusal must not erase another's.
 func (r refusedResends) remember(report grantReport, refs []string) {
 	for _, ref := range refs {
 		r[ref] = report[ref].addressKey()
 	}
 }
 
-// forget drops the refs a re-send just carried successfully.
 func (r refusedResends) forget(refs []string) {
 	for _, ref := range refs {
 		delete(r, ref)
@@ -249,17 +189,14 @@ func (r refusedResends) forget(refs []string) {
 
 var refusedDriftKey = privateKey[refusedResends]{"refused_drift", "the refused re-send"}
 
-// readRefused loads the refusals from private state. Something unreadable
-// there is treated as nothing refused, which at worst proposes a re-send the
-// platform refuses once more.
 func readRefused(ctx context.Context, private privateState) refusedResends {
+	// Unreadable counts as nothing refused: at worst one more refused re-send.
 	if marker, _ := refusedDriftKey.get(ctx, private); marker != nil {
 		return marker
 	}
 	return refusedResends{}
 }
 
-// writeRefused stores the refusals, and clears the key once there are none.
 func writeRefused(ctx context.Context, private privateWriter, marker refusedResends) diag.Diagnostics {
 	if len(marker) == 0 {
 		return refusedDriftKey.clear(ctx, private)
@@ -267,16 +204,8 @@ func writeRefused(ctx context.Context, private privateWriter, marker refusedRese
 	return refusedDriftKey.set(ctx, private, marker)
 }
 
-// warnOnConsumerFailures surfaces a grant that did not settle.
-//
-// A warning rather than an error. `GROUP_MEMBERSHIP_DRIFTED` means an instance
-// group no longer matches its grant and the platform's repair did not stick,
-// while the grant still covers the addresses it resolved to. Failing the apply
-// on it would fail on a scale-up, and saying nothing would leave a mount
-// reaching fewer machines than its owner thinks.
 func warnOnConsumerFailures(ctx context.Context, m fileStoreModel, diags *diag.Diagnostics) {
-	// Only the state and the reason are read. The warnings never name an
-	// address, so a set that fails to decode is no reason to drop them.
+	// Not grantReportOf: no address is named, so one that fails to decode drops no warning.
 	if m.ConsumerStatus.IsNull() || m.ConsumerStatus.IsUnknown() {
 		return
 	}
@@ -320,10 +249,6 @@ func (r grantReport) failureWarnings() diag.Diagnostics {
 	return diags
 }
 
-// consumersRequest maps the configured grants onto the request body. It returns
-// nil for an absent list so that a create omits the field, which is the
-// documented way to ask for a store nobody can mount yet. Update supplies an
-// empty list explicitly; see there for why the two differ.
 func consumersRequest(in []keyedConsumer) *[]k0rdent.Consumer {
 	if in == nil {
 		return nil
@@ -343,10 +268,6 @@ func consumersRequest(in []keyedConsumer) *[]k0rdent.Consumer {
 			entry.AccessLevel = &level
 		}
 		if c.Network != nil {
-			// Allocated from the field rather than written out: the generator
-			// renders this as a pointer to an anonymous struct, and restating
-			// the type means restating its json tags, which can drift. See
-			// zeroPtr.
 			entry.Network = zeroPtr(entry.Network)
 			entry.Network.Type = k0rdent.ConsumerNetworkType(c.Network.Type.ValueString())
 			entry.Network.MacAddress = optionalString(c.Network.MacAddress)
@@ -357,12 +278,7 @@ func consumersRequest(in []keyedConsumer) *[]k0rdent.Consumer {
 	return &out
 }
 
-// warnOnDestroyingABoundStore names what a destroy takes away. A warning, not
-// an error: destroying a store something mounts is sometimes exactly what was
-// meant. It reads prior state, so it needs no request and reports grants as of
-// the last refresh, the same basis as the rest of the plan.
 func warnOnDestroyingABoundStore(ctx context.Context, state fileStoreModel, diags *diag.Diagnostics) {
-	// Not worth failing a plan over: a status that cannot be read names nobody.
 	var ignored diag.Diagnostics
 	diags.Append(grantReportOf(ctx, state.ConsumerStatus, &ignored).destroyWarning(state.ID.ValueString())...)
 }
@@ -403,7 +319,6 @@ func (r grantReport) destroyWarning(storeID string) diag.Diagnostics {
 	}
 	b.WriteString("The data on the store goes with it. A store is not recoverable once deleted, so " +
 		"if this is a migration rather than a decommission, copy the data first.")
-	// The addresses and the store's ID are the platform's words.
 	var diags diag.Diagnostics
 	diags.AddWarning(redactDiagnosticText(summary), redactDiagnosticText(b.String()))
 	return diags
@@ -417,21 +332,6 @@ const (
 	grantMayBeEnforced
 )
 
-// grantEnforced reads one consumer's grant against the FileStore contract.
-//
-// "A drift report never widens or narrows a grant": a `failed` verdict from
-// the drift sweep writes only the state and the reason, and the sweep only
-// examines entries that authored addresses. So GROUP_MEMBERSHIP_DRIFTED,
-// GROUP_NO_LONGER_GRANTABLE ("the grant is not altered on its own"),
-// GROUP_MEMBER_SET_EMPTY, GROUP_NO_READY_HOSTS and NETWORK_MATCHED_NO_INTERFACE
-// on an entry with addresses leave that grant enforced. The same reasons with
-// no addresses come from a first write that authored nothing.
-//
-// "While that repair is under way the entry reads `creating` with no reason at
-// all", and a first grant not yet applied reads the same, so `creating` with
-// addresses may or may not be enforced. GRANT_ENFORCEMENT_UNAVAILABLE is a
-// consumer that "cannot be enforced". `deleting` is a revocation the
-// configuration already asked for.
 func grantEnforced(cs grantStatus) grantEnforcement {
 	hasAddresses := len(cs.addresses) > 0
 	switch cs.state {
@@ -441,6 +341,7 @@ func grantEnforced(cs grantStatus) grantEnforcement {
 		if hasAddresses {
 			return grantMayBeEnforced
 		}
+	// A drift report never changes a grant, so `failed` with addresses is still enforced.
 	case string(k0rdent.FileStoreConsumerStatusStateFailed):
 		switch cs.reason {
 		case string(k0rdent.FileStoreConsumerStateReasonGROUPMEMBERSHIPDRIFTED),

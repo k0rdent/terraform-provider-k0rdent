@@ -17,30 +17,15 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// clusterTypeRefMatch says whether a `clusterType` value returned by the server
-// is the same binding the user asked for, and how it differed.
 type clusterTypeRefMatch int
 
 const (
-	// refMismatch means the two values name different things. Real drift.
 	refMismatch clusterTypeRefMatch = iota
-	// refIdentical means the server echoed the value byte for byte.
 	refIdentical
-	// refSameOrigin means the two differ only in scheme and host.
 	refSameOrigin
-	// refVersionResolved means the server added a `/versions/{id}` segment to the
-	// unversioned value the user wrote.
 	refVersionResolved
 )
 
-// clusterTypeRefEquivalent compares the `clusterType` a user wrote against the
-// value the server returned and reports whether they name the same binding.
-//
-// `clusterType` is immutable after create and the one field a user types by hand,
-// so a value that does not read back identical proposes a change on every plan
-// forever. Two differences are legitimate: a relative path where an absolute URL was
-// sent, and an unversioned reference resolved to a pinned `/versions/{id}`. Any
-// other difference is the replacement a genuinely re-bound cluster deserves.
 func clusterTypeRefEquivalent(configured, returned string) clusterTypeRefMatch {
 	if configured == returned {
 		return refIdentical
@@ -52,9 +37,6 @@ func clusterTypeRefEquivalent(configured, returned string) clusterTypeRefMatch {
 		return refMismatch
 	}
 
-	// A differing host is a different binding, an https-to-http downgrade
-	// included, so the origins are compared rather than just whether each side
-	// carried one. One relative side is the documented normalization.
 	sameOrigin := wantOrigin == gotOrigin || wantOrigin == "" || gotOrigin == ""
 
 	if wantPath == gotPath {
@@ -68,9 +50,7 @@ func clusterTypeRefEquivalent(configured, returned string) clusterTypeRefMatch {
 		}
 	}
 
-	// The user wrote the head form and the server answered with a version pinned
-	// under it, in that direction only: a pinned version answered with the head
-	// has dropped the pin, which is a different binding.
+	// One direction only: a pin answered with the head has dropped the pin.
 	if rest, ok := strings.CutPrefix(gotPath, wantPath+versionsSegment); ok && rest != "" && !strings.Contains(rest, "/") && sameOrigin {
 		return refVersionResolved
 	}
@@ -78,23 +58,12 @@ func clusterTypeRefEquivalent(configured, returned string) clusterTypeRefMatch {
 	return refMismatch
 }
 
-// clusterTypeRefReplacement decides when a changed `cluster_type` means the
-// resource has to be replaced.
-//
-// A plain `RequiresReplace()` destroys running clusters here: on import the resource
-// adopts a resolved `/versions/{id}` reference, and the next plan then proposes
-// replacing a running cluster with nobody having changed anything. That was
-// observed, not predicted. Replacement therefore turns on whether the two references
-// name the same binding, not on whether the strings match. Another version of the
-// same ClusterType is a cluster's exception, since the platform upgrades it in place:
-// see clusterTypeVersionGuard.
 func clusterTypeRefReplacement() planmodifier.String {
 	const desc = "replaced only when the new reference names a different ClusterType binding, " +
 		"not merely a different spelling of the same one"
 	return stringplanmodifier.RequiresReplaceIf(clusterTypeRefRequiresReplace, desc, desc)
 }
 
-// Whether two references name one ClusterType, at any version or none.
 func sameClusterType(a, b string) bool {
 	pa, oa := refPath(a)
 	pb, ob := refPath(b)
@@ -110,9 +79,6 @@ func clusterTypeRefRequiresReplace(ctx context.Context, req planmodifier.StringR
 	resp.RequiresReplace = refNamesAnotherBinding(req.ConfigValue, req.StateValue, storedResolvedRef(ctx, req.State))
 }
 
-// refNamesAnotherBinding says whether configured names another binding than the one
-// stored, and than the one the platform resolved it to. An unknown or null
-// value is no change: nothing known differs yet.
 func refNamesAnotherBinding(configured, stored, resolved types.String) bool {
 	if configured.IsNull() || configured.IsUnknown() || stored.IsNull() {
 		return false
@@ -121,24 +87,16 @@ func refNamesAnotherBinding(configured, stored, resolved types.String) bool {
 	if c == s || clusterTypeRefEquivalent(c, s) != refMismatch {
 		return false
 	}
-	// The stored value may be the unversioned spelling an import chose while the
-	// configuration pins the very version it resolved to, and the same binding
-	// spelled differently is never a replacement.
 	r := resolved.ValueString()
 	return r == "" || clusterTypeRefEquivalent(c, r) == refMismatch
 }
 
-// storedResolvedRef is the `cluster_type_resolved` in state, null for a kind
-// without one.
 func storedResolvedRef(ctx context.Context, state tfsdk.State) types.String {
 	var resolved types.String
 	state.GetAttribute(ctx, path.Root("cluster_type_resolved"), &resolved)
 	return resolved
 }
 
-// Reduces a reference to its path and its origin, the origin being empty for a
-// relative reference. A reference carrying a query string or fragment is treated as
-// unparseable rather than silently trimmed: nothing in the contract produces one.
 func refPath(ref string) (path, origin string) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -155,8 +113,6 @@ func refPath(ref string) (path, origin string) {
 	if u.Host == "" {
 		return path, ""
 	}
-	// A hostname is case-insensitive and the default port is not part of the
-	// origin, so neither spelling names a different ClusterType.
 	scheme := strings.ToLower(u.Scheme)
 	host := strings.ToLower(u.Host)
 	switch scheme {
@@ -168,9 +124,6 @@ func refPath(ref string) (path, origin string) {
 	return path, scheme + "://" + host
 }
 
-// clusterTypeCreateRef is the `clusterType` a create sends: the path of an absolute
-// URL, the value as written otherwise. The platform's create parses only the path
-// form, and the origin is no part of which ClusterType a reference names.
 func clusterTypeCreateRef(ref string) string {
 	if p, ok := clusterTypeSentPath(ref); ok && p != ref {
 		return p
@@ -178,10 +131,6 @@ func clusterTypeCreateRef(ref string) string {
 	return ref
 }
 
-// clusterTypeRefForm refuses a `cluster_type` value the platform's create answers
-// with 422 "clusterType is not a valid ClusterType URI", at plan rather than after
-// the plan was approved: the contract types the field `uri-reference`, so it refuses
-// nothing itself.
 var clusterTypeRefForm = stringCheck{
 	described: described("must be a ClusterType reference, " + clusterTypeRefFormText),
 	check: func(ref string) (string, string) {
@@ -197,12 +146,7 @@ var clusterTypeRefForm = stringCheck{
 	},
 }
 
-// refuseClusterTypeRegionMove fails a plan whose `cluster_type` names a region other
-// than the one the resource resolves to, when both are known.
-//
-// The platform's create refuses this with 422 "clusterType region ... does not match
-// ... region" after the plan approved it. Skipped whenever either value is unknown: a
-// `cluster_type` a data source fills during the apply can't be checked yet.
+// Call after scope resolution: until then the plan's region can be null, which skips the check.
 func refuseClusterTypeRegionMove(ctx context.Context, plan tfsdk.Plan, diags *diag.Diagnostics, kind string) {
 	var clusterType, region types.String
 	if plan.GetAttribute(ctx, path.Root(nameClusterType), &clusterType).HasError() ||
@@ -226,25 +170,12 @@ func refuseClusterTypeRegionMove(ctx context.Context, plan tfsdk.Plan, diags *di
 			ResourceName(clusterTypeDataSourceSuffix), region.ValueString()))
 }
 
-// Splits a reference into its ClusterType id and its version id, the second empty for
-// an unversioned reference.
 func refTypeAndVersion(ref string) (typeID, versionID string) {
 	p, _ := refPath(ref)
 	base, versionID, _ := strings.Cut(p, versionsSegment)
 	return base[strings.LastIndex(base, "/")+1:], versionID
 }
 
-// importedClusterTypeRef chooses how an import records `cluster_type`.
-//
-// The platform answers with the version it bound, and an import has no configuration
-// to say which spelling was written, so the unversioned `self_link` the examples use
-// is recorded whenever it still binds the newest `available` version. A pin to
-// anything else is kept as reported, since the unversioned form would then mean a
-// different version. `cluster_type_resolved` records the pin either way.
-//
-// "Current" comes from the version list, not the ClusterType's own versionId: the
-// contract says getClusterType resolves to the newest row whatever its status, a
-// draft included, which is not what a create binds.
 func importedClusterTypeRef(ctx context.Context, meta *Meta, region string, returned types.String) types.String {
 	ref := returned.ValueString()
 	typeID, versionID := refTypeAndVersion(ref)
@@ -265,8 +196,6 @@ func importedClusterTypeRef(ctx context.Context, meta *Meta, region string, retu
 	return types.StringValue(head)
 }
 
-// The version id an unversioned reference binds: the highest-numbered `available`
-// version, or "" when there's none.
 func newestAvailable(versions []k0rdent.ClusterTypeVersion) string {
 	best, id := int32(-1), ""
 	for _, v := range versions {
@@ -278,4 +207,14 @@ func newestAvailable(versions []k0rdent.ClusterTypeVersion) string {
 		}
 	}
 	return id
+}
+
+func listVersions(ctx context.Context, m *Meta, region, typeID string, diags *diag.Diagnostics) ([]k0rdent.ClusterTypeVersion, bool) {
+	got, err := m.Client.ListClusterTypeVersionsWithResponse(ctx, region, typeID, nil)
+	if err != nil || got.JSON200 == nil {
+		httpResp, body := got.HTTPResult()
+		addAPIError(diags, "list the cluster type's versions", httpResp, body, err)
+		return nil, false
+	}
+	return got.JSON200.Versions, true
 }

@@ -37,8 +37,9 @@ func pinnedArchive(tool string) (auditArchive, error) {
 			"darwin/arm64": {"aarch64-apple-darwin", "68516d45723aac36e9c87c47d56e8418009fcb919c6ceb44514d85b9d0c1c011"},
 		}
 		spec := platforms[platform]
-		p.filename, p.sha = "zizmor-"+version+"-"+spec[0]+".tar.gz", spec[1]
-		p.url = "https://github.com/zizmorcore/zizmor/releases/download/v" + version + "/zizmor-" + spec[0] + ".tar.gz"
+		platformArchive := spec[0] + ".tar.gz"
+		p.filename, p.sha = "zizmor-"+version+"-"+platformArchive, spec[1]
+		p.url = "https://github.com/zizmorcore/zizmor/releases/download/v" + version + "/zizmor-" + platformArchive
 	}
 	if p.sha == "" {
 		return p, fmt.Errorf("no %s build for %s", tool, platform)

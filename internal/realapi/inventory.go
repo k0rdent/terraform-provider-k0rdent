@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -197,7 +198,6 @@ func (p projectInventory) list(ctx context.Context, wait bool) ([]string, error)
 	return slices.Compact(slices.Sorted(slices.Values(left))), errors.Join(errs...)
 }
 
-// Wait as long as a project destroy does, then name any row still listed.
 func awaitInventory(ctx context.Context, collections []projectInventoryList) error {
 	window := provider.DefaultLeftoverWindow
 	if deadline, ok := ctx.Deadline(); ok {
@@ -300,7 +300,6 @@ func globalInventory(ctx context.Context, c *k0rdent.ClientWithResponses, allowe
 	return left, errors.Join(errs...)
 }
 
-// CheckDestroyedProject reads the regional collections and waits for platform teardown.
 func CheckDestroyedProject(ctx context.Context, c *k0rdent.ClientWithResponses, region, project string) error {
 	left, err := (projectInventory{c, region, project}).list(ctx, true)
 	return inventoryError(region, project, left, err)
@@ -317,14 +316,24 @@ type destroyInventory struct {
 	client                    *k0rdent.ClientWithResponses
 	seedProject, otherProject string
 	steps                     orderedSteps
+	managedResources          map[string]struct{}
 }
 
 func (r *tfRun) destroyAndCheck(ctx context.Context, name, dir, region, project, retainedProject string, targets ...string) error {
+	var types map[string]struct{}
+	var coverageErr error
+	if r.inventory != nil && r.inventory.managedResources != nil {
+		types, coverageErr = r.managedTypes(dir)
+	}
 	err := r.step(ctx, name, dir, append([]string{"destroy", flagAutoApprove, flagNoInput}, targets...)...)
 	if r.inventory == nil || err == errStopped {
 		return stopped(err)
 	}
-	return errors.Join(err, r.checkDestroyInventory(ctx, name, region, project, retainedProject))
+	err = errors.Join(err, coverageErr, r.checkDestroyInventory(ctx, name, region, project, retainedProject))
+	if err == nil {
+		maps.Copy(r.inventory.managedResources, types)
+	}
+	return err
 }
 
 func (r *tfRun) checkDestroyInventory(ctx context.Context, name, region, project, retainedProject string) error {
@@ -347,7 +356,6 @@ func (r *tfRun) destroyWalkthrough(ctx context.Context, name, dir string, pick w
 	step := name + "-destroy"
 	if r.inventory != nil && walkthroughOwnProject(name) {
 		// The gateway stops serving regional lists once the project is gone.
-		// Keep it until the audit has read the lists after destroying its contents.
 		out, err := r.output(dir, "state", "list")
 		if err != nil {
 			return fmt.Errorf("%s: list Terraform state for the staged destroy: %w", step, err)

@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // A create that stops waiting leaves its row tainted, and the platform can
@@ -225,15 +228,13 @@ func fakeUID(t *testing.T, path string) string {
 // one step of the fake's teardown.
 func awaitFakeGone(t *testing.T, path string) {
 	t.Helper()
-	for range 200 {
+	if !testwait.Retry(context.WithoutCancel(t.Context()), 200, 0, func(_ int) (bool, time.Duration) {
 		status, _, err := readFake(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if status == http.StatusNotFound {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+		return status == http.StatusNotFound, 20 * time.Millisecond
+	}) {
+		t.Fatalf("%s is still there", path)
 	}
-	t.Fatalf("%s is still there", path)
 }

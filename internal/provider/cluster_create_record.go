@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -12,8 +14,6 @@ import (
 
 var createRecordKey = privateKey[createRecord]{"cluster_create", "the cluster create"}
 
-// A completion distinguishes a settled failure from a pending execution.
-// Private state keeps the tag's digest, never the configured token.
 type createRecord struct {
 	UID         string    `json:"uid"`
 	Execution   string    `json:"execution,omitempty"`
@@ -71,4 +71,9 @@ func (r *createRecord) observeTag(uid, token string) {
 
 func (r createRecord) recoversUnattended(onCreateTimeout types.String) bool {
 	return onCreateTimeout.ValueString() == createTimeoutKeeps || r.TokenSent
+}
+
+func tokenDigest(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
 }

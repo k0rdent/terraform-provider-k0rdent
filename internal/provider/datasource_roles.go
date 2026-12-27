@@ -22,14 +22,6 @@ const rolesDataSourceSuffix = nameRoles
 
 func newRolesDataSource() datasource.DataSource { return &rolesDataSource{} }
 
-// rolesDataSource lists the roles an organization defines, over listRoles.
-//
-// It exists for the service account resource's `roles`, which take a role's `id`.
-// The contract's service account examples name roles with dots
-// (`compute.deployer`), and on the dev.4 stack those are refused with
-// `role "compute.deployer" does not exist`, while the ids listRoles answers
-// (`compute-admin`) are accepted. So the id is what a binding names, and this
-// is where a configuration reads one rather than writing a literal.
 type rolesDataSource struct{ meta *Meta }
 
 type rolesModel struct {
@@ -71,7 +63,6 @@ func (d *rolesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 				Validators: []validator.String{oneOfEnum(k0rdent.RoleScopesValues())},
 			},
 			nameDisplayNameRegex: displayNameRegexAttribute(nameRoles),
-			// A List because a catalog has to be indexable and a Set is not.
 			nameRoles: schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The roles, sorted by `id`. Address them with `for_each` rather " +
@@ -134,33 +125,23 @@ func (d *rolesDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		func(offset, limit int32) (page[k0rdent.Role], error) {
 			params.Offset, params.Limit = &offset, &limit
 			got, err := d.meta.Client.ListRolesWithResponse(ctx, org, &params)
-			if err != nil {
-				return page[k0rdent.Role]{}, err
-			}
-			if got.JSON200 == nil {
-				return page[k0rdent.Role]{}, unreadPage(got.HTTPResponse, got.Body)
-			}
-			return page[k0rdent.Role]{items: rowsOf(got.JSON200.Roles), total: got.JSON200.TotalCount}, nil
+			return listPageFromResponse(got, err, func(payload *k0rdent.RolePage) page[k0rdent.Role] {
+				return page[k0rdent.Role]{items: rowsOf(payload.Roles), total: payload.TotalCount}
+			})
 		})
 	if !ok {
 		return
 	}
 	sort.Slice(roles, func(i, j int) bool { return roles[i].Id < roles[j].Id })
 
-	data.Roles = []roleEntryModel{}
-	ids := []string{}
+	scope := k0rdent.RoleScopes(data.Scope.ValueString())
+	roles = slices.DeleteFunc(roles, func(r k0rdent.Role) bool {
+		return (!data.Scope.IsNull() && !slices.Contains(r.Scopes, scope)) ||
+			!filter.keeps(filterSubject{displayName: &r.DisplayName})
+	})
+	data.Roles = make([]roleEntryModel, 0, len(roles))
 	for _, r := range roles {
-		scopes := make([]string, len(r.Scopes))
-		for i, s := range r.Scopes {
-			scopes[i] = string(s)
-		}
-		if !data.Scope.IsNull() && !slices.Contains(scopes, data.Scope.ValueString()) {
-			continue
-		}
-		if !filter.keeps(filterSubject{displayName: &r.DisplayName}) {
-			continue
-		}
-		scopeList, diags := types.ListValueFrom(ctx, types.StringType, scopes)
+		scopeList, diags := types.ListValueFrom(ctx, types.StringType, enumStrings(r.Scopes...))
 		resp.Diagnostics.Append(diags...)
 		perms, diags := types.ListValueFrom(ctx, types.StringType, r.Permissions)
 		resp.Diagnostics.Append(diags...)
@@ -171,9 +152,8 @@ func (d *rolesDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 			Scopes:      scopeList,
 			Permissions: perms,
 		})
-		ids = append(ids, r.Id)
 	}
-	list, diags := types.ListValueFrom(ctx, types.StringType, ids)
+	list, diags := listedIDs(ctx, data.Roles, func(row roleEntryModel) types.String { return row.ID })
 	resp.Diagnostics.Append(diags...)
 	data.IDs = list
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)

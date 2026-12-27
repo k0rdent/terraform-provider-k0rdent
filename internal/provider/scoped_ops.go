@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -11,26 +12,15 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-// scopedOps is the part of a region-and-project resource's CRUD that every such
-// resource does the same way: the refresh, the destroy, an update's read-back,
-// and the resume of a create an earlier apply stopped waiting for. A resource
-// declares one, and keeps its Create and its Update's own requests.
 type scopedOps[M scopedModel, B any] struct {
-	meta   *Meta
-	states stateKind[B]
-	// reader reads the object a model names, for a wait.
-	reader func(t clusterTarget, at M) stateRead[B]
-	// read reads the object at names into state, reconciled against prior.
-	read func(ctx context.Context, t clusterTarget, at, prior M) (M, bool, diag.Diagnostics)
-	// ownedBy is the attribute, and its value, that mark an object the platform
-	// owns, which a destroy forgets rather than deletes. Empty for a kind
-	// without one.
+	meta                *Meta
+	states              stateKind[B]
+	reader              func(t clusterTarget, at M) stateRead[B]
+	read                func(ctx context.Context, t clusterTarget, at, prior M) (M, bool, diag.Diagnostics)
 	ownedBy, ownedValue string
-	// refused explains a delete the platform refused, when the kind can.
-	refused func(ctx context.Context, t clusterTarget, at M, diags *diag.Diagnostics)
+	refused             func(ctx context.Context, t clusterTarget, at M, diags *diag.Diagnostics)
 }
 
-// scopedModel is a model the shared steps can address.
 type scopedModel interface {
 	scoped() scopedFields
 }
@@ -43,8 +33,55 @@ type scopedFields struct {
 	timeouts        timeouts.Value
 }
 
-// readObject is one GET of an object for state. Gone is a nil body with no
-// error.
+func beginScoped[M scopedModel, B any](ctx context.Context, get func(context.Context, any) diag.Diagnostics,
+	limit func(timeouts.Value, context.Context, time.Duration) (time.Duration, diag.Diagnostics), diags *diag.Diagnostics,
+	meta *Meta, states stateKind[B], model *M) (context.Context, context.CancelFunc, clusterTarget, bool) {
+	diags.Append(get(ctx, model)...)
+	if diags.HasError() {
+		return ctx, nil, clusterTarget{}, false
+	}
+	at := (*model).scoped()
+	target, ok := resolveScope(meta, at.region, at.project, diags)
+	if !ok {
+		return ctx, nil, target, false
+	}
+	ctx, cancel := withTimeout(ctx, func(ctx context.Context, fallback time.Duration) (time.Duration, diag.Diagnostics) {
+		return limit(at.timeouts, ctx, fallback)
+	}, states.timeout(meta.Wait), diags)
+	if diags.HasError() {
+		cancel()
+		return ctx, nil, target, false
+	}
+	return ctx, cancel, target, true
+}
+
+func (o scopedOps[M, B]) prepareUpdate(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse,
+	provisioning string) (plan, state M, target clusterTarget, ok bool) {
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return plan, state, target, false
+	}
+	prior := state.scoped()
+	target, ok = resolveScope(o.meta, prior.region, prior.project, &resp.Diagnostics)
+	return plan, state, target, ok && !o.resume(ctx, target, plan, state, provisioning, req, resp)
+}
+
+func (o scopedOps[M, B]) updateWithoutWrite(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse,
+	what, provisioning, settling string) {
+	plan, state, target, ok := o.prepareUpdate(ctx, req, resp, what)
+	if !ok {
+		return
+	}
+	if state.scoped().state.ValueString() == creatingState {
+		if err := o.wait(ctx, target, state, what); err != nil {
+			addWaitError(&resp.Diagnostics, provisioning, err)
+			return
+		}
+	}
+	o.readBack(ctx, target, plan, state, what, settling, resp)
+}
+
 func readObject[B any](ctx context.Context, kind string, get stateRead[B]) (*B, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	body, resp, raw, err := get(ctx)
@@ -66,8 +103,6 @@ func (o scopedOps[M, B]) Read(ctx context.Context, req resource.ReadRequest, res
 	o.refresh(ctx, req, resp)
 }
 
-// refresh is Read for a kind with more to record once state is set. It reports
-// the prior and new state, and whether the row is still there.
 func (o scopedOps[M, B]) refresh(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) (prior, state M, kept bool) {
 	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 	if resp.Diagnostics.HasError() {
@@ -94,9 +129,6 @@ func (o scopedOps[M, B]) refresh(ctx context.Context, req resource.ReadRequest, 
 	return prior, state, true
 }
 
-// Delete destroys the object state names with the request send makes. send
-// comes from the resource's own Delete, which is the only code that may
-// reach a DELETE (destroy_rule_internal_test.go).
 func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse,
 	send func(t clusterTarget, at M) func(context.Context) (*http.Response, []byte, error)) {
 	defer syncIdentity(ctx, o.meta, resp.Identity, &resp.Diagnostics, &resp.State)
@@ -124,8 +156,6 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	}
 }
 
-// resume finishes a create an earlier apply stopped waiting for, as
-// resumable.resume describes, waiting for what.
 func (o scopedOps[M, B]) resume(ctx context.Context, t clusterTarget, plan, state M, what string,
 	req resource.UpdateRequest, resp *resource.UpdateResponse) bool {
 	return resumable[M]{
@@ -136,9 +166,6 @@ func (o scopedOps[M, B]) resume(ctx context.Context, t clusterTarget, plan, stat
 	}.resume(ctx, req, resp)
 }
 
-// readBack ends an update: it reads the object until it reports the state the
-// plan expects, waiting for what between reads, and records it. It reports the
-// object recorded, or false after an error under summary.
 func (o scopedOps[M, B]) readBack(ctx context.Context, t clusterTarget, plan, state M, what, summary string,
 	resp *resource.UpdateResponse) (M, bool) {
 	next, found, diags, err := settledRead(ctx, plan.scoped().state, o.states.settle,
@@ -153,7 +180,6 @@ func (o scopedOps[M, B]) readBack(ctx context.Context, t clusterTarget, plan, st
 		return next, false
 	}
 	if !found {
-		// Local: the provider's conclusion from two calls, as in createFinish.
 		resp.Diagnostics.AddError(
 			fmt.Sprintf("The %s disappeared during the update", o.states.name),
 			fmt.Sprintf("Reading %q after the change answered 404.", state.scoped().id),

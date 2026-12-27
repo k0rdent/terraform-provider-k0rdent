@@ -17,18 +17,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// The two read-only forms of a webhook subscription, and the list read both
-// share with the resource.
-//
-// The contract has no read of one subscription. listWebhookSubscriptions
-// answers every subscription the caller's organization has, in one page with
-// no paging parameters, so finding one is that list filtered by id. It also
-// carries each endpoint's delivery health, which is what the singular form is
-// for: whether the endpoint is taking deliveries, read from a configuration
-// that doesn't own the subscription. None of it would belong in the
-// resource, which would plan nothing from it and report it changed on every
-// refresh.
-
 var (
 	_ datasource.DataSource              = (*webhookSubscriptionDataSource)(nil)
 	_ datasource.DataSourceWithConfigure = (*webhookSubscriptionDataSource)(nil)
@@ -47,36 +35,6 @@ func newWebhookSubscriptionsDataSource() datasource.DataSource {
 type webhookSubscriptionDataSource struct{ meta *Meta }
 type webhookSubscriptionsDataSource struct{ meta *Meta }
 
-// listWebhookSubscriptions reads every subscription the caller can see. A row
-// with no id is skipped: nothing can address it, and a model can't hold it.
-func listWebhookSubscriptions(ctx context.Context, meta *Meta) ([]k0rdent.WebhookSubscription, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	got, err := meta.Client.ListWebhookSubscriptionsWithResponse(ctx)
-	if err != nil {
-		addAPIError(&diags, "list the webhook subscriptions", nil, nil, err)
-		return nil, diags
-	}
-	if got.JSON200 == nil {
-		addAPIError(&diags, "list the webhook subscriptions", got.HTTPResponse, got.Body, nil)
-		return nil, diags
-	}
-	// `subscriptions` is required, and `[]` when there are none. A 200
-	// without it isn't the list, and reading it as an empty one would drop
-	// every subscription from state, so the next apply creates them again.
-	if got.JSON200.Subscriptions == nil {
-		diags.AddError("Could not list the webhook subscriptions",
-			fmt.Sprintf("listWebhookSubscriptions answered %d without `subscriptions`.", got.StatusCode()))
-		return nil, diags
-	}
-	rows := slices.DeleteFunc(got.JSON200.Subscriptions, func(s k0rdent.WebhookSubscription) bool { return s.Id == nil })
-	return rows, diags
-}
-
-// findWebhookSubscription is the one subscription id names. found is false
-// when the list answered and it isn't there. The list is the one this run
-// shares across lookups (webhook_list_memo.go), so looking up every
-// subscription in a configuration reads it at most once every
-// webhookListFresh rather than once each.
 func findWebhookSubscription(ctx context.Context, meta *Meta, id string) (k0rdent.WebhookSubscription, bool, diag.Diagnostics) {
 	rows, diags := webhookListOf(meta).list(ctx, meta)
 	if diags.HasError() {
@@ -90,8 +48,6 @@ func findWebhookSubscription(ctx context.Context, meta *Meta, id string) (k0rden
 	return k0rdent.WebhookSubscription{}, false, diags
 }
 
-// webhookSubscriptionView is everything both read-only forms report for one
-// subscription.
 type webhookSubscriptionView struct {
 	ID                      types.String `tfsdk:"id"`
 	URL                     types.String `tfsdk:"url"`
@@ -110,7 +66,6 @@ type webhookSubscriptionView struct {
 func webhookSubscriptionViewFrom(ctx context.Context, row k0rdent.WebhookSubscription) (webhookSubscriptionView, diag.Diagnostics) {
 	events, diags := stringSetOrNull(ctx, row.EventTypes)
 	if row.EventTypes != nil && len(*row.EventTypes) == 0 {
-		// Every event, as an unset filter on the resource reads.
 		events = types.SetNull(types.StringType)
 	}
 	return webhookSubscriptionView{
@@ -129,8 +84,6 @@ func webhookSubscriptionViewFrom(ctx context.Context, row k0rdent.WebhookSubscri
 	}, diags
 }
 
-// webhookSubscriptionViewAttributes are the reported attributes, computed in
-// both forms. The singular form makes id required on top of them.
 func webhookSubscriptionViewAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"id": schema.StringAttribute{
@@ -192,16 +145,10 @@ func webhookSubscriptionViewAttributes() map[string]schema.Attribute {
 	}
 }
 
-// webhookDisabledAtDescription is `disabled_at`'s, on the resource and both
-// data sources, which read it from the same list.
 const webhookDisabledAtDescription = "When the platform turned the subscription off because deliveries to its " +
 	"`url` kept failing, as RFC 3339. `is_active` then reads `false`. Null while it hasn't been. A " +
 	"subscription turned off is never delivered to again and can't be turned back on: fix the endpoint, then " +
 	"delete the subscription and create it again."
-
-// ---------------------------------------------------------------------------
-// One subscription
-// ---------------------------------------------------------------------------
 
 func (d *webhookSubscriptionDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
 	resp.TypeName = ResourceName(webhookSubscriptionDataSourceSuffix)
@@ -244,7 +191,6 @@ func (d *webhookSubscriptionDataSource) Read(ctx context.Context, req datasource
 		return
 	}
 	if !found {
-		// Local: the list answered without it.
 		resp.Diagnostics.AddAttributeError(path.Root("id"), "No such webhook subscription",
 			fmt.Sprintf("The subscriptions this credential's organization has don't include %q.", id))
 		return
@@ -253,10 +199,6 @@ func (d *webhookSubscriptionDataSource) Read(ctx context.Context, req datasource
 	resp.Diagnostics.Append(diags...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &view)...)
 }
-
-// ---------------------------------------------------------------------------
-// Every subscription
-// ---------------------------------------------------------------------------
 
 type webhookSubscriptionsModel struct {
 	URL           types.String `tfsdk:"url"`
@@ -281,8 +223,6 @@ func (d *webhookSubscriptionsDataSource) Schema(_ context.Context, _ datasource.
 				MarkdownDescription: "Only the subscriptions to this endpoint, compared exactly as the " +
 					"platform reports it.",
 			},
-			// A subscription's state is this one flag, so this is its state
-			// filter, under the name the subscription itself uses.
 			nameIsActive: schema.BoolAttribute{
 				Optional: true,
 				MarkdownDescription: "Only the subscriptions whose `is_active` is this value: `false` " +
@@ -312,7 +252,6 @@ func (d *webhookSubscriptionsDataSource) Read(ctx context.Context, req datasourc
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// See ADR 0006.
 	slices.SortFunc(rows, func(a, b k0rdent.WebhookSubscription) int { return strings.Compare(a.Id.String(), b.Id.String()) })
 
 	views := []webhookSubscriptionView{}
@@ -336,7 +275,6 @@ func (d *webhookSubscriptionsDataSource) Read(ctx context.Context, req datasourc
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// webhookSubscriptionViewTypes is the object type of one listed subscription.
 func webhookSubscriptionViewTypes() map[string]attr.Type {
 	out := map[string]attr.Type{}
 	for name, a := range webhookSubscriptionViewAttributes() {
@@ -345,9 +283,6 @@ func webhookSubscriptionViewTypes() map[string]attr.Type {
 	return out
 }
 
-// subscriptionID is a subscription id as the platform writes one: a
-// lower-case UUID. It becomes a request path segment, and any other spelling
-// of the same UUID would read back as a different id.
 var subscriptionID = stringCheck{
 	described: "must be a lower-case UUID",
 	check: func(raw string) (string, string) {

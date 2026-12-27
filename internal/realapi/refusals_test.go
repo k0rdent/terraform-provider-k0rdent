@@ -407,6 +407,53 @@ exit 0`)
 	}
 }
 
+func TestLiveRetainsDiagnosticsAfterImportReconcileFails(t *testing.T) {
+	repo := t.TempDir()
+	write(t, filepath.Join(repo, "examples/live/main.tf"), "")
+	bin := t.TempDir()
+	stub(t, bin, "go", `case "$1" in env) echo test ;; build) while [ $# -gt 0 ]; do [ "$1" = -o ] && { : > "$2"; break; }; shift; done ;; esac`)
+	tf := stub(t, bin, "tf", `case "$1" in
+  version) echo "Terraform v1.99.0" ;;
+  output) case "$*" in *worker_nodes*) printf 0 ;; *project*) printf '{"id":"demo"}' ;; *) echo '{}' ;; esac ;;
+  import) touch "$CHECKPOINT.imported" ;;
+  apply) if [ -f "$CHECKPOINT.imported" ]; then touch "$CHECKPOINT.reconciled"; fi ;;
+  plan)
+    if [ -f "$CHECKPOINT.reconciled" ]; then
+      echo 'Error: fixture post-import plan could not reach the gateway' >&2
+      exit 1
+    fi
+    if [ -f "$CHECKPOINT.imported" ]; then
+      echo 'Plan: 0 to add, 1 to change, 0 to destroy.'
+      exit 2
+    fi ;;
+  destroy) echo 'Error: fixture cleanup could not reach the gateway' >&2; exit 1 ;;
+esac
+exit 0`)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("CHECKPOINT", filepath.Join(t.TempDir(), "phase"))
+	clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), "https://example.invalid", provider.EnvVar("REGION"), "r1", provider.EnvVar("PROJECT"), "demo",
+		provider.EnvVar("API_KEY"), "dummy-not-a-secret", "LIVE_CONFIRM", "example.invalid", "LIVE_UPGRADE", "0", "LIVE_MINT_PACE", "0")
+	code, out := runMain(t, repo, "live", "run")
+	refuses(t, "post-import re-plan", code, out, "plan after reconciling failed (exit 1)", "the cleanup destroy FAILED")
+	for name, want := range map[string]string{
+		"import-reconciled-plan.txt": "fixture post-import plan could not reach the gateway",
+		"cleanup-destroy.txt":        "fixture cleanup could not reach the gateway",
+	} {
+		log := filepath.Join(repo, ".live", name)
+		if !strings.Contains(out, log) || strings.Contains(out, want) {
+			t.Errorf("the run did not direct the reader to the private %s log:\n%s", name, out)
+		}
+		info, err := os.Stat(log)
+		if err != nil {
+			t.Errorf("missing Terraform output for %s: %v", name, err)
+			continue
+		}
+		if info.Mode().Perm() != 0o600 || !strings.Contains(readText(log), want) {
+			t.Errorf("%s did not retain the expected Terraform diagnostic in a mode-0600 file", name)
+		}
+	}
+}
+
 func checkKeptLiveVariables(t *testing.T, repo, out string, broken bool) {
 	t.Helper()
 	results := []byte(readText(filepath.Join(repo, ".live/results.txt")))

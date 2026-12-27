@@ -55,8 +55,6 @@ type securityGroupModel struct {
 	SelfLink    types.String   `tfsdk:"self_link"`
 	Timeouts    timeouts.Value `tfsdk:"timeouts"`
 
-	// uid is the platform's uid for the security group read, which own_object.go
-	// keeps in private state. Not an attribute.
 	uid string
 }
 
@@ -83,13 +81,10 @@ func (r *securityGroupResource) Metadata(_ context.Context, _ resource.MetadataR
 	resp.TypeName = ResourceName(securityGroupResourceSuffix)
 }
 
-// UpgradeState migrates a state written at an earlier schema version. See
-// state_history.go.
 func (r *securityGroupResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
 	return stateHistories[securityGroupResourceSuffix].upgraders()
 }
 
-// The two rule lists' descriptions. The data source repeats them.
 const (
 	ingressRulesDescription = "Rules filtering traffic arriving at the instance, in evaluation order."
 	egressRulesDescription  = "Rules filtering traffic leaving the instance, in evaluation " +
@@ -100,13 +95,6 @@ const (
 		"reported back, so nothing in this schema can show it."
 )
 
-// ruleAttributes is the shape of one rule, shared by both directions.
-//
-// Direction is the list a rule sits in, not a field on the rule, which is how
-// the contract models it. Flattening both lists into one with a `direction`
-// attribute would be the familiar AWS shape and it would lose the thing that
-// matters most here: evaluation is first-match in list order, so the two lists
-// are ordered independently and merging them makes that order unrepresentable.
 func ruleAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		nameAction: schema.StringAttribute{
@@ -155,22 +143,6 @@ func ruleAttributes() map[string]schema.Attribute {
 	}
 }
 
-// Schema declares the resource.
-//
-// # There is no rule resource, and that is deliberate
-//
-// A rule has no id and no subresource: the group's `rules` object is the
-// desired state and an update replaces it wholesale. A separate rule resource
-// would have to read-modify-write the whole group for each entry, which races
-// with itself the moment two rules are added in the same apply. AWS shipped
-// both shapes and the standing advice is to never mix them; there is only one
-// shape here.
-//
-// # Ports are validated in the plan, not by the server
-//
-// `sourcePortRange` on an `icmp` rule is a 422. The server is right to reject
-// it, but the failure lands halfway through an apply that has already been
-// approved, so ValidateConfig catches it first.
 func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Version: stateHistories[securityGroupResourceSuffix].version(),
@@ -192,16 +164,10 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{
 				Create: true, Update: true, Delete: true,
 			}),
-			// Blocks, not attributes, and ordered. `ingress { ... }` repeated is
-			// how every provider in the field writes a rule list, and the order
-			// the configuration is written in is the order traffic is matched
-			// in, so a Set would silently reorder the filter.
 			nameIngress: schema.ListNestedBlock{
 				MarkdownDescription: ingressRulesDescription,
 				NestedObject:        schema.NestedBlockObject{Attributes: ruleAttributes()},
 			},
-			// Ordered for the same reason as ingress, and independently of it:
-			// the two lists are evaluated separately.
 			nameEgress: schema.ListNestedBlock{
 				MarkdownDescription: egressRulesDescription,
 				NestedObject:        schema.NestedBlockObject{Attributes: ruleAttributes()},
@@ -210,24 +176,11 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 		Attributes: map[string]schema.Attribute{
 			nameRegion:  regionAttribute(),
 			nameProject: projectAttribute(),
-			// Optional+Computed: the provider generates a name when one is
-			// omitted, and the name is immutable. Naming the create is what
-			// makes a retried one safe: a repeat is a 409 rather than a second
-			// group, and there is no idempotency key header.
-			"id": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				MarkdownDescription: "Group name, unique in the project among live groups. Omit it " +
-					"and the provider generates one, `tf-` and 16 hex digits, so that a create whose " +
-					"answer is lost can be read back rather than sent twice.\n\n" +
-					"A group mid-teardown keeps its name: recreating one with the same `id` is " +
-					"refused with `409` until the old one has finished deleting.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-					stringplanmodifier.UseStateForUnknown(),
-				},
-				Validators: idValidators(),
-			},
+			"id": generatedIDAttribute("Group name, unique in the project among live groups. Omit it " +
+				"and the provider generates one, `tf-` and 16 hex digits, so that a create whose " +
+				"answer is lost can be read back rather than sent twice.\n\n" +
+				"A group mid-teardown keeps its name: recreating one with the same `id` is " +
+				"refused with `409` until the old one has finished deleting."),
 			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Human-friendly name. Free text, not unique.",
@@ -251,7 +204,6 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 					"them. A write is refused when it would push this above 256.",
 				PlanModifiers: []planmodifier.Int64{ruleCount{"Planned as the number of `ingress` and `egress` rules."}},
 			},
-			// Who owns a group is settled when it's made.
 			nameOwnerKind: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Set to `vpc` when the platform owns this group rather than the " +
@@ -273,10 +225,8 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 	describeReplacement(&resp.Schema, securityGroupKind)
 }
 
-// ValidateConfig rejects a port range on a protocol that cannot carry one.
 func (r *securityGroupResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	for _, direction := range []string{nameIngress, nameEgress} {
-		// A `dynamic` block over a variable is unknown under `terraform validate`.
 		var list types.List
 		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(direction), &list)...)
 		if resp.Diagnostics.HasError() {
@@ -291,34 +241,32 @@ func (r *securityGroupResource) ValidateConfig(ctx context.Context, req resource
 			return
 		}
 		for i, rule := range rules {
-			protocol := rule.Protocol.ValueString()
-			if protocol == "" || protocol == "tcp" || protocol == "udp" {
-				continue
-			}
-			for _, port := range []struct {
-				attr  string
-				value types.String
-			}{
-				{"source_port_range", rule.SourcePortRange},
-				{"destination_port_range", rule.DestinationPortRange},
-			} {
-				if port.value.IsNull() || port.value.IsUnknown() {
-					continue
-				}
-				// Local: configuration validation, no request made. The server
-				// answers 422 for this; saying it here means the apply is never
-				// started rather than failing part-done.
-				resp.Diagnostics.AddAttributeError(
-					path.Root(direction).AtListIndex(i).AtName(port.attr),
-					"Ports cannot be set on this protocol",
-					fmt.Sprintf("`%s` is set on a rule whose protocol is %q. Only `tcp` and `udp` "+
-						"carry ports; the platform rejects the rest rather than ignoring the "+
-						"range, because a rule that reads as port-scoped but is not would be a "+
-						"security surprise.", port.attr, protocol),
-				)
-			}
+			validateSecurityRulePorts(path.Root(direction).AtListIndex(i), rule, &resp.Diagnostics)
 		}
 	}
+}
+
+func validateSecurityRulePorts(where path.Path, rule ruleModel, diags *diag.Diagnostics) {
+	protocol := rule.Protocol.ValueString()
+	if protocol == "" || protocol == "tcp" || protocol == "udp" {
+		return
+	}
+	validateSecurityRulePort(where, "source_port_range", rule.SourcePortRange, protocol, diags)
+	validateSecurityRulePort(where, "destination_port_range", rule.DestinationPortRange, protocol, diags)
+}
+
+func validateSecurityRulePort(where path.Path, name string, value types.String, protocol string, diags *diag.Diagnostics) {
+	if value.IsNull() || value.IsUnknown() {
+		return
+	}
+	diags.AddAttributeError(
+		where.AtName(name),
+		"Ports cannot be set on this protocol",
+		fmt.Sprintf("`%s` is set on a rule whose protocol is %q. Only `tcp` and `udp` "+
+			"carry ports; the platform rejects the rest rather than ignoring the "+
+			"range, because a rule that reads as port-scoped but is not would be a "+
+			"security surprise.", name, protocol),
+	)
 }
 
 func (r *securityGroupResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -327,8 +275,6 @@ func (r *securityGroupResource) Configure(_ context.Context, req resource.Config
 
 func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	modifyScopePlan(ctx, r.meta, req, resp)
-	// "vpc" specifically: the attribute is populated for every group the
-	// platform owns, and `vpc` is the only owner kind the contract declares.
 	owned := string(k0rdent.SecurityGroupOwnerKindVpc)
 	planTagsAllOwned(ctx, r.meta, securityGroupKind, nameOwnerKind, owned, req, resp)
 	refusePlatformOwned(ctx, nameOwnerKind, owned,
@@ -345,10 +291,6 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 		return
 	}
 
-	// It compares resp.Plan, not req.Plan: a change to the provider's
-	// default_tags is in tags_all alone, and it's sent like any other. The
-	// platform runs the group through `updating` to apply a change, and the
-	// update waits for it to come back.
 	planResume(ctx, req, resp)
 	planSettledState(ctx, securityGroupStates.settle, req, resp)
 }
@@ -356,28 +298,19 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 func (r *securityGroupResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan securityGroupModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, plan.Region, plan.Project, &resp.Diagnostics)
+	ctx, cancel, target, ok := beginScoped(ctx, req.Plan.Get, timeouts.Value.Create, &resp.Diagnostics, r.meta, securityGroupStates, &plan)
 	if !ok {
 		return
 	}
-	ctx, cancel := withTimeout(ctx, plan.Timeouts.Create, securityGroupStates.timeout(r.meta.Wait), &resp.Diagnostics)
 	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
 
 	md, diags := plan.metadata().create(ctx)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	key, err := newCreateKey(plan.ID, true)
-	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, securityGroupKind, err)
+	key, ok := checkedCreateKey(plan.ID, true, securityGroupKind, &resp.Diagnostics)
+	if !ok {
 		return
 	}
 
@@ -394,32 +327,21 @@ func (r *securityGroupResource) Create(ctx context.Context, req resource.CreateR
 		resourceName: ResourceName(securityGroupResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
-			created, err := r.meta.Client.CreateSecurityGroupWithResponse(ctx, target.region, target.project, body)
-			if err != nil {
-				return createAnswer{err: err}
-			}
-			a := createAnswer{resp: created.HTTPResponse, body: created.Body}
-			if created.JSON201 != nil {
-				a.id, a.uid = created.JSON201.Id, uidOf(created.JSON201.Uid)
-			}
-			return a
+			response, err := r.meta.Client.CreateSecurityGroupWithResponse(ctx, target.region, target.project, body)
+			return createAnswerFrom(response, err, func(created *k0rdent.SecurityGroup) (string, string) {
+				return created.Id, uidOf(created.Uid)
+			})
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
-			got, err := r.meta.Client.GetSecurityGroupWithResponse(ctx, target.region, target.project, id)
-			if err != nil {
-				return createLookup{err: err}
-			}
-			return lookupFrom(got.HTTPResponse, got.Body, got.JSON200 != nil, func() (string, string) {
-				return createTokenOfFreeform(presentMap(got.JSON200.Tags)), uidOf(got.JSON200.Uid)
+			return lookupCreate(ctx, r.reader(target, id), func(found *k0rdent.SecurityGroup) (string, string) {
+				return createTokenOfFreeform(presentMap(found.Tags)), uidOf(found.Uid)
 			})
 		},
 		timeoutID: timeoutMetadataID("securityGroupId"),
-		// A group still tearing down holds its id, so a replacement under a
-		// configured id waits for the old one to go rather than failing.
 		busy: newBusyRetry("createSecurityGroup", r.meta.Wait, dependsOn(fmt.Sprintf("the security group %q", key.id),
 			r.reader(target, key.id), securityGroupStates.state, string(k0rdent.SecurityGroupStateDeleting))),
 	}
-	created, found := createFinish[securityGroupModel]{
+	createFinish[securityGroupModel]{
 		operation: "createSecurityGroup", target: target,
 		wait: func(ctx context.Context, id string) error {
 			return r.waitForSettled(ctx, target, id, "the security group to be applied")
@@ -428,9 +350,6 @@ func (r *securityGroupResource) Create(ctx context.Context, req resource.CreateR
 			return r.read(ctx, target, id, plan)
 		},
 	}.run(ctx, create, req.Plan, &resp.State, resp.Private, &resp.Diagnostics)
-	if found {
-		resp.Diagnostics.Append(recordUID(ctx, resp.Private, created.uid)...)
-	}
 }
 
 func (r *securityGroupResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -439,39 +358,17 @@ func (r *securityGroupResource) Read(ctx context.Context, req resource.ReadReque
 
 func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
-	var plan, state securityGroupModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
+	o := r.ops()
+	update, ok := beginScopedUpdate(ctx, o, req, resp, "the security group to be applied")
 	if !ok {
 		return
 	}
+	defer update.cancel()
+	ctx, plan, state, target := update.ctx, update.plan, update.prior, update.target
 	id := state.ID.ValueString()
-	o := r.ops()
-	if o.resume(ctx, target, plan, state, "the security group to be applied", req, resp) {
-		return
-	}
-	ctx, cancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
-	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
+	md, metadataChanged := update.metadata, update.changed
 
-	md, metadataChanged, diags := plan.metadata().patch(ctx, state.metadata())
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// `rules` is desired state, not a patch, and it is always sent with any
-	// change: omitting it leaves the platform's current set in place, which
-	// is the one thing a Terraform update must never do. An update that
-	// changes neither the rules nor the metadata sends nothing. That's the
-	// update a default_tags unknown at plan makes, when the apply finds
-	// tags_all the same as before.
+	// An omitted `rules` keeps the platform's rules, so it's always sent.
 	rules := rulesRequest(plan)
 	if metadataChanged || !reflect.DeepEqual(rules, rulesRequest(state)) {
 		if !r.sendUpdate(ctx, target, id, md, rules, &resp.Diagnostics) {
@@ -483,13 +380,8 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 		"The security group did not settle after the change", resp)
 }
 
-// sendUpdate sends the security group's PATCH, the whole desired state, and
-// waits for it to be applied. It reports whether that worked.
 func (r *securityGroupResource) sendUpdate(ctx context.Context, target clusterTarget, id string, md metadataFields,
 	rules k0rdent.SecurityGroupRules, diags *diag.Diagnostics) bool {
-	// A group still applying an earlier change refuses this one, which a run
-	// whose wait timed out leaves behind. The PATCH carries the whole desired
-	// state, so sending it again once the group settles asks for the same.
 	busy := newBusyRetry("updateSecurityGroup", r.meta.Wait, dependsOn(fmt.Sprintf("the security group %q", id),
 		r.reader(target, id), securityGroupStates.state,
 		string(k0rdent.SecurityGroupStateCreating), string(k0rdent.SecurityGroupStateUpdating)))
@@ -503,10 +395,7 @@ func (r *securityGroupResource) sendUpdate(ctx context.Context, target clusterTa
 				Tags:        freeformTags(md.Tags),
 				Rules:       &rules,
 			})
-		if err != nil {
-			return nil, nil, err
-		}
-		return updated.HTTPResponse, updated.Body, nil
+		return rawWriteResult(updated, err)
 	})
 	if waitErr != nil {
 		busy.report(diags, "update the security group", updated.HTTPResponse, updated.Body, waitErr)
@@ -525,18 +414,11 @@ func (r *securityGroupResource) sendUpdate(ctx context.Context, target clusterTa
 	return true
 }
 
-// Delete waits the delete out rather than assume it: a group at `deleting`
-// still holds its name, so returning early would let a replacement in the same
-// apply hit a 409 on a name Terraform believes is free.
 func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at securityGroupModel) func(context.Context) (*http.Response, []byte, error) {
 		id := at.ID.ValueString()
 		send := func(ctx context.Context) (*http.Response, []byte, error) {
-			deleted, err := r.meta.Client.DeleteSecurityGroupWithResponse(ctx, t.region, t.project, id)
-			if err != nil {
-				return nil, nil, err
-			}
-			return deleted.HTTPResponse, deleted.Body, nil
+			return rawWriteResult(r.meta.Client.DeleteSecurityGroupWithResponse(ctx, t.region, t.project, id))
 		}
 		if len(vpcBindingsOf(r.meta).leftHolding(t, id)) > 0 {
 			send = releasedByLeftVPCs(r.meta, t, id, send)
@@ -565,17 +447,6 @@ func (m securityGroupModel) scoped() scopedFields {
 	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
-// nameTheHolders turns "in use" into a list of what is using it.
-//
-// A 409 on this delete means something still holds the group, and the upstream
-// message does not say what. Terraform's own graph is no help either: the
-// holder is usually a VPC binding or a cluster in another part of the
-// configuration, or something not managed here at all. The answer is one extra
-// read, and it is only made on the failure path.
-//
-// Reported as a warning appended to the error, not as the error: the delete
-// failed for the reason the platform gave, and this is the detail that makes it
-// actionable. A failure to read the attachments must not replace that.
 func (r *securityGroupResource) nameTheHolders(ctx context.Context, target clusterTarget, id string, diags *diag.Diagnostics) {
 	got, err := r.meta.Client.ListSecurityGroupAttachmentsWithResponse(ctx, target.region, target.project, id)
 	if err != nil || got.JSON200 == nil {
@@ -589,9 +460,6 @@ func (r *securityGroupResource) nameTheHolders(ctx context.Context, target clust
 		heldByFailed = heldByFailed || a.State == string(k0rdent.ClusterStateFailed)
 	}
 	if len(holders) == 0 {
-		// The delete was refused and nothing live holds it, which is worth
-		// saying: the blocker is something this read excludes, such as a holder
-		// already tearing down.
 		diags.AddWarning(
 			"Nothing live is holding this security group",
 			"The platform refused the delete, but the attachment list is empty. Only live holders "+
@@ -603,8 +471,6 @@ func (r *securityGroupResource) nameTheHolders(ctx context.Context, target clust
 
 	detail := fmt.Sprintf("Detach it from these before deleting it:\n\n  %s", strings.Join(holders, "\n  "))
 	if heldByFailed {
-		// A delete the platform failed leaves the cluster holding the group,
-		// and nothing can detach it from a failed cluster.
 		detail += "\n\nA `failed` holder is usually a delete the platform couldn't finish. Nothing can " +
 			"detach the group from it: the platform releases the group when it finishes deleting the " +
 			"holder, so report the holder to whoever runs the landscape. " +
@@ -620,7 +486,6 @@ func (r *securityGroupResource) ImportState(ctx context.Context, req resource.Im
 	}, req, resp)
 }
 
-// IdentitySchema is what an import block's `identity` takes.
 func (r *securityGroupResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
 	resp.IdentitySchema = scopedIdentitySchema("id", "")
 }
@@ -642,29 +507,19 @@ func (r *securityGroupResource) waitForSettled(ctx context.Context, target clust
 
 func (r *securityGroupResource) reader(target clusterTarget, id string) stateRead[k0rdent.SecurityGroup] {
 	return func(ctx context.Context) (*k0rdent.SecurityGroup, *http.Response, []byte, error) {
-		got, err := r.meta.Client.GetSecurityGroupWithResponse(ctx, target.region, target.project, id)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return got.JSON200, got.HTTPResponse, got.Body, nil
+		return readJSON200(r.meta.Client.GetSecurityGroupWithResponse(ctx, target.region, target.project, id))
 	}
 }
 
 var securityGroupStates = stateKind[k0rdent.SecurityGroup]{
 	name:     securityGroupKind,
 	resource: securityGroupResourceSuffix,
-	// The contract answers a repeated delete of a `deleting` group with 204,
-	// not 409. Read on a 409 all the same, so that a platform that refuses
-	// it instead doesn't fail the provider's own delete.
+	// The contract answers 204 here, but a 409 is read too.
 	deleting: string(k0rdent.SecurityGroupStateDeleting),
-	// "Only `active` and `failed` are deletable", so a group still being
-	// created or updated is waited out.
-	busy: []string{string(k0rdent.SecurityGroupStateCreating), string(k0rdent.SecurityGroupStateUpdating)},
+	busy:     []string{string(k0rdent.SecurityGroupStateCreating), string(k0rdent.SecurityGroupStateUpdating)},
 	state: func(g k0rdent.SecurityGroup) (string, bool) {
 		return stateString(g.State), stateString(g.State) != ""
 	},
-	// A security group carries no `stateMessage` or `stateReason`, only
-	// `statusReason`.
 	detail: func(g k0rdent.SecurityGroup) string { return stateDetail(g.StatusReason, "") },
 	settle: stateTable{
 		missing: stateRule{verdict: settled},
@@ -689,9 +544,6 @@ var securityGroupStates = stateKind[k0rdent.SecurityGroup]{
 }
 
 func rulesRequest(m securityGroupModel) k0rdent.SecurityGroupRules {
-	// Both lists are always present, never nil. An omitted `rules` leaves the
-	// group's rules alone and empty lists clear them, and a configuration with
-	// no blocks means the second.
 	out := k0rdent.SecurityGroupRules{
 		Ingress: make([]k0rdent.SecurityGroupRule, 0, len(m.Ingress)),
 		Egress:  make([]k0rdent.SecurityGroupRule, 0, len(m.Egress)),
@@ -748,8 +600,6 @@ func securityGroupStateFrom(g k0rdent.SecurityGroup, prior securityGroupModel, d
 	return out, diags
 }
 
-// rulesFrom reads a rule list back by position. The platform stores "80-80" as
-// "80", so a configured spelling it treats as the same port is kept.
 func rulesFrom(rules []k0rdent.SecurityGroupRule, prior []ruleModel) []ruleModel {
 	var out []ruleModel
 	for i, rule := range rules {

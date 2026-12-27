@@ -9,14 +9,6 @@ import (
 	"time"
 )
 
-// Each SSH key a cluster or group is created with is registered as an
-// `ssh_public_key` credential in its project, and a read of the credential
-// answers the key's metadata, its SHA-256 fingerprint among it, never the
-// key. As the k0rdent API v1.3.0-rc.5 answered on kind: an account with
-// `credentials.metadata.read` reads it, one with `compute-admin` alone gets
-// the gateway's bare 403, and a revoked credential reads `REVOKED` with its
-// revocation as the operation. Refusal is per key, not per account, so a test
-// can refuse its own key's reads without touching another test's.
 type fakeSSHKey struct {
 	fingerprint, keyType, comment string
 	createdAt                     time.Time
@@ -24,8 +16,6 @@ type fakeSSHKey struct {
 	readsRefused                  bool
 }
 
-// registerSSHKey records the credential a key is registered as. The same key
-// makes the same credential, so a second create keeps the first record.
 func (o *objects) registerSSHKey(ref, key string) {
 	id := path.Base(ref)
 	if _, ok := o.sshKeys[id]; ok {
@@ -86,11 +76,6 @@ func (s *state) getProjectCredential(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, body)
 }
 
-// sshKeyHarness acts on a key's credential as an operator or another account
-// would: POST /_harness/regions/{region}/projects/{project}/credentials/{id}/
-// followed by revoke (an operator revokes it in the console), refuse-reads
-// (reads answer 403, as to an account with `compute-admin` alone) or
-// open-reads.
 func (s *state) sshKeyHarness(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

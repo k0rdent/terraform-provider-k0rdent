@@ -14,13 +14,16 @@ import (
 // treeFiles is a throwaway tree shaped like this repository, for what the
 // record's hashes cover.
 var treeFiles = map[string]string{
+	managedResourceFloor:                    "k0rdent_kubernetes_cluster\nk0rdent_network\n",
 	"ci/real-api/api-version":               "v1.3.0-rc.5\n",
 	"ci/fake-drift-accepted.json":           "[]\n",
 	"ci/real-api/lifecycle/main.tf":         "# lifecycle\n",
+	"ci/real-api/peering/main.tf":           "# peering\n",
 	"internal/tools/fakeapi/main.go":        "package main\n",
 	"internal/tools/fakedrift/main.go":      "package main\n",
 	"internal/tools/realapi/main.go":        "package main\n",
 	"internal/realapi/check.go":             "package realapi\n",
+	"internal/realapi/coverage.go":          "package realapi\n",
 	"internal/realapi/cli.go":               "package realapi\n",
 	"internal/realapi/hardware.go":          "package realapi\n",
 	"internal/realapi/inventory.go":         "package realapi\n",
@@ -40,6 +43,8 @@ var treeFiles = map[string]string{
 	"internal/provider/resource_test.go":    "package provider\n",
 	"internal/acceptance/lifecycle_test.go": "package acceptance\n",
 }
+
+var testManagedResources = []string{"k0rdent_kubernetes_cluster", "k0rdent_network"}
 
 func newTree(t *testing.T) string {
 	t.Helper()
@@ -92,7 +97,8 @@ func record(t *testing.T, tree, api, step string, hashing int, gaps ...string) {
 	t.Helper()
 	r := Record{Hashing: hashing, Lists: map[string]string{}, APIVersion: api, Ran: "2026-11-03T00:00:00Z",
 		Steps: orderedSteps{{"fake drift", step}, {"live", "PASS"}, {"real/destroy inventory", "PASS"},
-			{"real-walkthrough/look-destroy inventory", "PASS"}}, LandscapeGaps: append([]string{}, gaps...)}
+			{"real-walkthrough/look-destroy inventory", "PASS"}}, LandscapeGaps: append([]string{}, gaps...),
+		Managed: testManagedResources}
 	h, err := treeHashes(tree, true, Hashing)
 	if err != nil {
 		t.Fatal(err)
@@ -117,10 +123,58 @@ func TestCheckRecordRequiresDestroyInventory(t *testing.T) {
 		{"real-walkthrough/cluster-own-project-destroy inventory", "PASS"},
 		{"real-walkthrough/look-destroy inventory", "PASS"},
 	}
-	if err := WriteRecord(repo, "v1.3.0-rc.5", "", nil, steps); err != nil {
+	if err := WriteRecord(repo, "v1.3.0-rc.5", "", nil, steps, testManagedResources); err != nil {
 		t.Fatal(err)
 	}
 	passes(t, "every destroy inventory passed", repo, false)
+}
+
+func TestCheckRecordRequiresZeroHostPeeringDestroyInventory(t *testing.T) {
+	t.Parallel()
+	repo := newTree(t)
+	appendTo(t, filepath.Join(repo, managedResourceFloor), "k0rdent_vpc_peering\n")
+	steps := orderedSteps{
+		{"real/destroy inventory", "PASS"},
+		{"real/peering-destroy inventory", "PASS"},
+		{"real-walkthrough/look-destroy inventory", "PASS"},
+	}
+	observed := append(slices.Clone(testManagedResources), "k0rdent_vpc_peering")
+	if err := WriteRecord(repo, "v1.3.0-rc.5", "", []string{"no-hosts"}, steps, observed); err != nil {
+		t.Fatal(err)
+	}
+	passes(t, "zero-host peering with audited destroy", repo, false)
+
+	path := filepath.Join(repo, recordFile)
+	var saved Record
+	if err := readJSON(path, &saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.Steps = slices.DeleteFunc(saved.Steps, func(step [2]string) bool {
+		return step[0] == "real/peering-destroy inventory"
+	})
+	if err := writeJSON(path, saved); err != nil {
+		t.Fatal(err)
+	}
+	failsWith(t, "zero-host peering without audited destroy", repo, false,
+		"the record is missing destroy inventories: real/peering-destroy inventory")
+}
+
+func TestCheckRecordRequiresManagedResourceCoverage(t *testing.T) {
+	t.Parallel()
+	repo := newTree(t)
+	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing)
+	passes(t, "both resources were exercised", repo, false)
+	path := filepath.Join(repo, recordFile)
+	var saved Record
+	if err := readJSON(path, &saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.Managed = []string{"k0rdent_kubernetes_cluster", "k0rdent_project"}
+	if err := writeJSON(path, saved); err != nil {
+		t.Fatal(err)
+	}
+	failsWith(t, "one resource was dropped even though the total is the same", repo, false,
+		"the kind run did not cover managed resources: k0rdent_network")
 }
 
 // verify runs the pull request's or the release's check of tree, and returns

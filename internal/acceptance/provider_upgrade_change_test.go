@@ -15,6 +15,8 @@ import (
 	tfjson "github.com/hashicorp/terraform-json"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // upgradeCreateToken is the create token the cluster walkthrough takes after
@@ -200,7 +202,7 @@ func landscapeRead(t *testing.T, path string, status int) []byte {
 	token := landscapeToken(t, base)
 	var got int
 	var body []byte
-	for range 60 {
+	testwait.Retry(t.Context(), 60, 0, func(_ int) (bool, time.Duration) {
 		req, err := http.NewRequest(http.MethodGet, base+path, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -215,10 +217,10 @@ func landscapeRead(t *testing.T, path string, status int) []byte {
 			t.Fatal(err)
 		}
 		if got = resp.StatusCode; got == status || got != http.StatusTooManyRequests && status != http.StatusNotFound {
-			break
+			return true, 0
 		}
-		time.Sleep(2 * time.Second)
-	}
+		return false, 2 * time.Second
+	})
 	if got != status {
 		t.Fatalf("reading %s answered %d, want %d: %s", path, got, status, body)
 	}
@@ -234,7 +236,8 @@ func landscapeToken(t *testing.T, base string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for attempt := 0; ; attempt++ {
+	var token string
+	testwait.Retry(t.Context(), 11, 0, func(attempt int) (bool, time.Duration) {
 		resp, err := harnessHTTP.Post(base+"/v1/regions/global/auth/token", "application/json", bytes.NewReader(payload))
 		if err != nil {
 			t.Fatal(err)
@@ -243,13 +246,12 @@ func landscapeToken(t *testing.T, base string) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if resp.StatusCode == http.StatusTooManyRequests && attempt < 10 {
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < 11 {
 			wait := 10 * time.Second
 			if s, perr := strconv.Atoi(resp.Header.Get("Retry-After")); perr == nil && s > 0 {
 				wait = time.Duration(s) * time.Second
 			}
-			time.Sleep(wait)
-			continue
+			return false, wait
 		}
 		var minted struct {
 			AccessToken string `json:"access_token"`
@@ -257,8 +259,10 @@ func landscapeToken(t *testing.T, base string) string {
 		if json.Unmarshal(body, &minted) != nil || minted.AccessToken == "" {
 			t.Fatalf("minting a token at %s answered %s", base, resp.Status)
 		}
-		return minted.AccessToken
-	}
+		token = minted.AccessToken
+		return true, 0
+	})
+	return token
 }
 
 func readAndClose(resp *http.Response) ([]byte, error) {

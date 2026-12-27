@@ -182,15 +182,13 @@
           }
         },
         "k0rdent_network": {
-          "count": 7,
+          "count": 5,
           "unknown": {
-            "cluster_id": "set by the platform, and only on a network the cluster lifecycle owns",
             "evpn.dns_servers": "the platform's resolvers, since the configuration leaves them out",
             "evpn.mtu": "the platform applies its own MTU when unset",
             "evpn.vlan_id_resolved": "the VLAN id the platform allocates during the create for vlan_id = auto",
             "self_link": "the platform-defined reference, assigned on create",
-            "state": "the lifecycle state the create settles on, read back after it",
-            "vpc": "set by the platform, and only on a cluster-provisioned network"
+            "state": "the lifecycle state the create settles on, read back after it"
           }
         },
         "k0rdent_security_group": {
@@ -472,15 +470,13 @@
           }
         },
         "k0rdent_network": {
-          "count": 7,
+          "count": 5,
           "unknown": {
-            "cluster_id": "set by the platform, and only on a network the cluster lifecycle owns",
             "evpn.dns_servers": "the platform's resolvers, since the configuration leaves them out",
             "evpn.mtu": "the platform applies its own MTU when unset",
             "evpn.vlan_id_resolved": "the VLAN id the platform allocates during the create for vlan_id = auto",
             "self_link": "the platform-defined reference, assigned on create",
-            "state": "the lifecycle state the create settles on, read back after it",
-            "vpc": "set by the platform, and only on a cluster-provisioned network"
+            "state": "the lifecycle state the create settles on, read back after it"
           }
         },
         "k0rdent_project": {
@@ -591,15 +587,13 @@
       "plan": "examples/walkthrough/network, first plan",
       "resources": {
         "k0rdent_network": {
-          "count": 7,
+          "count": 5,
           "unknown": {
-            "cluster_id": "set by the platform, and only on a network the cluster lifecycle owns",
             "evpn.dns_servers": "the platform's resolvers, since the configuration leaves them out",
             "evpn.mtu": "the platform applies its own MTU when unset",
             "evpn.vlan_id_resolved": "the VLAN id the platform allocates during the create for vlan_id = auto",
             "self_link": "the platform-defined reference, assigned on create",
-            "state": "the lifecycle state the create settles on, read back after it",
-            "vpc": "set by the platform, and only on a cluster-provisioned network"
+            "state": "the lifecycle state the create settles on, read back after it"
           }
         },
         "k0rdent_security_group": {

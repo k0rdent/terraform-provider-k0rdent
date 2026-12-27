@@ -1,18 +1,3 @@
-// Package testmatrix records which cells of the testing matrix the acceptance
-// tests exercise, from what the provider is asked to do rather than from
-// anything a test declares.
-//
-// With a record file named, every provider server is wrapped in a recorder
-// that writes down each import, read, plan and apply it serves, by provider
-// and object. Finish turns that into the record's cells once the suite is
-// done (finish.go). Terraform makes the calls of one command in parallel, so
-// no cell may hang on their order, and only Finish sees them all.
-//
-// The acceptance tests wrap the servers they start in process
-// (internal/acceptance/matrix_record_test.go). A test that runs a built
-// provider binary sets RecordEnv and TestEnv in its environment, and main.go
-// serves through Serve. internal/repocheck turns the record into
-// docs/testing-matrix.md.
 package testmatrix
 
 import (
@@ -39,22 +24,12 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-// RecordEnv names the record file a built provider binary appends to. Unset,
-// the binary serves as it always does.
 var RecordEnv = provider.EnvVar("TEST_MATRIX_RECORD")
 
-// TestEnv names the top-level test a built provider binary runs for.
 var TestEnv = provider.EnvVar("TEST_MATRIX_TEST")
 
-// UnknownTest is what a binary records under when TestEnv isn't set. The
-// check refuses it, so a test that starts a binary without saying which test
-// it is fails rather than losing its cells.
 const UnknownTest = "unknown"
 
-// The cells a line can name. CellFinished and CellSkipped aren't cells:
-// Finish ends the record of a whole run with CellFinished, and the check
-// refuses a record without it. A CellSkipped line names a test that skipped,
-// and why, and a record with one isn't finished.
 const (
 	CellImport   = "import"
 	CellUpdate   = "update"
@@ -63,7 +38,6 @@ const (
 	CellSkipped  = "skipped"
 )
 
-// Line is one recorded cell.
 type Line struct {
 	Test     string `json:"test"`
 	Resource string `json:"resource"`
@@ -72,27 +46,18 @@ type Line struct {
 	Why      string `json:"why,omitempty"`
 }
 
-// Skipped notes that test skipped, and why, for Finish: its cells are
-// missing from file's record, so the run isn't the whole suite's.
 func Skipped(file, test, why string) {
 	keptMu.Lock()
 	defer keptMu.Unlock()
 	skips[file] = append(skips[file], Line{Test: test, Cell: CellSkipped, Why: why})
 }
 
-// server is what the framework's protocol 6 server implements. The recorder
-// keeps both optional interfaces, or tf6server would stop serving list
-// resources and actions through it.
+// Keep both optional interfaces so recording preserves list resources and actions.
 type server interface {
 	tfprotov6.ProviderServerWithListResource //nolint:staticcheck // what tf6server asserts today
 	tfprotov6.ProviderServerWithActions      //nolint:staticcheck // what tf6server asserts today
 }
 
-// Wrap returns s with the recorder around it, recording to file under test.
-// It keeps its facts in memory for Finish, in this process. Every provider
-// served in process runs in the test's directory, whatever Terraform's
-// working directory is, so a non-empty workspace names the working directory
-// when it isn't the test's other steps'.
 func Wrap(s tfprotov6.ProviderServer, file, test, workspace string) (tfprotov6.ProviderServer, error) {
 	r, err := wrap(s, file, test, false)
 	if err != nil {
@@ -104,8 +69,6 @@ func Wrap(s tfprotov6.ProviderServer, file, test, workspace string) (tfprotov6.P
 	return r, nil
 }
 
-// wrap is Wrap, writing the facts to files when toFile says Finish runs in
-// another process: a built binary's.
 func wrap(s tfprotov6.ProviderServer, file, test string, toFile bool) (*recorder, error) {
 	full, ok := s.(server)
 	if !ok {
@@ -130,11 +93,8 @@ func wrap(s tfprotov6.ProviderServer, file, test string, toFile bool) (*recorder
 	}, nil
 }
 
-// instances numbers the recorders a process makes, for their names.
 var instances atomic.Int64
 
-// Serve is providerserver.Serve with the recorder around each server, for a
-// built binary run with RecordEnv set.
 func Serve(address string, newProvider func() fwprovider.Provider, file, test string, debug bool) error {
 	if test == "" {
 		test = UnknownTest
@@ -143,55 +103,39 @@ func Serve(address string, newProvider func() fwprovider.Provider, file, test st
 	if debug {
 		opts = append(opts, tf6server.WithManagedDebug())
 	}
-	// Wrapped once up front, so a server the recorder can't wrap stops the
-	// binary rather than serving it unrecorded.
 	if _, err := wrap(providerserver.NewProtocol6(newProvider())(), file, test, true); err != nil {
 		return err
 	}
 	return tf6server.Serve(address, func() tfprotov6.ProviderServer {
 		s, err := wrap(providerserver.NewProtocol6(newProvider())(), file, test, true)
 		if err != nil {
-			panic(err) // the same wrap as above, which succeeded
+			panic(err)
 		}
 		return s
 	}, opts...)
 }
 
-// recorder is one provider: a Terraform command, or a phase of one.
 type recorder struct {
 	server
 	test, file string
 	instance   string
 	started    int64
-	// dir is the provider's working directory: a built binary's is its
-	// workspace. In process it's the test's, with the workspace Wrap was
-	// given, if any.
-	dir    string
-	toFile bool
+	dir        string
+	toFile     bool
 
 	mu    sync.Mutex
 	shape *shape
 }
 
-// shape is what the recorder needs of a provider's schemas: each resource's,
-// and the names of its identity attributes, sorted.
 type shape struct {
 	schemas    map[string]*tfprotov6.Schema
 	identities map[string][]string
 }
 
-// shapes holds a shape by server type. Every provider a process serves of
-// one type is the same build, and asking each one for its schemas was most
-// of the recorder's cost.
 var shapes sync.Map
 
-// recordMu keeps the recorders in one process from interleaving lines.
 var recordMu sync.Mutex
 
-// object names the object a state of typ belongs to: the values the state
-// holds for the resource's identity attributes. An id isn't enough, since
-// the VPC security groups binding has none. ok is false while a value is
-// unknown, as in the plan of a create whose id the platform picks.
 func (r *recorder) object(ctx context.Context, typ string, st map[string]string) (object string, ok bool, err error) {
 	names := r.identity(ctx, typ)
 	if len(names) == 0 {
@@ -207,8 +151,6 @@ func (r *recorder) object(ctx context.Context, typ string, st map[string]string)
 	return strings.Join(parts, "\x00"), true, nil
 }
 
-// note writes f down for Finish, for the object st belongs to. A state whose
-// object isn't known yet is left out, unless the call needs it.
 func (r *recorder) note(ctx context.Context, typ string, st map[string]string, f fact, need bool) error {
 	object, ok, err := r.object(ctx, typ, st)
 	if err == nil && !ok && need {
@@ -227,15 +169,12 @@ func (r *recorder) note(ctx context.Context, typ string, st map[string]string, f
 	return nil
 }
 
-// kept is the facts of the providers in this process, and skips the tests
-// that skipped, by record file.
 var (
 	keptMu sync.Mutex
 	kept   = map[string][]fact{}
 	skips  = map[string][]Line{}
 )
 
-// appendJSON appends one JSON line for each of values to file.
 func appendJSON(file string, values []any) error {
 	if len(values) == 0 {
 		return nil
@@ -264,8 +203,6 @@ func appendJSON(file string, values []any) error {
 	return f.Close()
 }
 
-// failed is the RPC's result with the recorder's own error added, so a cell
-// the recorder couldn't write fails the test rather than leaving a gap.
 func failed[T any](resp T, err, recordErr error) (T, error) {
 	if recordErr != nil {
 		return resp, errors.Join(err, fmt.Errorf("testing matrix recorder: %w", recordErr))
@@ -273,7 +210,6 @@ func failed[T any](resp T, err, recordErr error) (T, error) {
 	return resp, err
 }
 
-// load gives the provider's shape, asking a server of its type only once.
 func (r *recorder) load(ctx context.Context) *shape {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -311,7 +247,6 @@ func (r *recorder) schema(ctx context.Context, typ string) *tfprotov6.Schema {
 	return r.load(ctx).schemas[typ]
 }
 
-// identity is the names of typ's identity attributes, sorted.
 func (r *recorder) identity(ctx context.Context, typ string) []string {
 	return r.load(ctx).identities[typ]
 }
@@ -328,79 +263,89 @@ func (r *recorder) decode(ctx context.Context, typ string, v *tfprotov6.DynamicV
 	return Flatten(val), true
 }
 
-// Flatten gives every attribute path in a value, nested names joined by dots
-// and the elements of a list, set or map of objects folded together. Each
-// path's value is its leaves, sorted, so a set read back in another order is
-// the same value. Null values are left out.
 func Flatten(v tftypes.Value) map[string]string {
-	found := map[string][]string{}
-	var walk func(v tftypes.Value, prefix string) []string
-	walk = func(v tftypes.Value, prefix string) []string {
-		if v.IsNull() {
-			return nil
-		}
-		if !v.IsKnown() {
-			return []string{"<unknown>"}
-		}
-		typ := v.Type()
-		switch {
-		case typ.Is(tftypes.Object{}):
-			var m map[string]tftypes.Value
-			if err := v.As(&m); err != nil {
-				return []string{"<" + err.Error() + ">"}
-			}
-			var out []string
-			for k, e := range m {
-				if e.IsNull() {
-					continue
-				}
-				leaves := walk(e, prefix+k+".")
-				sort.Strings(leaves)
-				found[prefix+k] = append(found[prefix+k], strings.Join(leaves, "\x01"))
-				for _, l := range leaves {
-					out = append(out, k+"="+l)
-				}
-			}
-			return out
-		case typ.Is(tftypes.Map{}):
-			var m map[string]tftypes.Value
-			if err := v.As(&m); err != nil {
-				return []string{"<" + err.Error() + ">"}
-			}
-			var out []string
-			for k, e := range m {
-				leaves := walk(e, prefix)
-				sort.Strings(leaves)
-				out = append(out, k+":"+strings.Join(leaves, "\x01"))
-			}
-			return out
-		case typ.Is(tftypes.List{}), typ.Is(tftypes.Set{}), typ.Is(tftypes.Tuple{}):
-			var l []tftypes.Value
-			if err := v.As(&l); err != nil {
-				return []string{"<" + err.Error() + ">"}
-			}
-			var out []string
-			for i, e := range l {
-				leaves := walk(e, prefix)
-				sort.Strings(leaves)
-				el := strings.Join(leaves, "\x01")
-				if typ.Is(tftypes.List{}) {
-					el = fmt.Sprint(i) + ":" + el
-				}
-				out = append(out, el)
-			}
-			return out
-		default:
-			return []string{v.String()}
-		}
-	}
-	walk(v, "")
-	out := map[string]string{}
-	for k, vs := range found {
-		sort.Strings(vs)
-		out[k] = strings.Join(vs, "\x00")
+	found := flattenedLeaves{}
+	found.walk(v, "")
+	out := make(map[string]string, len(found))
+	for path, values := range found {
+		slices.Sort(values)
+		out[path] = strings.Join(values, "\x00")
 	}
 	return out
+}
+
+type flattenedLeaves map[string][]string
+
+func (f flattenedLeaves) walk(value tftypes.Value, prefix string) []string {
+	if value.IsNull() {
+		return nil
+	}
+	if !value.IsKnown() {
+		return []string{"<unknown>"}
+	}
+	typ := value.Type()
+	switch {
+	case typ.Is(tftypes.Object{}):
+		return f.keyed(value, prefix, true)
+	case typ.Is(tftypes.Map{}):
+		return f.keyed(value, prefix, false)
+	case typ.Is(tftypes.List{}), typ.Is(tftypes.Set{}), typ.Is(tftypes.Tuple{}):
+		return f.elements(value, prefix, typ.Is(tftypes.List{}))
+	default:
+		return []string{value.String()}
+	}
+}
+
+func (f flattenedLeaves) keyed(value tftypes.Value, prefix string, object bool) []string {
+	var entries map[string]tftypes.Value
+	if err := value.As(&entries); err != nil {
+		return []string{"<" + err.Error() + ">"}
+	}
+	var out []string
+	for key, child := range entries {
+		if object {
+			out = f.objectChild(out, prefix, key, child)
+		} else {
+			out = append(out, key+":"+f.join(child, prefix))
+		}
+	}
+	return out
+}
+
+func (f flattenedLeaves) objectChild(out []string, prefix, key string, value tftypes.Value) []string {
+	if value.IsNull() {
+		return out
+	}
+	path := prefix + key
+	leaves := f.walk(value, path+".")
+	slices.Sort(leaves)
+	f[path] = append(f[path], strings.Join(leaves, "\x01"))
+	for _, leaf := range leaves {
+		out = append(out, key+"="+leaf)
+	}
+	return out
+}
+
+func (f flattenedLeaves) elements(value tftypes.Value, prefix string, ordered bool) []string {
+	var elements []tftypes.Value
+	if err := value.As(&elements); err != nil {
+		return []string{"<" + err.Error() + ">"}
+	}
+	var out []string
+	for index, child := range elements {
+		element := f.join(child, prefix)
+		if ordered {
+			element = fmt.Sprint(index) + ":" + element
+		}
+		out = append(out, element)
+	}
+	return out
+}
+
+func (f flattenedLeaves) join(value tftypes.Value, prefix string) string {
+	leaves := f.walk(value, prefix)
+	slices.Sort(leaves)
+	return strings.Join(leaves, "\x01")
 }
 
 func (r *recorder) ImportResourceState(ctx context.Context, req *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
@@ -428,8 +373,6 @@ func (r *recorder) ReadResource(ctx context.Context, req *tfprotov6.ReadResource
 	return resp, err
 }
 
-// ApplyResourceChange notes the configuration, for a create whose plan
-// didn't know the object yet.
 func (r *recorder) ApplyResourceChange(ctx context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
 	resp, err := r.server.ApplyResourceChange(ctx, req)
 	if err != nil || resp == nil {
@@ -456,68 +399,62 @@ func (r *recorder) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanRe
 	config, _ := r.decode(ctx, req.TypeName, req.Config)
 	planned, isPlanned := r.decode(ctx, req.TypeName, resp.PlannedState)
 	if !isPlanned {
-		return resp, err // a destroy
+		return resp, err
 	}
 	if !hasPrior {
 		return failed(resp, err, r.note(ctx, req.TypeName, planned, fact{Config: config}, false))
 	}
-	writeOnly := map[string]bool{}
-	if s := r.schema(ctx, req.TypeName); s != nil && s.Block != nil {
-		for _, a := range s.Block.Attributes {
-			writeOnly[a.Name] = a.WriteOnly
-		}
-	}
-	f := fact{Config: config, Prior: true}
-	for _, p := range resp.RequiresReplace {
-		f.Replaces = append(f.Replaces, attrPathString(p))
-	}
-	// What the plan moves of what state holds. A write-only value is never
-	// in state, so it's never here.
-	for path := range union(prior, planned) {
-		if planned[path] != prior[path] {
-			f.Moved = append(f.Moved, path)
-		}
-	}
-	// Terraform replaces the object when a path RequiresReplace names moves,
-	// and otherwise updates it when anything moves.
-	f.Replacing = slices.ContainsFunc(f.Moved, func(p string) bool { return coveredBy(p, f.Replaces) })
-	if !f.Replacing {
-		for path := range union(prior, config) {
-			// What a plan after an import keeps of it. A replacement keeps
-			// nothing.
-			if writeOnly[path] && config[path] != "" || planned[path] == prior[path] {
-				f.Imported = append(f.Imported, path)
-			}
-		}
-	}
-	if len(f.Moved) > 0 && !f.Replacing {
-		// A write-only value reaches the provider only in an apply, and
-		// Terraform applies only a plan that moves something it stores. So
-		// a change to one alone plans nothing, and it's an update only
-		// beside one that does.
-		for path := range config {
-			if writeOnly[path] {
-				f.Moved = append(f.Moved, path)
-			}
-		}
-	}
-	sort.Strings(f.Imported)
-	sort.Strings(f.Moved)
+	f := existingObjectPlan(prior, planned, config, writeOnlyPaths(r.schema(ctx, req.TypeName)), resp.RequiresReplace)
 	return failed(resp, err, r.note(ctx, req.TypeName, prior, f, true))
 }
 
-func union(ms ...map[string]string) map[string]bool {
-	out := map[string]bool{}
-	for _, m := range ms {
-		for k := range m {
-			out[k] = true
-		}
+func writeOnlyPaths(schema *tfprotov6.Schema) map[string]bool {
+	paths := map[string]bool{}
+	if schema == nil || schema.Block == nil {
+		return paths
 	}
-	return out
+	for _, attr := range schema.Block.Attributes {
+		paths[attr.Name] = attr.WriteOnly
+	}
+	return paths
 }
 
-// attrPathString writes an attribute path's names joined by dots, leaving out
-// element keys and indexes, the way Flatten folds them.
+// Terraform applies a write-only value only alongside a change it stores.
+func existingObjectPlan(prior, planned, config map[string]string, writeOnly map[string]bool, requiresReplace []*tftypes.AttributePath) fact {
+	f := fact{Config: config, Prior: true}
+	for _, path := range requiresReplace {
+		f.Replaces = append(f.Replaces, attrPathString(path))
+	}
+	stateChanged := func(path string) bool { return planned[path] != prior[path] }
+	f.Moved = appendMatchingPaths(nil, prior, planned, stateChanged)
+	f.Replacing = slices.ContainsFunc(f.Moved, func(path string) bool { return coveredBy(path, f.Replaces) })
+	if f.Replacing {
+		return f
+	}
+	f.Imported = appendMatchingPaths(nil, prior, config, func(path string) bool {
+		return writeOnly[path] && config[path] != "" || !stateChanged(path)
+	})
+	if len(f.Moved) > 0 {
+		f.Moved = appendMatchingPaths(f.Moved, config, nil, func(path string) bool { return writeOnly[path] })
+	}
+	return f
+}
+
+func appendMatchingPaths(paths []string, first, second map[string]string, keep func(string) bool) []string {
+	for path := range first {
+		if keep(path) {
+			paths = append(paths, path)
+		}
+	}
+	for path := range second {
+		if _, present := first[path]; !present && keep(path) {
+			paths = append(paths, path)
+		}
+	}
+	slices.Sort(paths)
+	return paths
+}
+
 func attrPathString(p *tftypes.AttributePath) string {
 	var names []string
 	for _, s := range p.Steps() {

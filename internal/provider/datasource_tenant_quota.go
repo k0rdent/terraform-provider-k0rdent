@@ -92,8 +92,6 @@ func (d *projectQuotaDataSource) Metadata(_ context.Context, _ datasource.Metada
 	resp.TypeName = ResourceName(projectQuotaDataSourceSuffix)
 }
 
-// quotaAttributes are the attributes both quota views share. Read-only because
-// quota profiles and assignments are operator-facing.
 func quotaAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		nameOrganizationID: schema.StringAttribute{
@@ -246,9 +244,6 @@ func (d *projectQuotaDataSource) Read(ctx context.Context, req datasource.ReadRe
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// quotaViewFrom maps a quota view. It reads `scopes`, `headroom` and
-// `enforced`, never the deprecated top-level `limit`, `used` and `remaining`,
-// which describe the organization alone and read 0 for an unmeasured dimension.
 func quotaViewFrom(ctx context.Context, view k0rdent.TenantQuotaView, diags *diag.Diagnostics) (types.String, types.Map) {
 	profile := types.StringNull()
 	if view.Profile != nil {

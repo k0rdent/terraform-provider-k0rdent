@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 var (
@@ -331,27 +334,27 @@ func setVPCGroupsOutOfBand(t *testing.T, project, vpc string, groups []string) e
 func awaitVPCSettled(project, vpc string) error {
 	// A real VPC renders in its own time, so a real-API run waits for it,
 	// five minutes at most.
-	tries := 20
+	tries, delay := 20, time.Duration(0)
 	if realAPI {
-		tries = 100
+		tries, delay = 100, 3*time.Second
 	}
-	for range tries {
-		if realAPI {
-			time.Sleep(3 * time.Second)
-		}
+	var readErr error
+	if testwait.Retry(context.Background(), tries, delay, func(_ int) (bool, time.Duration) {
 		status, body, err := readFake(vpcAPIPath(project, vpc))
 		if err != nil {
-			return err
+			readErr = err
+			return true, 0
 		}
 		var read struct {
 			State string `json:"state"`
 		}
 		if err := json.Unmarshal(body, &read); err != nil {
-			return fmt.Errorf("reading %s answered %d: %w", vpc, status, err)
+			readErr = fmt.Errorf("reading %s answered %d: %w", vpc, status, err)
+			return true, 0
 		}
-		if read.State != "updating" {
-			return nil
-		}
+		return read.State != "updating", delay
+	}) {
+		return readErr
 	}
 	return fmt.Errorf("%s never settled after the out-of-band write", vpc)
 }
@@ -481,6 +484,31 @@ func TestAccVPCPeeringTimeoutsChangeInPlace(t *testing.T) {
 	})
 }
 
+// The API has no update for a peering, so a description added to one is
+// another peering under the same id: the first deleted, a second created.
+// The step applies it, because the plan reads the same whether or not the
+// delete and the create behind it work.
+func TestAccVPCPeeringDescriptionChangeReplaces(t *testing.T) {
+	t.Parallel()
+	const cluster, name = "acc-peer-replace-owner", "acc-peer-replace"
+	remote := "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
+	base := peeringConfig(cluster, name, remote)
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
+			checkGone(peeringType, peeringPath),
+			checkGone(clusterType, clusterPath),
+		),
+		Steps: []resource.TestStep{
+			{Config: base},
+			{
+				Config:           strings.Replace(base, "remote_vpc", "description = \"replaced\"\n  remote_vpc", 1),
+				ConfigPlanChecks: expect(peeringAddr, plancheck.ResourceActionReplace),
+			},
+		},
+	})
+}
+
 // A binding on the wrong fabric backend fails the apply.
 //
 // This pins the 409 end to end: the fake refuses a binding on a `ufo` VPC, and
@@ -578,6 +606,48 @@ func TestAccVPCSecurityGroupsReplacedBeforeDestroyKeepsTheNewBinding(t *testing.
 				Config: clusterConfig(cluster, 1),
 				Check: func(s *terraform.State) error {
 					vpc, err := clusterVPC(project, cluster)
+					if err != nil {
+						return err
+					}
+					return checkVPCCarriesOnlyDefault(project, vpc)(s)
+				},
+			},
+		}),
+	})
+}
+
+// vpcBindingMovedConfig is two clusters, each with a VPC of its own, one
+// security group, and a binding of that group on the VPC of the cluster
+// labelled on, `test` or `other`.
+func vpcBindingMovedConfig(first, second, group, on string) string {
+	other := strings.Replace(vpcOwnerConfig(second), `"test" {`, `"other" {`, 1)
+	return vpcOwnerConfig(first) + other + securityGroupConfig(group, false) + fmt.Sprintf(`
+resource %q "test" {
+  vpc             = %s.%s.vpc
+  security_groups = [%s.test.id]
+}
+`, vpcBindingType, clusterType, on, securityGroupType)
+}
+
+// A VPC has exactly one binding and the binding is named by its VPC, so
+// pointing `vpc` at another VPC is another binding, never a change to the
+// first. Destroying the first is a write, not a delete, so the replacement has
+// to leave the VPC it moved off back on its default group alone.
+func TestAccVPCSecurityGroupsMovedToAnotherVPCReplacesTheBinding(t *testing.T) {
+	t.Parallel()
+	const first, second, group = "acc-move-first", "acc-move-second", "acc-move-filter"
+	project := ownProject(t, "acc-bind-move")
+
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(clusterType, clusterPath),
+		Steps: stepsInProject(project, []resource.TestStep{
+			{Config: vpcBindingMovedConfig(first, second, group, "test")},
+			{
+				Config:           vpcBindingMovedConfig(first, second, group, "other"),
+				ConfigPlanChecks: expect(vpcBindingAddr, plancheck.ResourceActionReplace),
+				Check: func(s *terraform.State) error {
+					vpc, err := clusterVPC(project, first)
 					if err != nil {
 						return err
 					}

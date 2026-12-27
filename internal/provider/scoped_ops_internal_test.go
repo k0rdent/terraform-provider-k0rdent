@@ -16,12 +16,13 @@ func TestAnUpdateThatFindsTheObjectGoneSaysSo(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			platform, run := resumableRun(t, kind)
 			platform.createState = "active"
+			run.config = withOperationTimeout(t, run.config, "create", "30s")
 			null := tftypes.NewValue(run.obj, nil)
 			created := run.apply(context.Background(), null, run.plan(null, nil))
 			if errs := diagnosticErrors(created.diags); len(errs) > 0 {
 				t.Fatalf("the create failed: %v", errs)
 			}
-			run.config = withDeleteTimeout(t, run.config, "1h")
+			run.config = withOperationTimeout(t, run.config, "delete", "1h")
 			update := run.plan(created.state, created.private)
 			platform.reap()
 			got := run.apply(context.Background(), created.state, update)
@@ -31,7 +32,7 @@ func TestAnUpdateThatFindsTheObjectGoneSaysSo(t *testing.T) {
 	}
 }
 
-func withDeleteTimeout(t *testing.T, config tftypes.Value, d string) tftypes.Value {
+func withOperationTimeout(t *testing.T, config tftypes.Value, operation, d string) tftypes.Value {
 	t.Helper()
 	var attrs, limits map[string]tftypes.Value
 	if err := config.As(&attrs); err != nil {
@@ -40,7 +41,7 @@ func withDeleteTimeout(t *testing.T, config tftypes.Value, d string) tftypes.Val
 	if err := attrs["timeouts"].As(&limits); err != nil {
 		t.Fatal(err)
 	}
-	limits["delete"] = tftypes.NewValue(tftypes.String, d)
+	limits[operation] = tftypes.NewValue(tftypes.String, d)
 	attrs["timeouts"] = tftypes.NewValue(attrs["timeouts"].Type(), limits)
 	return tftypes.NewValue(config.Type(), attrs)
 }

@@ -241,8 +241,9 @@ jobs:
       - name: gofmt
         run: make fmt-check
       - name: comment lines stay at or below their ceilings
+        shell: bash
         run: |
-          make comment-ratchet
+          make comment-ratchet | tee -a "$GITHUB_STEP_SUMMARY"
           if ! git diff --exit-code -- ci/comment-lines.tsv; then
             echo "ci/comment-lines.tsv is out of date: a listed file's count dropped, or it was renamed or deleted. Run 'make comment-ratchet' and commit the baseline."
             exit 1
@@ -266,6 +267,14 @@ jobs:
           cache: true
       - name: go test
         run: make test
+      - name: provider quality scorecard
+        shell: bash
+        run: make scorecard-check | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Go lint suppressions give a reason
+        run: make nolint-check
+      - name: weighted CRUD stays at or below both ceilings
+        shell: bash
+        run: make weighted-crud-check | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The acceptance suite under the two Terraform releases HashiCorp still
   # fixes: the newest patch of the newest minor and of the minor before it.
@@ -324,6 +333,42 @@ jobs:
           tofu_wrapper: false
       - name: acceptance under OpenTofu
         run: make testacc TF_BIN=tofu
+
+  sonar-quality:
+    name: SonarQube quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    services:
+      sonarqube:
+        image: sonarqube:26.10.0.133078-community@sha256:f95aaa9016dd4e92c7d70691167a6d96dbb5d8acffd61eba1cb4335d364a7840
+        env:
+          SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+          SONAR_TELEMETRY_ENABLE: "false"
+          SONAR_WEB_JAVAOPTS: -Xmx512m
+          SONAR_CE_JAVAOPTS: -Xmx768m
+          SONAR_SEARCH_JAVAOPTS: -Xms1g -Xmx1g -XX:MaxDirectMemorySize=512m
+        ports:
+          - "127.0.0.1:9000:9000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: compare the whole-source measures
+        env:
+          SONAR_CI_RUN: "1"
+          SONAR_CI_PORT: "9000"
+          SONAR_CI_NETWORK: ${{ job.services.sonarqube.network }}
+          SONAR_RESULT_OUT: ${{ runner.temp }}/sonar-result.json
+        run: go test ./internal/repocheck -count=1 -v -run '^TestSonarCI$'
+      - name: show measured quality and limits
+        env:
+          SONAR_RESULT: ${{ runner.temp }}/sonar-result.json
+        shell: bash
+        run: make scorecard | tee -a "$GITHUB_STEP_SUMMARY"
 
   lint:
     name: lint
@@ -407,9 +452,13 @@ jobs:
   # Its own job because the walkthrough already takes most of that job's
   # time, and this applies the same directories again.
   plan-quality:
-    name: plan quality
+    name: plan quality under ${{ matrix.command }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        command: [terraform, tofu]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -419,10 +468,18 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: true
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
+        if: matrix.command == 'terraform'
         with:
           terraform_version: "1.17.2"
           terraform_wrapper: false
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4  # v2.0.2
+        if: matrix.command == 'tofu'
+        with:
+          tofu_version: "1.13.11"
+          tofu_wrapper: false
       - name: refresh-only plans find nothing, and plans stay within the unknown budget
+        env:
+          TF_BIN: ${{ matrix.command }}
         run: make plan-quality
 
   # State the previous release wrote must plan empty under this build, under
@@ -605,11 +662,14 @@ jobs:
       - tracked-ignored
       - hygiene
       - public-text
+      - real-api-record
+      - real-api-hardware
       - secrets
       - build
       - test
       - testacc
       - testacc-opentofu
+      - sonar-quality
       - lint
       - vulncheck
       - docs

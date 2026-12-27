@@ -42,7 +42,6 @@ func run(dir string) error {
 	return nil
 }
 
-// A duplicate heading means the generator did not rewrite this page.
 func insert(page, sections string) (string, error) {
 	if strings.TrimSpace(sections) == "" {
 		return page, nil

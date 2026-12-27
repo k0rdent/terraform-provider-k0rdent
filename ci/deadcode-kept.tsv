@@ -10,7 +10,6 @@ internal/provider.SchemaCredentialFindings	the credential gate, run by credentia
 internal/provider.ListResourceCredentialViolations	the credential gate, run by credential_gate_test.go over every schema
 internal/provider.Releases	reads CHANGELOG.md for internal/tools/release and the upgrade acceptance test
 internal/provider.MetaFromEnvironment	the sweeper's client, used by internal/acceptance/sweep_test.go
-internal/provider.RetriedStatuses	the retried statuses internal/repocheck checks the docs against
 internal/provider.schemaSurface	builds the doc page sections for internal/tools/docsections
 internal/provider.docSurfaces	builds the doc page sections for internal/tools/docsections
 internal/provider.listAndActionSurfaces	builds the doc page sections for internal/tools/docsections
@@ -26,9 +25,9 @@ internal/testmatrix.touchesByObject	the testing matrix recorder, run by the acce
 internal/testmatrix.touch.add	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.credits	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.touch.planCredits	the testing matrix recorder, run by the acceptance suite
-internal/testmatrix.lastIn	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.directoryHistory.followedBy	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.readFacts	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.keptByAll	the testing matrix recorder, run by the acceptance suite
-internal/testmatrix.historyBefore	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.touch.credits	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.Skipped	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.Wrap	the testing matrix recorder, run by the acceptance suite

@@ -23,8 +23,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// Every pair asked for has to be there with the same value. Tags the object
-// carries beyond those don't count against it.
 func TestTagsMatchEveryPairAskedFor(t *testing.T) {
 	t.Parallel()
 
@@ -90,8 +88,6 @@ func TestTheFilterKeepsOnlyWhatMatchesEveryPart(t *testing.T) {
 	}
 }
 
-// A pattern RE2 can't compile is a plan error. Unknown and null are left for
-// later, as every validator here leaves them.
 func TestABadRegexIsRefusedAtPlan(t *testing.T) {
 	t.Parallel()
 
@@ -103,7 +99,6 @@ func TestABadRegexIsRefusedAtPlan(t *testing.T) {
 		{types.StringValue(""), false},
 		{types.StringValue("(unclosed"), true},
 		{types.StringValue("a**"), true},
-		// Perl lookahead, which RE2 doesn't have.
 		{types.StringValue("^(?=prod)"), true},
 		{types.StringNull(), false},
 		{types.StringUnknown(), false},
@@ -118,11 +113,6 @@ func TestABadRegexIsRefusedAtPlan(t *testing.T) {
 	}
 }
 
-// The consistency rule, checked on every plural data source rather than on the
-// ones someone remembered: where the listed objects carry `display_name`,
-// `tags`, `state` or `status`, the data source takes the matching filter. A
-// new plural data source, or a new attribute on an old one, fails here until
-// its filter exists.
 func TestEveryPluralDataSourceFiltersOnWhatItsObjectsCarry(t *testing.T) {
 	t.Parallel()
 
@@ -131,9 +121,6 @@ func TestEveryPluralDataSourceFiltersOnWhatItsObjectsCarry(t *testing.T) {
 		ds := newDataSource()
 		var md datasource.MetadataResponse
 		ds.Metadata(ctx, datasource.MetadataRequest{ProviderTypeName: ProviderTypeName}, &md)
-		// A plural is named in the plural. A singular's nested lists, such
-		// as a ClusterType's node pools, are parts of one object rather
-		// than a catalog to search.
 		if !strings.HasSuffix(md.TypeName, "s") {
 			continue
 		}
@@ -197,8 +184,6 @@ func checkPluralDataSourceFilter(ctx context.Context, t *testing.T, typeName, fi
 	}
 }
 
-// Four networks over two pages, of which one matches all three filters. A
-// filter applied to the first page only would find none of the second.
 func TestTheNetworksFilterAfterReadingEveryPage(t *testing.T) {
 	t.Parallel()
 
@@ -249,9 +234,6 @@ func TestTheNetworksFilterAfterReadingEveryPage(t *testing.T) {
 	}
 }
 
-// Where the list operation takes the filter, it goes to the platform, and what
-// comes back is still checked: a platform that ignored the parameter would
-// otherwise hand back rows the configuration said to leave out.
 func TestAStateTheListTakesReachesThePlatform(t *testing.T) {
 	t.Parallel()
 
@@ -332,8 +314,6 @@ func TestAStateTheListTakesReachesThePlatform(t *testing.T) {
 	}
 }
 
-// The platform hides deprecated types unless asked, so `status = "deprecated"`
-// on its own would always come back empty.
 func TestAskingForDeprecatedClusterTypesAsksThePlatformForThem(t *testing.T) {
 	t.Parallel()
 
@@ -362,8 +342,6 @@ func TestAskingForDeprecatedClusterTypesAsksThePlatformForThem(t *testing.T) {
 	}
 }
 
-// Each version the list keeps costs a read of its own, so the name filter
-// runs before those reads, not after.
 func TestTheVersionNameFilterRunsBeforeEachVersionIsRead(t *testing.T) {
 	t.Parallel()
 
@@ -399,9 +377,6 @@ func TestTheVersionNameFilterRunsBeforeEachVersionIsRead(t *testing.T) {
 	}
 }
 
-// A subscription's state is its `is_active` flag, so that's the filter. One
-// the platform reports without the flag is neither active nor inactive, and
-// a filter on either leaves it out.
 func TestTheSubscriptionsFilterOnIsActive(t *testing.T) {
 	t.Parallel()
 
@@ -431,10 +406,6 @@ func TestTheSubscriptionsFilterOnIsActive(t *testing.T) {
 	}
 }
 
-// A list reports an object with no tags as null, the way the resources read
-// one back, whether the platform sent {} or a map holding only the create
-// token. One shape across the lists, so a `for` over any of them can test
-// `tags == null` and mean the same thing.
 func TestEveryListReportsNoTagsAsNull(t *testing.T) {
 	t.Parallel()
 
@@ -549,8 +520,6 @@ func checkNullListTags(t *testing.T, tc listTagsCase) {
 	}
 }
 
-// A null value in the filter is a plan error on the attribute. Left to the
-// read, it would surface as the framework failing to convert the map.
 func TestATagsFilterWithANullValueIsAPlanError(t *testing.T) {
 	t.Parallel()
 
@@ -575,9 +544,6 @@ func TestATagsFilterWithANullValueIsAPlanError(t *testing.T) {
 	}
 }
 
-// The platform hides deprecated types unless asked, so asking for only
-// deprecated ones while saying not to include them can't return anything.
-// That's refused at plan rather than answered with an empty list.
 func TestDeprecatedStatusRefusesIncludeDeprecatedFalse(t *testing.T) {
 	t.Parallel()
 
@@ -598,10 +564,7 @@ func TestDeprecatedStatusRefusesIncludeDeprecatedFalse(t *testing.T) {
 		{"deprecated", ptr(true), false},
 		{"deprecated", nil, false},
 		{"available", ptr(false), false},
-		// Read asks for the hidden types under `draft` anyway, so the pair
-		// answers the drafts and the plan goes on.
 		{"draft", ptr(false), false},
-		// The one-of validator refuses it, and this check adds nothing.
 		{"bogus", ptr(false), false},
 	} {
 		vals := map[string]tftypes.Value{}
@@ -623,8 +586,6 @@ func TestDeprecatedStatusRefusesIncludeDeprecatedFalse(t *testing.T) {
 	}
 }
 
-// A description names an enum's members the way a sentence would, so one
-// built from Values() reads like the hand-written one it replaced.
 func TestEnumProseReadsAsAList(t *testing.T) {
 	for want, values := range map[string][]string{
 		"`rw`":                           {"rw"},

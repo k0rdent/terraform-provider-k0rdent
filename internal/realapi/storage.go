@@ -16,17 +16,6 @@ import (
 	"time"
 )
 
-// make live-storage: against a real control plane, a volume claim binds
-// through the cluster's own storage class, reached through the kubeconfig the
-// provider hands over. validate needs no endpoint and creates nothing. run
-// creates a cluster, a claim and a pod inside it, and destroys all of it
-// again, also after a failure, and refuses to start unless LIVE_CONFIRM names
-// the endpoint's host. TF_VAR_storage_class_name, TF_VAR_namespace,
-// TF_VAR_claim_size, TF_VAR_probe_image and TF_VAR_cluster_type_id reach the
-// configuration as they are. A kind stack (MOCK_MODE=true) hands over a
-// kubeconfig for a mock server, so the run fails there, and says that's the
-// stack and not the provider.
-
 type storage struct {
 	o                 *output
 	bin, dir, run, rc string
@@ -46,9 +35,6 @@ func newStorage(o *output, repo string) (*storage, error) {
 	return &storage{o: o, bin: bin, dir: filepath.Join(repo, "examples", "live", "storage"), run: filepath.Join(repo, ".live", "storage"), pace: pace}, nil
 }
 
-// build builds the provider into the run directory, where Terraform's data
-// directory goes too, so neither a provider download nor a state lock lands
-// next to the configuration.
 func (s *storage) build(ctx context.Context, repo string) error {
 	if err := privateDir(s.run); err != nil {
 		return err
@@ -61,10 +47,7 @@ func (s *storage) build(ctx context.Context, repo string) error {
 	return err
 }
 
-// tf runs Terraform in examples/live/storage, with output to w. No KUBE_*
-// variable and no KUBECONFIG reach it: with a null host the kubernetes
-// provider falls back to them, and the claim would bind on whatever cluster
-// this shell points at.
+// Drops KUBE_* and KUBECONFIG: with a null host the kubernetes provider would bind to this shell's cluster.
 func (s *storage) tf(w io.Writer, args ...string) int {
 	var unset []string
 	for _, kv := range os.Environ() {
@@ -88,8 +71,6 @@ func (s *storage) toFile(name string, args ...string) (int, string) {
 	return s.tf(f, args...), path
 }
 
-// init fetches the kubernetes provider from the registry. The k0rdent one is
-// the dev override, which init skips and says so.
 func (s *storage) init() error {
 	if code, log := s.toFile("init.txt", "init", "-backend=false", flagNoInput, flagNoColor); code != 0 {
 		raw := []byte(readText(log))
@@ -119,11 +100,7 @@ func storageValidate(ctx context.Context, o *output, repo string) error {
 	return nil
 }
 
-// destroyAll destroys what the run made. It returns 0 when a full destroy
-// did it, 1 when only the targeted fallback did, and 2 when the cluster may
-// still exist. A full destroy opens the kubeconfig, which fails for a
-// `failed` cluster. The fallback drops the kubernetes resources from state and
-// destroys the cluster alone, which doesn't open it.
+// 0: full destroy, 1: only the targeted fallback, 2: the cluster may still exist.
 func (s *storage) destroyAll(log string) int {
 	f, err := os.Create(log) //nolint:gosec // under the run's own directory
 	if err != nil {
@@ -330,8 +307,6 @@ func storageRun(ctx context.Context, o *output, repo string) (err error) {
 		o.good("destroyed")
 		s.record("PASS", "destroy", "")
 	case 1:
-		// The cluster is gone, but a full destroy of a healthy run failing is
-		// a finding in its own right.
 		destroyed = true
 		return s.failed("destroy", "the full destroy failed, then a destroy targeted at the cluster removed it, see "+log,
 			"the full destroy failed. A targeted destroy removed %s. Full output: %s", cluster, log)
@@ -355,8 +330,6 @@ var (
 	unsettled  = regexp.MustCompile(`timeout while waiting for state|context deadline exceeded`)
 )
 
-// explain names the deployment gaps a failed apply or plan most often comes
-// down to, so a run on the wrong kind of stack says so.
 func (s *storage) explain(log string) {
 	raw := []byte(readText(log))
 	if mockServer.Match(raw) {

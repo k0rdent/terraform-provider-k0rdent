@@ -105,15 +105,15 @@ func TestAWriteOnlyKeyChangeIsFoundByFingerprint(t *testing.T) {
 		held, want map[string][]string
 		changed    bool
 	}{
-		"same key":        {held, fingerprintsOf(map[string][]string{"ops": {keyA}}), false},
-		"changed key":     {held, fingerprintsOf(map[string][]string{"ops": {keyB}}), true},
-		"a key added":     {held, fingerprintsOf(map[string][]string{"ops": {keyA, keyB}}), true},
-		"after an import": {nil, fingerprintsOf(map[string][]string{"ops": {keyB}}), false},
+		"same key":        {held, map[string][]string{"ops": {keyA}}, false},
+		"changed key":     {held, map[string][]string{"ops": {keyB}}, true},
+		"a key added":     {held, map[string][]string{"ops": {keyA, keyB}}, true},
+		"after an import": {nil, map[string][]string{"ops": {keyB}}, false},
 		"no keys written": {held, nil, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got := len(keysChanged(tt.held, tt.want)) > 0; got != tt.changed {
-				t.Errorf("keysChanged = %v, want %v", got, tt.changed)
+			if got := len(changedSSHUsers(tt.held, tt.want, nil, false)) > 0; got != tt.changed {
+				t.Errorf("changedSSHUsers = %v, want %v", got, tt.changed)
 			}
 		})
 	}
@@ -837,6 +837,28 @@ func TestConfiguredUnknownReferencesStayUnknown(t *testing.T) {
 	refsByUsername{}.PlanModifySet(ctx, planmodifier.SetRequest{StateValue: state, PlanValue: unknown, ConfigValue: unknown}, &resp)
 	if !resp.PlanValue.Equal(unknown) {
 		t.Errorf("planned %v, want the references unknown", resp.PlanValue)
+	}
+}
+
+// A configured user whose name isn't known yet reads as the empty name. It
+// must not lend its left-out lists to a planned user really named "".
+func TestRefsByUsernameSkipsAConfiguredUserWithAnUnknownName(t *testing.T) {
+	ctx := context.Background()
+	set := func(name types.String, refs types.List) types.Set {
+		v, d := types.SetValueFrom(ctx, sshUserObjectType(), []sshUserModel{{Username: name,
+			SSHPublicKeys: types.ListNull(types.StringType), Credentials: refs, Sudo: types.StringNull(), DisplayName: types.StringNull()}})
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return v
+	}
+	state := set(types.StringValue(""), types.ListValueMust(types.StringType, []attr.Value{types.StringValue("r1")}))
+	plan := set(types.StringValue(""), types.ListUnknown(types.StringType))
+	config := set(types.StringUnknown(), types.ListNull(types.StringType))
+	resp := planmodifier.SetResponse{PlanValue: plan}
+	refsByUsername{}.PlanModifySet(ctx, planmodifier.SetRequest{StateValue: state, PlanValue: plan, ConfigValue: config}, &resp)
+	if resp.Diagnostics.HasError() || !resp.PlanValue.Equal(plan) {
+		t.Errorf("planned %v with %v, want the references left unknown", resp.PlanValue, resp.Diagnostics)
 	}
 }
 

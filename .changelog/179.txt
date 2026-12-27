@@ -1,0 +1,7 @@
+```release-note:bug
+resource/k0rdent_network: Reject out-of-range `evpn.vlan_id` values during planning. Use `"auto"` or a number from `1` to `4094`
+```
+
+```release-note:bug
+resource/k0rdent_network: Explain how to correct a rejected create and check network ownership before retrying a create with an uncertain outcome
+```

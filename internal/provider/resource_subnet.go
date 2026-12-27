@@ -63,8 +63,6 @@ type subnetModel struct {
 	Timeouts        timeouts.Value `tfsdk:"timeouts"`
 	AllowReplace    types.Bool     `tfsdk:"allow_replace"`
 
-	// uid is the platform's uid for the subnet read, which own_object.go
-	// keeps in private state. Not an attribute.
 	uid string
 }
 
@@ -79,60 +77,28 @@ func (r *subnetResource) Metadata(_ context.Context, _ resource.MetadataRequest,
 	resp.TypeName = ResourceName(subnetResourceSuffix)
 }
 
-// UpgradeState migrates a state written at an earlier schema version. See
-// state_history.go.
 func (r *subnetResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
 	return stateHistories[subnetResourceSuffix].upgraders()
 }
 
-// Schema declares the resource.
-//
-// # Every attribute replaces, because there is no update
-//
-// There is no updateSubnet upstream, so every settable attribute carries
-// RequiresReplace rather than meeting a 405 at apply. `display_name` replacing
-// is the uncomfortable part: a rename tears down the CIDR allocation.
-//
-// # The CIDR is not settable
-//
-// `cidr` is allocated by the platform from the AddressPool and the contract
-// says it "must not be supplied". Terraform users will reach for it, so it is
-// Computed and documented rather than absent.
 func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	replaceString := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 
-	resp.Schema = schema.Schema{
-		Version: stateHistories[subnetResourceSuffix].version(),
-		MarkdownDescription: "A CIDR block allocated inside a `" + ResourceName(networkResourceSuffix) +
-			"` from a regional AddressPool.\n\n" +
-			"**Every attribute replaces the subnet.** The API offers no update operation, so a " +
-			"change to anything, a display name included, is a destroy and recreate with a new " +
-			"CIDR. `exclude_ranges` is compared as addresses, so writing the same addresses another " +
-			"way is not a change. The API does not report `allocate_gateway`, so after an import " +
-			"that cannot infer it, the first apply records the configured value in place.\n\n" +
-			"Subnets created by a cluster are not managed here. They carry a `cluster_id`, " +
-			"and `DELETE` against one answers `409`.\n\n" +
+	resp.Schema = scopedCreateDeleteSchema(ctx, stateHistories[subnetResourceSuffix].version(),
+		"A CIDR block allocated inside a `"+ResourceName(networkResourceSuffix)+
+			"` from a regional AddressPool.\n\n"+
+			"**Every attribute replaces the subnet.** The API offers no update operation, so a "+
+			"change to anything, a display name included, is a destroy and recreate with a new "+
+			"CIDR. `exclude_ranges` is compared as addresses, so writing the same addresses another "+
+			"way is not a change. The API does not report `allocate_gateway`, so after an import "+
+			"that cannot infer it, the first apply records the configured value in place.\n\n"+
+			"Subnets created by a cluster are not managed here. They carry a `cluster_id`, "+
+			"and `DELETE` against one answers `409`.\n\n"+
 			"Requires `region` and `project` on the provider.",
-		Blocks: map[string]schema.Block{
-			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{Create: true, Delete: true}),
-		},
-		Attributes: map[string]schema.Attribute{
-			nameRegion:  regionAttribute(),
-			nameProject: projectAttribute(),
-			// Optional+Computed: the provider generates a name when one is
-			// omitted, and the name is immutable.
-			"id": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				MarkdownDescription: "Subnet name. Omit it and the provider generates one, `tf-` " +
-					"and 16 hex digits, so that a create whose answer is lost can be read back rather " +
-					"than sent twice.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-					stringplanmodifier.UseStateForUnknown(),
-				},
-				Validators: idValidators(),
-			},
+		"Subnet name. Omit it and the provider generates one, `tf-` "+
+			"and 16 hex digits, so that a create whose answer is lost can be read back rather "+
+			"than sent twice.",
+		map[string]schema.Attribute{
 			nameNetwork: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Id of the parent `" + ResourceName(networkResourceSuffix) +
@@ -155,17 +121,9 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 					"prefix it holds, fails the plan. The pool doesn't report its free space, so a pool " +
 					"too full for this size still fails at create.",
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplace()},
-				// The contract's bounds: subnets are IPv4 only today. The pool's
-				// own narrower bounds need a read of another object, which a
-				// validator can't make, so ModifyPlan checks them. See
-				// subnet_pool_check.go.
 				Validators: []validator.Int64{int64validator.Between(k0rdent.SubnetCreateRequestPrefixLengthMinimum,
 					k0rdent.SubnetCreateRequestPrefixLengthMaximum)},
 			},
-			// Optional+Computed: the request field has no counterpart in the
-			// response, so an import has to infer it from whether a gateway was
-			// populated. A plain Optional would let the schema default fire on
-			// the first plan after an import and propose a replacement.
 			"allocate_gateway": schema.BoolAttribute{
 				Optional: true,
 				Computed: true,
@@ -180,13 +138,6 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 						"importing a subnet on a pool that isn't routable the provider can't tell what it "+
 						"was, and the first apply records the configured value without replacing anything")},
 			},
-			// A List, not a Set: the contract accepts three syntaxes for the
-			// same addresses, so two configurations that mean the same thing
-			// are not equal as strings and set semantics would not help.
-			//
-			// Optional+Computed: the response carries the ranges the platform
-			// applied, which need not be the ones requested, so a configured
-			// value stands and an omitted one takes what came back and keeps it.
 			nameExcludeRanges: schema.ListAttribute{
 				Optional:    true,
 				Computed:    true,
@@ -211,9 +162,6 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 				PlanModifiers:       replaceString,
 			},
 
-			// The allocation is fixed once the subnet is active, and still to
-			// come on one imported while it was being made, so these three
-			// keep their values only once it has settled.
 			"cidr": schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The allocated block, e.g. `10.0.1.0/24`. Chosen by the " +
@@ -247,8 +195,7 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 					"resource.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-		},
-	}
+		})
 	declareReplacementGuard(&resp.Schema, subnetTenantState)
 }
 
@@ -259,7 +206,7 @@ func (r *subnetResource) Configure(_ context.Context, req resource.ConfigureRequ
 func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	defer guardPlan(ctx, r, subnetTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
-	refusePlatformOwned(ctx, nameClusterID, "", nil, req, resp) // its update sends nothing
+	refusePlatformOwned(ctx, nameClusterID, "", nil, req, resp)
 	refuseOwnedCreate(ctx, r.meta, ownedKind{nameSubnet, ResourceName(subnetResourceSuffix), nameClusterID},
 		func(ctx context.Context, target clusterTarget, id string) (string, string, bool) {
 			var network types.String
@@ -287,19 +234,11 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan subnetModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, plan.Region, plan.Project, &resp.Diagnostics)
+	ctx, cancel, target, ok := beginScoped(ctx, req.Plan.Get, timeouts.Value.Create, &resp.Diagnostics, r.meta, subnetStates, &plan)
 	if !ok {
 		return
 	}
-	ctx, cancel := withTimeout(ctx, plan.Timeouts.Create, subnetStates.timeout(r.meta.Wait), &resp.Diagnostics)
 	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
 
 	excludes, diags := optionalStringList(ctx, plan.ExcludeRanges)
 	resp.Diagnostics.Append(diags...)
@@ -307,14 +246,11 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
-	key, err := newCreateKey(plan.ID, true)
-	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, nameSubnet, err)
+	key, ok := checkedCreateKey(plan.ID, true, nameSubnet, &resp.Diagnostics)
+	if !ok {
 		return
 	}
 	network := plan.Network.ValueString()
-	// This resource does not manage a subnet's tags, and the create token is
-	// the only one it sends.
 	body := k0rdent.SubnetCreateRequest{
 		Id:              &key.id,
 		Tags:            key.tagged(nil),
@@ -332,29 +268,20 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 		resourceName: ResourceName(subnetResourceSuffix),
 		importID:     nestedScopedImportID(target, network),
 		send: func(ctx context.Context) createAnswer {
-			created, err := r.meta.Client.CreateSubnetWithResponse(ctx, target.region, target.project, network, body)
-			if err != nil {
-				return createAnswer{err: err}
-			}
-			a := createAnswer{resp: created.HTTPResponse, body: created.Body}
-			if created.JSON201 != nil {
-				a.id, a.uid = deref(created.JSON201.Id), uidOf(created.JSON201.Uid)
-			}
-			return a
-		},
-		lookup: func(ctx context.Context, id string) createLookup {
-			got, err := r.meta.Client.GetSubnetWithResponse(ctx, target.region, target.project, network, id)
-			if err != nil {
-				return createLookup{err: err}
-			}
-			return lookupFrom(got.HTTPResponse, got.Body, got.JSON200 != nil, func() (string, string) {
-				return createTokenOf(presentMap(got.JSON200.Tags)), uidOf(got.JSON200.Uid)
+			response, err := r.meta.Client.CreateSubnetWithResponse(ctx, target.region, target.project, network, body)
+			return createAnswerFrom(response, err, func(created *k0rdent.Subnet) (string, string) {
+				return deref(created.Id), uidOf(created.Uid)
 			})
 		},
-		busy: newBusyRetry("createSubnet", r.meta.Wait, r.dependencies(plan.AddressPool.ValueString())...),
+		lookup: func(ctx context.Context, id string) createLookup {
+			return lookupCreate(ctx, r.reader(target, network, id), func(found *k0rdent.Subnet) (string, string) {
+				return createTokenOf(presentMap(found.Tags)), uidOf(found.Uid)
+			})
+		},
+		busy: newBusyRetry(operationCreateSubnet, r.meta.Wait, r.dependencies(plan.AddressPool.ValueString())...),
 	}
-	created, found := createFinish[subnetModel]{
-		operation: "createSubnet", target: target,
+	createFinish[subnetModel]{
+		operation: operationCreateSubnet, target: target,
 		parentAttr: nameNetwork, parentID: network,
 		wait: func(ctx context.Context, id string) error {
 			return r.waitForSettled(ctx, target, network, id)
@@ -363,9 +290,6 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 			return r.read(ctx, target, network, id, plan)
 		},
 	}.run(ctx, create, req.Plan, &resp.State, resp.Private, &resp.Diagnostics)
-	if found {
-		resp.Diagnostics.Append(recordUID(ctx, resp.Private, created.uid)...)
-	}
 }
 
 func (r *subnetResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -373,49 +297,20 @@ func (r *subnetResource) Read(ctx context.Context, req resource.ReadRequest, res
 	r.ops().Read(ctx, req, resp)
 }
 
-// Update makes no request: the API has none. What reaches here is a new
-// `timeouts` block, or a value adopted after an import, and both only need
-// writing to state.
 func (r *subnetResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	defer recordUpdatedOptIn(ctx, req, resp)
 	if onlyOptIn(req) {
 		return
 	}
-	var plan, state subnetModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-	o, what := r.ops(), "the subnet's CIDR to be allocated"
-	if o.resume(ctx, target, plan, state, what, req, resp) {
-		return
-	}
-	if state.State.ValueString() == creatingState {
-		// Imported mid-create with a value to record: wait as a resume would.
-		if err := o.wait(ctx, target, state, what); err != nil {
-			addWaitError(&resp.Diagnostics, "The subnet did not finish provisioning", err)
-			return
-		}
-	}
-	o.readBack(ctx, target, plan, state, what, "The subnet did not settle", resp)
+	r.ops().updateWithoutWrite(ctx, req, resp, "the subnet's CIDR to be allocated",
+		"The subnet did not finish provisioning", "The subnet did not settle")
 }
 
-// replaceUnlessUnrecorded is RequiresReplace for a value the API does not
-// report. Null in state means an import could not recover it, and the first
-// apply records the configured value instead of replacing the subnet.
 func replaceUnlessUnrecorded(_ context.Context, req planmodifier.BoolRequest, resp *boolplanmodifier.RequiresReplaceIfFuncResponse) {
 	resp.RequiresReplace = !req.StateValue.IsNull()
 }
 
-// replaceExcludeRanges replaces the subnet when the excluded addresses change.
-// The contract accepts a single IP, a CIDR or a range for the same addresses,
-// so a respelling is not a change.
 func replaceExcludeRanges(ctx context.Context, req planmodifier.ListRequest, resp *listplanmodifier.RequiresReplaceIfFuncResponse) {
 	if req.PlanValue.IsUnknown() || req.ConfigValue.IsNull() {
 		return
@@ -426,8 +321,6 @@ func replaceExcludeRanges(ctx context.Context, req planmodifier.ListRequest, res
 	resp.RequiresReplace = !sameAddresses(plan, state)
 }
 
-// sameAddresses reports whether two exclude lists cover the same addresses.
-// Anything that does not parse is compared as written.
 func sameAddresses(a, b []string) bool {
 	x, okA := addressSet(a)
 	y, okB := addressSet(b)
@@ -442,36 +335,48 @@ type addrRange struct{ lo, hi netip.Addr }
 func addressSet(items []string) ([]addrRange, bool) {
 	var out []addrRange
 	for _, item := range items {
-		var r addrRange
-		if lo, hi, ok := strings.Cut(item, "-"); ok {
-			var err1, err2 error
-			r.lo, err1 = netip.ParseAddr(lo)
-			r.hi, err2 = netip.ParseAddr(hi)
-			if err1 != nil || err2 != nil {
-				return nil, false
-			}
-		} else if p, err := netip.ParsePrefix(item); err == nil {
-			p = p.Masked()
-			r.lo, r.hi = p.Addr(), lastAddr(p)
-		} else if a, err := netip.ParseAddr(item); err == nil {
-			r.lo, r.hi = a, a
-		} else {
+		r, ok := parseAddrRange(item)
+		if !ok {
 			return nil, false
 		}
 		out = append(out, r)
 	}
 	slices.SortFunc(out, func(x, y addrRange) int { return x.lo.Compare(y.lo) })
+	return mergeAddrRanges(out), true
+}
+
+func parseAddrRange(item string) (addrRange, bool) {
+	if lo, hi, ok := strings.Cut(item, "-"); ok {
+		first, firstErr := netip.ParseAddr(lo)
+		last, lastErr := netip.ParseAddr(hi)
+		return addrRange{first, last}, firstErr == nil && lastErr == nil
+	}
+	if prefix, err := netip.ParsePrefix(item); err == nil {
+		prefix = prefix.Masked()
+		return addrRange{prefix.Addr(), lastAddr(prefix)}, true
+	}
+	address, err := netip.ParseAddr(item)
+	return addrRange{address, address}, err == nil
+}
+
+func mergeAddrRanges(ranges []addrRange) []addrRange {
 	var merged []addrRange
-	for _, r := range out {
-		if n := len(merged); n > 0 && (!merged[n-1].hi.Next().IsValid() || merged[n-1].hi.Next().Compare(r.lo) >= 0) {
-			if r.hi.Compare(merged[n-1].hi) > 0 {
-				merged[n-1].hi = r.hi
-			}
+	for _, current := range ranges {
+		if len(merged) == 0 {
+			merged = append(merged, current)
 			continue
 		}
-		merged = append(merged, r)
+		prior := &merged[len(merged)-1]
+		next := prior.hi.Next()
+		if next.IsValid() && next.Compare(current.lo) < 0 {
+			merged = append(merged, current)
+			continue
+		}
+		if current.hi.Compare(prior.hi) > 0 {
+			prior.hi = current.hi
+		}
 	}
-	return merged, true
+	return merged
 }
 
 func lastAddr(p netip.Prefix) netip.Addr {
@@ -486,11 +391,7 @@ func lastAddr(p netip.Prefix) netip.Addr {
 func (r *subnetResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at subnetModel) func(context.Context) (*http.Response, []byte, error) {
 		return func(ctx context.Context) (*http.Response, []byte, error) {
-			deleted, err := r.meta.Client.DeleteSubnetWithResponse(ctx, t.region, t.project, at.Network.ValueString(), at.ID.ValueString())
-			if err != nil {
-				return nil, nil, err
-			}
-			return deleted.HTTPResponse, deleted.Body, nil
+			return rawWriteResult(r.meta.Client.DeleteSubnetWithResponse(ctx, t.region, t.project, at.Network.ValueString(), at.ID.ValueString()))
 		}
 	})
 }
@@ -511,8 +412,6 @@ func (m subnetModel) scoped() scopedFields {
 	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
-// ImportState takes the parent network too, because a subnet's id is unique
-// only inside its network and every operation needs both.
 func (r *subnetResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importScoped(ctx, r.meta, importForm{
 		resource: ResourceName(subnetResourceSuffix),
@@ -522,7 +421,6 @@ func (r *subnetResource) ImportState(ctx context.Context, req resource.ImportSta
 	}, req, resp)
 }
 
-// IdentitySchema is what an import block's `identity` takes.
 func (r *subnetResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
 	resp.IdentitySchema = scopedIdentitySchema("id", nameNetwork)
 }
@@ -535,20 +433,12 @@ func (r *subnetResource) read(ctx context.Context, target clusterTarget, network
 	out, d := subnetStateFrom(ctx, *got, network, prior)
 	diags.Append(d...)
 	if out.AllocateGateway.IsNull() && deref(got.Gateway) == "" && r.poolIsRoutable(ctx, target.region, got.AddressPool) {
-		// A routable pool fills `gateway` whenever the flag was set, so an
-		// empty one there proves it wasn't. subnetStateFrom can't tell
-		// without the pool, and null would have the plan after an import set
-		// the default it already has.
 		out.AllocateGateway = types.BoolValue(false)
 	}
 	out.uid = uidOf(got.Uid)
 	return out, true, diags
 }
 
-// poolIsRoutable reads whether the pool a subnet names is routable, in the
-// region its URI names, through the memo the plan-time check uses. Anything
-// short of an answer saying so is false: the flag stays unrecorded, as it
-// always was, rather than a failed lookup failing the read.
 func (r *subnetResource) poolIsRoutable(ctx context.Context, region string, ref *string) bool {
 	poolRegion, id, ok := addressPoolRef(deref(ref), types.StringValue(region))
 	if !ok {
@@ -564,27 +454,15 @@ func (r *subnetResource) waitForSettled(ctx context.Context, target clusterTarge
 
 func (r *subnetResource) reader(target clusterTarget, network, id string) stateRead[k0rdent.Subnet] {
 	return func(ctx context.Context) (*k0rdent.Subnet, *http.Response, []byte, error) {
-		got, err := r.meta.Client.GetSubnetWithResponse(ctx, target.region, target.project, network, id)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return got.JSON200, got.HTTPResponse, got.Body, nil
+		return readJSON200(r.meta.Client.GetSubnetWithResponse(ctx, target.region, target.project, network, id))
 	}
 }
 
-// subnetStates is what a subnet's waits make of each state it reports.
-//
-// A subnet declares no `updating`, so that value arriving here is a newer API
-// and stops the wait rather than being assumed transient.
 var subnetStates = stateKind[k0rdent.Subnet]{
 	name:     nameSubnet,
 	resource: subnetResourceSuffix,
-	// "the subnet is not in a deletable state (e.g. still `creating` or
-	// already `deleting`)."
 	deleting: string(k0rdent.SubnetStateDeleting),
-	// The platform starts a delete only from `active` or `failed`, so one
-	// still `creating` is waited out.
-	busy: []string{string(k0rdent.SubnetStateCreating)},
+	busy:     []string{string(k0rdent.SubnetStateCreating)},
 	state: func(n k0rdent.Subnet) (string, bool) {
 		return stateString(n.State), stateString(n.State) != ""
 	},
@@ -616,7 +494,6 @@ func subnetStateFrom(ctx context.Context, s k0rdent.Subnet, network string, prio
 
 	md := prior.metadata().read(metadataAnswer{DisplayName: s.DisplayName, Description: s.Description})
 	out := subnetModel{
-
 		ID:              types.StringValue(deref(s.Id)),
 		Region:          prior.Region,
 		Project:         prior.Project,
@@ -640,10 +517,6 @@ func subnetStateFrom(ctx context.Context, s k0rdent.Subnet, network string, prio
 		out.State = types.StringValue(string(*s.State))
 	}
 
-	// Never echoed: the request field has no counterpart in the response. An
-	// import has no prior value, and only a populated `gateway` proves the flag
-	// was set. An empty one fits either value on a pool that is not routable,
-	// so it is recorded as null: see replaceUnlessUnrecorded.
 	if prior.AllocateGateway.IsNull() || prior.AllocateGateway.IsUnknown() {
 		out.AllocateGateway = types.BoolNull()
 		if s.Gateway != nil && *s.Gateway != "" {
@@ -651,14 +524,9 @@ func subnetStateFrom(ctx context.Context, s k0rdent.Subnet, network string, prio
 		}
 	}
 
-	// `addressPool` is absent on a cluster-provisioned subnet, whose CIDR came
-	// from the cluster lifecycle rather than a pool the tenant named. Nulling
-	// it out of state on that basis would propose replacing a subnet nobody can
-	// replace, so the configured value stands.
+	// A cluster-provisioned subnet reads back with no `addressPool`.
 	out.AddressPool = keepConfigured(prior.AddressPool, s.AddressPool)
 
-	// The read can spell the ranges differently from the request, so a
-	// configured list is kept. replaceExcludeRanges compares them as addresses.
 	ranges, d := stringListOrNull(ctx, presentList(s.ExcludeRanges))
 	diags.Append(d...)
 	out.ExcludeRanges = ranges
@@ -669,10 +537,6 @@ func subnetStateFrom(ctx context.Context, s k0rdent.Subnet, network string, prio
 	return out, diags
 }
 
-// dependencies is the AddressPool a subnet create is refused against while it
-// isn't active. A pool `creating` or `updating` settles on its own, so the
-// create waits for it. One `deleting` or `failed` doesn't, and its refusal is
-// reported. A reference this can't read as a pool's names nothing to wait on.
 func (r *subnetResource) dependencies(pool string) []dependency {
 	p, ok := addressPoolRoute.params(pool)
 	if !ok {
@@ -680,11 +544,7 @@ func (r *subnetResource) dependencies(pool string) []dependency {
 	}
 	region, id := p[nameRegion], p["id"]
 	read := func(ctx context.Context) (*k0rdent.AddressPool, *http.Response, []byte, error) {
-		got, err := r.meta.Client.GetAddressPoolWithResponse(ctx, region, id)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return got.JSON200, got.HTTPResponse, got.Body, nil
+		return readJSON200(r.meta.Client.GetAddressPoolWithResponse(ctx, region, id))
 	}
 	state := func(p k0rdent.AddressPool) (string, bool) {
 		return stateString(p.State), stateString(p.State) != ""
@@ -692,7 +552,3 @@ func (r *subnetResource) dependencies(pool string) []dependency {
 	return []dependency{dependsOn(fmt.Sprintf("the AddressPool %q", id), read, state,
 		string(k0rdent.AddressPoolStateCreating), string(k0rdent.AddressPoolStateUpdating))}
 }
-
-// addressPoolRoute is getAddressPool's route, which an AddressPool's URI is:
-// region and id.
-var addressPoolRoute = routeOf("getAddressPool")

@@ -823,12 +823,12 @@ func TestACancelledWaitKeepsThePlatformsAnswer(t *testing.T) {
 	}
 }
 
-// RetriedStatuses is what the documentation is held to, so it has to be what
+// retriedStatuses is what the documentation is held to, so it has to be what
 // retryable retries, method by method.
 func TestRetriedStatusesAreWhatRetryableRetries(t *testing.T) {
 	want := []int{http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout}
-	if got := RetriedStatuses(); !slices.Equal(got, want) {
-		t.Errorf("RetriedStatuses() = %v, want %v", got, want)
+	if got := retriedStatuses(); !slices.Equal(got, want) {
+		t.Errorf("retriedStatuses() = %v, want %v", got, want)
 	}
 }
 

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +85,9 @@ func TestARaiseRefusedOverAndOverStops(t *testing.T) {
 	text := resp.Diagnostics.Errors()[0].Detail()
 	if !strings.Contains(text, "409") || !strings.Contains(text, "storage ceiling") {
 		t.Errorf("diagnostic:\n%s", text)
+	}
+	if said := fmt.Sprintf("refused the storage ceiling raise %d times", maxStorageRaises); !strings.Contains(text, said) {
+		t.Errorf("diagnostic doesn't say %q:\n%s", said, text)
 	}
 }
 

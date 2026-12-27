@@ -15,29 +15,6 @@ import (
 	"time"
 )
 
-// Webhook subscriptions live on the global tier and belong to the caller's
-// organization. The fake mints one credential per run, so it holds one
-// organization's subscriptions and nobody else's.
-//
-// What this follows from the contract, because the provider branches on each:
-//
-//   - The platform picks the id, a UUID. Nothing a client sends names one.
-//   - A signing secret is answered once, by the create or the rotate that set
-//     it, and the list never carries one. The store read the harness has is
-//     the only way to see one again, which is how a test proves a rotation
-//     really changed what the platform signs with.
-//   - There is no read of one subscription and no update. Create, list,
-//     delete and rotate are the whole surface.
-//   - A rotation keeps the previous secret for 24 hours unless asked not to,
-//     and `previous_secret_expires_at` is reported only while that's open.
-//   - A delete is synchronous: 204, and the next list doesn't have it.
-//   - A subscription's delivery history is read by its id, and an id the
-//     caller's organization doesn't have answers an empty page, not a 404.
-//   - The platform turns a subscription off after sustained delivery failure,
-//     and nothing turns it back on. The list still has it, with `is_active`
-//     false and `disabled_at` set, and a rotate or a delete still works on it.
-//     The fake sends no events, so the harness turns one off by hand, at
-//     POST /_harness/webhooks/{id}/disable.
 type fakeWebhook struct {
 	id             string
 	url            string
@@ -48,49 +25,24 @@ type fakeWebhook struct {
 	createdAt      time.Time
 	rotatedAt      *time.Time
 	previousUntil  *time.Time
-	// deliveries is the delivery history, newest first.
-	deliveries []map[string]any
-	// disabledAt is when the platform turned the subscription off, nil while
-	// it's on.
-	disabledAt *time.Time
+	deliveries     []map[string]any
+	disabledAt     *time.Time
 
-	// state and reads are what the object table needs from every row. A
-	// subscription has no lifecycle state of its own, so it's always
-	// `active` and nothing moves it. Being turned off is `disabledAt`.
 	state string
 	reads int
 }
 
 func (h *fakeWebhook) life() (*string, *int, *string) { return &h.state, &h.reads, nil }
 
-// webhookOverlap is the contract's fixed overlap window, "24 hours in every
-// deployment and not configurable".
 const webhookOverlap = 24 * time.Hour
 
-// webhookSecretMinLength is the contract's minLength on a caller's secret.
 const webhookSecretMinLength = 32
 
-// The contract's defaults for turning a subscription off: at least 10
-// dead-lettered deliveries in a row, in a run that began at least 72 hours
-// ago.
 const (
 	webhookDisableAfterFailures = 10
 	webhookDisableAfter         = 72 * time.Hour
 )
 
-// listWebhooks answers every subscription, newest first.
-//
-// ASSUMPTION: the order. The contract gives none, and newest first is the
-// order the delivery history uses, so a provider that took a subscription's
-// place in the list for anything would be caught as the list grows.
-//
-// ASSUMPTION: an omitted filter reads back as an empty list, not absent or
-// null. The contract says "empty/omitted = all" and declares an array, so a
-// provider has to read the two as the same thing either way.
-//
-// ASSUMPTION: a filter reads back in the reverse of the order it was sent.
-// The contract gives no order for it, and an echo of the configuration's
-// order would let a provider that stored the filter as a list pass.
 func (s *state) listWebhooks(w http.ResponseWriter, _ *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -112,7 +64,6 @@ func (s *state) listWebhooks(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"subscriptions": items})
 }
 
-// listed is a subscription as the list answers it: no secret.
 func (h *fakeWebhook) listed(now time.Time) map[string]any {
 	events := slices.Clone(h.eventTypes)
 	slices.Reverse(events)
@@ -148,8 +99,6 @@ func (h *fakeWebhook) listed(now time.Time) map[string]any {
 	return out
 }
 
-// stored is everything the store holds for a subscription, secrets included,
-// for the harness's own read and nothing else.
 func (h *fakeWebhook) stored() map[string]any {
 	out := h.listed(time.Now())
 	out["event_types"] = h.eventTypes
@@ -212,8 +161,6 @@ func (s *state) deleteWebhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// rotateWebhook takes an optional body: "Send no body at all to generate a
-// new secret with the default 24-hour overlap."
 func (s *state) rotateWebhook(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Secret  *string `json:"secret"`
@@ -242,9 +189,6 @@ func (s *state) rotateWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	overlap := body.Overlap == nil || *body.Overlap
-	// "Only the most recent previous secret is retained", so a second
-	// rotation inside a window parks the one being rotated out and drops the
-	// one parked before it.
 	h.previousSecret, h.previousUntil = "", nil
 	if overlap {
 		until := now.Add(webhookOverlap)
@@ -270,28 +214,10 @@ func (s *state) rotateWebhook(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, answer)
 }
 
-// webhookDeliveryHistory, in a subscription's URL, gives it a delivery
-// history when it's created. The fake sends no events, so a subscription
-// without it has none, as the platform answers for an endpoint nothing has
-// been sent to yet.
 const webhookDeliveryHistory = "fake-delivery-history"
 
-// webhookDeliveryPage is the most deliveries the fake answers a page with,
-// whatever `limit` asks for.
-// ASSUMPTION: the contract calls `limit` the page size and doesn't promise a
-// page that full. A page this small means a handful of deliveries spans
-// several, so a provider that reads one page and stops fails here.
 const webhookDeliveryPage = 2
 
-// seededDeliveries is one of every shape the contract gives a delivery,
-// newest first: queued and never tried, failing with a retry due, failed with
-// no answer and dead-lettered, and delivered twice. `response_code` and
-// `last_error` are left out where there's none, as the contract's optional
-// fields, and `settled_at` is null until the delivery settles.
-//
-// `next_attempt_at` is on every row, as the platform stores it: the time a
-// delivery was queued, then when a worker's claim on it lapses or its next
-// retry is due, never cleared once it settles.
 func seededDeliveries(created time.Time) []map[string]any {
 	after := func(minutes int) string {
 		return created.Add(time.Duration(minutes) * time.Minute).Format(time.RFC3339)
@@ -312,15 +238,6 @@ func seededDeliveries(created time.Time) []map[string]any {
 	}
 }
 
-// listWebhookDeliveries answers a page of one subscription's history, newest
-// first, behind a cursor that's valid only for that subscription.
-//
-// What it follows from the contract: `limit` is 1 to 200 and 50 by default,
-// and anything else is a 400. So is a repeated parameter, and a cursor this
-// server can't decode. A present but empty `cursor=` is read as absent. An id
-// the caller's organization doesn't have is an empty page, not an error.
-// ASSUMPTION: an id that isn't a UUID is a 400, as a parameter the operation
-// can't read.
 func (s *state) listWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	for name, values := range q {
@@ -334,31 +251,23 @@ func (s *state) listWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "id is not a UUID")
 		return
 	}
-	limit := 50
-	if raw := q.Get("limit"); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > 200 {
-			apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "limit must be between 1 and 200, got "+raw)
-			return
-		}
-		limit = n
+	rawLimit := q.Get("limit")
+	limit, ok := requestLimit(rawLimit, 50, 200)
+	if !ok {
+		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "limit must be between 1 and 200, got "+rawLimit)
+		return
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var history []map[string]any
-	if h, ok := webhookKind.rows(s.global())[at{id: id}]; ok {
+	if h, found := webhookKind.rows(s.global())[at{id: id}]; found {
 		history = h.deliveries
 	}
-	start := 0
-	if raw := q.Get("cursor"); raw != "" {
-		owner, offset, found := strings.Cut(raw, ":")
-		n, err := strconv.Atoi(offset)
-		if !found || owner != id || err != nil || n < 0 || n > len(history) {
-			apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "cursor is not one this server issued")
-			return
-		}
-		start = n
+	start, ok := ownedCursor(q.Get("cursor"), id, len(history))
+	if !ok {
+		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "cursor is not one this server issued")
+		return
 	}
 	end := min(start+min(limit, webhookDeliveryPage), len(history))
 	page := make([]any, 0, end-start)
@@ -372,8 +281,6 @@ func (s *state) listWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, body)
 }
 
-// storedWebhook is the harness's read of one subscription, the route the API
-// doesn't have. It's served only behind the owner token, by storeRead.
 func (s *state) storedWebhook(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -384,10 +291,6 @@ func (s *state) storedWebhook(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, h.stored())
 }
 
-// disableWebhook turns a subscription off as the platform's delivery worker
-// does after sustained failure: `is_active` false and `disabled_at` now. One
-// already off keeps the time it was turned off. It's the harness's alone,
-// behind the owner token, since no API route turns a subscription off.
 func (s *state) disableWebhook(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -402,8 +305,6 @@ func (s *state) disableWebhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// webhookURLAccepted is the contract's "absolute http(s) endpoint".
-// ASSUMPTION: refused with a 422, as the operation's response list suggests.
 func webhookURLAccepted(w http.ResponseWriter, raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || !u.IsAbs() || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
@@ -414,7 +315,6 @@ func webhookURLAccepted(w http.ResponseWriter, raw string) bool {
 	return true
 }
 
-// webhookSecretAccepted is the contract's minLength on a caller's secret.
 func webhookSecretAccepted(w http.ResponseWriter, secret *string) bool {
 	if secret != nil && len(*secret) < webhookSecretMinLength {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
@@ -424,8 +324,6 @@ func webhookSecretAccepted(w http.ResponseWriter, secret *string) bool {
 	return true
 }
 
-// generatedWebhookSecret is the secret the platform makes when it isn't
-// given one.
 func generatedWebhookSecret() string {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
@@ -434,8 +332,6 @@ func generatedWebhookSecret() string {
 	return "whsec_fake_" + hex.EncodeToString(b)
 }
 
-// newUUID is a random version 4 UUID, in the lower-case form the platform
-// writes ids in.
 func newUUID() string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
@@ -447,10 +343,6 @@ func newUUID() string {
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
 
-// churnWebhook varies a marked subscription between reads, in the delivery
-// health the list rolls up and nothing else. `last_success_at`,
-// `consecutive_failures` and `failing_since` move with every delivery, and
-// none of them is anything a configuration sets.
 func churnWebhook(obj map[string]any, read int64) {
 	switch read % 3 {
 	case 0:

@@ -22,8 +22,7 @@ type clusterCreateObservation struct {
 	latest         clusterNow
 	sawActive      bool
 	createdHere    bool
-	// A poll must prove the token before supplying a UID the create left out.
-	token string
+	token          string
 }
 
 func (o *clusterCreateObservation) proves(c k0rdent.Cluster) bool {
@@ -158,7 +157,6 @@ func (o *clusterCreateObservation) read(h heldCluster) stateRead[k0rdent.Cluster
 		poll := h
 		poll.uid = o.uid
 		a := poll.get(ctx)
-		// A token must name the UID before a poll can confirm readiness.
 		if a.kind == clusterUnbound && o.token != "" && (a.uid == "" || !o.proves(*a.cluster)) {
 			return nil, a.response, a.raw, a.identityError(ctx, "poll")
 		}
@@ -167,10 +165,6 @@ func (o *clusterCreateObservation) read(h heldCluster) stateRead[k0rdent.Cluster
 		}
 		return a.pollResult(ctx, "poll")
 	}
-}
-
-func addClusterIdentityError(ctx context.Context, diags *diag.Diagnostics) {
-	diags.AddError("Could not confirm the cluster's identity", writtenSoFar(ctx)+" Plan again.")
 }
 
 func (r *clusterResource) clusterCreateReadback(ctx context.Context, h heldCluster, plan clusterModel, prior createEvidence, intent createReadbackIntent) (clusterModel, createVerdict) {
@@ -190,7 +184,6 @@ func (r *clusterResource) clusterCreateReadback(ctx context.Context, h heldClust
 	return m, readbackVerdict(h.id, intent, m.failed, ds, event, advanced)
 }
 
-// reportClusterIdentityError is resumable's identityError for a cluster.
 func reportClusterIdentityError(ctx context.Context, err error, diags *diag.Diagnostics) bool {
 	var identity *clusterIdentityError
 	if !errors.As(err, &identity) {
@@ -200,17 +193,6 @@ func reportClusterIdentityError(ctx context.Context, err error, diags *diag.Diag
 	return true
 }
 
-// finishPending finishes, under the create's timeout, a create an earlier
-// apply stopped waiting for: a kept cluster with no confirmed state, or one
-// whose own pending create was last read `failed`, before the rest of the
-// update, and one still `creating` when the plan only resumes. done says the
-// Update ends here. The resumable it answers finishes the wait a plan
-// promised for an Update that sends nothing. It resumes from the Update's own
-// request, since recordObserved and confirm rewrite its State and the last
-// resume reads it. After a resume that proved the create failed, the rest of
-// a mixed plan still goes, so the result matches the plan, but the failure
-// window isn't waited out a second time, and from there a refusal keeps the
-// settled readback, never the plan-overlaid result.
 func (u *clusterUpdate) finishPending(ctx context.Context) (resumed resumable[clusterModel], done bool) {
 	r, h, plan, resp := u.r, u.h, u.plan, u.resp
 	failureWatch := u.failureWatch()
@@ -258,8 +240,6 @@ func (u *clusterUpdate) finishPending(ctx context.Context) (resumed resumable[cl
 	return resumed, resumed.resume(ctx, *u.req, resp)
 }
 
-// failureWatch follows the resumed wait's reads for the create's failure,
-// from the pending create's own execution.
 func (u *clusterUpdate) failureWatch() *clusterCreateObservation {
 	watch := &clusterCreateObservation{uid: u.h.uid, createdHere: true}
 	if u.record.pending() {
@@ -268,8 +248,6 @@ func (u *clusterUpdate) failureWatch() *clusterCreateObservation {
 	return watch
 }
 
-// resumeRead is the resume's readback. A read of the held cluster becomes the
-// latest read, and one with no lifecycle state confirms nothing.
 func (u *clusterUpdate) resumeRead(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
 	a := u.h.get(ctx)
 	got, readback, diags := u.r.projectAnswer(ctx, u.h.target, a, u.observed, "readback", "read the cluster")
@@ -283,8 +261,6 @@ func (u *clusterUpdate) resumeRead(ctx context.Context) (clusterModel, bool, dia
 	return got, readback, diags
 }
 
-// resumeErrorState is the state a stopped resume leaves: the plan over the
-// latest read.
 func (u *clusterUpdate) resumeErrorState(ctx context.Context, st *tfsdk.State) diag.Diagnostics {
 	var diags diag.Diagnostics
 	diags.Append(st.Set(ctx, clusterUpdateResult(u.plan, u.observed))...)

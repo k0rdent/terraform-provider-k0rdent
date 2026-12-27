@@ -130,7 +130,7 @@ func (p *pipelineRun) startCapacityBlocker() func() {
 	b.requireAbsent(p.t)
 	// Stop signals remain captured during reconciliation, including a second
 	// signal while a write or its confirming read is in flight.
-	interrupted, stop := capacitySignals()
+	interrupted, stop := capacitySignals(nil)
 	var once sync.Once
 	remove := func() { once.Do(func() { b.finish(interrupted, p.t, stop) }) }
 	p.t.Cleanup(remove)
@@ -146,8 +146,31 @@ func capacityPayload(name, clusterType, token string, pools []capacityPool) map[
 		"nodePools": pools, "tags": map[string]string{createTokenKey: token}}
 }
 
-func capacitySignals() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+// capacitySignals can acknowledge delivery from the same subscription that protects cleanup.
+func capacitySignals(delivered chan<- os.Signal) (context.Context, context.CancelFunc) {
+	interrupted, interrupt := context.WithCancelCause(context.Background())
+	watching, stopWatching := context.WithCancel(context.Background())
+	incoming := make(chan os.Signal, 1)
+	signal.Notify(incoming, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		for {
+			select {
+			case <-watching.Done():
+				return
+			case sig := <-incoming:
+				interrupt(errors.New(sig.String() + " signal received"))
+				select {
+				case delivered <- sig:
+				default:
+				}
+			}
+		}
+	}()
+	return interrupted, func() {
+		interrupt(nil)
+		signal.Stop(incoming)
+		stopWatching()
+	}
 }
 
 func (b *capacityBlocker) finish(interrupted context.Context, t *testing.T, stop context.CancelFunc) {

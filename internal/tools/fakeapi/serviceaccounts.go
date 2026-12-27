@@ -11,36 +11,6 @@ import (
 	"time"
 )
 
-// Service accounts and their credentials live on the global tier, inside an
-// organization, as projects do. What the fake follows from the contract,
-// because the provider branches on each:
-//
-//   - A create takes `id`, which has to match `sa-[a-z0-9]+(-[a-z0-9]+)*`, or
-//     is generated as `sa-` and eight hex digits. A taken id is a 409.
-//   - `clientId` is the server's own and never changes. It's the id at the
-//     scope id, as dev.4 answered it.
-//   - The create takes no `status`: an account is made `active`, and only a
-//     PATCH moves it.
-//   - A delete is permanent and immediate, a 204 with nothing left to read,
-//     and takes the account's credentials with it.
-//   - A credential's id is the server's, `cred-` and 32 hex digits. Its secret
-//     is in the create's answer and nowhere else, ever: the fake keeps only a
-//     hash of it, as a server should.
-//   - At most five credentials whose `expiresAt` hasn't passed, and a sixth is
-//     a 409. One left out of `expiresAt` lasts 90 days, and one in the past is
-//     a 422.
-//
-// The tables sit in the objects of the scope the global routes name, which is
-// no region and no project, so the object table's lookups work on them as on
-// any other kind. They're keyed by id alone, which takes the same view as
-// projects.go does: the contract promises uniqueness inside an organization,
-// and an account in another organization answers exactly as one that doesn't
-// exist.
-//
-// A credential authenticates: the token endpoint takes a service account's
-// client id and a credential's secret, so a test can show the secret it was
-// handed is the one the platform issued. See serviceAccountMints.
-
 var (
 	serviceAccountKind = &kind[*fakeServiceAccount]{
 		name: "service account",
@@ -57,9 +27,6 @@ var (
 		},
 	}
 
-	// A credential missing from an account that's there names itself. One
-	// under an account that isn't names the account, which is the parent rule
-	// every nested kind here follows.
 	credentialKind = &kind[*fakeCredential]{
 		name:        "credential",
 		parent:      serviceAccountKind,
@@ -68,27 +35,18 @@ var (
 	}
 )
 
-// The patterns and limits from the contract.
 var (
 	serviceAccountIDPattern = regexp.MustCompile(`^sa-[a-z0-9]+(-[a-z0-9]+)*$`)
 	serviceAccountScopes    = []string{"organization", "folder", "project"}
 )
 
 const (
-	// issuedSecretPrefix starts every secret a credential is issued.
+	// The acceptance suite's log search finds a leaked secret by this prefix.
 	issuedSecretPrefix   = "k0r_fake_sa_secret_"
 	credentialLifetime   = 90 * 24 * time.Hour
 	activeCredentialsMax = 5
 )
 
-// fakeRoles are the roles every organization defines, as listRoles answers
-// them: an id, a display name and the tiers each binds at. A service account
-// names a role by its id, not the dotted name in the contract's example.
-//
-// ASSUMPTION: every role here can be granted. The platform grants only roles
-// the caller holds at the scope, and the fake's caller holds everything. No
-// tier check either: whether binding a role at a tier its `scopes` leave out
-// is refused wasn't measured.
 type fakeRole struct {
 	id, name string
 	scopes   []string
@@ -114,21 +72,13 @@ var fakeRoles = []fakeRole{
 	{"storage-admin", "Storage Admin", []string{"platform"}},
 }
 
-// selfServicePermissions are the slugs every built-in role grants, whatever
-// else it does: API v1.3.0-rc.5 adds them to each role in the catalog
-// (internal/middleware/roleperms.go:126-145). A role's own slugs aren't
-// modelled, so a role here answers these alone, never the empty list no real
-// role has. Every built-in role has a description too (the seeds in
-// services/iam/db/migrations, 000005, 000062 and 000065).
 var selfServicePermissions = []string{
 	"iam.apikeys.create", "iam.apikeys.read", "iam.apikeys.update", "iam.apikeys.delete",
 	"iam.apikeys.rotate", "iam.profile.read", "iam.profile.update",
 }
 
-// orgPath is the API path of an organization.
 func orgPath(org string) string { return "/v1/regions/global/organizations/" + org }
 
-// invalidStatus answers a status that isn't one of allowed.
 func invalidStatus(w http.ResponseWriter, status, allowed string) {
 	apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "status "+status+" is not one of "+allowed)
 }
@@ -137,8 +87,6 @@ func roleExists(id string) bool {
 	return slices.ContainsFunc(fakeRoles, func(r fakeRole) bool { return r.id == id })
 }
 
-// listRoles answers every role, sorted by id, paged like the other
-// organization lists.
 func (s *state) listRoles(w http.ResponseWriter, r *http.Request) {
 	if roleList.refusesMixed(w, r.URL.Query()) {
 		return
@@ -176,27 +124,19 @@ type fakeServiceAccount struct {
 
 type fakeCredential struct {
 	id, account string
-	// secretHash is all the fake keeps of the secret.
-	secretHash [32]byte
-	expiresAt  time.Time
-	createdAt  time.Time
+	secretHash  [32]byte
+	expiresAt   time.Time
+	createdAt   time.Time
 }
 
-// An account and a credential have no transient state and no display name a
-// marker could ride in. A credential's status is worked out from `expiresAt`
-// on every read, so it has nothing stored for the table to move either.
 func (sa *fakeServiceAccount) life() (*string, *int, *string) { return &sa.status, new(int), nil }
 func (c *fakeCredential) life() (*string, *int, *string) {
 	state := "active"
 	return &state, new(int), nil
 }
 
-// expired is whether the credential has passed `expiresAt`. The contract says
-// that, not the stored status, is what decides whether it authenticates.
 func (c *fakeCredential) expired(now time.Time) bool { return !now.Before(c.expiresAt) }
 
-// clientID is `<id>@<scopeId>.iam`: `@acme.iam` for an account scoped to
-// organization `acme`, `@acme-dev.iam` for one scoped to project `acme-dev`.
 func (sa *fakeServiceAccount) clientID() string { return sa.id + "@" + sa.scopeID + ".iam" }
 
 func (sa *fakeServiceAccount) body(o *objects) map[string]any {
@@ -250,9 +190,6 @@ func (c *fakeCredential) body(org string, now time.Time) map[string]any {
 	}
 }
 
-// accountInOrg finds the account a request's path names, answering the same 404
-// whether it's missing or in another organization. param is the path value
-// that names it. The caller holds s.mu.
 func (s *state) accountInOrg(w http.ResponseWriter, r *http.Request, param string) (*objects, *fakeServiceAccount, at, bool) {
 	o := s.in(r)
 	where := at{id: r.PathValue(param)}
@@ -264,9 +201,6 @@ func (s *state) accountInOrg(w http.ResponseWriter, r *http.Request, param strin
 	return o, sa, where, true
 }
 
-// accountFields are the fields a create and a PATCH both take, checked as the
-// contract bounds them. It writes the 422 and reports false for the first one
-// that's out of bounds.
 func accountFields(w http.ResponseWriter, displayName, description *string, roles *[]string) bool {
 	switch {
 	case displayName != nil && (*displayName == "" || len(*displayName) > 255):
@@ -279,7 +213,6 @@ func accountFields(w http.ResponseWriter, displayName, description *string, role
 	if roles != nil {
 		for _, role := range *roles {
 			if !roleExists(role) {
-				// Recorded on dev.4, with no reason.
 				errorEnvelope(w, http.StatusUnprocessableEntity, "", "validation error: role \""+role+"\" does not exist", nil)
 				return false
 			}
@@ -288,9 +221,6 @@ func accountFields(w http.ResponseWriter, displayName, description *string, role
 	return true
 }
 
-// distinct is a role list as the platform keeps it: each slug once, in the
-// order first given. ASSUMPTION: the contract types `roles` as an array and
-// says nothing about repeats or order.
 func distinct(roles []string) []string {
 	out := []string{}
 	for _, r := range roles {
@@ -331,10 +261,6 @@ func (s *state) createServiceAccount(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// ASSUMPTION: a scope target the organization doesn't hold is the 422
-	// the contract gives for the rest of a create's validation. The contract
-	// says only that it "must be a resource the caller has access to". The
-	// fake holds no folders, so a folder id isn't checked.
 	switch *body.Scope {
 	case "organization":
 		if *body.ScopeID != org {
@@ -416,7 +342,6 @@ func (s *state) updateServiceAccount(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// A PATCH sets what it names, including to "" or [], and leaves the rest.
 	if body.DisplayName != nil {
 		sa.displayName = *body.DisplayName
 	}
@@ -444,8 +369,6 @@ func (s *state) deleteServiceAccount(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// listServiceAccounts requires both `scope` and `scopeId`, as the contract
-// does, so there is no listing every account in an organization at once.
 func (s *state) listServiceAccounts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if serviceAccountList.refusesMixed(w, q) {
@@ -478,7 +401,6 @@ func (s *state) createServiceAccountCredential(w http.ResponseWriter, r *http.Re
 	var body struct {
 		ExpiresAt *time.Time `json:"expiresAt"`
 	}
-	// The body is optional. An empty one asks for the default lifetime.
 	if r.ContentLength != 0 && !decode(w, r, &body) {
 		return
 	}
@@ -500,8 +422,6 @@ func (s *state) createServiceAccountCredential(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// A fixed prefix, as the run's own secrets have, so the acceptance
-	// suite's search of every log finds one that leaked.
 	secret := issuedSecretPrefix + randomHexString(24)
 	c := &fakeCredential{
 		id: "cred-" + randomHexString(16), account: sa.id, secretHash: sha256.Sum256([]byte(secret)),
@@ -516,8 +436,6 @@ func (s *state) createServiceAccountCredential(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusCreated, answer)
 }
 
-// credentialOf finds the credential a request's path names under an account in
-// the request's organization. The caller holds s.mu.
 func (s *state) credentialOf(w http.ResponseWriter, r *http.Request) (*objects, *fakeServiceAccount, *fakeCredential, at, bool) {
 	o, sa, _, ok := s.accountInOrg(w, r, "serviceAccountId")
 	if !ok {
@@ -572,10 +490,6 @@ func (s *state) listServiceAccountCredentials(w http.ResponseWriter, r *http.Req
 	credentialList.serve(w, r, items)
 }
 
-// serviceAccountMints is the token endpoint's check for a service account: a
-// client id that names an active account, and a secret that is one of its
-// credentials' and hasn't expired. A disabled account mints nothing, as the
-// contract says.
 func (s *state) serviceAccountMints(clientID, secret string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -598,7 +512,6 @@ func (s *state) serviceAccountMints(clientID, secret string) bool {
 	return false
 }
 
-// nullIfEmpty is how dev.4 answered an unset description: null, not "".
 func nullIfEmpty(v string) any {
 	if v == "" {
 		return nil

@@ -164,6 +164,37 @@ func TestAForbiddenCallSaysWhichRoleItNeeds(t *testing.T) {
 	}
 }
 
+func TestAMissingSubnetNetworkGetsScopedAdvice(t *testing.T) {
+	for _, scenario := range []struct {
+		name, operation, message string
+		status                   int
+		gateway, advice          bool
+	}{
+		{"missing network", "createSubnet", `not found: network "tenant"`, 404, false, true},
+		{"gateway", "createSubnet", `not found: network "tenant"`, 404, true, false},
+		{"missing pool", "createSubnet", `not found: address pool "tenant"`, 404, false, false},
+		{"another operation", "getSubnet", `not found: network "tenant"`, 404, false, false},
+		{"another status", "createSubnet", `not found: network "tenant"`, 400, false, false},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			resp, body := refusal(t, scenario.status, "", scenario.message, false)
+			apiErr := k0rdent.NewAPIError(resp, body)
+			apiErr.Operation = scenario.operation
+			if scenario.gateway {
+				apiErr.Envelope = k0rdent.EnvelopeGateway
+			}
+			detail := apiErrorDetail(apiErr)
+			advice := strings.Contains(detail, "data source for an existing network")
+			if advice != scenario.advice {
+				t.Errorf("advice present = %v, want %v:\n%s", advice, scenario.advice, detail)
+			}
+			if !strings.Contains(detail, "Request id: req-guide") || !strings.Contains(detail, scenario.message) {
+				t.Errorf("the original request id or platform explanation was lost:\n%s", detail)
+			}
+		})
+	}
+}
+
 // A reason the provider doesn't know still shows the status, the message,
 // the reason and the request id, and adds no next step it can't back.
 func TestAnUnknownReasonStillShowsWhatThePlatformSaid(t *testing.T) {

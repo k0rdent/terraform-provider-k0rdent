@@ -289,7 +289,13 @@ type storeAPI struct {
 }
 
 func (a *storeAPI) serve(t *testing.T) *httptest.Server {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(a.handler(t))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func (a *storeAPI) handler(t *testing.T) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		a.calls = append(a.calls, r.Method)
@@ -325,9 +331,7 @@ func (a *storeAPI) serve(t *testing.T) *httptest.Server {
 			a.query = append(a.query, r.URL.RawQuery)
 			a.gone = a.remove(w)
 		}
-	}))
-	t.Cleanup(server.Close)
-	return server
+	})
 }
 
 func deleteFileStore(t *testing.T, url string, state map[string]tftypes.Value) resource.DeleteResponse {
@@ -721,6 +725,32 @@ func TestFileStoreDriftPlansEveryServerValueUnknown(t *testing.T) {
 	}
 }
 
+// The re-send is a change, so a store that hasn't settled can read back in
+// another state than the one it holds. A known `state` in that plan would
+// fail the apply as an inconsistent result.
+func TestFileStoreDriftOnAnUnsettledStorePlansAnUnknownState(t *testing.T) {
+	r := &fileStoreResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}
+	stateRaw, s := testValue(t, r, fileStorePlan(map[string]tftypes.Value{
+		"consumers":       groupConsumerValue(t, r, "trainers"),
+		"consumer_status": statusValue(t, r, "trainers", "GROUP_MEMBERSHIP_DRIFTED"),
+		"state":           str("updating"), "etag": str("e1"),
+	}))
+	plan := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Raw: stateRaw, Schema: s.Schema}}
+	r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Config: tfsdk.Config{Raw: stateRaw, Schema: s.Schema},
+		Plan:   tfsdk.Plan{Raw: stateRaw, Schema: s.Schema},
+		State:  tfsdk.State{Raw: stateRaw, Schema: s.Schema},
+	}, &plan)
+	if plan.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan: %v", plan.Diagnostics.Errors())
+	}
+	var state types.String
+	plan.Plan.GetAttribute(context.Background(), path.Root("state"), &state)
+	if !state.IsUnknown() {
+		t.Errorf("state is %s in the plan, want unknown", state)
+	}
+}
+
 // The platform declares no order for export locations, so the same locations
 // in another order must read back as the same state.
 func TestFileStoreExportLocationsIgnoreTheResponseOrder(t *testing.T) {
@@ -1021,6 +1051,7 @@ func TestALowerCapacityOnAReplacementIsNoShrink(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			platform, run := resumableRun(t, "file store")
 			platform.createState = "active"
+			run.config = withOperationTimeout(t, run.config, "create", "30s")
 			null := tftypes.NewValue(run.obj, nil)
 			created := run.apply(context.Background(), null, run.plan(null, nil))
 			if errs := diagnosticErrors(created.diags); len(errs) > 0 {

@@ -163,8 +163,8 @@ and destroys.
 - The fake answers like the API does, not with what it was sent: it pins an
   unversioned cluster type, returns relative paths, adds node pools and drops
   an empty tag map. So a clean re-plan is a real result.
-- Each of those behaviours is an `ASSUMPTION` comment in
-  `internal/tools/fakeapi`.
+- Each of those behaviours is described in
+  `docs/design/fake-api-behavior.md`.
 
 | Command | What it does |
 | --- | --- |
@@ -235,6 +235,16 @@ that no longer matches its directories or commands fails here.
   `terraform.tfvars`, applies, plans again and destroys. `nodes/` is only
   validated. `network/` runs again through `walkthrough.sh`, and `full/` runs
   as shipped and with every switch on.
+  The fake and real-API runs share the inputs a reader gets from `look/`.
+  They choose the first region with a cluster type and prefer a project in
+  that region. The full example prefers a type other than `cpu-general`,
+  whose nodes have no interface for the security group the example attaches.
+  A `terraform.tfvars` file must have a value for every required blank and
+  a switch for every named build override. The all-on run enables every
+  switch before applying explicit overrides. A run restricted to selected
+  switches leaves unnamed switches off. A directory without that file needs
+  no input file. The cluster's own API server is required by `nodes/`, so
+  it stays out of the directory loop that applies against the fake.
 - `TestAccWalkthroughAPI` runs the page's `sh` blocks in bash and zsh, in
   the page's order and with a cancel in place of step 5. curl is wrapped, and
   no run may hand it the client secret or the token as an argument.
@@ -497,7 +507,11 @@ the kind lines current and the hardware run the hardware ones, because a
 difference one landscape's recording shows is judged only where it shows.
 
 When every step passes, the check writes `ci/real-api/record.json`. Commit it
-with the change. The record holds two hashes:
+with the change. It lists the managed resource types observed in Terraform
+state before verified cleanup. CI requires each type named in
+`ci/real-api/required-managed-resources`.
+
+The record holds two hashes.
 
 | Hash | Covers | CI checks it |
 | --- | --- | --- |
@@ -564,7 +578,8 @@ You need:
   with subnets for `full/`, and `kind-ct-two-pools` with a control-plane pool
   beside its workers and three versions, for the acceptance tests that name a
   control-plane pool or a second version. It signs in as the mock identity
-  provider's administrator to do it.
+  provider's administrator to do it. It also publishes a mock storage backend
+  and an NFS share type for the file-store walkthrough.
 - `REAL_API_SECOND_REGION=1 make real-api-stack` also lists a second region,
   `local-2`, and seeds a project locked to it, `kind-other`, for the
   acceptance tests that ask for a project in a region it isn't in. No cluster
@@ -603,17 +618,16 @@ For a stack built another way, set the variables yourself:
 | `K0RDENT_CLIENT_ID`, `K0RDENT_CLIENT_SECRET` | A service account scoped to that project, with `compute-admin` and `credentials-admin`, so an import can check SSH keys |
 | `REAL_API_ORG_CLIENT_ID`, `REAL_API_ORG_CLIENT_SECRET` | A service account scoped to the organization, with `compute-admin`, `organizations-admin` and `iam-viewer`, for the walkthroughs, as `docs/walkthrough-hardware.md` lists them |
 | `REAL_API_CLUSTER_TYPE` | A cluster type in the region with a worker pool and two or more `available` versions. `make live` uses it too, and a skipped step fails the check |
-| `REAL_API_WALKTHROUGH_GAPS` | What the stack can't do that a walkthrough asks for. `subnet-cidr`: the stack answers a subnet's CIDR without allocating it from the pool, so `full/` doesn't check it. `no-file-store`: no storage service, so `full-everything` leaves `file_store` off. `no-hosts`: no server for an instance group's host, so `full-everything` leaves `instance_group` and `vpc_peering` off. A kind stack needs all three. The record lists them, and a release names the resources they leave to `make real-api-check-hardware`. Default none |
+| `REAL_API_WALKTHROUGH_GAPS` | What the stack can't do that a walkthrough asks for. `subnet-cidr`: the stack answers a subnet's CIDR without allocating it from the pool, so `full/` doesn't check it. `no-file-store`: no storage service, so `full-everything` leaves `file_store` off. `no-hosts`: no server for an instance group's host, so `full-everything` leaves `instance_group` and `vpc_peering` off. A separate check uses two zero-host clusters to create one side of a peering, verify both re-plans and audit inventory after destroy. The built-in kind stack uses `subnet-cidr no-hosts`. A storage-free stack can skip file stores with `no-file-store`, which leaves the run short of the release record's managed-resource coverage floor. The record lists each gap. Default none |
 | `REAL_API_KUBE_CONTEXT` | The stack's kube context. The API version is read from its images. Default `kind-k0rdent-rc5` |
 
 ### `make real-api-check-hardware`
 
-A kind stack can't do everything the walkthroughs ask for, so some resources
-never meet the real API in `make real-api-check`. This runs them on a
-landscape with hardware: `look/`, then `full/` with the switches for what kind
-can't do turned on, against the fake and against the landscape, through the
-same recorder, then `fakedrift compare`. It creates real clusters and hosts,
-or with the cluster off, a real instance group alone.
+The kind lifecycle creates an empty instance group. Hardware adds host
+allocation, storage, and VPC peering. This check runs `look/` and then `full/`
+with the hardware switches on, against the fake and the landscape through
+the same recorder, then runs `fakedrift compare`. It creates a cluster and
+hosts, or an instance group alone when the cluster is disabled.
 
 It refuses to start unless `REAL_API_CONFIRM` names the endpoint's host, and it
 refuses localhost, where `make real-api-check` runs. Before it creates
@@ -626,7 +640,7 @@ file stores on, a share type. A missing piece fails there, in seconds.
 | `cluster` | On | Hardware, for the cluster's create, upgrade and destroy paths |
 | `network`, `security_group`, `vpc_security_groups` | On | Subnets allocated from a real pool, and groups on a real VPC |
 | `instance_group`, `vpc_peering` | On | Kind has no host for a group |
-| `file_store` | On | Kind runs no storage service |
+| `file_store` | On | Covers provisioning and cleanup on a real storage backend |
 | `webhook`, `own_project` | Off | Kind covers both. A webhook to an address nobody serves gets turned off partway through a long run, and a project of its own needs `organizations-admin` |
 
 A landscape whose quota fits no cluster and group at once runs the group by

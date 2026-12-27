@@ -10,6 +10,10 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 func createTokenConfig(name, region string) string {
@@ -25,7 +29,15 @@ variable "create_token" {
 ` + importedFailed(name, createsSlowly, scoped+"  create_token = var.create_token\n  timeouts { create = \"10m\" }\n")
 }
 
-func killAfterAcceptedCreate(t *testing.T, c *cliRun, name string, signal os.Signal, delay time.Duration) string {
+func killAfterAcceptedCreate(t *testing.T, c *cliRun, name string, signal os.Signal) string {
+	t.Helper()
+	return killCreateWhen(t, c, func() bool {
+		status, _, err := readFake(clusterAPIPath(name))
+		return err == nil && status == http.StatusOK
+	}, signal)
+}
+
+func killCreateWhen(t *testing.T, c *cliRun, ready func() bool, signal os.Signal) string {
 	t.Helper()
 	c.must("plan", "-out=create.tfplan")
 	apply := c.command("apply", "-no-color", "create.tfplan")
@@ -44,15 +56,9 @@ func killAfterAcceptedCreate(t *testing.T, c *cliRun, name string, signal os.Sig
 			}
 		}
 	}()
-	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
-		if status, _, err := readFake(clusterAPIPath(name)); err == nil && status == http.StatusOK {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the fake never accepted the create")
-		}
+	if !testwait.Within(t.Context(), 2*time.Minute, 20*time.Millisecond, ready) {
+		t.Fatal("the create did not reach the expected interruption point")
 	}
-	time.Sleep(delay)
 	if err := apply.Process.Signal(signal); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +84,7 @@ func TestAccKubernetesClusterCreateTokenAdoptsAfterLostRunner(t *testing.T) { //
 				config = strings.Replace(config, createsSlowly, createsSlowly+" "+createFails, 1)
 			}
 			c.write(config)
-			killAfterAcceptedCreate(t, c, name, os.Kill, 0)
+			killAfterAcceptedCreate(t, c, name, os.Kill)
 			requireNoManagedState(t, c)
 			uid := fakeUID(t, path)
 			if got := fakeTags(t, path)[createTokenKey]; got != token {
@@ -197,6 +203,8 @@ func TestAccKubernetesClusterCreateTokenInterruptKeepsTheCluster(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			name := "acc-create-interrupted-" + mode
 			c := newCLIRun(t)
+			recorder := newPipelineRecorder(t, endpoint)
+			c.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
 			t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
 			c.destroyOnCleanup()
 			switch mode {
@@ -208,8 +216,9 @@ func TestAccKubernetesClusterCreateTokenInterruptKeepsTheCluster(t *testing.T) {
 			default:
 				c.write(importedFailed(name, createsSlowly, ""))
 			}
-			// Let Terraform enter the wait before sending a graceful signal.
-			out := killAfterAcceptedCreate(t, c, name, syscall.SIGTERM, 300*time.Millisecond)
+			out := killCreateWhen(t, c, func() bool {
+				return observedClusterCreatePoll(recorder.snapshot(), clusterAPIPath(name))
+			}, syscall.SIGTERM)
 			if mode == "default" {
 				assertTaintedClusterUID(t, c, clusterAPIPath(name))
 				return
@@ -218,6 +227,21 @@ func TestAccKubernetesClusterCreateTokenInterruptKeepsTheCluster(t *testing.T) {
 			assertCreateOutcome(t, c, name, "creating", false)
 		})
 	}
+}
+
+// The first successful read after the create response shows that the
+// provider entered the wait before Terraform receives the graceful signal.
+func observedClusterCreatePoll(requests []pipelineRequest, path string) bool {
+	accepted := false
+	for _, req := range requests {
+		if req.method == http.MethodPost && req.path == clusterCollection && req.status == http.StatusCreated {
+			accepted = true
+		}
+		if accepted && req.method == http.MethodGet && req.path == path && req.status == http.StatusOK {
+			return true
+		}
+	}
+	return false
 }
 
 // Terraform validates a cluster's `id` again at apply, once a value unknown at

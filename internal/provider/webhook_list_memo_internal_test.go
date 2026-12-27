@@ -152,9 +152,10 @@ func TestAFailedListIsNotShared(t *testing.T) {
 // write doesn't join it. Otherwise a create racing another lookup could be
 // answered by a list the platform built before the create.
 func TestAListInFlightDuringAWriteIsNotKept(t *testing.T) {
+	started := make(chan struct{})
 	release := make(chan struct{})
 	var lists atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The list from before the write is empty. Every later one has the
 		// subscription the write made.
 		subs := []any{map[string]any{
@@ -162,7 +163,12 @@ func TestAListInFlightDuringAWriteIsNotKept(t *testing.T) {
 			"secret_version": 1, "is_active": true, "created_at": "2026-10-11T00:00:00Z",
 		}}
 		if lists.Add(1) == 1 {
-			<-release
+			close(started)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
 			subs = []any{}
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -172,15 +178,18 @@ func TestAListInFlightDuringAWriteIsNotKept(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	meta := testClusterMeta(t, server.URL, time.Minute)
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		_, _, _ = findWebhookSubscription(ctx, meta, listedSubscriptionID(0))
 	}()
-	for lists.Load() == 0 {
-		time.Sleep(time.Millisecond)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("the first subscription list did not reach the server")
 	}
 	webhookListOf(meta).forget()
 
@@ -244,9 +253,16 @@ func TestACreateIsReadFromAListTakenAfterIt(t *testing.T) {
 func TestConcurrentLookupsShareAFailingList(t *testing.T) {
 	const n = 10
 	var lists atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		lists.Add(1)
-		time.Sleep(200 * time.Millisecond)
+	firstList, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if lists.Add(1) == 1 {
+			close(firstList)
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		if err := json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
@@ -257,18 +273,49 @@ func TestConcurrentLookupsShareAFailingList(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	meta := testClusterMeta(t, server.URL, time.Minute)
-
-	start := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	waiting := make(chan struct{}, n-1)
 	var wg sync.WaitGroup
-	for range n {
+	lookup := func(ctx context.Context) {
+		if _, _, diags := findWebhookSubscription(ctx, meta, listedSubscriptionID(0)); !diags.HasError() {
+			t.Error("a lookup behind a failing list reported no error")
+		}
+	}
+
+	wg.Go(func() { lookup(ctx) })
+	select {
+	case <-firstList:
+	case <-ctx.Done():
+		t.Fatal("the first subscription list did not reach the server")
+	}
+	for range n - 1 {
 		wg.Go(func() {
-			if _, _, diags := findWebhookSubscription(context.Background(), meta, listedSubscriptionID(0)); !diags.HasError() {
-				t.Error("a lookup behind a failing list reported no error")
-			}
+			lookup(&waitObservedContext{Context: ctx, waiting: waiting})
 		})
 	}
-	wg.Wait()
-	if got, took := lists.Load(), time.Since(start); got != 1 || took > time.Second {
-		t.Fatalf("%d concurrent lookups behind a failing list sent %d lists and took %s, and one list answers them all", n, got, took)
+	for range n - 1 {
+		select {
+		case <-waiting:
+		case <-ctx.Done():
+			t.Fatal("the other lookups did not join the failing list")
+		}
 	}
+	close(release)
+	wg.Wait()
+	if got := lists.Load(); got != 1 {
+		t.Fatalf("%d concurrent lookups behind a failing list sent %d lists, want one", n, got)
+	}
+}
+
+// Signal when a request joins a wait that also listens for cancellation.
+type waitObservedContext struct {
+	context.Context
+	waiting chan<- struct{}
+	once    sync.Once
+}
+
+func (c *waitObservedContext) Done() <-chan struct{} {
+	c.once.Do(func() { c.waiting <- struct{}{} })
+	return c.Context.Done()
 }

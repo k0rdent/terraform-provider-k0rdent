@@ -49,6 +49,12 @@ func runDemoEnv(t *testing.T, bin, dir, stdin string, env []string, mode ...stri
 // stops answering.
 func TestStopFakeUsesTheOwnerToken(t *testing.T) {
 	t.Parallel()
+	t.Run("acknowledged shutdown", func(t *testing.T) { checkOwnedFakeShutdown(t, false) })
+	t.Run("listener closes before acknowledging shutdown", func(t *testing.T) { checkOwnedFakeShutdown(t, true) })
+}
+
+func checkOwnedFakeShutdown(t *testing.T, closesFirst bool) {
+	t.Helper()
 	const token = "dummy-owner-token-not-a-secret"
 	var mu sync.Mutex
 	var calls []string
@@ -66,12 +72,17 @@ func TestStopFakeUsesTheOwnerToken(t *testing.T) {
 		case "/_harness/ready":
 			w.WriteHeader(http.StatusNoContent)
 		case "/_harness/shutdown":
+			if closesFirst {
+				stopped <- self.Load().Config.Close()
+				return
+			}
 			w.WriteHeader(http.StatusAccepted)
 			// Stopped after this answer, as the fake's Shutdown stops it.
 			go func() { stopped <- self.Load().Config.Shutdown(context.Background()) }()
 		}
 	}))
 	self.Store(srv)
+	t.Cleanup(srv.Close)
 	dir := t.TempDir()
 	d := &demo{runDir: dir, portFile: filepath.Join(dir, "endpoint"), secretsFile: filepath.Join(dir, "fake-secrets.env")}
 	stdout, stderr := &strings.Builder{}, &strings.Builder{}
@@ -169,6 +180,43 @@ func TestDemoModes(t *testing.T) {
 	checkFailedDemoCleanup(t, bin, dir)
 
 	checkManagedDemoSession(t, bin, dir)
+}
+
+func TestDemoStopsBeforeReconcilingAReplacement(t *testing.T) {
+	bin := demoBinary(t)
+	temp := t.TempDir()
+	cli := filepath.Join(temp, "terraform")
+	if err := os.WriteFile(cli, []byte(`#!/bin/sh
+printf '%s\n' "$1" >> "$DEMO_TEST_CALLS"
+case "$1" in
+version) echo "Terraform v1.15.5";;
+import) touch "$DEMO_TEST_IMPORT";;
+plan)
+  if test -f "$DEMO_TEST_IMPORT"; then
+    echo "# demo must be replaced"
+    exit 2
+  fi
+  ;;
+esac
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(temp, "calls")
+	out, ok := runDemoEnv(t, bin, filepath.Join(temp, "run"), "", []string{
+		"TF_BIN=" + cli, "DEMO_KEEP=0", "DEMO_TEST_IMPORT=" + filepath.Join(temp, "imported"), "DEMO_TEST_CALLS=" + calls,
+	}, "run")
+	if ok || !strings.Contains(out, "the plan after import proposes REPLACING a running resource") ||
+		!strings.Contains(out, "stopped the owned fake control plane") {
+		t.Fatalf("a replacement wasn't refused and cleaned up: %v\n%s", ok, out)
+	}
+	transcript, err := os.ReadFile(calls) //nolint:gosec // the test's own stub recorded it
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, afterImport, imported := strings.Cut(string(transcript), "\nimport\n")
+	if !imported || afterImport != "plan\n" {
+		t.Errorf("the demo ran more than a plan after import: %q", transcript)
+	}
 }
 
 func checkSymlinkRunDirectory(t *testing.T, bin, work string) {

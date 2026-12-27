@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -41,9 +40,7 @@ func newVPCSecurityGroupsResource() resource.Resource { return &vpcSecurityGroup
 type vpcSecurityGroupsResource struct {
 	meta *Meta
 
-	// beforeClear, when set, runs in Delete between deciding to clear the
-	// binding and clearing it. It's a seam for tests that force another
-	// write into that gap, and nil otherwise.
+	// beforeClear is a test seam that runs in Delete between the read and the clear.
 	beforeClear func()
 }
 
@@ -56,8 +53,6 @@ type vpcSecurityGroupsModel struct {
 	State          types.String   `tfsdk:"state"`
 	Timeouts       timeouts.Value `tfsdk:"timeouts"`
 
-	// uid is the platform's uid for the VPC read, which own_object.go keeps
-	// in private state. Not an attribute.
 	uid string
 }
 
@@ -65,19 +60,10 @@ func (r *vpcSecurityGroupsResource) Metadata(_ context.Context, _ resource.Metad
 	resp.TypeName = ResourceName(vpcSecurityGroupsResourceSuffix)
 }
 
-// UpgradeState migrates a state written at an earlier schema version. See
-// state_history.go.
 func (r *vpcSecurityGroupsResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
 	return stateHistories[vpcSecurityGroupsResourceSuffix].upgraders()
 }
 
-// Schema declares the resource.
-//
-// A VPC has no create and no delete, so the binding is its own resource with
-// the VPC's id. Sending an empty list reinstates the platform's default group
-// rather than clearing the binding, and a VPC with no default to fall back to
-// refuses the call with a 409. Only a `nico` VPC can carry groups at all:
-// anything else is a 409 rather than recorded and ignored.
 func (r *vpcSecurityGroupsResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Version: stateHistories[vpcSecurityGroupsResourceSuffix].version(),
@@ -136,8 +122,6 @@ func (r *vpcSecurityGroupsResource) Schema(ctx context.Context, _ resource.Schem
 			"teardown.\n\n" +
 			"Requires `region` and `project` on the provider.",
 		Blocks: map[string]schema.Block{
-			// Create and update are the same call, and delete makes it again
-			// with the default. All three wait.
 			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{
 				Create: true, Update: true, Delete: true,
 			}),
@@ -152,10 +136,6 @@ func (r *vpcSecurityGroupsResource) Schema(ctx context.Context, _ resource.Schem
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:    []validator.String{urlSafeIdentifier},
 			},
-			// A List and not a Set, and this is the one place in the provider
-			// where order is enforcement rather than presentation: the contract
-			// says the list "reaches the fabric as sent", and rules are matched
-			// first-match, so reordering two groups changes what is permitted.
 			nameSecurityGroups: schema.ListAttribute{
 				Required:    true,
 				ElementType: types.StringType,
@@ -170,9 +150,6 @@ func (r *vpcSecurityGroupsResource) Schema(ctx context.Context, _ resource.Schem
 					idList("security group id"),
 				},
 			},
-			// A List, in the same significant order as `security_groups`: this
-			// is what the platform reports it will apply, and it round-trips
-			// what was written.
 			"attached": schema.ListAttribute{
 				Computed:    true,
 				ElementType: types.StringType,
@@ -197,21 +174,16 @@ func (r *vpcSecurityGroupsResource) Configure(_ context.Context, req resource.Co
 	r.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
 }
 
-// What the DEFAULT group lets through, for the destroy and replace warnings.
 const defaultGroupFilters = "From the k0rdent API v1.3.0-rc.3, a new VPC's default group " +
 	"permits traffic between the VPC's own subnet prefixes and nothing else. So traffic between " +
 	"those prefixes is permitted, and all other traffic, in or out, is denied unless the " +
 	"cluster or instance group's own groups permit it. A default group from an earlier " +
 	"release also carries an allow-all egress rule, which never took effect on the nico fabric."
 
-// What a destroy does when a read before the plan couldn't tell whether the
-// VPC has a default group.
 const ifNoDefaultGroup = " If the VPC turns out to have no default group, as a VPC with no " +
 	"subnet prefixes or more than 16 doesn't from the k0rdent API v1.3.0-rc.4, the groups stay " +
 	"on it until it's deleted, and the resource is only dropped from state."
 
-// warnNoDefaultOnCreate is the warning for a binding written to a VPC with
-// no default group, which nothing can take off again.
 func warnNoDefaultOnCreate(diags *diag.Diagnostics, vpc string) {
 	diags.AddWarning(
 		"This binding can't be taken off the VPC later",
@@ -222,8 +194,6 @@ func warnNoDefaultOnCreate(diags *diag.Diagnostics, vpc string) {
 	)
 }
 
-// refuseEmptyBinding fails the plan of an empty list for a VPC with no
-// default group, which the platform refuses with 409.
 func refuseEmptyBinding(diags *diag.Diagnostics, vpc string) {
 	diags.AddAttributeError(path.Root(nameSecurityGroups),
 		"This VPC can't take an empty list",
@@ -234,8 +204,6 @@ func refuseEmptyBinding(diags *diag.Diagnostics, vpc string) {
 	)
 }
 
-// scopedDefaultGroup looks up the default group of the VPC an object of this
-// resource names, when its vpc, region and project are all known.
 func (r *vpcSecurityGroupsResource) scopedDefaultGroup(ctx context.Context, vpc, region, project types.String) defaultGroupState {
 	if _, ok := known(vpc); !ok {
 		return defaultGroupUnknown
@@ -249,132 +217,121 @@ func (r *vpcSecurityGroupsResource) scopedDefaultGroup(ctx context.Context, vpc,
 
 func (r *vpcSecurityGroupsResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	modifyScopePlan(ctx, r.meta, req, resp)
-	warnHeldVPCWrite(ctx, r.meta, req, resp, "vpc")
+	warnHeldVPCWrite(ctx, r.meta, req, resp, localVPC)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	// A binding created on a VPC with no default group stays until the VPC
-	// goes, which is worth knowing before it's written. Such a VPC refuses
-	// `[]`, so a plan that writes it is refused here rather than at apply.
-	if !req.Plan.Raw.IsNull() {
-		var planned, prior vpcSecurityGroupsModel
+	var planned, prior vpcSecurityGroupsModel
+	creating, destroying := req.State.Raw.IsNull(), req.Plan.Raw.IsNull()
+	if !destroying {
 		resp.Diagnostics.Append(resp.Plan.Get(ctx, &planned)...)
-		if !req.State.Raw.IsNull() {
-			resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-		}
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		creating := req.State.Raw.IsNull()
-		empty := !planned.SecurityGroups.IsUnknown() && len(planned.SecurityGroups.Elements()) == 0
-		emptying := empty && (creating || !planned.SecurityGroups.Equal(prior.SecurityGroups) ||
-			!planned.VPC.Equal(prior.VPC))
-		if (creating || emptying) &&
-			r.scopedDefaultGroup(ctx, planned.VPC, planned.Region, planned.Project) == defaultGroupMissing {
-			if emptying {
-				refuseEmptyBinding(&resp.Diagnostics, planned.VPC.ValueString())
-				return
-			}
-			warnNoDefaultOnCreate(&resp.Diagnostics, planned.VPC.ValueString())
-		}
 	}
-
-	// Taking the binding off reinstates the VPC's platform-managed DEFAULT
-	// group, which filters differently from the groups it replaces. A destroy
-	// does that, and so does a replacement: Terraform destroys the old binding
-	// whichever order it runs the two halves in. When the new one names
-	// another VPC the old one is left on DEFAULT for good. On the same VPC
-	// create_before_destroy runs the destroy last, and Delete finds the new
-	// binding there and leaves it, so only the other order passes through
-	// DEFAULT. A destroy plan is the one
-	// place Terraform renders no provider text, so the warning is the only sign
-	// of it there. A replacement forced by -replace or replace_triggered_by
-	// never reaches this: Terraform decides it after ModifyPlan answers, and
-	// the plan it hands over looks like any other.
-	var prior types.String
-	replacing, ok := plannedReplacements(ctx, req, resp)
-	oldDefault := defaultGroupUnknown
-	if !req.State.Raw.IsNull() {
-		var priorState vpcSecurityGroupsModel
-		resp.Diagnostics.Append(req.State.Get(ctx, &priorState)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		prior = priorState.VPC
-		// Read only for the two plans that take the binding off.
-		if req.Plan.Raw.IsNull() || !ok || len(replacing) > 0 {
-			oldDefault = r.scopedDefaultGroup(ctx, priorState.VPC, priorState.Region, priorState.Project)
-		}
+	if !creating {
+		resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 	}
-	if !req.State.Raw.IsNull() && req.Plan.Raw.IsNull() {
-		if oldDefault == defaultGroupMissing {
-			resp.Diagnostics.AddWarning(
-				"Destroying this resource leaves the groups on the VPC",
-				fmt.Sprintf("%q has no default security group to fall back to. %s So the destroy "+
-					"leaves the tenant security groups on %q, warns and drops this resource from "+
-					"state. They keep filtering the VPC until it's deleted with its cluster or "+
-					"instance group.", prior.ValueString(), noDefaultGroupWhy, prior.ValueString()),
-			)
-			return
-		}
-		unsure := ""
-		if oldDefault == defaultGroupUnknown {
-			unsure = ifNoDefaultGroup
-		}
-		resp.Diagnostics.AddWarning(
-			"Destroying this resource changes the VPC's filter",
-			fmt.Sprintf("The tenant security groups come off %q and the VPC's platform-managed "+
-				"DEFAULT group goes back on. "+defaultGroupFilters+" If the VPC holds anything "+
-				"but what this resource last read by the time the destroy runs, it's left as it "+
-				"is and the resource is only dropped from state."+unsure,
-				prior.ValueString()),
-		)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !ok || len(replacing) > 0 {
-		// Local: decided from configuration and prior state. A schema that
-		// can't be read is taken as a replacement, since the warning is the
-		// cautious side of it.
-		changed := "a change that can't be made in place"
-		if len(replacing) > 0 {
-			changed = "`" + replacing[0].path.String() + "` changing"
-		}
-		if oldDefault == defaultGroupMissing {
-			resp.Diagnostics.AddWarning(
-				"Replacing this resource leaves the old groups on the VPC",
-				fmt.Sprintf("This plan replaces the binding on %q, because of %s. Terraform destroys "+
-					"the old binding as part of that, and %q has no default security group to fall "+
-					"back to. %s So its tenant security groups stay on it until it's deleted with "+
-					"its cluster or instance group, unless the new binding names the same VPC and "+
-					"replaces them.", prior.ValueString(), changed, prior.ValueString(), noDefaultGroupWhy),
-			)
-		} else {
-			unsure := ""
-			if oldDefault == defaultGroupUnknown {
-				unsure = ifNoDefaultGroup
-			}
-			resp.Diagnostics.AddWarning(
-				"Replacing this resource changes the VPC's filter",
-				fmt.Sprintf("This plan replaces the binding on %q, because of %s. Terraform destroys "+
-					"the old binding as part of that, which takes the tenant security groups off %q and "+
-					"puts its platform-managed DEFAULT group back on. "+defaultGroupFilters+
-					" If the new binding names another VPC, %q stays on DEFAULT after the apply. If "+
-					"it names the same VPC, it's on DEFAULT between the destroy and the create. With "+
-					"`create_before_destroy` it "+
-					"isn't, because the new binding is written first and the destroy that runs after "+
-					"finds it and leaves it."+unsure, prior.ValueString(), changed,
-					prior.ValueString(), prior.ValueString()),
-			)
-		}
+	if !destroying && r.refuseBindingWrite(ctx, planned, prior, creating, &resp.Diagnostics) {
+		return
 	}
 
+	if !creating && destroying {
+		oldDefault := r.scopedDefaultGroup(ctx, prior.VPC, prior.Region, prior.Project)
+		warnBindingDestroy(&resp.Diagnostics, prior.VPC.ValueString(), oldDefault)
+		return
+	}
+	replacing, known := plannedReplacements(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !known || len(replacing) > 0 {
+		oldDefault := r.scopedDefaultGroup(ctx, prior.VPC, prior.Region, prior.Project)
+		warnBindingReplacement(&resp.Diagnostics, prior.VPC.ValueString(), oldDefault, replacing)
+	}
 	planSettledState(ctx, vpcStates.settle, req, resp)
 }
 
-// Create and Update are the same operation. The platform has one call, it
-// replaces the whole binding, and re-sending the same body converges on the
-// same state, so there is nothing for a create to do that an update does not.
+func (r *vpcSecurityGroupsResource) refuseBindingWrite(ctx context.Context, planned, prior vpcSecurityGroupsModel,
+	creating bool, diags *diag.Diagnostics) bool {
+	empty := !planned.SecurityGroups.IsUnknown() && len(planned.SecurityGroups.Elements()) == 0
+	emptying := empty && (creating || !planned.SecurityGroups.Equal(prior.SecurityGroups) ||
+		!planned.VPC.Equal(prior.VPC))
+	if !creating && !emptying {
+		return false
+	}
+	if r.scopedDefaultGroup(ctx, planned.VPC, planned.Region, planned.Project) != defaultGroupMissing {
+		return false
+	}
+	if emptying {
+		refuseEmptyBinding(diags, planned.VPC.ValueString())
+		return true
+	}
+	warnNoDefaultOnCreate(diags, planned.VPC.ValueString())
+	return false
+}
+
+func bindingDefaultCaveat(oldDefault defaultGroupState) string {
+	if oldDefault == defaultGroupUnknown {
+		return ifNoDefaultGroup
+	}
+	return ""
+}
+
+func warnBindingDestroy(diags *diag.Diagnostics, vpc string, oldDefault defaultGroupState) {
+	if oldDefault == defaultGroupMissing {
+		diags.AddWarning(
+			"Destroying this resource leaves the groups on the VPC",
+			fmt.Sprintf("%q has no default security group to fall back to. %s So the destroy "+
+				"leaves the tenant security groups on %q, warns and drops this resource from "+
+				"state. They keep filtering the VPC until it's deleted with its cluster or "+
+				"instance group.", vpc, noDefaultGroupWhy, vpc),
+		)
+		return
+	}
+	unsure := bindingDefaultCaveat(oldDefault)
+	diags.AddWarning(
+		"Destroying this resource changes the VPC's filter",
+		fmt.Sprintf("The tenant security groups come off %q and the VPC's platform-managed "+
+			"DEFAULT group goes back on. "+defaultGroupFilters+" If the VPC holds anything "+
+			"but what this resource last read by the time the destroy runs, it's left as it "+
+			"is and the resource is only dropped from state."+unsure,
+			vpc),
+	)
+}
+
+func warnBindingReplacement(diags *diag.Diagnostics, vpc string, oldDefault defaultGroupState, replacing []plannedReplacement) {
+	changed := "a change that can't be made in place"
+	if len(replacing) > 0 {
+		changed = "`" + replacing[0].path.String() + "` changing"
+	}
+	if oldDefault == defaultGroupMissing {
+		diags.AddWarning(
+			"Replacing this resource leaves the old groups on the VPC",
+			fmt.Sprintf("This plan replaces the binding on %q, because of %s. Terraform destroys "+
+				"the old binding as part of that, and %q has no default security group to fall "+
+				"back to. %s So its tenant security groups stay on it until it's deleted with "+
+				"its cluster or instance group, unless the new binding names the same VPC and "+
+				"replaces them.", vpc, changed, vpc, noDefaultGroupWhy),
+		)
+	} else {
+		unsure := bindingDefaultCaveat(oldDefault)
+		diags.AddWarning(
+			"Replacing this resource changes the VPC's filter",
+			fmt.Sprintf("This plan replaces the binding on %q, because of %s. Terraform destroys "+
+				"the old binding as part of that, which takes the tenant security groups off %q and "+
+				"puts its platform-managed DEFAULT group back on. "+defaultGroupFilters+
+				" If the new binding names another VPC, %q stays on DEFAULT after the apply. If "+
+				"it names the same VPC, it's on DEFAULT between the destroy and the create. With "+
+				"`create_before_destroy` it "+
+				"isn't, because the new binding is written first and the destroy that runs after "+
+				"finds it and leaves it."+unsure, vpc, changed,
+				vpc, vpc),
+		)
+	}
+}
+
 func (r *vpcSecurityGroupsResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan vpcSecurityGroupsModel
@@ -395,7 +352,7 @@ func (r *vpcSecurityGroupsResource) Create(ctx context.Context, req resource.Cre
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, state.uid)...)
-	// Again here, for a VPC the plan couldn't read because it wasn't known yet.
+	// The plan can't warn about a VPC it didn't know yet.
 	if r.scopedDefaultGroup(ctx, state.VPC, state.Region, state.Project) == defaultGroupMissing {
 		warnNoDefaultOnCreate(&resp.Diagnostics, state.VPC.ValueString())
 	}
@@ -422,18 +379,6 @@ func (r *vpcSecurityGroupsResource) Update(ctx context.Context, req resource.Upd
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-// apply posts the binding and waits for it to render.
-//
-// dst is the caller's state, and it is written to before the wait rather than
-// only after it. The POST answers 202, which means the binding is already
-// committed and being rendered onto the owner's network bundles. Returning an
-// error from the wait without recording anything left the fabric enforcing a
-// list that state did not mention: on a create Terraform had no row to destroy,
-// so the VPC was never handed back to its DEFAULT group, and on an update prior
-// state kept saying the old list while the fabric enforced the new one.
-//
-// private is where the write's token goes, so this instance's own destroy can
-// tell the write it finds in the ledger is its own. See bindingWriteKey.
 func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityGroupsModel, dst *tfsdk.State, private privateWriter) (vpcSecurityGroupsModel, diag.Diagnostics) {
 	const action = "attach the security groups to the VPC"
 	var diags diag.Diagnostics
@@ -443,39 +388,19 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 		return vpcSecurityGroupsModel{}, diags
 	}
 
-	// Never nil. The field is required and omitting it is a 422 rather than
-	// "change nothing", which is deliberate upstream: a dropped field must not
-	// be able to silently leave a VPC's security posture as it was.
+	// Never nil: an omitted securityGroups is a 422, not "change nothing".
 	groups := []string{}
-	if !plan.SecurityGroups.IsNull() && !plan.SecurityGroups.IsUnknown() {
-		diags.Append(plan.SecurityGroups.ElementsAs(ctx, &groups, false)...)
-		if diags.HasError() {
-			return vpcSecurityGroupsModel{}, diags
-		}
+	diags.Append(plan.SecurityGroups.ElementsAs(ctx, &groups, false)...)
+	if diags.HasError() {
+		return vpcSecurityGroupsModel{}, diags
 	}
 
 	vpc := plan.VPC.ValueString()
-	// The call replaces the whole binding, so sending it again after a
-	// refusal asks for exactly what the first one did.
-	busy := newBusyRetry("setVPCSecurityGroups", r.meta.Wait, vpcDependency(r.meta, target, vpc))
-	var set *k0rdent.SetVPCSecurityGroupsResponse
-	var err error
-	// The VPC is held from the write to its record, so a destroy of an older
-	// instance on it in this run sees either neither or both. See Delete.
+	// Held from the write to its record, so an older instance's destroy sees both or neither.
 	release := vpcBindingsOf(r.meta).hold(target, vpc)
-	waitErr := busy.sendUntilSettled(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
-		set, err = r.meta.Client.SetVPCSecurityGroupsWithResponse(ctx, target.region, target.project, vpc,
-			k0rdent.VPCSecurityGroupsRequest{SecurityGroups: groups})
-		if err != nil {
-			return nil, nil, err
-		}
-		return set.HTTPResponse, set.Body, nil
-	})
+	set, busy, waitErr, err := r.sendBinding(ctx, target, vpc, groups)
 	token := newBindingToken()
-	if waitErr == nil && err == nil && set.JSON202 != nil {
-		// Committed, so it's recorded for this run, as the platform reports
-		// it, and a destroy of an older instance on the same VPC later in the
-		// apply leaves it be.
+	if set.JSON202 != nil {
 		vpcBindingsOf(r.meta).wrote(target, vpc, set.JSON202.SecurityGroups, token)
 	}
 	release()
@@ -483,18 +408,13 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 		busy.report(&diags, action, set.HTTPResponse, set.Body, waitErr)
 		return vpcSecurityGroupsModel{}, diags
 	}
-	if err != nil || set.JSON202 == nil {
-		httpResp, respBody := set.HTTPResult()
-		if err == nil && addMissingVPCError(&diags, action, target,
-			httpResp, respBody, vpc, "") {
+	if set.JSON202 == nil {
+		if err == nil && addMissingVPCError(&diags, action, target, set.HTTPResponse, set.Body, vpc, "") {
 			return vpcSecurityGroupsModel{}, diags
 		}
-		addAPIError(&diags, action, httpResp, respBody, err)
-		// `CONFLICT_IMMUTABLE` is the backend refusing, and the upstream message
-		// does not say which backend the VPC is on. The other 409 causes are a
-		// change in flight or a VPC being deleted, which the message names.
+		addAPIError(&diags, action, set.HTTPResponse, set.Body, err)
 		var apiErr *k0rdent.APIError
-		if set != nil && errors.As(k0rdent.CheckResponse(set.HTTPResponse, set.Body), &apiErr) && apiErr.HasReason("CONFLICT_IMMUTABLE") {
+		if errors.As(k0rdent.CheckResponse(set.HTTPResponse, set.Body), &apiErr) && apiErr.HasReason("CONFLICT_IMMUTABLE") {
 			diags.AddWarning(
 				"Check the VPC's fabric backend",
 				fmt.Sprintf("Only a VPC on the `nico` backend can carry security groups; attaching "+
@@ -505,9 +425,8 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 		return vpcSecurityGroupsModel{}, diags
 	}
 
-	// Committed as of here, so it goes into state as of here, and so does the
-	// token that marks the write as this instance's.
-	diags.Append(setBindingToken(ctx, private, token)...)
+	// The 202 committed the binding, so state records it before the wait.
+	diags.Append(bindingWriteKey.set(ctx, private, token)...)
 	diags.Append(dst.SetAttribute(ctx, path.Root("vpc"), vpc)...)
 	diags.Append(dst.SetAttribute(ctx, path.Root(nameRegion), target.region)...)
 	diags.Append(dst.SetAttribute(ctx, path.Root(nameProject), target.project)...)
@@ -521,33 +440,22 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 		return vpcSecurityGroupsModel{}, diags
 	}
 
-	out, found, d, settleErr := settledRead(ctx, plan.State, vpcStates.settle,
-		func(ctx context.Context) (vpcSecurityGroupsModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, vpc, plan)
-		},
-		func(m vpcSecurityGroupsModel) types.String { return m.State },
-		func(ctx context.Context) error { return r.waitForSettled(ctx, target, vpc) })
-	diags.Append(d...)
-	if settleErr != nil {
-		addWaitError(&diags, "The VPC did not settle after the security groups were attached", settleErr)
-	}
-	if diags.HasError() {
-		return vpcSecurityGroupsModel{}, diags
-	}
-	if !found {
-		// Local: the provider's conclusion from two calls.
-		diags.AddError(
-			"The VPC could not be read back",
-			fmt.Sprintf("The security groups were attached to %q and reading it afterwards "+
-				"answered 404.", vpc),
-		)
-		return vpcSecurityGroupsModel{}, diags
-	}
+	out, _ := readSettled(func() (vpcSecurityGroupsModel, bool, diag.Diagnostics) {
+		out, found, d, err := settledRead(ctx, plan.State, vpcStates.settle,
+			func(ctx context.Context) (vpcSecurityGroupsModel, bool, diag.Diagnostics) {
+				return r.read(ctx, target, vpc, plan)
+			},
+			func(m vpcSecurityGroupsModel) types.String { return m.State },
+			func(ctx context.Context) error { return r.waitForSettled(ctx, target, vpc) })
+		if err != nil {
+			addWaitError(&d, "The VPC did not settle after the security groups were attached", err)
+		}
+		return out, found, d
+	}, "The VPC could not be read back",
+		fmt.Sprintf("The security groups were attached to %q and reading it afterwards answered 404.", vpc), &diags)
 	return out, diags
 }
 
-// Read drops a binding whose VPC is gone: its owner was destroyed, and the
-// binding went with it.
 func (r *vpcSecurityGroupsResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	scopedOps[vpcSecurityGroupsModel, k0rdent.VPC]{
 		meta: r.meta, states: vpcStates,
@@ -561,59 +469,18 @@ func (m vpcSecurityGroupsModel) scoped() scopedFields {
 	return scopedFields{m.Region, m.Project, m.VPC.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
-// Delete hands the VPC back to its default group, if the binding is still the
-// one this instance holds.
-//
-// There is no operation that detaches everything, and an empty list is defined
-// as "reinstate the default" rather than "attach nothing", so this is the whole
-// of what destroy can mean here. Doing nothing instead would leave the tenant's
-// groups enforced on a VPC that Terraform no longer tracks, which is the worse
-// of the two surprises.
-//
-// A VPC has one binding, though, and this instance may no longer be the one
-// holding it. With create_before_destroy the replacement writes its binding
-// first and this destroy runs after, so sending the empty list unasked would
-// take off what the same apply had just put on. So the VPC is read first, and
-// anything but the binding this instance last read is left alone, the way a
-// provider leaves a singleton association that a newer instance has taken
-// over. Writes from this run wait out the gap between the read and the write.
-// There's no conditional write to close it to anything else, so a change from
-// outside landing in that gap is still overwritten.
-//
-// A VPC with no default group, which API v1.3.0-rc.4 makes for no subnet
-// prefixes or more than 16, refuses the empty list. Its groups are left on,
-// recorded for the run so a delete of one of them waits for the VPC to go,
-// and the resource leaves state with a warning. The VPC's groups are read
-// first so the refused write isn't sent, and the refusal is handled too, for
-// a read that couldn't tell.
 func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	const action = "return the VPC to its default security group"
 	var state vpcSecurityGroupsModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
+	ctx, cancel, target, ok := beginScoped(ctx, req.State.Get, timeouts.Value.Delete, &resp.Diagnostics, r.meta, vpcStates, &state)
 	if !ok {
 		return
 	}
-	ctx, cancel := withTimeout(ctx, state.Timeouts.Delete, r.meta.Wait.Timeout, &resp.Diagnostics)
 	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
 	vpc := state.VPC.ValueString()
 
-	// Held from the read to the write. Otherwise another instance in this run
-	// could write the same VPC, and record it, between this destroy deciding
-	// the binding is its own and clearing it, as a swap of two bindings
-	// between two VPCs does under parallelism. The busy wait around the write
-	// is inside it, because a write let in during that wait is exactly what
-	// the clear would then wipe. That's bounded by this destroy's timeout,
-	// and the wait for the render after the write isn't held, so a create
-	// queued behind this one waits for a read and a write, not for a render.
-	// Nothing that holds one VPC waits on another, so it can't deadlock.
+	// Held from the read to the write, busy wait included, or a write let in between would be wiped.
 	release := vpcBindingsOf(r.meta).hold(target, vpc)
 	defer release()
 
@@ -638,9 +505,7 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	own := bindingToken(ctx, req.Private)
 	verdict := destroyVerdict(live, lastRead, vpcBindingsOf(r.meta).newerThan(target, vpc, own))
 	if verdict != bindingOurs {
-		// A VPC on nothing but its own default is where clearing would have
-		// left it, as a new binding of [] does. Nothing was kept from
-		// anyone, so there's nothing to warn about.
+		// Its own default alone is where a clear would leave it, so there's nothing to warn about.
 		if onlyDefault, d := r.allDefaultGroups(ctx, target, live); onlyDefault && !d.HasError() {
 			return
 		}
@@ -668,9 +533,7 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 		return
 	}
 
-	// Read before the write, so a VPC with no default group isn't sent a
-	// write it refuses. The refusal is still handled below, for a read that
-	// couldn't tell.
+	// Checked before the write. The refusal is handled below too, for a read that couldn't tell.
 	if defaultGroupOf(ctx, r.meta, target, *got.JSON200) == defaultGroupMissing {
 		r.leaveBound(target, vpc, live, &resp.Diagnostics)
 		return
@@ -679,20 +542,9 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	if r.beforeClear != nil {
 		r.beforeClear()
 	}
-	// The same call as apply, so a VPC still rendering an earlier change
-	// refuses it the same way, and it's waited out the same way.
-	busy := newBusyRetry("setVPCSecurityGroups", r.meta.Wait, vpcDependency(r.meta, target, vpc))
-	var set *k0rdent.SetVPCSecurityGroupsResponse
-	waitErr := busy.sendUntilSettled(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
-		set, err = r.meta.Client.SetVPCSecurityGroupsWithResponse(ctx, target.region, target.project, vpc,
-			k0rdent.VPCSecurityGroupsRequest{SecurityGroups: []string{}})
-		if err != nil {
-			return nil, nil, err
-		}
-		return set.HTTPResponse, set.Body, nil
-	})
+	set, busy, waitErr, err := r.sendBinding(ctx, target, vpc, []string{})
 	switch {
-	case set != nil && refusedForNoDefault(set.HTTPResponse, set.Body):
+	case refusedForNoDefault(set.HTTPResponse, set.Body):
 		r.leaveBound(target, vpc, live, &resp.Diagnostics)
 		return
 	case waitErr != nil:
@@ -715,10 +567,22 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	}
 }
 
-// leaveBound ends a destroy on a VPC with no default group: the platform
-// won't take its groups off, so they stay and the resource leaves state.
-// Failing instead would leave a destroy nothing could get past but
-// `terraform state rm`.
+func (r *vpcSecurityGroupsResource) sendBinding(ctx context.Context, target clusterTarget, vpc string,
+	groups []string) (*k0rdent.SetVPCSecurityGroupsResponse, *busyRetry, error, error) {
+	busy := newBusyRetry("setVPCSecurityGroups", r.meta.Wait, vpcDependency(r.meta, target, vpc))
+	var set *k0rdent.SetVPCSecurityGroupsResponse
+	var err error
+	waitErr := busy.sendUntilSettled(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
+		set, err = r.meta.Client.SetVPCSecurityGroupsWithResponse(ctx, target.region, target.project, vpc,
+			k0rdent.VPCSecurityGroupsRequest{SecurityGroups: groups})
+		return rawWriteResult(set, err)
+	})
+	if set == nil {
+		set = &k0rdent.SetVPCSecurityGroupsResponse{}
+	}
+	return set, busy, waitErr, err
+}
+
 func (r *vpcSecurityGroupsResource) leaveBound(target clusterTarget, vpc string, groups []string, diags *diag.Diagnostics) {
 	vpcBindingsOf(r.meta).leftOnVPC(target, vpc, groups)
 	warnLeftBound(diags, vpc, groups)
@@ -727,32 +591,13 @@ func (r *vpcSecurityGroupsResource) leaveBound(target clusterTarget, vpc string,
 type bindingVerdict int
 
 const (
-	// bindingOurs is still what this instance last read, so the destroy
-	// clears it.
 	bindingOurs bindingVerdict = iota
-	// bindingNewer is what a newer instance wrote earlier in this run.
 	bindingNewer
-	// bindingChanged is something else, set since this instance last read.
 	bindingChanged
 )
 
-// destroyVerdict decides whether a destroy may clear the binding it finds.
-//
-// live is what the VPC holds now, lastRead what this instance last read there,
-// and newer what a Create or Update wrote to the same VPC earlier in this run,
-// or nil. The comparison is exact and ordered. The fabric matches rules
-// first-match, so the same groups in another order are another filter, and a
-// destroy that cleared them would be clearing a binding nobody here wrote.
-// The VPC's own default group needs nothing special: when this instance asked
-// for [], the platform reported the default and that's what it last read.
-//
-// newer is checked first because only it can tell a replacement that wrote
-// the same groups again, as -replace does, from the binding being unchanged.
-// It's never this instance's own write: one provider can create a binding
-// and destroy it later in the same run, as `terraform test` does across its
-// runs and teardown, and that binding is this instance's to clear.
-// With nothing recorded to compare, which only a state written by a failed
-// create leaves, the binding is taken as this instance's, as it always was.
+// newer goes first: only it tells a replacement that wrote the same groups again from no change.
+// Nothing recorded to compare, which only a failed create leaves, counts as this instance's.
 func destroyVerdict(live, lastRead, newer []string) bindingVerdict {
 	switch {
 	case newer != nil && slices.Equal(live, newer):
@@ -764,9 +609,6 @@ func destroyVerdict(live, lastRead, newer []string) bindingVerdict {
 	}
 }
 
-// lastReadBinding is the binding this instance last saw on the VPC: `attached`,
-// which every apply and refresh records, or the configured list when a failed
-// create left `attached` unset.
 func lastReadBinding(ctx context.Context, state vpcSecurityGroupsModel) ([]string, diag.Diagnostics) {
 	from := state.Attached
 	if from.IsNull() || from.IsUnknown() {
@@ -780,13 +622,6 @@ func lastReadBinding(ctx context.Context, state vpcSecurityGroupsModel) ([]strin
 	return out, diags
 }
 
-func groupList(ids []string) string {
-	return "[" + strings.Join(ids, ", ") + "]"
-}
-
-// bindingWriteKey is the private state key for the token of the instance's
-// last write. Private state follows the instance through refreshes, and a
-// replacement's new instance starts without it, which is the whole point.
 var bindingWriteKey = privateKey[string]{"binding_write", "the binding write"}
 
 func newBindingToken() string {
@@ -795,19 +630,11 @@ func newBindingToken() string {
 	return hex.EncodeToString(b)
 }
 
-func setBindingToken(ctx context.Context, private privateWriter, token string) diag.Diagnostics {
-	return bindingWriteKey.set(ctx, private, token)
-}
-
-// bindingToken is the token of this instance's last write, or "" when it has
-// none, as a state written before tokens existed doesn't.
 func bindingToken(ctx context.Context, private privateState) string {
 	token, _ := bindingWriteKey.get(ctx, private)
 	return token
 }
 
-// hold takes the VPC for one read-then-write or write-then-record, and returns
-// what gives it back. Only instances in this run can be kept out this way.
 func (l *bindingLedger) hold(target clusterTarget, vpc string) func() {
 	l.mu.Lock()
 	if l.held == nil {
@@ -821,14 +648,8 @@ func (l *bindingLedger) hold(target clusterTarget, vpc string) func() {
 	}
 	l.mu.Unlock()
 	m.Lock()
-	// Safe to call more than once, so a caller can give it back early and
-	// still defer it for every other return.
 	var once sync.Once
 	return func() { once.Do(m.Unlock) }
-}
-
-func bindingKey(target clusterTarget, vpc string) string {
-	return target.region + "/" + target.project + "/" + vpc
 }
 
 func (l *bindingLedger) wrote(target clusterTarget, vpc string, groups []string, token string) {
@@ -841,10 +662,6 @@ func (l *bindingLedger) wrote(target clusterTarget, vpc string, groups []string,
 	l.byVPC[bindingKey(target, vpc)] = bindingWrite{groups: append([]string{}, groups...), token: token}
 }
 
-// newerThan is what another instance wrote to the VPC in this run, or nil
-// when nothing was written or the last write was own's, the token of the
-// instance asking. An empty own matches nothing, so a state from before
-// tokens still finds a replacement's write.
 func (l *bindingLedger) newerThan(target clusterTarget, vpc, own string) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -855,8 +672,6 @@ func (l *bindingLedger) newerThan(target clusterTarget, vpc, own string) []strin
 	return w.groups
 }
 
-// ImportState takes the VPC id, because a VPC has exactly one binding and the
-// binding has no id of its own.
 func (r *vpcSecurityGroupsResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importScoped(ctx, r.meta, importForm{
 		resource: ResourceName(vpcSecurityGroupsResourceSuffix),
@@ -864,7 +679,6 @@ func (r *vpcSecurityGroupsResource) ImportState(ctx context.Context, req resourc
 	}, req, resp)
 }
 
-// IdentitySchema is what an import block's `identity` takes.
 func (r *vpcSecurityGroupsResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
 	resp.IdentitySchema = scopedIdentitySchema("vpc", "")
 }
@@ -890,20 +704,10 @@ func (r *vpcSecurityGroupsResource) read(ctx context.Context, target clusterTarg
 		out.State = types.StringValue(string(*got.State))
 	}
 
-	// The binding is compared against what the platform reports, so a change
-	// made in the console shows as a plan, on a security boundary. The one
-	// exception is an empty configured list: it means "use the platform's
-	// default", and the platform reports that default here. Only a VPC's own
-	// default group (`ownerKind: vpc`) satisfies it. Any other group got there
-	// outside Terraform, and is planned away.
+	// An empty configured list means the platform's default, and only the VPC's own default group satisfies it.
 	switch {
 	case prior.SecurityGroups.IsNull() || prior.SecurityGroups.IsUnknown():
-		// An import has nothing configured, so the platform's list is the
-		// starting point, except that a binding holding only the VPC's own
-		// default group is what `[]` means, and the group's owner says so.
-		// Recording `[]` lets the configuration the contract documents for
-		// that plan clean. One that names the default group outright plans
-		// an update that sends the same group again.
+		// An import holding only that default records [], the configuration the contract documents for it.
 		out.SecurityGroups = attached
 		if len(got.SecurityGroups) > 0 {
 			defaults, d := r.allDefaultGroups(ctx, target, got.SecurityGroups)
@@ -956,25 +760,15 @@ func (r *vpcSecurityGroupsResource) waitForSettled(ctx context.Context, target c
 
 func vpcReader(meta *Meta, target clusterTarget, vpc string) stateRead[k0rdent.VPC] {
 	return func(ctx context.Context) (*k0rdent.VPC, *http.Response, []byte, error) {
-		got, err := meta.Client.GetVPCWithResponse(ctx, target.region, target.project, vpc)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return got.JSON200, got.HTTPResponse, got.Body, nil
+		return readJSON200(meta.Client.GetVPCWithResponse(ctx, target.region, target.project, vpc))
 	}
 }
 
-// vpcDependency is a VPC as a write that's refused while it changes depends
-// on it. A VPC is `creating` while it is first created and `updating`
-// while a binding renders, and the contract refuses a peering create and a
-// second binding during either.
 func vpcDependency(meta *Meta, target clusterTarget, vpc string) dependency {
 	return dependsOn(fmt.Sprintf("the VPC %q", vpc), vpcReader(meta, target, vpc), vpcStates.state,
 		string(k0rdent.VPCStateCreating), string(k0rdent.VPCStateUpdating))
 }
 
-// vpcStates is what a wait on a VPC makes of each state it reports. Nothing
-// here deletes a VPC, so there is no delete table.
 var vpcStates = stateKind[k0rdent.VPC]{
 	name: "VPC",
 	state: func(v k0rdent.VPC) (string, bool) {
@@ -992,8 +786,3 @@ var vpcStates = stateKind[k0rdent.VPC]{
 		},
 	},
 }
-
-// vpcBindingsOf is what each VPC binding written in this run of the provider
-// holds. One run serves one plan or one apply, so it's how a destroy tells a
-// binding a newer instance wrote moments ago from the one it's destroying.
-func vpcBindingsOf(m *Meta) *bindingLedger { return &m.caches.vpcBindings }

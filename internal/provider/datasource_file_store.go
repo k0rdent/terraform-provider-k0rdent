@@ -22,13 +22,6 @@ const fileStoreDataSourceSuffix = "file_store"
 
 func newFileStoreDataSource() datasource.DataSource { return &fileStoreDataSource{} }
 
-// fileStoreDataSource reads a file store this configuration does not manage,
-// so a boundary that holds the hosts can name a store another one owns.
-//
-// The desired consumer list is absent: it is the owner's configuration, and
-// the other side wants what is enforced, which is `consumer_status`. The
-// messages and `reconciling` are here and not on the resource because they
-// move without the configuration moving.
 type fileStoreDataSource struct{ meta *Meta }
 
 type fileStoreDataSourceModel struct {
@@ -208,8 +201,6 @@ func (d *fileStoreDataSource) Read(ctx context.Context, req datasource.ReadReque
 	}
 	f := *got.JSON200
 
-	// The resource's mapping, so exports sort and pick the preferred one the
-	// same way on both sides of a boundary.
 	shared, diags := fileStoreStateFrom(ctx, f, fileStoreModel{Consumers: types.MapNull(fileStoreConsumerType())})
 	resp.Diagnostics.Append(diags...)
 
@@ -242,7 +233,6 @@ func fileStoreDataConsumers(ctx context.Context, f k0rdent.FileStore) (types.Map
 	statuses := map[string]fileStoreDataConsumerModel{}
 	if f.ConsumerStatus != nil {
 		for _, c := range *f.ConsumerStatus {
-			// Nothing to key it by, and nothing it could be matched against.
 			if deref(c.Ref) == "" {
 				continue
 			}

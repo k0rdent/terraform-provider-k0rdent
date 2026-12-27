@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -17,24 +17,15 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
-	openapi_types "github.com/oapi-codegen/runtime/types"
-
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// versionRefusal is the summary of every refusal of a version change: a warning
-// at plan and an error at apply. A version change is an update in place, so
-// refusing it at apply deletes nothing, and a refusal at plan would stop
-// `terraform destroy` too, which refreshes with a normal plan first.
 const (
 	versionRefusal   = "Cannot move the cluster to a different version of its ClusterType"
 	opReadCluster    = "read the cluster"
 	opUpgradeCluster = "upgrade the cluster"
 )
 
-// refusedAtApply ends the plan's warning. Naming the bound version matters:
-// after a failed step it isn't the one the configuration had before the edit,
-// and -refresh=false doesn't update state.
 func refusedAtApply(bound string, waits bool) string {
 	return fmt.Sprintf(" The apply checks this again. If it still holds, the apply fails before it changes "+
 		"anything on this cluster. `terraform destroy` isn't affected. "+
@@ -46,9 +37,6 @@ func sentNothing(bound string, waits bool) string {
 		"configuration, set `cluster_type` back to %q, the version in state.", bound) + keepFailed(waits)
 }
 
-// keepFailed ends the way back for a `failed` cluster an apply waits for. With
-// `cluster_type` set back alone, that apply waits and fails while the cluster
-// stays `failed`.
 func keepFailed(waits bool) string {
 	if !waits {
 		return ""
@@ -57,16 +45,31 @@ func keepFailed(waits bool) string {
 		"stays `failed`."
 }
 
-// upgradePath returns the versions an upgrade from boundID to targetID passes
-// through, or a refusal saying why there is no path. Only `available` versions
-// are steps: the platform skips a draft or deprecated version.
-func upgradePath(versions []k0rdent.ClusterTypeVersion, boundID, targetID string) ([]k0rdent.ClusterTypeVersion, string) {
-	byID := map[string]k0rdent.ClusterTypeVersion{}
-	for _, v := range versions {
-		if v.VersionId != nil && v.Version != nil {
-			byID[v.VersionId.String()] = v
+type upgradeVersion struct {
+	k0rdent.ClusterTypeVersion
+	firstNumber int32
+}
+
+type upgradeVersions map[string]upgradeVersion
+
+func indexUpgradeVersions(versions []k0rdent.ClusterTypeVersion) upgradeVersions {
+	index := make(upgradeVersions, len(versions))
+	for _, version := range versions {
+		if version.VersionId == nil || version.Version == nil {
+			continue
 		}
+		id := version.VersionId.String()
+		entry := index[id]
+		if entry.Version == nil {
+			entry.firstNumber = *version.Version
+		}
+		entry.ClusterTypeVersion = version
+		index[id] = entry
 	}
+	return index
+}
+
+func (byID upgradeVersions) path(boundID, targetID string) ([]k0rdent.ClusterTypeVersion, string) {
 	bound, ok := byID[boundID]
 	if !ok {
 		return nil, fmt.Sprintf("State has the cluster bound to version id %q, which its "+
@@ -96,18 +99,24 @@ func upgradePath(versions []k0rdent.ClusterTypeVersion, boundID, targetID string
 	var steps []k0rdent.ClusterTypeVersion
 	for _, v := range byID {
 		if n := *v.Version; n > from && n <= to && v.Status == k0rdent.ClusterTypeVersionStatusAvailable {
-			steps = append(steps, v)
+			steps = append(steps, v.ClusterTypeVersion)
 		}
 	}
 	sort.Slice(steps, func(i, j int) bool { return *steps[i].Version < *steps[j].Version })
 	return steps, ""
 }
 
-// versionBounds is one version on an upgrade route and the node pool bounds
-// it declares.
 type versionBounds struct {
 	number int32
 	pools  map[string]k0rdent.ClusterTypeNodePool
+}
+
+func upgradeBounds(number int32, nodes []k0rdent.ClusterTypeNodePool) versionBounds {
+	pools := make(map[string]k0rdent.ClusterTypeNodePool, len(nodes))
+	for _, node := range nodes {
+		pools[node.Id] = node
+	}
+	return versionBounds{number: number, pools: pools}
 }
 
 func (v versionBounds) fits(pool string, count int) bool {
@@ -131,68 +140,49 @@ func (v versionBounds) allows(pool string) string {
 	return fmt.Sprintf("version %d allows %d to %d", v.number, lo, *p.NodeCountMax)
 }
 
-// upgradeRoute is the way from the bound version to the target: the steps in
-// order, and the bounds of the bound version followed by those of each step.
 type upgradeRoute struct {
-	steps  []k0rdent.ClusterTypeVersion
-	bounds []versionBounds
-	// kubernetes is the Kubernetes version the route ends on, "" when that
-	// version carries none.
+	steps      []k0rdent.ClusterTypeVersion
+	bounds     []versionBounds
 	kubernetes string
 }
 
-// route reads what an upgrade from boundID to wantID passes through. A refusal
-// says why there is no way there, and ok is false when a read failed.
-func (r *clusterResource) route(ctx context.Context, region, typeID, boundID, wantID string, diags *diag.Diagnostics) (upgradeRoute, string, bool) {
+func (r *clusterResource) route(ctx context.Context, region, bound, want string, diags *diag.Diagnostics) (upgradeRoute, string, bool) {
+	typeID, boundID := refTypeAndVersion(bound)
+	_, wantID := refTypeAndVersion(want)
 	versions, ok := listVersions(ctx, r.meta, region, typeID, diags)
 	if !ok {
 		return upgradeRoute{}, "", false
 	}
-	steps, refusal := upgradePath(versions, boundID, wantID)
-	if refusal != "" || len(steps) == 0 {
+	index := indexUpgradeVersions(versions)
+	steps, refusal := index.path(boundID, wantID)
+	if len(steps) == 0 {
 		return upgradeRoute{}, refusal, true
 	}
-	boundUUID, err := uuid.Parse(boundID)
-	if err != nil {
-		return upgradeRoute{}, fmt.Sprintf("The bound version id %q is not a UUID.", boundID), true
+	from := index[boundID]
+	held, found := readVersion(ctx, r.meta, region, typeID, *from.VersionId, diags)
+	if !found {
+		return upgradeRoute{}, "", false
 	}
-	ids := []openapi_types.UUID{boundUUID}
-	for _, s := range steps {
-		ids = append(ids, *s.VersionId)
-	}
-	out := upgradeRoute{steps: steps}
-	for i, id := range ids {
-		v, found := readVersion(ctx, r.meta, region, typeID, id, diags)
+	out := upgradeRoute{steps: steps, bounds: []versionBounds{upgradeBounds(from.firstNumber, held.NodePools)}}
+	for _, step := range steps {
+		v, found := readVersion(ctx, r.meta, region, typeID, *step.VersionId, diags)
 		if !found {
 			return upgradeRoute{}, "", false
 		}
-		number := versionNumber(versions, id.String())
-		if i > 0 && v.K8s == nil {
-			// The platform resolves "next available" without regard to k8s and
-			// then refuses a BMaaS-only target, so nothing past it is reachable.
+		number := index[step.VersionId.String()].firstNumber
+		if v.K8s == nil {
 			return upgradeRoute{}, fmt.Sprintf("Version %d is the next available version on the way and has "+
 				"no Kubernetes configuration, so the platform cannot upgrade a Kubernetes cluster into it. "+
 				"It does not skip such a version either, so no later version is reachable by upgrade until "+
 				"version %d is deprecated on the platform.", number, number), true
 		}
-		if i == len(ids)-1 && v.K8s != nil {
-			out.kubernetes = v.K8s.K0sVersion
-		}
-		vb := versionBounds{number: number, pools: map[string]k0rdent.ClusterTypeNodePool{}}
-		for _, p := range v.NodePools {
-			vb.pools[p.Id] = p
-		}
-		out.bounds = append(out.bounds, vb)
+		out.kubernetes = v.K8s.K0sVersion
+		out.bounds = append(out.bounds, upgradeBounds(number, v.NodePools))
 	}
 	return out, "", true
 }
 
-// schedulePools decides when each node pool change happens along a route: at k,
-// it is sent while the cluster is on bounds[k], so before step k+1. The platform
-// checks a scale against the version the cluster is on and an upgrade against the
-// version it moves to, both on the counts already settled, so a pool scaled at k
-// needs its new count to fit bounds[k] and every later step. The earliest k that
-// works is taken, and a pool that does not change has to fit every step.
+// at[pool] = k sends that pool's scale while the cluster is on route[k], before step k+1.
 func schedulePools(have, want map[string]int, route []versionBounds) (map[string]int, string) {
 	at := map[string]int{}
 	for _, pool := range sortedKeys(have) {
@@ -226,30 +216,29 @@ func schedulePools(have, want map[string]int, route []versionBounds) (map[string
 	return at, ""
 }
 
-func earliestStep(pool string, c, n int, route []versionBounds) (int, bool) {
-	for k := range route {
-		if c != n && !route[k].fits(pool, n) {
-			continue
-		}
-		ok := true
-		for j := 1; j < len(route) && ok; j++ {
-			count := n
-			if j <= k {
-				count = c
-			}
-			ok = route[j].fits(pool, count)
-		}
-		if ok {
-			return k, true
-		}
+func earliestStep(pool string, current, desired int, route []versionBounds) (int, bool) {
+	if len(route) == 0 {
+		return 0, false
 	}
-	return 0, false
+	if current == desired {
+		return 0, poolFitsRoute(pool, current, route[1:])
+	}
+	step := len(route)
+	for step > 0 && route[step-1].fits(pool, desired) {
+		step--
+	}
+	if step == len(route) || !poolFitsRoute(pool, current, route[1:step+1]) {
+		return 0, false
+	}
+	return step, true
 }
 
-// planVersionChange decides what a `cluster_type` naming another version of the
-// same ClusterType plans as: an in-place upgrade with its step count, or an
-// update the apply refuses, with a warning that says so. With no client it can't
-// read the version list, so it leaves the check to the apply (refuseVersionChange).
+func poolFitsRoute(pool string, count int, route []versionBounds) bool {
+	return !slices.ContainsFunc(route, func(bounds versionBounds) bool {
+		return !bounds.fits(pool, count)
+	})
+}
+
 func (r *clusterResource) planVersionChange(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	var configured types.String
 	var prior clusterModel
@@ -259,10 +248,7 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 		return
 	}
 	if configured.IsUnknown() {
-		// It may name another version, so the binding cannot be promised,
-		// and nor can the Kubernetes version it carries.
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("cluster_type_resolved"), types.StringUnknown())...)
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameKubernetesVersion), types.StringUnknown())...)
+		markClusterVersionUnknown(ctx, resp)
 		return
 	}
 	want, bound := configured.ValueString(), boundRef(prior)
@@ -270,8 +256,7 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 	if change != refUpgrade && change != refRefused {
 		return
 	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("cluster_type_resolved"), types.StringUnknown())...)
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameKubernetesVersion), types.StringUnknown())...)
+	markClusterVersionUnknown(ctx, resp)
 
 	attr := path.Root(nameClusterType)
 	if change == refRefused {
@@ -281,16 +266,24 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 		resp.Diagnostics.AddAttributeWarning(attr, versionRefusal, redactDiagnosticText(refusal+refusedAtApply(bound, waits)))
 		return
 	}
-	if r.meta == nil || r.meta.Client == nil {
+	r.planUpgradeRoute(ctx, prior, req, resp, bound, want)
+}
+
+func markClusterVersionUnknown(ctx context.Context, resp *resource.ModifyPlanResponse) {
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("cluster_type_resolved"), types.StringUnknown())...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameKubernetesVersion), types.StringUnknown())...)
+}
+
+func (r *clusterResource) planUpgradeRoute(ctx context.Context, prior clusterModel, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, bound, want string) {
+	attr := path.Root(nameClusterType)
+	if r.meta == nil {
 		return
 	}
 	target, ok := resolveScope(r.meta, prior.Region, prior.Project, &resp.Diagnostics)
 	if !ok {
 		return
 	}
-	typeID, boundVersion := refTypeAndVersion(bound)
-	_, wantVersion := refTypeAndVersion(want)
-	rt, refusal, ok := r.route(ctx, target.region, typeID, boundVersion, wantVersion, &resp.Diagnostics)
+	rt, refusal, ok := r.route(ctx, target.region, bound, want, &resp.Diagnostics)
 	if !ok {
 		return
 	}
@@ -307,10 +300,6 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 	if len(rt.steps) == 0 {
 		return
 	}
-	// The version the route ends on is the one the apply reads back, so the
-	// plan can show what the upgrade does to Kubernetes rather than "known
-	// after apply". A step that fails ends the apply in an error, which
-	// Terraform doesn't hold to the plan.
 	if rt.kubernetes != "" {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameKubernetesVersion), types.StringValue(rt.kubernetes))...)
 	}
@@ -329,9 +318,6 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 			strings.Join(numbers, ", then ")))
 }
 
-// planPools checks every node pool against every step of the route, with the
-// counts this plan sets, so a chain that would stop part way is refused before
-// any of it runs. A plan whose counts are not known yet is left to the apply.
 func (r *clusterResource) planPools(ctx context.Context, target clusterTarget, prior clusterModel, req resource.ModifyPlanRequest, rt upgradeRoute, diags *diag.Diagnostics) (string, bool) {
 	var planned types.Map
 	diags.Append(req.Plan.GetAttribute(ctx, path.Root(nameNodePool), &planned)...)
@@ -362,8 +348,6 @@ func anyPoolCountUnknown(pools types.Map) bool {
 	return false
 }
 
-// settledCounts is every node pool's settled count as the platform reports it,
-// from a read that answers the held UID when there is one.
 func (r *clusterResource) settledCounts(ctx context.Context, h heldCluster, diags *diag.Diagnostics) (map[string]int, bool) {
 	return nodeCountsOf(ctx, h.get(ctx), diags)
 }
@@ -384,11 +368,6 @@ func nodeCountsOf(ctx context.Context, a clusterAnswer, diags *diag.Diagnostics)
 	return out, true
 }
 
-// bindingMoves reports whether the planned `cluster_type` names another
-// version than the one the cluster is bound to. A new spelling of the bound
-// version, such as an import's unversioned reference written as the pin it
-// resolved to, moves nothing. A value the plan doesn't know yet counts as a
-// move.
 func bindingMoves(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, diags *diag.Diagnostics) bool {
 	var configured types.String
 	var prior clusterModel
@@ -401,7 +380,6 @@ func bindingMoves(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, diags
 	return change != refUnchanged
 }
 
-// boundRef is the version the platform last reported the cluster bound to.
 func boundRef(m clusterModel) string {
 	if v := m.ClusterTypeResolved.ValueString(); v != "" {
 		return v
@@ -409,11 +387,6 @@ func boundRef(m clusterModel) string {
 	return m.ClusterType.ValueString()
 }
 
-// upgrade moves the cluster to the version plan pins, one upgradeCluster call
-// per step, each naming its version so that a version published mid-chain
-// cannot redirect it, and makes the plan's node count changes on the way, each
-// at the point the bounds admit it. Every pass sets state from a fresh read,
-// so a failure part way leaves state at the version the cluster reached.
 func (r *clusterResource) upgrade(ctx context.Context, h heldCluster, plan clusterModel, st *tfsdk.State) diag.Diagnostics {
 	var diags diag.Diagnostics
 	want := plan.ClusterType.ValueString()
@@ -442,8 +415,6 @@ func (r *clusterResource) upgrade(ctx context.Context, h heldCluster, plan clust
 
 		typeID, boundVersion := refTypeAndVersion(bound)
 		if boundVersion == attempted {
-			// Local: the platform settled `active` without moving, and asking
-			// again would loop.
 			diags.AddError("The upgrade settled without changing the version",
 				redactDiagnosticText(fmt.Sprintf("The platform reports the cluster `active` and still bound to %s after an "+
 					"upgrade was accepted. Nothing was deleted.", bound)))
@@ -459,18 +430,13 @@ func (r *clusterResource) upgrade(ctx context.Context, h heldCluster, plan clust
 			return diags
 		}
 		if again {
-			// The step met the cluster busy with another run's operation and waited it
-			// out. That operation may have moved the cluster, so the next pass reads it
-			// and plans again, and the step isn't counted as attempted.
+			// Another run's operation was waited out and may have moved the version, so the step isn't counted.
 			continue
 		}
 		attempted = boundVersion
 	}
 }
 
-// recordPass reads the cluster at the start of a pass and sets state from it, so
-// whatever stops the upgrade leaves state at the version reached. It returns the
-// reference the cluster is bound to and its node counts.
 func (r *clusterResource) recordPass(ctx context.Context, h heldCluster, plan clusterModel, st *tfsdk.State, diags *diag.Diagnostics) (string, map[string]int, bool) {
 	reached, found, d := r.projectAnswer(ctx, h.target, h.get(ctx), recordedOver(ctx, plan, st), "upgrade readback", opReadCluster)
 	diags.Append(d...)
@@ -478,7 +444,6 @@ func (r *clusterResource) recordPass(ctx context.Context, h heldCluster, plan cl
 		return "", nil, false
 	}
 	if !found {
-		// Local: the read that 404d reported nothing, and the cluster is gone.
 		diags.AddError("The cluster disappeared during the upgrade",
 			fmt.Sprintf("Reading %q answered 404.", h.id))
 		return "", nil, false
@@ -492,45 +457,35 @@ func (r *clusterResource) recordPass(ctx context.Context, h heldCluster, plan cl
 	return reached.ClusterTypeResolved.ValueString(), have, true
 }
 
-// checkRoute makes the plan-time check against the platform as it is now: the
-// route from bound to want, and where each node pool change goes on it.
 func (r *clusterResource) checkRoute(ctx context.Context, target clusterTarget, want, bound string, have, wantPools map[string]int, diags *diag.Diagnostics) (upgradeRoute, map[string]int, string, bool) {
-	typeID, boundVersion := refTypeAndVersion(bound)
-	_, wantVersion := refTypeAndVersion(want)
-	rt, refusal, ok := r.route(ctx, target.region, typeID, boundVersion, wantVersion, diags)
+	rt, refusal, ok := r.route(ctx, target.region, bound, want, diags)
 	if !ok {
 		return upgradeRoute{}, nil, "", false
 	}
 	var at map[string]int
-	if refusal == "" && len(rt.steps) == 0 {
+	switch {
+	case refusal != "":
+	case len(rt.steps) == 0:
 		refusal = fmt.Sprintf("`cluster_type` names %s, the version in state, under a "+
 			"different origin than state's %s.", want, bound)
-	}
-	if refusal == "" {
+	default:
 		at, refusal = schedulePools(have, wantPools, rt.bounds)
 	}
 	return rt, at, refusal, true
 }
 
-// replan is checkRoute before each step of an upgrade.
 func (r *clusterResource) replan(ctx context.Context, target clusterTarget, want, bound string, have, wantPools map[string]int, diags *diag.Diagnostics) (upgradeRoute, map[string]int, bool) {
 	rt, at, refusal, ok := r.checkRoute(ctx, target, want, bound, have, wantPools, diags)
 	if !ok {
 		return upgradeRoute{}, nil, false
 	}
 	if refusal != "" {
-		// Local: the plan-time check, made again against the platform as it is now.
 		diags.AddAttributeError(path.Root(nameClusterType), versionRefusal, redactDiagnosticText(refusal))
 		return upgradeRoute{}, nil, false
 	}
 	return rt, at, true
 }
 
-// refuseVersionChange is the plan's version check, made again before an apply
-// writes anything, since the plan only warns so that `terraform destroy` isn't
-// stopped by it. It classifies against the state the apply was planned from, and
-// checks the route and the node pool schedule against the platform as it is now,
-// with the counts the apply knows.
 func (r *clusterResource) refuseVersionChange(ctx context.Context, target clusterTarget, id string, plan, state clusterModel, private privateState, diags *diag.Diagnostics) bool {
 	want, bound := plan.ClusterType.ValueString(), boundRef(state)
 	change, refusal := classifyRefChange(want, bound, k0rdent.ClusterState(state.State.ValueString()))
@@ -551,22 +506,17 @@ func (r *clusterResource) refuseVersionChange(ctx context.Context, target cluste
 	if refusal == "" {
 		return false
 	}
-	// Local: the plan's warning, refused now that the change would be sent.
 	waits := change == refRefused && waitsOnFailed(plan.OnFailed, lastFailed(ctx, private))
 	diags.AddAttributeError(path.Root(nameClusterType), versionRefusal, redactDiagnosticText(refusal+sentNothing(bound, waits)))
 	return true
 }
 
-// upgradeStepPlan is the route's first step and the pool counts that decide
-// which changes are due before it.
 type upgradeStepPlan struct {
 	typeID              string
 	route               upgradeRoute
 	at, have, wantPools map[string]int
 }
 
-// takeStep makes the node pool changes due before the route's first step, then
-// takes that step and waits it out. It returns false when the upgrade stops here.
 func (r *clusterResource) takeStep(ctx context.Context, h heldCluster, plan clusterModel, st *tfsdk.State, step upgradeStepPlan, busy *upgradeBusy, diags *diag.Diagnostics) (took, again bool) {
 	now := map[string]int{}
 	for pool, k := range step.at {
@@ -595,9 +545,7 @@ func (r *clusterResource) takeStep(ctx context.Context, h heldCluster, plan clus
 	return true, false
 }
 
-// recordReached sets state from a fresh read, bounded on its own because the
-// wait may have spent the operation's deadline, and reports whether the
-// cluster is `failed`. A read that fails leaves state at the last good one.
+// The wait may have spent ctx's deadline, so this read gets a minute of its own.
 func (r *clusterResource) recordReached(ctx context.Context, h heldCluster, plan clusterModel, st *tfsdk.State) bool {
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
@@ -608,10 +556,7 @@ func (r *clusterResource) recordReached(ctx context.Context, h heldCluster, plan
 	return reached.State.ValueString() == string(k0rdent.ClusterStateFailed)
 }
 
-// recordedOver is plan with the binding state last recorded, as the prior an
-// upgrade's reads take: the plan's binding is unknown and its
-// `kubernetes_version` is where the upgrade is going, so state is what says what
-// the cluster was last seen bound to.
+// The plan's binding is unknown and its kubernetes_version is the target's, so reads take both from state.
 func recordedOver(ctx context.Context, plan clusterModel, st *tfsdk.State) clusterModel {
 	var recorded clusterModel
 	if st.Get(ctx, &recorded).HasError() {
@@ -638,9 +583,6 @@ func upgradeWaitError(diags *diag.Diagnostics, waitErr error, from, to int32, fa
 	addAdvisedError(diags, fmt.Sprintf("The upgrade to version %d did not settle", to), advice, waitErr)
 }
 
-// upgradeStep makes one upgradeCluster call and waits it out. It reports whether
-// the platform accepted the call and the wait's error if it did. again says the
-// cluster was busy, that has been waited out, and the step is to be planned again.
 func (r *clusterResource) upgradeStep(ctx context.Context, h heldCluster, typeID string, from int32, next k0rdent.ClusterTypeVersion, busy *upgradeBusy, diags *diag.Diagnostics) (accepted, again bool, waitErr error) {
 	up, err := r.meta.Client.UpgradeClusterWithResponse(ctx, h.target.region, h.target.project, h.id,
 		k0rdent.UpgradeClusterRequest{ClusterTypeVersionId: next.VersionId})
@@ -654,8 +596,6 @@ func (r *clusterResource) upgradeStep(ctx context.Context, h heldCluster, typeID
 		case again:
 			return false, true, nil
 		case busyErr != nil:
-			// The platform's refusal, then what the wait made of it, as
-			// busyRetry.report words a busy write whose wait ended.
 			var refused diag.Diagnostics
 			addAPIError(&refused, opUpgradeCluster, up.HTTPResponse, up.Body, nil)
 			advice := fmt.Sprintf("The platform refused the upgrade to version %d because the cluster was "+
@@ -676,25 +616,11 @@ func (r *clusterResource) upgradeStep(ctx context.Context, h heldCluster, typeID
 	return true, false, r.waitForCluster(ctx, h, fmt.Sprintf("the cluster to finish upgrading to version %d", *next.Version), h.reader("upgrade poll"))
 }
 
-// upgradeBusy is what one upgrade has done about refusals from a busy
-// cluster, so it lives as long as one apply's upgrade.
 type upgradeBusy struct {
-	// waits is how many operations it has waited out.
-	waits int
-	// resentSettled says a refusal from a cluster that read `active` has
-	// already been sent once more, which happens at most once.
+	waits         int
 	resentSettled bool
 }
 
-// afterRefusedUpgrade reads a refused upgrade the way busyRetry reads a write
-// refused against a busy dependency, here the cluster itself. The platform admits
-// an upgrade only from `active` and refuses one from a busy cluster with a 409, so
-// the state decides, not the reason. The cluster is read: while it's `creating` or
-// `updating` the upgrade waits for it to leave that state, within the update
-// timeout, and reports again so the caller plans the step from a fresh read, since
-// that operation may have moved the version. A cluster that already reads `active`
-// is sent the step once more, once. `failed` and `deleting` don't clear by waiting,
-// and a project in another region is about the address, so those are the answer.
 func (r *clusterResource) afterRefusedUpgrade(ctx context.Context, h heldCluster, up *k0rdent.UpgradeClusterResponse, busy *upgradeBusy) (again bool, state k0rdent.ClusterState, err error) {
 	if up.HTTPResponse == nil || up.HTTPResponse.StatusCode != http.StatusConflict {
 		return false, "", nil
@@ -718,57 +644,45 @@ func (r *clusterResource) afterRefusedUpgrade(ctx context.Context, h heldCluster
 	if !now.found {
 		return false, "", nil
 	}
-	pause := func(n int) error {
-		return sleepOrCancel(ctx, fullJitter(backoffCeiling(r.meta.Wait, n, time.Minute)))
+	active := now.state == k0rdent.ClusterStateActive
+	if !active && !cancellable(now.state) {
+		return false, "", nil
 	}
-	switch {
-	case now.state == k0rdent.ClusterStateActive:
-		if busy.resentSettled {
-			return false, "", nil
-		}
-		if err := pause(0); err != nil {
-			return false, now.state, err
-		}
+	if active && busy.resentSettled {
+		return false, "", nil
+	}
+	if pauseErr := busy.pauseBeforeRetry(ctx, r.meta.Wait, active); pauseErr != nil {
+		return false, now.state, pauseErr
+	}
+	if active {
 		busy.resentSettled = true
 		tflog.Info(ctx, "the platform refused the upgrade step, and the cluster already reads active, "+
 			"so it's sent once more", withRequestID(map[string]any{nameCluster: h.id}, up.HTTPResponse, up.Body))
 		return true, "", nil
-	case cancellable(now.state):
-		if busy.waits > 0 {
-			if err := pause(busy.waits - 1); err != nil {
-				return false, now.state, err
-			}
-		}
-		busy.waits++
-		tflog.Info(ctx, "the platform refused the upgrade step while the cluster runs another operation, "+
-			"so it's planned again once that finishes", withRequestID(map[string]any{
-			nameCluster: h.id, nameState: string(now.state), nameExecution: now.execution, "waits": busy.waits,
-		}, up.HTTPResponse, up.Body))
-		unconfirmed := false
-		err := waitFor(ctx, r.meta.Wait, "the cluster's other operation to finish", func(ctx context.Context) (bool, error) {
-			after, readErr := read(ctx)
-			if readErr != nil {
-				return false, readErr
-			}
-			if unconfirmed = !after.found; unconfirmed {
-				return true, nil
-			}
-			return probeVerdict(settledAfterCancel(after.state))
-		})
-		switch {
-		case err != nil:
-			return false, now.state, err
-		case unconfirmed:
-			return false, "", nil
-		}
-		return true, "", nil
 	}
-	return false, "", nil
+	busy.waits++
+	tflog.Info(ctx, "the platform refused the upgrade step while the cluster runs another operation, "+
+		"so it's planned again once that finishes", withRequestID(map[string]any{
+		nameCluster: h.id, nameState: string(now.state), nameExecution: now.execution, "waits": busy.waits,
+	}, up.HTTPResponse, up.Body))
+	after, err := waitForClusterOperation(ctx, r.meta.Wait, "the cluster's other operation to finish", read, nil)
+	if err != nil {
+		return false, now.state, err
+	}
+	return after.found, "", nil
 }
 
-// upgradeRefused turns a refused upgradeCluster call into a diagnostic that says
-// what it means for this cluster. Earlier steps of the same apply may have changed
-// it, so it says only that this step changed nothing, and names its version.
+func (b upgradeBusy) pauseBeforeRetry(ctx context.Context, cfg waitConfig, settled bool) error {
+	attempt := b.waits - 1
+	if settled {
+		attempt = 0
+	}
+	if attempt < 0 {
+		return nil
+	}
+	return sleepOrCancel(ctx, fullJitter(backoffCeiling(cfg, attempt, time.Minute)))
+}
+
 func (r *clusterResource) upgradeRefused(ctx context.Context, h heldCluster, typeID string, from int32, next k0rdent.ClusterTypeVersion, up *k0rdent.UpgradeClusterResponse, diags *diag.Diagnostics) {
 	checked := k0rdent.CheckResponse(up.HTTPResponse, up.Body)
 	var apiErr *k0rdent.APIError
@@ -780,9 +694,7 @@ func (r *clusterResource) upgradeRefused(ctx context.Context, h heldCluster, typ
 	unchanged := fmt.Sprintf("This step changed nothing: the cluster is at version %d, which state records.", from)
 	switch apiErr.StatusCode {
 	case http.StatusNotFound:
-		if !serviceSaysMissing(apiErr) {
-			// It never reached the service, so it says nothing about the
-			// version. apiErrorDetail names what answered.
+		if !apiErr.IsServiceNotFound() {
 			addAdvisedError(diags, "Could not upgrade the cluster", unchanged, checked)
 			return
 		}
@@ -817,8 +729,6 @@ func (r *clusterResource) upgradeRefused(ctx context.Context, h heldCluster, typ
 	}
 }
 
-// outsideBounds finds a node pool whose settled count the target version's
-// bounds do not admit, which is the one 422 a user can fix from configuration.
 func (r *clusterResource) outsideBounds(ctx context.Context, h heldCluster, typeID string, to int32, next k0rdent.ClusterTypeVersion) (pool string, count int, allows string, ok bool) {
 	var ignored diag.Diagnostics
 	version, found := readVersion(ctx, r.meta, h.target.region, typeID, *next.VersionId, &ignored)
@@ -829,23 +739,11 @@ func (r *clusterResource) outsideBounds(ctx context.Context, h heldCluster, type
 	if !found {
 		return "", 0, "", false
 	}
-	vb := versionBounds{number: to, pools: map[string]k0rdent.ClusterTypeNodePool{}}
-	for _, p := range version.NodePools {
-		vb.pools[p.Id] = p
-	}
+	vb := upgradeBounds(to, version.NodePools)
 	for _, pool := range sortedKeys(have) {
 		if !vb.fits(pool, have[pool]) {
 			return pool, have[pool], vb.allows(pool), true
 		}
 	}
 	return "", 0, "", false
-}
-
-func versionNumber(versions []k0rdent.ClusterTypeVersion, id string) int32 {
-	for _, v := range versions {
-		if v.VersionId != nil && v.VersionId.String() == id && v.Version != nil {
-			return *v.Version
-		}
-	}
-	return 0
 }

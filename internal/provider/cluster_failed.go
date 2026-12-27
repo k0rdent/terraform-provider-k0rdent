@@ -13,28 +13,13 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// A cluster the platform reports `failed`. Its contract says `failed` "is not a
-// stop condition for a poller": a watchdog-force-failed cluster may still return
-// to `active` with no user action, so a plan warns with the platform's reason and
-// plans the update that waits for it. Without that update, `terraform apply`
-// would exit 0 with "No changes" on a cluster that doesn't work. The plan only
-// warns, never errors, since `terraform destroy` runs a normal plan first.
-// Reason `CANCELLED` and `on_failed = "keep"` plan nothing. A failed delete reads
-// like any other failure: at v1.3.0-rc.4 the platform keeps a cluster's node
-// pools until the delete settles `deleted`.
-
-// The two values `on_failed` takes.
 const (
 	failedWaits = "wait"
 	failedKept  = "keep"
 )
 
-// Optional, not Computed, and null reads as `wait`, as `on_destroy_busy` does,
-// so a configuration that never mentions it plans no change after an upgrade.
 func onFailedSchemaAttribute() schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:   true,
@@ -64,20 +49,9 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 	}
 }
 
-const failedState = string(k0rdent.ClusterStateFailed)
-
-// failedReadKey is what a read keeps for a `failed` cluster, as v0.1.0 wrote it.
-// A plan reads it because neither the reason nor the message is an attribute:
-// both move without a write.
+// failedReadKey keeps the name v0.1.0 wrote.
 var failedReadKey = privateKey[failedRead]{"failed_read", "the failed cluster's reason"}
 
-// Every reason is waited on, the empty one included, except the one a cancel
-// leaves.
-func (f failedRead) waits() bool {
-	return f.Reason != string(k0rdent.StateReasonCANCELLED)
-}
-
-// Any state but `failed` clears what a read recorded.
 func recordFailed(ctx context.Context, private privateWriter, state string, f failedRead) diag.Diagnostics {
 	if state == failedState {
 		return failedReadKey.set(ctx, private, f)
@@ -85,15 +59,11 @@ func recordFailed(ctx context.Context, private privateWriter, state string, f fa
 	return failedReadKey.clear(ctx, private)
 }
 
-// A read that recorded nothing reads as a `failed` with no reason, which is
-// waited on.
 func lastFailed(ctx context.Context, private privateState) failedRead {
 	f, _ := failedReadKey.get(ctx, private)
 	return f
 }
 
-// An update waits for a cluster prior state holds `failed` unless on_failed is
-// `keep` or a cancel left it so.
 func waitsOnFailed(onFailed types.String, f failedRead) bool {
 	return onFailed.ValueString() != failedKept && f.waits()
 }
@@ -143,7 +113,7 @@ func (r *clusterResource) planClusterRecovery(ctx context.Context, req resource.
 
 func (r *clusterResource) plannedCreatePoll(ctx context.Context, req resource.ModifyPlanRequest, record createRecord, onFailed types.String, failure failedRead) (heldCreatePoll, string) {
 	event := heldCreatePoll{tokenMatched: true}
-	if r.meta == nil || r.meta.Client == nil || onFailed.ValueString() == failedKept ||
+	if onFailed.ValueString() == failedKept ||
 		(!record.failed() || onFailed.IsUnknown()) && (!record.pending() || !failure.waits()) {
 		return event, ""
 	}
@@ -200,9 +170,6 @@ func planCreateVerdict(id, remoteDetail string, failure failedRead, policy faile
 	return v
 }
 
-// failedAdvice is the way to create a failed cluster again. A configuration that
-// keeps creates, such as an unattended pipeline, is never told to run
-// `-replace`: replacement there needs proof its own create failed.
 func failedAdvice(keepsCreates bool) string {
 	if keepsCreates {
 		return "The provider plans no replacement without proof that this cluster's own create failed. Plan and apply the same configuration to wait again, or run `terraform destroy`."
@@ -210,8 +177,6 @@ func failedAdvice(keepsCreates bool) string {
 	return replaceAdvice(nameCluster, ResourceName(clusterResourceSuffix))
 }
 
-// clusterWaitsOutFailed is resumable's waitsOutFailed for a cluster, nil when
-// its on_failed keeps a failed cluster.
 func clusterWaitsOutFailed(on bool) func(context.Context, string, privateState) bool {
 	if !on {
 		return nil

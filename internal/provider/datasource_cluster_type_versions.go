@@ -1,9 +1,10 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -37,14 +38,6 @@ func newClusterTypeVersionDataSource() datasource.DataSource {
 	return &clusterTypeVersionDataSource{}
 }
 
-// ---------------------------------------------------------------------------
-// The history
-// ---------------------------------------------------------------------------
-
-// clusterTypeVersionsDataSource reads a ClusterType's version history, oldest
-// first, and fans out to getClusterTypeVersion once per entry because the list
-// record carries neither `k0sVersion` nor a version-scoped `selfLink`. A version
-// history is bounded; the same shape would be wrong on a cluster list.
 type clusterTypeVersionsDataSource struct{ meta *Meta }
 
 type clusterTypeVersionsModel struct {
@@ -94,9 +87,6 @@ func (d *clusterTypeVersionsDataSource) Schema(_ context.Context, _ datasource.S
 				MarkdownDescription: "Return only versions with this lifecycle status: " +
 					enumProse(k0rdent.ClusterTypeVersionStatusValues()) + ". Omit it for all of them. " +
 					"Only `available` can back a new cluster. Filtered by the platform.",
-				// The platform answers 422 rather than an empty list for a
-				// status it does not know, which is a value worth catching in
-				// the plan.
 				Validators: []validator.String{oneOfEnum(k0rdent.ClusterTypeVersionStatusValues())},
 			},
 			nameDisplayNameRegex: func() schema.StringAttribute {
@@ -105,9 +95,6 @@ func (d *clusterTypeVersionsDataSource) Schema(_ context.Context, _ datasource.S
 					"`kubernetes_version`, so a narrow pattern also saves those reads."
 				return a
 			}(),
-			// A List and the order is meaningful, unlike the ClusterType
-			// catalog: oldest first, so `versions[0]` is the first version and
-			// the last entry is the newest.
 			"versions": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The history, oldest first. Sorted by `version`, then " +
@@ -180,14 +167,11 @@ func (d *clusterTypeVersionsDataSource) Read(ctx context.Context, req datasource
 		return
 	}
 	var params k0rdent.ListClusterTypeVersionsParams
-	if !data.Status.IsNull() && !data.Status.IsUnknown() {
-		status := k0rdent.ClusterTypeVersionStatus(data.Status.ValueString())
-		params.Status = &status
+	if status, ok := known(data.Status); ok {
+		value := k0rdent.ClusterTypeVersionStatus(status)
+		params.Status = &value
 	}
 
-	// No pagination on this operation, unlike every other catalog read here.
-	// The contract declares neither a cursor nor an offset, so one call is the
-	// whole history and a paging loop would be inventing a parameter.
 	got, err := d.meta.Client.ListClusterTypeVersionsWithResponse(ctx, region, clusterType, &params)
 	if err != nil || got.JSON200 == nil {
 		httpResp, body := got.HTTPResult()
@@ -195,58 +179,55 @@ func (d *clusterTypeVersionsDataSource) Read(ctx context.Context, req datasource
 		return
 	}
 
-	data.Versions = []clusterTypeVersionEntryModel{}
-	for _, v := range got.JSON200.Versions {
-		// Before readVersion, which costs a request per version kept.
-		if !filter.keeps(filterSubject{displayName: &v.DisplayName}) {
-			continue
-		}
-		entry := clusterTypeVersionEntryModel{
-			Version:     types.Int64Null(),
-			VersionID:   types.StringNull(),
-			DisplayName: types.StringValue(v.DisplayName),
-			Description: stringOrNull(v.Description),
-			Status:      types.StringValue(string(v.Status)),
-			CreatedAt:   types.StringNull(),
-			K8sVersion:  types.StringNull(),
-			SelfLink:    types.StringNull(),
-		}
-		if v.Version != nil {
-			entry.Version = types.Int64Value(int64(*v.Version))
-		}
-		if v.CreatedAt != nil {
-			entry.CreatedAt = types.StringValue(v.CreatedAt.Format(time.RFC3339))
-		}
-		if v.VersionId != nil {
-			entry.VersionID = types.StringValue(v.VersionId.String())
-
-			snapshot, ok := readVersion(ctx, d.meta, region, clusterType, *v.VersionId, &resp.Diagnostics)
-			if !ok {
-				return
-			}
-			entry.SelfLink = stringOrNull(snapshot.SelfLink)
-			if snapshot.K8s != nil {
-				entry.K8sVersion = types.StringValue(snapshot.K8s.K0sVersion)
-			}
+	versions := slices.DeleteFunc(got.JSON200.Versions, func(v k0rdent.ClusterTypeVersion) bool {
+		return !filter.keeps(filterSubject{displayName: &v.DisplayName})
+	})
+	data.Versions = make([]clusterTypeVersionEntryModel, 0, len(versions))
+	for _, v := range versions {
+		entry, ok := d.versionEntry(ctx, region, clusterType, v, &resp.Diagnostics)
+		if !ok {
+			return
 		}
 		data.Versions = append(data.Versions, entry)
 	}
 
-	// The API promises no order, and dependents correlate elements by index.
-	sort.SliceStable(data.Versions, func(i, j int) bool {
-		a, b := data.Versions[i], data.Versions[j]
-		if a.Version.ValueInt64() != b.Version.ValueInt64() {
-			return a.Version.ValueInt64() < b.Version.ValueInt64()
-		}
-		return a.VersionID.ValueString() < b.VersionID.ValueString()
+	slices.SortStableFunc(data.Versions, func(a, b clusterTypeVersionEntryModel) int {
+		return cmp.Or(cmp.Compare(a.Version.ValueInt64(), b.Version.ValueInt64()),
+			cmp.Compare(a.VersionID.ValueString(), b.VersionID.ValueString()))
 	})
 
 	data.Region = types.StringValue(region)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// readVersion fetches one pinned snapshot. Shared by both data sources because
-// the list needs it per entry and the singular one is nothing else.
+func (d *clusterTypeVersionsDataSource) versionEntry(ctx context.Context, region, clusterType string, version k0rdent.ClusterTypeVersion, diags *diag.Diagnostics) (clusterTypeVersionEntryModel, bool) {
+	entry := clusterTypeVersionEntryModel{
+		Version:     int64OrNull(version.Version),
+		VersionID:   uidValue(version.VersionId),
+		DisplayName: types.StringValue(version.DisplayName),
+		Description: stringOrNull(version.Description),
+		Status:      types.StringValue(string(version.Status)),
+		CreatedAt:   types.StringNull(),
+		K8sVersion:  types.StringNull(),
+		SelfLink:    types.StringNull(),
+	}
+	if version.CreatedAt != nil {
+		entry.CreatedAt = types.StringValue(version.CreatedAt.Format(time.RFC3339))
+	}
+	if version.VersionId == nil {
+		return entry, true
+	}
+	snapshot, ok := readVersion(ctx, d.meta, region, clusterType, *version.VersionId, diags)
+	if !ok {
+		return clusterTypeVersionEntryModel{}, false
+	}
+	entry.SelfLink = stringOrNull(snapshot.SelfLink)
+	if snapshot.K8s != nil {
+		entry.K8sVersion = types.StringValue(snapshot.K8s.K0sVersion)
+	}
+	return entry, true
+}
+
 func readVersion(ctx context.Context, m *Meta, region, clusterType string, versionID openapi_types.UUID, diags *diag.Diagnostics) (k0rdent.ClusterType, bool) {
 	got, err := m.Client.GetClusterTypeVersionWithResponse(ctx, region, clusterType, versionID)
 	if err != nil || got.JSON200 == nil {
@@ -257,16 +238,6 @@ func readVersion(ctx context.Context, m *Meta, region, clusterType string, versi
 	return *got.JSON200, true
 }
 
-// boundKubernetesVersion is the Kubernetes version that the ClusterType version
-// ref names carries, for a cluster bound to it. The cluster read doesn't carry
-// one: the platform versions a cluster by its ClusterType version, and the
-// version's own `k8s.k0sVersion` is where the number is.
-//
-// A reference with no version in it, a BMaaS-only version and a version the
-// platform no longer finds all read null, because none of them is a
-// Kubernetes version to report. A read that fails otherwise reads null too,
-// with a warning: the attribute is a reading, and losing it is no reason to
-// fail the refresh, or the read that records a failed upgrade step.
 func boundKubernetesVersion(ctx context.Context, m *Meta, region, ref string, diags *diag.Diagnostics) types.String {
 	typeID, versionID := refTypeAndVersion(ref)
 	id, err := uuid.Parse(versionID)
@@ -294,10 +265,6 @@ func boundKubernetesVersion(ctx context.Context, m *Meta, region, ref string, di
 	}
 	return types.StringNull()
 }
-
-// ---------------------------------------------------------------------------
-// One pinned version
-// ---------------------------------------------------------------------------
 
 type clusterTypeVersionDataSource struct{ meta *Meta }
 
@@ -364,9 +331,6 @@ func (d *clusterTypeVersionDataSource) Schema(_ context.Context, _ datasource.Sc
 				MarkdownDescription: "The k0s version this version provisions, as `vX.Y.Z`. Null for a " +
 					"ClusterType that is not Kubernetes-flavoured.",
 			},
-			// A List, and position is not arbitrary: pools are keyed by `id`
-			// and a module selects on `role`, never on index. Same reasoning as
-			// the head-version data source.
 			nameNodePools: schema.ListNestedAttribute{
 				Computed:            true,
 				MarkdownDescription: "Node pools as they were defined at this version. Sorted by `id`.",
@@ -394,9 +358,6 @@ func (d *clusterTypeVersionDataSource) Read(ctx context.Context, req datasource.
 
 	versionID, err := uuid.Parse(data.VersionID.ValueString())
 	if err != nil {
-		// Local: configuration validation, no request made. A malformed id is a
-		// 400 whose message names the path parameter rather than the attribute,
-		// and it costs a round trip to get it.
 		resp.Diagnostics.AddAttributeError(path.Root("version_id"), "Not a version id",
 			fmt.Sprintf("%q is not a UUID. Version ids come from `%s`.",
 				data.VersionID.ValueString(), ResourceName(clusterTypeVersionsDataSourceSuffix)))
@@ -408,47 +369,14 @@ func (d *clusterTypeVersionDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	data.Region = types.StringValue(region)
-	data.DisplayName = types.StringValue(ct.DisplayName)
-	data.Description = stringOrNull(ct.Description)
-	data.Status = types.StringValue(string(ct.Status))
-	data.SelfLink = stringOrNull(ct.SelfLink)
-	data.Version = types.Int64Null()
-	if ct.Version != nil {
-		data.Version = types.Int64Value(int64(*ct.Version))
-	}
-	data.K8sVersion = types.StringNull()
-	if ct.K8s != nil {
-		data.K8sVersion = types.StringValue(ct.K8s.K0sVersion)
-	}
-
-	data.NodePools = make([]clusterTypePoolEntryModel, 0, len(ct.NodePools))
-	for _, p := range ct.NodePools {
-		data.NodePools = append(data.NodePools, clusterTypePoolEntryModel{
-			ID:               types.StringValue(p.Id),
-			DisplayName:      stringOrNull(p.DisplayName),
-			Role:             types.StringValue(string(p.Role)),
-			MachineType:      types.StringValue(p.MachineType),
-			NodeCountDefault: int64OrNull(p.NodeCountDefault),
-			NodeCountMin:     int64OrNull(p.NodeCountMin),
-			NodeCountMax:     int64OrNull(p.NodeCountMax),
-		})
-	}
-
-	// Sorted on the pool id, because the response order is not promised.
-	sort.SliceStable(data.NodePools, func(i, j int) bool {
-		return data.NodePools[i].ID.ValueString() < data.NodePools[j].ID.ValueString()
-	})
-
+	state := clusterTypeState(data.ClusterType, region, ct)
+	data.Region = state.Region
+	data.DisplayName = state.DisplayName
+	data.Description = state.Description
+	data.Status = state.Status
+	data.Version = state.Version
+	data.SelfLink = state.SelfLink
+	data.K8sVersion = state.K8sVersion
+	data.NodePools = state.NodePools
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-}
-
-func listVersions(ctx context.Context, m *Meta, region, typeID string, diags *diag.Diagnostics) ([]k0rdent.ClusterTypeVersion, bool) {
-	got, err := m.Client.ListClusterTypeVersionsWithResponse(ctx, region, typeID, nil)
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(diags, "list the cluster type's versions", httpResp, body, err)
-		return nil, false
-	}
-	return got.JSON200.Versions, true
 }
