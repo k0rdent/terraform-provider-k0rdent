@@ -11358,7 +11358,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Store name, and the id this resource is imported by. Omit it and the provider generates one, `tf-` and 16 hex digits. With `create_token` the same project, region, and token derive the same ID on every retry. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Store name, and the id this resource is imported by. Set it, or set `create_token` and the provider derives it. The same project, region, and token derive the same ID on every retry. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {
@@ -13532,7 +13532,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Network name, and the id this resource is imported by. Omit it to generate a `tf-` ID with 16 hex digits. With `create_token` it is stable across retries. Cannot be changed after creation. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Network name, and the id this resource is imported by. Set it, or set `create_token` and the provider derives it, the same on every retry. Cannot be changed after creation. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {
@@ -14073,7 +14073,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Project id, the value the provider block's `project` takes. Unique inside its organization. Omit it to generate an ID from `tf-` and 16 hex digits. With `create_token`, the provider derives the ID from that token, the organization, and the project's region. The ID is known after apply if the token is unknown at plan time. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Project id, the value the provider block's `project` takes. Unique inside its organization. Set it, or set `create_token` and the provider derives it from that token, the organization, and the project's region. The ID is known after apply if the token is unknown at plan time. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {
@@ -14341,7 +14341,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Group name, unique in the project among live groups. Omit it to generate a `tf-` ID with 16 hex digits. With `create_token` it is stable across retries.\n\nA group mid-teardown keeps its name: recreating one with the same `id` is refused with `409` until the old one has finished deleting. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Group name, unique in the project among live groups. Set it, or set `create_token` and the provider derives it, the same on every retry.\n\nA group mid-teardown keeps its name: recreating one with the same `id` is refused with `409` until the old one has finished deleting. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {
@@ -15137,7 +15137,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Subnet name. Omit it to generate an ID from `tf-` and 16 hex digits. With `create_token`, the same token and scope generate the same ID on a retry under the same `network`. Without it, each create uses a new random ID. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Subnet name. Set it, or set `create_token` and the provider derives it. The same token and scope derive the same ID on a retry under the same `network`. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {
@@ -15468,7 +15468,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Peering name, unique within the project. Omit it to generate an ID from `tf-` and 16 hex digits. With `create_token`, the same token and scope generate the same ID on a retry under the same `vpc`. Without it, each create uses a new random ID. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Peering name, unique within the project. Set it, or set `create_token` and the provider derives it. The same token and scope derive the same ID on a retry under the same `vpc`. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {

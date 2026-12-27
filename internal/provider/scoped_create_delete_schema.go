@@ -12,7 +12,7 @@ import (
 func scopedCreateDeleteSchema(ctx context.Context, version int64, description, idDescription string, attributes map[string]schema.Attribute) schema.Schema {
 	attributes[nameRegion] = regionAttribute()
 	attributes[nameProject] = projectAttribute()
-	attributes["id"] = generatedIDAttribute(idDescription)
+	attributes["id"] = derivableIDAttribute(idDescription)
 	return schema.Schema{
 		Version:             version,
 		MarkdownDescription: description,

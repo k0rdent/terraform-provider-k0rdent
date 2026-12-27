@@ -31,7 +31,7 @@ func hardwareIDAttribute(name string) schema.StringAttribute {
 	}
 }
 
-func generatedIDAttribute(description string) schema.StringAttribute {
+func derivableIDAttribute(description string) schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:            true,
 		Computed:            true,
@@ -39,21 +39,23 @@ func generatedIDAttribute(description string) schema.StringAttribute {
 		PlanModifiers: []planmodifier.String{
 			stringplanmodifier.RequiresReplace(),
 			stringplanmodifier.UseStateForUnknown(),
-			warnRandomCreateID{},
+			warnUnnamedCreate{},
 		},
 		Validators: idValidators(),
 	}
 }
 
-type warnRandomCreateID struct{ described }
+// warnUnnamedCreate warns at plan about a create that apply won't send. A
+// refusal here would stop `terraform destroy`, which runs this plan first.
+type warnUnnamedCreate struct{ described }
 
-func (warnRandomCreateID) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+func (warnUnnamedCreate) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
 	if !req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || !req.ConfigValue.IsNull() {
 		return
 	}
 	if token := configuredCreateToken(ctx, req.Config, &resp.Diagnostics); token.IsNull() && !resp.Diagnostics.HasError() {
-		resp.Diagnostics.AddAttributeWarning(req.Path, "A retry after an interrupted create can create a second object",
-			"If apply stops before saving state, the next apply can duplicate this object, though a same-direction peering can conflict instead. Set `id` or `create_token` to make a retry safe.")
+		resp.Diagnostics.AddAttributeWarning(req.Path, unnamedCreateSummary,
+			unnamedCreateReason+" Apply won't send this create. "+unnamedCreateFix)
 	}
 }
 

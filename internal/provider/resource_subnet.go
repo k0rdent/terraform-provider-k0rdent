@@ -63,8 +63,8 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			"Subnets created by a cluster are not managed here. They carry a `cluster_id`, "+
 			"and `DELETE` against one answers `409`.\n\n"+
 			"Requires `region` and `project` on the provider.",
-		"Subnet name. Omit it to generate an ID from `tf-` and 16 hex digits. With `create_token`, the same token and "+
-			"scope generate the same ID on a retry under the same `network`. Without it, each create uses a new random ID.",
+		"Subnet name. Set it, or set `create_token` and the provider derives it. The same token and "+
+			"scope derive the same ID on a retry under the same `network`.",
 		map[string]schema.Attribute{
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("subnet"),
 			createTokenAttribute:     durableCreateTokenAttribute(nameSubnet, false),

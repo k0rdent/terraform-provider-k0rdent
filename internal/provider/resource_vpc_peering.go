@@ -61,9 +61,8 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 			"teardown, it warns for each peering it would create on that VPC. If the VPC is still gone when "+
 			"the apply runs, the apply fails with an error naming the VPC. Running `terraform destroy` "+
 			"finishes the teardown.\n\nRequires `region` and `project` on the provider.",
-		"Peering name, unique within the project. Omit it to generate an ID from `tf-` and 16 hex digits. "+
-			"With `create_token`, the same token and scope generate the same ID on a retry under the same `vpc`. "+
-			"Without it, each create uses a new random ID.",
+		"Peering name, unique within the project. Set it, or set `create_token` and the provider derives it. "+
+			"The same token and scope derive the same ID on a retry under the same `vpc`.",
 		map[string]schema.Attribute{
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("VPC peering"),
 			createTokenAttribute:     durableCreateTokenAttribute(vpcPeeringKind, false),

@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"regexp"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
@@ -41,33 +43,6 @@ func (k createKey) ownershipReceipt() string {
 
 func (k createKey) sdkKey() sdk.CreateKey {
 	return sdk.CreateKey{ID: k.id, Token: k.token}
-}
-
-func newCreateKey(configured types.String, carriesToken bool) (createKey, error) {
-	key := createKey{id: configured.ValueString()}
-	if configured.IsNull() || configured.IsUnknown() || key.id == "" {
-		suffix, err := randomHex(8)
-		if err != nil {
-			return createKey{}, err
-		}
-		key.id, key.generated = generatedIDPrefix+suffix, true
-	}
-	if carriesToken {
-		token, err := randomHex(16)
-		if err != nil {
-			return createKey{}, err
-		}
-		key.token = token
-	}
-	return key, nil
-}
-
-func addCreateKeyError(diags *diag.Diagnostics, kind string, err error) {
-	diags.AddError(
-		fmt.Sprintf("Could not name the new %s", kind),
-		fmt.Sprintf("The provider makes an id and a create token from the system's random source "+
-			"before it sends a create, and reading it failed: %s. Nothing was sent.", err),
-	)
 }
 
 func (k createKey) tagged(tags *map[string]string) *map[string]string {
@@ -106,13 +81,29 @@ func keepCreateToken(tags *map[string]string, token string) *map[string]string {
 	return copyWithCreateToken(tags, token, token)
 }
 
-func checkedCreateKey(id types.String, tags bool, kind string, diags *diag.Diagnostics) (createKey, bool) {
-	key, err := newCreateKey(id, tags)
-	if err != nil {
-		addCreateKeyError(diags, kind, err)
+// randomTokenPrefix tells a token this version made up from one v0.1.0 did,
+// which is 32 hex digits alone. See legacyToken. It proves an object within one
+// create call only, and no state keeps it.
+const randomTokenPrefix = "v2-"
+
+// newCreateKey names a create. It never makes up an ID, because a retry after
+// a stopped run couldn't find an object under a random one.
+func newCreateKey(configured types.String, carriesToken bool) (createKey, error) {
+	key := createKey{id: configured.ValueString()}
+	if key.id == "" {
+		return createKey{}, errUnnamedCreate
 	}
-	return key, err == nil
+	if carriesToken {
+		token, err := randomHex(16)
+		if err != nil {
+			return createKey{}, err
+		}
+		key.token = randomTokenPrefix + token
+	}
+	return key, nil
 }
+
+var errUnnamedCreate = errors.New("neither `id` nor `create_token` is set")
 
 func randomHex(n int) (string, error) {
 	b := make([]byte, n)
@@ -120,6 +111,18 @@ func randomHex(n int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+func checkedCreateKey(id types.String, tags bool, kind string, diags *diag.Diagnostics) (createKey, bool) {
+	key, err := newCreateKey(id, tags)
+	switch {
+	case errors.Is(err, errUnnamedCreate):
+		diags.AddAttributeError(path.Root("id"), unnamedCreateSummary, unnamedCreateReason+" Nothing was sent. "+unnamedCreateFix)
+	case err != nil:
+		diags.AddError(fmt.Sprintf("Could not make a token for the new %s", kind),
+			fmt.Sprintf("The provider makes a create token from the system's random source before it sends a create, and reading it failed: %s. Nothing was sent.", err))
+	}
+	return key, err == nil
 }
 
 // derivedIDScope is the region, project (or organization), and resource type

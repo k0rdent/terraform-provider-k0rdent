@@ -141,7 +141,7 @@ func checkAdoptedReceiptBeforeSave(t *testing.T, fails bool) {
 }
 
 func TestCreateFinish(t *testing.T) {
-	key, err := newCreateKey(types.StringNull(), false)
+	key, err := newCreateKey(types.StringValue("t1"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func TestCreateFinish(t *testing.T) {
 			wantState: waitFailedRow,
 		},
 		"lost answer, then the lookup finds it": {
-			answers: []createAnswer{lost}, lookup: createLookup{found: true, uid: createdUID}, readFound: true,
+			answers: []createAnswer{lost}, lookup: createLookup{found: true, uid: createdUID, token: key.token}, readFound: true,
 			wantOK: true, wantSends: 1, wantWaits: 1, wantReads: 1,
 			wantWarning: "was created, though the create did not say so",
 			wantState:   finished,
@@ -192,13 +192,12 @@ func TestCreateFinish(t *testing.T) {
 			wantOK: true, wantSends: 2, wantWaits: 1, wantReads: 1,
 			wantState: finished,
 		},
-		// The plan goes to state under the generated id, and nothing is waited
-		// for: there may be nothing to wait for.
+		// Nothing goes to state, since the ID may name an object this state
+		// never managed. The next apply sends the same ID again.
 		"lost answer that a read cannot settle": {
 			answers: []createAnswer{lost}, lookup: readFailed,
 			wantSends: 1,
-			wantError: "Could not confirm the thing was created",
-			wantState: map[string]string{"network": "n1", "region": "test", "project": "elsewhere", "name": "web", "state": ""},
+			wantError: "Could not confirm the thing was created", wantNullState: true,
 		},
 		"refused": {
 			answers:   []createAnswer{{resp: &http.Response{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}}},
@@ -283,7 +282,7 @@ func TestCreateFinish(t *testing.T) {
 			// A created resource is never lost from state: every way out
 			// after the create carries its id.
 			if got := stateID(t, state); got != key.id {
-				t.Errorf("id in state = %q, want the generated %q", got, key.id)
+				t.Errorf("id in state = %q, want %q", got, key.id)
 			}
 			for attr, want := range tc.wantState {
 				var v types.String
@@ -427,14 +426,14 @@ func assertFirstError(t *testing.T, diags diag.Diagnostics, want string) {
 // the read after a 504 that names it.
 func TestACreateRecordsTheUIDBeforeItsWait(t *testing.T) {
 	const made = "00000000-0000-4000-8000-0000000000aa"
-	key, err := newCreateKey(types.StringNull(), false)
+	key, err := newCreateKey(types.StringValue("t1"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	status := func(code int) createAnswer {
 		return createAnswer{resp: &http.Response{StatusCode: code, Status: http.StatusText(code)}}
 	}
-	found := createLookup{found: true, uid: made}
+	found := createLookup{found: true, uid: made, token: key.token}
 	for name, tc := range map[string]struct {
 		answer  createAnswer
 		lookup  createLookup

@@ -39,8 +39,8 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			nameProject:              projectAttribute(),
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("network"),
 			createTokenAttribute:     withRecoveryText(durableCreateTokenAttribute("network", true), networkRecoveryText),
-			"id": generatedIDAttribute("Network name, and the id this resource is imported by. Omit it to generate a `tf-` ID " +
-				"with 16 hex digits. With `create_token` it is stable across retries. Cannot be changed after creation."),
+			"id": derivableIDAttribute("Network name, and the id this resource is imported by. Set it, or set `create_token` " +
+				"and the provider derives it, the same on every retry. Cannot be changed after creation."),
 			nameDisplayName: metadataStringAttribute("Human-friendly name. One of three mutable fields."),
 			nameDescription: metadataStringAttribute(descFreeForm),
 			"tags": schema.MapAttribute{

@@ -204,28 +204,6 @@ func assertRefusedWithImport(t *testing.T, diags diag.Diagnostics, command strin
 	t.Errorf("no refusal naming %q in %v", command, diags.Errors())
 }
 
-func TestAGeneratedIDMatchesTheAPIPattern(t *testing.T) {
-	for range 100 {
-		key, err := newCreateKey(types.StringNull(), true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !key.generated || !apiIDPattern.MatchString(key.id) || len(key.id) > 63 {
-			t.Fatalf("generated id %q does not match the API's pattern", key.id)
-		}
-		if len(key.token) != 32 {
-			t.Fatalf("token %q is not 16 random bytes", key.token)
-		}
-	}
-	key, err := newCreateKey(types.StringValue("mine"), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if key.id != "mine" || key.generated || key.token != "" {
-		t.Errorf("a configured id became %+v", key)
-	}
-}
-
 func TestTheTokenIsAddedWithoutTouchingTheUsersTags(t *testing.T) {
 	key := createKey{id: "c", token: "t"}
 	user := map[string]string{"team": "a"}
@@ -1782,5 +1760,33 @@ func checkCreateOverDeleting(t *testing.T, kind string) {
 	containsAll(t, "the refusal", errs[0], fmt.Sprintf("The %s %q is still being deleted", kind, hardwareKinds[kind].id), "answers 404", "choose another `id`")
 	if strings.Contains(errs[0], "import") {
 		t.Errorf("the refusal advises an import:\n%s", errs[0])
+	}
+}
+
+func TestACreateKeyNeverMakesUpAnID(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		if key, err := newCreateKey(types.StringNull(), tagged); !errors.Is(err, errUnnamedCreate) || key != (createKey{}) {
+			t.Errorf("a create without a name got %+v, %v", key, err)
+		}
+	}
+	for n := range 100 {
+		id := derivedIDScope{clusterTarget{region: "test", project: "elsewhere"}, networkResourceSuffix}.derive(fmt.Sprint("run-", n))
+		if !apiIDPattern.MatchString(id) || len(id) > 63 {
+			t.Fatalf("derived id %q does not match the API's pattern", id)
+		}
+		key, err := newCreateKey(types.StringValue(id), true)
+		if err != nil || key.id != id {
+			t.Fatalf("a configured id became %+v, %v", key, err)
+		}
+		if !strings.HasPrefix(key.token, randomTokenPrefix) || len(key.token) != len(randomTokenPrefix)+32 || legacyToken.MatchString(key.token) {
+			t.Fatalf("token %q is not the prefix and 16 random bytes", key.token)
+		}
+	}
+	key, err := newCreateKey(types.StringValue("mine"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key.id != "mine" || key.derived || key.token != "" {
+		t.Errorf("a configured id became %+v", key)
 	}
 }

@@ -213,26 +213,26 @@ func TestAccGeneratedCreate_RefusesAnObjectWhoseTagTokenDiffers(t *testing.T) {
 	assertGeneratedObjects(t, collection, marker, []string{id})
 }
 
-func TestAccGeneratedCreate_WarnsBeforeARandomIDCanBeDuplicated(t *testing.T) {
-	fakeOnly(t, "it demonstrates the retry behavior without a token")
+// Without `id` or `create_token` there's no name a later run could find the
+// object by, so the plan warns and the apply sends nothing.
+func TestAccGeneratedCreate_SendsNothingWithoutAnIDOrAToken(t *testing.T) {
+	fakeOnly(t, "it counts the creates the fake received")
 	t.Parallel()
 	c := newCLIRun(t)
 	const marker = "acc-generated-warning"
 	collection := generatedProjectPath + accProject + "/networking/networks"
-	recorder, admitted := recordGeneratedCreates(t, c, collection)
+	recorder, _ := recordGeneratedCreates(t, c, collection)
 	c.write(generatedCreateConfig(networkType, marker, generatedNetworkFabric, false))
-	out := c.must("plan")
-	first := killGeneratedCreate(t, c, recorder, admitted, collection)
-	requireNoManagedState(t, c)
-	awaitFakeState(t, collection+"/"+first, "active")
-	c.must("apply", "-auto-approve")
-	second := admitted.idAt(t, 1)
-	requireGeneratedCreatePosts(t, recorder, collection, http.StatusCreated, http.StatusCreated)
-	if first == second {
-		t.Fatal("a random create retry unexpectedly kept the first ID")
+	const needs = "This create needs an `id` or a `create_token`"
+	mustSay(t, "plan without a token or ID", c.must("plan"), "Warning: "+needs, "Apply won't send this create")
+	out, code := c.runCode("apply", "-auto-approve", "-no-color")
+	if code != 1 {
+		t.Errorf("apply without a token or ID exited %d, want 1:\n%s", code, out)
 	}
-	assertGeneratedObjects(t, collection, marker, []string{first, second})
-	mustSay(t, "plan without a token or ID", out, "a second object", "Set `id` or `create_token`")
+	mustSay(t, "apply without a token or ID", out, "Error: "+needs, "Nothing was sent")
+	requireNoManagedState(t, c)
+	requireGeneratedCreatePosts(t, recorder, collection)
+	assertGeneratedObjects(t, collection, marker, nil)
 }
 
 func TestAccGeneratedCreate_RefusesAnIdenticalWebhookBeforePOST(t *testing.T) {

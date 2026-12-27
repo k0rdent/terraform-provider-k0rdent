@@ -44,8 +44,8 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{Delete: true}),
 		},
 		Attributes: map[string]schema.Attribute{
-			"id": generatedIDAttribute("Project id, the value the provider block's `project` takes. Unique inside its organization. " +
-				"Omit it to generate an ID from `tf-` and 16 hex digits. With `create_token`, the provider derives the ID " +
+			"id": derivableIDAttribute("Project id, the value the provider block's `project` takes. Unique inside its organization. " +
+				"Set it, or set `create_token` and the provider derives it " +
 				"from that token, the organization, and the project's region. The ID is known after apply if the token is unknown at plan time."),
 			createTokenAttribute: durableCreateTokenAttribute(nameProject, false),
 			nameOrganizationID: schema.StringAttribute{

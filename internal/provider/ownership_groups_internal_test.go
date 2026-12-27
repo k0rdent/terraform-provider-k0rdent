@@ -3,6 +3,7 @@ package provider
 import (
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -92,4 +93,38 @@ func (w *ownedWorld) tearsDown() {
 	if uid := w.liveUID(); uid != "" {
 		w.t.Fatalf("the teardown left %s behind", uid)
 	}
+}
+
+// each runs a sequence for some kinds.
+func each(t *testing.T, kinds []string, run func(t *testing.T, kind string)) {
+	t.Helper()
+	for _, kind := range kinds {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			run(t, kind)
+		})
+	}
+}
+
+var unnamedKinds = []string{
+	ownership.FileStore, ownership.Network, ownership.Subnet, ownership.SecurityGroup, ownership.VPCPeering, ownership.Project,
+}
+
+// A create without a name can't be found again, so a retry would make a second
+// object. It isn't sent.
+func TestOwnershipGroup_SecondObject(t *testing.T) {
+	t.Parallel()
+	each(t, unnamedKinds, func(t *testing.T, kind string) {
+		w := start(t, kind, ownership.NoRow, ownership.Absent, ownership.Unnamed)
+		for range 2 {
+			done := w.apply()
+			if len(done.applyErrs) == 0 || len(done.planErrs) > 0 {
+				t.Errorf("want a refusal of the apply alone, got %q %q", done.planErrs, done.applyErrs)
+			}
+			containsAll(t, "the plan's warnings", strings.Join(done.planWarns, "\n"), "create_token")
+			if got := w.sent(); got != "" {
+				t.Errorf("sent %q for an object without a name", got)
+			}
+		}
+	})
 }
