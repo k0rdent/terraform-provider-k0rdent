@@ -14,23 +14,18 @@ import (
 const tlaToolsSHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 const (
-	violatedOrphan       = "Invariant NoOrphan is violated."
-	violatedDouble       = "Invariant NoDoubleDelete is violated."
-	violatedOneAddress   = "Invariant OneAddressPerObject is violated."
-	violatedAdoption     = "Invariant NoForeignAdoption is violated."
-	violatedLiveRun      = "Invariant NoLiveRunRemoved is violated."
-	violatedUniqueTokens = "Invariant UniqueTokensNotRefused is violated."
-	violatedLiveness     = "Temporal properties were violated."
-	modelCheckPassed     = "Model checking completed. No error has been found."
-	tlcInvariantExit     = 12
-	tlcLivenessExit      = 13
-	createModel          = "ClusterCreate"
-	destroyModel         = "ClusterDestroy"
-	poolModel            = "PoolScale"
-	reservationModel     = "CreateReservation"
-	noPlant              = `Plant = "none"`
-	recoveryTransport    = "RecoveryTransport = TRUE"
-	persistentFailure    = "PersistentFailure = FALSE"
+	violatedOrphan    = "Invariant NoOrphan is violated."
+	violatedDouble    = "Invariant NoDoubleDelete is violated."
+	violatedLiveness  = "Temporal properties were violated."
+	modelCheckPassed  = "Model checking completed. No error has been found."
+	tlcInvariantExit  = 12
+	tlcLivenessExit   = 13
+	createModel       = "ClusterCreate"
+	destroyModel      = "ClusterDestroy"
+	poolModel         = "PoolScale"
+	noPlant           = `Plant = "none"`
+	recoveryTransport = "RecoveryTransport = TRUE"
+	persistentFailure = "PersistentFailure = FALSE"
 )
 
 // tlc is the pinned TLA+ tools jar and the Java that runs it, from
@@ -169,25 +164,17 @@ func createVariant(t *testing.T, plant, transport, persistent string) string {
 		persistentFailure, "PersistentFailure = "+persistent).Replace(strings.Join(lines, "\n"))
 }
 
+// createDeletes is ClusterCreate with creates and changes that can fail for good,
+// and only the properties of its deletes and of the apply after a failed create.
+func createDeletes(t *testing.T, plant string) string {
+	t.Helper()
+	return strings.NewReplacer("ChangeFails = FALSE", "ChangeFails = TRUE", "PROPERTY NextApplyConverges",
+		"PROPERTIES DeleteUsesHeldUID TokenClusterNeverDeleted FailedCreateIsReplaced").Replace(createVariant(t, plant, "TRUE", "TRUE"))
+}
+
 func planted(t *testing.T, model, plant string) string {
 	t.Helper()
 	return strings.Replace(config(t, model), noPlant, `Plant = "`+plant+`"`, 1)
-}
-
-// reservationVariant is CreateReservation's configuration with one property,
-// a planted fault, and one condition set to another value.
-func reservationVariant(t *testing.T, plant, property, condition, value string) string {
-	t.Helper()
-	kept := make([]string, 0, 16)
-	for line := range strings.SplitSeq(config(t, reservationModel), "\n") {
-		if name, _, ok := strings.Cut(strings.TrimSpace(line), " = "); ok && name == condition {
-			line = "  " + condition + " = " + value
-		}
-		if !strings.HasPrefix(line, "INVARIANTS ") && !strings.HasPrefix(line, "PROPERTY ") {
-			kept = append(kept, line)
-		}
-	}
-	return strings.Replace(strings.Join(kept, "\n"), noPlant, `Plant = "`+plant+`"`, 1) + property + "\n"
 }
 
 type modelCheck struct {
@@ -197,7 +184,7 @@ type modelCheck struct {
 }
 
 // TestModels runs every planted fault and assumption control first, each of
-// which TLC must reject in the named way, then checks the four models clean.
+// which TLC must reject in the named way, then checks the models clean.
 func TestModels(t *testing.T) {
 	c := newTLC(t)
 	for _, check := range modelChecks(t) {
@@ -225,16 +212,28 @@ func modelChecks(t *testing.T) []modelCheck {
 		{"keep-admitted-after-rejection", createModel, planted(t, createModel, "keep-admitted-after-rejection"), tlcInvariantExit, "Invariant RejectedReadbackOwnership is violated."},
 		{"keep-foreign-readback", createModel, planted(t, createModel, "keep-foreign-readback"), tlcInvariantExit, "Invariant InterruptedReadbackOwnership is violated."},
 		{"keep-answered-refusal", createModel, planted(t, createModel, "keep-answered-refusal"), tlcInvariantExit, "Invariant InterruptedReadbackOwnership is violated."},
-		{"retry-pools-differ", createModel, planted(t, createModel, "retry-pools-differ"), tlcInvariantExit, "Invariant DurableRetryClaims is violated."},
+		{"retry-sends-first", createModel, planted(t, createModel, "retry-sends-first"), tlcInvariantExit, "Invariant DurableRetryClaims is violated."},
 		{"tainted-drops-uid", createModel, planted(t, createModel, "tainted-drops-uid"), tlcInvariantExit, "Invariant TaintedReplacementOwnership is violated."},
-		{"destroy-any-uid", createModel, planted(t, createModel, "destroy-any-uid"), tlcLivenessExit, "Action property TaintedDeleteUsesHeldUID is violated."},
+		{"destroy-any-uid", createModel, planted(t, createModel, "destroy-any-uid"), tlcLivenessExit, "Action property DeleteUsesHeldUID is violated."},
 		{"ClusterCreate-skip-catalog", createModel, strings.Replace(planted(t, createModel, "skip-catalog"), "AdoptionProtection ", "", 1),
 			tlcInvariantExit, "Invariant CatalogRefusalStopsApply is violated."},
-		{"drop-refused-token", createModel, planted(t, createModel, "drop-refused-token"), tlcInvariantExit, violatedOrphan},
-		{"drop-refused-receipt", createModel, planted(t, createModel, "drop-refused-receipt"), tlcInvariantExit, violatedOrphan},
-		{"refuse-matching-pools", createModel, strings.Replace(createVariant(t, "refuse-matching-pools", "TRUE", "FALSE"),
-			"PROPERTY NextApplyConverges", "PROPERTY PoolRefusalRecovers", 1), tlcLivenessExit, violatedLiveness},
+		{"skip-scale", createModel, planted(t, createModel, "skip-scale"), tlcInvariantExit, "Invariant ReadyMatchesPlan is violated."},
+		{"scale-any-uid", createModel, planted(t, createModel, "scale-any-uid"), tlcInvariantExit, "Invariant ScaleNeedsIdentity is violated."},
+		{"scale-drops-token", createModel, planted(t, createModel, "scale-drops-token"), tlcInvariantExit, violatedOrphan},
+		{"stopped-takeover-keeps-row", createModel, planted(t, createModel, "stopped-takeover-keeps-row"), tlcInvariantExit,
+			"Invariant StoppedTakeoverLeavesNoRow is violated."},
+		// The same fault without that invariant: the next plain apply deletes the cluster.
+		{"kept-row-deletes-the-cluster", createModel, strings.Replace(planted(t, createModel, "stopped-takeover-keeps-row"),
+			" StoppedTakeoverLeavesNoRow", "", 1), tlcLivenessExit, "Action property TokenClusterNeverDeleted is violated."},
+		{"refuse-stopped-takeover", createModel, strings.Replace(createVariant(t, "refuse-stopped-takeover", "TRUE", "FALSE"),
+			"PROPERTY NextApplyConverges", "PROPERTY StoppedTakeoverRecovers", 1), tlcLivenessExit, violatedLiveness},
+		{"late-create-is-own", createModel, planted(t, createModel, "late-create-is-own"), tlcInvariantExit, "Invariant ReadyMatchesPlan is violated."},
+		{"tokenless-sends-first", createModel, planted(t, createModel, "tokenless-sends-first"), tlcInvariantExit, "Invariant SendNeedsFreeID is violated."},
+		{"replace-repaired", createModel, planted(t, createModel, "replace-repaired"), tlcLivenessExit, "Action property TokenClusterNeverDeleted is violated."},
+		{"replace-changed", createModel, createDeletes(t, "replace-changed"), tlcLivenessExit, "Action property TokenClusterNeverDeleted is violated."},
+		{"failure-stays", createModel, planted(t, createModel, "failure-stays"), tlcLivenessExit, violatedLiveness},
 		{"persistent-failure", createModel, createVariant(t, "none", "TRUE", "TRUE"), tlcLivenessExit, violatedLiveness},
+		{"persistent-failure-safety", createModel, createDeletes(t, "none"), 0, modelCheckPassed},
 		{"transport-outage", createModel, createVariant(t, "none", "FALSE", "FALSE"), tlcLivenessExit, violatedLiveness},
 		{"ClusterDestroy-orphan", destroyModel, planted(t, destroyModel, "orphan"), tlcInvariantExit, violatedOrphan},
 		{"ClusterDestroy-double-delete", destroyModel, planted(t, destroyModel, "double-delete"), tlcInvariantExit, violatedDouble},
@@ -259,27 +258,8 @@ func modelChecks(t *testing.T) []modelCheck {
 		{"PoolScale-keep-unanswered", poolModel, planted(t, poolModel, "keep-unanswered"), tlcInvariantExit, "Invariant KeptReplacementAnswered is violated."},
 		{"PoolScale-no-durable-replacement", poolModel,
 			strings.Replace(config(t, poolModel), "DurableReplacement = TRUE", "DurableReplacement = FALSE", 1), tlcInvariantExit, violatedOrphan},
-		// Planted faults, one or more for each property.
-		{"CreateReservation-fresh-id", reservationModel, reservationVariant(t, "fresh-id", "INVARIANT OneObjectPerAddress", "", ""), tlcInvariantExit, "Invariant OneObjectPerAddress is violated."},
-		{"CreateReservation-no-slots", reservationModel, reservationVariant(t, "no-slots", "INVARIANT OneAddressPerObject", "", ""), tlcInvariantExit, violatedOneAddress},
-		{"CreateReservation-adopt-any", reservationModel, reservationVariant(t, "adopt-any", "INVARIANT NoForeignAdoption", "", ""), tlcInvariantExit, violatedAdoption},
-		{"CreateReservation-quiet-import", reservationModel, reservationVariant(t, "quiet-import", "INVARIANT NoSilentObject", "", ""), tlcInvariantExit, "Invariant NoSilentObject is violated."},
-		{"CreateReservation-clean-live", reservationModel, reservationVariant(t, "clean-live", "INVARIANT NoLiveRunRemoved", "", ""), tlcInvariantExit, violatedLiveRun},
-		{"CreateReservation-clean-orphan", reservationModel, reservationVariant(t, "clean-orphan", "INVARIANT NoLiveRunRemoved", "", ""), tlcInvariantExit, violatedLiveRun},
-		{"CreateReservation-pid-only", reservationModel, reservationVariant(t, "pid-only", "INVARIANT UniqueTokensNotRefused", "", ""), tlcInvariantExit, violatedUniqueTokens},
-		{"CreateReservation-pid-only-settles", reservationModel, reservationVariant(t, "pid-only", "PROPERTY NextApplySettles", "", ""), tlcLivenessExit, violatedLiveness},
-		// What an exclusive lease check or a held ID private to one provider would allow.
-		// TestReplanningDistinctIDsAtOnceFindsNoDuplicate and
-		// TestAccGeneratedCreate_RefusesATokenHeldAtAnotherAddress replay these two traces.
-		{"CreateReservation-exclusive-probe", reservationModel, reservationVariant(t, "none", "INVARIANT UniqueTokensNotRefused", "SharedProbe", "FALSE"), tlcInvariantExit, violatedUniqueTokens},
-		{"CreateReservation-private-held", reservationModel, reservationVariant(t, "none", "INVARIANT OneAddressPerObject", "SharedHeld", "FALSE"), tlcInvariantExit, violatedOneAddress},
-		// Conditions the guarantees need.
-		{"CreateReservation-long-idle", reservationModel, reservationVariant(t, "none", "INVARIANT NoLiveRunRemoved", "LongIdle", "TRUE"), tlcInvariantExit, violatedLiveRun},
-		{"CreateReservation-token-reuse", reservationModel, reservationVariant(t, "none", "INVARIANT NoForeignAdoption", "TokenReuse", "TRUE"), tlcInvariantExit, violatedAdoption},
-		{"CreateReservation-user-deletes", reservationModel, reservationVariant(t, "none", "INVARIANT OneAddressPerObject", "UserDeletes", "TRUE"), tlcInvariantExit, violatedOneAddress},
 		{createModel, createModel, config(t, createModel), 0, modelCheckPassed},
 		{destroyModel, destroyModel, config(t, destroyModel), 0, modelCheckPassed},
 		{poolModel, poolModel, config(t, poolModel), 0, modelCheckPassed},
-		{reservationModel, reservationModel, config(t, reservationModel), 0, modelCheckPassed},
 	}
 }

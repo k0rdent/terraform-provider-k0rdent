@@ -9,10 +9,10 @@ Pools == {"cpu", "gpu"}
 BusyStates == {"busy", "cancelling"}
 Deletable == {"active", "failed"}
 
-\* This model starts with valid ownership evidence and holds receipts fixed.
-\* TestClusterDeleteReceiptDecision checks the receipt prerequisite in Go.
-\* TestClusterReceiptLoss checks that a missing receipt stops deletion and
-\* preserves state until the original receipt returns.
+\* The row's cluster has UID 1, and the UID alone says whose cluster it is. The
+\* model leaves the tags out. TestClusterTagLoss checks in Go that a cluster that
+\* lost its create token is still deleted once, and
+\* TestDestroySendsNothingToAnotherClusterUnderTheID that another UID gets nothing.
 
 \* remote.fails counts teardowns that settled failed. The fake fails a cluster's
 \* first teardown once when its name asks for it (fakeapi/main.go#clusterFailsTeardown).
