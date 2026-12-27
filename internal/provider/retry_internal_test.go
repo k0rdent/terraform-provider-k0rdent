@@ -1,8 +1,11 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
@@ -10,8 +13,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/terraform-plugin-log/tflogtest"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -80,6 +86,26 @@ func fastTransport(tt *testing.T) (rateLimitTransport, *sleeps) {
 	t.sleep = s.sleep
 	t.jitter = func(d time.Duration) time.Duration { return d }
 	return t, s
+}
+
+func noWaitRetry(base http.RoundTripper) rateLimitTransport {
+	rt := newRateLimitTransport(base)
+	rt.jitter = func(time.Duration) time.Duration { return 0 }
+	rt.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	return rt
+}
+
+func heldRetryTest(t *testing.T, base http.RoundTripper, refuse bool) (context.Context, rateLimitTransport, *int) {
+	t.Helper()
+	reads := new(int)
+	ctx := confirmBeforeResend(context.Background(), func(context.Context) error {
+		*reads++
+		if refuse {
+			return errors.New("another object")
+		}
+		return nil
+	})
+	return ctx, noWaitRetry(base), reads
 }
 
 func send(t *testing.T, ctx context.Context, rt http.RoundTripper, method, url, body string) (*http.Response, error) {
@@ -804,5 +830,228 @@ func TestRetriedStatusesAreWhatRetryableRetries(t *testing.T) {
 	want := []int{http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout}
 	if got := RetriedStatuses(); !slices.Equal(got, want) {
 		t.Errorf("RetriedStatuses() = %v, want %v", got, want)
+	}
+}
+
+// A held write is resent only after a deferral, a 429, a 503 with
+// Retry-After or a 503 retryable resends anywhere, and only once a fresh read
+// confirms the object. Any other answer goes back to the caller. A read is
+// retried as before.
+func TestAHeldWriteIsResentOnlyAfterADeferralAndARead(t *testing.T) {
+	for _, tc := range []struct {
+		method, operation string
+		first             reply
+		refuse            bool
+		calls, confirms   int
+	}{
+		{http.MethodDelete, "", reply{status: 429}, false, 2, 1},
+		{http.MethodPatch, "", reply{status: 503, retryAfter: "1"}, false, 1, 0},
+		{http.MethodPost, "", reply{status: 503, retryAfter: "1"}, false, 1, 0},
+		{http.MethodPatch, "", reply{status: 429}, true, 1, 1},
+		{http.MethodPatch, "", reply{status: 503}, false, 1, 0},
+		{http.MethodPost, "", reply{status: 503}, false, 1, 0},
+		{http.MethodDelete, "", reply{status: 503}, false, 2, 1},
+		{http.MethodDelete, "", reply{status: 503, retryAfter: "1"}, false, 2, 1},
+		{http.MethodDelete, "", reply{status: 503}, true, 1, 1},
+		{http.MethodDelete, "", reply{status: 504}, false, 1, 0},
+		{http.MethodGet, "", reply{status: 504}, false, 2, 0},
+		{http.MethodPost, "scale", reply{status: 503, retryAfter: "1"}, false, 1, 0},
+		{http.MethodPost, "upgrade", reply{status: 503, retryAfter: "1"}, false, 1, 0},
+		{http.MethodPatch, "update", reply{status: 503}, false, 2, 1},
+		{http.MethodPatch, "update with body", reply{status: 503}, false, 2, 1},
+		{http.MethodPatch, "update with body", reply{status: 503}, true, 1, 1},
+	} {
+		srv := newScriptedServer(t, tc.first, reply{status: http.StatusOK})
+		ctx, rt, confirms := heldRetryTest(t, testTransport(t), tc.refuse)
+		var err error
+		if tc.operation == "" {
+			body := ""
+			if tc.method == http.MethodPatch || tc.method == http.MethodPost {
+				body = `{"displayName":"new"}`
+			}
+			_, err = send(t, ctx, rt, tc.method, srv.URL, body)
+		} else {
+			_, err = sendAs(t, ctx, rt, srv.URL, func(ctx context.Context, c *k0rdent.Client) (*http.Response, error) {
+				switch tc.operation {
+				case "scale":
+					return c.ScaleCluster(ctx, "test", "test", "c1", k0rdent.ClusterScaleRequest{})
+				case "upgrade":
+					return c.UpgradeCluster(ctx, "test", "test", "c1", k0rdent.UpgradeClusterRequest{})
+				case "update":
+					return c.UpdateCluster(ctx, "test", "test", "c1", k0rdent.ClusterUpdateRequest{})
+				case "update with body":
+					return c.UpdateClusterWithBody(ctx, "test", "test", "c1", "application/json", strings.NewReader(`{"displayName":"new"}`))
+				default:
+					return nil, fmt.Errorf("unknown operation %q", tc.operation)
+				}
+			})
+		}
+		if srv.calls() != tc.calls || *confirms != tc.confirms || (err != nil) != tc.refuse {
+			t.Errorf("%s %s answered %d: %d sends and %d confirms, want %d and %d, error %v",
+				tc.method, tc.operation, tc.first.status, srv.calls(), *confirms, tc.calls, tc.confirms, err)
+		}
+	}
+}
+
+// droppingTransport drops the first connection before any answer.
+type droppingTransport struct {
+	base  http.RoundTripper
+	calls *int
+}
+
+func (d droppingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if *d.calls++; *d.calls == 1 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return d.base.RoundTrip(req)
+}
+
+// A held DELETE whose connection dropped before an answer isn't resent: the
+// platform may have acted on it.
+func TestAHeldDeleteIsNotResentAfterADrop(t *testing.T) {
+	srv := newScriptedServer(t, reply{status: http.StatusNoContent})
+	calls := 0
+	ctx, rt, confirms := heldRetryTest(t, droppingTransport{base: testTransport(t), calls: &calls}, false)
+	if _, err := send(t, ctx, rt, http.MethodDelete, srv.URL, ""); err == nil || calls != 1 || *confirms != 0 {
+		t.Errorf("a dropped held DELETE: %d sends, error %v, want one send and the drop", calls, err)
+	}
+}
+
+// A held cluster's update whose token mint the platform defers, as it does
+// past ten mints a minute, waits out the Retry-After and goes on. The mint
+// used to be resent only after the update's confirming read, which needs a
+// token and so waited on that same mint, until the update's deadline.
+func TestADeferredMintUnderAHeldUpdateIsResentWithoutARead(t *testing.T) {
+	var mints, reads, patches atomic.Int32
+	reply := func(w http.ResponseWriter, body string) {
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Error(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/auth/token"):
+			if mints.Add(1) == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				reply(w, `{"error":{"code":429,"message":"too many token requests"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			reply(w, `{"access_token":"t","token_type":"Bearer","expires_in":900}`)
+		case r.Method == http.MethodGet:
+			reads.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			reply(w, `{"id":"c1"}`)
+		default:
+			patches.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			reply(w, `{"id":"c1"}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	meta, err := newMeta(Settings{Endpoint: server.URL, Credential: CredentialSource{
+		Kind: ServiceAccountCredential, ClientID: "id", ClientSecret: "secret"}}, UserAgent("test", "", ""))
+	if err != nil {
+		t.Fatalf("new meta: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ctx = confirmBeforeResend(ctx, func(ctx context.Context) error {
+		_, readErr := meta.Client.GetClusterWithResponse(ctx, "us-texas-1", "demo", "c1", nil)
+		return readErr
+	})
+	start := time.Now()
+	resp, err := meta.Client.UpdateClusterWithBody(ctx, "us-texas-1", "demo", "c1", "application/json",
+		strings.NewReader(`{"displayName":"new"}`))
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if took := time.Since(start); err != nil || took > 5*time.Second || mints.Load() != 2 || patches.Load() != 1 {
+		t.Errorf("after a deferred mint: error %v after %s, %d mints, %d reads, %d updates, "+
+			"want the update sent within a few seconds after 2 mints", err, took.Round(time.Millisecond),
+			mints.Load(), reads.Load(), patches.Load())
+	}
+}
+
+// Every retry wait is logged where a default run shows it: at Info, and at
+// Warn once it passes a minute, saying what waits, why and for how long.
+func TestARetryWaitIsLoggedAtInfoOrWarn(t *testing.T) {
+	for _, tc := range []struct {
+		retryAfter, level string
+	}{
+		{"", "info"},
+		{"90", "warn"},
+	} {
+		srv := newScriptedServer(t, reply{status: http.StatusTooManyRequests, retryAfter: tc.retryAfter}, reply{status: http.StatusOK})
+		rt := noWaitRetry(testTransport(t))
+		var out bytes.Buffer
+		ctx := tflogtest.RootLogger(context.Background(), &out)
+		if _, err := send(t, ctx, rt, http.MethodGet, srv.URL+"/v1/clusters/c1", ""); err != nil {
+			t.Fatal(err)
+		}
+		var found bool
+		for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			var entry map[string]any
+			if json.Unmarshal([]byte(line), &entry) == nil && entry["@message"] == whyRateLimited+", waiting before retrying" {
+				found = entry["@level"] == tc.level && entry["method"] == http.MethodGet && entry["path"] == "/v1/clusters/c1" &&
+					entry["wait"] != nil
+			}
+		}
+		if !found {
+			t.Errorf("Retry-After %q: want a %s wait entry, log:\n%s", tc.retryAfter, tc.level, out.String())
+		}
+	}
+}
+
+// A request the retry layer sends again after a wait carries a live token,
+// not the one the first attempt had, which may have expired while it waited.
+// So does a held cluster's write, whose confirming read already minted anew.
+func TestAResendCarriesALiveToken(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		var mu sync.Mutex
+		mints, patches := 0, []string{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/auth/token"):
+				mints++
+				writeJSON(w, map[string]any{"access_token": fmt.Sprintf("t%d", mints), "token_type": "Bearer", "expires_in": 1})
+			case r.Method == http.MethodPatch:
+				patches = append(patches, r.Header.Get("Authorization"))
+				if len(patches) == 1 {
+					w.Header().Set("Retry-After", "2")
+					writeTestError(t, w, http.StatusTooManyRequests, "fixture: slow down")
+					return
+				}
+				if r.Header.Get("Authorization") != fmt.Sprintf("Bearer t%d", mints) {
+					writeTestError(t, w, http.StatusUnauthorized, "fixture: expired token")
+					return
+				}
+				writeJSON(w, map[string]any{"id": "c1"})
+			default:
+				writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "active"})
+			}
+		}))
+		meta, err := newMeta(Settings{Endpoint: srv.URL, Credential: CredentialSource{
+			Kind: ServiceAccountCredential, ClientID: "id", ClientSecret: "secret"}}, UserAgent("test", "", ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := meta.Client
+		ctx := context.Background()
+		if held {
+			ctx = confirmBeforeResend(ctx, func(ctx context.Context) error {
+				_, readErr := client.GetClusterWithResponse(ctx, "test", "test", "c1", nil)
+				return readErr
+			})
+		}
+		got, err := client.UpdateClusterWithResponse(ctx, "test", "test", "c1", k0rdent.ClusterUpdateRequest{})
+		srv.Close()
+		if err != nil || got.StatusCode() != http.StatusOK || len(patches) != 2 || patches[1] == patches[0] {
+			t.Errorf("held %t: err %v, PATCH bearers %q, mints %d", held, err, patches, mints)
+		}
 	}
 }

@@ -271,7 +271,7 @@ func TestADeleteThatEndsFailedNamesItsExecution(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	err := r.waitForDeleted(context.Background(), clusterTarget{region: "test", project: "test"}, "c1")
+	err := r.waitForDeleted(context.Background(), heldTestCluster(r, ""))
 	if err == nil {
 		t.Fatal("a failed delete finished")
 	}
@@ -295,7 +295,7 @@ func TestATimedOutDeleteNamesTheLastEventAndItsExecution(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	r := &clusterResource{meta: testClusterMeta(t, server.URL, 200*time.Millisecond)}
-	err := r.waitForDeleted(context.Background(), clusterTarget{region: "test", project: "test"}, "c1")
+	err := r.waitForDeleted(context.Background(), heldTestCluster(r, ""))
 	if err == nil || !strings.Contains(err.Error(), "waited") {
 		t.Fatalf("waitForDeleted() = %v, want a timeout", err)
 	}
@@ -305,4 +305,10 @@ func TestATimedOutDeleteNamesTheLastEventAndItsExecution(t *testing.T) {
 			t.Errorf("error does not say %q:\n%s", want, err)
 		}
 	}
+}
+
+// waitForSettled is waitForCluster with no UID held, the way the tests drive it.
+func (r *clusterResource) waitForSettled(ctx context.Context, target clusterTarget, id, what string) error {
+	h := heldCluster{client: r.meta.Client, target: target, id: id}
+	return r.waitForCluster(ctx, h, what, h.reader("poll"))
 }

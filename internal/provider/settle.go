@@ -16,11 +16,10 @@ import (
 
 // What a waiter does with each state a resource can report.
 //
-// Every kind of resource waits twice: for a create or update to settle, and
-// for a delete to finish. Each kind declares one table per wait, mapping each
-// state the contract names to a verdict, and the tables are the whole of the
-// policy. The kinds differ on purpose, and each difference is explained next to
-// the table entry that makes it.
+// Every kind declares one table per wait, for a create or update settling and
+// for a delete finishing, mapping each state the contract names to a verdict.
+// The tables are the whole of the policy, and each kind's differences are
+// explained next to the entry that makes them.
 //
 // Four sets, not three. A state the contract does not name stops the wait at
 // once and says which value it was, rather than burning the timeout against a
@@ -28,8 +27,8 @@ import (
 // anything else is unknownStateError.
 //
 // A delete waits for a 404, which every contract calls the end state, and
-// still reads the state on the way, so that a delete the platform refused is
-// reported rather than waited out. See the cluster's delete table.
+// still reads the state on the way, so a delete the platform refused is
+// reported rather than waited out.
 
 // verdict is what one reading means to a waiter.
 type verdict int
@@ -42,8 +41,8 @@ const (
 	keepWaiting
 	// settled ends the wait: the resource is usable, or gone.
 	settled
-	// settledOnceReady ends the wait once the kind's ready check passes. It is
-	// for a state that alone does not say whether a change is still landing.
+	// settledOnceReady ends the wait once the kind's ready check passes, for a
+	// state that alone does not say whether a change is still landing.
 	settledOnceReady
 	// failsProvisionally is a failure tolerated for ProvisionalFailureWindow.
 	// See provisionalFailure.
@@ -95,21 +94,24 @@ type stateKind[T any] struct {
 	// final says a failsProvisionally body is one the platform won't take
 	// back, so the wait reports it on sight.
 	final func(T) bool
+	// failedSince is when the platform says a failsProvisionally body failed,
+	// on its own clock, zero when it doesn't say.
+	failedSince func(T) time.Time
 
 	// settle is the policy while a create or update settles.
 	settle stateTable
 	// delete is the policy while a delete finishes.
 	delete stateTable
 
-	// deleting is the state the kind reads while a delete is running. A 409
-	// on a delete of a resource that reads it is that delete, not a refusal.
-	// See startDelete.
+	// deleting is the state the kind reads while a delete is running. A 409 on
+	// a delete of a resource that reads it is that delete, not a refusal. See
+	// startDelete.
 	deleting string
 
 	// busy are the states in which the platform refuses a delete with a
 	// CONFLICT_IN_USE 409 because an operation is still running on the
-	// resource, a create or an update, and which it leaves on its own. A
-	// destroy waits them out rather than report the refusal. See startDelete.
+	// resource, and which it leaves on its own. A destroy waits them out. See
+	// startDelete.
 	busy []string
 
 	// released are the states in which a read may answer blank for what the
@@ -119,13 +121,13 @@ type stateKind[T any] struct {
 	// resource is the type suffix a failed delete's `removed` advice names.
 	// Empty for a kind no resource deletes.
 	resource string
-	// long says a create and a delete build or free hardware, so they
-	// default to waitConfig.long.
+	// long says a create and a delete build or free hardware, so they default
+	// to waitConfig.long.
 	long bool
 }
 
-// timeout is the kind's default create and delete timeout. Update's resume
-// of a create reads it too, so the two agree.
+// timeout is the kind's default create and delete timeout. Update's resume of
+// a create reads it too, so the two agree.
 func (k stateKind[T]) timeout(cfg waitConfig) time.Duration {
 	if k.long {
 		return cfg.long()
@@ -197,8 +199,8 @@ func refusedByPlatform(err error) bool {
 // answer the resource, a 404 included, ends the wait.
 func (k stateKind[T]) awaitSettled(ctx context.Context, cfg waitConfig, what string, read stateRead[T]) error {
 	var last string
-	// failing is the failure the last read reported, if the platform can
-	// still take it back.
+	// failing is the failure the last read reported, if the platform can still
+	// take it back.
 	var failing error
 	err := waitFor(ctx, cfg, what, func(ctx context.Context) (bool, error) {
 		body, resp, raw, err := read(ctx)
@@ -215,10 +217,29 @@ func (k stateKind[T]) awaitSettled(ctx context.Context, cfg waitConfig, what str
 		var provisional provisionalFailure
 		if errors.As(err, &provisional) {
 			failing = provisional.err
+			if k.failedSince != nil {
+				provisional.since = failedAtLocally(k.failedSince(*body), resp)
+				err = provisional
+			}
 		}
 		return done, err
 	})
 	return withFailure(withLastState(err, last), failing)
+}
+
+// failedAtLocally is when a failure the platform timed at completion happened,
+// on the runner's clock. Its age is taken from the same answer's Date header,
+// so clock skew can't shorten the window. Zero without a usable Date, which
+// leaves waitFor counting from the read.
+func failedAtLocally(completed time.Time, resp *http.Response) time.Time {
+	if completed.IsZero() || resp == nil {
+		return time.Time{}
+	}
+	date, err := http.ParseTime(resp.Header.Get("Date"))
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Now().Add(completed.Sub(date))
 }
 
 // awaitDeleted waits for a delete to finish, which a 404 says it has.
@@ -258,33 +279,26 @@ const (
 
 // startDelete sends a delete and says what the destroy should do next.
 //
-// A 409 is read before it's reported. The retry layer resends a DELETE that
-// met a 502, a 504 or a dropped connection, and the platform may have acted
-// on the first one. The resend then meets the provider's own delete, and
-// a kind that refuses a delete while one is running answers it with a 409.
-// A read tells the two apart: a resource that reads k.deleting, or is
-// already gone, has a delete to wait out, and anything else is the refusal
-// the platform meant. A failed read leaves the 409 as the answer.
+// A 409 is read before it's reported. The retry layer resends a DELETE that met
+// a 502, a 504 or a dropped connection, and the platform may have acted on the
+// first one, so the resend meets the provider's own delete. A read tells the
+// two apart: a resource that reads k.deleting, or is already gone, has a delete
+// to wait out, and anything else is the refusal the platform meant. A failed
+// read leaves the 409 as the answer.
 //
-// The resource is read before the DELETE too. A destroy whose wait timed out
-// or was interrupted leaves the resource in state, `deleting`, and the next
-// destroy finds it so. That delete is the one to wait for: a second DELETE
-// would only meet a 409 on most kinds. A failed read sends the DELETE anyway,
-// and the 409 handling above still applies.
+// The resource is read before the DELETE too. A destroy whose wait stopped
+// leaves the resource in state, `deleting`, and a second DELETE would only meet
+// a 409 on most kinds.
 //
-// A resource in one of k.busy is waited out the same way. The platform
-// refuses to delete it in those states: an apply stopped mid-create, by an
-// interrupt or a create timeout, leaves it in state, tainted, while the
-// platform carries on creating it, and another run may have started an
-// update. So the destroy waits for the operation to finish, inside the delete
-// timeout, and then sends the DELETE. A CONFLICT_IN_USE 409 on a resource that then reads busy, because
-// another run started an operation in between, is waited out and sent again,
-// with a longer pause before each wait after the first. A 409 on a resource
-// that reads settled is the refusal the platform meant, as before.
+// A resource in one of k.busy is waited out the same way: an apply stopped
+// mid-create leaves it there, tainted, while the platform carries on creating
+// it, and another run may have started an update. A CONFLICT_IN_USE 409 on a
+// resource that then reads busy is waited out and sent again. A 409 on a
+// resource that reads settled is the refusal the platform meant.
 //
-// A timeout or an interrupt that lands in the first read or in the DELETE
-// ends the DELETE too, and is reported as a wait that stopped, not as a
-// failed request, unless the platform answered it. See carriesAnswer.
+// A timeout or an interrupt that lands in the first read or in the DELETE ends
+// the DELETE too, and is reported as a wait that stopped, not as a failed
+// request, unless the platform answered it. See carriesAnswer.
 func (k stateKind[T]) startDelete(ctx context.Context, cfg waitConfig, what apiCall, send func(context.Context) (*http.Response, []byte, error), read stateRead[T], diags *diag.Diagnostics) deleteStart {
 	waits := 0
 	started := time.Now()
@@ -351,14 +365,13 @@ func (k stateKind[T]) startDelete(ctx context.Context, cfg waitConfig, what apiC
 }
 
 // awaitDeletable waits for a resource the platform won't delete yet, because
-// it reads state, one of k.busy, to leave it. waited is how many such waits
-// this destroy has already made, and each wait after the first starts after
-// a longer, jittered pause, so a resource that keeps changing isn't polled in
-// step with whatever changes it.
+// it reads state, one of k.busy, to leave it. Each wait after the first starts
+// after a longer, jittered pause, so a resource that keeps changing isn't
+// polled in step with whatever changes it.
 //
-// done says the destroy goes no further and next is its verdict: the
-// resource went, or a delete someone else started is to be waited out, or the
-// wait failed and was reported. Otherwise the resource can be deleted now.
+// done says the destroy goes no further and next is its verdict: the resource
+// went, a delete someone else started is to be waited out, or the wait failed
+// and was reported. Otherwise the resource can be deleted now.
 func (k stateKind[T]) awaitDeletable(ctx context.Context, cfg waitConfig, state string, waited int, read stateRead[T], diags *diag.Diagnostics) (next deleteStart, done bool) {
 	tflog.Info(ctx, "the platform deletes the "+k.name+" only once its operation finishes, so the destroy waits for it",
 		map[string]any{"state": state, "waited": waited})
@@ -402,9 +415,9 @@ func (k stateKind[T]) awaitDeletable(ctx context.Context, cfg waitConfig, state 
 	return 0, false
 }
 
-// reportBusyWait reports a wait for an operation to finish before a delete
-// that ended first. Nothing was deleted, so the advice is to run the destroy
-// again, which waits for the same operation.
+// reportBusyWait reports a wait for an operation to finish before a delete that
+// ended first. Nothing was deleted, so the advice is to run the destroy again,
+// which waits for the same operation.
 func (k stateKind[T]) reportBusyWait(diags *diag.Diagnostics, err error) {
 	summary := "The " + k.name + "'s operation did not finish before the destroy stopped waiting"
 	if !stillRunning(err) {
@@ -421,9 +434,9 @@ func (k stateKind[T]) reportBusyWait(diags *diag.Diagnostics, err error) {
 	addAdvisedError(diags, summary, advice, err)
 }
 
-// reportStoppedBeforeWait reports a destroy whose timeout or interrupt
-// landed in its first read or its DELETE. The DELETE may have reached the
-// platform, so the next destroy reads before it sends.
+// reportStoppedBeforeWait reports a destroy whose timeout or interrupt landed
+// in its first read or its DELETE. The DELETE may have reached the platform,
+// so the next destroy reads before it sends.
 func (k stateKind[T]) reportStoppedBeforeWait(ctx context.Context, cfg waitConfig, started time.Time, diags *diag.Diagnostics) {
 	raise := cfg.Raise
 	if raise == "" {
@@ -442,10 +455,9 @@ func (k stateKind[T]) reportStoppedBeforeWait(ctx context.Context, cfg waitConfi
 	addAdvisedError(diags, "The "+k.name+" did not finish deleting", advice, err)
 }
 
-// carriesAnswer reports whether a failed request carries the platform's
-// answer, such as a 429 whose retry wait the deadline ended, or a refused
-// mint. Those keep their own report, which names the answer and its request
-// id.
+// carriesAnswer reports whether a failed request carries the platform's answer,
+// such as a 429 whose retry wait the deadline ended, or a refused mint. Those
+// keep their own report, which names the answer and its request id.
 func carriesAnswer(err error) bool {
 	var answered *k0rdent.APIError
 	return errors.As(err, &answered)
@@ -469,8 +481,6 @@ func refusedInUse(resp *http.Response, body []byte) bool {
 	return errors.As(k0rdent.CheckResponse(resp, body), &refusal) && refusal.HasReason(conflictInUse)
 }
 
-// destroy starts a delete and waits for the 404, reporting any failure. It
-// returns startDelete's verdict.
 func (k stateKind[T]) destroy(ctx context.Context, cfg waitConfig, send func(context.Context) (*http.Response, []byte, error), read stateRead[T], diags *diag.Diagnostics) deleteStart {
 	started := k.startDelete(ctx, cfg, apiCall("delete the "+k.name), send, read, diags)
 	if started == deleteAccepted {
@@ -479,14 +489,12 @@ func (k stateKind[T]) destroy(ctx context.Context, cfg waitConfig, send func(con
 	return started
 }
 
-// reportDeleteWait reports a delete wait that failed with err.
 func (k stateKind[T]) reportDeleteWait(diags *diag.Diagnostics, err error) {
 	if err != nil {
 		addDeleteWaitError(diags, k.name, ResourceName(k.resource), "The "+k.name+" did not finish deleting", err)
 	}
 }
 
-// stateOf is k.state on a body that may be missing.
 func (k stateKind[T]) stateOf(body *T) (string, bool) {
 	if body == nil {
 		return "", false
@@ -502,7 +510,7 @@ func probeVerdict(v verdict, err error) (bool, error) {
 	case keepWaiting:
 		return false, nil
 	case failsProvisionally:
-		return false, provisionalFailure{err}
+		return false, provisionalFailure{err: err}
 	default:
 		return false, err
 	}

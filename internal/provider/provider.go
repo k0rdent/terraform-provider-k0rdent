@@ -27,34 +27,28 @@ var (
 	_ provider.ProviderWithActions            = (*aiProvider)(nil)
 )
 
-// aiProvider is the provider implementation. It is unexported because the
-// framework only ever sees it through New, and it is named for the product
-// rather than the Terraform type name so that a rename does not reach it.
+// Unexported because the framework only sees it through New, and named for the
+// product rather than the Terraform type name so a rename does not reach it.
 type aiProvider struct {
-	// version is stamped at build time and reported to Terraform. It appears
-	// in the user agent the client sends.
+	// Stamped at build time, and reported in the user agent the client sends.
 	version string
 
-	// lookupEnv reads the environment. Tests replace it; nothing else does,
-	// which is why it is a field rather than a constructor parameter — a
-	// second public constructor would be a second way to build a provider.
+	// Tests replace it, which is why it's a field rather than a second public
+	// constructor.
 	lookupEnv func(string) string
 
-	// defaults is default_tags as Configure resolved the block, for the plan
-	// modifiers of the resources this provider registers. See
-	// providerDefaults.
+	// default_tags as Configure resolved the block, for this provider's resources'
+	// plan modifiers. See providerDefaults.
 	defaults     *providerDefaults
 	defaultsOnce sync.Once
 }
 
-// sharedDefaults is the provider's providerDefaults, made on first use so a
-// provider built in a test without New has one too.
+// Made on first use so a provider built in a test without New has one too.
 func (p *aiProvider) sharedDefaults() *providerDefaults {
 	p.defaultsOnce.Do(func() { p.defaults = &providerDefaults{} })
 	return p.defaults
 }
 
-// getenv returns the environment reader, defaulting to the real one.
 func (p *aiProvider) getenv() func(string) string {
 	if p.lookupEnv != nil {
 		return p.lookupEnv
@@ -69,9 +63,9 @@ func New(version string) func() provider.Provider {
 	}
 }
 
-// Metadata reports the provider type name. This is the one call that decides
-// what users write in `required_providers` and what every resource name starts
-// with, and it reads the name from a single constant on purpose — see names.go.
+// Metadata reports the type name from a single constant (names.go), since this
+// decides what users write in `required_providers` and what every resource name
+// starts with.
 func (p *aiProvider) Metadata(_ context.Context, _ provider.MetadataRequest, resp *provider.MetadataResponse) {
 	resp.TypeName = ProviderTypeName
 	resp.Version = p.version
@@ -79,37 +73,18 @@ func (p *aiProvider) Metadata(_ context.Context, _ provider.MetadataRequest, res
 
 // Schema declares the provider-level configuration block.
 //
-// # Three attributes, and one conspicuous absence
+// Region and project are URL path segments; organization is neither, and is omitted
+// because the caller never sends it: the gateway resolves the owning organization
+// from the membership tree in the validated token, stripping any `x-k0r-*` header a
+// client sets.
 //
-// Scoping in this API is not symmetrical, so the schema is not either. Region
-// is a URL path segment. Project is a URL path segment on the subset of paths
-// that are project-scoped, and it takes the project's slug. Organization is
-// neither: the caller never sends it. The gateway resolves the owning
-// organization from the membership tree in the validated token and injects it
-// downstream, stripping any `x-k0r-*` header a client tries to set. An
-// `organization` attribute would therefore accept a value, change nothing, and
-// leave the user to discover that from a result they did not expect. It is
-// omitted on purpose, and a test asserts it stays omitted.
-//
-// # No credential attribute
-//
-// The requirement is "no credential in a file", and the schema is where
-// that is either honoured or quietly broken. `Sensitive: true` controls
-// display; it does not control persistence. A provider attribute is part of
-// the configuration Terraform evaluates, so a secret supplied through one
-// reaches disk by ordinary means — written literally into a `.tf`, or passed
-// as a variable whose value is recorded in a saved plan produced by
-// `terraform plan -out`. Reading the environment inside Configure keeps the
-// secret out of every one of those paths, because Terraform never sees it.
-//
-// So the two secret-bearing inputs have no attributes at all:
+// Credentials have no attribute at all, since `Sensitive: true` controls display
+// and not persistence. Reading them from the environment keeps the secret out of a
+// `.tf` file and out of a plan saved by `terraform plan -out`, at the cost of not
+// being wireable from a variable or a vault data source:
 //
 //	<PREFIX>_CLIENT_ID + <PREFIX>_CLIENT_SECRET   service account (supported)
 //	<PREFIX>_API_KEY                              API key (discouraged)
-//
-// The cost is that a secret cannot be wired from a Terraform variable or a
-// vault data source, which is the intended trade: that wiring is exactly the
-// path that puts it in a plan file.
 func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages k0rdent AI infrastructure through the k0rdent AI API.\n\n" +
@@ -186,21 +161,15 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 // Configure resolves the provider block against the environment, builds the
 // generated client once, and hands it to resources and data sources.
 //
-// It does nothing else. ADR D4 keeps waiting, polling, retrying and collapsed
-// 404s out of the client, and none of that is smuggled in here either: no
-// credential probe, no region lookup, no connectivity check. Lane 0c's
-// transport already holds the token and shares one mint across concurrent
-// calls, so there is no token handling at this layer.
+// Nothing else: ADR D4 keeps waiting, polling, retrying and collapsed 404s out of
+// the client, and the transport already holds the token and shares one mint, so
+// there is no token handling here either.
 func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
 	var block providerBlock
 
-	// A null configuration object is not the same as a block with null
-	// attributes, and decoding it into a struct produces the framework's
-	// "this is always an error in the provider" diagnostic. Terraform sends an
-	// all-null object rather than a null one for an absent `provider` block,
-	// so this is defensive — but the message it prevents accuses the provider
-	// of a bug and tells the user to report it, which is a bad way to learn
-	// that you have no credential.
+	// A null configuration object is not a block with null attributes: decoding it
+	// produces the framework's "always an error in the provider" diagnostic, which
+	// tells the user to report a bug.
 	if !req.Config.Raw.IsNull() {
 		resp.Diagnostics.Append(req.Config.Get(ctx, &block)...)
 		if resp.Diagnostics.HasError() {
@@ -230,9 +199,8 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 		return
 	}
 
-	// Not one of the values above: an unknown here is allowed, and leaves
-	// each resource's tags_all unknown until apply rather than failing the
-	// plan.
+	// An unknown here is allowed, and leaves each resource's tags_all unknown until
+	// apply rather than failing the plan.
 	meta.DefaultTags, diags = defaultTagsFrom(ctx, block.DefaultTags)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -247,9 +215,8 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 	resp.ActionData = meta
 }
 
-// providerBlock mirrors the schema. It is a Terraform configuration model, not
-// an API type, so ADR D1 does not reach it — nothing here is serialised to the
-// platform.
+// providerBlock mirrors the schema. A Terraform configuration model, not an API
+// type, so ADR D1 does not reach it.
 type providerBlock struct {
 	Endpoint         types.String `tfsdk:"endpoint"`
 	Region           types.String `tfsdk:"region"`
@@ -259,14 +226,13 @@ type providerBlock struct {
 	DefaultTags      types.Map    `tfsdk:"default_tags"`
 }
 
-// values flattens the block to plain strings, reporting any attribute whose
-// value is not known yet.
+// values flattens the block to plain strings, reporting any attribute whose value
+// is not known yet.
 //
-// An unknown here means the attribute was written as a reference to something
-// that does not exist until apply, so the provider cannot be built during
-// plan. Terraform's own message for that is generic; naming the attribute and
-// the environment variable that sidesteps it is the difference between a
-// one-minute fix and a bisect.
+// An unknown means a reference to something that does not exist until apply, where
+// Terraform's own message is generic: naming the attribute and the environment
+// variable that sidesteps it is the difference between a one-minute fix and a
+// bisect.
 func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
 	unknown := func(name, envSuffix string, v types.String) bool {
 		if !v.IsUnknown() {
@@ -305,10 +271,8 @@ func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
 
 // Resources returns every managed resource.
 //
-// Each entry's Metadata names itself with ResourceName("<suffix>"), never a
-// literal. That is the rule the name audit enforces: the provisional prefix
-// lives in one constant, so settling the name is an edit to that constant rather
-// than a sweep through every resource file.
+// Each entry's Metadata names itself with ResourceName("<suffix>"), never a literal,
+// which is the rule the name audit enforces.
 func (p *aiProvider) Resources(_ context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		newClusterResource,
@@ -332,19 +296,17 @@ func (p *aiProvider) EphemeralResources(_ context.Context) []func() ephemeral.Ep
 	}
 }
 
-// ListResources returns every list resource, one for each managed resource
-// whose platform type has a list operation a tenant can call. Each shares its
-// managed resource's name, which is how Terraform pairs a `list` block's
-// results with the resource and identity schemas they're written in.
+// ListResources returns every list resource, one for each managed resource whose
+// platform type has a list operation a tenant can call. Each shares its managed
+// resource's name, which is how Terraform pairs a `list` block's results with the
+// resource and identity schemas.
 func (p *aiProvider) ListResources(_ context.Context) []func() list.ListResource {
 	return listResources()
 }
 
-// Actions returns every action. An action runs only when a configuration
-// invokes it by name or binds it with `action_trigger`, never as part of an
-// ordinary plan or apply, which is what makes it the place for a side effect
-// such as cancelling an operation. Actions need Terraform 1.14, and a
-// configuration that uses none runs on older versions as before.
+// Actions returns every action. One runs only when a configuration invokes it, or
+// binds it with `action_trigger`, which is what makes it the place for a side
+// effect such as cancelling an operation. Needs Terraform 1.14.
 func (p *aiProvider) Actions(_ context.Context) []func() action.Action {
 	return []func() action.Action{
 		newClusterCancelOperationAction,
@@ -365,6 +327,7 @@ func (p *aiProvider) DataSources(_ context.Context) []func() datasource.DataSour
 		newOrganizationsDataSource,
 		newOrganizationDataSource,
 		newClusterDataSource,
+		newClusterCandidatesDataSource,
 		newInstanceGroupDataSource,
 		newInstancesDataSource,
 		newInstanceDataSource,

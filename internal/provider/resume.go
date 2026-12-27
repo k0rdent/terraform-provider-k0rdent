@@ -2,7 +2,9 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -15,27 +17,27 @@ import (
 
 // A create or delete that outlives the run waiting for it.
 //
-// Hardware creates and destroys can outlast a run, so a wait that times out,
-// or a run someone interrupts, is normal use. Nothing the provider does stops the operation on the platform,
-// so what matters is what the next run does with it.
+// Hardware creates and destroys can outlast a run, so a wait that times out, or
+// a run someone interrupts, is normal use. Nothing the provider does stops the
+// operation on the platform, so what matters is what the next run does with it.
 //
 // # A create
 //
-// A create whose wait stops while the platform is still building fails, so
-// that no pipeline reads the object as ready. Terraform taints any create that
-// fails (its maybeTainted, which no provider can avoid), and plans to replace
-// a tainted object: destroy it, cancelling the create that was nearly done,
-// and create it again. The error says to run `terraform untaint` and then
-// `terraform apply` instead. After the untaint, the next plan reads the object
-// `creating`, plans an update, and the update waits for the same object. No
-// second create is sent.
+// A create whose wait stops while the platform is still building fails, so that
+// no pipeline reads the object as ready. Terraform taints any create that fails
+// (its maybeTainted, which no provider can avoid), and plans to replace a
+// tainted object: destroy it, cancelling the create that was nearly done, and
+// create it again. The error says to run `terraform untaint` and then `terraform
+// apply` instead. After the untaint, the next plan reads the object `creating`,
+// plans an update, and the update waits for the same object, sending no second
+// create.
 //
-// A cluster and an instance group take an `id` from configuration, so a plan
-// to create one can read it first (createGuard). The plan to replace a
-// tainted one can't be refused, since `terraform destroy` runs it first to
-// refresh state, so it warns instead, before the approval, that applying it
-// cancels what the platform is building, with the same advice. A cluster
-// without this provider's create token is refused.
+// A cluster and an instance group take an `id` from configuration, so a plan to
+// create one can read it first (createGuard). The plan to replace a tainted one
+// can't be refused, since `terraform destroy` runs it first to refresh state, so
+// it warns instead, before the approval, that applying it cancels what the
+// platform is building. A cluster without this provider's create token is
+// refused.
 //
 // # A delete
 //
@@ -48,11 +50,9 @@ import (
 const creatingState = "creating"
 
 // keptThroughResume are the computed attributes a resumed create never marks
-// unknown: they name the object, and a dependent that forces replacement on
-// one would plan to replace itself over a value that can't change.
-//
-// `ssh_access` is the users the nodes are made with, which a resume doesn't
-// change: unknown, it would plan a replacement.
+// unknown: they name the object, and a dependent that forces replacement on one
+// would plan to replace itself over a value that can't change. `ssh_access` is
+// the users the nodes are made with, which a resume doesn't change.
 var keptThroughResume = map[string]bool{"id": true, "region": true, "project": true, "ssh_access": true}
 
 // priorState is prior state's `state`, or "" when it holds none.
@@ -70,17 +70,16 @@ func priorState(ctx context.Context, state tfsdk.State) string {
 // untainted, or one imported mid-create. It runs from ModifyPlan before the
 // check for a plan with no change, since one is what it changes.
 //
-// `state` goes unknown, and so does every computed attribute the
-// configuration leaves out that is still null, since the platform fills those
-// in as the object settles. The rest keep what the last read found, and the
-// update keeps them: the next refresh brings any that moved up to date.
+// `state` goes unknown, and so does every computed attribute the configuration
+// leaves out that is still null, since the platform fills those in as the object
+// settles. The rest keep what the last read found, and the update keeps them.
 func planResume(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	planWaitOn(ctx, req, resp, creatingState)
 }
 
-// planWaitOn plans the update planResume describes for an object the last
-// read found in waitOn.
-func planWaitOn(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, waitOn string) {
+// planWaitOn plans the update planResume describes for an object the last read
+// found in waitOn.
+func planWaitOn(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, waitOn string, keep ...string) {
 	if req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() || priorState(ctx, req.State) != waitOn {
 		return
 	}
@@ -95,7 +94,7 @@ func planWaitOn(ctx context.Context, req resource.ModifyPlanRequest, resp *resou
 	}
 	for name, a := range resp.Plan.Schema.GetAttributes() {
 		v, ok := planned[name]
-		if !ok || !a.IsComputed() || keptThroughResume[name] || !v.IsKnown() {
+		if !ok || !a.IsComputed() || keptThroughResume[name] || slices.Contains(keep, name) || !v.IsKnown() {
 			continue
 		}
 		if c, set := config[name]; set && !c.IsNull() {
@@ -109,13 +108,14 @@ func planWaitOn(ctx context.Context, req resource.ModifyPlanRequest, resp *resou
 }
 
 // providerOnly are attributes the platform never sees, and that a resumed
-// create takes a change to with it: raising `timeouts.create` is what the
-// advice to a create that stopped waiting suggests. `on_destroy_busy` isn't
-// one: an apply that changes it alone mustn't wait, since it's how a destroy
-// is told to stop waiting (cluster_destroy_busy.go). `on_failed` is: setting
-// it back to `wait` on a `failed` cluster asks the apply to wait for it
+// create takes a change to with it: raising `timeouts.create` is what the advice
+// to a create that stopped waiting suggests. `on_destroy_busy` isn't one: an
+// apply that changes it alone mustn't wait, since it's how a destroy is told to
+// stop waiting (cluster_destroy_busy.go). `on_failed` is: setting it back to
+// `wait` on a `failed` cluster asks the apply to wait for it
 // (cluster_failed.go).
-var providerOnly = map[string]bool{"timeouts": true, allowReplaceAttribute: true, onFailedAttribute: true}
+var providerOnly = map[string]bool{"timeouts": true, allowReplaceAttribute: true, onFailedAttribute: true,
+	onCreateTimeoutAttribute: true}
 
 // onlyResume reports whether an update's plan changes nothing the platform
 // holds beyond what planResume marked unknown.
@@ -156,8 +156,8 @@ func fillUnknown(plan, fresh tftypes.Value) (tftypes.Value, error) {
 	return tftypes.NewValue(plan.Type(), out), nil
 }
 
-// resumable is how one kind finishes a create an earlier apply stopped
-// waiting for.
+// resumable is how one kind finishes a create an earlier apply stopped waiting
+// for.
 type resumable[M any] struct {
 	// kind is the resource as a sentence names it, e.g. "cluster".
 	kind string
@@ -168,16 +168,23 @@ type resumable[M any] struct {
 	fallback time.Duration
 	// wait waits for the object to settle.
 	wait func(ctx context.Context) error
+	// reportWait handles a platform failure with resource-specific evidence.
+	reportWait func(error) bool
 	// read reads the settled object, reconciled against the plan.
 	read func(ctx context.Context) (M, bool, diag.Diagnostics)
-	// waitsOutFailed is a kind whose `failed` the platform can still take
-	// back, and whose configuration doesn't keep it, so an object last read
-	// `failed` is waited on too (cluster_failed.go).
+	// errorState preserves provider-only settings from the plan after a failed
+	// resume, without accepting unknown computed values.
+	errorState func(ctx context.Context, state *tfsdk.State) diag.Diagnostics
+	// waitsOutFailed is a kind whose `failed` the platform can still take back,
+	// and whose configuration doesn't keep it, so an object last read `failed`
+	// is waited on too (cluster_failed.go).
 	waitsOutFailed bool
-	// guardsCreate is a kind whose plan to replace an object without this
-	// provider's create token is refused without `allow_replace`
-	// (create_guard.go), so its advice names it.
-	guardsCreate bool
+	// resumeUnknown lets a kept cluster with a held UID and no lifecycle state
+	// finish its create. The cluster's callbacks prove the UID and readiness.
+	resumeUnknown bool
+	// replace is the advice to create a failed object again, the `-replace`
+	// command when empty.
+	replace string
 }
 
 // resume runs first in an Update. When the last read found the object still
@@ -185,43 +192,61 @@ type resumable[M any] struct {
 // the create's timeout, records what it settled to, and reports true: the
 // update is done. Any other update is the Update's own, and reports false.
 //
-// An update's error doesn't taint, so a wait that stops again here is an
-// error, and the object stays in state, still `creating`, for the next apply.
+// An update's error doesn't taint, so a wait that stops again here is an error,
+// and the object stays in state, still `creating`, for the next apply.
 //
-// For a kind that waitsOutFailed, an object last read `failed` is waited on
-// the same way, and one that's still `failed` after the provisional window is
-// an error that says how to replace it.
+// For a kind that waitsOutFailed, an object last read `failed` is waited on the
+// same way, and one that's still `failed` after the provisional window is an
+// error that says how to replace it.
 func (p resumable[M]) resume(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) bool {
 	return onlyResume(req.Plan.Raw, req.State.Raw) && p.finish(ctx, req, resp)
 }
 
-// finish is resume for an update that sent the platform nothing, whatever
-// else its plan changed.
+// finish is resume for an update that sent the platform nothing, whatever else
+// its plan changed.
 func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) bool {
 	was := priorState(ctx, req.State)
 	failed := p.waitsOutFailed && was == failedState && lastFailed(ctx, req.Private).waits()
-	if was != creatingState && !failed {
+	if was != creatingState && !failed && (!p.resumeUnknown || was != "") {
 		return false
 	}
 	ctx, cancel := withTimeout(ctx, p.timeout, p.fallback, &resp.Diagnostics)
 	defer cancel()
+	defer func() {
+		if resp.Diagnostics.HasError() && p.errorState != nil {
+			resp.Diagnostics.Append(p.errorState(ctx, &resp.State)...)
+		}
+	}()
 	if resp.Diagnostics.HasError() {
 		return true
 	}
 	if err := p.wait(ctx); err != nil {
+		var identity *clusterIdentityError
+		if errors.As(err, &identity) {
+			addClusterIdentityError(ctx, &resp.Diagnostics)
+			return true
+		}
+		if p.reportWait != nil && p.reportWait(err) {
+			return true
+		}
+		advice := p.replace
+		if advice == "" {
+			advice = fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
+				"resource's address, such as %s.example.", p.resourceName)
+		}
 		switch {
 		case stillRunning(err) && !failedWhenStopped(err):
 			addCreateStillRunning(&resp.Diagnostics, p.kind, p.resourceName, err, false)
+		case !refusedByPlatform(err) && !failedWhenStopped(err):
+			// Only the platform's lifecycle answer says the create failed.
+			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("Could not finish waiting for the %s's create", p.kind),
+				fmt.Sprintf("%s The %s stays in state as it was. Plan again with the same configuration to "+
+					"wait for it again.", writtenSoFar(ctx), p.kind), err)
 		case failed:
 			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("The %s is still failed", p.kind),
 				fmt.Sprintf("The platform reported this %s `failed`, and it didn't return to `active` while "+
-					"the apply waited. Nothing was deleted. %s", p.kind, replaceAdvice(p.kind, p.resourceName)), err)
+					"the apply waited. Nothing was deleted. %s", p.kind, advice), err)
 		default:
-			advice := fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
-				"resource's address, such as %s.example.", p.resourceName)
-			if p.guardsCreate {
-				advice = replaceAdvice(p.kind, p.resourceName)
-			}
 			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("The %s's create failed", p.kind),
 				fmt.Sprintf("An earlier apply stopped waiting for this %s's create, and the platform has since "+
 					"reported it failed. Nothing was deleted. %s", p.kind, advice), err)
@@ -262,8 +287,8 @@ func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, re
 	return true
 }
 
-// untaintAdvice is the way back to an object whose create stopped waiting:
-// keep it, and wait for it.
+// untaintAdvice is the way back to an object whose create stopped waiting: keep
+// it, and wait for it.
 func untaintAdvice(kind, resourceName string) string {
 	return fmt.Sprintf("Next, to wait for this same %s, replacing <address> with this resource's address, "+
 		"such as %s.example:\n\n"+
@@ -273,11 +298,11 @@ func untaintAdvice(kind, resourceName string) string {
 		"platform has built so far, and create it again.", kind, resourceName, kind)
 }
 
-// addCreateStillRunning reports a create whose wait stopped while the
-// platform was still building. It's an error, so no pipeline reads the object
-// as ready. On the create itself Terraform taints the object, so the advice
-// starts with the untaint. A resumed create is an update, which never taints,
-// and is advised to apply again.
+// addCreateStillRunning reports a create whose wait stopped while the platform
+// was still building. It's an error, so no pipeline reads the object as ready.
+// On the create itself Terraform taints the object, so the advice starts with
+// the untaint. A resumed create is an update, which never taints, and is advised
+// to apply again.
 func addCreateStillRunning(diags *diag.Diagnostics, kind, resourceName string, err error, tainted bool) {
 	summary := fmt.Sprintf("The %s is still being created", kind)
 	detail := redactDiagnosticText(err.Error()+requestIDLine(requestIDIn(err))) + "\n\n"
@@ -316,9 +341,9 @@ func removedBlockAdvice(kind, resourceName string) string {
 const deleteRefusedAdvice = "The platform ended this delete without deleting it"
 
 // addDeleteWaitError reports a delete whose wait failed. When it stopped with
-// the delete still running, it says that the next destroy picks it up. When
-// the platform failed the delete, it gives the way out in order: destroy
-// again, then report it and stop managing it, never an edit to state.
+// the delete still running, it says that the next destroy picks it up. When the
+// platform failed the delete, it gives the way out in order: destroy again, then
+// report it and stop managing it, never an edit to state.
 func addDeleteWaitError(diags *diag.Diagnostics, kind, resourceName, summary string, err error) {
 	if refusedByPlatform(err) && !stillRunning(err) {
 		addAdvisedError(diags, summary, fmt.Sprintf(deleteRefusedAdvice+", and the %s stays "+

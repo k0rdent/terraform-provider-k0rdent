@@ -114,6 +114,7 @@ func TestATimedOutClusterCreateRefreshesToWhatWasConfigured(t *testing.T) {
 	values["display_name"] = str("Terraform walkthrough")
 	planRaw, s := testValue(t, r, values)
 	created := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}
+	freshPrivate(t, &created.Private, nil)
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}, &created)
 	if !created.Diagnostics.HasError() {
 		t.Fatal("the wait was meant to fail")
@@ -122,8 +123,8 @@ func TestATimedOutClusterCreateRefreshesToWhatWasConfigured(t *testing.T) {
 		t.Errorf("display_name in the tainted row = %q, want the plan's", got)
 	}
 
-	read := resource.ReadResponse{State: created.State}
-	r.Read(context.Background(), resource.ReadRequest{State: created.State}, &read)
+	read := resource.ReadResponse{State: created.State, Private: created.Private}
+	r.Read(context.Background(), resource.ReadRequest{State: created.State, Private: created.Private}, &read)
 	if read.Diagnostics.HasError() {
 		t.Fatalf("Read: %v", read.Diagnostics.Errors())
 	}

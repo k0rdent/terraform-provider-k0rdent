@@ -328,6 +328,7 @@ func createGroup(t *testing.T, p *groupCreatePlatform) (resource.CreateResponse,
 		"state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
 	}))
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}
+	freshPrivate(t, &resp.Private, nil)
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}, &resp)
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -3,12 +3,18 @@ package provider
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -32,8 +38,11 @@ func TestAFailedClusterWarningAdvisesKeepOnlyWhereThePlanWaits(t *testing.T) {
 		{"after a cancel, kept", string(k0rdent.StateReasonCANCELLED), true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var diags diag.Diagnostics
-			warnFailed(&diags, "c1", failedRead{Reason: tc.reason}, tc.kept, time.Minute)
+			f := createFacts{stage: createPlan, id: "c1", state: failedState, failure: failedRead{Reason: tc.reason}, window: time.Minute}
+			if tc.kept {
+				f.onFailed = types.StringValue(failedKept)
+			}
+			diags := decideCreate(f).diagnostics
 			warnings := diags.Warnings()
 			if len(warnings) != 1 || diags.HasError() {
 				t.Fatalf("want one warning and no error, got %v", diags)
@@ -46,6 +55,18 @@ func TestAFailedClusterWarningAdvisesKeepOnlyWhereThePlanWaits(t *testing.T) {
 				t.Errorf("the advice isn't the warning's last sentence:\n%s", detail)
 			}
 		})
+	}
+}
+
+// A configuration that keeps creates, such as an unattended pipeline, is
+// never told to run `-replace` or set `allow_replace` on a failed cluster.
+func TestAFailedKeptCreateIsNeverAdvisedToReplace(t *testing.T) {
+	t.Parallel()
+	diags := decideCreate(createFacts{stage: createPlan, id: "c1", state: failedState, onCreateTimeout: types.StringValue(createTimeoutKeeps),
+		failure: failedRead{Reason: "RESERVATION_FAILED"}, window: time.Minute}).diagnostics
+	if text := diagText(diags); strings.Contains(text, "-replace") || strings.Contains(text, "allow_replace") ||
+		strings.Contains(text, "then `terraform apply`") || !strings.Contains(text, "plans no replacement without proof") {
+		t.Errorf("the plan warning for a kept create says:\n%s", text)
 	}
 }
 
@@ -75,6 +96,138 @@ func TestASettleWaitStopsOnACancelledCluster(t *testing.T) {
 		}
 		if got := reads.Load() == 1; got != tc.stops {
 			t.Errorf("%s: stopped on the first read = %t (%d reads), want %t: %v", tc.reason, got, reads.Load(), tc.stops, err)
+		}
+	}
+}
+
+// A kept create, or one under a create token, recovers by plan, apply and the
+// adopt-then-destroy flow, so none of its advice names `untaint` or `-replace`.
+func TestUnattendedRecoveryAdvisesNoManualCommand(t *testing.T) {
+	t.Parallel()
+	if !(createRecord{TokenSent: true}).recoversUnattended(types.StringNull()) || !(createRecord{}).recoversUnattended(types.StringValue(createTimeoutKeeps)) ||
+		(createRecord{}).recoversUnattended(types.StringNull()) {
+		t.Error("recoversUnattended doesn't follow keep and the token mark")
+	}
+	var replacing, refused diag.Diagnostics
+	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "active", tagged: true,
+		keeps: true}.refuse(&refused)
+	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "creating", tagged: true,
+		keeps: true}.warnReplacing(&replacing)
+	for name, text := range map[string]string{
+		"the destroy's busy advice": awaitTimedOutAdvice("creating", true),
+		"the replace warning":       diagText(replacing),
+		"a failed cluster's advice": failedAdvice(true),
+		"the ownership refusal":     diagText(refused),
+	} {
+		if strings.Contains(text, "terraform untaint") || strings.Contains(text, "-replace") ||
+			name == "the ownership refusal" && strings.Contains(text, "terraform import") {
+			t.Errorf("%s names a manual command:\n%s", name, text)
+		}
+	}
+}
+
+// A create under a create token whose wait times out is replaced by the next
+// apply, so it isn't told to untaint, and its row carries the token mark a
+// destroy reads.
+func TestATokenCreateThatTimesOutAdvisesNoUntaint(t *testing.T) {
+	t.Parallel()
+	platform := hardwarePlatform(t, "cluster")
+	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
+		createTokenAttribute: tftypes.NewValue(tftypes.String, "durable-token"),
+	}, map[string]string{"create": "1s"})
+	null := tftypes.NewValue(run.obj, nil)
+	got := run.apply(context.Background(), null, run.plan(null, nil))
+	text := strings.Join(diagnosticErrors(got.diags), "\n")
+	record := protocolCreateRecord(t, got.private)
+	if !strings.Contains(text, "The cluster is still being created") || strings.Contains(text, "terraform untaint") || !record.TokenSent {
+		t.Errorf("create record %+v, errors:\n%s", record, text)
+	}
+}
+
+// Each place that gives advice for a cluster created under a create token
+// reads the token mark: the refresh that finds another UID, the plan warning
+// on a failed cluster, and the resume that waits on it.
+func TestATokenCreatedClusterGetsNoManualAdviceAtEachStep(t *testing.T) {
+	t.Parallel()
+	const other = "00000000-0000-4000-8000-000000000123"
+	platform := hardwarePlatform(t, "cluster")
+	platform.createState = "active"
+	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
+		createTokenAttribute: tftypes.NewValue(tftypes.String, "durable-token"),
+	}, map[string]string{"create": "5s"})
+	null := tftypes.NewValue(run.obj, nil)
+	created := run.apply(context.Background(), null, run.plan(null, nil))
+	if errs := diagnosticErrors(created.diags); len(errs) != 0 {
+		t.Fatalf("create: %v", errs)
+	}
+	manual := func(text string) bool {
+		return strings.Contains(text, "import it") || strings.Contains(text, "-replace") || strings.Contains(text, "terraform untaint")
+	}
+
+	held := platform.body["uid"]
+	platform.body["uid"] = other
+	read, err := run.ps.ReadResource(context.Background(), &tfprotov6.ReadResourceRequest{
+		TypeName: run.typeName, CurrentState: run.dynamic(created.state), Private: created.private,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refresh string
+	for _, d := range read.Diagnostics {
+		refresh += d.Summary + ": " + d.Detail + "\n"
+	}
+	if !strings.Contains(refresh, "another cluster now") || manual(refresh) {
+		t.Errorf("the refresh that found another UID says:\n%s", refresh)
+	}
+	platform.body["uid"] = held
+
+	platform.set("failed")
+	platform.body["stateReason"] = "RESERVATION_FAILED"
+	platform.body["operation"] = map[string]any{"executionId": "later", "status": "failed", "completedAt": "2026-01-01T00:00:00Z"}
+	refreshed, private := run.read(created.state, created.private)
+	planned := run.plan(refreshed, private)
+	warnings := strings.Join(planned.warnings, "\n")
+	if !strings.Contains(warnings, "is failed") || manual(warnings) {
+		t.Errorf("the plan warning on the failed cluster says:\n%s", warnings)
+	}
+	resumed := run.apply(context.Background(), refreshed, planned)
+	errs := strings.Join(diagnosticErrors(resumed.diags), "\n")
+	if !strings.Contains(errs, "still failed") || manual(errs) {
+		t.Errorf("the resume on the failed cluster says:\n%s", errs)
+	}
+}
+
+// A destroy has no configuration, so its busy-wait timeout reads the token
+// mark to leave out the untaint advice.
+func TestATokenCreatedClusterDestroyTimeoutAdvisesNoUntaint(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			writeTestError(t, w, http.StatusConflict, "fixture: the cluster is creating")
+			return
+		}
+		writeTestJSON(t, w, http.StatusOK, map[string]any{"id": "c1", "uid": identityHeld, "state": "creating"})
+	}))
+	t.Cleanup(server.Close)
+	for _, marked := range []bool{false, true} {
+		r := &clusterResource{meta: testClusterMeta(t, server.URL, 300*time.Millisecond)}
+		raw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"uid": str(identityHeld), "state": str("creating"),
+			onDestroyBusyAttribute: str(destroyWaits)}))
+		req := resource.DeleteRequest{State: tfsdk.State{Raw: raw, Schema: s.Schema}}
+		freshPrivate(t, &req.Private, nil)
+		if d := recordUID(context.Background(), req.Private, identityHeld); d.HasError() {
+			t.Fatal(d)
+		}
+		if marked {
+			if d := (createRecord{UID: identityHeld, TokenSent: true}).save(context.Background(), req.Private); d.HasError() {
+				t.Fatal(d)
+			}
+		}
+		resp := resource.DeleteResponse{State: req.State}
+		r.Delete(context.Background(), req, &resp)
+		text := diagText(resp.Diagnostics)
+		if !strings.Contains(text, "did not finish before the destroy timed out") || strings.Contains(text, "terraform untaint") == marked {
+			t.Errorf("token mark %t, the destroy says:\n%s", marked, text)
 		}
 	}
 }

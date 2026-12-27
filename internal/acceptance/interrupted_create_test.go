@@ -160,29 +160,7 @@ func TestAccAKilledCreateIsTakenBackByTheImportItsErrorGives(t *testing.T) {
 	c.write(slowObject(clusterType, name, createsSlowly, `create = "10m"`))
 	t.Cleanup(func() { removeFromFake(t, name) })
 
-	apply := exec.Command(c.terraform, "apply", "-auto-approve", "-no-color")
-	apply.Dir = c.dir
-	apply.Env = append(quietEnviron(), "TF_CLI_CONFIG_FILE="+c.rc, "TF_IN_AUTOMATION=1", "TF_INPUT=0",
-		"CHECKPOINT_DISABLE=1")
-	apply.Env = append(apply.Env, matrixTestEnv(t)...)
-	if err := apply.Start(); err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(100 * time.Millisecond) {
-		if status, _, err := readFake(clusterAPIPath(name)); err == nil && status == http.StatusOK {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the create was never accepted, and stopping the apply said: %v", apply.Process.Kill())
-		}
-	}
-	if err := apply.Process.Kill(); err != nil {
-		t.Fatalf("kill: %v", err)
-	}
-	var exited *exec.ExitError
-	if err := apply.Wait(); !errors.As(err, &exited) {
-		t.Fatalf("the killed apply ended with %v, not a kill", err)
-	}
+	killAfterAcceptedCreate(t, c, name, os.Kill, 0)
 	checkFakeStateNow(t, name, "creating")
 
 	out, ok := c.run("destroy", "-auto-approve")
@@ -278,7 +256,12 @@ func TestAccATaintedImportIsDestroyedTheWayItsRefusalSays(t *testing.T) {
 // it.
 func cancelAndRemoveFromFake(t *testing.T, name string) {
 	t.Helper()
-	status, body, err := readFake(clusterAPIPath(name))
+	cancelAndRemoveClusterFromFake(t, clusterAPIPath(name))
+}
+
+func cancelAndRemoveClusterFromFake(t *testing.T, path string) {
+	t.Helper()
+	status, body, err := readFake(path)
 	if err != nil || status != http.StatusOK {
 		return
 	}
@@ -289,12 +272,31 @@ func cancelAndRemoveFromFake(t *testing.T, name string) {
 		} `json:"operation"`
 	}
 	if json.Unmarshal(body, &c) == nil && c.State == "creating" && c.Operation.ExecutionID != "" {
-		if err := postFake(clusterAPIPath(name)+"/cancel",
-			fmt.Sprintf(`{"executionId":%q}`, c.Operation.ExecutionID)); err != nil {
-			t.Logf("cleanup of %s: %v", name, err)
+		if err := postFake(path+"/cancel", fmt.Sprintf(`{"executionId":%q}`, c.Operation.ExecutionID)); err != nil {
+			t.Logf("cleanup of %s: %v", path, err)
 		}
 	}
-	removeFromFake(t, name)
+	for range 200 {
+		status, body, err := callFake(http.MethodDelete, path)
+		if status == http.StatusNotFound {
+			return
+		}
+		if status >= 200 && status < 300 {
+			awaitFakeGone(t, path)
+			return
+		}
+		if err != nil || status != http.StatusConflict {
+			t.Logf("cleanup of %s: %d %s %v", path, status, body, err)
+			return
+		}
+		// The fake advances cancellation on reads. DELETE alone can't settle it.
+		if _, _, err := readFake(path); err != nil {
+			t.Errorf("reading %s during cleanup: %v", path, err)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Errorf("timed out deleting %s", path)
 }
 
 // removeFromFake deletes a cluster a test left on the fake, if it's there.

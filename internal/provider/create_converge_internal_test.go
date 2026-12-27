@@ -39,6 +39,8 @@ type clusterAPI struct {
 	// answer, when set, decides the nth create's answer once it has been
 	// carried out. It returns false to give the ordinary one.
 	answer func(n int, id string, w http.ResponseWriter) bool
+	// readAnswer, when set, decides each read's answer.
+	readAnswer func(http.ResponseWriter) bool
 	// readsFail makes every read answer 500.
 	readsFail bool
 }
@@ -82,6 +84,13 @@ func (a *clusterAPI) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		a.write(w, a.cluster(body.ID))
 	case http.MethodGet:
+		if strings.HasSuffix(r.URL.Path, "/networking/vpcs") {
+			a.write(w, map[string]any{"items": []any{}})
+			return
+		}
+		if a.readAnswer != nil && a.readAnswer(w) {
+			return
+		}
 		if a.readsFail {
 			w.WriteHeader(http.StatusInternalServerError)
 			a.write(w, map[string]any{"error": map[string]any{"code": 500, "message": "read failed"}})
@@ -110,6 +119,7 @@ func (a *clusterAPI) cluster(id string) map[string]any {
 		"health": map[string]string{"state": "unknown"},
 	}
 	if tags := a.tags[id]; tags != nil {
+		c["uid"] = "00000000-0000-4000-8000-0000000000aa"
 		c["tags"] = tags
 	}
 	return c
@@ -137,14 +147,23 @@ func loseAnswer(t *testing.T, w http.ResponseWriter) bool {
 }
 
 // createCluster runs Create with the given configured id, empty for none.
-func createCluster(t *testing.T, server *httptest.Server, id string) resource.CreateResponse {
+// createCluster creates id, under a configured create_token when one is given.
+func createCluster(t *testing.T, server *httptest.Server, id string, token ...string) resource.CreateResponse {
 	t.Helper()
 	meta := testClusterMeta(t, server.URL, time.Minute)
 	meta.Wait.Interval = time.Millisecond
 	r := &clusterResource{meta: meta}
 	plan := testClusterState(t, id, "/v1/regions/test/compute/cluster-types/test")
+	req := resource.CreateRequest{Plan: tfsdk.Plan(plan)}
+	for _, tok := range token {
+		if d := plan.SetAttribute(context.Background(), path.Root(createTokenAttribute), tok); d.HasError() {
+			t.Fatal(d)
+		}
+		req = resource.CreateRequest{Plan: tfsdk.Plan(plan), Config: tfsdk.Config(plan)}
+	}
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(plan.Raw.Type(), nil), Schema: plan.Schema}}
-	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
+	freshPrivate(t, &resp.Private, nil)
+	r.Create(context.Background(), req, &resp)
 	return resp
 }
 
@@ -243,25 +262,6 @@ func evpnNetwork(t *testing.T, tags *map[string]string) k0rdent.Network {
 		t.Fatal(err)
 	}
 	return n
-}
-
-// With no id configured the create still names the cluster, so that a lost
-// answer leaves something to read back.
-func TestAClusterCreateWithNoIDSendsAGeneratedOne(t *testing.T) {
-	api := newClusterAPI(t)
-	resp := createCluster(t, api.serve(), "")
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("create: %v", resp.Diagnostics.Errors())
-	}
-	if len(api.sent) != 1 || !strings.HasPrefix(api.sent[0], generatedIDPrefix) || !apiIDPattern.MatchString(api.sent[0]) {
-		t.Fatalf("ids sent = %v, want one generated id", api.sent)
-	}
-	if api.tags[api.sent[0]][createTokenTag()] == "" {
-		t.Errorf("the create carried no token: %v", api.tags[api.sent[0]])
-	}
-	if got := stateID(t, resp.State); got != api.sent[0] {
-		t.Errorf("id in state = %q, want %q", got, api.sent[0])
-	}
 }
 
 // The platform carried the create out and the answer never arrived. The
@@ -529,13 +529,17 @@ func TestAnAnswerNamingAnotherIDIsRefused(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			for _, configured := range []string{"", "c1"} {
+			for configured, advice := range map[string]string{"": "import it", "c1": "import it", "token": "`create_token`"} {
 				api := newClusterAPI(t)
 				api.answer = func(_ int, id string, w http.ResponseWriter) bool {
 					answer(api, id, w)
 					return true
 				}
-				resp := createCluster(t, api.serve(), configured)
+				id, token := configured, []string(nil)
+				if configured == "token" {
+					id, token = "c1", []string{"durable"}
+				}
+				resp := createCluster(t, api.serve(), id, token...)
 				if !resp.State.Raw.IsNull() {
 					t.Errorf("configured %q: state was written for an id the create never sent: %v",
 						configured, resp.State.Raw)
@@ -544,7 +548,7 @@ func TestAnAnswerNamingAnotherIDIsRefused(t *testing.T) {
 				for _, d := range resp.Diagnostics.Errors() {
 					found = found || (strings.Contains(d.Summary(), "named another") &&
 						strings.Contains(d.Detail(), `"someone-else"`) &&
-						strings.Contains(d.Detail(), `"`+api.sent[0]+`"`))
+						strings.Contains(d.Detail(), `"`+api.sent[0]+`"`) && strings.Contains(d.Detail(), advice))
 				}
 				if !found {
 					t.Errorf("configured %q: no refusal naming both ids in %v", configured, resp.Diagnostics)

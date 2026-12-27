@@ -6,14 +6,14 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	listschema "github.com/hashicorp/terraform-plugin-framework/list/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// listSpecs is one spec per managed resource, in the order Resources registers
-// them. Every managed resource has one: each platform type it manages has a
-// list operation the contract marks public. TestEveryResourceHasAListResource
-// holds the two lists together.
+// One spec per managed resource, in the order Resources registers them. Every
+// managed resource has one, and TestEveryResourceHasAListResource holds the two
+// lists together.
 func listSpecs() []listSpec {
 	return []listSpec{
 		clusterListSpec(),
@@ -36,8 +36,23 @@ func clusterListSpec() listSpec {
 	return listSpec{
 		suffix:      clusterResourceSuffix,
 		newResource: newClusterResource,
-		description: "Every cluster in a project. " + goingAwayNote,
-		attributes:  scopedAttributes(nil),
+		description: "Every cluster in a project, optionally narrowed to an exact id and create token. " + goingAwayNote,
+		attributes: scopedAttributes(map[string]listschema.Attribute{
+			"id": listschema.StringAttribute{
+				Optional:            true,
+				Validators:          []validator.String{urlSafeIdentifier{}},
+				MarkdownDescription: "Only return the cluster with this exact id. Omit to list every cluster in scope.",
+			},
+			"create_token": listschema.StringAttribute{
+				Optional:   true,
+				Validators: []validator.String{createTokenNonBlankValidator()},
+				MarkdownDescription: "Only return clusters whose `terraform-provider-k0rdent/create-token` tag " +
+					"exactly matches this value. Empty and whitespace-only values are refused. An empty result can " +
+					"mean the object is absent or the provenance " +
+					"doesn't match. Run the same query with only `id` to tell those cases apart. Don't match by " +
+					"tag alone: pair this with `id` so the result is the interrupted create this configuration owns.",
+			},
+		}),
 		find: func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
 			target, ok := listScope(meta, config, diags)
 			if !ok {
@@ -47,9 +62,13 @@ func clusterListSpec() listSpec {
 			if !ok {
 				return nil
 			}
+			wantedID, scoped := known(config.str("id", diags))
+			token, provenance := known(config.str("create_token", diags))
 			var out []listedObject
 			for _, c := range rows {
-				if c.Id == "" || goingAway(stateString(c.State)) {
+				candidateToken := createTokenOf(presentMap(c.Tags))
+				if c.Id == "" || goingAway(stateString(c.State)) || (scoped && c.Id != wantedID) ||
+					(provenance && (token == "" || candidateToken == "" || candidateToken != token)) {
 					continue
 				}
 				out = append(out, listedObject{scopedIdentity(target, "id", c.Id), displayName(c.DisplayName, c.Id)})
@@ -108,8 +127,8 @@ func networkListSpec() listSpec {
 			for _, n := range rows {
 				view, err := networkViewOf(n)
 				if err != nil {
-					// A kind this build can't read can't be imported either,
-					// so it's named and left out rather than failing the rest.
+					// A kind this build can't read can't be imported either, so it's
+					// named and left out.
 					diags.AddWarning("A network in this project was left out", redactDiagnosticText(err.Error()))
 					continue
 				}
@@ -152,8 +171,8 @@ func subnetListSpec() listSpec {
 				}
 				networks = networks[:0]
 				for _, n := range rows {
-					// A network of a kind this build can't read is skipped.
-					// Naming it in `network` still lists what's under it.
+					// A kind this build can't read is skipped; naming it in `network`
+					// still lists what's under it.
 					if view, err := networkViewOf(n); err == nil && view.id != "" && !goingAway(view.state) {
 						networks = append(networks, view.id)
 					}
@@ -210,12 +229,10 @@ func securityGroupListSpec() listSpec {
 	}
 }
 
-// underEach runs one list under each parent. walked says the parents came
-// from a list of their own rather than from the configuration: then one gone
-// since that list, which the call reports as its parent missing, is named in a
-// warning and skipped, since a walk shouldn't fail on what it was racing. Any
-// other failure, and any failure under a parent the configuration named, ends
-// it.
+// underEach runs one list under each parent. walked says the parents came from a
+// list of their own, so one gone since then is warned about and skipped rather than
+// failing the walk, which shouldn't fail on what it was racing. Any other failure,
+// and any failure under a parent the configuration named, ends it.
 func underEach(parents []string, noun string, walked bool, diags *diag.Diagnostics, each func(parent string, d *diag.Diagnostics) bool) bool {
 	for _, parent := range parents {
 		var d diag.Diagnostics
@@ -235,8 +252,7 @@ func underEach(parents []string, noun string, walked bool, diags *diag.Diagnosti
 	return true
 }
 
-// parentGone is whether every error says the parent a list's path named
-// wasn't there.
+// Whether every error says the parent a list's path named wasn't there.
 func parentGone(d diag.Diagnostics) bool {
 	errs := d.Errors()
 	if len(errs) == 0 {
@@ -252,7 +268,7 @@ func parentGone(d diag.Diagnostics) bool {
 	return true
 }
 
-// vpcsIn is every VPC in a project not being deleted.
+// Every VPC in a project not being deleted.
 func vpcsIn(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.VPC, bool) {
 	rows, ok := listVPCs(ctx, meta, target, k0rdent.ListVPCsParams{}, diags)
 	if !ok {
@@ -267,9 +283,8 @@ func vpcsIn(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.D
 	return out, true
 }
 
-// vpcPeeringListSpec builds its peering with no default_tags: they only reach
-// the tags plan modifier, and a list result is an import and a read, which
-// never plan.
+// No default_tags: they only reach the tags plan modifier, and a list result is an
+// import and a read, which never plan.
 func vpcPeeringListSpec() listSpec {
 	return listSpec{
 		suffix:      vpcPeeringResourceSuffix,
@@ -372,8 +387,7 @@ func fileStoreListSpec() listSpec {
 	}
 }
 
-// listOrganizationAttribute is the organization filter, required where the
-// operation needs one in its path.
+// Required where the operation needs an organization in its path.
 func listOrganizationAttribute(required bool, what string) listschema.StringAttribute {
 	return listschema.StringAttribute{
 		Required:            required,

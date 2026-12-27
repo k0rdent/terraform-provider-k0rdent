@@ -143,9 +143,10 @@ func TestInstanceGroupScaleStopsOnAnUnknownState(t *testing.T) {
 // the platform's refusal, not only a timeout.
 func TestInstanceGroupScaleTimeoutReportsTheRefusal(t *testing.T) {
 	server, _ := groupServer(t, "active", 1<<30, http.StatusConflict, settlingBody)
-	// A long poll interval puts the deadline between requests, not inside one.
-	meta := testClusterMeta(t, server.URL, 60*time.Millisecond)
-	meta.Wait.Interval = 40 * time.Millisecond
+	// One request, then a wait far longer than the timeout, so the deadline
+	// lands in the wait and never inside a request.
+	meta := testClusterMeta(t, server.URL, 500*time.Millisecond)
+	meta.Wait.Interval = time.Hour
 	r := &instanceGroupResource{meta: meta}
 	var body k0rdent.InstanceGroupScaleRequest
 	text := diagText(r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", body))

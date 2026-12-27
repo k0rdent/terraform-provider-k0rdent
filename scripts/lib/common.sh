@@ -145,10 +145,10 @@ EOF
 }
 
 # start_loopback_server <binary> <flag> <secrets file> <url file> <log file>
-# starts fakeapi or statebackend from internal/tools and waits for it to print
-# its URL. It sets SERVER_PID and SERVER_URL, and fails if the server didn't
-# come up. The server refuses a secrets file that already exists, so it's
-# removed first; the caller names a path in its own private run directory.
+# starts a loopback server and waits for it to print its URL. It sets
+# SERVER_PID and SERVER_URL, and fails if the server didn't come up.
+# The server refuses an existing secrets file. The caller names a path in its
+# own private run directory, and the helper removes any old file before launch.
 start_loopback_server() {
   local bin="$1" flag="$2" secrets="$3" url_file="$4" log_file="$5" _
   rm -f "$secrets"

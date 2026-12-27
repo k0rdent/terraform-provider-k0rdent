@@ -17,30 +17,20 @@ import (
 
 // The replacement guard as one seam.
 //
-// A tenant-state resource is registered wrapped: guardReplacements(&r{},
-// what). The wrapped resource never sees `allow_replace`. Its schema, its
-// model and every value it's handed leave the attribute out, and the wrapper
-// owns everything about it:
+// A tenant-state resource is registered wrapped: guardReplacements(&r{}, what).
+// The wrapped resource never sees `allow_replace`, so it can't hold the opt-in
+// without the refusal, carry it into state wrongly, or send it to the platform.
+// The wrapper owns the attribute and its documentation
+// (declareReplacementGuard), the plan-time refusal after the resource's own
+// ModifyPlan (guardReplacement), the opt-in's value in state, and an update that
+// changes nothing but the opt-in, which it answers without calling the resource.
 //
-//   - the attribute itself and the documentation that says what replaces the
-//     resource and how to permit it (declareReplacementGuard);
-//   - the plan-time refusal, run after the resource's own ModifyPlan, against
-//     the plan as Terraform will act on it (guardReplacement);
-//   - the opt-in's value in state: the plan's after a create or an update, the
-//     prior state's after a read, and null after an import, which is what each
-//     resource carried by hand before;
-//   - an update that changes nothing but the opt-in and leaves nothing
-//     unknown, answered here without calling the resource, so it makes no
-//     request.
-//
-// So a resource can't hold the opt-in without the refusal, carry it into state
-// wrongly, or send it to the platform, because it can't see it. A resource
-// that should be guarded and isn't registered this way fails
+// A resource that should be guarded and isn't registered this way fails
 // TestEveryReplaceableResourceIsGuardedOrSaysWhy.
 
-// guardable is what a guarded resource implements. Every tenant-state
-// resource does, and asking for it here means the wrapper never has to stand
-// in for an import or an identity the resource doesn't have.
+// guardable is what a guarded resource implements. Every tenant-state resource
+// does, and asking for it here means the wrapper never has to stand in for an
+// import or an identity the resource doesn't have.
 type guardable interface {
 	resource.ResourceWithConfigure
 	resource.ResourceWithImportState
@@ -48,8 +38,6 @@ type guardable interface {
 	resource.ResourceWithUpgradeState
 }
 
-// guardReplacements registers a tenant-state resource behind the replacement
-// guard.
 func guardReplacements(inner guardable, what tenantState) resource.Resource {
 	g := &guardedResource{inner: inner, what: what}
 	if mover, ok := inner.(resource.ResourceWithMoveState); ok {
@@ -58,7 +46,6 @@ func guardReplacements(inner guardable, what tenantState) resource.Resource {
 	return g
 }
 
-// guardedResource is a tenant-state resource behind the replacement guard.
 type guardedResource struct {
 	inner guardable
 	what  tenantState
@@ -80,29 +67,28 @@ var (
 	_ resource.ResourceWithMoveState      = guardedMovableResource{}
 )
 
-// guardedMovableResource is a guarded resource that accepts a `moved` block.
-// It's a type of its own because the framework tells a resource that takes
-// moves from one that doesn't by the method alone.
+// guardedMovableResource is a guarded resource that accepts a `moved` block. It's
+// a type of its own because the framework tells a resource that takes moves from
+// one that doesn't by the method alone.
 type guardedMovableResource struct {
 	*guardedResource
 	mover resource.ResourceWithMoveState
 }
 
-// MoveState is the resource's own, handed the guarded schema the way
-// UpgradeState is. A moved state never had the opt-in, so it reads null.
+// MoveState is the resource's own, handed the guarded schema the way UpgradeState
+// is. A moved state never had the opt-in, so it reads null.
 func (g guardedMovableResource) MoveState(ctx context.Context) []resource.StateMover {
 	return g.mover.MoveState(ctx)
 }
 
-// guardedTenantState reports what a guarded resource holds. It's how a test
-// tells a guarded resource from one that isn't.
+// guardedTenantState reports what a guarded resource holds. It's how a test tells
+// a guarded resource from one that isn't.
 func (g *guardedResource) guardedTenantState() tenantState { return g.what }
 
 func (g *guardedResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	g.inner.Metadata(ctx, req, resp)
 }
 
-// Schema is the resource's, with the opt-in and the documentation added.
 func (g *guardedResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	g.inner.Schema(ctx, req, resp)
 	if resp.Diagnostics.HasError() {
@@ -123,11 +109,10 @@ func (g *guardedResource) IdentitySchema(ctx context.Context, req resource.Ident
 	g.inner.IdentitySchema(ctx, req, resp)
 }
 
-// UpgradeState is the resource's own, handed the guarded schema. Every
-// upgrader rewrites the stored JSON and decodes it into that schema
-// (state_history.go), so a stored opt-in survives. One that read the state
-// into the resource's model instead would meet an attribute the model
-// doesn't have, and fail.
+// UpgradeState is the resource's own, handed the guarded schema. Every upgrader
+// rewrites the stored JSON and decodes it into that schema (state_history.go), so
+// a stored opt-in survives. One that read the state into the resource's model
+// would meet an attribute the model doesn't have, and fail.
 func (g *guardedResource) UpgradeState(ctx context.Context) map[int64]resource.StateUpgrader {
 	return g.inner.UpgradeState(ctx)
 }
@@ -145,10 +130,13 @@ func (g *guardedResource) ValidateConfig(ctx context.Context, req resource.Valid
 	v.ValidateConfig(ctx, in, resp)
 }
 
-// ModifyPlan runs the resource's own ModifyPlan, then the guard. The guard
-// goes last so that it judges the plan Terraform will act on, with region and
-// project already resolved and every value the resource set in place.
+// ModifyPlan runs the resource's own ModifyPlan, then the guard. The guard goes
+// last so that it judges the plan Terraform will act on, with region and project
+// already resolved and every value the resource set in place.
 func (g *guardedResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if g.what == clusterTenantState {
+		ctx = withClusterPlanRead(ctx)
+	}
 	if m, ok := g.inner.(resource.ResourceWithModifyPlan); ok {
 		in := resource.ModifyPlanRequest{
 			Config:             g.hideConfig(ctx, req.Config, &resp.Diagnostics),
@@ -180,26 +168,24 @@ func (g *guardedResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	guardReplacement(ctx, g.what, req, resp)
 	if c, ok := g.inner.(createGuard); ok && req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() &&
 		!resp.Diagnostics.HasError() && !replacementAllowed(ctx, req.Config) {
-		c.refuseExisting(ctx, resp.Plan, &resp.Diagnostics)
+		// The plan the inner resource sees, so it reads into the inner model.
+		c.refuseExisting(ctx, g.hidePlan(ctx, resp.Plan, &resp.Diagnostics), req.Config, &resp.Diagnostics)
 	}
 }
 
 // createGuard is a kind whose plan to create reads the configured id first.
 //
-// Terraform plans the replacement of a tainted object as a create, with no
-// prior state, and `terraform destroy` runs that same plan first to refresh
-// state, so a plan can't tell a replacement, a destroy's refresh or a new
-// object apart. A refusal here blocks the destroy of a tainted object, so
-// one a Terraform apply made passes, in every state, with a warning that says
-// what applying the plan does to it and the untaint that keeps it instead. A
-// cluster shows that by this provider's create token. An instance group has
-// no tags, so it passes on its state alone. A cluster without the token was
-// made some other way and is refused: the whole plan fails, so nothing is
-// destroyed. One that's deleting passes. `allow_replace` opts out, which is
-// how a deliberate replacement of a cluster made elsewhere gets through. See
-// resume.go.
+// Terraform plans the replacement of a tainted object as a create, with no prior
+// state, and `terraform destroy` runs that same plan first to refresh state, so a
+// plan can't tell a replacement, a destroy's refresh or a new object apart. A
+// refusal here would block the destroy of a tainted object, so one a Terraform
+// apply made passes with a warning that says what applying the plan does and the
+// untaint that keeps it instead. A cluster shows that by this provider's create
+// token, an instance group by its state alone since it has no tags, and a cluster
+// without the token was made some other way and is refused. `allow_replace` opts
+// out. See resume.go.
 type createGuard interface {
-	refuseExisting(ctx context.Context, plan tfsdk.Plan, diags *diag.Diagnostics)
+	refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics)
 }
 
 func (g *guardedResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -227,8 +213,7 @@ func (g *guardedResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 }
 
-// Read keeps the opt-in the prior state had: it's configuration, and the
-// platform knows nothing of it.
+// Read keeps the opt-in the prior state had: it's configuration.
 func (g *guardedResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	in := resource.ReadRequest{
 		State:              g.hideState(ctx, req.State, &resp.Diagnostics),
@@ -256,9 +241,9 @@ func (g *guardedResource) Read(ctx context.Context, req resource.ReadRequest, re
 	g.carry(ctx, out.State, &resp.State, &resp.Diagnostics)
 }
 
-// Update answers a change to the opt-in alone itself: prior state with the
-// planned opt-in, and no request. Anything else goes to the resource, which
-// sees the change without the opt-in in it.
+// Update answers a change to the opt-in alone itself, with prior state and no
+// request. Anything else goes to the resource, which sees the change without the
+// opt-in in it.
 func (g *guardedResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	optIn := g.optIn(ctx, req.Plan, &resp.Diagnostics)
 	in := resource.UpdateRequest{
@@ -273,10 +258,9 @@ func (g *guardedResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	if in.Plan.Raw.Equal(in.State.Raw) {
-		// Every other value is planned as it stands, with none left unknown
-		// for the resource to fill, so there's nothing for the platform to
-		// change and nothing to read back. The framework starts the response
-		// from prior state. The identity is synced the way the resource's
+		// Every other value is planned as it stands, with none left unknown for the
+		// resource to fill, so there's nothing to send. The framework starts the
+		// response from prior state. The identity is synced the way the resource's
 		// own Update would, for a row written before there was one.
 		defer syncIdentity(ctx, g.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(allowReplaceAttribute), optIn)...)
@@ -310,8 +294,8 @@ func (g *guardedResource) Update(ctx context.Context, req resource.UpdateRequest
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(allowReplaceAttribute), optIn)...)
 }
 
-// Delete hands the destroy to the resource. Whatever state it leaves on a
-// failed delete keeps the opt-in it had.
+// Delete hands the destroy to the resource. Whatever state it leaves on a failed
+// delete keeps the opt-in it had.
 func (g *guardedResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	in := resource.DeleteRequest{
 		State:        g.hideState(ctx, req.State, &resp.Diagnostics),
@@ -337,7 +321,7 @@ func (g *guardedResource) Delete(ctx context.Context, req resource.DeleteRequest
 	g.carry(ctx, out.State, &resp.State, &resp.Diagnostics)
 }
 
-// ImportState leaves the opt-in null: an imported resource is guarded until
+// ImportState leaves the opt-in null, so an imported resource is guarded until
 // the configuration says otherwise.
 func (g *guardedResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	out := resource.ImportStateResponse{
@@ -359,8 +343,8 @@ func (g *guardedResource) ImportState(ctx context.Context, req resource.ImportSt
 
 // carry copies every attribute and block the resource wrote into the guarded
 // value, one at a time. The opt-in is left as it was, and a value is never
-// replaced whole, so carrying can't drop a resource from state: only Read
-// and Delete do that, above, the way the destroy rule asks.
+// replaced whole, so carrying can't drop a resource from state: only Read and
+// Delete do that, the way the destroy rule asks.
 func (g *guardedResource) carry(ctx context.Context, from attributeGetter, to attributeSetter, diags *diag.Diagnostics) {
 	s := g.shapes(ctx).inner
 	names := make([]string, 0, len(s.Attributes)+len(s.Blocks))
@@ -389,7 +373,6 @@ type attributeSetter interface {
 	SetAttribute(ctx context.Context, p path.Path, val interface{}) diag.Diagnostics
 }
 
-// optIn reads the planned opt-in.
 func (g *guardedResource) optIn(ctx context.Context, plan tfsdk.Plan, diags *diag.Diagnostics) types.Bool {
 	var allow types.Bool
 	if plan.Raw.IsNull() {
@@ -441,8 +424,8 @@ func (g *guardedResource) shapes(ctx context.Context) optInShape {
 	return g.shape
 }
 
-// hide is a value in the guarded shape as the resource sees it: the opt-in
-// left out, typed by the resource's own schema.
+// hide is a value in the guarded shape as the resource sees it, typed by the
+// resource's own schema.
 func (g *guardedResource) hide(ctx context.Context, v tftypes.Value, diags *diag.Diagnostics) (tftypes.Value, schema.Schema) {
 	s := g.shapes(ctx)
 	switch {
@@ -460,9 +443,9 @@ func (g *guardedResource) hide(ctx context.Context, v tftypes.Value, diags *diag
 	return newObject(s.without, attrs, diags), s.inner
 }
 
-// attributesOf is an object's attributes in a map of the caller's own. As
-// hands back the map the value holds, so changing that one would change the
-// request the framework passed in, and the guard reads the opt-in from it.
+// attributesOf is an object's attributes in a map of the caller's own. As hands
+// back the map the value holds, so changing that one would change the request the
+// framework passed in, and the guard reads the opt-in from it.
 func attributesOf(v tftypes.Value) (map[string]tftypes.Value, error) {
 	var held map[string]tftypes.Value
 	if err := v.As(&held); err != nil {
@@ -475,8 +458,8 @@ func attributesOf(v tftypes.Value) (map[string]tftypes.Value, error) {
 	return out, nil
 }
 
-// newObject is tftypes.NewValue without the panic: a value that doesn't fit
-// the type is an error, reported, rather than a crashed provider.
+// newObject is tftypes.NewValue without the panic, reporting a value that doesn't
+// fit the type rather than crashing the provider.
 func newObject(t tftypes.Object, attrs map[string]tftypes.Value, diags *diag.Diagnostics) tftypes.Value {
 	if err := tftypes.ValidateValue(t, attrs); err != nil {
 		addShapeError(diags, err)

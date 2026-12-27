@@ -22,7 +22,7 @@ import (
 // 422. These pin how the cluster resource plans, sends and reads it.
 
 func withCeiling(v map[string]tftypes.Value, gib int) map[string]tftypes.Value {
-	v["storage_ceiling_gib"] = tftypes.NewValue(tftypes.Number, gib)
+	v[nameStorageCeilingGiB] = tftypes.NewValue(tftypes.Number, gib)
 	return v
 }
 
@@ -51,7 +51,7 @@ func TestARaisedStorageCeilingIsSentAndReadBack(t *testing.T) {
 		t.Errorf("calls = %q, want one raise to 250", got)
 	}
 	var got types.Int64
-	resp.State.GetAttribute(context.Background(), path.Root("storage_ceiling_gib"), &got)
+	resp.State.GetAttribute(context.Background(), path.Root(nameStorageCeilingGiB), &got)
 	if got.ValueInt64() != 250 {
 		t.Errorf("storage_ceiling_gib = %s", got)
 	}
@@ -96,7 +96,7 @@ func planCeiling(t *testing.T, state, config types.Int64) planmodifier.Int64Resp
 	t.Helper()
 	var s resource.SchemaResponse
 	(&clusterResource{}).Schema(context.Background(), resource.SchemaRequest{}, &s)
-	attr, ok := s.Schema.Attributes["storage_ceiling_gib"].(schema.Int64Attribute)
+	attr, ok := s.Schema.Attributes[nameStorageCeilingGiB].(schema.Int64Attribute)
 	if !ok {
 		t.Fatal("storage_ceiling_gib is not an Int64Attribute")
 	}
@@ -109,7 +109,7 @@ func planCeiling(t *testing.T, state, config types.Int64) planmodifier.Int64Resp
 	resp := planmodifier.Int64Response{PlanValue: plan}
 	for _, m := range attr.PlanModifiers {
 		m.PlanModifyInt64(context.Background(), planmodifier.Int64Request{
-			Path: path.Root("storage_ceiling_gib"), StateValue: state, ConfigValue: config, PlanValue: resp.PlanValue,
+			Path: path.Root(nameStorageCeilingGiB), StateValue: state, ConfigValue: config, PlanValue: resp.PlanValue,
 			State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
 		}, &resp)
 	}

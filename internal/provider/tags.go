@@ -61,9 +61,6 @@ import (
 // defaultTagsAttribute is the provider attribute's name.
 const defaultTagsAttribute = "default_tags"
 
-// tagsAllAttribute is every tagged resource's computed merge.
-const tagsAllAttribute = "tags_all"
-
 // defaultTags is the provider's default_tags as one plan, apply or read sees
 // the provider block. The zero value is known and empty.
 type defaultTags struct {

@@ -139,16 +139,19 @@ func TestAccClusterUpgradeThatBringsAPoolMovesTheNodeTotal(t *testing.T) {
 func TestAccClusterUpgradeStopsAtAFailedStep(t *testing.T) {
 	t.Parallel()
 	const name = "acc-upgrade-fails"
+	config := func(version int) string {
+		return strings.Replace(inferenceConfig(name, version, 2), "  }\n}\n", "  }\n  on_create_timeout = \"keep\"\n}\n", 1)
+	}
 	kept := func(version int) string {
-		return strings.Replace(inferenceConfig(name, version, 2), "  }\n}\n", "  }\n  on_failed = \"keep\"\n}\n", 1)
+		return strings.Replace(config(version), "  on_create_timeout", "  on_failed = \"keep\"\n  on_create_timeout", 1)
 	}
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
-			{Config: inferenceConfig(name, 2, 2)},
+			{Config: config(2)},
 			{
-				Config: inferenceConfig(name, 5, 2),
+				Config: config(5),
 				// The runtime event log's warning and error come before the
 				// advice, through the fake's listClusterRuntimeEvents.
 				// Terraform wraps the detail, so any space may be a newline.
@@ -161,7 +164,7 @@ func TestAccClusterUpgradeStopsAtAFailedStep(t *testing.T) {
 				}, ".*"), " ", `\s+`)),
 			},
 			{
-				Config:             inferenceConfig(name, 4, 2),
+				Config:             config(4),
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PostApplyPostRefresh: []plancheck.PlanCheck{
@@ -190,7 +193,7 @@ data %q "read" {
 				),
 			},
 			{
-				Config:      inferenceConfig(name, 5, 2),
+				Config:      config(5),
 				ExpectError: regexp.MustCompile(`(?s)does\s+not\s+retry\s+an\s+upgrade\s+from\s+` + "`failed`" + `.*sent\s+nothing`),
 			},
 		},

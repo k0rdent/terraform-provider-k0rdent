@@ -43,8 +43,7 @@ func scaleServerIn(t *testing.T, state, conflict string, conflicts int32) (*http
 func TestScaleRetriesTheConflictWithNoReason(t *testing.T) {
 	server, posts := scaleServer(t, `{"error":{"code":409,"message":"settling"}}`, 2)
 	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	diags := r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "c1",
-		k0rdent.ClusterScaleRequest{})
+	diags := r.scaleOnce(context.Background(), heldTestCluster(r, ""), k0rdent.ClusterScaleRequest{})
 	if diags.HasError() || posts.Load() != 3 {
 		t.Errorf("posts=%d diags=%v", posts.Load(), diags.Errors())
 	}
@@ -54,8 +53,7 @@ func TestScaleRetriesTheConflictWithNoReason(t *testing.T) {
 func TestScaleReportsAQuotaRefusalAtOnce(t *testing.T) {
 	server, posts := scaleServer(t, `{"error":{"code":409,"message":"over quota","reason":"QUOTA_EXCEEDED"}}`, 100)
 	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	diags := r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "c1",
-		k0rdent.ClusterScaleRequest{})
+	diags := r.scaleOnce(context.Background(), heldTestCluster(r, ""), k0rdent.ClusterScaleRequest{})
 	if !diags.HasError() || posts.Load() != 1 {
 		t.Errorf("posts=%d diags=%v", posts.Load(), diags.Errors())
 	}
@@ -66,8 +64,7 @@ func TestScaleReportsAQuotaRefusalAtOnce(t *testing.T) {
 func TestScaleReportsAConflictOnAFailedClusterAtOnce(t *testing.T) {
 	server, posts := scaleServerIn(t, "failed", `{"error":{"code":409,"message":"not scalable"}}`, 100)
 	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	diags := r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "c1",
-		k0rdent.ClusterScaleRequest{})
+	diags := r.scaleOnce(context.Background(), heldTestCluster(r, ""), k0rdent.ClusterScaleRequest{})
 	if !diags.HasError() || posts.Load() != 1 {
 		t.Errorf("posts=%d diags=%v", posts.Load(), diags.Errors())
 	}
@@ -86,8 +83,7 @@ func TestScaleInterruptedWhileRefusedSaysSo(t *testing.T) {
 		}
 		cancel()
 	}()
-	text := diagText(r.scaleOnce(ctx, clusterTarget{region: "test", project: "test"}, "c1",
-		k0rdent.ClusterScaleRequest{}))
+	text := diagText(r.scaleOnce(ctx, heldTestCluster(r, ""), k0rdent.ClusterScaleRequest{}))
 	if !strings.Contains(text, "interrupted") {
 		t.Errorf("an interrupted scale reads as a refusal:\n%s", text)
 	}
