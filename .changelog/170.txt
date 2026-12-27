@@ -21,7 +21,3 @@ data-source/k0rdent_webhook_subscriptions: Add `disabled_at` to each subscriptio
 ```release-note:note
 resource/k0rdent_file_store: The `consumers` description says what API v1.3.1 grants an `instanceGroup` entry: the addresses its members already have, with members being provisioned, wiped or `degraded` not checked and one being released left out
 ```
-
-```release-note:note
-provider: Built against API contract v1.3.1-rc.2
-```

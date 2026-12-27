@@ -16,9 +16,12 @@
 # Each expiry must be no later than the pin's normal seven-day eligibility.
 # Add the entry in the commit that pins the version. Delete each target at
 # expiry. If a required target expires first, remove just that target and
-# leave the remaining approvals in the row. A row with an expired target fails
+# leave the remaining approvals in the row. If the primary expires first,
+# move each live required target to a row of its own with the same expiry,
+# advisory and reason. A row with an expired target fails
 # until every target in it is seven days old. Then the row stops causing a
 # failure and only warns "expired, safe to delete". It approves nothing, and
 # the pinning-commit checks still apply, so a pin made after expiry fails.
 # Git history records the original override after the normal age rule would
-# clear the pin.
+# clear the pin. If any row in the pinning commit's copy fails, that copy
+# approves nothing.

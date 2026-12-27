@@ -18,6 +18,9 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/mod/semver"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
@@ -89,11 +92,28 @@ func recheck(o options) error {
 	return holdToBudget(res, o.budget)
 }
 
+type benchmarkCLI struct {
+	execpath.TerraformCLI
+	argv0 string
+}
+
+func pinBenchmarkCLI(name string) (benchmarkCLI, error) {
+	selected, err := exec.LookPath(name)
+	if err != nil {
+		return benchmarkCLI{}, err
+	}
+	cli, err := execpath.PinTerraformCLI(selected)
+	if err != nil {
+		return benchmarkCLI{}, err
+	}
+	return benchmarkCLI{TerraformCLI: cli, argv0: selected}, nil
+}
+
 func run(o options) error {
 	if o.repeat <= 0 {
 		return errors.New("-repeat must be a positive whole number")
 	}
-	tf, err := exec.LookPath(o.terraform)
+	tf, err := pinBenchmarkCLI(o.terraform)
 	if err != nil {
 		return fmt.Errorf("find %s: %w", o.terraform, err)
 	}
@@ -114,17 +134,19 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
-	env, err := machine(tf)
+	env, err := machine(tf.TerraformCLI)
 	if err != nil {
 		return err
 	}
 	res := results{Machine: env, Latency: o.latency.String(), PollInterval: o.pollInterval, Repeat: o.repeat}
 
+	kinds := make(map[int]kindCount, len(o.sizes))
 	for _, size := range o.sizes {
 		e, err := generate(size, o.pollInterval)
 		if err != nil {
 			return err
 		}
+		kinds[size] = e.kinds
 		for _, p := range o.parallelism {
 			log.Printf("%d resources, -parallelism=%d", size, p)
 			ms, err := measure(o, tf, bins, work, e, p)
@@ -139,14 +161,7 @@ func run(o options) error {
 			}
 		}
 	}
-	res.Kinds = map[int]kindCount{}
-	for _, size := range o.sizes {
-		e, err := generate(size, o.pollInterval)
-		if err != nil {
-			return err
-		}
-		res.Kinds[size] = e.kinds
-	}
+	res.Kinds = kinds
 	if err := res.write(o.out); err != nil {
 		return err
 	}
@@ -176,34 +191,47 @@ func holdToBudget(res results, path string) error {
 	return nil
 }
 
+type benchFake struct{ path string }
+
 type binaries struct {
-	fake, provider, cliConfig string
+	fake                benchFake
+	provider, cliConfig string
 }
 
 func build(work string) (binaries, error) {
-	b := binaries{fake: filepath.Join(work, "bin", "fakeapi")}
+	fakePath := filepath.Join(work, "bin", "fakeapi")
+	var b binaries
 	dir := filepath.Join(work, "plugins")
 	b.provider = filepath.Join(dir, "terraform-provider-"+provider.ProviderTypeName)
-	for _, step := range [][]string{
-		{"go", "build", "-o", b.fake, "./internal/tools/fakeapi"},
-		{"go", "build", "-ldflags", "-X main.version=0.0.0-bench", "-o", b.provider, "."},
+	for _, step := range []execpath.GoBuild{
+		{Output: fakePath, Package: "./internal/tools/fakeapi"},
+		{Output: b.provider, Package: ".", MainVersion: "0.0.0-bench"},
 	} {
-		cmd, err := resolvedCommand(step[0], step[1:]...)
+		args, err := step.Args()
 		if err != nil {
+			return b, err
+		}
+		// #nosec G204 -- GoBuild.Args checks the two fixed build packages and the provider version and yields an absolute output path. Pin checks the selected Go path is an absolute regular file.
+		cmd := exec.Command("go", args...)
+		if err := execpath.Pin(cmd); err != nil {
 			return b, err
 		}
 		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 		if err := cmd.Run(); err != nil {
-			return b, fmt.Errorf("%s: %w", strings.Join(step, " "), err)
+			return b, fmt.Errorf("build %s: %w", step.Package, err)
 		}
 	}
+	if err := execpath.CheckBuilt(fakePath); err != nil {
+		return b, err
+	}
+	b.fake = benchFake{path: fakePath}
 	b.cliConfig = filepath.Join(work, "terraform.rc")
 	rc := fmt.Sprintf("provider_installation {\n  dev_overrides {\n    %q = %q\n  }\n  direct {}\n}\n",
 		provider.RegistryNamespace+"/"+provider.ProviderTypeName, dir)
 	return b, os.WriteFile(b.cliConfig, []byte(rc), 0o600)
 }
 
-func measure(o options, tf string, bins binaries, work string, e estate, p int) ([]measurement, error) {
+func measure(o options, tf benchmarkCLI, bins binaries, work string, e estate, p int) ([]measurement, error) {
 	dir := filepath.Join(work, fmt.Sprintf("n%d-p%d", e.size, p))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -225,18 +253,17 @@ func measure(o options, tf string, bins binaries, work string, e estate, p int) 
 		provider.EnvVar("CLIENT_ID")+"="+f.clientID,
 		provider.EnvVar("CLIENT_SECRET")+"="+f.clientSecret,
 	)
-	par := "-parallelism=" + strconv.Itoa(p)
 	steps := []struct {
 		phase   string
-		args    []string
 		times   int
 		wantOK0 bool
 	}{
-		{phaseApply, []string{phaseApply, "-auto-approve", flagNoInput, flagNoColor, par}, 1, false},
-		{"plan", []string{"plan", "-detailed-exitcode", flagNoInput, flagNoColor, "-lock=false", par}, o.repeat, true},
-		{phaseRefresh, []string{"plan", "-refresh-only", "-detailed-exitcode", flagNoInput, flagNoColor, "-lock=false", par}, o.repeat, true},
-		{phaseDestroy, []string{phaseDestroy, "-auto-approve", flagNoInput, flagNoColor, par}, 1, false},
+		{phaseApply, 1, false},
+		{"plan", o.repeat, true},
+		{phaseRefresh, o.repeat, true},
+		{phaseDestroy, 1, false},
 	}
+	workspace := benchmarkWorkspace{dir: dir, env: env}
 	var out []measurement
 	for _, s := range steps {
 		m := measurement{Size: e.size, Parallelism: p, Phase: s.phase}
@@ -248,7 +275,7 @@ func measure(o options, tf string, bins binaries, work string, e estate, p int) 
 			}
 			logPath := filepath.Join(dir, fmt.Sprintf("%s-%d.out", s.phase, i))
 			fakeCPU := cpuOf(f.cmd.Process.Pid)
-			r, err := timed(tf, s.args, dir, env, bins.provider, logPath)
+			r, err := workspace.timePhase(tf, s.phase, p, logPath, bins.provider)
 			if err != nil {
 				return out, fmt.Errorf("%s: %w\n%s", s.phase, err, tail(logPath, 40))
 			}
@@ -282,37 +309,45 @@ func measure(o options, tf string, bins binaries, work string, e estate, p int) 
 	return out, nil
 }
 
-func resolvedCommand(path string, args ...string) (*exec.Cmd, error) {
-	if path == "" || strings.ContainsRune(path, '\x00') {
-		return nil, errors.New("empty or invalid command path")
+func benchPhaseArgs(phase string, parallelism int) ([]string, error) {
+	if parallelism <= 0 {
+		return nil, fmt.Errorf("parallelism must be positive")
 	}
-	for _, arg := range args {
-		if strings.ContainsRune(arg, '\x00') {
-			return nil, errors.New("command argument contains a NUL byte")
-		}
+	parallel := "-parallelism=" + strconv.Itoa(parallelism)
+	switch phase {
+	case phaseApply, phaseDestroy:
+		return []string{phase, "-auto-approve", flagNoInput, flagNoColor, parallel}, nil
+	case "plan":
+		return []string{"plan", "-detailed-exitcode", flagNoInput, flagNoColor, "-lock=false", parallel}, nil
+	case phaseRefresh:
+		return []string{"plan", "-refresh-only", "-detailed-exitcode", flagNoInput, flagNoColor, "-lock=false", parallel}, nil
+	default:
+		return nil, fmt.Errorf("unknown benchmark phase %q", phase)
 	}
-	resolved, err := exec.LookPath(path)
-	if err != nil {
-		return nil, err
-	}
-	resolved, err = filepath.Abs(resolved)
-	if err != nil {
-		return nil, err
-	}
-	return &exec.Cmd{Path: resolved, Args: append([]string{path}, args...)}, nil
 }
 
-func timed(tf string, args []string, dir string, env []string, providerBin, logPath string) (commandRun, error) {
+type benchmarkWorkspace struct {
+	dir string
+	env []string
+}
+
+func (w benchmarkWorkspace) timePhase(tf benchmarkCLI, phase string, parallelism int, logPath string, providerBin string) (commandRun, error) {
+	args, err := benchPhaseArgs(phase, parallelism)
+	if err != nil {
+		return commandRun{}, err
+	}
+	if checkErr := tf.Check(); checkErr != nil {
+		return commandRun{}, checkErr
+	}
 	logf, err := os.Create(filepath.Clean(logPath))
 	if err != nil {
 		return commandRun{}, err
 	}
 	defer logf.Close()
-	cmd, err := resolvedCommand(tf, args...)
-	if err != nil {
-		return commandRun{}, err
-	}
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, logf, logf
+	// #nosec G204 -- TerraformCLI checks the selected file identity, size, modification time and mode. benchPhaseArgs selects the fixed phase flags and accepts only positive numeric parallelism.
+	cmd := exec.Command(tf.Path(), args...)
+	cmd.Args[0] = tf.argv0
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = w.dir, w.env, logf, logf
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -352,17 +387,18 @@ type fake struct {
 	clientID, clientSecret string
 }
 
-func startFake(bin, dir string, latency time.Duration) (*fake, error) {
+func startFake(bin benchFake, dir string, latency time.Duration) (*fake, error) {
 	f := &fake{log: filepath.Join(dir, "fake.log")}
 	secrets := filepath.Join(dir, "fake-secrets.env")
 	logf, err := os.Create(f.log)
 	if err != nil {
 		return nil, err
 	}
-	f.cmd, err = resolvedCommand(bin, "-secrets-file", secrets, "-latency", latency.String())
-	if err != nil {
-		return nil, err
+	if checkErr := execpath.CheckBuilt(bin.path); checkErr != nil {
+		return nil, checkErr
 	}
+	// #nosec G204 -- build produces the benchmark fake and CheckBuilt checks its path and mode. The secrets path and typed duration are values of fixed flags.
+	f.cmd = exec.Command(bin.path, "-secrets-file", secrets, "-latency", latency.String())
 	f.cmd.Stderr = logf
 	stdout, err := f.cmd.StdoutPipe()
 	if err != nil {
@@ -448,16 +484,23 @@ func scrubbed(env []string) []string {
 	})
 }
 
-func machine(tf string) (environment, error) {
-	v, err := exec.Command(tf, "version", "-json").Output() //nolint:gosec // the Terraform binary the caller named
+func machine(tf execpath.TerraformCLI) (environment, error) {
+	if err := tf.Check(); err != nil {
+		return environment{}, err
+	}
+	// #nosec G204 -- TerraformCLI checks the selected file identity, size, modification time and mode and the command uses the fixed JSON version query.
+	v, err := exec.Command(tf.Path(), "version", "-json").Output()
 	if err != nil {
-		return environment{}, fmt.Errorf("%s version: %w", tf, err)
+		return environment{}, fmt.Errorf("%s version: %w", tf.Path(), err)
 	}
 	var tv struct {
 		Version string `json:"terraform_version"`
 	}
 	if err = json.Unmarshal(v, &tv); err != nil {
-		return environment{}, fmt.Errorf("%s version -json: %w", tf, err)
+		return environment{}, fmt.Errorf("%s version -json: %w", tf.Path(), err)
+	}
+	if !semver.IsValid("v" + tv.Version) {
+		return environment{}, fmt.Errorf("invalid Terraform version %q", tv.Version)
 	}
 	env := environment{OS: runtime.GOOS, Arch: runtime.GOARCH, CPUs: runtime.NumCPU(), Go: runtime.Version(), Terraform: tv.Version}
 	if b, err := exec.Command("uname", "-mrs").Output(); err == nil {

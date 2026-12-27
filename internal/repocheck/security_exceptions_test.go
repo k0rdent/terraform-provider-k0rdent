@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -435,6 +436,30 @@ func exceptionVulnProblems(e securityException, current govulnReport, replaced s
 	return previous, nil
 }
 
+// exceptionVulnProblemsOnTargets requires one release target to prove both
+// sides of the exception. Another target's import-only report can't hide a
+// reachable call in platform-specific code.
+func exceptionVulnProblemsOnTargets(e securityException, current map[string]govulnReport, replaced string, versions []string,
+	scan func(version, target string) (govulnReport, error),
+) (previous string, problems []string) {
+	var allProblems []string
+	for _, target := range slices.Sorted(maps.Keys(current)) {
+		previous, problems := exceptionVulnProblems(e, current[target], replaced, versions, func(version string) (govulnReport, error) {
+			return scan(version, target)
+		})
+		if len(problems) == 0 {
+			return previous, nil
+		}
+		for _, problem := range problems {
+			allProblems = append(allProblems, target+": "+problem)
+		}
+	}
+	if len(allProblems) == 0 {
+		return "", []string{"no release targets were scanned for " + e.module + " " + e.version}
+	}
+	return "", allProblems
+}
+
 // youngModuleRefusal is why a Go module or toolchain version, pinned in file
 // before it was minReleaseAge old, can't stay, or "" when it can. The
 // provider's go.mod takes module exceptions, and every Go pin takes toolchain
@@ -471,7 +496,7 @@ func youngModuleRefusal(file string, line int, path, version string, released, p
 
 func readRepoFile(t *testing.T, name string) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(repoRoot(t), name)) //nolint:gosec // a file in this repository
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), name))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +524,7 @@ func TestSecurityExceptionRule(t *testing.T) {
 	t.Parallel()
 	report := func(name string) govulnReport {
 		t.Helper()
-		raw, err := os.ReadFile(filepath.Join("testdata", "govulncheck", name)) //nolint:gosec // test data
+		raw, err := os.ReadFile(filepath.Join("testdata", "govulncheck", name))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -630,6 +655,23 @@ func TestSecurityExceptionRule(t *testing.T) {
 			t.Fatal("a young version was admitted by a line that's gone")
 		}
 	})
+	t.Run("a reachable fix on Windows only", func(t *testing.T) {
+		es := entries(t, line)
+		current := map[string]govulnReport{"linux/amd64": called, "windows/amd64": called}
+		scan := func(version, target string) (govulnReport, error) {
+			if version != "v0.3.7" {
+				return govulnReport{}, fmt.Errorf("scanned at %s, not v0.3.7", version)
+			}
+			if target == "windows/amd64" {
+				return called, nil
+			}
+			return imported, nil
+		}
+		_, problems := exceptionVulnProblemsOnTargets(es[0], current, "v0.3.7", versions, scan)
+		if len(problems) > 0 {
+			t.Fatalf("the Linux import-only report hid the Windows call: %q", problems)
+		}
+	})
 }
 
 // A standard-library advisory is about stdlib, while the pin is the
@@ -637,7 +679,7 @@ func TestSecurityExceptionRule(t *testing.T) {
 // under the previous Go reports the advisory as called.
 func TestGoToolchainSecurityExceptionRule(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile(filepath.Join("testdata", "govulncheck", "stdlib.json")) //nolint:gosec // test data
+	raw, err := os.ReadFile(filepath.Join("testdata", "govulncheck", "stdlib.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -799,7 +841,7 @@ func TestGovulncheckScanCommands(t *testing.T) {
 	}
 	read := func(root, name string) string {
 		t.Helper()
-		raw, readErr := os.ReadFile(filepath.Join(root, name)) //nolint:gosec // the temporary tree this test made
+		raw, readErr := os.ReadFile(filepath.Join(root, name))
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
@@ -825,7 +867,7 @@ func TestGovulncheckScanCommands(t *testing.T) {
 		t.Fatalf("the temporary go.mod replacements are %v, want a same-path replacement with %v", parsed.Replace, at)
 	}
 
-	install, tidy, scan := govulncheckCommands(bin, dir, root, at)
+	install, tidy, scan := govulncheckCommands(bin, dir, root, at, vulnerabilityTarget{})
 	gobin := filepath.Join(dir, "bin")
 	if !slices.Equal(tidy.Args, []string{"go", "mod", "tidy"}) || tidy.Dir != root {
 		t.Errorf("tidy command is %q in %q, want go mod tidy in the temporary tree %q, so the earlier version's sums are in its go.sum", tidy.Args, tidy.Dir, root)
@@ -860,6 +902,17 @@ func TestGovulncheckScanCommands(t *testing.T) {
 		}
 	}
 
+	windows := vulnerabilityTarget{name: "windows/amd64", goos: "windows", goarch: "amd64", packages: "."}
+	_, _, scan = govulncheckCommands(bin, dir, root, at, windows)
+	if !slices.Equal(scan.Args, []string{scanner, "-format", "json", "."}) {
+		t.Errorf("Windows scan command is %q, want only the root release package", scan.Args)
+	}
+	for name, want := range map[string]string{"CGO_ENABLED": "0", "GOOS": "windows", "GOARCH": "amd64"} {
+		if got, ok := env(scan, name); !ok || got != want {
+			t.Errorf("Windows scan %s is %q, %t, want %q and present", name, got, ok, want)
+		}
+	}
+
 	toolchainDir := t.TempDir()
 	toolchainAt := module.Version{Path: toolchainModule, Version: "v0.0.1-go1.26.10.linux-amd64"}
 	toolchainRoot, err := govulncheckTree(toolchainDir, files, toolchainAt)
@@ -873,7 +926,7 @@ func TestGovulncheckScanCommands(t *testing.T) {
 	if toolchainMod.Go == nil || toolchainMod.Go.Version != "1.26.10" || toolchainMod.Toolchain != nil {
 		t.Fatalf("the temporary toolchain go.mod is %s, want Go 1.26.10 and no toolchain line", read(toolchainRoot, "go.mod"))
 	}
-	install, tidy, scan = govulncheckCommands(bin, toolchainDir, toolchainRoot, toolchainAt)
+	install, tidy, scan = govulncheckCommands(bin, toolchainDir, toolchainRoot, toolchainAt, vulnerabilityTarget{})
 	for name, cmd := range map[string]*exec.Cmd{"install": install, "tidy": tidy, "scan": scan} {
 		if got, ok := env(cmd, "GOTOOLCHAIN"); !ok || got != "go1.26.10" {
 			t.Errorf("%s GOTOOLCHAIN is %q, %t, want go1.26.10 and present", name, got, ok)
@@ -898,7 +951,7 @@ func TestSecurityExceptionsAreEarned(t *testing.T) {
 	files := trackedFileTexts(t, root)
 	problems = append(problems, exceptionEntryProblems(entries, files, holds)...)
 	now := time.Now()
-	committed := blameCommits(root, now)
+	committed := blameCommits(root, "", now)
 	if raw := files[overrideFile]; raw != "" {
 		pins, _ := dependencyPins(files)
 		released := proxyReleaseTime(getURL)
@@ -933,21 +986,43 @@ func TestSecurityExceptionsAreEarned(t *testing.T) {
 	}
 	if len(entries) > 0 {
 		problems = append(problems, exceptionAgeProblems(entries, proxyReleaseTime(getURL), now)...)
-		current, err := govulncheckScan(t, *securityExceptions, files, module.Version{})
+		targets, err := vulnerabilityTargets(files["Makefile"])
 		if err != nil {
 			t.Fatal(err)
 		}
+		scanAt := func(at module.Version, targetName string) (govulnReport, error) {
+			for _, target := range targets {
+				if target.name == targetName {
+					return govulncheckScan(t, *securityExceptions, files, at, target)
+				}
+			}
+			return govulnReport{}, fmt.Errorf("unknown vulnerability target %q", targetName)
+		}
+		current := map[string]govulnReport{}
+		for _, target := range targets {
+			report, scanErr := scanAt(module.Version{}, target.name)
+			if scanErr != nil {
+				t.Fatalf("govulncheck %s: %v", target.name, scanErr)
+			}
+			current[target.name] = report
+		}
 		for _, e := range entries {
-			report := current
+			reports := current
 			replaced := ""
 			var versions []string
 			if e.module == toolchainModule {
 				versions, err = moduleVersions(t.TempDir(), e.module)
-				if err != nil {
-					problems = append(problems, fmt.Sprintf("%s:%d: %v", exceptionFile, e.line, err))
-					continue
+				if err == nil {
+					reports = map[string]govulnReport{}
+					for _, target := range targets {
+						var report govulnReport
+						report, err = scanAt(module.Version{Path: e.module, Version: e.version}, target.name)
+						if err != nil {
+							break
+						}
+						reports[target.name] = report
+					}
 				}
-				report, err = govulncheckScan(t, *securityExceptions, files, module.Version{Path: e.module, Version: e.version})
 			} else {
 				replaced, err = replacedModuleVersion(e, files, committed, goModAt)
 			}
@@ -955,8 +1030,8 @@ func TestSecurityExceptionsAreEarned(t *testing.T) {
 				problems = append(problems, fmt.Sprintf("%s:%d: %v", exceptionFile, e.line, err))
 				continue
 			}
-			previous, p := exceptionVulnProblems(e, report, replaced, versions, func(v string) (govulnReport, error) {
-				return govulncheckScan(t, *securityExceptions, files, module.Version{Path: e.module, Version: v})
+			previous, p := exceptionVulnProblemsOnTargets(e, reports, replaced, versions, func(version, target string) (govulnReport, error) {
+				return scanAt(module.Version{Path: e.module, Version: version}, target)
 			})
 			if len(p) == 0 {
 				t.Logf("%s:%d: with %s at %s, govulncheck reports %s as called by this code, and %s fixes it", exceptionFile, e.line, e.module, previous, e.advisory, e.version)
@@ -1076,21 +1151,55 @@ func govulncheckTree(dir string, files map[string]string, at module.Version) (st
 	return root, nil
 }
 
+type vulnerabilityTarget struct {
+	name, goos, goarch, packages string
+}
+
+// vulnerabilityTargets reuses the release platform list and the vulnerability
+// gate's package selection. Linux scans every package. Other targets scan the
+// root release package and its imports.
+func vulnerabilityTargets(makefile string) ([]vulnerabilityTarget, error) {
+	platforms, err := makefilePlatforms(makefile)
+	if err != nil {
+		return nil, err
+	}
+	targets := make([]vulnerabilityTarget, 0, len(platforms))
+	for _, platform := range platforms {
+		goos, goarch, ok := strings.Cut(platform, "_")
+		if !ok || goos == "" || goarch == "" {
+			return nil, fmt.Errorf("release platform %q isn't os_arch", platform)
+		}
+		packages := "."
+		if goos == "linux" {
+			packages = "./..."
+		}
+		targets = append(targets, vulnerabilityTarget{name: goos + "/" + goarch, goos: goos, goarch: goarch, packages: packages})
+	}
+	return targets, nil
+}
+
 // govulncheckCommands builds, but doesn't run, the pinned installation, the
 // tidy that records the earlier version's sums in the temporary go.sum, and
 // the scan. All run outside the real tree, with no alternate modfile.
-func govulncheckCommands(bin, dir, root string, at module.Version) (install, tidy, scan *exec.Cmd) {
+func govulncheckCommands(bin, dir, root string, at module.Version, target vulnerabilityTarget) (install, tidy, scan *exec.Cmd) {
 	gobin := filepath.Join(dir, "bin")
-	install = exec.Command("go", "install", bin) //nolint:gosec // the pinned package make security-exceptions-check passes
+	install = exec.Command("go", "install", bin)
 	install.Dir = dir
 	install.Env = append(os.Environ(), "GOBIN="+gobin, "GOWORK=off", "GOFLAGS=")
 	tidy = exec.Command("go", "mod", "tidy")
 	tidy.Dir = root
 	tidy.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
 	scanner := filepath.Join(gobin, "govulncheck")
-	scan = exec.Command(scanner, "-format", "json", "./...") //nolint:gosec // the binary installed just above
+	packages := target.packages
+	if packages == "" {
+		packages = "./..."
+	}
+	scan = exec.Command(scanner, "-format", "json", packages)
 	scan.Dir = root
 	scan.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
+	if target.goos != "" {
+		scan.Env = append(scan.Env, "CGO_ENABLED=0", "GOOS="+target.goos, "GOARCH="+target.goarch)
+	}
 	if toolchain := goVersion(at); toolchain != "" {
 		install.Env = append(install.Env, "GOTOOLCHAIN="+toolchain)
 		tidy.Env = append(tidy.Env, "GOTOOLCHAIN="+toolchain)
@@ -1114,14 +1223,14 @@ func runGovulncheckCommand(cmd *exec.Cmd, what string) ([]byte, error) {
 
 // govulncheckScan installs the pinned govulncheck into a temporary GOBIN and
 // scans a temporary tree at the module or toolchain version in at.
-func govulncheckScan(t *testing.T, bin string, files map[string]string, at module.Version) (govulnReport, error) {
+func govulncheckScan(t *testing.T, bin string, files map[string]string, at module.Version, target vulnerabilityTarget) (govulnReport, error) {
 	t.Helper()
 	dir := t.TempDir()
 	root, err := govulncheckTree(dir, files, at)
 	if err != nil {
 		return govulnReport{}, err
 	}
-	install, tidy, scan := govulncheckCommands(bin, dir, root, at)
+	install, tidy, scan := govulncheckCommands(bin, dir, root, at, target)
 	if _, err = runGovulncheckCommand(install, "install govulncheck"); err != nil {
 		return govulnReport{}, err
 	}

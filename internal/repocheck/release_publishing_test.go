@@ -4,12 +4,16 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 var (
@@ -28,10 +32,14 @@ var (
 // creates or refreshes a draft and publishes it only after validating the
 // artifacts and checking the draft holds them. That job is the only one in
 // any workflow that can write contents. Two nightly jobs write issues only,
-// and CodeQL's analyze job writes security events.
+// CodeQL's analyze job writes security events, and the Scorecard publisher
+// gets an OIDC token to submit results.
 func validateReleasePublishing(workflows map[string]string, goreleaser string) error {
 	if err := validateDraftRelease(goreleaser); err != nil {
 		return err
+	}
+	if _, ok := workflows["scorecard.yml"]; !ok {
+		return fmt.Errorf("scorecard.yml is missing")
 	}
 	for name, workflow := range workflows {
 		if err := validatePublishingPermissions(name, workflow); err != nil {
@@ -70,6 +78,9 @@ func validateDraftRelease(goreleaser string) error {
 }
 
 func validatePublishingPermissions(name, workflow string) error {
+	if name == "scorecard.yml" {
+		return validateScorecardPublisher(workflow)
+	}
 	if !topLevelReadOnly.MatchString(workflow) {
 		return fmt.Errorf("%s doesn't start from permissions: contents: read", name)
 	}
@@ -92,6 +103,67 @@ func validatePublishingPermissions(name, workflow string) error {
 	}
 	if strings.Contains(workflow, "pull_request_target") {
 		return fmt.Errorf("%s runs on pull_request_target, which hands a fork's code this repository's token", name)
+	}
+	return nil
+}
+
+func validateScorecardPublisher(workflow string) error {
+	// The publishing API restricts workflow and job settings. Reject extra
+	// keys so a shell step or job environment cannot slip through this test.
+	var doc struct {
+		Name        string `yaml:"name"`
+		Concurrency struct {
+			Group            string `yaml:"group"`
+			CancelInProgress bool   `yaml:"cancel-in-progress"`
+		} `yaml:"concurrency"`
+		On struct {
+			Push struct {
+				Branches []string `yaml:"branches"`
+			} `yaml:"push"`
+			Schedule []struct {
+				Cron string `yaml:"cron"`
+			} `yaml:"schedule"`
+			BranchProtectionRule yaml.Node `yaml:"branch_protection_rule"`
+		} `yaml:"on"`
+		Permissions map[string]string `yaml:"permissions"`
+		Jobs        map[string]struct {
+			Name        string            `yaml:"name"`
+			RunsOn      string            `yaml:"runs-on"`
+			Permissions map[string]string `yaml:"permissions"`
+			Steps       []struct {
+				Uses string            `yaml:"uses"`
+				With map[string]string `yaml:"with"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	decoder := yaml.NewDecoder(strings.NewReader(workflow))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&doc); err != nil {
+		return fmt.Errorf("scorecard.yml: %v", err)
+	}
+	weekly := regexp.MustCompile(`^\d{1,2} \d{1,2} \* \* [0-6]$`)
+	if !slices.Equal(doc.On.Push.Branches, []string{"main"}) || doc.On.BranchProtectionRule.Kind == 0 ||
+		len(doc.On.Schedule) != 1 || !weekly.MatchString(doc.On.Schedule[0].Cron) {
+		return fmt.Errorf("Scorecard must run on pushes to main, branch protection changes and a weekly schedule")
+	}
+	if doc.Permissions == nil || len(doc.Permissions) != 0 {
+		return fmt.Errorf("Scorecard must start with no workflow permissions")
+	}
+	job := doc.Jobs["publish"]
+	permissions := map[string]string{"actions": "read", "contents": "read", "id-token": "write"}
+	if len(doc.Jobs) != 1 || job.RunsOn != "ubuntu-latest" || !maps.Equal(job.Permissions, permissions) {
+		return fmt.Errorf("Scorecard must use one Ubuntu job with actions read, contents read and id-token write")
+	}
+	if len(job.Steps) != 2 {
+		return fmt.Errorf("Scorecard must use two steps (checkout and Scorecard action), got %d", len(job.Steps))
+	}
+	checkout, scorecard := job.Steps[0], job.Steps[1]
+	if !strings.HasPrefix(checkout.Uses, "actions/checkout@") || checkout.With["persist-credentials"] != "false" {
+		return fmt.Errorf("Scorecard must check out without persisting credentials")
+	}
+	if !strings.HasPrefix(scorecard.Uses, "ossf/scorecard-action@") || scorecard.With["publish_results"] != "true" ||
+		scorecard.With["fail_on_publish_error"] != "true" {
+		return fmt.Errorf("Scorecard must publish results and fail the step if the API rejects them")
 	}
 	return nil
 }
@@ -358,6 +430,11 @@ func TestReleasePublishingRejectsRegressions(t *testing.T) {
 		{"write token on another CodeQL job", replace("codeql.yml", "  analyze:\n", "  other:\n    permissions:\n      contents: write\n  analyze:\n"), `grants "contents: write" outside`},
 		{"renamed CodeQL analysis job", replace("codeql.yml", "  analyze:\n", "  analysis:\n"), `grants "security-events: write" outside`},
 		{"CodeQL analysis on a private repository", replace("codeql.yml", "    if: ${{ !github.event.repository.private }}\n", ""), `grants "security-events: write" outside`},
+		{"Scorecard workflow missing", func(w map[string]string, _ *string) { delete(w, "scorecard.yml") }, "scorecard.yml is missing"},
+		{"Scorecard workflow-level write permission", replace("scorecard.yml", "permissions: {}", "permissions: {id-token: write}"), "no workflow permissions"},
+		{"Scorecard job gets another write permission", replace("scorecard.yml", "      contents: read", "      contents: write"), "with actions read, contents read and id-token write"},
+		{"Scorecard gets a shell step", replace("scorecard.yml", "    steps:\n", "    steps:\n      - run: echo Scorecard\n"), "field run not found"},
+		{"Scorecard results stay local", replace("scorecard.yml", "publish_results: true", "publish_results: false"), "must publish results"},
 		{"pull_request_target", replace("changelog.yml", "  pull_request:\n", "  pull_request_target:\n"), "pull_request_target"},
 		{"never published", replace("release-dispatch.yml", "-F draft=false", "-F draft=true"), "never publishes"},
 		{"published before validation", replace("release-dispatch.yml", "- name: Validate signed release artifacts", "- name: Validate later"), "before validating"},

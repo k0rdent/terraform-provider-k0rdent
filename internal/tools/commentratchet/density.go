@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -80,15 +81,20 @@ func maskComment(code, source []byte) {
 
 func sourceDensity(dir string) (sourceLines, error) {
 	var total sourceLines
-	paths, err := gitOut(dir, nil, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "*.go")
+	paths, err := gitOut(dir, nil, exec.Command("git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", goPathspec))
 	if err != nil {
 		return total, err
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return total, err
+	}
+	defer root.Close()
 	for name := range strings.SplitSeq(paths, "\x00") {
 		if !densitySource(name) {
 			continue
 		}
-		body, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // Git lists files in the measured tree.
+		body, err := root.ReadFile(name)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -145,15 +151,11 @@ func parseAggregateBaselines(path string, body []byte) (aggregateBaselines, erro
 		seen[key] = true
 		switch key {
 		case "provider":
-			if len(fields) != 3 {
-				return baselines, fmt.Errorf("%s:%d: provider must list Go code lines and comment lines", path, line)
+			var err error
+			baselines.provider, err = parseProviderBaseline(path, line, fields)
+			if err != nil {
+				return baselines, err
 			}
-			code, codeErr := strconv.ParseInt(fields[1], 10, 64)
-			comments, commentErr := strconv.ParseInt(fields[2], 10, 64)
-			if codeErr != nil || commentErr != nil || code <= 0 || comments < 0 {
-				return baselines, fmt.Errorf("%s:%d: provider must list positive code lines and nonnegative comment lines", path, line)
-			}
-			baselines.provider = sourceLines{code, comments}
 		case "sdk":
 			if len(fields) != 2 {
 				return baselines, fmt.Errorf("%s:%d: sdk must list one nonnegative comment-line count", path, line)
@@ -174,6 +176,18 @@ func parseAggregateBaselines(path string, body []byte) (aggregateBaselines, erro
 		return baselines, fmt.Errorf("%s must list provider and sdk rows", path)
 	}
 	return baselines, nil
+}
+
+func parseProviderBaseline(path string, line int, fields []string) (sourceLines, error) {
+	if len(fields) != 3 {
+		return sourceLines{}, fmt.Errorf("%s:%d: provider must list Go code lines and comment lines", path, line)
+	}
+	code, codeErr := strconv.ParseInt(fields[1], 10, 64)
+	comments, commentErr := strconv.ParseInt(fields[2], 10, 64)
+	if codeErr != nil || commentErr != nil || code <= 0 || comments < 0 {
+		return sourceLines{}, fmt.Errorf("%s:%d: provider must list positive code lines and nonnegative comment lines", path, line)
+	}
+	return sourceLines{code, comments}, nil
 }
 
 func readDensityBaseline(dir, path string) (sourceLines, error) {

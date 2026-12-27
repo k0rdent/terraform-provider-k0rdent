@@ -136,6 +136,10 @@ jobs:
           path: *go-cache-paths
           key: *go-cache-key
           restore-keys: *go-cache-prefix
+      - name: Install zsh for the documentation checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh
       - name: repository hygiene
         run: make hygiene
       # git blame needs the whole history, which this job fetches.
@@ -480,6 +484,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ inputs.release_sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
@@ -496,6 +501,11 @@ jobs:
         env:
           TERRAFORM_VERSION: "1.17.3"
         run: make install-cli
+      - name: Install zsh for the documentation checks
+        if: matrix.suite == 'repocheck'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh
       - name: select unit test packages
         env:
           PACKAGE: ${{ matrix.package }}
@@ -896,6 +906,48 @@ jobs:
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *lint-cache-paths
+          key: *go-cache-key
+
+
+  code-size:
+    name: "quality: Go complexity and provider file size"
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['code-size']
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Reject new functions over cyclomatic complexity 15
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base="$BASE_SHA"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            base=$(git rev-parse HEAD^)
+          fi
+          COMPLEXITY_BASE="$base" make complexity-check
+      - name: Reject handwritten provider Go files over 500 code lines
+        run: make provider-file-size-check
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
           key: *go-cache-key
 
 
@@ -1468,47 +1520,82 @@ jobs:
 
   # This job gates releases against the Scorecard baseline. scorecard.yml
   # publishes results because the publishing job can only use approved actions.
-  code-size:
-    name: "quality: Go complexity and provider file size"
+  openssf-scorecard:
+    name: "security: OpenSSF Scorecard"
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['code-size']
-    timeout-minutes: 10
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['openssf-scorecard']
+    permissions:
+      contents: read
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ inputs.release_sha || github.sha }}
+          ref: ${{ inputs.release_sha != '' && github.workflow_sha || github.sha }}
           persist-credentials: false
-          fetch-depth: 0
+      # Default branch runs outside releases use the action to score the
+      # default branch and current repository data.
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5  # v2.6.0
+        if: inputs.release_sha == '' && github.ref_name == github.event.repository.default_branch
+        with:
+          results_file: scorecard-results.json
+          results_format: json
+          publish_results: false
+      # Other full runs score the default branch and current repository data.
+      # Releases use the tag for commit-aware checks and its files for checks
+      # that need local mode. Local mode has no repository run history.
+      # The remaining checks use current repository data.
+      - name: Measure Scorecard with the CLI
+        if: inputs.release_sha != '' || github.ref_name != github.event.repository.default_branch
+        env:
+          GITHUB_AUTH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/scorecard.tar.gz"
+          curl -fsSL -o "$archive" https://github.com/ossf/scorecard/releases/download/v5.7.0/scorecard_5.7.0_linux_amd64.tar.gz
+          printf '%s  %s\n' '3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3' "$archive" | sha256sum -c
+          tar -xzf "$archive" -C "$RUNNER_TEMP" scorecard
+          if [[ -n "$RELEASE_SHA" ]]; then
+            [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            released=$(mktemp -d "$RUNNER_TEMP/scorecard-release.XXXXXX")
+            "$RUNNER_TEMP/scorecard" --repo="github.com/$GITHUB_REPOSITORY" --commit="$RELEASE_SHA" --format=json > "$released/commit.json"
+            mkdir "$released/tree"
+            git fetch --no-tags --depth=1 origin "$RELEASE_SHA"
+            git archive "$RELEASE_SHA" | tar -x -C "$released/tree"
+            "$RUNNER_TEMP/scorecard" --local="$released/tree" --checks=Dependency-Update-Tool,Fuzzing,Packaging,SAST --format=json > "$released/files.json"
+            "$RUNNER_TEMP/scorecard" --repo="github.com/$GITHUB_REPOSITORY" --checks=Branch-Protection,CII-Best-Practices,Contributors,Maintained,Signed-Releases --format=json > "$released/repository.json"
+            # Scorecard normalizes each report over its own set of checks.
+            # Apply its risk weights to the combined set for the baseline.
+            jq -en --arg sha "$RELEASE_SHA" --slurpfile commit "$released/commit.json" \
+              --slurpfile files "$released/files.json" --slurpfile repo "$released/repository.json" \
+              --slurpfile baseline ci/scorecard-baseline.json '
+                ($baseline[0].checks | map({key: .name, value: .weight}) | from_entries) as $weights
+                | $commit[0]
+                | if .repo.commit != $sha then error("Scorecard did not report the release commit") else . end
+                | .checks += ($files[0].checks + $repo[0].checks)
+                | .checks |= sort_by(.name)
+                | [.checks[] | select(.score >= 0) |
+                    . + {weight: ($weights[.name] // error("Missing Scorecard weight for " + .name))}] as $scored
+                | .score = (($scored | map(.score * .weight) | add) /
+                            ($scored | map(.weight) | add) * 10 | round / 10)
+              ' > scorecard-results.json
+          else
+            "$RUNNER_TEMP/scorecard" --repo="github.com/$GITHUB_REPOSITORY" --format=json > scorecard-results.json
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: openssf-scorecard
+          path: scorecard-results.json
+          if-no-files-found: error
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        if: inputs.release_sha != ''
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
-        id: go-cache
-        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
-        with:
-          path: *go-cache-paths
-          key: *go-cache-key
-          restore-keys: *go-cache-prefix
-      - name: Reject new functions over cyclomatic complexity 15
-        shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          base="$BASE_SHA"
-          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
-            base=$(git rev-parse HEAD^)
-          fi
-          COMPLEXITY_BASE="$base" make complexity-check
-      - name: Reject handwritten provider Go files over 500 code lines
-        run: make provider-file-size-check
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
-        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
-        with:
-          path: *go-cache-paths
-          key: *go-cache-key
-
+      - name: Require the release to meet the Scorecard baseline
+        if: inputs.release_sha != ''
+        run: go run ./internal/tools/openssfscorecard ci/scorecard-baseline.json scorecard-results.json
 
   fixture-quality:
     name: "quality: examples and fixtures"
@@ -1568,6 +1655,7 @@ jobs:
       - release-validation
       - release-checkout
       - formal
+      - openssf-scorecard
     steps:
       - name: require every selected job to succeed
         env:

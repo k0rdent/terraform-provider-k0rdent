@@ -6,9 +6,12 @@ import (
 	"context"
 	"os/exec"
 	"strconv"
+
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 )
 
 type sampler struct {
@@ -116,8 +119,9 @@ func cpuSeconds(s string) float64 {
 }
 
 func cpuOf(pid int) float64 {
-	cmd, err := resolvedCommand("ps", "-o", "time=", "-p", strconv.Itoa(pid))
-	if err != nil {
+	// #nosec G204 -- Pin checks the selected ps path is an absolute regular file. The PID is an integer passed as the value of -p and the output field is fixed.
+	cmd := exec.Command("ps", "-o", "time=", "-p", strconv.Itoa(pid))
+	if err := execpath.Pin(cmd); err != nil {
 		return 0
 	}
 	out, err := cmd.Output()

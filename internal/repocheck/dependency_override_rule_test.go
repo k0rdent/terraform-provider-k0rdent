@@ -46,7 +46,7 @@ func TestExplicitDependencyOverride(t *testing.T) {
 			pins, problems := dependencyPins(map[string]string{file: manifest})
 			var releases []releaseRecord
 			for _, p := range pins {
-				releases = append(releases, releaseRecord{p.kind, p.name, p.version, release})
+				releases = append(releases, releaseRecord{kind: p.kind, name: p.name, version: p.version, tag: p.tag, released: release})
 			}
 			committed := func(string, int) (lineCommit, error) { return lineCommit{at: now, commit: "pin"}, nil }
 			legacy := func(string) ([]securityException, error) { return nil, nil }
@@ -63,6 +63,9 @@ func TestExplicitDependencyOverride(t *testing.T) {
 				read: func(rev, name string) (string, error) {
 					if rev == "pin" && name == overrideFile {
 						return raw, nil
+					}
+					if rev == "pin" && name == file {
+						return manifest, nil
 					}
 					if rev == "pin^" && name == file {
 						return "module example.com/check\nrequire " + sponsor + " " + c.old + "\n", nil
@@ -115,7 +118,7 @@ func TestExplicitOverrideChecksRequirementsAndHistory(t *testing.T) {
 			pins, problems := dependencyPins(map[string]string{file: manifest})
 			var dates []releaseRecord
 			for _, pin := range pins {
-				dates = append(dates, releaseRecord{pin.kind, pin.name, pin.version, release})
+				dates = append(dates, releaseRecord{kind: pin.kind, name: pin.name, version: pin.version, tag: pin.tag, released: release})
 			}
 			committed := func(string, int) (lineCommit, error) { return lineCommit{at: pinned, commit: "pin"}, nil }
 			rule := overrideRule{now: now, released: fetchedReleaseTime(dates), committed: committed, logf: t.Logf,
@@ -192,7 +195,7 @@ func TestExpiredOverrideWarnsOncePastNormalDate(t *testing.T) {
 				manifest, previous, atPin = manifest+"require example.com/required v1.1.0\n", previous+"require example.com/required v1.0.0\n", pair
 			}
 			pins, problems := dependencyPins(map[string]string{"go.mod": manifest})
-			dates := []releaseRecord{{"module", "example.com/fix", "v1.2.0", release}, {"module", "example.com/required", "v1.1.0", day(3, 0)}}
+			dates := []releaseRecord{{kind: "module", name: "example.com/fix", version: "v1.2.0", released: release}, {kind: "module", name: "example.com/required", version: "v1.1.0", released: day(3, 0)}}
 			committed := func(string, int) (lineCommit, error) { return lineCommit{at: c.pinned, commit: "pin"}, nil }
 			var logged []string
 			rule := overrideRule{now: c.now, released: fetchedReleaseTime(dates), committed: committed,
@@ -269,7 +272,7 @@ func TestExplicitOverrideRejectsDowngradeFromTarget(t *testing.T) {
 			pins, problems := dependencyPins(map[string]string{"go.mod": manifest("v1.2.0")})
 			release := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 			now := release.Add(4 * 24 * time.Hour)
-			dates := []releaseRecord{{"module", "example.com/fix", "v1.2.0", release}}
+			dates := []releaseRecord{{kind: "module", name: "example.com/fix", version: "v1.2.0", released: release}}
 			committed := func(string, int) (lineCommit, error) { return lineCommit{at: now, commit: head}, nil }
 			rule := newOverrideRule(dir, now, fetchedReleaseTime(dates), committed, t.Logf)
 			allow, more := rule.check(entry, pins)

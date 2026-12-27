@@ -379,8 +379,7 @@ endif
 
 .PHONY: testacc-hcl
 testacc-hcl: ## Check the HCL fixtures rendered by the Terraform fake acceptance suite
-	GOBIN="$(TOOLS_BIN)" go install github.com/katbyte/terrafmt@$(TERRAFMT_VERSION)
-	go run ./internal/tools/repoaudit test-hcl "$(TF_BIN)" "$(TOOLS_BIN)/terrafmt"
+	go run ./internal/tools/repoaudit test-hcl "$(TF_BIN)"
 
 # The acceptance suite against a real API instead of the fake. It creates and
 # deletes real objects, so ACC_REAL_CONFIRM has to name the endpoint's host.
@@ -643,6 +642,10 @@ gosec-check: ## Reject new native gosec findings, including AIX release code, ag
 .PHONY: test-provider-gosec
 test-provider-gosec: ## Require zero unsuppressed gosec findings in the provider and print suppression reasons
 	go run ./internal/tools/repoaudit provider-gosec
+
+.PHONY: measure
+measure: ## Measure each product for manual comparison
+	@GOTOOLCHAIN=go$(MODULE_GO_VERSION) go run ./internal/tools/measure
 
 .PHONY: deadcode
 deadcode: ## Fail on a function the provider binary never reaches that ci/deadcode-kept.tsv doesn't list, or a listed one it reaches
@@ -1009,7 +1012,7 @@ client-template-check: ## Fail if a vendored generator template drifted from the
 			echo "ERROR: $(CODEGEN_MODULE) no longer has $$stock. Find where it went and update templates/."; \
 			fail=1; continue; \
 		fi; \
-		if ! diff -u "$$stock" "$$copy"; then \
+		if ! go run ../tools/linediff "$$stock" "$$copy"; then \
 			echo "ERROR: $$copy is not the pinned generator's template. Copy the new stock template"; \
 			echo "over it, re-apply the changes to $$override, then 'make client-generate' and read the diff."; \
 			fail=1; \
@@ -1055,10 +1058,6 @@ complexity-check: ## Reject newly complex Go functions against COMPLEXITY_BASE
 .PHONY: provider-file-size-check
 provider-file-size-check: ## Reject handwritten provider Go files over 500 code lines
 	@go run ./internal/tools/measure -provider-file-size
-
-.PHONY: measure
-measure: ## Measure each product for manual comparison
-	@GOTOOLCHAIN=go$(MODULE_GO_VERSION) go run ./internal/tools/measure
 
 .PHONY: test-hcl-ratchet
 test-hcl-ratchet: $(TERRAFMT) ## Check static Terraform fixtures in Go source

@@ -75,3 +75,7 @@ coverage.txt
 # A local go.work, for building against a checkout of the client.
 go.work
 go.work.sum
+
+# Per-product measurement output.
+/measure-out/
+.golangci.measure.yml

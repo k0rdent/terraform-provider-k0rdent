@@ -18,6 +18,8 @@ import (
 	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 )
 
 func main() {
@@ -47,11 +49,11 @@ func run(args []string, dir string, stdout, stderr io.Writer) int {
 func ratchet(args []string, dir string, stdout, stderr *cliout.Writer) error {
 	flags := flag.NewFlagSet("commentratchet", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	baseline := flags.String("baseline", "ci/comment-lines.tsv", "per-file comment-line reference")
+	baseline := flags.String("baseline", "", "per-file comment-line reference")
 	density := flags.String("density-baseline", "", "report the provider comment ratio against this reference")
 	sdkGodoc := flags.Bool("sdk-godoc", false, "require docs on every exported handwritten SDK declaration")
 	sdkBaseline := flags.String("sdk-baseline", "", "report the SDK non-doc comment count against this reference")
-	base := flags.String("base", "origin/main", "the branch whose merge base with HEAD renames are found from")
+	base := flags.String("base", "refs/remotes/origin/main", "the branch whose merge base with HEAD renames are found from")
 	write := flags.Bool("write", false, "replace the baseline with the current counts")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -81,8 +83,10 @@ func ratchet(args []string, dir string, stdout, stderr *cliout.Writer) error {
 		return checkSDKGodoc(dir, stdout, stderr)
 	case *sdkBaseline != "":
 		return checkSDKComments(dir, *sdkBaseline, stdout, stderr)
-	default:
+	case *baseline != "":
 		return fileRatchet(dir, *baseline, *base, baseRequired, *write, stdout, stderr)
+	default:
+		return errors.New("select a comment report with an explicit baseline or use -sdk-godoc")
 	}
 }
 
@@ -157,9 +161,6 @@ func reportFileComments(dir, path, base string, baseRequired bool, stdout, stder
 func noBaseRevision() ([]byte, bool, error) { return nil, false, nil }
 
 func baseRevisionFile(dir, base, path string, required bool) ([]byte, bool, error) {
-	if base == "" {
-		return noBaseRevision()
-	}
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, false, err
@@ -169,24 +170,26 @@ func baseRevisionFile(dir, base, path string, required bool) ([]byte, bool, erro
 		return nil, false, err
 	}
 	rel, err := filepath.Rel(dir, path)
-	if err != nil {
+	inTree := err == nil && filepath.IsLocal(rel)
+	if !required && !inTree {
 		return noBaseRevision()
 	}
-	if rel == ".." || strings.HasPrefix(rel, "../") {
-		return noBaseRevision()
-	}
-	mergeBase, err := gitOut(dir, nil, "merge-base", "HEAD", base)
+	mergeBase, err := commentMergeBase(dir, base)
 	if err != nil {
 		if !required {
 			return noBaseRevision()
 		}
-		if _, headErr := gitOut(dir, nil, "rev-parse", "--verify", "HEAD"); headErr != nil {
-			return noBaseRevision()
-		}
-		return nil, false, fmt.Errorf("find the merge base with %s: %w", base, err)
+		return nil, false, fmt.Errorf("find the merge base with %q: %w", base, err)
 	}
-	raw, err := gitOut(dir, nil, "show", strings.TrimSpace(mergeBase)+":"+filepath.ToSlash(rel))
+	if !inTree {
+		return noBaseRevision()
+	}
+	// #nosec G204 -- commentMergeBase checks the full hex object ID and the baseline is relative to the checkout. cat-file receives one blob operand after -- and Git is pinned.
+	raw, err := gitOut(dir, nil, exec.Command("git", "cat-file", "blob", "--", mergeBase+":"+filepath.ToSlash(rel)))
 	if err != nil {
+		if required {
+			return nil, false, fmt.Errorf("read the base baseline: %w", err)
+		}
 		return noBaseRevision()
 	}
 	return []byte(raw), true, nil
@@ -265,8 +268,6 @@ func renameable(recorded, current map[string]int) bool {
 
 const goPathspec = "*.go"
 
-var goFiles = []string{"--", goPathspec}
-
 const sdkRoot = "internal/k0rdent/"
 
 func hasFileCeiling(name string) bool {
@@ -274,7 +275,7 @@ func hasFileCeiling(name string) bool {
 }
 
 func renames(dir, base string) (_ map[string]string, err error) {
-	mergeBase, err := gitOut(dir, nil, "merge-base", "HEAD", base)
+	mergeBase, err := commentMergeBase(dir, base)
 	if err != nil {
 		return nil, fmt.Errorf("the merge base with %s: %w", base, err)
 	}
@@ -284,10 +285,11 @@ func renames(dir, base string) (_ map[string]string, err error) {
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(tmp)) }()
 	env := []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}
-	if _, err = gitOut(dir, env, append([]string{"add", "-A"}, goFiles...)...); err != nil {
+	if _, err = gitOut(dir, env, exec.Command("git", "add", "-A", "--", goPathspec)); err != nil {
 		return nil, err
 	}
-	out, err := gitOut(dir, env, append([]string{"diff", "--cached", "-M", "--name-status", "--diff-filter=R", "-z", strings.TrimSpace(mergeBase)}, goFiles...)...)
+	// #nosec G204 -- commentMergeBase checks the full hex object ID. The temporary index uses fixed diff flags and a constant Go pathspec after --. Git is pinned.
+	out, err := gitOut(dir, env, exec.Command("git", "diff", "--cached", "--no-ext-diff", "-M", "--name-status", "--diff-filter=R", "-z", mergeBase, "--", goPathspec))
 	if err != nil {
 		return nil, err
 	}
@@ -317,15 +319,29 @@ func gitEnvironment(extra []string) []string {
 	return append(env, extra...)
 }
 
-func gitOut(dir string, env []string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+func commentMergeBase(dir, base string) (string, error) {
+	// #nosec G204 -- Only the base revision varies and it follows -- with the fixed HEAD operand. gitOut checks the operation and pins the selected absolute regular file.
+	raw, err := gitOut(dir, nil, exec.Command("git", "merge-base", "--", "HEAD", base))
+	if err != nil {
+		return "", err
+	}
+	return execpath.GitObjectID(raw)
+}
+
+func gitOut(dir string, env []string, cmd *exec.Cmd) (string, error) {
+	if err := execpath.CheckGitOperation(cmd.Args[1:]); err != nil {
+		return "", err
+	}
+	if err := execpath.Pin(cmd); err != nil {
+		return "", err
+	}
 	cmd.Dir = dir
 	cmd.Env = gitEnvironment(env)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
+		return "", fmt.Errorf("git %s: %w: %s", cmd.Args[1], err, strings.TrimSpace(stderr.String()))
 	}
 	return string(out), nil
 }
@@ -445,7 +461,7 @@ func currentCounts(dir string) (map[string]int, error) {
 }
 
 func readBaseline(path string) (map[string]int, error) {
-	body, err := os.ReadFile(path) //nolint:gosec // the baseline the caller named
+	body, err := cliout.ReadSelectedFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -480,7 +496,7 @@ func writeBaseline(path string, counts map[string]int) error {
 		}
 		fmt.Fprintf(&out, "%s\t%d\n", name, counts[name])
 	}
-	return os.WriteFile(path, []byte(out.String()), 0o644) //nolint:gosec // a tracked text file
+	return os.WriteFile(path, []byte(out.String()), 0o600)
 }
 
 func union(a, b map[string]int) []string {

@@ -49,34 +49,13 @@ func nightlyReportScript(t *testing.T) string {
 	return strings.Join(script, "\n") + "\n"
 }
 
-// fakeGH answers the report script's gh calls from ISSUES, applies --jq with
-// the real jq as gh does, logs every call to GH_LOG, and fails on a call it
-// doesn't know, so a changed lookup fails here instead of passing on an empty
-// answer.
-const fakeGH = `#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$GH_LOG"
-case "$1 $2" in
-  "api repos/o/r/issues?"*) data="$ISSUES" ;;
-  "api repos/o/r/actions/runs/1/jobs") data='{"jobs":[{"name":"demo","conclusion":"failure","steps":[{"name":"run","conclusion":"failure"}]}]}' ;;
-  "issue view") data='{"body":"<!-- failing: demo: run -->"}' ;;
-  "issue create" | "issue edit" | "issue comment" | "issue close") exit 0 ;;
-  *) echo "fake gh: no answer for: $*" >&2; exit 1 ;;
-esac
-filter=""
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = "--jq" ]; then filter="$2"; fi
-  shift
-done
-if [ -n "$filter" ]; then jq -r "$filter" <<<"$data"; else printf '%s\n' "$data"; fi
-`
-
 // The report step acts only on an issue the workflow opened. Anyone who can
 // label an issue could otherwise have the nightly edit, comment on or close
 // it.
 func TestNightlyReportActsOnlyOnItsOwnIssue(t *testing.T) {
 	t.Parallel()
 	if _, err := exec.LookPath("jq"); err != nil {
-		t.Fatal("this test needs jq, as the nightly's runner has")
+		t.Skip("jq isn't installed locally. The nightly runner and required CI job have it")
 	}
 	script := nightlyReportScript(t)
 	const (
@@ -88,14 +67,22 @@ func TestNightlyReportActsOnlyOnItsOwnIssue(t *testing.T) {
 		own    = `{"number":9,"user":{"login":"github-actions[bot]"}}`
 	)
 	for _, c := range []nightlyReportCase{
-		{"a failure edits the workflow's issue", "failure", "[" + others + "," + pull + "," + own + "]",
-			[]string{"issue edit 9"}, []string{" 7", " 8", "issue create"}},
-		{"a failure opens one when only someone else's is labeled", "failure", "[" + others + "," + pull + "]",
-			[]string{"issue create"}, []string{" 7", " 8"}},
-		{"a pass closes the workflow's issue", "success", "[" + others + "," + own + "]",
-			[]string{"issue close 9"}, []string{" 7"}},
-		{"a pass leaves someone else's issue open", "success", "[" + others + "]",
-			nil, []string{"issue close", "issue comment"}},
+		{name: "a failure edits the workflow's issue", result: "failure", issues: "[" + others + "," + pull + "," + own + "]",
+			want: []string{"issue edit 9"}, never: []string{" 7", " 8", "issue create"}},
+		{name: "a failure opens one when only someone else's is labeled", result: "failure", issues: "[" + others + "," + pull + "]",
+			want: []string{"issue create"}, never: []string{" 7", " 8"}},
+		{name: "a pass closes the workflow's issue", result: "success", issues: "[" + others + "," + own + "]",
+			want: []string{"issue close 9"}, never: []string{" 7"}},
+		{name: "a pass leaves someone else's issue open", result: "success", issues: "[" + others + "]",
+			never: []string{"issue close", "issue comment"}},
+		{name: "only a demo failure edits the workflow's issue", result: "success", issues: "[" + own + "]", demo: "failure",
+			want: []string{"issue edit 9"}, never: []string{"issue create", "issue close"}},
+		{name: "only a signing-key failure edits the workflow's issue", result: "success", issues: "[" + own + "]", signingKey: "failure",
+			want: []string{"issue edit 9"}, never: []string{"issue create", "issue close"}},
+		{name: "only a CLI releases failure edits the workflow's issue", result: "success", issues: "[" + own + "]", cliReleases: "failure",
+			want: []string{"issue edit 9"}, never: []string{"issue create", "issue close"}},
+		{name: "only a holds failure edits the workflow's issue", result: "success", issues: "[" + own + "]", holds: "failure",
+			want: []string{"issue edit 9"}, never: []string{"issue create", "issue close"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -106,34 +93,39 @@ func TestNightlyReportActsOnlyOnItsOwnIssue(t *testing.T) {
 }
 
 type nightlyReportCase struct {
-	name, result, issues string
-	want, never          []string
+	name, result, issues                 string
+	demo, signingKey, cliReleases, holds string
+	want, never                          []string
 }
 
 func runNightlyReport(t *testing.T, script string, c nightlyReportCase) string {
 	t.Helper()
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "bin")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(fakeGH), 0o700); err != nil { //nolint:gosec // a test shim
-		t.Fatal(err)
+	bin, absErr := filepath.Abs(filepath.Join("testdata", "nightly"))
+	if absErr != nil {
+		t.Fatal(absErr)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "report.sh"), []byte(script), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	log := filepath.Join(dir, "gh.log")
 	// The runner's own bash flags for a run block.
+	outcome := func(override string) string {
+		if override != "" {
+			return override
+		}
+		return c.result
+	}
 	cmd := exec.Command("bash", "--noprofile", "--norc", "-eo", "pipefail", filepath.Join(dir, "report.sh"))
 	cmd.Env = append(os.Environ(),
 		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"GH_LOG="+log, "ISSUES="+c.issues, "GH_REPO=o/r", "RUN_ID=1", "RUN_URL=https://example.invalid/run/1",
-		"DEMO="+c.result, "SIGNING_KEY="+c.result, "CLI_RELEASES="+c.result, "HOLDS="+c.result)
+		"DEMO="+outcome(c.demo), "SIGNING_KEY="+outcome(c.signingKey),
+		"CLI_RELEASES="+outcome(c.cliReleases), "HOLDS="+outcome(c.holds))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("the report step failed: %v\n%s", err, out)
 	}
-	raw, err := os.ReadFile(log) //nolint:gosec // the test's own log
+	raw, err := os.ReadFile(log)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -29,6 +29,7 @@ const always = "tracked-ignored records public-text secrets fixture-quality"
 
 const acceptance = "testacc testacc-opentofu"
 const releaseValidation = "release-validation"
+const scorecard = "openssf-scorecard"
 const formalJob = "formal"
 const release = "release"
 
@@ -46,7 +47,7 @@ type rule struct {
 }
 
 var jobIDs = strings.Fields(always + " " + behavior + ` workflow-audit real-api-record build sonar-quality
-lint vulncheck vulncheck-binary gosec-budget osv docs release-checkout code-size test test-slow test-sdk ` + releaseValidation)
+lint vulncheck vulncheck-binary gosec-budget osv docs release-checkout test test-slow test-sdk code-size ` + releaseValidation + " " + scorecard)
 
 var shared = rule{name: "shared", matches: paths(".github/", ".changelog/", "ci/", "scripts/", "Makefile", "go.mod", "go.sum",
 	"go.work", "go.work.sum", ".go-release-version", "internal/fakeserver/", "internal/apiaudit/",
@@ -77,7 +78,7 @@ var rules = []rule{
 		jobs: behavior + " real-api-record docs test-slow " + releaseValidation, release: true},
 	{name: "sdk", matches: paths("internal/k0rdent/", "internal/tlsconfig/"),
 		jobs: behavior + " build real-api-record docs test-slow test-sdk " + releaseValidation, release: true},
-	{name: "sdk-generator", matches: paths("internal/openapi/", "internal/tools/clientspec/", "internal/tools/clientlimits/"),
+	{name: "sdk-generator", matches: paths("internal/openapi/", "internal/tools/clientspec/", "internal/tools/clientlimits/", "internal/tools/linediff/"),
 		jobs: "build"},
 	{name: "behavior", matches: paths("internal/acceptance/", "internal/realapi/", "internal/walkthrough/", "internal/cliout/",
 		"internal/testutil/", "internal/kindtarget/", "internal/tools/releasenotes/"), jobs: behavior + " docs " + releaseValidation},
@@ -90,12 +91,13 @@ var rules = []rule{
 	{name: "provider-lines", matches: providerLinesPath, jobs: "lint"},
 	{name: "lint-suppressions", matches: paths("internal/tools/lintsuppressions/"), jobs: "gosec-budget"},
 	{name: release, matches: paths(".goreleaser.yaml", ".syft.yaml", ".syft.yml", "terraform-registry-manifest.json"),
-		jobs: releaseValidation + "", release: true},
+		jobs: releaseValidation + " code-size", release: true},
 	{name: "release-tools", matches: paths("internal/tools/release/", "internal/kindtarget/", "internal/publictext/"),
 		jobs: releaseValidation, release: true},
 	{name: "release-checks", matches: paths("internal/tools/doctor/", "internal/quiet/"), jobs: releaseValidation},
 	{name: "lint-config", matches: paths(".golangci.yml"), jobs: "lint gosec-budget"},
 	{name: "secrets-config", matches: paths(".gitleaks.toml"), jobs: "secrets"},
+	{name: "openssf-scorecard", matches: paths("internal/tools/openssfscorecard/"), jobs: "test"},
 }
 
 func paths(patterns ...string) func(string) bool {
@@ -167,7 +169,7 @@ func selectPaths(names []string) selection {
 		if shared.matches(name) && !docsInput(name) || !s.addPath(name) {
 			s = allJobs()
 			s.Full = false
-
+			s.Jobs[scorecard] = false
 			break
 		}
 	}

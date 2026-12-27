@@ -28,40 +28,83 @@ import (
 
 const selfSource = "k0rdent/k0rdent"
 
+type registryProvider struct {
+	constraint, inferredFrom string
+}
+
 // registryProviders is each provider a .tf file requires from a registry,
-// other than this one, as source to version constraint.
-func registryProviders(name string, src []byte) (map[string]string, error) {
-	file, diags := hclsyntax.ParseConfig(src, name, hcl.Pos{Line: 1, Column: 1})
-	if diags.HasErrors() {
-		return nil, diags
-	}
-	body, ok := file.Body.(*hclsyntax.Body)
-	if !ok {
-		return nil, fmt.Errorf("%s isn't native HCL syntax", name)
-	}
-	found := map[string]string{}
-	for _, tf := range body.Blocks {
-		if tf.Type != "terraform" {
-			continue
+// other than this one. Explicit declarations carry their version constraint.
+// Resource and data source types infer hashicorp/LOCAL_NAME, which still
+// needs an explicit declaration before its lock can be checked.
+func registryProviders(files map[string]string) (map[string]registryProvider, error) {
+	names := slices.Sorted(maps.Keys(files))
+	bodies := map[string]*hclsyntax.Body{}
+	for _, name := range names {
+		file, diags := hclsyntax.ParseConfig([]byte(files[name]), name, hcl.Pos{Line: 1, Column: 1})
+		if diags.HasErrors() {
+			return nil, diags
 		}
-		for _, rp := range tf.Body.Blocks {
-			if rp.Type != "required_providers" {
+		body, ok := file.Body.(*hclsyntax.Body)
+		if !ok {
+			return nil, fmt.Errorf("%s isn't native HCL syntax", name)
+		}
+		bodies[name] = body
+	}
+	found := map[string]registryProvider{}
+	declared := map[string]string{}
+	for _, name := range names {
+		for _, tf := range bodies[name].Blocks {
+			if tf.Type != "terraform" {
 				continue
 			}
-			for _, attr := range rp.Body.Attributes {
-				v, diags := attr.Expr.Value(nil)
-				if diags.HasErrors() || !v.Type().IsObjectType() || !v.Type().HasAttribute("source") {
-					return nil, fmt.Errorf("%s: required_providers.%s isn't { source = ..., version = ... }", name, attr.Name)
-				}
-				source := v.GetAttr("source").AsString()
-				if strings.EqualFold(source, selfSource) {
+			for _, rp := range tf.Body.Blocks {
+				if rp.Type != "required_providers" {
 					continue
 				}
-				constraint := ""
-				if v.Type().HasAttribute("version") {
-					constraint = v.GetAttr("version").AsString()
+				for _, attr := range rp.Body.Attributes {
+					v, diags := attr.Expr.Value(nil)
+					if diags.HasErrors() || !v.Type().IsObjectType() || !v.Type().HasAttribute("source") {
+						return nil, fmt.Errorf("%s: required_providers.%s isn't { source = ..., version = ... }", name, attr.Name)
+					}
+					source := v.GetAttr("source").AsString()
+					declared[attr.Name] = source
+					if strings.EqualFold(source, selfSource) {
+						continue
+					}
+					constraint := ""
+					if v.Type().HasAttribute("version") {
+						constraint = v.GetAttr("version").AsString()
+					}
+					found[source] = registryProvider{constraint: constraint}
 				}
-				found[source] = constraint
+			}
+		}
+	}
+	for _, name := range names {
+		for _, block := range bodies[name].Blocks {
+			if block.Type != "resource" && block.Type != "data" || len(block.Labels) == 0 {
+				continue
+			}
+			local := strings.SplitN(block.Labels[0], "_", 2)[0]
+			if attr, ok := block.Body.Attributes["provider"]; ok {
+				if variables := attr.Expr.Variables(); len(variables) > 0 {
+					local = variables[0].RootName()
+				}
+			}
+			if local == "terraform" {
+				continue
+			}
+			source, explicit := declared[local]
+			if !explicit && strings.EqualFold(local, "k0rdent") {
+				source = selfSource
+			} else if !explicit {
+				source = "hashicorp/" + local
+			}
+			if strings.EqualFold(source, selfSource) {
+				continue
+			}
+			if _, ok := found[source]; !ok {
+				found[source] = registryProvider{inferredFrom: block.Labels[0]}
 			}
 		}
 	}
@@ -170,28 +213,33 @@ func sameLockHashes(got, want []string) bool {
 // configuration that requires one, since nothing could lock it.
 func providerLockProblems(files map[string]string) []string {
 	var problems []string
-	need := map[string]map[string]string{}
+	need := map[string]map[string]registryProvider{}
+	modules := map[string][]string{}
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		switch {
 		case strings.HasSuffix(name, ".tf"):
-			providers, err := registryProviders(name, []byte(files[name]))
-			if err != nil {
-				problems = append(problems, err.Error())
-				continue
-			}
-			for source, constraint := range providers {
-				dir := path.Dir(name)
-				if need[dir] == nil {
-					need[dir] = map[string]string{}
-				}
-				need[dir][source] = constraint
-			}
+			dir := path.Dir(name)
+			modules[dir] = append(modules[dir], name)
 		case strings.HasSuffix(name, ".go") && strings.HasPrefix(name, "internal/"):
 			for _, m := range hclProviderSource.FindAllStringSubmatch(files[name], -1) {
 				if !strings.EqualFold(m[1], selfSource) {
 					problems = append(problems, fmt.Sprintf("%s writes a configuration that requires %s from a registry, which no committed lock file can pin. Commit the configuration with its lock instead", name, m[1]))
 				}
 			}
+		}
+	}
+	for _, dir := range slices.Sorted(maps.Keys(modules)) {
+		module := map[string]string{}
+		for _, name := range modules[dir] {
+			module[name] = files[name]
+		}
+		providers, err := registryProviders(module)
+		if err != nil {
+			problems = append(problems, err.Error())
+			continue
+		}
+		if len(providers) > 0 {
+			need[dir] = providers
 		}
 	}
 	for _, dir := range slices.Sorted(maps.Keys(need)) {
@@ -234,16 +282,20 @@ func providerLockProblems(files map[string]string) []string {
 			}
 		}
 		for _, source := range slices.Sorted(maps.Keys(need[dir])) {
-			constraint := need[dir][source]
-			exact := exactVersionConstraint.FindStringSubmatch(constraint)
-			version, ok := locked[strings.ToLower(source)]
+			required := need[dir][source]
+			if required.inferredFrom != "" {
+				problems = append(problems, fmt.Sprintf("%s uses %s without an explicit required_providers declaration for %s. Declare its source and one exact version", dir, required.inferredFrom, source))
+				continue
+			}
+			exact := exactVersionConstraint.FindStringSubmatch(required.constraint)
+			selection, ok := locked[strings.ToLower(source)]
 			switch {
 			case exact == nil:
-				problems = append(problems, fmt.Sprintf("%s requires %s at %q, not one exact version", dir, source, constraint))
+				problems = append(problems, fmt.Sprintf("%s requires %s at %q, not one exact version", dir, source, required.constraint))
 			case !ok:
 				problems = append(problems, fmt.Sprintf("%s doesn't lock %s", lockName, source))
-			case version != exact[1]:
-				problems = append(problems, fmt.Sprintf("%s locks %s at %s, and the configuration pins %s", lockName, source, version, exact[1]))
+			case selection != exact[1]:
+				problems = append(problems, fmt.Sprintf("%s locks %s at %s, and the configuration pins %s", lockName, source, selection, exact[1]))
 			}
 		}
 	}
@@ -260,7 +312,7 @@ func trackedFileTexts(t *testing.T, root string) map[string]string {
 	}
 	files := map[string]string{}
 	for name := range strings.SplitSeq(strings.TrimRight(string(out), "\x00"), "\x00") {
-		raw, err := os.ReadFile(filepath.Join(root, name)) //nolint:gosec // a tracked file
+		raw, err := os.ReadFile(filepath.Join(root, name))
 		if err != nil {
 			continue
 		}
@@ -283,6 +335,30 @@ func TestRegistryProvidersAreLocked(t *testing.T) {
 	}
 	for _, p := range providerLockProblems(files) {
 		t.Error(p)
+	}
+}
+
+func TestProviderDeclarationAcrossFiles(t *testing.T) {
+	t.Parallel()
+	files := trackedFileTexts(t, repoRoot(t))
+	module := map[string]string{
+		"module/00-providers.tf":     "terraform {\n  required_providers {\n    kubernetes = {\n      source  = \"" + "hashicorp" + "/kubernetes" + "\"\n      version = \"2.38.0\"\n    }\n  }\n}\n",
+		"module/99-data.tf":          "data \"kubernetes_nodes\" \"all\" {}\n",
+		"module/.terraform.lock.hcl": files["examples/walkthrough/nodes/.terraform.lock.hcl"],
+	}
+	if problems := providerLockProblems(module); len(problems) > 0 {
+		t.Fatalf("a provider declared in another file of the module was refused: %q", problems)
+	}
+}
+
+func TestProviderLockParseErrorNamesSourceFile(t *testing.T) {
+	t.Parallel()
+	problems := providerLockProblems(map[string]string{
+		"module/00-providers.tf": "terraform {\n  ???\n}\n",
+		"module/99-data.tf":      "data \"kubernetes_nodes\" \"all\" {}\n",
+	})
+	if len(problems) != 1 || !strings.Contains(problems[0], "module/00-providers.tf:2,") {
+		t.Fatalf("parse problems = %q, want the real file and line", problems)
 	}
 }
 

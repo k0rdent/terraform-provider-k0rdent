@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -218,11 +219,12 @@ func workflowPins(name, text string, pins []dependencyPin, problems []string) ([
 // releaseRecord is a pinned version's release time from its source.
 type releaseRecord struct {
 	kind, name, version string
+	tag                 string
 	released            time.Time
 }
 
 func (r releaseRecord) String() string {
-	return fmt.Sprintf("%s %s %s released %s", r.kind, r.name, r.version, r.released.UTC().Format(time.RFC3339Nano))
+	return fmt.Sprintf("%s %s %s %s released %s", r.kind, r.name, r.version, r.tag, r.released.UTC().Format(time.RFC3339Nano))
 }
 
 // record is the release record that dates the pin: the same kind, name and
@@ -235,7 +237,7 @@ func (p dependencyPin) record(records []releaseRecord) (releaseRecord, bool) {
 		kind = "tool"
 	}
 	for _, r := range records {
-		if r.kind != kind || r.version != p.version {
+		if r.kind != kind || r.version != p.version || r.tag != p.tag {
 			continue
 		}
 		if r.name == p.name || p.pkg && strings.HasPrefix(p.name, r.name+"/") && len(r.name) > len(best.name) {
@@ -262,12 +264,16 @@ func (p dependencyPin) earlyAdoptionKey() string {
 // staleEarlyAdoptions is each earlyDependencyAdoptions entry that no pin
 // names any more.
 func staleEarlyAdoptions(pins []dependencyPin) []string {
+	return staleEarlyAdoptionsFrom(pins, earlyDependencyAdoptions)
+}
+
+func staleEarlyAdoptionsFrom(pins []dependencyPin, early map[string]string) []string {
 	pinned := map[string]bool{}
 	for _, p := range pins {
 		pinned[p.earlyAdoptionKey()] = true
 	}
 	var problems []string
-	for _, key := range slices.Sorted(maps.Keys(earlyDependencyAdoptions)) {
+	for _, key := range slices.Sorted(maps.Keys(early)) {
 		if !pinned[key] {
 			problems = append(problems, fmt.Sprintf("earlyDependencyAdoptions lists %s, which nothing pins any more. Delete the entry", key))
 		}
@@ -292,6 +298,13 @@ func dependencyAgeProblems(pins []dependencyPin, records []releaseRecord, commit
 	exceptions []securityException, exceptionsAt func(commit string) ([]securityException, error),
 	override func(dependencyPin, lineCommit, time.Time) (bool, error),
 ) []string {
+	return dependencyAgeProblemsWithEarlyAdoptions(pins, records, committed, now, exceptions, exceptionsAt, override, earlyDependencyAdoptions)
+}
+
+func dependencyAgeProblemsWithEarlyAdoptions(pins []dependencyPin, records []releaseRecord, committed func(file string, line int) (lineCommit, error), now time.Time,
+	exceptions []securityException, exceptionsAt func(commit string) ([]securityException, error),
+	override func(dependencyPin, lineCommit, time.Time) (bool, error), early map[string]string,
+) []string {
 	var problems []string
 	type group struct {
 		pin   dependencyPin
@@ -309,7 +322,7 @@ func dependencyAgeProblems(pins []dependencyPin, records []releaseRecord, commit
 			problems = append(problems, fmt.Sprintf("%s:%d, %s, was committed %s, after this run's time, %s. A commit dated in the future can't show how old a version was when it was pinned. Commit it again with the real date",
 				p.file, p.line, p.what, at.at.Format(time.RFC3339), now.UTC().Format(time.RFC3339)))
 		}
-		key := strings.Join([]string{p.file, p.kind, p.name, p.version}, " ")
+		key := strings.Join([]string{p.file, p.kind, p.name, p.version, p.tag}, " ")
 		g, ok := groups[key]
 		if !ok {
 			g = &group{pin: p, first: at}
@@ -328,16 +341,24 @@ func dependencyAgeProblems(pins []dependencyPin, records []releaseRecord, commit
 		if !ok {
 			continue
 		}
+		if h := dependencyReleaseHold(p, r); h != nil {
+			problems = append(problems, fmt.Sprintf("%s:%d takes up %s, released %s, which the %s hold covers from %s. Keep a release from before the hold or lift it in internal/repocheck/holds_test.go",
+				p.file, p.line, p.what, r.released.UTC().Format(time.RFC3339), h.vendor, h.since.Format(time.DateOnly)))
+			continue
+		}
 		if g.first.at.Sub(r.released) >= minReleaseAge {
 			continue
 		}
-		if _, early := earlyDependencyAdoptions[p.earlyAdoptionKey()]; early {
+		if _, ok := early[p.earlyAdoptionKey()]; ok {
 			continue
 		}
+		// An override that fails grants nothing. It doesn't cancel a security
+		// exception, which admits the pin as if no override existed.
+		var overrideProblems []string
 		if override != nil && p.slot != "" && !g.first.at.Before(r.released) && !g.first.at.After(now.Add(clockSkew)) {
 			allowed, err := override(p, g.first, r.released.Add(minReleaseAge))
 			if err != nil {
-				problems = append(problems, err.Error())
+				overrideProblems = []string{err.Error()}
 			} else if allowed {
 				continue
 			}
@@ -346,23 +367,49 @@ func dependencyAgeProblems(pins []dependencyPin, records []releaseRecord, commit
 		if p.kind == "module" && !p.pkg && (moduleException || p.name == toolchainModule) {
 			atPin, err := exceptionsAt(g.first.commit)
 			if err != nil {
-				problems = append(problems, err.Error())
+				problems = append(append(problems, overrideProblems...), err.Error())
 				continue
 			}
 			if refusal := youngModuleRefusal(p.file, p.line, p.name, p.version, r.released, g.first.at, now, exceptions, atPin); refusal != "" {
 				if p.slot != "" {
 					refusal = strings.TrimSuffix(refusal, ".") + ". For an explicit override, see " + overrideFile + " for the format: file module version expiry advisory required reason."
 				}
-				problems = append(problems, refusal)
+				problems = append(append(problems, overrideProblems...), refusal)
 			}
 			continue
 		}
+		problems = append(problems, overrideProblems...)
 		problems = append(problems, fmt.Sprintf("%s:%d takes up %s, which came out %s and was pinned %s, %s later. A version has to be %d days old before it's pinned. Commit it again after %s, or keep the older version. "+
 			"Only a Go module in go.mod can take a security exception",
 			p.file, p.line, p.what, r.released.UTC().Format(time.RFC3339), g.first.at.UTC().Format(time.RFC3339), g.first.at.Sub(r.released).Round(time.Minute), days,
 			r.released.Add(minReleaseAge).UTC().Format(time.RFC3339)))
 	}
 	return problems
+}
+
+func dependencyReleaseHold(p dependencyPin, r releaseRecord) *hold {
+	ecosystem := map[string]string{"module": "gomod", "action": "github-actions"}[p.kind]
+	if ecosystem == "" {
+		return nil
+	}
+	for i := range holds {
+		for _, pattern := range holds[i].ignores[ecosystem] {
+			for _, name := range []string{p.name, r.name} {
+				if dependencyHoldPatternMatches(pattern, name) && !r.released.Before(holds[i].since) {
+					return &holds[i]
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func dependencyHoldPatternMatches(pattern, name string) bool {
+	if prefix, ok := strings.CutSuffix(pattern, "/*"); ok {
+		return strings.HasPrefix(name, prefix+"/")
+	}
+	matched, err := path.Match(pattern, name)
+	return err == nil && matched
 }
 
 // fetchedReleaseTime looks a Go module version up in the records fetched
@@ -560,31 +607,47 @@ func checkDependencyPinsAreKnown(t *testing.T, files map[string]string) []depend
 // leaves behind fails until it's deleted.
 func TestDependencyPinBumpPastEarlyAdoption(t *testing.T) {
 	t.Parallel()
-	files := trackedFileTexts(t, repoRoot(t))
-	const old = "github.com/oapi-codegen/runtime v1.8.0"
-	const current = "github.com/oapi-codegen/runtime v1.9.0"
+	files := map[string]string{
+		"go.mod": "module example.com/m\n\ngo 1.26\n\nrequire github.com/oapi-codegen/runtime v1.7.0\n",
+	}
+	const old = "github.com/oapi-codegen/runtime v1.7.0"
+	const current = "github.com/oapi-codegen/runtime v1.8.0"
 	edited := maps.Clone(files)
 	edited["go.mod"] = strings.Replace(files["go.mod"], old, current, 1)
 	if edited["go.mod"] == files["go.mod"] {
-		t.Fatalf("%q isn't in go.mod, so the bump tests nothing", old)
+		t.Fatalf("%q isn't in the module fixture, so the bump tests nothing", old)
 	}
 	pins, problems := dependencyPins(edited)
 	if len(problems) > 0 {
 		t.Fatalf("reading the bumped tree: %q", problems)
 	}
+	early := map[string]string{"go.mod " + old: "an early adoption in the fixed fixture"}
 	want := "earlyDependencyAdoptions lists go.mod " + old + ", which nothing pins any more. Delete the entry"
-	if stale := staleEarlyAdoptions(pins); !slices.Contains(stale, want) {
+	if stale := staleEarlyAdoptionsFrom(pins, early); !slices.Contains(stale, want) {
 		t.Errorf("the entry the bump left behind wasn't refused: got %q, want %q", stale, want)
 	}
 	released := time.Date(2026, 11, 10, 19, 49, 28, 0, time.UTC)
 	pinned := released.Add(minReleaseAge)
-	records := []releaseRecord{{kind: "module", name: "github.com/oapi-codegen/runtime", version: "v1.9.0", released: released}}
+	records := []releaseRecord{{kind: "module", name: "github.com/oapi-codegen/runtime", version: "v1.8.0", released: released}}
+	if _, ok := (dependencyPin{kind: "module", name: "github.com/oapi-codegen/runtime", version: "v1.8.0"}).record(records); !ok {
+		t.Fatal("the fixture's v1.8.0 pin doesn't resolve its release record")
+	}
 	committed := func(string, int) (lineCommit, error) { return lineCommit{at: pinned, commit: "c1"}, nil }
 	exceptionsAt := func(string) ([]securityException, error) {
 		return nil, errors.New("a week-old bump must not need an exception lookup")
 	}
-	if problems := dependencyAgeProblems(pins, records, committed, pinned, nil, exceptionsAt, nil); len(problems) > 0 {
-		t.Fatalf("a bump past its early-adoption entry was refused: %q", problems)
+	if got := dependencyAgeProblems(pins, records, committed, pinned, nil, exceptionsAt, nil); len(got) > 0 {
+		t.Fatalf("a bump past its early-adoption entry was refused: %q", got)
+	}
+	if ageProblems := dependencyAgeProblemsWithEarlyAdoptions(pins, records, committed, pinned, nil, exceptionsAt, nil, early); len(ageProblems) > 0 {
+		t.Fatalf("a bump past its early-adoption entry was refused: %q", ageProblems)
+	}
+	young := func(string, int) (lineCommit, error) {
+		return lineCommit{at: pinned.Add(-time.Hour), commit: "c1"}, nil
+	}
+	problems = dependencyAgeProblemsWithEarlyAdoptions(pins, records, young, pinned, nil, exceptionsAt, nil, early)
+	if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "a week-old bump must not need an exception lookup") }) {
+		t.Fatalf("a one-hour-young bump didn't reach the exception path: %q", problems)
 	}
 }
 
@@ -650,14 +713,14 @@ func TestDependencyAgeRefuses(t *testing.T) {
 		}
 	}
 	records := []releaseRecord{
-		{"module", "golang.org/x/text", "v0.3.8", release},
-		{"module", "golang.org/x/crypto", "v0.60.0", release},
-		{"tool", "github.com/goreleaser/goreleaser/v2", "v2.20.5", release},
-		{"module", "golang.org/toolchain", "v0.0.1-go1.27.5.linux-amd64", release},
-		{"action", "step-security/harden-runner", sha, release},
-		{"action", "golangci/golangci-lint-action", strings.Repeat("b", 40), release.Add(-30 * 24 * time.Hour)},
-		{"release", "golangci/golangci-lint", "v2.14.0", release},
-		{"module", "github.com/getkin/kin-openapi", "v0.152.0", release},
+		{"module", "golang.org/x/text", "v0.3.8", "", release},
+		{"module", "golang.org/x/crypto", "v0.60.0", "", release},
+		{"tool", "github.com/goreleaser/goreleaser/v2", "v2.20.5", "", release},
+		{"module", "golang.org/toolchain", "v0.0.1-go1.27.5.linux-amd64", "", release},
+		{"action", "step-security/harden-runner", sha, "v2.24.0", release},
+		{"action", "golangci/golangci-lint-action", strings.Repeat("b", 40), "v9.3.0", release.Add(-30 * 24 * time.Hour)},
+		{"release", "golangci/golangci-lint", "v2.14.0", "", release},
+		{"module", "github.com/getkin/kin-openapi", "v0.152.0", "", release},
 	}
 	pins, problems := dependencyPins(tree("v0.3.8", "v0.60.0", "v2.20.5", sha, "v2.14.0", "1.27.5"))
 	if len(problems) > 0 {
@@ -734,7 +797,7 @@ func TestDependencyAgeRefuses(t *testing.T) {
 	early, _ := dependencyPins(map[string]string{"go.mod": "module example.com/m\n\ngo 1.26\n\nrequire github.com/getkin/kin-openapi v0.152.0\n"})
 	check("an early adoption", early, four, four, nil)
 	// Of a version's pins in one file, the earliest is the one judged.
-	twice := append(young(".github/workflows/ci.yml")[:1:1], dependencyPin{file: ".github/workflows/ci.yml", line: 9, kind: "action", name: "step-security/harden-runner", version: sha, what: "the same action"})
+	twice := append(young(".github/workflows/ci.yml")[:1:1], dependencyPin{file: ".github/workflows/ci.yml", line: 9, kind: "action", name: "step-security/harden-runner", version: sha, tag: "v2.24.0", what: "the same action"})
 	byLine := func(_ string, line int) (lineCommit, error) {
 		if line == 9 {
 			return lineCommit{at: four}, nil
@@ -745,6 +808,53 @@ func TestDependencyAgeRefuses(t *testing.T) {
 		return strings.Contains(s, ".github/workflows/ci.yml:9 takes up the same action")
 	}) {
 		t.Fatalf("the earlier pin of an action wasn't judged: %q", p)
+	}
+}
+
+func TestVendorHoldHonorsPathBoundary(t *testing.T) {
+	t.Parallel()
+	pin := dependencyPin{kind: "module", name: "github.com/hashicorpish/example"}
+	record := releaseRecord{kind: "module", name: pin.name, released: holds[0].since.Add(time.Hour)}
+	if got := dependencyReleaseHold(pin, record); got != nil {
+		t.Errorf("a vendor prefix without a path boundary matched the %s hold", got.vendor)
+	}
+}
+
+func TestDependencyAgeRefusesHeldReleases(t *testing.T) {
+	t.Parallel()
+	firstHold := holds[0]
+	for _, c := range []struct {
+		name string
+		pin  dependencyPin
+	}{
+		{"module", dependencyPin{file: "go.mod", line: 5, kind: "module", name: "github.com/hashicorp/go-hclog", version: "v1.6.4", what: "Go module github.com/hashicorp/go-hclog v1.6.4"}},
+		{"nested module", dependencyPin{file: "go.mod", line: 6, kind: "module", name: "github.com/hashicorp/hcl/v2", version: "v2.24.0", what: "Go module github.com/hashicorp/hcl/v2 v2.24.0"}},
+		{"action", dependencyPin{file: ".github/workflows/ci.yml", line: 8, kind: "action", name: "hashicorp/setup-terraform", version: strings.Repeat("a", 40), what: "action hashicorp/setup-terraform"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, release := range []struct {
+				name string
+				at   time.Time
+				want string
+			}{
+				{"before the hold", firstHold.since.Add(-24 * time.Hour), ""},
+				{"during the hold", firstHold.since.Add(time.Hour), firstHold.vendor + " hold"},
+			} {
+				t.Run(release.name, func(t *testing.T) {
+					pinned := release.at.Add(minReleaseAge)
+					record := releaseRecord{kind: c.pin.kind, name: c.pin.name, version: c.pin.version, released: release.at}
+					committed := func(string, int) (lineCommit, error) { return lineCommit{at: pinned, commit: "c1"}, nil }
+					noExceptions := func(string) ([]securityException, error) { return nil, nil }
+					problems := dependencyAgeProblems([]dependencyPin{c.pin}, []releaseRecord{record}, committed, pinned, nil, noExceptions, nil)
+					if release.want == "" && len(problems) > 0 {
+						t.Fatalf("a release before the hold was refused: %q", problems)
+					}
+					if release.want != "" && !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, release.want) }) {
+						t.Fatalf("no problem says %q: %q", release.want, problems)
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -805,12 +915,13 @@ func TestDependabotModuleBumpUsesLiveReleaseTime(t *testing.T) {
 	}
 }
 
-// blameCommits reads git blame once per file, for the pins' lines.
-func blameCommits(root string, now time.Time) func(string, int) (lineCommit, error) {
+// blameCommits reads git blame once per file, for the pins' lines, in the
+// work tree or, when rev is set, in that commit.
+func blameCommits(root, rev string, now time.Time) func(string, int) (lineCommit, error) {
 	cache := map[string]map[int]lineCommit{}
 	return func(file string, line int) (lineCommit, error) {
 		if cache[file] == nil {
-			lines, err := lineCommits(root, file, now)
+			lines, err := lineCommits(root, rev, file, now)
 			if err != nil {
 				return lineCommit{}, err
 			}
@@ -846,16 +957,25 @@ func TestDependenciesWereAWeekOldWhenPinned(t *testing.T) {
 		if commit == "" {
 			return exceptions, nil
 		}
+		list := exec.Command("git", "-C", root, "ls-tree", "--name-only", commit, "--", exceptionFile)
+		list.Env = testutil.GitEnv()
+		path, err := list.Output()
+		if err != nil {
+			return nil, fmt.Errorf("check for %s at %s: %w", exceptionFile, commit, err)
+		}
+		if len(path) == 0 {
+			return nil, nil
+		}
 		show := exec.Command("git", "-C", root, "show", commit+":"+exceptionFile)
 		show.Env = testutil.GitEnv()
 		raw, err := show.Output()
 		if err != nil {
-			return nil, nil //nolint:nilerr // the file didn't exist at that commit, so it excepted nothing
+			return nil, fmt.Errorf("read %s at %s: %w", exceptionFile, commit, err)
 		}
 		entries, _ := readSecurityExceptions(raw)
 		return entries, nil
 	}
-	committed := blameCommits(root, now)
+	committed := blameCommits(root, "", now)
 	recorded := fetchedReleaseTime(records)
 	historical := proxyReleaseTime(getURL)
 	released := func(name, version string) (time.Time, error) {
@@ -866,6 +986,9 @@ func TestDependenciesWereAWeekOldWhenPinned(t *testing.T) {
 	}
 	overrides := newOverrideRule(root, now, released, committed, t.Logf)
 	apply, more := overrides.check(files[overrideFile], pins)
+	// A problem in today's override file fails here on its own. Only a pin's
+	// own override error yields to a security exception, in dependencyAgeProblems.
+	// TestOverrideHistorySettled asserts both.
 	problems = append(problems, more...)
 	problems = append(problems, dependencyAgeProblems(pins, records, committed, now, exceptions, exceptionsAt, apply)...)
 	problems = append(problems, exceptionAgeProblems(exceptions, fetchedReleaseTime(records), now)...)
@@ -887,7 +1010,7 @@ func fetchRelease(p dependencyPin, get fetcher) (releaseRecord, error) {
 	switch {
 	case p.kind == "rust":
 		t, err := rustReleaseTime(get, p.version)
-		return releaseRecord{"rust", "rust", p.version, t}, err
+		return releaseRecord{"rust", "rust", p.version, "", t}, err
 	case p.kind == "module" && p.pkg:
 		var errs []error
 		for path := p.name; strings.Contains(path, "/"); path = path[:strings.LastIndex(path, "/")] {
@@ -897,17 +1020,17 @@ func fetchRelease(p dependencyPin, get fetcher) (releaseRecord, error) {
 				if err != nil {
 					return releaseRecord{}, err
 				}
-				return releaseRecord{"tool", path, p.version, t}, nil
+				return releaseRecord{"tool", path, p.version, "", t}, nil
 			}
 			errs = append(errs, err)
 		}
 		return releaseRecord{}, fmt.Errorf("no module holding %s at %s: %w", p.name, p.version, errors.Join(errs...))
 	case p.kind == "module":
 		t, err := proxyReleaseTime(get)(p.name, p.version)
-		return releaseRecord{"module", p.name, p.version, t}, err
+		return releaseRecord{"module", p.name, p.version, "", t}, err
 	case p.kind == "release":
 		t, err := githubPublished(get, p.name, p.version)
-		return releaseRecord{"release", p.name, p.version, t}, err
+		return releaseRecord{"release", p.name, p.version, "", t}, err
 	}
 	api := "https://api.github.com/repos/" + p.name + "/commits/"
 	var commit struct {
@@ -940,7 +1063,7 @@ func fetchRelease(p dependencyPin, get fetcher) (releaseRecord, error) {
 			return releaseRecord{}, fmt.Errorf("GitHub's release %s for %s couldn't be read: %w", p.tag, p.name, releaseErr)
 		}
 	}
-	return releaseRecord{"action", p.name, p.version, out}, nil
+	return releaseRecord{"action", p.name, p.version, p.tag, out}, nil
 }
 
 // goToolReleaseTime uses the later of the module proxy time and the GitHub
@@ -1082,18 +1205,18 @@ func TestDependencyReleasesFetch(t *testing.T) {
 		want releaseRecord
 		err  string
 	}{
-		{"a module", dependencyPin{kind: "module", name: "golang.org/x/text", version: "v0.3.8"}, releaseRecord{"module", "golang.org/x/text", "v0.3.8", day("2022-10-11T18:00:00Z")}, ""},
-		{"a module with capitals", dependencyPin{kind: "module", name: "github.com/BurntSushi/toml", version: "v1.5.0"}, releaseRecord{"module", "github.com/BurntSushi/toml", "v1.5.0", day("2025-03-13T00:00:00Z")}, ""},
+		{"a module", dependencyPin{kind: "module", name: "golang.org/x/text", version: "v0.3.8"}, releaseRecord{"module", "golang.org/x/text", "v0.3.8", "", day("2022-10-11T18:00:00Z")}, ""},
+		{"a module with capitals", dependencyPin{kind: "module", name: "github.com/BurntSushi/toml", version: "v1.5.0"}, releaseRecord{"module", "github.com/BurntSushi/toml", "v1.5.0", "", day("2025-03-13T00:00:00Z")}, ""},
 		{"a tool by package path", dependencyPin{kind: "module", name: "github.com/goreleaser/goreleaser/v2/cmd/x", version: "v2.20.5", pkg: true},
-			releaseRecord{"tool", "github.com/goreleaser/goreleaser/v2", "v2.20.5", day("2026-11-01T00:00:00Z")}, ""},
+			releaseRecord{"tool", "github.com/goreleaser/goreleaser/v2", "v2.20.5", "", day("2026-11-01T00:00:00Z")}, ""},
 		{"an action released after its commit", dependencyPin{kind: "action", name: "step-security/harden-runner", version: sha, tag: "v2.24.0"},
-			releaseRecord{"action", "step-security/harden-runner", sha, day("2026-12-01T00:00:00Z")}, ""},
+			releaseRecord{"action", "step-security/harden-runner", sha, "v2.24.0", day("2026-12-01T00:00:00Z")}, ""},
 		{"an action whose tag is another commit", dependencyPin{kind: "action", name: "step-security/harden-runner", version: sha, tag: "v2.23.0"}, releaseRecord{}, "tag v2.23.0 is commit \"cccc"},
 		{"an action with no release", dependencyPin{kind: "action", name: "step-security/harden-runner", version: sha, tag: "v2.22.0"},
-			releaseRecord{"action", "step-security/harden-runner", sha, day("2026-11-30T00:00:00Z")}, ""},
+			releaseRecord{"action", "step-security/harden-runner", sha, "v2.22.0", day("2026-11-30T00:00:00Z")}, ""},
 		{"an action whose release lookup fails", dependencyPin{kind: "action", name: "step-security/harden-runner", version: sha, tag: "v2.21.0"}, releaseRecord{}, "503 Service Unavailable"},
-		{"a release", dependencyPin{kind: "release", name: "golangci/golangci-lint", version: "v2.13.2"}, releaseRecord{"release", "golangci/golangci-lint", "v2.13.2", day("2026-11-02T00:00:00Z")}, ""},
-		{"a Rust channel", dependencyPin{kind: "rust", name: "rust", version: "1.97.0"}, releaseRecord{"rust", "rust", "1.97.0", day("2026-11-03T00:00:00Z")}, ""},
+		{"a release", dependencyPin{kind: "release", name: "golangci/golangci-lint", version: "v2.13.2"}, releaseRecord{"release", "golangci/golangci-lint", "v2.13.2", "", day("2026-11-02T00:00:00Z")}, ""},
+		{"a Rust channel", dependencyPin{kind: "rust", name: "rust", version: "1.97.0"}, releaseRecord{"rust", "rust", "1.97.0", "", day("2026-11-03T00:00:00Z")}, ""},
 		{"a source that can't be read", dependencyPin{kind: "module", name: "golang.org/x/net", version: "v0.99.0"}, releaseRecord{}, "404 Not Found"},
 	} {
 		got, err := fetchRelease(c.pin, get)
@@ -1105,6 +1228,47 @@ func TestDependencyReleasesFetch(t *testing.T) {
 		case c.err == "" && got != c.want:
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+func TestActionPinsUseTheirOwnTagReleaseDates(t *testing.T) {
+	t.Parallel()
+	sha := strings.Repeat("a", 40)
+	published := map[string]string{
+		"v1.0.0": "2026-11-02T00:00:00Z",
+		"v1.1.0": "2026-11-20T00:00:00Z",
+	}
+	get := func(u string) ([]byte, error) {
+		for tag, date := range published {
+			switch u {
+			case "https://api.github.com/repos/example/action/commits/" + sha:
+				return []byte(`{"sha":"` + sha + `","commit":{"committer":{"date":"2026-11-01T00:00:00Z"}}}`), nil
+			case "https://api.github.com/repos/example/action/commits/" + tag:
+				return []byte(`{"sha":"` + sha + `"}`), nil
+			case "https://api.github.com/repos/example/action/releases/tags/" + tag:
+				return []byte(`{"published_at":"` + date + `"}`), nil
+			}
+		}
+		return nil, fmt.Errorf("unexpected lookup %s", u)
+	}
+	pins := []dependencyPin{
+		{file: ".github/workflows/ci.yml", line: 4, kind: "action", name: "example/action", version: sha, tag: "v1.0.0", what: "older action tag"},
+		{file: ".github/workflows/ci.yml", line: 5, kind: "action", name: "example/action", version: sha, tag: "v1.1.0", what: "newer action tag"},
+	}
+	records := make([]releaseRecord, 0, len(pins))
+	for _, p := range pins {
+		record, err := fetchRelease(p, get)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, record)
+	}
+	pinned := time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)
+	committed := func(string, int) (lineCommit, error) { return lineCommit{at: pinned, commit: "c1"}, nil }
+	noExceptions := func(string) ([]securityException, error) { return nil, nil }
+	problems := dependencyAgeProblems(pins, records, committed, pinned, nil, noExceptions, nil)
+	if len(problems) != 1 || !strings.Contains(problems[0], "ci.yml:5 takes up newer action tag") || !strings.Contains(problems[0], "came out 2026-11-20T00:00:00Z") {
+		t.Fatalf("the two tags weren't dated independently: %q", problems)
 	}
 }
 

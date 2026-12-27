@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,21 @@ import (
 func TestMain(m *testing.M) {
 	testutil.IsolateGitEnv()
 	os.Exit(m.Run())
+}
+
+func TestGoldenCommitsRejectsNonHexRevListOutput(t *testing.T) {
+	dir := t.TempDir()
+	bad := strings.Repeat("g", 40)
+	script := "#!/bin/sh\n[ \"$1 $2\" = 'rev-list --end-of-options' ] || exit 1\nprintf '%s\\n' " + bad + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	var stderr bytes.Buffer
+	code := run(dir, []string{"main..HEAD"}, &bytes.Buffer{}, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "invalid Git object ID") {
+		t.Fatalf("rev-list returned %q, got exit %d and stderr %q", bad, code, stderr.String())
+	}
 }
 
 func TestGoldenCommits(t *testing.T) {
@@ -36,8 +52,8 @@ func TestGoldenCommits(t *testing.T) {
 	}{
 		{name: "separate changes", args: []string{base + ".." + clean}, stdout: "none of 3 commits"},
 		{name: "mixed changes", args: []string{base + ".." + end}, status: 1, stderr: []string{
-			mixed + "  golden with code", "golden: " + golden,
-			"code:   internal/provider/cluster.go", "1 of 5 commits",
+			mixed + "  golden with code", `golden: "` + golden + `"`,
+			`code:   "internal/provider/cluster.go"`, "1 of 5 commits",
 		}},
 		{name: "empty range", args: []string{end + ".." + end}, stdout: "none of 0 commits"},
 		{name: "missing range", status: 2, stderr: []string{"usage:"}},
@@ -82,7 +98,7 @@ func TestGoldenCommitsRefusesMixedChangesInMergeCommit(t *testing.T) {
 	if status := run(repo, []string{base + ".." + merge}, &out, &stderr); status != 1 {
 		t.Fatalf("exit = %d, want 1\nstdout: %s\nstderr: %s", status, &out, &stderr)
 	}
-	for _, want := range []string{merge + "  merge with golden and code", "golden: " + golden, "code:   " + code} {
+	for _, want := range []string{merge + "  merge with golden and code", `golden: "` + golden + `"`, `code:   "` + code + `"`} {
 		if !strings.Contains(stderr.String(), want) {
 			t.Errorf("stderr = %s, want %s", &stderr, want)
 		}
@@ -174,7 +190,7 @@ func TestGoldenCommitsChecksOnlyMergeResolutions(t *testing.T) {
 				replaceFixtureFile(t, repo, goldenDir+"create.golden", "main", "main one")
 				commitFiles(t, repo, "main golden one")
 			}
-			mergeOut, err := git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+			mergeOut, err := fixtureGit(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
 				"-c", "core.hooksPath=/dev/null", "merge", "--no-ff", "--no-edit", "--no-gpg-sign", "side")
 			if err != nil && !tc.conflict {
 				t.Fatalf("clean merge failed: %v\n%s", err, mergeOut)
@@ -230,13 +246,15 @@ func TestGoldenCommitsRecognizesQuotedPaths(t *testing.T) {
 	repo := t.TempDir()
 	repoGit(t, repo, "init", "-q")
 	base := commitFiles(t, repo, "base", "main.go")
-	golden := goldenDir + "résumé.golden"
-	code := "internal/provider/résumé.go"
-	commit := commitFiles(t, repo, "mixed with non-ASCII paths", golden, code)
+	golden := goldenDir + "résumé\nchange.golden"
+	code := "internal/provider/résumé\x1bchange.go"
+	commit := commitFiles(t, repo, "mixed with control characters in paths", golden, code)
 	var out, stderr bytes.Buffer
 	result := run(repo, []string{base + ".." + commit}, &out, &stderr)
-	if result != 1 || !strings.Contains(stderr.String(), golden) || !strings.Contains(stderr.String(), code) {
-		t.Fatalf("mixed non-ASCII filenames must be refused, got exit %d\n%s\n%s", result, &out, &stderr)
+	if result != 1 || strings.Contains(stderr.String(), golden) || strings.Contains(stderr.String(), code) ||
+		!strings.Contains(stderr.String(), `golden: "`+goldenDir+`résumé\nchange.golden"`) ||
+		!strings.Contains(stderr.String(), `code:   "internal/provider/résumé\x1bchange.go"`) {
+		t.Fatalf("mixed changes should report both paths with control characters escaped, got exit %d and stderr %q", result, &stderr)
 	}
 }
 
@@ -280,9 +298,16 @@ func commitFiles(t *testing.T, repo, message string, files ...string) string {
 
 func repoGit(t *testing.T, repo string, args ...string) string {
 	t.Helper()
-	got, err := git(repo, args...)
+	got, err := fixtureGit(repo, args...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return got
+}
+
+func fixtureGit(repo string, args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = repo
+	raw, err := cmd.CombinedOutput()
+	return string(raw), err
 }

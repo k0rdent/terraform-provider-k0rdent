@@ -1085,7 +1085,7 @@ The same run against an endpoint that already exists, instead of the fake,
 with the walkthrough's directories alone. The endpoint's host picks the
 landscape:
 
-- On this machine, the kind stack [`make real-api-stack`](#make-real-api-stack)
+- On this machine, the kind stack [`make real-api-stack`](#set-up-the-stack)
   builds. Source the env file it writes and run:
 
   ```sh

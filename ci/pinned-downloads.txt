@@ -114,3 +114,7 @@ terraform 1.17.3 darwin_arm64 1ec818694f4905a016f34daf131ea6e8a058d1c8fb031eca3b
 terraform 1.17.3 linux_amd64 c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510
 terraform 1.17.3 linux_arm64 f776c79bfd8ab9c2ddef36a2a2c27b8b44f9cd0ab56f7e6ce1e39e5884a985db
 terraform 1.17.3 released 2026-12-02T13:43:53.934Z
+
+# scorecard_checksums.txt on the GitHub release.
+scorecard 5.7.0 linux_amd64 3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3
+scorecard 5.7.0 released 2026-11-19T03:18:48Z

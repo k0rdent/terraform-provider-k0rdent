@@ -78,14 +78,22 @@ var holds = []hold{{
 	clis: []string{"terraform"},
 }}
 
-// dependabotIgnores is each ecosystem's whole-dependency ignore entries in
-// a dependabot.yml, and a problem for an entry that only ignores some
-// versions, which a hold can't be.
-func dependabotIgnores(raw []byte) (map[string][]string, []string, error) {
+type dependabotUpdate struct {
+	ecosystem   string
+	directories []string
+	ignores     []string
+}
+
+// dependabotIgnores retains each update stanza's directories and whole-
+// dependency ignores. A problem is returned for an entry that ignores only
+// some versions, which a hold can't be.
+func dependabotIgnores(raw []byte) ([]dependabotUpdate, []string, error) {
 	var config struct {
 		Updates []struct {
-			Ecosystem string `yaml:"package-ecosystem"`
-			Ignore    []struct {
+			Ecosystem   string   `yaml:"package-ecosystem"`
+			Directory   string   `yaml:"directory"`
+			Directories []string `yaml:"directories"`
+			Ignore      []struct {
 				Name        string   `yaml:"dependency-name"`
 				Versions    []string `yaml:"versions"`
 				UpdateTypes []string `yaml:"update-types"`
@@ -95,23 +103,28 @@ func dependabotIgnores(raw []byte) (map[string][]string, []string, error) {
 	if err := yaml.Unmarshal(raw, &config); err != nil {
 		return nil, nil, err
 	}
-	ignores := map[string][]string{}
+	var updates []dependabotUpdate
 	var partial []string
 	for _, u := range config.Updates {
+		update := dependabotUpdate{ecosystem: u.Ecosystem, directories: u.Directories}
+		if u.Directory != "" {
+			update.directories = append(update.directories, u.Directory)
+		}
 		for _, i := range u.Ignore {
 			if len(i.Versions) > 0 || len(i.UpdateTypes) > 0 {
 				partial = append(partial, fmt.Sprintf("%s ignores only some updates to %s", u.Ecosystem, i.Name))
 			}
-			ignores[u.Ecosystem] = append(ignores[u.Ecosystem], i.Name)
+			update.ignores = append(update.ignores, i.Name)
 		}
+		updates = append(updates, update)
 	}
-	return ignores, partial, nil
+	return updates, partial, nil
 }
 
 // holdIgnoreProblems holds dependabot.yml's ignore entries to the holds: each
 // hold's patterns ignored in full, and nothing ignored that no hold explains.
 func holdIgnoreProblems(raw []byte, holds []hold) []string {
-	ignored, problems, err := dependabotIgnores(raw)
+	updates, problems, err := dependabotIgnores(raw)
 	if err != nil {
 		return []string{fmt.Sprintf("dependabot.yml doesn't parse: %v", err)}
 	}
@@ -127,18 +140,25 @@ func holdIgnoreProblems(raw []byte, holds []hold) []string {
 			want[eco] = append(want[eco], names...)
 		}
 	}
-	ecosystems := slices.Concat(slices.Collect(maps.Keys(want)), slices.Collect(maps.Keys(ignored)))
-	slices.Sort(ecosystems)
-	for _, eco := range slices.Compact(ecosystems) {
-		have, need := slices.Sorted(slices.Values(ignored[eco])), slices.Sorted(slices.Values(want[eco]))
-		for _, n := range need {
-			if !slices.Contains(have, n) {
-				problems = append(problems, fmt.Sprintf("dependabot.yml's %s updates don't ignore %s, which a hold in internal/repocheck/holds_test.go names", eco, n))
+	ignored := map[string][]string{}
+	for _, update := range updates {
+		ignored[update.ecosystem] = append(ignored[update.ecosystem], update.ignores...)
+		for _, name := range slices.Sorted(slices.Values(want[update.ecosystem])) {
+			if !slices.Contains(update.ignores, name) {
+				problems = append(problems, fmt.Sprintf("dependabot.yml's %s updates don't ignore %s in %s, which a hold in internal/repocheck/holds_test.go names",
+					update.ecosystem, name, strings.Join(update.directories, ", ")))
 			}
 		}
-		for _, n := range have {
-			if !slices.Contains(need, n) {
-				problems = append(problems, fmt.Sprintf("dependabot.yml's %s updates ignore %s, which no hold in internal/repocheck/holds_test.go explains", eco, n))
+	}
+	for _, eco := range slices.Sorted(maps.Keys(want)) {
+		if _, ok := ignored[eco]; !ok {
+			problems = append(problems, fmt.Sprintf("dependabot.yml has no %s update stanza for the hold in internal/repocheck/holds_test.go", eco))
+		}
+	}
+	for _, eco := range slices.Sorted(maps.Keys(ignored)) {
+		for _, name := range slices.Sorted(slices.Values(ignored[eco])) {
+			if !slices.Contains(want[eco], name) {
+				problems = append(problems, fmt.Sprintf("dependabot.yml's %s updates ignore %s, which no hold in internal/repocheck/holds_test.go explains", eco, name))
 			}
 		}
 	}
@@ -197,6 +217,26 @@ func TestHoldsMatchDependabotRefuse(t *testing.T) {
 			}
 		})
 	}
+	split := strings.Replace(raw, "directories: [/, /ci/gosec, /ci/gitleaks, /ci/osv-scanner]", "directories: [/, /ci/gitleaks, /ci/osv-scanner]", 1)
+	split = strings.Replace(split, "  - package-ecosystem: github-actions\n", "  - package-ecosystem: gomod\n    directory: /ci/gosec\n    schedule:\n      interval: weekly\n  - package-ecosystem: github-actions\n", 1)
+	problems := holdIgnoreProblems([]byte(split), holds)
+	if !slices.ContainsFunc(problems, func(p string) bool {
+		return strings.Contains(p, "/ci/gosec") && strings.Contains(p, "github.com/hashicorp/*")
+	}) {
+		t.Fatalf("the split /ci/gosec stanza without the hold ignore passed: %q", problems)
+	}
+
+	missingGo := []byte(`updates:
+  - package-ecosystem: github-actions
+    directory: /
+    ignore:
+      - dependency-name: "hashicorp/*"
+`)
+	problems = holdIgnoreProblems(missingGo, holds)
+	if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "no gomod update stanza") }) {
+		t.Fatalf("a missing Go update stanza passed: %q", problems)
+	}
+
 	// A hold whose review date isn't after its start never comes up.
 	undated := slices.Clone(holds)
 	undated[0].review = time.Time{}

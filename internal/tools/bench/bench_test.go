@@ -2,25 +2,17 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
-
-func TestResolvedCommandValidatesInput(t *testing.T) {
-	for _, path := range []string{"", "bad\x00path"} {
-		if _, err := resolvedCommand(path); err == nil {
-			t.Errorf("resolvedCommand accepted path %q", path)
-		}
-	}
-	if _, err := resolvedCommand("ps", "bad\x00argument"); err == nil {
-		t.Error("resolvedCommand accepted an argument with a NUL byte")
-	}
-}
 
 func TestBenchRelativeCLI(t *testing.T) {
 	dir := t.TempDir()
@@ -28,10 +20,11 @@ func TestBenchRelativeCLI(t *testing.T) {
 	if err := os.WriteFile("terraform", []byte("#!/bin/sh\nprintf fixture"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cmd, err := resolvedCommand("./terraform")
+	cli, err := execpath.PinTerraformCLI("./terraform")
 	if err != nil {
 		t.Fatal(err)
 	}
+	cmd := exec.Command(cli.Path(), "version")
 	cmd.Dir = t.TempDir()
 	if out, err := cmd.Output(); err != nil || string(out) != "fixture" {
 		t.Fatalf("relative Terraform in another working directory: %v, %q", err, out)
@@ -259,6 +252,17 @@ func TestTheBudgetNamesEachBreach(t *testing.T) {
 	}
 }
 
+func TestNightlyRunsBudgetAtConfigurationScale(t *testing.T) {
+	raw, err := os.ReadFile("../../../.github/workflows/nightly.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "make bench BENCH_SIZES=100,500,1000 BENCH_PARALLELISM=10 BENCH_BUDGET=internal/tools/bench/budget.json"
+	if !strings.Contains(string(raw), want) {
+		t.Errorf("nightly does not run the budget at configuration scale, want %q", want)
+	}
+}
+
 func TestTheCommittedBudgetHoldsThePublishedFigures(t *testing.T) {
 	b, err := readBudget("budget.json")
 	if err != nil {
@@ -295,5 +299,26 @@ func TestTheCommittedBudgetHoldsThePublishedFigures(t *testing.T) {
 	}
 	if breaches := b.check(results{Measurements: published}); len(breaches) != 0 {
 		t.Errorf("the published figures break the committed budget: %v", breaches)
+	}
+}
+
+func TestBenchPhaseArguments(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct{ phase, want string }{
+		{"apply", "apply -auto-approve -input=false -no-color -parallelism=4"},
+		{"plan", "plan -detailed-exitcode -input=false -no-color -lock=false -parallelism=4"},
+		{"refresh", "plan -refresh-only -detailed-exitcode -input=false -no-color -lock=false -parallelism=4"},
+		{"destroy", "destroy -auto-approve -input=false -no-color -parallelism=4"},
+	} {
+		got, err := benchPhaseArgs(tt.phase, 4)
+		if err != nil || strings.Join(got, " ") != tt.want {
+			t.Errorf("phase %s: %q, %v, want %s", tt.phase, got, err, tt.want)
+		}
+	}
+	if _, err := benchPhaseArgs("output", 4); err == nil {
+		t.Error("accepted an unsupported operation")
+	}
+	if _, err := benchPhaseArgs("plan", -1); err == nil {
+		t.Error("accepted a negative parallelism")
 	}
 }

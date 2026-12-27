@@ -3,6 +3,7 @@ package repocheck
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -121,6 +122,8 @@ type overrideRule struct {
 	committed func(string, int) (lineCommit, error)
 	read      func(rev, name string) (string, error)
 	mergeBase func() (string, error)
+	parents   func(commit string) ([]string, error)
+	blame     func(rev string) func(string, int) (lineCommit, error)
 	requires  func(module.Version) ([]*modfile.Require, error)
 	logf      func(string, ...any)
 }
@@ -142,6 +145,16 @@ func newOverrideRule(root string, now time.Time, released func(string, string) (
 			}
 			return strings.TrimSpace(string(raw)), nil
 		}),
+		parents: func(commit string) ([]string, error) {
+			cmd := exec.Command("git", "-C", root, "rev-parse", commit+"^@")
+			cmd.Env = testutil.GitEnv()
+			raw, err := cmd.Output()
+			if err != nil {
+				return nil, fmt.Errorf("list the parents of %s for dependency overrides: %w", commit, err)
+			}
+			return strings.Fields(string(raw)), nil
+		},
+		blame:    func(rev string) func(string, int) (lineCommit, error) { return blameCommits(root, rev, now) },
 		requires: overrideRequirements(getURL), logf: logf,
 	}
 }
@@ -156,21 +169,14 @@ func (r overrideRule) check(raw string, pins []dependencyPin) (func(dependencyPi
 			return false, nil
 		}
 		if first.commit != "" {
-			saved, err := r.read(first.commit, overrideFile)
+			atPin, err := r.approvalAtPin(p, first)
 			if err != nil {
 				return false, err
 			}
-			oldEntries, _ := readOverrides(saved)
-			if active {
-				if !slices.ContainsFunc(oldEntries, func(e overrideEntry) bool { return approved.matches(e, p.overrideKey().Version) }) {
-					return false, fmt.Errorf("%s:%d: commit the explicit override in the same commit as %s", p.file, p.line, p.what)
-				}
-			} else {
-				historical, err := r.historical(p, first, oldEntries)
-				if err != nil {
-					return false, err
-				}
-				approved = historical
+			if !active {
+				approved = atPin
+			} else if atPin.expires.IsZero() || !approved.matches(atPin.entry, p.overrideKey().Version) {
+				return false, fmt.Errorf("%s:%d: commit the explicit override in the same commit as %s", p.file, p.line, p.what)
 			}
 		}
 		if approved.expires.IsZero() || !first.at.Before(approved.expires) {
@@ -182,43 +188,58 @@ func (r overrideRule) check(raw string, pins []dependencyPin) (func(dependencyPi
 }
 
 // Removing an expired required pin must not revoke the other approvals in
-// its row. Each pin still needs its original reason and expiry in history.
+// its row. A required pin may also move to a row of its own once its primary
+// is deleted. Each pin still needs its original reason and expiry in history.
 func (a approvedOverride) matches(saved overrideEntry, pin module.Version) bool {
+	own := len(a.entry.targets) == 1 && a.entry.targets[0].Version == pin
 	return a.entry.file == saved.file && a.entry.advisory == saved.advisory && a.entry.reason == saved.reason &&
-		a.entry.targets[0] == saved.targets[0] && slices.Contains(saved.targets, overrideTarget{pin, a.expires})
+		(own || a.entry.targets[0] == saved.targets[0]) && slices.Contains(saved.targets, overrideTarget{pin, a.expires})
 }
 
-func (r overrideRule) historical(p dependencyPin, first lineCommit, entries []overrideEntry) (approvedOverride, error) {
-	var matching []overrideEntry
-	for _, e := range entries {
-		if e.file == p.file && slices.ContainsFunc(e.targets, func(target overrideTarget) bool { return target.Version == p.overrideKey().Version }) {
-			matching = append(matching, e)
-		}
-	}
-	if len(matching) == 0 {
-		return approvedOverride{}, nil
-	}
-	if err := r.validateAgainstBase(p); err != nil {
-		return approvedOverride{}, err
-	}
-	manifest, err := r.read(first.commit, p.file)
+// approvalAtPin is what the override file in the commit that pinned p
+// approved for it. When a row there names p, the whole copy must pass this
+// rule as of that commit. A problem in any row voids every approval in it.
+func (r overrideRule) approvalAtPin(p dependencyPin, first lineCommit) (approvedOverride, error) {
+	saved, err := r.read(first.commit, overrideFile)
 	if err != nil {
 		return approvedOverride{}, err
 	}
-	pins, problems := dependencyPins(map[string]string{p.file: manifest})
-	if len(problems) != 0 {
-		return approvedOverride{}, fmt.Errorf("read %s at %s: %s", p.file, first.commit, strings.Join(problems, "; "))
+	entries, problems := readOverrides(saved)
+	files := map[string]string{}
+	for _, e := range entries {
+		files[e.file] = ""
+	}
+	if !slices.ContainsFunc(entries, func(e overrideEntry) bool {
+		return e.file == p.file && slices.ContainsFunc(e.targets, func(target overrideTarget) bool { return target.Version == p.overrideKey().Version })
+	}) {
+		return approvedOverride{}, nil
+	}
+	if err = r.validateAgainstBase(p); err != nil {
+		return approvedOverride{}, err
+	}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if files[name], err = r.read(first.commit, name); err != nil {
+			return approvedOverride{}, err
+		}
+	}
+	pins, more := dependencyPins(files)
+	if len(more) != 0 {
+		return approvedOverride{}, fmt.Errorf("read pins at %s: %s", first.commit, strings.Join(more, "; "))
 	}
 	r.now = first.at
-	r.committed = func(string, int) (lineCommit, error) { return first, nil }
+	// Each pin in the copy keeps the commit that pinned it there, so it is
+	// compared only with that commit's parents.
+	if r.blame != nil {
+		r.committed = r.blame(first.commit)
+	}
 	// The current pin was compared to the target above. The other pins in
-	// the recorded row may have moved on since that historical approval.
+	// the recorded rows may have moved on since that historical approval.
 	r.mergeBase = nil
 	// Stale-row warnings name lines in the current file, not this old copy.
 	r.logf = func(string, ...any) {}
-	index, problems := r.index(matching, pins)
-	if len(problems) != 0 {
-		return approvedOverride{}, fmt.Errorf("override in %s: %s", first.commit, strings.Join(problems, "; "))
+	index, more := r.index(entries, pins)
+	if problems = append(problems, more...); len(problems) != 0 {
+		return approvedOverride{}, fmt.Errorf("%s:%d: %s in %s approves nothing for %s: %s", p.file, p.line, overrideFile, first.commit, p.what, strings.Join(problems, "; "))
 	}
 	return index[p.overrideKey()], nil
 }
@@ -309,14 +330,29 @@ func (r overrideRule) validateUpgrade(p dependencyPin, released, expires time.Ti
 	if first.at.Before(released) || !first.at.Before(expires) || first.at.After(r.now.Add(clockSkew)) {
 		return fmt.Errorf("%s was pinned outside its override period", p.what)
 	}
-	if err := r.validateAgainstBase(p); err != nil {
+	if err = r.validateAgainstBase(p); err != nil {
 		return err
 	}
-	parent := "HEAD"
+	parents := []string{"HEAD"}
 	if first.commit != "" {
-		parent = first.commit + "^"
+		parents = []string{first.commit + "^"}
 	}
-	return r.validateAgainstRevision(p, parent)
+	// A merge's other parents count too. A commit with none listed, as at a
+	// shallow clone's edge, has nothing to compare with.
+	if first.commit != "" && r.parents != nil {
+		if parents, err = r.parents(first.commit); err != nil {
+			return err
+		}
+		if len(parents) == 0 {
+			return fmt.Errorf("%s was pinned in %s, which has no parent commit to compare it with", p.what, first.commit)
+		}
+	}
+	for _, parent := range parents {
+		if err := r.validateAgainstRevision(p, parent); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r overrideRule) validateAgainstBase(p dependencyPin) error {
