@@ -16,23 +16,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-func clusterCreateLookup(h heldCluster, observed *clusterCreateObservation) func(context.Context, string) createLookup {
-	return func(ctx context.Context, id string) createLookup {
-		lookup := h
-		lookup.id = id
-		a := lookup.get(ctx)
-		switch a.kind {
-		case clusterGone:
-			return createLookup{}
-		case clusterUnbound:
-			observed.see(*a.cluster)
-			return createLookup{found: true, token: createTokenOf(presentMap(a.cluster.Tags)), uid: a.uid}
-		default:
-			return createLookup{resp: a.response, body: a.raw, err: a.transport}
-		}
-	}
-}
-
 // adoptCluster is import's unattended counterpart: it checks without creating,
 // and absence is a clean exit.
 func adoptCluster(ctx context.Context, c convergingCreate) (createOutcome, createdAs, diag.Diagnostics) {

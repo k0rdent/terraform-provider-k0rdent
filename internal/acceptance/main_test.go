@@ -119,6 +119,7 @@ func run(m *testing.M) (int, error) {
 		return 0, fmt.Errorf("making a scratch directory: %w", mkErr)
 	}
 	defer func() { _ = os.RemoveAll(scratch) }()
+	pipelineScratch = scratch
 
 	bin, err := fakeserver.Build(scratch, nil)
 	if err != nil {

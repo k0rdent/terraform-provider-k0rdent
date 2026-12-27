@@ -76,11 +76,11 @@ zizmor: ## Audit the workflows and dependabot.yml for security problems with the
 	# actionlint covers syntax, expressions and shell, and zizmor the security
 	# patterns. The findings it's told to ignore, and why, are in
 	# .github/zizmor.yml.
-	./scripts/check-workflows.sh
+	go run ./internal/tools/repoaudit workflows
 
 .PHONY: zizmor-test
 zizmor-test: ## Prove zizmor fails on a planted expression, tag pin and kept token, and on an unparseable workflow
-	./scripts/tests/test-workflows.sh
+	REPOCHECK_RELEASE_TOOLS=1 go test ./internal/repocheck -count=1 -run '^TestReleaseWorkflowAudit$$'
 
 .PHONY: build
 build: ## Compile the provider binary
@@ -150,6 +150,14 @@ testacc-real: ## Acceptance tests against a real API. CREATES REAL RESOURCES. Ne
 	@test -n "$(ACC_REAL_CONFIRM)" || { echo "testacc-real: set ACC_REAL_CONFIRM to the endpoint's host" >&2; exit 2; }
 	@tf="$$(command -v $(TF_BIN))" || { echo "testacc-real: $(TF_BIN) is not on PATH" >&2; exit 1; }; \
 	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ -count=1 -timeout 6h -parallel $(TESTACC_REAL_PARALLEL) -v $(if $(RUN),-run '$(RUN)')
+
+.PHONY: testacc-pipeline
+testacc-pipeline: ## Pipeline acceptance tests against the local fake. RUN=<regexp> narrows them, TF_BIN=tofu selects OpenTofu
+	@$(MAKE) --no-print-directory testacc RUN='$(if $(RUN),$(RUN),^TestAccPipeline)'
+
+.PHONY: testacc-pipeline-real
+testacc-pipeline-real: ## Pipeline acceptance tests against a real API. CREATES REAL RESOURCES. Needs the same environment as testacc-real
+	@$(MAKE) --no-print-directory testacc-real RUN='$(if $(RUN),$(RUN),^TestAccPipeline)'
 
 .PHONY: testing-matrix
 testing-matrix: ## make testacc, rewriting docs/testing-matrix.md from what it saw instead of checking it
@@ -403,11 +411,11 @@ public-text-test: ## Prove public-text-check fails on a planted hit, passes an a
 
 .PHONY: secrets-check
 secrets-check: ## Scan the tracked files for secrets with the pinned gitleaks
-	./scripts/check-secrets.sh
+	go run ./internal/tools/repoaudit secrets
 
 .PHONY: secrets-test
 secrets-test: ## Prove secrets-check fails on a planted token and passes the fake's credentials
-	./scripts/tests/test-secrets.sh
+	REPOCHECK_RELEASE_TOOLS=1 go test ./internal/repocheck -count=1 -run '^TestReleaseSecretScan$$'
 
 .PHONY: hooks
 hooks: ## Opt in to the pre-commit and commit-msg hooks in scripts/hooks for this clone
@@ -427,11 +435,11 @@ GOLDEN_BASE ?= origin/main
 golden-commits-check: ## Refuse a commit that changes a lifecycle golden with a non-test Go file. GOLDEN_RANGE=<base>..<head>, or the commits since GOLDEN_BASE
 	@range="$(GOLDEN_RANGE)"; \
 	if [ -z "$$range" ]; then base="$$(git merge-base HEAD $(GOLDEN_BASE))" || exit 1; range="$$base..HEAD"; fi; \
-	./scripts/check-golden-commits.sh "$$range"
+	go run ./internal/tools/goldencommits "$$range"
 
 .PHONY: golden-commits-test
 golden-commits-test: ## Prove golden-commits-check refuses a golden committed with provider code and passes one on its own
-	./scripts/tests/test-golden-commits.sh
+	go test ./internal/tools/goldencommits -count=1
 
 .PHONY: doc-commands-test
 doc-commands-test: ## Prove doc-commands fails on each kind of comment and passes clean blocks
@@ -517,7 +525,7 @@ release-config-test: ## Verify the README dev_overrides selector; go test checks
 
 .PHONY: install-syft-test
 install-syft-test: ## Refuse a syft download whose checksum isn't the pinned one
-	./scripts/tests/test-install-syft.sh
+	REPOCHECK_RELEASE_TOOLS=1 go test ./internal/repocheck -count=1 -run '^TestReleaseTools$$'
 
 .PHONY: workflow-actions-test
 workflow-actions-test: ## Refuse an unpinned action, a kept token or keyring, or a vulncheck that skips the release Go

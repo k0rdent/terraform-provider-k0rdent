@@ -22,8 +22,8 @@ import (
 const budgetPath = "../../ci/unknown-budget.json"
 
 // TestAccPlanQuality holds two promises the walkthrough makes, for every
-// directory but nodes/, as make plan-quality does. After each apply, `plan
-// -refresh-only` finds nothing: no resource drifted, no output moved. And the
+// directory but nodes/, as make plan-quality does. After each apply, normal
+// and refresh-only plans find no drift, resource action or output change. The
 // first plan of each directory, and in full/ a plan that changes one
 // display_name and one that edits one security group rule, are held to
 // ci/unknown-budget.json. UNKNOWN_BUDGET_WRITE=1 rewrites the budget from the
@@ -61,11 +61,14 @@ func TestAccPlanQuality(t *testing.T) { //nolint:paralleltest // look/ lists eve
 					}
 					writeFile(t, filepath.Join(dir, scenario+".json"), string(raw))
 				}
-				if oneUpdate && !strings.Contains(out, "Plan: 0 to add, 1 to change, 0 to destroy.") {
-					t.Fatalf("%s: the plan isn't one update in place:\n%s", scenario, out)
+				if oneUpdate {
+					if !strings.Contains(out, "Plan: 0 to add, 1 to change, 0 to destroy.") {
+						t.Fatalf("%s: the plan isn't one update in place:\n%s", scenario, out)
+					}
+					requireKnownMetadataPlan(t, scenario, plans[scenario])
 				}
 				w.run("apply", "-auto-approve", "-input=false", "plan.bin")
-				w.refreshesClean("after " + scenario)
+				w.replansClean("after " + scenario)
 			}
 			apply(name, false)
 			if strings.HasPrefix(name, "full") {
@@ -110,17 +113,26 @@ func (w walkthroughDir) rename(address string) {
 
 var displayName = regexp.MustCompile(`(?m)^(  display_name += )(.+)$`)
 
-// refreshesClean runs a refresh-only plan that has to find nothing.
-func (w walkthroughDir) refreshesClean(when string) {
+func (w walkthroughDir) replansClean(when string) {
 	w.t.Helper()
-	_, err := w.try("plan", "-refresh-only", "-detailed-exitcode", "-input=false", "-out=refresh.bin")
+	w.checkCleanPlan(when, "normal")
+	w.checkCleanPlan(when, "refresh-only", "-refresh-only")
+}
+
+func (w walkthroughDir) checkCleanPlan(when, mode string, opts ...string) {
+	w.t.Helper()
+	args := append([]string{"plan", "-detailed-exitcode", "-input=false", "-out=replan.bin"}, opts...)
+	_, err := w.try(args...)
 	var exit *exec.ExitError
 	two := errors.As(err, &exit) && exit.ExitCode() == 2
 	if err != nil && !two {
-		w.t.Fatalf("%s: the refresh-only plan %s failed: %v", w.name, when, err)
+		w.t.Fatalf("%s: the %s plan %s failed: %v", w.name, mode, when, err)
 	}
-	if found := refreshFindings(w.plan("refresh.bin"), two); len(found) > 0 {
-		w.t.Fatalf("%s: the refresh-only plan %s found:\n%s", w.name, when, strings.Join(found, "\n"))
+	if found := refreshFindings(w.plan("replan.bin"), two); len(found) > 0 {
+		w.t.Fatalf("%s: the %s plan %s found:\n%s", w.name, mode, when, strings.Join(found, "\n"))
+	}
+	if two && mode == "normal" {
+		w.t.Fatalf("%s: the normal plan %s exited 2 with nothing reported", w.name, when)
 	}
 }
 

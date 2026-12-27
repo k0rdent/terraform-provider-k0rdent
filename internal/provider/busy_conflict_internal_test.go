@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -167,7 +168,12 @@ const (
 // createPeering runs a peering Create against the fake, to remote.
 func createPeering(t *testing.T, f *busyFake, remote string, timeout time.Duration) resource.CreateResponse {
 	t.Helper()
-	r := &vpcPeeringResource{meta: testClusterMeta(t, f.serve().URL, timeout)}
+	return createPeeringWithMeta(t, remote, testClusterMeta(t, f.serve().URL, timeout))
+}
+
+func createPeeringWithMeta(t *testing.T, remote string, meta *Meta) resource.CreateResponse {
+	t.Helper()
+	r := &vpcPeeringResource{meta: meta}
 	raw, s := testValue(t, r, map[string]tftypes.Value{
 		"id": str("p1"), "vpc": str("near"), "region": str("test"), "project": str("test"),
 		"remote_vpc": str(remote),
@@ -287,21 +293,32 @@ func TestAPeeringWaitsForARemoteVPCInItsOwnProject(t *testing.T) {
 // A wait the timeout ends is reported with the platform's own refusal, so
 // the reason and the request id still reach the user.
 func TestAPeeringWaitThatRunsOutReportsTheRefusal(t *testing.T) {
-	f := newBusyFake(t)
-	f.refusals[peerings] = 1
-	f.reads[nearVPC] = []string{"updating"}
-
-	resp := createPeering(t, f, farVPC, 50*time.Millisecond)
-	assertConflictReported(t, resp.Diagnostics)
-	if detail := resp.Diagnostics.Errors()[0].Detail(); !strings.Contains(detail, "timed out waiting") {
-		t.Errorf("the error doesn't say the wait ran out:\n%s", detail)
-	}
-	if got := f.sent(peerings); got != 1 {
-		t.Errorf("the create was sent %d times, want 1", got)
-	}
-	if !resp.State.Raw.IsNull() {
-		t.Errorf("state was written for a create the platform refused: %v", resp.State.Raw)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f := newBusyFake(t)
+		f.refusals[peerings] = 1
+		f.reads[nearVPC] = []string{"updating"}
+		client, err := k0rdent.NewClientWithResponses("http://test.invalid", k0rdent.WithHTTPClient(doerFunc(func(req *http.Request) (*http.Response, error) {
+			recorder := httptest.NewRecorder()
+			f.handle(recorder, req)
+			return recorder.Result(), nil
+		})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta := &Meta{Client: client, Region: "test", Project: "test",
+			Wait: waitConfig{Timeout: 50 * time.Millisecond, Interval: 10 * time.Millisecond}}
+		resp := createPeeringWithMeta(t, farVPC, meta)
+		assertConflictReported(t, resp.Diagnostics)
+		if detail := resp.Diagnostics.Errors()[0].Detail(); !strings.Contains(detail, "timed out waiting") {
+			t.Errorf("the error doesn't say the wait ran out:\n%s", detail)
+		}
+		if got := f.sent(peerings); got != 1 {
+			t.Errorf("the create was sent %d times, want 1", got)
+		}
+		if !resp.State.Raw.IsNull() {
+			t.Errorf("state was written for a create the platform refused: %v", resp.State.Raw)
+		}
+	})
 }
 
 func assertConflictReported(t *testing.T, diags diag.Diagnostics) {

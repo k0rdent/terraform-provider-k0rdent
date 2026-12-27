@@ -208,6 +208,9 @@ against the fake, except `nodes/`, which needs real hardware. As with
 - Every value the first plan shows as unknown is counted and held to
   `ci/unknown-budget.json`. The run fails when a count goes up or down, or a
   new path goes unknown.
+- Renaming the cluster or changing one security-group rule port in either
+  full walkthrough must plan one update in place with zero unknown values
+  in resources, data sources, or root outputs.
 
 **Updating the budget**, after a change that makes a value known at plan or
 leaves a new one unknown:
@@ -237,6 +240,51 @@ that no longer matches its directories or commands fails here.
   no run may hand it the client secret or the token as an argument.
 - Each make target sets `AGAINST_FAKE=1`, which `make testacc` leaves unset,
   so each runs in its own CI job.
+
+### `make testacc-pipeline`
+
+The pipeline tests run Terraform the way an unattended pipeline does. Every
+apply comes from a saved plan, state lives in an http backend with locking,
+and each run starts in a fresh working directory. A failed or interrupted
+run recovers by planning and applying again, without `untaint`, `import`,
+`force-unlock` or `-replace`. The tests check that a cluster keeps its UID
+across runs and that retries don't duplicate a platform change.
+
+`make testacc` runs them with the rest of the suite, so CI runs them on
+every pull request under every Terraform and OpenTofu version in its matrix.
+`make testacc-pipeline` runs only them. The http backend is an in-process
+server in `internal/acceptance`, on loopback with basic auth, so the tests
+need no cloud account.
+
+| Test | What it checks |
+| --- | --- |
+| `TestAccPipelineRetryWhileCreating` | A create that times out while the cluster is still creating. The next run waits for the same cluster |
+| `TestAccPipelineRetryAfterCreationSettles` | The same retry after the cluster has become active |
+| `TestAccPipelineRecoverAfterRunnerLoss` | A runner killed during apply. Its lock is released once it's gone, and the next run finds the same cluster |
+| `TestAccPipelineDeleteWithARefusedVersion` | A destroy plan deletes the recorded cluster when the configured version would be refused |
+| `TestAccPipelineLeaveAReusedNameAlone` | Destroy leaves alone a cluster that reused the recorded name |
+| `TestAccPipelineAdoptBeforeDestroy` | An adopt-only apply into a fresh state, then a saved destroy |
+| `TestAccPipelineSkipDestroyWhenNoClusterExists` | Destroy when no cluster has the recorded name |
+| `TestAccPipelineRefuseAMissingOrWrongToken` | Adoption refused without the create token, or with another one |
+| `TestAccPipelineMoveToTheKeyedAddress` | A `moved` block from a single cluster to a keyed one plans no replacement |
+| `TestAccPipelineDeleteWhileCreating` | Destroy of a cluster that's still creating |
+| `TestAccPipelineCreateFails` | Separate runs adopt and delete the failed UID, or replace it with identical inputs before adopting and deleting the new UID. Fake-only subtests cover identity, readiness, destroy after confirmed absence, and create execution evidence |
+| `TestAccPipelineUnansweredWrite` | The same saved apply resends an unforwarded DELETE after a 504 or a connection drop, or a PATCH after a 503. Fake only |
+| `TestAccPipelineTokenToAnOlderCluster` | An update writes the configured create token to a cluster made before it was set |
+| `TestAccPipelineTakenIDSecondState` | A second HTTP state plans a create, then fails on the taken ID without changing the first state or cluster. Fake only |
+| `TestAccPipelineKilledUpdate` | A dead runner leaves its last saved state and a live lock. A fresh runner finishes the scale without resending the accepted rename, then destroys the original UID. Fake only |
+
+- A repo check fails when a `TestAccPipeline` test is missing from this
+  table, or a test in the table is missing from the package.
+- Against a real API, `make testacc-pipeline-real` skips the fake-only cases. See
+  [`make testacc-real`](#make-testacc-real) for what it needs.
+- The two real failed-create cases use a separate capacity blocker with the
+  same cluster type and node pools. `ACC_REAL_PIPELINE_NODE_POOL` can override
+  the catalog pool minima. `ACC_REAL_PIPELINE_FAILED_CREATE_POOL` takes a pool
+  map such as `{"worker":{"node_count":8}}` and runs only adopt and destroy.
+  Don't explicitly enable `ACC_REAL_PIPELINE_FAILED_CREATE_BLOCKER` with that
+  override. Setting the blocker to `0` without the override keeps both cases
+  and requires the first create to fail and its identical retry to succeed.
 
 ### `make upgrade-test`
 

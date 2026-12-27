@@ -55,17 +55,25 @@ func terraformForMigration(t *testing.T) string {
 
 // builtProvider builds the provider into a directory of its own, for a
 // dev_overrides block to point at. The build cache makes the second one cheap.
-// It waits the same provisional window as the provider served in process.
 func builtProvider(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "terraform-provider-"+provider.ProviderTypeName)
+	if err := buildProviderBinary(bin); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// buildProviderBinary builds a binary that waits the same provisional window
+// as the provider served in process.
+func buildProviderBinary(bin string) error {
 	window := fmt.Sprintf("-X %s.linkedProvisionalFailureWindow=%s",
 		reflect.TypeFor[provider.Settings]().PkgPath(), provider.ProvisionalFailureWindow)
 	if out, err := exec.Command("go", "build", "-ldflags", window, "-o", bin, "../..").CombinedOutput(); err != nil {
-		t.Fatalf("building the provider: %v: %s", err, out)
+		return fmt.Errorf("building the provider: %w: %s", err, out)
 	}
-	return dir
+	return nil
 }
 
 // migrationWorkspace is a directory holding the configuration and the state,

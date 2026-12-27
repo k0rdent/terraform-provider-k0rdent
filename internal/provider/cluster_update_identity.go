@@ -166,22 +166,6 @@ func (h heldCluster) withResendConfirm(ctx context.Context, read clusterNowRead,
 	})
 }
 
-func (r *clusterResource) projectAnswer(ctx context.Context, target clusterTarget, a clusterAnswer, prior clusterModel, phase string, action apiCall) (clusterModel, bool, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	switch a.kind {
-	case clusterGone:
-		return clusterModel{}, false, nil
-	case clusterUnreadable:
-		addAPIError(&diags, action, a.response, a.raw, a.transport)
-		return clusterModel{}, false, diags
-	case clusterAnother, clusterNoUID:
-		diags.AddError("Could not confirm the cluster's identity", a.identityError(ctx, phase).Error())
-		return clusterModel{}, true, diags
-	}
-	got, diags := r.model(ctx, target, *a.cluster, prior)
-	return got, true, diags
-}
-
 // trackSent starts the record of what one apply sends, so a refusal after a
 // write says what went out.
 func trackSent(ctx context.Context) context.Context {

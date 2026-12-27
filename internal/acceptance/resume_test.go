@@ -96,12 +96,20 @@ type cliRun struct {
 
 func newCLIRun(t *testing.T) *cliRun {
 	t.Helper()
+	return newCLIRunWithConfig(t, func() string { return devOverridesRC(t, builtProvider(t)) })
+}
+
+// newCLIRunWithConfig delays building the CLI configuration until after the
+// acceptance-only check, which lets a caller choose how Terraform installs
+// the provider without building a binary for a skipped test.
+func newCLIRunWithConfig(t *testing.T, config func() string) *cliRun {
+	t.Helper()
 	if os.Getenv("TF_ACC") == "" {
 		skipTest(t, "TF_ACC is not set, so there is no fake to run against")
 	}
 	c := &cliRun{t: t, terraform: terraformForMigration(t), dir: t.TempDir()}
 	c.rc = filepath.Join(c.dir, "terraformrc")
-	writeFile(t, c.rc, devOverridesRC(t, builtProvider(t)))
+	writeFile(t, c.rc, config())
 	return c
 }
 
