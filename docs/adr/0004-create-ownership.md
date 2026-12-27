@@ -10,6 +10,8 @@ A transport failure can leave a create's outcome unknown. Another create sent wi
 
 Every create names an id, generated in Create when the configuration sets none. Resolve a lost or refused answer by reading the object back and comparing ownership evidence before adopting it. Bind each row to the object's uid as soon as the platform names it, and drop a row whose id now holds another object rather than adopting it. Report an outcome that can't be resolved safely, with the id recorded so the next run can settle it.
 
+A network configuration with an explicit `id` can supply a write-only `create_token` before its first apply. Each apply using that token checks the network before sending a create. It records an existing tenant network only when the token matches and the API returns a UID. An absent network can be created, with the same ownership check on conflict. This lets a retry recover the network when the runner lost its state before Terraform could save it.
+
 ## Rejected alternatives
 
 Blind create retries, adoption by display name and immediate failure after a lost response. They can duplicate, capture or strand resources.

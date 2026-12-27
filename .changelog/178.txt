@@ -1,0 +1,11 @@
+```release-note:enhancement
+resource/k0rdent_network: Add the write-only `create_token`, which needs `id`. A create interrupted before state was saved is adopted on the next apply only when the token matches and the platform reports the network's UID. A tag change keeps the token's tag
+```
+
+```release-note:enhancement
+resource/k0rdent_network: Add a next step to the 403 error on create, to check the credential's compute role on the project or its organization. `compute-admin` covers create and destroy
+```
+
+```release-note:enhancement
+resource/k0rdent_kubernetes_cluster: Add a next step to the 403 error on create, to check the credential's compute role on the project or its organization. `compute-admin` covers create and destroy
+```

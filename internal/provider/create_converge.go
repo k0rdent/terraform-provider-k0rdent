@@ -54,8 +54,8 @@ import (
 // this call, so finding it is the same proof, while a configured id proves
 // nothing and its 409 is reported with the import command. No configured token
 // is adopted across runs, since a random one lives only as long as one Create.
-// A cluster can opt into a durable token, whose 409 readback uses the same
-// proof to recover an interrupted run.
+// Resources that accept a durable token use the same proof to recover an
+// interrupted run.
 
 // createTokenTagSuffix follows the provider's name in the token's tag key.
 const createTokenTagSuffix = "/create-token"
@@ -225,6 +225,8 @@ type createdAs struct {
 	// uid is the platform's uid for it, empty when no answer or read named
 	// one.
 	uid string
+	// adopted is an object the platform already had, taken over by its create token.
+	adopted bool
 }
 
 // convergingCreate is one Create's create request, with what it needs to
@@ -242,6 +244,8 @@ type convergingCreate struct {
 	send     func(ctx context.Context) createAnswer
 	// lookup reads an id back.
 	lookup func(ctx context.Context, id string) createLookup
+	// lookupBeforeSend checks the scope for a recoverable create before writing.
+	lookupBeforeSend bool
 	// timeoutID is the id a 504 names in its metadata. Nil for a kind whose 504
 	// names none.
 	timeoutID func(resp *http.Response, body []byte) string
@@ -286,10 +290,36 @@ type convergingCreate struct {
 // A resource found by reading it back is done with the uid that read named.
 func (c convergingCreate) run(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
 	s := &createSubmission{c: c}
+	if c.lookupBeforeSend {
+		if end, ok := s.recoverExisting(ctx); ok {
+			return end.outcome, end.made, s.diags
+		}
+	}
 	for {
 		if end, ok := s.answer(ctx, c.send(ctx)); ok {
 			return end.outcome, end.made, s.diags
 		}
+	}
+}
+
+func (s *createSubmission) recoverExisting(ctx context.Context) (createEnd, bool) {
+	c := s.c
+	id := c.key.id
+	l := c.lookup(ctx, id)
+	switch {
+	case l.failed():
+		s.diags.AddError(fmt.Sprintf("Could not check whether the %s already exists", c.kind),
+			redactDiagnosticText(fmt.Sprintf("Reading %q before create failed. Nothing was sent. %s", id, lookupErrorText(l))))
+		return s.failed()
+	case !l.found:
+		return createEnd{}, false
+	case c.proof(id, l) == "":
+		c.addNotOurs(&s.diags, id, l, "was stopped before sending it", createAnswer{})
+		return s.failed()
+	case refuseAdoptionWithoutUID(&s.diags, c.kind, l.uid):
+		return s.failed()
+	default:
+		return createEnd{outcome: createDone, made: createdAs{id: id, uid: l.uid, adopted: true}}, true
 	}
 }
 
@@ -498,9 +528,9 @@ func (c convergingCreate) namedOnTimeout(a createAnswer) string {
 // id, and both are left for the operator to look at.
 func (c convergingCreate) addNamedAnother(diags *diag.Diagnostics, status int, named string) {
 	if c.key.durableToken {
-		diags.AddError("The platform named another cluster than the one this create sent",
-			redactDiagnosticText(fmt.Sprintf("The create sent cluster %q, and the platform answered %d naming %q. Nothing was recorded. Check which cluster exists, then plan again with the same `id`, scope and `create_token`.",
-				c.key.id, status, named)))
+		diags.AddError(fmt.Sprintf("The platform named another %s than the one this create sent", c.kind),
+			redactDiagnosticText(fmt.Sprintf("The create sent %s %q, and the platform answered %d naming %q. Nothing was recorded. Check which %s exists, then plan again with the same `id`, scope and `create_token`.",
+				c.kind, c.key.id, status, named, c.kind)))
 		return
 	}
 	diags.AddError(
@@ -519,7 +549,7 @@ func (c convergingCreate) addNamedAnother(diags *diag.Diagnostics, status int, n
 // "the create ...", and a is the answer quoted on a refusal.
 func (c convergingCreate) claim(diags *diag.Diagnostics, id string, l createLookup, why string, a createAnswer) (createOutcome, createdAs, diag.Diagnostics) {
 	proof := c.proof(id, l)
-	if c.key.durableToken && refuseAdoptionWithoutUID(diags, l.uid) {
+	if c.key.durableToken && refuseAdoptionWithoutUID(diags, c.kind, l.uid) {
 		return createFailed, createdAs{}, *diags
 	}
 	if proof == "" {
@@ -531,7 +561,7 @@ func (c convergingCreate) claim(diags *diag.Diagnostics, id string, l createLook
 		fmt.Sprintf("The create for %s %q %s. Reading it back found it, and %s, so this apply "+
 			"carries on with it rather than creating another.", c.kind, id, why, proof),
 	)
-	return createDone, createdAs{id: id, uid: l.uid}, *diags
+	return createDone, createdAs{id: id, uid: l.uid, adopted: c.key.durableToken}, *diags
 }
 
 // proof says how a resource found under id is shown to be this call's, or "".
@@ -573,7 +603,7 @@ func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l creat
 	detail := fmt.Sprintf("The create for %s %q %s. Reading it back found one this apply cannot "+
 		"show it created, since %s, so it is not taken over.%s\n\n", c.kind, id, why, cannot, likely)
 	if c.key.durableToken {
-		detail += "To recover a run interrupted while creating this cluster, pass the same `create_token` " +
+		detail += "To recover a run interrupted while creating this " + c.kind + ", pass the same `create_token` " +
 			"it used, with the same `id`, `region`, and `project`. Otherwise choose another `id`."
 	} else {
 		detail += fmt.Sprintf("If it is the one this configuration describes, import it, %s:\n\n    terraform import <address> %s\n\n"+
@@ -628,7 +658,7 @@ func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error,
 			c.key.id, lookupErrorText(*l))
 	}
 	if c.key.durableToken {
-		detail += "\n\nNothing is recorded. Plan again with the same `id`, `region`, `project`, and `create_token` so the next apply can recover the cluster if the create landed."
+		detail += "\n\nNothing is recorded. Plan again with the same `id`, `region`, `project`, and `create_token` so the next apply can recover the " + c.kind + " if the create landed."
 	} else if c.key.generated {
 		detail += fmt.Sprintf("\n\nState records %q so that the next run reads it back rather than "+
 			"creating another. Terraform marks it tainted: if the next plan finds it and proposes to "+
@@ -783,6 +813,9 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan 
 	}, diags)
 	if ok {
 		diags.Append(state.Set(ctx, &got)...)
+		if made.adopted && refuseAdoptedDrift(create, plan, state, diags) {
+			return none, false
+		}
 	}
 	return got, ok
 }
@@ -807,11 +840,12 @@ func matchesCreateToken(configured, actual string) bool {
 	return configured != "" && actual == configured
 }
 
-func refuseAdoptionWithoutUID(diags *diag.Diagnostics, uid string) bool {
+func refuseAdoptionWithoutUID(diags *diag.Diagnostics, kind, uid string) bool {
 	if uid != "" {
 		return false
 	}
-	diags.AddError("Could not confirm the cluster's identity", "The token-matched cluster lookup returned no UID. Nothing was adopted. Plan again.")
+	diags.AddError(fmt.Sprintf("Could not confirm the %s's identity", kind),
+		fmt.Sprintf("The token-matched %s lookup returned no UID. Nothing was adopted. Plan again.", kind))
 	return true
 }
 

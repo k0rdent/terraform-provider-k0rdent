@@ -27,7 +27,7 @@ import (
 // replacement as a create with no prior state too, and that replacement
 // deletes first, so it never adopts and mustn't be refused. A plain cluster
 // plan that reads the token-matched cluster warns instead, naming the same
-// values.
+// values. Networks have no plan-time read, so only their apply refuses.
 type createDrift struct {
 	kind      string
 	adoptOnly bool

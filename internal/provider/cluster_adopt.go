@@ -33,7 +33,7 @@ func adoptCluster(ctx context.Context, c convergingCreate) (createOutcome, creat
 		c.addNotOurs(&diags, c.key.id, l, "was checked by an adopt-only apply", createAnswer{})
 		return createFailed, createdAs{}, diags
 	}
-	if refuseAdoptionWithoutUID(&diags, l.uid) {
+	if refuseAdoptionWithoutUID(&diags, nameCluster, l.uid) {
 		return createFailed, createdAs{}, diags
 	}
 	diags.AddWarning(

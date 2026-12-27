@@ -358,7 +358,7 @@ var post503Decisions = map[string]post503Decision{
 		resends: true,
 	},
 	// A dependency of the create, placement included, couldn't answer.
-	"createCluster": {
+	operationCreateCluster: {
 		says: "A dependency is unavailable; retry later.",
 		refused: "the contract doesn't say nothing was written, and one of its causes, a placement " +
 			"lookup that isn't configured, never clears, so a resend could only wait it out",

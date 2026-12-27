@@ -200,7 +200,13 @@ var stateHistories = map[string]stateHistory{
 		}},
 		formerNames: []formerName{preReleaseName(instanceGroupResourceSuffix)},
 	},
-	networkResourceSuffix:           {steps: []stateStep{versionDeclared, tagsAllAdded}},
+	networkResourceSuffix: {steps: []stateStep{versionDeclared, {
+		why:   tagsAllAdded.why,
+		apply: tagsAllAdded.apply,
+		addedLater: map[string]string{
+			createTokenAttribute: stateTypeString,
+		},
+	}}},
 	subnetResourceSuffix:            {steps: []stateStep{versionDeclared}},
 	securityGroupResourceSuffix:     {steps: []stateStep{versionDeclared, tagsAllAdded}},
 	vpcPeeringResourceSuffix:        {steps: []stateStep{versionDeclared, tagsAllAdded}},

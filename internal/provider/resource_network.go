@@ -20,6 +20,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
@@ -51,6 +52,7 @@ type networkModel struct {
 	ID           types.String        `tfsdk:"id"`
 	Region       types.String        `tfsdk:"region"`
 	Project      types.String        `tfsdk:"project"`
+	CreateToken  types.String        `tfsdk:"create_token"`
 	DisplayName  types.String        `tfsdk:"display_name"`
 	Description  types.String        `tfsdk:"description"`
 	Tags         types.Map           `tfsdk:"tags"`
@@ -145,6 +147,19 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 		Attributes: map[string]schema.Attribute{
 			nameRegion:  regionAttribute(),
 			nameProject: projectAttribute(),
+			createTokenAttribute: schema.StringAttribute{
+				Optional:  true,
+				WriteOnly: true,
+				Validators: []validator.String{createTokenNonBlankValidator(),
+					stringvalidator.AlsoRequires(path.MatchRoot("id"))},
+				MarkdownDescription: "A durable token for recovering an interrupted network create. Set `id` and supply " +
+					"the same token before the first apply and on every retry. If the platform created the network " +
+					"before Terraform saved state, the next apply reads that `id`, `region` and `project` and adopts " +
+					"the network only when the token matches and the platform reports its UID. Use a different token " +
+					"for each intended network. Terraform keeps this value out of plan and state. Use an ephemeral input " +
+					"variable when applying a saved plan. The platform stores the value in its create-token tag and " +
+					"returns it on reads. It is used on create and recovery. Updates preserve the existing tag.",
+			},
 			// Optional+Computed: the provider generates a name when one is
 			// omitted, and the name is immutable, so there is no drift to lose.
 			"id": schema.StringAttribute{
@@ -574,12 +589,8 @@ func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	refusePlatformOwned(ctx, nameClusterID, "", []string{nameDisplayName, nameDescription, "tags"}, req, resp)
 	refuseOwnedCreate(ctx, r.meta, ownedKind{nameNetwork, ResourceName(networkResourceSuffix), nameClusterID},
 		func(ctx context.Context, target clusterTarget, id string) (string, string, bool) {
-			got, err := r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id)
-			if err != nil || got.JSON200 == nil {
-				return "", "", false
-			}
-			view, err := networkViewOf(*got.JSON200)
-			if err != nil || view.clusterID == nil || *view.clusterID == "" {
+			view, _, _, err := r.reader(target, id)(ctx)
+			if err != nil || view == nil || stateString(view.clusterID) == "" {
 				return "", "", false
 			}
 			return *view.clusterID, scopedImportID(target)(id), true
@@ -613,9 +624,8 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 
-	key, err := newCreateKey(plan.ID, true)
-	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, nameNetwork, err)
+	key := networkCreateKey(ctx, req.Config, plan.ID, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 	body, diags := networkCreateRequest(ctx, plan, key)
@@ -626,34 +636,27 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 
 	create := convergingCreate{
 		key: key, kind: nameNetwork, what: "create the network",
-		resourceName: ResourceName(networkResourceSuffix),
-		importID:     scopedImportID(target),
+		resourceName:     ResourceName(networkResourceSuffix),
+		importID:         scopedImportID(target),
+		lookupBeforeSend: key.durableToken,
 		send: func(ctx context.Context) createAnswer {
 			created, err := r.meta.Client.CreateNetworkWithResponse(ctx, target.region, target.project, body)
 			if err != nil {
 				return createAnswer{err: err}
 			}
-			a := createAnswer{resp: created.HTTPResponse, body: created.Body}
-			if created.JSON201 != nil {
-				// A 201 whose union does not decode still made the network
-				// it was sent, so its id is the one in the request.
-				if view, err := networkViewOf(*created.JSON201); err == nil {
-					a.id, a.uid = view.id, view.uid
-				}
-			}
-			return a
+			// A 201 whose union does not decode still made the network
+			// it was sent, so its id is the one in the request.
+			view := networkIdentity(created.JSON201)
+			return createAnswer{resp: created.HTTPResponse, body: created.Body, id: view.id, uid: view.uid}
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
-			got, err := r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id)
+			got, response, body, err := r.getNetwork(ctx, target, id)
 			if err != nil {
 				return createLookup{err: err}
 			}
-			return lookupFrom(got.HTTPResponse, got.Body, got.JSON200 != nil, func() (string, string) {
-				view, err := networkViewOf(*got.JSON200)
-				if err != nil {
-					return "", ""
-				}
-				return createTokenOf(view.tags), view.uid
+			return lookupFrom(response, body, got != nil, func() (string, string) {
+				view := networkIdentity(got)
+				return view.createProof(key, id), view.uid
 			})
 		},
 	}
@@ -669,6 +672,44 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 	if found {
 		resp.Diagnostics.Append(recordUID(ctx, resp.Private, created.uid)...)
 	}
+}
+
+func networkCreateKey(ctx context.Context, config tfsdk.Config, id types.String, diags *diag.Diagnostics) createKey {
+	token := configuredCreateToken(ctx, config, diags)
+	switch {
+	case diags.HasError():
+		return createKey{}
+	case token.IsNull():
+		key, err := newCreateKey(id, true)
+		if err != nil {
+			addCreateKeyError(diags, nameNetwork, err)
+		}
+		return key
+	case token.ValueString() == "" || id.ValueString() == "":
+		diags.AddError("Network recovery needs a known id and create token",
+			"Set `id` and pass the original, non-empty `create_token` when applying. No network write was sent.")
+		return createKey{}
+	default:
+		return createKey{id: id.ValueString(), token: token.ValueString(), durableToken: true}
+	}
+}
+
+func networkIdentity(network *k0rdent.Network) networkView {
+	if network == nil {
+		return networkView{}
+	}
+	view, err := networkViewOf(*network)
+	if err != nil {
+		return networkView{}
+	}
+	return view
+}
+
+func (v networkView) createProof(key createKey, id string) string {
+	if key.durableToken && (v.id != id || stateString(v.clusterID) != "") {
+		return ""
+	}
+	return createTokenOf(v.tags)
 }
 
 func (r *networkResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -713,32 +754,8 @@ func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	if changed {
-		updated, err := r.meta.Client.UpdateNetworkWithResponse(ctx, target.region, target.project, id,
-			k0rdent.NetworkUpdateRequest{
-				DisplayName: md.DisplayName,
-				Description: md.Description,
-				Tags:        md.Tags,
-			})
-		if err != nil || updated.JSON200 == nil {
-			httpResp, respBody := updated.HTTPResult()
-			addAPIError(&resp.Diagnostics, "update the network", httpResp, respBody, err)
+		if !r.patchNetworkMetadata(ctx, target, state, req.Private, md, &resp.Diagnostics) {
 			return
-		}
-
-		// A metadata change settles without a fabric operation, but `updating`
-		// is a declared state on all three branches, so the wait is not skipped
-		// on the assumption that it cannot happen. The exception is a `failed`
-		// network, which the platform leaves `failed` through this PATCH, so
-		// there's nothing to wait for. One that failed since the plan read it
-		// is still waited on, which reports why.
-		answer, err := networkViewOf(*updated.JSON200)
-		leftFailed := err == nil && answer.state == string(k0rdent.NetworkEVPNStateFailed) &&
-			state.State.ValueString() == string(k0rdent.NetworkEVPNStateFailed)
-		if !leftFailed {
-			if err := r.waitForSettled(ctx, target, id, "the network to settle"); err != nil {
-				addWaitError(&resp.Diagnostics, "The network did not settle after the change", err)
-				return
-			}
 		}
 	} else if state.State.ValueString() == creatingState {
 		// Imported mid-create with a fabric value to record: nothing to send,
@@ -750,6 +767,58 @@ func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 
 	r.ops().readBack(ctx, target, plan, state, "the network to settle", "The network did not settle after the change", resp)
+}
+
+func (r *networkResource) patchNetworkMetadata(ctx context.Context, target clusterTarget, prior networkModel,
+	private privateState, md metadataFields, diags *diag.Diagnostics) bool {
+	id := prior.ID.ValueString()
+	if !r.keepNetworkCreateToken(ctx, target, id, private, &md, diags) {
+		return false
+	}
+	updated, err := r.meta.Client.UpdateNetworkWithResponse(ctx, target.region, target.project, id,
+		k0rdent.NetworkUpdateRequest{DisplayName: md.DisplayName, Description: md.Description, Tags: md.Tags})
+	if err != nil || updated.JSON200 == nil {
+		httpResp, respBody := updated.HTTPResult()
+		addAPIError(diags, "update the network", httpResp, respBody, err)
+		return false
+	}
+	// All three fabrics can report `updating`. A network already `failed` stays
+	// there through the PATCH, while a new failure reaches the waiter for its reason.
+	answer, err := networkViewOf(*updated.JSON200)
+	if err == nil && answer.state == string(k0rdent.NetworkEVPNStateFailed) &&
+		prior.State.ValueString() == string(k0rdent.NetworkEVPNStateFailed) {
+		return true
+	}
+	if err := r.waitForSettled(ctx, target, id, "the network to settle"); err != nil {
+		addWaitError(diags, "The network did not settle after the change", err)
+		return false
+	}
+	return true
+}
+
+// A tag PATCH replaces the map. Keep the remote ownership tag without storing it in Terraform.
+func (r *networkResource) keepNetworkCreateToken(ctx context.Context, target clusterTarget, id string,
+	private privateState, md *metadataFields, diags *diag.Diagnostics) bool {
+	if md.Tags == nil {
+		return true
+	}
+	view, readDiags := readObject(ctx, nameNetwork, r.reader(target, id))
+	diags.Append(readDiags...)
+	if diags.HasError() {
+		return false
+	}
+	if view == nil {
+		diags.AddError("The network disappeared before the update", fmt.Sprintf(
+			"Reading %q before updating its tags answered 404. No update was sent. Run a fresh plan to reconcile state.", id))
+		return false
+	}
+	if _, same := heldObject(ctx, private, view.uid); !same {
+		diags.AddError("The network changed identity before the update", fmt.Sprintf(
+			"The network %q now has a different UID. No update was sent. Run a fresh plan to reconcile state.", id))
+		return false
+	}
+	md.Tags = keepCreateToken(md.Tags, createTokenOf(view.tags))
+	return true
 }
 
 func (r *networkResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -792,11 +861,7 @@ func (r *networkResource) IdentitySchema(_ context.Context, _ resource.IdentityS
 
 func (r *networkResource) read(ctx context.Context, target clusterTarget, id string, prior networkModel) (networkModel, bool, diag.Diagnostics) {
 	got, diags := readObject(ctx, nameNetwork, func(ctx context.Context) (*k0rdent.Network, *http.Response, []byte, error) {
-		got, err := r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return got.JSON200, got.HTTPResponse, got.Body, nil
+		return r.getNetwork(ctx, target, id)
 	})
 	if got == nil {
 		return networkModel{}, false, diags
@@ -812,19 +877,24 @@ func (r *networkResource) waitForSettled(ctx context.Context, target clusterTarg
 
 func (r *networkResource) reader(target clusterTarget, id string) stateRead[networkView] {
 	return func(ctx context.Context) (*networkView, *http.Response, []byte, error) {
-		got, err := r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id)
+		got, response, body, err := r.getNetwork(ctx, target, id)
+		if got == nil {
+			return nil, response, body, err
+		}
+		view, err := networkViewOf(*got)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if got.JSON200 == nil {
-			return nil, got.HTTPResponse, got.Body, nil
-		}
-		view, err := networkViewOf(*got.JSON200)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return &view, got.HTTPResponse, got.Body, nil
+		return &view, response, body, nil
 	}
+}
+
+func (r *networkResource) getNetwork(ctx context.Context, target clusterTarget, id string) (*k0rdent.Network, *http.Response, []byte, error) {
+	got, err := r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return got.JSON200, got.HTTPResponse, got.Body, nil
 }
 
 var networkStates = stateKind[networkView]{
@@ -1048,6 +1118,7 @@ func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel
 	out := networkModel{
 
 		ID:          types.StringValue(view.id),
+		CreateToken: types.StringNull(),
 		Region:      prior.Region,
 		Project:     prior.Project,
 		Timeouts:    prior.Timeouts,

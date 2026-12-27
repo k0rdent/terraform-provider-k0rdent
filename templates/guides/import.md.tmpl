@@ -187,6 +187,14 @@ pool and the allocated VLAN id. Edit it down rather than writing from scratch.
   own, cluster types, machine types, address pools, servers and reservations.
   See the known limitations page.
 
+## Recover a network after a lost runner
+
+If a network's values differ from the plan, a retry refuses to record
+the network even when its `create_token` matches. The error shows the
+platform's values as HCL. Set those values in your configuration and
+apply again. If you no longer have the original token, import the
+network with `terraform import <address> <region>/<project>/<id>`.
+
 ## Recover a cluster after a lost runner
 
 If a runner dies after the platform accepts a create and before Terraform
