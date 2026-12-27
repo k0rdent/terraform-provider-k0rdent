@@ -49,6 +49,26 @@ func (byID upgradeVersions) path(boundID, targetID string) ([]k0rdent.ClusterTyp
 	return byID.AvailableSteps(from, to), ""
 }
 
+func (r *clusterResource) versionBetween(ctx context.Context, region, from, at, to string) bool {
+	if !sameClusterType(from, at) || !sameClusterType(at, to) {
+		return false
+	}
+	typeID, fromID := refTypeAndVersion(from)
+	_, atID := refTypeAndVersion(at)
+	_, toID := refTypeAndVersion(to)
+	// A version that can't be placed on the way is refused as a stale one.
+	var unread diag.Diagnostics
+	versions, ok := listVersions(ctx, r.meta, region, typeID, nil, &unread)
+	if !ok {
+		return false
+	}
+	index := indexUpgradeVersions(versions)
+	first, haveFirst := index.Get(fromID)
+	now, haveNow := index.Get(atID)
+	last, haveLast := index.Get(toID)
+	return haveFirst && haveNow && haveLast && *first.Version < *now.Version && *now.Version < *last.Version
+}
+
 func (v versionBounds) fits(pool string, count int) bool {
 	return poolCountFits(v.pools[pool], int64(count))
 }

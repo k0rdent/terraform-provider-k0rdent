@@ -48,6 +48,7 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 	if intent.keeps(plan.ClusterType.ValueString(), state.ClusterTypeResolved.ValueString()) {
 		u.plan.ClusterType = state.ClusterTypeResolved
 	}
+	u.running = plannedOperation(ctx, req.Private, state)
 	u.groupsExecution, _ = clusterGroupsExecutionKey.get(ctx, req.Private)
 	u.resendGroups = repairsGroups(ctx, req.Private, state.State, plan.OnFailed)
 	u.mixed = u.mixed || u.resendGroups

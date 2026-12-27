@@ -17,6 +17,20 @@ type upgradePoolBase struct {
 	ids           []string
 	initialRef    string
 	reachedNewRef bool
+	// want is the planned counts, and running the operation that ran at the
+	// plan. A count it moved toward the planned one is the base from then on.
+	want    map[string]int64
+	running runningOperation
+}
+
+func (b *upgradePoolBase) follow(live cluster.Observation) {
+	counts := live.SettledSizes().ByID
+	for _, id := range b.ids {
+		target, planned := b.want[id]
+		if current, present := counts[id]; planned && present && b.running.movedPool(live, target, b.counts[id], current) {
+			b.counts[id] = current
+		}
+	}
 }
 
 func upgradePoolBaseFrom(ctx context.Context) *upgradePoolBase {

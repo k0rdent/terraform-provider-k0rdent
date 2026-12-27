@@ -9,6 +9,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 const opReadCluster = "read the cluster"
@@ -47,9 +49,8 @@ func (r *clusterResource) warnRunningScale(ctx context.Context, req resource.Mod
 		len(resp.RequiresReplace) != 0 || resp.Diagnostics.HasError() {
 		return
 	}
-	root := path.Root(nameNodePool)
 	var planned types.Map
-	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, root, &planned)...)
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(nameNodePool), &planned)...)
 	want, diags := clusterPoolSizes(ctx, planned)
 	resp.Diagnostics.Append(diags...)
 	replaced, known := plannedReplacements(ctx, req, resp)
@@ -61,12 +62,18 @@ func (r *clusterResource) warnRunningScale(ctx context.Context, req resource.Mod
 	if !a.accepted() {
 		return
 	}
-	for _, pool := range a.cluster.NodePools {
+	warnPoolsLeftScaling(a.cluster.NodePools, want, &resp.Diagnostics)
+}
+
+// warnPoolsLeftScaling warns about each pool that is configured for the size it
+// has now while the platform moves it to another.
+func warnPoolsLeftScaling(pools []cluster.Pool, want map[string]int64, diags *diag.Diagnostics) {
+	for _, pool := range pools {
 		size, configured := want[pool.Id]
 		if !configured || pool.TargetNodeCount == nil || size != pool.NodeCount || size == *pool.TargetNodeCount {
 			continue
 		}
-		resp.Diagnostics.AddAttributeWarning(root.AtMapKey(pool.Id), fmt.Sprintf("Pool %q is still being scaled", pool.Id),
+		diags.AddAttributeWarning(path.Root(nameNodePool).AtMapKey(pool.Id), fmt.Sprintf("Pool %q is still being scaled", pool.Id),
 			fmt.Sprintf("The platform is still scaling this pool from %d to %d nodes. The configured count is %d, which "+
 				"is the count before that scale. Unless this plan replaces the cluster, it sends nothing for the pool and "+
 				"the scale keeps running. Wait for the scale to finish, then plan again. To stop it instead, run the `%s` action, %s.",

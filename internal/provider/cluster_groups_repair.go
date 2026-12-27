@@ -56,7 +56,7 @@ func (u *clusterUpdate) groupsToSend() types.List {
 // on any other cluster the list also has to have moved. The read has its own
 // time, in case the update's ran out.
 func (u *clusterUpdate) recordUnansweredGroups(ctx context.Context, before clusterNow, held types.List) {
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	readCtx, cancel := outliveOperation(ctx, 30*time.Second)
 	defer cancel()
 	reader := cluster.Client{Wire: u.h.client.ClientInterface}
 	got, _, _, err := sdkResult(reader.GetCluster(readCtx, u.h.target.region, u.h.target.project, u.h.id, nil))

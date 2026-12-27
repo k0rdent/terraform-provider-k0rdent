@@ -38,7 +38,11 @@ type clusterUpdate struct {
 	metadataOnly                        bool
 	resendGroups                        bool // The last group change failed, and the plan sends the list again.
 	groupsExecution                     string
+	running                             runningOperation // What the cluster ran when the plan read it.
+	landed                              string           // The version that operation took it to, once a read shows it.
+	landedPools                         map[string]int64 // The counts it left pools at, on the way to the planned ones.
 	claim                               *clusterCreateObservation
+	claimedCounts                       map[string]int64 // The pool counts a takeover read before its first write.
 
 	// poolMetadata is the labels and taints this update planned to write,
 	// poolMetadataBase the sets the plan saw, and live the cluster the last
@@ -136,7 +140,7 @@ func (u *clusterUpdate) acceptConfirmation(ctx context.Context, answer clusterAn
 	// A later VPC lookup can fail even when the cluster already confirmed success.
 	u.observeRecoveryAnswer(answer)
 	if initial && answer.kind == clusterSame {
-		if err := u.versionBase().check(deref(answer.cluster.ClusterType)); err != nil {
+		if err := u.versionBase().check(ctx, *answer.cluster); err != nil {
 			addStaleClusterBinding(&resp.Diagnostics, err)
 			return false
 		}
@@ -168,13 +172,16 @@ var errClusterUpgradeSatisfied = errors.New("the cluster already has the planned
 
 type clusterVersionBase struct {
 	prior, target, reached string
+	// landed accepts a version the operation that ran at the plan took the
+	// cluster to, on the way to target.
+	landed func(ctx context.Context, base clusterVersionBase, live cluster.Observation) bool
 }
 
 func (u *clusterUpdate) versionBase() clusterVersionBase {
 	if u.unconfirmed {
 		return clusterVersionBase{}
 	}
-	base := clusterVersionBase{prior: u.prior.ClusterTypeResolved.ValueString()}
+	base := clusterVersionBase{prior: u.prior.ClusterTypeResolved.ValueString(), landed: u.landedOnTheWay}
 	target := u.plan.ClusterType.ValueString()
 	if sameClusterType(target, base.prior) && clusterTypeRefEquivalent(target, base.prior) == refMismatch {
 		base.target = target
@@ -182,17 +189,35 @@ func (u *clusterUpdate) versionBase() clusterVersionBase {
 	return base
 }
 
+// landedOnTheWay reports a version that the operation running at the plan took
+// the cluster to, between the plan's version and the configured one. Once it
+// has, that version is the base for the rest of the update.
+func (u *clusterUpdate) landedOnTheWay(ctx context.Context, base clusterVersionBase, live cluster.Observation) bool {
+	binding := deref(live.ClusterType)
+	if u.landed != "" {
+		return clusterTypeRefEquivalent(u.landed, binding) != refMismatch
+	}
+	if base.target == "" || !u.running.isLastOf(live) || !u.r.versionBetween(ctx, u.h.target.region, base.prior, binding, base.target) {
+		return false
+	}
+	u.landed = binding
+	return true
+}
+
 func (b clusterVersionBase) atTarget(live string) bool {
 	return b.target != "" && clusterTypeRefEquivalent(b.target, live) != refMismatch
 }
 
-func (b clusterVersionBase) check(live string) error {
-	expected := b.prior
+func (b clusterVersionBase) check(ctx context.Context, got cluster.Observation) error {
+	expected, live := b.prior, deref(got.ClusterType)
 	// Between steps, the base follows the binding confirmed by this apply's upgrade wait.
 	if b.reached != "" {
 		expected = b.reached
 	}
 	if expected == "" || live == "" || clusterTypeRefEquivalent(expected, live) != refMismatch || b.atTarget(live) {
+		return nil
+	}
+	if b.reached == "" && b.landed != nil && b.landed(ctx, b, got) {
 		return nil
 	}
 	return staleClusterBinding{expected: expected, live: live}
@@ -210,9 +235,13 @@ func (u *clusterUpdate) observeRecoveryAnswer(a clusterAnswer) {
 }
 
 func (u *clusterUpdate) admitUpgradePoolBase(ctx context.Context, want, prior map[string]int64) error {
-	base := &upgradePoolBase{counts: make(map[string]int64), ids: u.savedPoolIDs, initialRef: boundRef(u.state)}
+	base := &upgradePoolBase{counts: make(map[string]int64), ids: u.savedPoolIDs, initialRef: boundRef(u.state), want: want, running: u.running}
+	live := u.live
 	if checkSavedPoolPresence(base.ids, u.confirmedPoolCounts) != nil {
-		u.observeRecoveryAnswer(u.h.get(ctx))
+		if answer := u.h.get(ctx); answer.kind == clusterSame {
+			u.observeRecoveryAnswer(answer)
+			live = *answer.cluster
+		}
 	}
 	for _, id := range base.ids {
 		base.counts[id] = prior[id]
@@ -222,6 +251,7 @@ func (u *clusterUpdate) admitUpgradePoolBase(ctx context.Context, want, prior ma
 			base.counts[id] = current
 		}
 	}
+	base.follow(live)
 	u.upgradePools = base
 	return base.check(u.confirmedPoolCounts, scaleCheck{})
 }

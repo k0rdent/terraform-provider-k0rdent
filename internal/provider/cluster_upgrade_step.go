@@ -83,7 +83,7 @@ func (r *clusterResource) takeStep(ctx context.Context, recording clusterRecordi
 		return "", false
 	}
 	up, down := poolChanges(now, step.have)
-	observed, scaleDiags := r.applyScale(ctx, recording, up, down)
+	observed, _, scaleDiags := r.applyScale(ctx, recording, up, down)
 	if diags.Append(scaleDiags...); diags.HasError() {
 		if !observed {
 			r.recordReached(ctx, recording)
@@ -107,24 +107,24 @@ func (r *clusterResource) takeStep(ctx context.Context, recording clusterRecordi
 
 // Keep the observation that identified our failed operation. A fresh
 // read could already describe a later scale.
-func (r *clusterResource) applyScale(ctx context.Context, recording clusterRecording, up, down k0rdent.ClusterScaleRequest) (bool, diag.Diagnostics) {
+func (r *clusterResource) applyScale(ctx context.Context, recording clusterRecording, up, down k0rdent.ClusterScaleRequest) (observed, partial bool, diags diag.Diagnostics) {
 	h, st := recording.h, recording.state
-	failed, diags := r.scaleEach(ctx, h, up, down)
+	failed, partial, diags := r.scaleEach(ctx, h, up, down)
 	if failed == nil {
-		return false, diags
+		return false, partial, diags
 	}
 	reached, d := r.model(ctx, clusterObservationAt{h.target, failed}, recording.over(ctx, failed), false, recording.private)
 	diags.Append(d...)
 	if !d.HasError() {
 		diags.Append(st.Set(ctx, &reached)...)
 	}
-	return !d.HasError(), diags
+	return !d.HasError(), partial, diags
 }
 
 // The wait may have spent ctx's deadline, so this read gets a minute of its own.
 func (r *clusterResource) recordReached(ctx context.Context, recording clusterRecording) bool {
 	h := recording.h
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	readCtx, cancel := outliveOperation(ctx, time.Minute)
 	defer cancel()
 	answer := h.get(readCtx)
 	reached, found, d := r.projectAnswer(readCtx, answer, recording.over(ctx, answer.cluster), clusterAnswerProjection{phase: "upgrade readback", action: opReadCluster}, recording.private)
@@ -251,7 +251,7 @@ func (r *clusterResource) finishUpgradeScale(ctx context.Context, recording clus
 		return diags
 	}
 	up, down := poolChanges(want, have)
-	_, scaleDiags := r.applyScale(ctx, recording, up, down)
+	_, _, scaleDiags := r.applyScale(ctx, recording, up, down)
 	return scaleDiags
 }
 

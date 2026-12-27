@@ -1,9 +1,14 @@
 package provider
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -359,6 +364,19 @@ func TestSavedPlanGrowsExistingUnmanagedPool(t *testing.T) {
 	checkSavedPoolApply(t, plan, run.apply(t.Context(), prior, plan), fixture, 1)
 }
 
+// A plan that adds a pool state counted before may shrink it from that count.
+func TestSavedPlanShrinksExistingUnmanagedPool(t *testing.T) {
+	run, fixture := newSavedClusterRun(t, "1.4.0")
+	fixture.setGPU(4)
+	prior, private := createSavedCluster(t, run)
+	run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(2, 2)})
+	plan := run.plan(prior, private)
+	checkSavedPoolApply(t, plan, run.apply(t.Context(), prior, plan), fixture, 1)
+	if !slices.Equal(fixture.scalesSent(), []string{"gpu=2"}) {
+		t.Errorf("sent scales %v, want gpu=2", fixture.scalesSent())
+	}
+}
+
 func TestSavedPlanRefusesConcurrentResizeOfExistingUnmanagedPool(t *testing.T) {
 	for _, when := range []string{"before admission", "at the permit"} {
 		t.Run(when, func(t *testing.T) {
@@ -619,6 +637,10 @@ type savedClusterFixture struct {
 	firstUpgradeExecution   *string
 	executionAtUpgradePoll  string
 	refuseSecondUpgrade     bool
+	scaleExecution          string
+	sent                    []string // Every write that was taken, in order.
+	workerLabels            any
+	afterPatch, afterScale  func() // Each runs once, after the next such write was taken.
 }
 
 func (f *savedClusterFixture) setPool(n int) {
@@ -628,7 +650,11 @@ func (f *savedClusterFixture) setPool(n int) {
 
 func (f *savedClusterFixture) setGPU(n int) {
 	f.gpu = n
-	pools := []any{map[string]any{"id": "workers", "nodeCount": f.workers}}
+	workers := map[string]any{"id": "workers", "nodeCount": f.workers}
+	if f.workerLabels != nil {
+		workers["labels"] = f.workerLabels
+	}
+	pools := []any{workers}
 	if n != 0 || f.defaultGPU {
 		pools = append(pools, map[string]any{"id": "gpu", "nodeCount": n})
 	}
@@ -659,6 +685,10 @@ func (f *savedClusterFixture) ServeHTTP(w http.ResponseWriter, req *http.Request
 		if !f.scale(w, req) {
 			return
 		}
+		if after := f.afterScale; after != nil {
+			f.afterScale = nil
+			defer after()
+		}
 		req = req.Clone(req.Context())
 		req.Method = http.MethodGet
 		req.URL.Path = strings.TrimSuffix(req.URL.Path, "/scale")
@@ -671,6 +701,10 @@ func (f *savedClusterFixture) ServeHTTP(w http.ResponseWriter, req *http.Request
 		req.URL.Path = strings.TrimSuffix(req.URL.Path, "/upgrade")
 	case req.Method == http.MethodPatch && strings.HasSuffix(req.URL.Path, "/clusters/"+f.platform.id):
 		f.patch(req)
+		if after := f.afterPatch; after != nil {
+			f.afterPatch = nil
+			defer after()
+		}
 	}
 	f.platform.handler().ServeHTTP(w, req)
 }
@@ -779,28 +813,61 @@ func (f *savedClusterFixture) scale(w http.ResponseWriter, req *http.Request) bo
 			NodeCount int
 		} `json:"nodePools"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || len(body.Pools) != 1 {
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || len(body.Pools) == 0 {
 		f.t.Errorf("scale request: %v, %+v", err, body)
 		w.WriteHeader(http.StatusBadRequest)
 		return false
 	}
-	pool := body.Pools[0]
-	if pool.ID == "gpu" {
-		f.setGPU(pool.NodeCount)
-	} else {
-		f.setPool(pool.NodeCount)
+	for _, pool := range body.Pools {
+		if pool.ID == "gpu" {
+			f.setGPU(pool.NodeCount)
+		} else {
+			f.setPool(pool.NodeCount)
+		}
+		f.sent = append(f.sent, fmt.Sprintf("%s=%d", pool.ID, pool.NodeCount))
+		f.t.Logf("scale wrote %s=%d", pool.ID, pool.NodeCount)
 	}
-	f.t.Logf("scale wrote %s=%d", pool.ID, pool.NodeCount)
+	if f.scaleExecution != "" {
+		f.setUpgradeExecution(f.scaleExecution)
+	}
 	return true
 }
 
 func (f *savedClusterFixture) patch(req *http.Request) {
 	f.patches++
-	var body struct{ Description *string }
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		f.t.Errorf("metadata request: %v", err)
+	raw, err := io.ReadAll(req.Body)
+	req.Body = io.NopCloser(bytes.NewReader(raw))
+	var body map[string]any
+	if err = errors.Join(err, json.Unmarshal(raw, &body)); err != nil {
+		f.t.Errorf("cluster patch: %v", err)
 	}
-	if body.Description != nil {
-		f.platform.setField("description", *body.Description)
+	f.sent = append(f.sent, strings.Join(slices.Sorted(maps.Keys(body)), "+"))
+	for field, value := range body {
+		switch field {
+		case "tags": // The platform handler records them.
+		case "nodePools":
+			f.patchPools(value)
+		default:
+			f.platform.setField(field, value)
+		}
+		if field == "securityGroups" || field == "nodePools" {
+			f.setUpgradeExecution("own-" + field)
+		}
 	}
+}
+
+// patchPools gives workers the labels sent for it.
+func (f *savedClusterFixture) patchPools(sent any) {
+	pools, ok := sent.([]any)
+	if !ok || len(pools) != 1 {
+		f.t.Errorf("want a node pool patch with a list of one pool, got %v", sent)
+		return
+	}
+	pool, ok := pools[0].(map[string]any)
+	if !ok {
+		f.t.Errorf("want a node pool patch with an object for the pool, got %v", pools[0])
+		return
+	}
+	f.workerLabels = pool["labels"]
+	f.setGPU(f.gpu)
 }

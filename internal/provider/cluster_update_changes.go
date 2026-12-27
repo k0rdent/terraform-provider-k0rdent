@@ -15,7 +15,7 @@ func (u *clusterUpdate) writeChanges(ctx context.Context) bool {
 	}
 	u.metadataChanged = metadataChanged || u.retag || u.claimReceipt != ""
 
-	if !u.confirmGroupsRepair() {
+	if !u.awaitStoppedOperation(ctx) || !u.confirmGroupsRepair() {
 		return false
 	}
 	// The platform takes a group change on a failed cluster, and applying it
@@ -26,12 +26,23 @@ func (u *clusterUpdate) writeChanges(ctx context.Context) bool {
 	if !u.writeMetadata(ctx, md) {
 		return false
 	}
-	// A post-PATCH read may already include a concurrent resize. It cannot
-	// authorize a compensating scale that was never in the plan.
 	if u.metadataOnly {
 		return u.confirm(ctx)
 	}
 	return u.writeSecurityGroups(ctx) && u.writeStorage(ctx) && u.writePoolMetadata(ctx) && u.upgradeOrScale(ctx)
+}
+
+// awaitStoppedOperation waits out an operation that a stopped apply left
+// running, before a PATCH the write permit would refuse meanwhile. A metadata
+// change alone goes out beside it. The permit then compares the settled cluster
+// with the plan, so nobody else's change passes for that operation's. A group
+// list is the exception: the planned one replaces whatever the cluster holds.
+func (u *clusterUpdate) awaitStoppedOperation(ctx context.Context) bool {
+	metadata := u.metadataChanged && !onlyProviderSettingsChanged(u.plan, u.prior)
+	if u.state.State.ValueString() != updatingState || !metadata && !u.changesSecurityGroups() && !storageRaised(u.plan, u.state) {
+		return true
+	}
+	return u.awaitRunningOperation(ctx, "The cluster did not settle before the update", "Nothing was sent.")
 }
 
 func (u *clusterUpdate) upgradeOrScale(ctx context.Context) bool {
@@ -56,9 +67,11 @@ func (u *clusterUpdate) upgradeOrScale(ctx context.Context) bool {
 		if !resp.Diagnostics.HasError() && !u.r.blocksResize(want, have, &resp.Diagnostics) {
 			up, down := poolChanges(want, have)
 			u.queued = u.queued || len(up.NodePools)+len(down.NodePools) > 0
-			ctx = context.WithValue(ctx, clusterScaleBaseKey{}, have)
-			_, scaleDiags := u.r.applyScale(ctx, u.recording(), up, down)
+			recorded, partial, scaleDiags := u.r.applyScale(ctx, u.recording(), up, down)
 			resp.Diagnostics.Append(scaleDiags...)
+			if partial && !recorded {
+				u.recordPartialScale(ctx)
+			}
 		}
 	}
 	return !resp.Diagnostics.HasError()

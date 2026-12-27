@@ -16,7 +16,7 @@ func (u *clusterUpdate) checkWriteBase(ctx context.Context, live cluster.Observa
 		version = u.versionBase()
 	}
 	binding := deref(live.ClusterType)
-	if err := version.check(binding); err != nil {
+	if err := version.check(ctx, live); err != nil {
 		return err
 	}
 	if ctx.Value(clusterUpgradeRequestKey{}) == true {
@@ -30,13 +30,16 @@ func (u *clusterUpdate) checkWriteBase(ctx context.Context, live cluster.Observa
 	counts := live.SettledSizes().ByID
 	base := upgradePoolBaseFrom(ctx)
 	scale, scaling := ctx.Value(scaleRequestKey{}).(scaleCheck)
-	if err := u.checkSavedPoolMembership(counts); err != nil {
+	if err := u.checkSavedPoolMembership(live); err != nil {
 		return err
 	}
 	if err := u.checkSavedPoolWrite(counts, base, scale, scaling); err != nil {
 		return err
 	}
 	if err := checkScaleCounts(ctx, live); err != nil {
+		return err
+	}
+	if err := u.checkPlannedPools(ctx, live); err != nil {
 		return err
 	}
 	if err := u.checkPoolMetadataBase(ctx, live); err != nil {
@@ -48,11 +51,8 @@ func (u *clusterUpdate) checkWriteBase(ctx context.Context, live cluster.Observa
 	if md, ok := ctx.Value(clusterMetadataPatchKey{}).(metadataFields); ok {
 		return u.checkMetadataBase(ctx, live, md)
 	}
-	if err := checkScaleBase(ctx, live); err != nil {
-		return err
-	}
 	if scaling {
-		return u.skipSatisfiedScaleTargets(scale, counts, base)
+		return u.skipSatisfiedScaleTargets(scale, live, base)
 	}
 	return nil
 }
@@ -67,13 +67,17 @@ func (u *clusterUpdate) checkSavedPoolWrite(counts map[string]int64, base *upgra
 	return nil
 }
 
-func (u *clusterUpdate) skipSatisfiedScaleTargets(scale scaleCheck, counts map[string]int64, base *upgradePoolBase) error {
-	if base == nil && len(u.addedPools) == 0 {
+// skipSatisfiedScaleTargets takes a pool that already has its planned size out
+// of the request, because the platform refuses a request that names one. The
+// operation that ran at the plan can get a pool there while the request waits.
+func (u *clusterUpdate) skipSatisfiedScaleTargets(scale scaleCheck, live cluster.Observation, base *upgradePoolBase) error {
+	counts, landed := live.SettledSizes().ByID, u.running.isLastOf(live)
+	if base == nil && len(u.addedPools) == 0 && !landed {
 		return nil
 	}
 	var remaining k0rdent.ClusterScaleRequest
 	for _, target := range scale.request.NodePools {
-		if live, present := counts[target.Id]; present && live == int64(target.NodeCount) && u.canSkipScaleTarget(base, scale, target.Id, live) {
+		if count, present := counts[target.Id]; present && count == int64(target.NodeCount) && (landed || u.canSkipScaleTarget(base, scale, target.Id, count)) {
 			continue
 		}
 		remaining.NodePools = append(remaining.NodePools, target)
@@ -89,29 +93,6 @@ func (u *clusterUpdate) canSkipScaleTarget(base *upgradePoolBase, scale scaleChe
 		return true
 	}
 	return slices.ContainsFunc(u.addedPools, func(pool savedPoolCount) bool { return pool.id == id })
-}
-
-// The existing resize path may re-read counts after a metadata write.
-// Check the exact counts it used to build the request before each send.
-func checkScaleBase(ctx context.Context, live cluster.Observation) error {
-	base, bound := ctx.Value(clusterScaleBaseKey{}).(map[string]int)
-	scale, scaling := ctx.Value(scaleRequestKey{}).(scaleCheck)
-	if !bound || !scaling {
-		return nil
-	}
-	counts := live.SettledSizes().ByID
-	for _, pool := range scale.request.NodePools {
-		before, recorded := base[pool.Id]
-		current, known := counts[pool.Id]
-		if recorded && known && stalePoolBase(int64(pool.NodeCount), int64(before), current) {
-			return staleClusterPool(pool.Id)
-		}
-	}
-	return nil
-}
-
-func stalePoolBase(target, before, current int64) bool {
-	return target != before && current != before && current != target
 }
 
 func (u *clusterUpdate) checkMetadataBase(ctx context.Context, live cluster.Observation, md metadataFields) error {

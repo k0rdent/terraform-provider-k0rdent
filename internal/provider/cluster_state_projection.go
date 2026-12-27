@@ -73,6 +73,7 @@ func (r *clusterResource) model(ctx context.Context, observation clusterObservat
 func (r *clusterResource) heldClusterModel(ctx context.Context, c cluster.Observation, prior clusterModel, private privateWriter) (clusterModel, diag.Diagnostics) {
 	out, diags := clusterObservationStateFrom(ctx, c, prior, r.meta.defaultTags())
 	diags.Append(recordHostedControlPlane(ctx, private, c.ControlPlane)...)
+	diags.Append(recordRunningOperation(ctx, private, c)...)
 	out.KubernetesVersion = types.StringNull()
 	if resolved := out.ClusterTypeResolved.ValueString(); resolved != "" &&
 		prior.ClusterTypeResolved.ValueString() == resolved && !prior.KubernetesVersion.IsUnknown() && !prior.KubernetesVersion.IsNull() {

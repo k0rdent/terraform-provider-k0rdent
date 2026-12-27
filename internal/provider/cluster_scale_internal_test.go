@@ -117,7 +117,7 @@ func checkFixedAliasScalesFromZero(t *testing.T, configured string) {
 	}
 	up, _ := poolChanges(map[string]int{"workers": 1}, map[string]int{"workers": 0})
 	h := heldTestCluster(update.r, identityHeld)
-	_, diags := update.r.scaleEach(clusterWriteContext(context.Background(), h), h, up)
+	_, _, diags := update.r.scaleEach(clusterWriteContext(context.Background(), h), h, up)
 	if diags.HasError() || posts.Load() != 1 {
 		t.Errorf("posts = %d, diagnostics = %s, want one scale from zero", posts.Load(), diagText(diags))
 	}
@@ -141,7 +141,7 @@ func TestScaleRetriesTheConflictWithNoReason(t *testing.T) {
 	server, posts := scaleServer(t, `{"error":{"code":409,"message":"settling"}}`, 2)
 	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	h := heldTestCluster(r, identityHeld)
-	_, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
+	_, _, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
 	if diags.HasError() || posts.Load() != 3 {
 		t.Errorf("posts=%d diags=%v", posts.Load(), diags.Errors())
 	}
@@ -153,7 +153,7 @@ func TestScaleRetriesARepeatedConflictState(t *testing.T) {
 	server, posts := scaleServer(t, `{"error":{"code":409,"message":"settling","reason":"CONFLICT_STATE"}}`, 2)
 	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	h := heldTestCluster(r, identityHeld)
-	_, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
+	_, _, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
 	if diags.HasError() || posts.Load() != 3 {
 		t.Errorf("posts=%d diags=%v", posts.Load(), diags.Errors())
 	}
@@ -164,7 +164,7 @@ func TestScaleReportsAQuotaRefusalAtOnce(t *testing.T) {
 	server, posts := scaleServer(t, `{"error":{"code":409,"message":"over quota","reason":"QUOTA_EXCEEDED"}}`, 100)
 	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	h := heldTestCluster(r, identityHeld)
-	_, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
+	_, _, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
 	if !diags.HasError() || posts.Load() != 1 {
 		t.Errorf("posts=%d diags=%v", posts.Load(), diags.Errors())
 	}
@@ -176,7 +176,7 @@ func TestScaleReportsAConflictOnAFailedClusterAtOnce(t *testing.T) {
 	server, posts := scaleServerIn(t, "failed", `{"error":{"code":409,"message":"not scalable"}}`, 100)
 	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	h := heldTestCluster(r, identityHeld)
-	_, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
+	_, _, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
 	if !diags.HasError() || posts.Load() != 1 {
 		t.Errorf("posts=%d diags=%v", posts.Load(), diags.Errors())
 	}
@@ -202,7 +202,7 @@ func TestScaleInterruptedWhileRefusedSaysSo(t *testing.T) {
 		cancel()
 	}()
 	h := heldTestCluster(r, identityHeld)
-	_, diags := r.scaleOnce(clusterWriteContext(ctx, h), h, k0rdent.ClusterScaleRequest{})
+	_, _, diags := r.scaleOnce(clusterWriteContext(ctx, h), h, k0rdent.ClusterScaleRequest{})
 	text := diagText(diags)
 	if got := posts.Load(); got < 2 {
 		t.Fatalf("scale sent %d requests, want a retry before the interrupt", got)
@@ -263,7 +263,7 @@ func TestScaleOutcomeMatchesItsOperation(t *testing.T) {
 			resource, posts := scaleResultResource(t, tc.readExecution, tc.status, tc.omitWriteOperation, tc.nodes)
 			requests := scaleOutcomeRequests(tc.wantError)
 			h := heldTestCluster(resource, identityHeld)
-			failed, diags := resource.scaleEach(clusterWriteContext(t.Context(), h), h, requests...)
+			failed, _, diags := resource.scaleEach(clusterWriteContext(t.Context(), h), h, requests...)
 			if got := posts.Load(); got != 1 || diags.HasError() != tc.wantError {
 				t.Fatalf("scale writes = %d, want 1, errors = %v, want error %t", got, diags.Errors(), tc.wantError)
 			}
@@ -342,7 +342,7 @@ func TestScaleReportsTheOperationReasonAndMessage(t *testing.T) {
 		t.Run(tc.status, func(t *testing.T) {
 			r, _ := scaleResultResource(t, "scale-1", tc.status, false, 2)
 			h := heldTestCluster(r, identityHeld)
-			_, diags := r.scaleOnce(clusterWriteContext(t.Context(), h), h, up)
+			_, _, diags := r.scaleOnce(clusterWriteContext(t.Context(), h), h, up)
 			for _, want := range []string{tc.summary, tc.reason, tc.message} {
 				if !diags.HasError() || !strings.Contains(diagText(diags), want) {
 					t.Errorf("scale error lacks %q: %s", want, diagText(diags))
@@ -378,7 +378,7 @@ func TestScaleReportsARefusalAtTheUnchangedSize(t *testing.T) {
 	resource := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	body := decodeInto[k0rdent.ClusterScaleRequest](t, `{"nodePools":[{"id":"workers","nodeCount":3}]}`)
 	h := heldTestCluster(resource, identityHeld)
-	_, diags := resource.scaleOnce(clusterWriteContext(t.Context(), h), h, body)
+	_, _, diags := resource.scaleOnce(clusterWriteContext(t.Context(), h), h, body)
 	text := diagText(diags)
 	if !diags.HasError() {
 		t.Fatal("an active cluster with a failed scale-up and an unchanged count produced no error")
@@ -449,7 +449,7 @@ func TestAScaleRefusedUnderAnotherUIDIsNotSentAgain(t *testing.T) {
 	r := withMeta(&clusterResource{}, testClusterMeta(t, api.serve(t).URL, time.Minute))
 	up, _ := poolChanges(map[string]int{"workers": 3}, map[string]int{"workers": 2})
 	h := heldTestCluster(r, held)
-	_, diags := r.scaleEach(clusterWriteContext(context.Background(), h), h, up)
+	_, _, diags := r.scaleEach(clusterWriteContext(context.Background(), h), h, up)
 	if got := fmt.Sprint(api.calls); !diags.HasError() || got != "[scale 3]" {
 		t.Errorf("calls = %s, want one refused scale; diagnostics:\n%s", got, diagText(diags))
 	}
@@ -459,7 +459,7 @@ func TestAClusterWriteAnsweredWithoutAClusterSaysSo(t *testing.T) {
 	for name, write := range map[string]func(*clusterResource) diag.Diagnostics{
 		"scale": func(r *clusterResource) diag.Diagnostics {
 			h := heldTestCluster(r, identityHeld)
-			_, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
+			_, _, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
 			return diags
 		},
 		"storage raise": func(r *clusterResource) diag.Diagnostics {
@@ -533,7 +533,7 @@ func checkRefusedClusterScale(t *testing.T, tc refusedClusterScaleCase) {
 	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	ctx := trackSent(t.Context())
 	h := heldTestCluster(r, cmp.Or(tc.held, refusedClusterScaleUID))
-	_, diags := r.scaleOnce(clusterWriteContext(ctx, h), h, body)
+	_, _, diags := r.scaleOnce(clusterWriteContext(ctx, h), h, body)
 	if posts.Load() != 1 || diags.HasError() == tc.succeeded {
 		t.Fatalf("posts=%d reads=%d, want one scale, success=%t: %s", posts.Load(), reads.Load(), tc.succeeded, diagText(diags))
 	}
@@ -1108,7 +1108,7 @@ func TestScaleWaitKeepsPollingThroughABriefForbidden(t *testing.T) {
 		meta.Client = testHandlerClient(t, api)
 		r := withMeta(&clusterResource{}, meta)
 		h := heldTestCluster(r, identityHeld)
-		_, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
+		_, _, diags := r.scaleOnce(clusterWriteContext(context.Background(), h), h, k0rdent.ClusterScaleRequest{})
 		if diags.HasError() || api.posts != 1 || api.reads != 7 {
 			t.Errorf("posts=%d reads=%d diags=%v", api.posts, api.reads, diags.Errors())
 		}
