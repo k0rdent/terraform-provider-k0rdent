@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -23,6 +24,7 @@ func pinCreate(ctx context.Context, p privateWriter, uid, token, receipt string,
 type objectPin struct {
 	target      clusterTarget
 	id, uid     string
+	importID    string
 	proof       tagProof
 	learnToken  bool
 	updating    bool
@@ -68,9 +70,17 @@ func (p *objectPin) matchTags(got tagProof) error {
 		p.learnToken = false
 	}
 	if got.Token != p.proof.Token {
-		return errors.New("the create token changed. Verify ownership before retrying")
+		return fmt.Errorf("the create token changed. The object's %q tag no longer holds the value state recorded. "+
+			"Something outside this state may have replaced the object's tags, or may own the object now. "+
+			"Retrying gives the same error until state records the new value. %s", createTokenTag(), reimportSteps(p.importTarget(), "id"))
 	}
 	return nil
+}
+
+// importTarget is the import ID, with a placeholder where the row has no ID.
+func (p *objectPin) importTarget() string {
+	format := cmp.Or(p.importID, scopedImportID(p.target)("<id>"))
+	return strings.Replace(format, "<id>", cmp.Or(p.id, "<id>"), 1)
 }
 
 func (p *objectPin) match(w wireOwner) error {
@@ -130,7 +140,7 @@ func checkedRead[T any](t clusterTarget, id string, read stateRead[T]) stateRead
 
 func verifyLive[T any](ctx context.Context, p *objectPin, read stateRead[T], allow func(T) error) error {
 	if p.uid == "" {
-		return errMissingProof
+		return errMissingHeldUID(cmp.Or(p.importID, scopedImportID(p.target)("<id>")), "id")
 	}
 	got, response, raw, err := read(ctx)
 	if isNotFound(response, raw) {

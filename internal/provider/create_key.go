@@ -33,7 +33,7 @@ func (k createKey) ownershipReceipt() string {
 }
 
 func (k createKey) sdkKey() sdk.CreateKey {
-	return sdk.CreateKey{ID: k.id, Token: k.token, Derived: k.derived && k.token == ""}
+	return sdk.CreateKey{ID: k.id, Token: k.token}
 }
 
 func newCreateKey(configured types.String, carriesToken bool) (createKey, error) {

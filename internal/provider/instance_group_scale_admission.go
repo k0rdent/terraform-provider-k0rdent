@@ -24,8 +24,12 @@ func (g heldGroup) scaleOnce(ctx context.Context, body k0rdent.InstanceGroupScal
 	err := awaitAdmitted(ctx, g.r.meta.Wait, "the instance group to admit the scale",
 		func(ctx context.Context) (*http.Response, []byte, error) {
 			attempt++
-			if err := g.confirmScaleResend(ctx, attempt, scale); err != nil {
-				return nil, nil, sendRefused{err}
+			// The mandatory write permit verifies ownership on every send.
+			// An explicit held UID also lets the resend refresh its scale observation.
+			if g.held.uid != "" {
+				if err := g.confirmScaleResend(ctx, attempt, scale); err != nil {
+					return nil, nil, sendRefused{err}
+				}
 			}
 			result, sendErr := g.sendGroupScaleRequest(ctx, body, scale)
 			scale.refused = !result.Decoded() && (statusOf(result.Answer.HTTP) == http.StatusConflict ||
@@ -103,7 +107,10 @@ func continueRetriedGroupScale(scale *groupScaleAttempt, refusal *k0rdent.APIErr
 }
 
 func (g heldGroup) confirmScaleResend(ctx context.Context, attempt int, scale *groupScaleAttempt) error {
-	if attempt == 1 || g.held.uid == "" {
+	if g.held.uid == "" {
+		return errMissingHeldUID(scopedImportID(g.target)("<id>"), "id")
+	}
+	if attempt == 1 {
 		return nil
 	}
 	group, err := g.r.readGroupForScale(ctx, g.target, g.held.id)
@@ -145,7 +152,7 @@ func (g heldGroup) checkGroupScaleConflict(ctx context.Context, refusal *k0rdent
 
 func (g heldGroup) confirmedGroupScale(ctx context.Context, body k0rdent.InstanceGroupScaleRequest) bool {
 	requested := derefOrNil(body.NodePools)
-	if len(requested) == 0 {
+	if len(requested) == 0 || g.held.uid == "" {
 		return false
 	}
 	group, _, _, err := g.r.reader(g.target, g.held.id)(ctx)
@@ -157,7 +164,7 @@ func (g heldGroup) confirmedGroupScale(ctx context.Context, body k0rdent.Instanc
 	default:
 		return false
 	}
-	if g.held.uid != "" && uidOf(group.Uid) != g.held.uid {
+	if uidOf(group.Uid) != g.held.uid {
 		return false
 	}
 	pools := make(map[string]instancegroup.NodePool, len(group.NodePools))

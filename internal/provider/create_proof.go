@@ -164,14 +164,15 @@ func (c convergingCreate) proof(id string, l createLookup) string {
 // One of proof and cannot is empty.
 func (c convergingCreate) provenance(id string, l createLookup) (proof, cannot string) {
 	matched := c.key.sdkKey().MatchesProof(sdk.CreateIdentity{ID: id, Token: l.token})
+	derived := c.provesDerivedID(id, l.token)
 	switch {
 	case l.bodyID != nil && *l.bodyID == "":
 		return "", "the read names no ID"
 	case l.bodyID != nil && *l.bodyID != id:
 		return "", fmt.Sprintf("the read answered with another ID, %q", *l.bodyID)
-	case matched && c.key.token != "":
-		return "its create token matches the one this apply sent", ""
 	case matched:
+		return "its create token matches the one this apply sent", ""
+	case derived:
 		return "its id is the one derived from the configured create token and scope", ""
 	case c.key.token == "" && c.key.generated && id == c.key.id:
 		return "its id is the random one this apply generated", ""
@@ -184,6 +185,11 @@ func (c convergingCreate) provenance(id string, l createLookup) (proof, cannot s
 	default:
 		return "", "its create token does not exactly match the `create_token` this configuration supplied"
 	}
+}
+
+// A derived ID without a token is evidence only for a kind that has to be imported.
+func (c convergingCreate) provesDerivedID(id, observedToken string) bool {
+	return c.requireImport && c.key.derived && c.key.token == "" && id == c.key.id && observedToken == ""
 }
 
 func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l createLookup, why string, a createAnswer) {
@@ -248,9 +254,7 @@ func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error,
 	} else if c.key.durableToken {
 		detail += "\n\nNothing is recorded. Plan again with the same `id`, `region`, `project`, and `create_token`. The provider can recover the " + c.kind + " only if identity and claim checks pass."
 	} else if c.key.generated {
-		detail += fmt.Sprintf("\n\nState records %q so that the next run reads it back rather than "+
-			"creating another. Terraform marks it tainted: if the next plan finds it and proposes to "+
-			"replace it, `terraform untaint` keeps it as it is.", c.key.id)
+		detail += "\n\n" + keptUnprovenIDAdvice
 	} else {
 		detail += fmt.Sprintf("\n\nNothing is recorded in state, because %q was set in configuration "+
 			"and may name a %s this state does not manage. The next run's create answers 409 and gives the import command when it reaches that conflict. A preflight refusal can happen first.", c.key.id, c.kind)

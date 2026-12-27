@@ -17,7 +17,7 @@ import (
 
 func (v tagValidation) tagCommit(tag string) (string, error) {
 	ref := "refs/tags/" + tag
-	repo, err := gitread.Open(v.dir)
+	repo, err := gitread.OpenDir(v.dir)
 	if err != nil {
 		return "", err
 	}
@@ -49,7 +49,7 @@ func exactRefCommit(repo *git.Repository, name string) (*object.Commit, error) {
 }
 
 func (v tagValidation) firstParentHistory(ref string) (string, error) {
-	repo, err := gitread.Open(v.dir)
+	repo, err := gitread.OpenDir(v.dir)
 	if err != nil {
 		return "", err
 	}
@@ -64,7 +64,7 @@ func (v tagValidation) firstParentHistory(ref string) (string, error) {
 }
 
 func (v tagValidation) firstParentFromHash(hash string) (string, error) {
-	repo, err := gitread.Open(v.dir)
+	repo, err := gitread.OpenDir(v.dir)
 	if err != nil {
 		return "", err
 	}
@@ -94,7 +94,7 @@ func firstParentCommits(repo *git.Repository, head *object.Commit) (string, erro
 }
 
 func (v tagValidation) tagAncestor(commit, head string) bool {
-	repo, err := gitread.Open(v.dir)
+	repo, err := gitread.OpenDir(v.dir)
 	if err != nil {
 		return false
 	}

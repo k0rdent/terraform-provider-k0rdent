@@ -18,7 +18,7 @@ func TestCreateOrAdoptChecksScopeAndTagAgainstFake(t *testing.T) {
 	t.Parallel()
 	client := startSDKFake(t)
 	const region, token = "us-texas-1", "sdk-network-test-token"
-	key := recovery.CreateKey{ID: recovery.DeriveCreateID("demo", region, recovery.KindNetwork, token), Token: token, Derived: true}
+	key := recovery.CreateKey{ID: recovery.DeriveCreateID("demo", region, recovery.KindNetwork, token), Token: token}
 	first := applyNetworkCreate(t, client, region, "demo", key, false)
 	if first.err != nil || first.receipt.Adopted || first.posts != 1 || first.reads != 0 || first.receipt.Identity.UID == "" {
 		t.Fatalf("first create did not return the newly created network: %+v", first)

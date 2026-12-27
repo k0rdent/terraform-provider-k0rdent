@@ -155,6 +155,12 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 	// A 403 with a reason is a refusal of its own kind, guided above or not
 	// at all. Without one, it's the missing role.
 	switch operation := apiErr.Operation; {
+	case apiErr.StatusCode == http.StatusUnauthorized && apiErr.Envelope == k0rdent.EnvelopeGateway:
+		return "The gateway refused the token before the request reached the service, so this request changed nothing. Run the apply again."
+	case apiErr.StatusCode == http.StatusUnauthorized && apiErr.Envelope == k0rdent.EnvelopeContract:
+		return "The service returned an authentication error. Check whether the operation took effect and verify the configured credentials. Make a new plan before retrying."
+	case apiErr.StatusCode == http.StatusUnauthorized:
+		return "Check the configured credentials and whether the operation took effect. Make a new plan before retrying."
 	case apiErr.StatusCode == http.StatusConflict && apiErr.HasReason(conflictState) && conflictStateGuidance[operation] != "":
 		return conflictStateGuidance[operation]
 	case apiErr.StatusCode == http.StatusForbidden && apiErr.Reason == "" && len(apiErr.DetailReasons()) == 0 &&

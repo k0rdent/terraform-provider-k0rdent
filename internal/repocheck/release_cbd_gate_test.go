@@ -182,7 +182,13 @@ func cbdGateRules(dispatcher, dispatch, ci, off string) error {
 	for _, c := range cbdGateCLIs {
 		s := steps[c.caseJob]
 		g.checkoutRules(c.caseJob, jobs[c.caseJob], s[stepCheckoutTag])
-		g.runRules(c.caseJob, s[stepRun+c.cli], c.cli, pins[c.cli])
+		// The Terraform cases run the version their one-entry matrix
+		// installed, and pinRules holds that matrix to ci.yml's pin.
+		version := pins[c.cli]
+		if c.cli == "terraform" {
+			version = "${{ matrix.terraform }}"
+		}
+		g.runRules(c.caseJob, s[stepRun+c.cli], c.cli, version)
 		g.uploadRules(c.caseJob, jobs[c.caseJob], s[stepUpload], c.cli)
 		g.checkRules(steps[cbdGateJob][stepCheck+c.cli], c.cli, c.caseJob)
 	}
@@ -753,7 +759,7 @@ var cbdGateCases = []cbdGateCase{
 	{"no check", ruleCount, "verify-cbd-recovery must check the terraform log's digest", inJob(cbdGateJob, gateTFChecker, "")},
 
 	{"a case script that stops first", ruleScript, "cbd-cases-terraform must run exactly this for terraform",
-		inJob(tfJob, "          set -euo pipefail\n          cli=\"$GITHUB_WORKSPACE/.tools/cli/terraform-1.15.5/terraform\"\n", "          set -euo pipefail\n          exit 0\n          cli=\"$GITHUB_WORKSPACE/.tools/cli/terraform-1.15.5/terraform\"\n")},
+		inJob(tfJob, "          set -euo pipefail\n          cli=\"$GITHUB_WORKSPACE/.tools/cli/terraform-${{ matrix.terraform }}/terraform\"\n", "          set -euo pipefail\n          exit 0\n          cli=\"$GITHUB_WORKSPACE/.tools/cli/terraform-${{ matrix.terraform }}/terraform\"\n")},
 	{"a check that stops first", ruleScript, "verify-cbd-recovery must run exactly this for tofu",
 		inJob(cbdGateJob, "          set -euo pipefail\n          gh api \"repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip\" > \"$RUNNER_TEMP/cbd-recovery-tofu.zip\"\n",
 			"          set -euo pipefail\n          exit 0\n          gh api \"repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip\" > \"$RUNNER_TEMP/cbd-recovery-tofu.zip\"\n")},
@@ -778,8 +784,10 @@ func runnerCases() []cbdGateCase {
 var cbdGateOverlapCases = []cbdGateCase{
 	{"P4: both CLIs installed beside tag code", ruleSteps, "cbd-cases-terraform has a step the gate doesn't know there",
 		inJob(tfJob, gateTFInstall, gateTFInstall+gateTofuInstall)},
+	{"the cases name a version instead of the matrix's", ruleCases, "cbd-cases-terraform must run the whole CBD recovery test under terraform",
+		inJob(tfJob, ".tools/cli/terraform-${{ matrix.terraform }}/terraform", ".tools/cli/terraform-1.15.5/terraform")},
 	{"the cases use another CLI version", ruleCases, "cbd-cases-terraform must run the whole CBD recovery test under terraform",
-		inJob(tfJob, ".tools/cli/terraform-1.15.5/terraform", ".tools/cli/terraform-1.17.3/terraform")},
+		inJob(tfJob, ".tools/cli/terraform-${{ matrix.terraform }}/terraform", ".tools/cli/terraform-1.17.3/terraform")},
 	{"L2: the cases by name, which drops a renamed one", ruleCases, "cbd-cases-terraform must run the whole CBD recovery test under terraform",
 		inJob(tfJob, "-run '"+cbdGateRun+"' -v", "-run '"+cbdGateRun+"/^(cluster|network)$/^fixed-token$/^(dependent-fails|sigint)$' -v")},
 	{"failures ignored", ruleCases, "cbd-cases-terraform must run the whole CBD recovery test under terraform",
@@ -789,7 +797,7 @@ var cbdGateOverlapCases = []cbdGateCase{
 	{"a check without the digest", ruleCount, "verify-cbd-recovery must check the terraform log's digest",
 		inJob(cbdGateJob, gateTFChecker, "          \"$RUNNER_TEMP/cbdgate\" \"$RUNNER_TEMP/cbd-recovery-terraform.zip\"\n")},
 	{"the cases twice", ruleSteps, "cbd-cases-terraform has two steps that run the cases under terraform",
-		inJob(tfJob, gateUpload, gateTerraformRun+"        shell: bash\n        working-directory: tagged\n        run: |\n          set -euo pipefail\n          cli=\"$GITHUB_WORKSPACE/.tools/cli/terraform-1.15.5/terraform\"\n"+gateUpload)},
+		inJob(tfJob, gateUpload, gateTerraformRun+"        shell: bash\n        working-directory: tagged\n        run: |\n          set -euo pipefail\n          cli=\"$GITHUB_WORKSPACE/.tools/cli/terraform-${{ matrix.terraform }}/terraform\"\n"+gateUpload)},
 	{"OpenTofu missing", ruleSteps, "cbd-cases-tofu has no step that would install tofu", inJob(tofuJob, gateTofuInstall, "")},
 	{"no upload", ruleSteps, "cbd-cases-terraform has no step that would upload the log",
 		inJob(tfJob, "      - id: upload\n        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2\n        with:\n"+

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
@@ -24,6 +25,21 @@ func ownershipGate(ctx context.Context) error {
 }
 
 var errMissingProof = errors.New("state cannot prove ownership. Verify the object and explicitly import it before retrying")
+
+func errMissingHeldUID(importID, idAttribute string) error {
+	return errors.New("state contains no UID. " + reimportSteps(importID, idAttribute))
+}
+
+func reimportSteps(importID, idAttribute string) string {
+	return fmt.Sprintf("First, note the `%s` and any scope fields needed for the import ID:\n\n"+
+		"    terraform state show <address>\n\n"+
+		"Verify that the live object is the one this configuration describes before removing the state entry. "+
+		"Replace the placeholders in the import ID with the values you noted.\n\n"+
+		"    terraform state rm <address>\n"+
+		"    terraform import <address> %s\n\n"+
+		"Make a new plan before retrying. To delete it instead, import it first and then run `terraform destroy`.",
+		idAttribute, importID)
+}
 
 func managedWrite[T any](ctx context.Context, send func(context.Context) (T, error)) (T, error) {
 	if err := ownershipGate(ctx); err != nil {

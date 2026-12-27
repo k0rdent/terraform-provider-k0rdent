@@ -80,3 +80,27 @@ func TestGitHubRESTFollowsPagesAndClosesIssueOnce(t *testing.T) {
 		t.Fatal("the rotation issue was not closed")
 	}
 }
+
+// A dot segment, plain or percent-encoded, would let a next-page link or
+// redirect resolve outside repos/ while still starting with it.
+func TestGitHubOriginRefusesDotSegments(t *testing.T) {
+	base := url.URL{Scheme: "https", Host: "api.github.com", Path: "/"}
+	for address, want := range map[string]bool{
+		"https://api.github.com/repos/o/r/releases?page=2":  true,
+		"https://api.github.com/repos/o/r/v1..2":            true,
+		"https://api.github.com/repos/../user":              false,
+		"https://api.github.com/repos/o/r/./releases":       false,
+		"https://api.github.com/repos/%2e%2e/user":          false,
+		"https://api.github.com/repos/%2E%2e/user":          false,
+		"https://api.github.com/repos/o/%2e/releases":       false,
+		"https://api.github.com/repos/o/r/..%2f..%2f/admin": false,
+	} {
+		endpoint, err := url.Parse(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sameGitHubOrigin(endpoint, base); got != want {
+			t.Errorf("sameGitHubOrigin(%q) = %t, want %t", address, got, want)
+		}
+	}
+}

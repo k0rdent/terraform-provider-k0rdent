@@ -81,7 +81,7 @@ func (o scopedOps[M, B]) prepareUpdate(ctx context.Context, req resource.UpdateR
 	if pin.uid == "" {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 		resp.Diagnostics.Append(unsettledCreateKey.set(ctx, resp.Private, true)...)
-		resp.Diagnostics.AddError("Cannot confirm ownership", errMissingProof.Error())
+		resp.Diagnostics.AddError("Cannot confirm ownership", errMissingHeldUID(o.importIDFormat(target), "id").Error())
 		return plan, state, target, false
 	}
 	ctx = watchPin(ctx, pin)
@@ -234,9 +234,10 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	var superseded bool
 	if o.objectReceipt != nil {
 		held, _ := ownershipReceiptKey.get(ctx, req.Private)
-		owned.same = o.receiptCheck(identity, cmp.Or(receiptDigest(held), s.receiptDigest), &superseded, &resp.Diagnostics)
+		owned.same = o.receiptCheck(identity, target, cmp.Or(receiptDigest(held), s.receiptDigest), &superseded, &resp.Diagnostics)
 	}
 	p := scopedPin(ctx, req.Private, target, s)
+	p.importID = o.importIDFormat(target)
 	ctx = withPermit(ctx, func(ctx context.Context) error { return verifyLive(ctx, p, o.reader(target, state), allowDelete[B]) })
 	started := o.states.destroyTarget(ctx, o.meta.Wait, deleteRequest{path: path, send: send(target, state)}, owned, &resp.Diagnostics)
 	if started == deleteRefused && o.refused != nil {
@@ -247,10 +248,10 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	}
 }
 
-func (o scopedOps[M, B]) receiptCheck(identity deleteIdentity, held string, superseded *bool, ds *diag.Diagnostics) func(B) error {
+func (o scopedOps[M, B]) receiptCheck(identity deleteIdentity, target clusterTarget, held string, superseded *bool, ds *diag.Diagnostics) func(B) error {
 	return func(current B) error {
 		if identity.uid == "" {
-			return errMissingProof
+			return errMissingHeldUID(o.importIDFormat(target), "id")
 		}
 		changed, err := receiptSuperseded(held, receiptDigest(o.objectReceipt(current)))
 		if !changed {

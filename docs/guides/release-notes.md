@@ -56,7 +56,7 @@ BUG FIXES:
 * CI tooling: Reject malformed Terraform and OpenTofu version pins before constructing download URLs or paths.
 * provider: Bound HTTP retries by the operation deadline or five minutes, and read only a small prefix of discarded responses.
 * provider: Reject platform API responses larger than 32 MiB and report the operation that received them.
-* provider: Refresh a rejected cached access token and retry the API operation once after a 401.
+* provider: Refresh a rejected cached access token and retry a read once after a 401. A write returns its 401.
 * provider: Retry a token request after a 502, 503, 504, dropped connection, timeout or cut-off answer. One of these while a create waited used to fail the create and taint its object. If no token can be had, the create's error now says how to keep the object.
 * resource/k0rdent_kubernetes_cluster: Fix a retry with `create_token` refusing the cluster its own interrupted create made when `node_pool` leaves out a pool. A pool left out is accepted at the default count of the ClusterType version the cluster is bound to, and stays unmanaged.
 * provider: Fix the advice after a read fails while a create, a claim or a VPC security group binding waits, for example on an HTTP 500. The error said to apply again, which replaced the tainted object. It now gives the `terraform untaint` steps that keep it.

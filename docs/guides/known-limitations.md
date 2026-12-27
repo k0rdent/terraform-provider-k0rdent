@@ -116,8 +116,8 @@ and worker Nodes Ready are separate observations.
 
 When an API operation returns 401 for a token the provider minted, the
 provider drops that token and shares a fresh mint across concurrent
-requests. If it can resend the request, it does so once. It reports a
-second 401 to the caller.
+requests. If it can resend a read, it does so once, and reports a second
+401 to the caller. It reports a write's 401 without resending it.
 
 ## Behavior under load
 

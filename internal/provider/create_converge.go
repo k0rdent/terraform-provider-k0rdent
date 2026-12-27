@@ -11,6 +11,15 @@ import (
 )
 
 func (c convergingCreate) run(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
+	outcome, made, diags := c.converge(ctx)
+	if outcome == createUnconfirmed {
+		// State keeps the ID with no UID, so no diagnostic may print it.
+		diags = hideUnprovenID(diags, made.id)
+	}
+	return outcome, made, diags
+}
+
+func (c convergingCreate) converge(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
 	ctx = k0rdent.WithRequestOperation(withPermit(ctx, createPermit(c)), c.operation)
 	ctx = awaitsCreateAnswer(ctx, c.operation)
 	s := &createSubmission{c: c}

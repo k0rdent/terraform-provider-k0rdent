@@ -511,35 +511,60 @@ func RedactDiagnosticText(text string) string {
 	}
 	layer := identityDiagnostic(text)
 	scratch := newNormalizedDiagnostic(len(text))
-	for depth := 0; ; depth++ {
-		ranges = appendDiagnosticLayerMatches(ranges, layer, values, forms, &scratch)
-		if depth == maxDiagnosticUnescapeLayers {
-			break
-		}
-		ranges = appendDiagnosticFormMatches(ranges, layer, values, forms, &scratch)
-		if !strings.ContainsAny(layer.text, `\%`) {
-			break
-		}
-		unescapeDiagnosticLayer(layer, &scratch, false)
-		if scratch.text == layer.text {
-			break
-		}
-		layer, scratch = scratch, layer
-	}
-	text = replaceDiagnosticRanges(text, ranges)
-	return RedactDiagnosticBearer(text)
+	ranges = scanDiagnosticLayers(layer, values, forms, &scratch, ranges, maxDiagnosticUnescapeLayers)
+	return RedactDiagnosticBearer(replaceDiagnosticRanges(text, ranges))
 }
 
-// appendDiagnosticFormMatches tries form decoding alongside ordinary escapes.
-func appendDiagnosticFormMatches(ranges []diagnosticRange, layer normalizedDiagnostic,
-	values []string, forms map[string][2]string, scratch *normalizedDiagnostic,
+type diagnosticCodec uint8
+
+const (
+	diagnosticPercent diagnosticCodec = 1 << iota
+	diagnosticQuoted
+	diagnosticSpace
+)
+
+// Scan each applicable decoding order. An outer quoting layer can contain
+// literal percent escapes, and a percent layer can contain literal backslash
+// escapes. Keep each interpretation until it can be checked against the secret.
+func scanDiagnosticLayers(layer normalizedDiagnostic, values []string, forms map[string][2]string,
+	scratch *normalizedDiagnostic, ranges []diagnosticRange, remaining int,
 ) []diagnosticRange {
-	if !strings.Contains(layer.text, "+") {
+	ranges = appendDiagnosticLayerMatches(ranges, layer, values, forms, scratch)
+	if remaining == 0 || !strings.ContainsAny(layer.text, `\%+`) {
 		return ranges
 	}
-	form := newNormalizedDiagnostic(len(layer.text))
-	unescapeDiagnosticLayer(layer, &form, true)
-	return appendDiagnosticLayerMatches(ranges, form, values, forms, scratch)
+	var seen []string
+	decoded := newNormalizedDiagnostic(len(layer.text))
+	for _, codec := range diagnosticCodecs(layer.text) {
+		unescapeDiagnosticLayer(layer, &decoded, codec)
+		if decoded.text == layer.text || slices.Contains(seen, decoded.text) {
+			continue
+		}
+		seen = append(seen, decoded.text)
+		ranges = scanDiagnosticLayers(decoded, values, forms, scratch, ranges, remaining-1)
+	}
+	return ranges
+}
+
+func diagnosticCodecs(text string) []diagnosticCodec {
+	var codecs []diagnosticCodec
+	percent, quoted, plus := strings.Contains(text, "%"), strings.Contains(text, "\\"), strings.Contains(text, "+")
+	if percent {
+		codecs = append(codecs, diagnosticPercent)
+	}
+	if quoted {
+		codecs = append(codecs, diagnosticQuoted)
+	}
+	if percent && quoted {
+		codecs = append(codecs, diagnosticPercent|diagnosticQuoted)
+	}
+	if plus {
+		codecs = append(codecs, diagnosticPercent|diagnosticSpace)
+		if quoted {
+			codecs = append(codecs, diagnosticPercent|diagnosticQuoted|diagnosticSpace)
+		}
+	}
+	return codecs
 }
 
 func appendDiagnosticLayerMatches(ranges []diagnosticRange, layer normalizedDiagnostic,
@@ -722,16 +747,16 @@ func normalizeDiagnosticTextInto(text string, removeWhitespaceControls bool, out
 	out.text = out.builder.String()
 }
 
-func unescapeDiagnosticLayer(layer normalizedDiagnostic, out *normalizedDiagnostic, form bool) {
-	unescapeDiagnosticInto(layer.text, out, form)
+func unescapeDiagnosticLayer(layer normalizedDiagnostic, out *normalizedDiagnostic, codec diagnosticCodec) {
+	unescapeDiagnosticInto(layer.text, out, codec)
 	composeDiagnosticMapping(layer, out)
 }
 
-func unescapeDiagnosticInto(text string, out *normalizedDiagnostic, form bool) {
+func unescapeDiagnosticInto(text string, out *normalizedDiagnostic, codec diagnosticCodec) {
 	out.reset(len(text))
 	for offset := 0; offset < len(text); {
 		start := offset
-		if token, size, ok := diagnosticEscape(text[offset:], form); ok {
+		if token, size, ok := decodeDiagnosticEscape(text[offset:], codec); ok {
 			offset += size
 			appendDiagnosticBytes(out.builder, &out.starts, &out.ends, token, start, offset)
 			continue
@@ -743,14 +768,33 @@ func unescapeDiagnosticInto(text string, out *normalizedDiagnostic, form bool) {
 	out.text = out.builder.String()
 }
 
-// diagnosticEscape decodes a backslash escape, a percent-encoded byte, or a form space.
+func decodeDiagnosticEscape(text string, codec diagnosticCodec) (string, int, bool) {
+	switch {
+	case codec&diagnosticPercent != 0 && codec&diagnosticQuoted != 0:
+		return diagnosticEscape(text, codec&diagnosticSpace != 0)
+	case codec&diagnosticSpace != 0 && text[0] == '+':
+		return " ", 1, true
+	case codec&diagnosticPercent != 0 && len(text) >= 3 && text[0] == '%':
+		return diagnosticHexByte(text[1:3], 3)
+	case codec&diagnosticQuoted != 0:
+		return diagnosticQuoteEscape(text)
+	}
+	return "", 0, false
+}
+
+// diagnosticEscape decodes mixed quoting and percent escapes in one pass.
 func diagnosticEscape(text string, form bool) (string, int, bool) {
 	switch {
 	case form && strings.HasPrefix(text, "+"):
 		return " ", 1, true
 	case len(text) >= 3 && text[0] == '%':
 		return diagnosticHexByte(text[1:3], 3)
+	default:
+		return diagnosticQuoteEscape(text)
 	}
+}
+
+func diagnosticQuoteEscape(text string) (string, int, bool) {
 	if len(text) < 2 || text[0] != '\\' {
 		return "", 0, false
 	}

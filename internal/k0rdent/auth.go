@@ -88,7 +88,7 @@ func (c *tokenCache) get(ctx context.Context) (string, error) {
 			c.mu.Unlock()
 			return "", err
 		}
-		if c.accessToken != "" && c.clock().Before(c.refreshAt) {
+		if c.accessToken != "" && c.clock().Round(0).Before(c.refreshAt) {
 			token := c.accessToken
 			c.mu.Unlock()
 			return token, nil
@@ -173,7 +173,8 @@ func (c *tokenCache) refresh(ctx context.Context) (string, error) {
 
 	c.mu.Lock()
 	c.accessToken = resp.AccessToken
-	c.refreshAt = c.clock().Add(lifetime - skew)
+	// Wall time includes time the machine spent asleep.
+	c.refreshAt = c.clock().Round(0).Add(lifetime - skew)
 	c.mu.Unlock()
 
 	return resp.AccessToken, nil
@@ -239,7 +240,9 @@ type authTransport struct {
 
 // RoundTrip adds the bearer token for the configured origin. The mint request and
 // any request that already carries an Authorization header pass through untouched.
-// A mint failure closes the request body and returns before sending.
+// A mint failure closes the request body and returns before sending. After a 401
+// it drops the bearer and resends a read once with a fresh token. It returns a
+// write's 401, because a write is resent only after the caller's ownership check.
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
 	// Preserve caller authorization and leave the mint unauthenticated.
@@ -249,7 +252,8 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	resp, err := t.send(req)
-	if !t.rejected(resp, err) || (req.Body != nil && req.Body != http.NoBody && req.GetBody == nil) {
+	if !t.rejected(resp, err) || !readMethod(req.Method) ||
+		(req.Body != nil && req.Body != http.NoBody && req.GetBody == nil) {
 		return resp, err
 	}
 
@@ -266,6 +270,15 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err = t.send(retry)
 	t.rejected(resp, err)
 	return resp, err
+}
+
+// readMethod reports whether a request can be resent after a 401.
+func readMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	return false
 }
 
 func (t *authTransport) send(req *http.Request) (*http.Response, error) {

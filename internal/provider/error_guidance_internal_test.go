@@ -597,3 +597,19 @@ func TestServerFailureAdviceUsesAvailableIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestUnauthorizedGuidanceUsesResponseEnvelope(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"gateway", `{"message":"bearer rejected"}`, "this request changed nothing. Run the apply again"},
+		{"service", `{"error":{"code":401,"message":"access refused"}}`, "Check whether the operation took effect"},
+		{"unknown", "Unauthorized", "Check the configured credentials"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := k0rdent.NewAPIError(&http.Response{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}, []byte(tc.body))
+			advice := guidanceFor(err)
+			if !strings.Contains(advice, tc.want) || tc.name != "gateway" && strings.Contains(advice, "changed nothing") {
+				t.Errorf("401 guidance = %q, want %q for %s", advice, tc.want, tc.name)
+			}
+		})
+	}
+}

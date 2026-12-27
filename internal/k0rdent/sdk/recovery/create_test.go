@@ -21,20 +21,22 @@ func TestDeriveCreateID(t *testing.T) {
 	}
 }
 
+// An ID proves nothing on its own, derived or not: anyone who can create in the
+// scope can create under it. Only the create token proves ownership.
 func TestCreateOrAdoptChecksUntaggedProof(t *testing.T) {
 	t.Parallel()
-	identity := recovery.CreateIdentity{ID: "tf-8538d29c4c35d37a", UID: "platform-uid"}
-	key := recovery.CreateKey{ID: identity.ID, Derived: true}
-	if !key.Owns(identity) {
-		t.Error("the derived ID did not prove ownership of the untagged object")
+	untagged := recovery.CreateIdentity{ID: "tf-8538d29c4c35d37a", UID: "platform-uid"}
+	if key := (recovery.CreateKey{ID: untagged.ID}); key.Owns(untagged) || key.MatchesProof(untagged) {
+		t.Error("an ID without a create token proved ownership of the untagged object")
 	}
-	if (recovery.CreateKey{ID: identity.ID}).Owns(identity) {
-		t.Error("a configured ID proved ownership without a derived ID or token")
+	key := recovery.CreateKey{ID: untagged.ID, Token: "durable-test-token"}
+	if !key.Owns(recovery.CreateIdentity{ID: untagged.ID, UID: untagged.UID, Token: key.Token}) {
+		t.Error("the matching create token did not prove ownership")
 	}
-	for _, got := range []recovery.CreateIdentity{{ID: "other-id", UID: identity.UID}, {ID: identity.ID},
-		{ID: identity.ID, UID: identity.UID, Token: "platform-tag"}} {
+	for _, got := range []recovery.CreateIdentity{untagged, {ID: "other-id", UID: untagged.UID, Token: key.Token},
+		{ID: untagged.ID, Token: key.Token}, {ID: untagged.ID, UID: untagged.UID, Token: "platform-tag"}} {
 		if key.Owns(got) {
-			t.Errorf("derived ID unexpectedly proved ownership of %+v", got)
+			t.Errorf("the key unexpectedly proved ownership of %+v", got)
 		}
 	}
 }
