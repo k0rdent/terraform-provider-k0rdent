@@ -29,7 +29,11 @@ import (
 // Only CONFLICT_IMMUTABLE is the backend refusing. A change in flight is not.
 func TestBindingConflictNamesTheBackendOnlyWhenItIsTheCause(t *testing.T) {
 	for reason, wantBackendHint := range map[string]bool{"CONFLICT_IMMUTABLE": true, "CONFLICT_IN_USE": false} {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				writeJSON(w, map[string]any{"id": "v1", "uid": identityHeld, "state": "active", "securityGroups": []any{}})
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
 			if err := json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
@@ -676,8 +680,8 @@ func checkOtherBindingDestroy(t *testing.T, replaced bool) {
 	diags := destroyed.Diagnostics
 	if len(diags) != 1 || diags[0].Severity != tfprotov6.DiagnosticSeverityWarning ||
 		diags[0].Summary != "Left the VPC binding after a newer write" ||
-		!strings.Contains(diags[0].Detail, "returned a binding receipt it could not confirm") {
-		t.Errorf("destroy diagnostics = %v, want one newer-write warning about the receipt", diags)
+		!strings.Contains(diags[0].Detail, "the provider could not confirm it") {
+		t.Errorf("destroy diagnostics = %v, want one warning about the unconfirmed newer write", diags)
 	}
 }
 
@@ -1482,7 +1486,11 @@ func (a *bindingTimeoutAPI) roundTrip(req *http.Request) (*http.Response, error)
 	}
 	switch {
 	case strings.Contains(req.URL.Path, "/vpcs/"):
+		if a.posts == 0 {
+			state = "active" // Only the binding makes it busy.
+		}
 		if req.Method == http.MethodPost {
+			state = "updating"
 			a.posts++
 			var body struct {
 				SecurityGroups []string `json:"securityGroups"`

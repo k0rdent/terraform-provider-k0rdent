@@ -43,6 +43,9 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 		addDeleteError(&resp.Diagnostics, "Could not read the VPC before returning it to its default security group", moved)
 		return
 	}
+	if phase, _ := got.LifecycleState(); goingAway(phase) {
+		return // Its groups go with it, and it takes no write any more.
+	}
 	live := got.Groups
 	lastRead, diags := lastReadBinding(ctx, state)
 	resp.Diagnostics.Append(diags...)
@@ -69,9 +72,11 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 		resp.Diagnostics.AddError("Cannot confirm the VPC binding", errMissingHeldUID(scopedImportID(target)("<vpc>"), "vpc").Error())
 		return
 	}
-	owned := vpcStates.deleteTarget(identity, r.bindingReader(target, vpc))
+	owned := vpcStates.deleteTarget(identity, r.bindingReader(target, vpc, true))
 	owned.same = sameBinding(live)
-	restored, restoreDiags := r.restoreDefaultBinding(ctx, bindingVPC{target: target, id: vpc}, live, watch, verifyBinding(owned))
+	verify := verifyBinding(owned)
+	restored, restoreDiags := r.restoreDefaultBinding(ctx, bindingVPC{target: target, id: vpc}, live, watch,
+		bindingCheck{write: verify, resend: verify})
 	resp.Diagnostics.Append(restoreDiags...)
 	if restored {
 		release()
@@ -89,7 +94,7 @@ func leaveBindingInPlace(diags *diag.Diagnostics, verdict bindingVerdict, vpc st
 		diags.AddWarning(
 			"Left the VPC binding after a newer write",
 			redactDiagnosticText(fmt.Sprintf("The platform accepted a newer binding on %q earlier in this apply "+
-				"and returned a binding receipt it could not confirm. This destroy left the live binding in place.", vpc)),
+				"but the provider could not confirm it. This destroy left the live binding in place.", vpc)),
 		)
 		return true
 	case verdict == bindingNewer:
@@ -110,7 +115,7 @@ func leaveBindingInPlace(diags *diag.Diagnostics, verdict bindingVerdict, vpc st
 }
 
 func (r *vpcSecurityGroupsResource) restoreDefaultBinding(ctx context.Context, at bindingVPC,
-	live []string, watch *vpcapi.BindingWatch, verify func(context.Context) error) (bool, diag.Diagnostics) {
+	live []string, watch *vpcapi.BindingWatch, check bindingCheck) (bool, diag.Diagnostics) {
 	target, vpc := at.target, at.id
 	var diags diag.Diagnostics
 	const action = "return the VPC to its default security group"
@@ -124,7 +129,7 @@ func (r *vpcSecurityGroupsResource) restoreDefaultBinding(ctx context.Context, a
 	if r.beforeClear != nil {
 		r.beforeClear()
 	}
-	sent := r.sendBinding(ctx, at, nil, watch, verify)
+	sent := r.sendBinding(ctx, at, nil, watch, check)
 	switch {
 	case errors.Is(sent.answer.err, errDeleteTargetGone):
 		return false, diags

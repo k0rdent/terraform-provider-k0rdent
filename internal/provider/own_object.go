@@ -157,7 +157,7 @@ func (create unprovenCreateID) confirmRead(ctx context.Context, held privateStat
 	if was, same := heldObject(ctx, held, uid); !same {
 		addAnotherObject(&resp.Diagnostics, create.kind, create.id, was, uid, true)
 		resp.State.RemoveResource(ctx)
-		droppedFor.Store(create.id, uid)
+		droppedFor.Store(foundInstead{create.id, uid}, was)
 		return false
 	}
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, uid)...)
@@ -325,12 +325,24 @@ func foundNamed(named string) string {
 	return fmt.Sprintf("found one that names another ID, %q", named)
 }
 
+// foundInstead is the object a refresh found under a row's ID, when the row held
+// another one and was dropped. Two projects can have one ID, so the UID is part
+// of it.
+type foundInstead struct{ id, uid string }
+
 // Process-wide: Terraform runs a resource's refresh and plan in one process.
 var droppedFor sync.Map
 
 func wasDropped(id, uid string) bool {
-	held, ok := droppedFor.Load(id)
-	return ok && held == uid
+	_, dropped := heldBefore(id, uid)
+	return dropped
+}
+
+// heldBefore is the UID of the row that was dropped for this object.
+func heldBefore(id, uid string) (string, bool) {
+	held, _ := droppedFor.Load(foundInstead{id, uid})
+	was, dropped := held.(string)
+	return was, dropped
 }
 
 func uidOf(u *openapi_types.UUID) string {

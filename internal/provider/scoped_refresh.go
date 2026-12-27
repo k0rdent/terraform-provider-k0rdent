@@ -115,7 +115,7 @@ func (o scopedOps[M, B]) checkPublicUID(ctx context.Context, req resource.ReadRe
 		if p.uid != read.uid {
 			addAnotherObject(&resp.Diagnostics, o.states.name, p.id, p.uid, read.uid, true)
 			resp.State.RemoveResource(ctx)
-			droppedFor.Store(p.id, read.uid)
+			droppedFor.Store(foundInstead{p.id, read.uid}, p.uid)
 			resp.Diagnostics.Append(unsettledCreateKey.clear(ctx, resp.Private)...)
 			return false
 		}

@@ -24,6 +24,17 @@ type bindingSubmission struct {
 	groups          []string
 	receiptConflict error
 	receiptUID      *uuid.UUID
+	// posted is set once a check let a POST go out.
+	posted bool
+}
+
+// bindingCheck confirms the VPC of a write while the ledger's lock is held.
+type bindingCheck struct {
+	// write runs right before every POST, the first one too. What was read
+	// before the lock doesn't say which VPC has the name now.
+	write writePermit
+	// resend runs as well before the transport repeats a POST.
+	resend writePermit
 }
 
 func (s bindingSubmission) remember(ledger *bindingLedger, target clusterTarget, vpc string) string {
@@ -51,32 +62,27 @@ func (s bindingSubmission) admitted(diags *diag.Diagnostics, action apiCall, ref
 }
 
 func (r *vpcSecurityGroupsResource) sendBinding(ctx context.Context, at bindingVPC,
-	groups []string, watch *vpcapi.BindingWatch, verify func(context.Context) error) bindingSubmission {
-	target, vpc := at.target, at.id
+	groups []string, watch *vpcapi.BindingWatch, check bindingCheck) bindingSubmission {
 	scope := vpcBindingScope{Client: watch}
-	// The initial binding POST can establish the VPC UID. Every resend
-	// must verify the VPC, including retries after a busy response.
-	ctx = withPermit(ctx, afterInitial(!watch.HasUID() && verify == nil, checkBindingWriteTarget(target, vpc, watch, verify)))
-	dep := vpcRenderDependency(vpc, watch.LifecycleReader(watch.HasUID()))
-	if verify != nil {
-		dep = vpcDependency(r.meta, target, vpc)
-	}
+	posted := false
+	ctx = withPermit(ctx, func(ctx context.Context) error {
+		err := check.write(ctx)
+		posted = posted || err == nil
+		return err
+	})
+	dep := vpcDependency(r.meta, at.target, at.id)
 	busy := newBusyRetry("setVPCSecurityGroups", r.meta.Wait, dep)
 	write, answer, waitErr := sendSDKUntilSettled(ctx, busy, func(ctx context.Context) (vpcapi.BindingWrite, behavior.Response, error) {
-		if verify != nil {
-			err := verify(ctx)
-			if errors.Is(err, errVPCRendering) {
-				if err = busy.awaitLeaving(ctx, dep); err == nil {
-					err = verify(ctx)
-				}
+		err := check.write(ctx)
+		if errors.Is(err, errVPCRendering) {
+			if err = busy.awaitLeaving(ctx, dep); err == nil {
+				err = check.write(ctx)
 			}
-			if err != nil {
-				return vpcapi.BindingWrite{}, behavior.Response{}, err
-			}
-			ctx = confirmBeforeResend(ctx, verify)
-		} else if watch.HasUID() {
-			ctx = confirmBeforeResend(ctx, watch.Confirm)
 		}
+		if err != nil {
+			return vpcapi.BindingWrite{}, behavior.Response{}, err
+		}
+		ctx = confirmBeforeResend(ctx, check.resend)
 		return managedExchange(ctx, func(ctx context.Context) (vpcapi.BindingWrite, behavior.Response, error) {
 			return scope.Client.SetVPCSecurityGroups(ctx, groups)
 		})
@@ -84,6 +90,7 @@ func (r *vpcSecurityGroupsResource) sendBinding(ctx context.Context, at bindingV
 	return bindingSubmission{
 		answer: answer, busy: busy, waitErr: waitErr,
 		accepted: write.Accepted, groups: write.Groups(), receiptConflict: write.ReceiptConflict, receiptUID: write.ReceiptUID,
+		posted: posted,
 	}
 }
 

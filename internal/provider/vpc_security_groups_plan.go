@@ -79,6 +79,9 @@ func (r *vpcSecurityGroupsResource) ModifyPlan(ctx context.Context, req resource
 		warnBindingDestroy(&resp.Diagnostics, prior.VPC.ValueString(), oldDefault)
 		return
 	}
+	if creating {
+		r.planVPC(ctx, planned, resp)
+	}
 	replacing, known := plannedReplacements(ctx, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
@@ -98,6 +101,30 @@ func (r *vpcSecurityGroupsResource) ModifyPlan(ctx context.Context, req resource
 	}
 	planRepair(ctx, req, resp, bindingKind, prior.VPC.ValueString())
 	planSettledState(ctx, vpcStates.settle, req, resp)
+}
+
+// planVPC plans the UID of the VPC that a new binding writes to. Terraform then
+// stops the apply before anything is sent if another VPC has the name by then.
+func (r *vpcSecurityGroupsResource) planVPC(ctx context.Context, planned vpcSecurityGroupsModel, resp *resource.ModifyPlanResponse) {
+	vpc, named := known(planned.VPC)
+	target, scoped := knownTarget(r.meta, planned.Region, planned.Project)
+	if !named || !scoped || r.meta.Client == nil {
+		return
+	}
+	got, _, _, err := sdkHTTPReader(r.bindingWatch(target, vpc, nil).Reader(false))(ctx)
+	if err != nil || got == nil || got.UID == nil {
+		return // Apply reads it again, and reports what it can't read.
+	}
+	if state, _ := got.LifecycleState(); goingAway(state) {
+		return
+	}
+	uid := uidOf(got.UID)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("uid"), uid)...)
+	if was, dropped := heldBefore(vpc, uid); dropped {
+		resp.Diagnostics.AddAttributeWarning(path.Root("vpc"), fmt.Sprintf("The VPC %q has a new uid", vpc),
+			redactDiagnosticText(fmt.Sprintf("This binding was on the VPC with UID %q. The VPC under that name has UID %q now, and holds %s. "+
+				"Applying this plan attaches `security_groups` to it, and the groups it holds come off.", was, uid, groupList(got.Groups))))
+	}
 }
 
 func (r *vpcSecurityGroupsResource) refuseBindingWrite(ctx context.Context, planned, prior vpcSecurityGroupsModel,

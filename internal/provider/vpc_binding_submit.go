@@ -46,32 +46,83 @@ func (r *vpcSecurityGroupsResource) resumeBindingRender(ctx context.Context, pla
 	return !plan.SecurityGroups.Equal(out.SecurityGroups) && !diags.HasError()
 }
 
+// lookBeforeBinding reads the VPC before the first write to it, and returns a
+// watch on its UID, or nil if nothing can be sent. A VPC asks for no proof,
+// because the configuration names it. But it has to be there, stay there, and
+// be the one the plan showed.
+func (r *vpcSecurityGroupsResource) lookBeforeBinding(ctx context.Context, at bindingVPC, planned types.String, diags *diag.Diagnostics) *vpcapi.BindingWatch {
+	watch := r.bindingWatch(at.target, at.id, nil)
+	got, response, raw, err := sdkHTTPReader(watch.Reader(false))(ctx)
+	switch {
+	case isNotFound(response, raw):
+		at.addMissing(diags)
+		return nil
+	case got == nil:
+		addAPIError(diags, "read the VPC before attaching security groups to it", response, raw, err)
+		return nil
+	}
+	uid := uidOf(got.UID)
+	if uid == "" {
+		at.addNoUID(diags)
+		return nil
+	}
+	if planned.ValueString() != "" && uid != planned.ValueString() {
+		at.addAnother(diags, "The plan showed", planned.ValueString(), uid)
+		return nil
+	}
+	state, _ := got.LifecycleState()
+	if goingAway(state) {
+		at.addGoingAway(diags, state)
+		return nil
+	}
+	if vpcapi.BindingPhaseOf(state) != vpcapi.BindingRendering {
+		return watch
+	}
+	// It refuses a binding while it's still being created or changed.
+	if err := r.waitForBinding(ctx, watch); err != nil {
+		addWaitError(diags, notBound+" because it didn't settle", err)
+		return nil
+	}
+	return watch
+}
+
+// bindingOrigin says what an update of a binding starts from. repairs is the
+// list a failed one left behind.
+type bindingOrigin struct {
+	updating bool
+	repairs  []string
+}
+
 func (r *vpcSecurityGroupsResource) submitBinding(ctx context.Context, at bindingVPC,
-	groups, repairs []string, watch *vpcapi.BindingWatch) (bindingSubmission, string) {
+	groups []string, from bindingOrigin, watch *vpcapi.BindingWatch) (bindingSubmission, string) {
 	target, vpc := at.target, at.id
-	var verify func(context.Context) error
-	if watch.HasUID() {
-		identity := deleteIdentity{id: vpc, uid: uidOf(watch.UID())}
-		owned := vpcStates.deleteTarget(identity, r.bindingReader(target, vpc))
-		owned.same = sameBinding(repairs)
-		verify = verifyBinding(owned)
+	identity := deleteIdentity{id: vpc, uid: uidOf(watch.UID())}
+	owned := vpcStates.deleteTarget(identity, r.bindingReader(target, vpc, from.updating))
+	owned.same = sameBinding(from.repairs)
+	verify := verifyBinding(owned)
+	check := bindingCheck{write: verify, resend: verify}
+	if !from.updating {
+		check.resend = watch.Confirm
 	}
 	// Held from the write to its record, so an older instance's destroy sees both or neither.
 	ledger := vpcBindingsOf(r.meta)
 	release := ledger.hold(target, vpc)
 	defer release()
-	sent := r.sendBinding(ctx, at, groups, watch, verify)
+	sent := r.sendBinding(ctx, at, groups, watch, check)
 	if sent.accepted && r.afterBindingWrite != nil {
 		r.afterBindingWrite()
 	}
 	return sent, sent.remember(ledger, target, vpc)
 }
 
-func checkBindingWrite(diags *diag.Diagnostics, action apiCall, at bindingVPC, sent bindingSubmission, expectedUID string) bool {
+func checkBindingWrite(diags *diag.Diagnostics, action apiCall, at bindingVPC, sent bindingSubmission, expectedUID string, creating bool) bool {
 	target, vpc := at.target, at.id
 	err := sent.answer.err
 	if sent.accepted && (sent.receiptUID != nil || sent.groups != nil) {
 		err = (deleteIdentity{id: vpc, uid: expectedUID}).check("VPC", uidOf(sent.receiptUID))
+	}
+	if creating && at.reportNotBound(diags, sent, err) {
+		return false
 	}
 	var stale changedBindingError
 	if errors.As(err, &stale) {

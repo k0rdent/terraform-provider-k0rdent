@@ -113,7 +113,7 @@ func (c clusterRefresh) acceptAnswer(ctx context.Context, a clusterAnswer, recor
 	switch a.kind {
 	case clusterAnother:
 		reportClusterReplacement(h, prior, record, a, &resp.Diagnostics)
-		droppedFor.Store(h.id, a.uid)
+		droppedFor.Store(foundInstead{h.id, a.uid}, h.uid)
 		// Core discards refresh warnings during destroy. Keep the original
 		// identity so Delete can verify it again and report the mismatch.
 		resp.Diagnostics.Append(clusterReplacedKey.set(ctx, resp.Private, true)...)
