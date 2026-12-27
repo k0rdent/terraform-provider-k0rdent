@@ -35,6 +35,39 @@ func TestRenderFailsOnceThenRepairs(t *testing.T) {
 	}
 }
 
+// Without stages, the start of the last operation still tells a failed create
+// from a failed group change: a create starts when the cluster is made.
+func TestAGroupChangeStartsAfterItsClusterWasMade(t *testing.T) {
+	s := newState()
+	const group = "g-" + renderFailsOnce
+	if code, out := call(t, s.createSecurityGroup, http.MethodPost, "", `{"id":"`+group+`"}`); code != http.StatusCreated {
+		t.Fatalf("create the group: %d %v", code, out)
+	}
+	createAt(t, s, inferenceV2, 2)
+	settled := func(want string) (made, started string) {
+		t.Helper()
+		var body map[string]any
+		for range 4 * (settleAfter + 2) {
+			_, body = call(t, s.getCluster, http.MethodGet, "c", "")
+		}
+		if body["state"] != want {
+			t.Fatalf("the cluster reads %v, want %s", body["state"], want)
+		}
+		return body["createdAt"].(string), object(t, body["operation"])["startedAt"].(string)
+	}
+	made, started := settled("active")
+	if made != started {
+		t.Errorf("the cluster was made at %s, and its create started at %s", made, started)
+	}
+	if code, out := call(t, s.updateCluster, http.MethodPatch, "c", `{"securityGroups":["`+group+`"]}`); code != http.StatusAccepted {
+		t.Fatalf("change the groups: %d %v", code, out)
+	}
+	after, changed := settled("failed")
+	if after != made || changed <= made {
+		t.Errorf("made at %s, then %s, and the group change started at %s", made, after, changed)
+	}
+}
+
 func TestFileStoreRevokeFailsOnceThenRepairs(t *testing.T) {
 	s := newState()
 	settled := func() map[string]any {

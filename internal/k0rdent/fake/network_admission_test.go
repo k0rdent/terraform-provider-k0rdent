@@ -56,11 +56,11 @@ func TestASubnetCreateIsRefusedForItsFirstFault(t *testing.T) {
 	n, missing := map[string]string{"networkId": "n"}, map[string]string{"networkId": "zz"}
 	checkRefusals(t, s.createSubnet, []refusedRequest{
 		{"no pool and no length", n, `{}`, http.StatusBadRequest, "addressPool is required"},
-		{"an unknown pool and a length no pool takes", n, `{"addressPool":"nope","prefixLength":99}`,
-			http.StatusUnprocessableEntity, "addressPool does not resolve in this region: nope"},
-		{"a length out of bounds under a missing network", missing, `{"addressPool":"tenant","prefixLength":99}`,
+		{"an unknown pool and a length no pool takes", n, `{"addressPool":"/v1/regions/r/networking/address-pools/nope","prefixLength":99}`,
+			http.StatusUnprocessableEntity, "addressPool does not resolve in this region: /v1/regions/r/networking/address-pools/nope"},
+		{"a length out of bounds under a missing network", missing, `{"addressPool":"/v1/regions/r/networking/address-pools/tenant","prefixLength":99}`,
 			http.StatusUnprocessableEntity, "prefixLength 99 is outside pool tenant's range of 16 to 28"},
-		{"only the network missing", missing, `{"addressPool":"tenant","prefixLength":24}`,
+		{"only the network missing", missing, `{"addressPool":"/v1/regions/r/networking/address-pools/tenant","prefixLength":24}`,
 			http.StatusNotFound, `not found: network "zz"`},
 	})
 }

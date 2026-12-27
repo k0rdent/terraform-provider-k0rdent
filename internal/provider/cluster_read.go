@@ -40,6 +40,7 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 	}
 
 	h := heldCluster{r.meta.Client, target, prior.ID.ValueString(), cmp.Or(heldUID(ctx, req.Private), prior.UID.ValueString())}
+	defer r.meta.countRefresh(ctx, h.uid, req, resp)()
 	importing := explicitImport(ctx, req.Private)
 	if h.uid == "" && !importing {
 		resp.Diagnostics.AddError("Cluster ownership is missing", errMissingProof.Error())

@@ -14,6 +14,7 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	defer guardPlan(ctx, r, instanceGroupTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
+	planOneAddress(ctx, req, resp, r.meta, projectScoped(instanceGroupResourceSuffix))
 	notePendingVPCOwner(ctx, r.meta, req, resp)
 	if resp.Diagnostics.HasError() {
 		return

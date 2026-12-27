@@ -42,6 +42,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	defer guardPlan(ctx, r, clusterTenantState, req, resp)
 	defer r.planConfiguredPoolMetadata(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
+	planOneAddress(ctx, req, resp, r.meta, projectScoped(clusterResourceSuffix))
 	planExplicitID(ctx, req, resp, r.meta, clusterResourceSuffix)
 	notePendingVPCOwner(ctx, r.meta, req, resp)
 	if !resp.Plan.Raw.IsNull() && isAdoptOnly(ctx, req.Config) {
@@ -141,6 +142,11 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	// Terraform discards prior private data when it plans a tainted replacement.
 	// The prior attributes still describe the instance being deleted.
 	h := heldCluster{r.meta.Client, target, state.ID.ValueString(), cmp.Or(heldUID(ctx, req.Private), state.UID.ValueString())}
+	done, ours := r.meta.startDelete(ctx, nameCluster, deleteIdentity{id: h.id, uid: h.uid}, req, resp)
+	defer done()
+	if !ours {
+		return
+	}
 	record := loadCreateRecord(ctx, req.Private, h.uid)
 	receipt, _ := ownershipReceiptKey.get(ctx, req.Private)
 	digest := cmp.Or(receiptDigest(receipt), state.CreateReceiptDigest.ValueString())

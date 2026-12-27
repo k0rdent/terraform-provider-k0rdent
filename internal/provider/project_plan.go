@@ -14,6 +14,7 @@ func (r *projectResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	defer guardPlan(ctx, r, projectTenantState, req, resp)
 	r.planRegion(ctx, req, resp)
 	planHeldRow(ctx, req, resp, r.meta, projectResourceSuffix)
+	defer planOneAddress(ctx, req, resp, r.meta, addressedKind{resourceType: projectResourceSuffix, project: nameOrganizationID})
 	if resp.Diagnostics.HasError() || !req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() {
 		return
 	}

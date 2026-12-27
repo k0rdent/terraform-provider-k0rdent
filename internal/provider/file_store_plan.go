@@ -134,6 +134,7 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	}
 
 	target, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, fileStoreResourceSuffix)
+	planOneAddress(ctx, req, resp, r.meta, projectScoped(fileStoreResourceSuffix))
 	if derived != "" && r.meta != nil && !r.meta.heldPlans.reuses(derived) {
 		warnIfDerivedCreateExists(ctx, &resp.Diagnostics, derived, r.reader(target, derived))
 	}

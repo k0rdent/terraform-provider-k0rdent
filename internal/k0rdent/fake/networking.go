@@ -418,7 +418,7 @@ func (s *state) listSubnets(w http.ResponseWriter, r *http.Request) {
 func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID              *string            `json:"id"`
-		AddressPool     string             `json:"addressPool"`
+		AddressPool     *string            `json:"addressPool"`
 		PrefixLength    int                `json:"prefixLength"`
 		AllocateGateway *bool              `json:"allocateGateway"`
 		ExcludeRanges   *[]string          `json:"excludeRanges"`
@@ -452,7 +452,7 @@ func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
 
 	s.subnetSeq++
 	sub := &fakeSubnet{
-		id: id, uid: o.newUID("subnet", network+"/"+id), network: network, addressPool: body.AddressPool,
+		id: id, uid: o.newUID("subnet", network+"/"+id), network: network, addressPool: *body.AddressPool,
 		prefixLength: body.PrefixLength,
 		displayName:  body.DisplayName, description: body.Description,
 		tags:  orZero(body.Tags),
@@ -471,12 +471,16 @@ func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, subnetJSON(o, sub))
 }
 
-func subnetAddressPool(w http.ResponseWriter, region, addressPool string, prefixLength int) (map[string]any, string, bool) {
-	if addressPool == "" {
+func subnetAddressPool(w http.ResponseWriter, region string, addressPool *string, prefixLength int) (map[string]any, string, bool) {
+	if addressPool == nil {
 		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "addressPool is required")
 		return nil, "", false
 	}
-	ref := addresspool.ResolveReference(region, addressPool)
+	ref, ok := addresspool.ParseSubnetCreateReference(*addressPool)
+	if !ok {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "addressPool must be a regional address pool URI")
+		return nil, "", false
+	}
 	if ref.Region != region {
 		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "addressPool must resolve in this region")
 		return nil, "", false
@@ -484,7 +488,7 @@ func subnetAddressPool(w http.ResponseWriter, region, addressPool string, prefix
 	pool, ok := findAddressPool(ref.ID)
 	if !ok {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-			"addressPool does not resolve in this region: "+addressPool)
+			"addressPool does not resolve in this region: "+*addressPool)
 		return nil, "", false
 	}
 	minLen, minOK := pool["minPrefixLength"].(int)

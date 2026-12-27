@@ -463,6 +463,8 @@ type Meta struct {
 	plannedDerivedIDs sync.Map
 	heldPlans         heldPlans
 
+	plannedIDs             plannedIDs
+	takeovers              *takeovers
 	DeleteNonemptyProjects bool
 }
 

@@ -7,6 +7,7 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -161,7 +162,8 @@ type fakeFileStore struct {
 	expanding    bool
 	expandReads  int
 	expandFailed bool
-	delivered    int64 // the capacity of the last expansion that landed
+	delivered    int64  // the capacity of the last size change that landed
+	usedGiB      *int64 // nil until measured, and only the harness measures
 
 	failedOnce bool // a once-only failure marker was spent
 
@@ -394,6 +396,25 @@ func (s *state) fileStoreAbsoluteLinkHarness(w http.ResponseWriter, r *http.Requ
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// fileStoreUsageHarness measures a store, which API v1.3.2 has columns for and
+// never does itself.
+func (s *state) fileStoreUsageHarness(w http.ResponseWriter, r *http.Request) {
+	used, err := strconv.ParseInt(r.PathValue("gib"), 10, 64)
+	if err != nil || used < 0 {
+		http.Error(w, "usage must be a whole number of GiB", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fs, ok := s.in(r).fileStores[at{id: r.PathValue("id")}]
+	if !ok {
+		http.Error(w, "no such file store", http.StatusNotFound)
+		return
+	}
+	fs.usedGiB = &used
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func observeFileStore(o *objects, fs *fakeFileStore) {
 	fs.statuses = advanceStatuses(fs.statuses)
 	fs.createStatuses = advanceStatuses(fs.createStatuses)
@@ -454,7 +475,7 @@ func (s *state) updateFileStore(w http.ResponseWriter, r *http.Request) {
 	if !fs.admitPatch(w, body) {
 		return
 	}
-	if body.CapacityGiB != nil && !s.checkFileStoreExpansion(w, fs, *body.CapacityGiB) {
+	if body.CapacityGiB != nil && !s.checkFileStoreCapacity(w, fs, *body.CapacityGiB) {
 		return
 	}
 
@@ -529,17 +550,16 @@ func (fs *fakeFileStore) refuseRevocationOnce() {
 }
 
 func (fs *fakeFileStore) applyCapacity(capacity int64) {
-	if capacity > fs.capacityGiB {
+	if capacity != fs.capacityGiB {
 		fs.expanding, fs.expandReads, fs.expandFailed = true, 0, false
 	}
 	fs.capacityGiB = capacity
 }
 
-func (s *state) checkFileStoreExpansion(w http.ResponseWriter, fs *fakeFileStore, capacity int64) bool {
-	reverts := fs.expandFailed && capacity >= fs.delivered
-	if capacity < fs.capacityGiB && !reverts {
-		storageError(w, http.StatusConflict, "CONFLICT_IMMUTABLE",
-			fmt.Sprintf("capacity is expand-only: %d is below the store's current %d", capacity, fs.capacityGiB))
+func (s *state) checkFileStoreCapacity(w http.ResponseWriter, fs *fakeFileStore, capacity int64) bool {
+	if capacity < fs.capacityGiB && fs.usedGiB != nil && capacity < *fs.usedGiB {
+		storageError(w, http.StatusConflict, "CONFLICT_CAPACITY_BELOW_USAGE",
+			fmt.Sprintf("capacityGiB %d is below the %d GiB the store already holds", capacity, *fs.usedGiB))
 		return false
 	}
 	if capacity > maxCapacityGiB {

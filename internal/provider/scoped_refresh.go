@@ -22,6 +22,7 @@ func (o scopedOps[M, B]) refresh(ctx context.Context, req resource.ReadRequest, 
 		return prior, state, false
 	}
 	p := prior.scoped()
+	defer o.meta.countRefresh(ctx, p.uid, req, resp)()
 	target, ok := resolveScope(o.meta, p.region, p.project, &resp.Diagnostics)
 	if !ok {
 		return prior, state, false

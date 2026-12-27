@@ -140,6 +140,7 @@ func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameIPVersion), string(k0rdent.SubnetIpVersionIPV4))...)
 	}
 	_, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, subnetResourceSuffix)
+	planOneAddress(ctx, req, resp, r.meta, nestedUnder(nameNetwork, subnetResourceSuffix))
 	refusePlatformOwned(ctx, nameClusterID, "", nil, req, resp)
 	kind := ownedKind{kind: nameSubnet, resourceName: ResourceName(subnetResourceSuffix), attribute: nameClusterID,
 		derivedID: derived, requireImport: true}

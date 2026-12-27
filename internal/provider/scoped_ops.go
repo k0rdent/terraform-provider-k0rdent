@@ -224,6 +224,11 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 		return
 	}
 	identity := deleteIdentity{id: s.id, uid: cmp.Or(heldUID(ctx, req.Private), s.uid)}
+	done, ours := o.meta.startDelete(ctx, o.states.name, identity, req, resp)
+	defer done()
+	if !ours {
+		return
+	}
 	guard, ok := o.guardDelete(ctx, identity, req.Private, &resp.Diagnostics)
 	if !ok {
 		return

@@ -2,6 +2,7 @@
 package fake
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -186,6 +187,7 @@ func newHandlerWithLog(s *state, secrets runSecrets, port string, shutdown func(
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/credentials/{id}/{action}", secrets.owner(s.sshKeyHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/clusters/{id}/endpoint/{action}", secrets.owner(s.clusterEndpointHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/file-stores/{id}/absolute-self-link", secrets.owner(s.fileStoreAbsoluteLinkHarness))
+	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/file-stores/{id}/usage/{gib}", secrets.owner(s.fileStoreUsageHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/vpcs/{id}/drop", secrets.owner(s.dropVPCHarness))
 	mux.HandleFunc("POST /_harness/owned-vpc-list-empty/{count}", secrets.owner(s.emptyOwnedVPCListHarness))
 	counts := newRequestCounts()
@@ -363,6 +365,7 @@ type cluster struct {
 	markedMachines map[string]bool // set only by unit tests
 	id             string
 	uid            string
+	createdAt      string // when its create started
 	project        string
 	ct             fakeClusterType
 	version        fakeVersion // the bound version
@@ -1495,7 +1498,9 @@ func (s *state) createCluster(w http.ResponseWriter, r *http.Request) {
 		c.tagsSent = true
 		c.tags = *body.Tags
 	}
-	c.start("provisioning the cluster", "reserving-hardware", "provisioning-nodes", "bootstrapping-control-plane", joiningWorkers)
+	// Only a create has the stages deploying-cluster and bootstrapping-cluster.
+	c.start("provisioning the cluster", "reserving-hardware", "deploying-cluster", "bootstrapping-cluster", joiningWorkers)
+	c.createdAt = c.op.startedAt
 	clusterKind.put(o, "", id, c)
 	o.vpcForOwner("cluster", id, c.uid)
 
@@ -2152,7 +2157,7 @@ func (s *state) clusterBody(region string, c *cluster, read bool) map[string]any
 		"securityGroups":  append([]string{}, c.securityGroups...),
 		"selfLink":        clusterPath(region, c.project, c.id),
 		"uid":             c.uid,
-		"createdAt":       fixedTime,
+		"createdAt":       cmp.Or(c.createdAt, fixedTime),
 		"updatedAt":       fixedTime,
 		"health":          clusterHealth(c),
 		"clusterTypeName": c.ct.displayName,
@@ -2531,14 +2536,22 @@ func advanceGroup(o *objects, g *instanceGroup) (bool, error) {
 		return false, nil
 	}
 	switch {
-	case g.state == "failed" && !g.cancelled:
-		return false, nil
-	case g.cancelled && g.state == "failed":
-		return true, nil
+	case g.state == "failed":
+		return g.cancelled, nil
 	case g.cancelled:
 		g.state = "failed"
 	case g.holdsCreation():
 		return false, nil
+	default:
+		g.settleOperation(o)
+	}
+	g.revision++
+	return false, nil
+}
+
+// settleOperation ends the running create or scale the way the display name asks for.
+func (g *instanceGroup) settleOperation(o *objects) {
+	switch {
 	case g.state == "creating" && g.settleGroupCreateFailure():
 	case g.state == "updating" && g.settlePartialScale():
 	case g.state == "updating" && g.refusesScaleCapacity():
@@ -2552,8 +2565,6 @@ func advanceGroup(o *objects, g *instanceGroup) (bool, error) {
 		g.provision()
 		g.settleHosts(o)
 	}
-	g.revision++
-	return false, nil
 }
 
 func (g *instanceGroup) holdsCreation() bool {
@@ -2771,13 +2782,64 @@ func (g *instanceGroup) provision() {
 	g.provisioning = nil
 }
 
+// refusesScale answers a scale that the group's state or its display name refuses
+// before the request's pools and instances are looked at.
+func (g *instanceGroup) refusesScale(w http.ResponseWriter) bool {
+	if g.state != "active" {
+		scaleConflict(w, g.displayName, "CONFLICT_IN_USE",
+			fmt.Sprintf("conflict: instance group %q is in state %s; scale requires the settled active state",
+				g.id, g.state))
+		return true
+	}
+	if nameCarries(g.displayName, scaleUnconfirmed) && g.refusals < scaleRefusalsBeforeAdmit {
+		g.refusals++
+		message := fmt.Sprintf("instance group %q pool has an unconfirmed size and cannot be scaled right now", g.id)
+		errorEnvelope(w, http.StatusServiceUnavailable, "", message,
+			[]any{map[string]any{"reason": "UNAVAILABLE", "message": message}})
+		return true
+	}
+	if m := refusedReason.FindStringSubmatch(stringOr(g.displayName)); m != nil {
+		message := "node pool cannot be scaled: " + m[1]
+		errorEnvelope(w, http.StatusConflict, "", message,
+			[]any{map[string]any{"reason": m[1], "message": message}})
+		return true
+	}
+	return false
+}
+
+// refuseOverQuota answers a grow that the project's node quota refuses.
+func (g *instanceGroup) refuseOverQuota(w http.ResponseWriter, project string, increase int32) {
+	var used int32
+	for _, size := range g.held {
+		used += size
+	}
+	const admissible = 1
+	summary := fmt.Sprintf("node_count: requested %d, %d admissible (project limit binding)", increase, admissible)
+	errorEnvelope(w, http.StatusConflict, "QUOTA_EXCEEDED",
+		"conflict: instance group scale would exceed the quota: "+summary,
+		[]any{map[string]any{
+			"reason":  "QUOTA_EXCEEDED",
+			"message": summary,
+			"metadata": map[string]any{
+				"dimension":    "node_count",
+				"requested":    increase,
+				"admissible":   admissible,
+				"bindingScope": "project",
+				"scopes": []any{map[string]any{
+					"scope": "project", "targetId": project,
+					"limit": used + admissible, "used": used, "headroom": admissible,
+				}},
+			},
+		}})
+}
+
 type groupScalePool struct {
 	NodePool string `json:"nodePool"`
 	Size     int32  `json:"size"`
 }
 
 func (s *state) scaleInstanceGroup(w http.ResponseWriter, r *http.Request) {
-	project, id := r.PathValue("project"), r.PathValue("id")
+	project := r.PathValue("project")
 
 	var body struct {
 		NodePools         []groupScalePool `json:"nodePools"`
@@ -2798,23 +2860,7 @@ func (s *state) scaleInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if g.state != "active" {
-		scaleConflict(w, g.displayName, "CONFLICT_IN_USE",
-			fmt.Sprintf("conflict: instance group %q is in state %s; scale requires the settled active state",
-				id, g.state))
-		return
-	}
-	if nameCarries(g.displayName, scaleUnconfirmed) && g.refusals < scaleRefusalsBeforeAdmit {
-		g.refusals++
-		message := fmt.Sprintf("instance group %q pool has an unconfirmed size and cannot be scaled right now", id)
-		errorEnvelope(w, http.StatusServiceUnavailable, "", message,
-			[]any{map[string]any{"reason": "UNAVAILABLE", "message": message}})
-		return
-	}
-	if m := refusedReason.FindStringSubmatch(stringOr(g.displayName)); m != nil {
-		message := "node pool cannot be scaled: " + m[1]
-		errorEnvelope(w, http.StatusConflict, "", message,
-			[]any{map[string]any{"reason": m[1], "message": message}})
+	if g.refusesScale(w) {
 		return
 	}
 
@@ -2839,28 +2885,7 @@ func (s *state) scaleInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if nameCarries(g.displayName, scaleOverQuota) {
-		var used int32
-		for _, size := range g.held {
-			used += size
-		}
-		const admissible = 1
-		summary := fmt.Sprintf("node_count: requested %d, %d admissible (project limit binding)", increase, admissible)
-		errorEnvelope(w, http.StatusConflict, "QUOTA_EXCEEDED",
-			"conflict: instance group scale would exceed the quota: "+summary,
-			[]any{map[string]any{
-				"reason":  "QUOTA_EXCEEDED",
-				"message": summary,
-				"metadata": map[string]any{
-					"dimension":    "node_count",
-					"requested":    increase,
-					"admissible":   admissible,
-					"bindingScope": "project",
-					"scopes": []any{map[string]any{
-						"scope": "project", "targetId": project,
-						"limit": used + admissible, "used": used, "headroom": admissible,
-					}},
-				},
-			}})
+		g.refuseOverQuota(w, project, increase)
 		return
 	}
 	if nameCarries(g.displayName, scaleSettling) && g.refusals < scaleRefusalsBeforeAdmit {

@@ -120,6 +120,7 @@ func (r *vpcPeeringResource) ModifyPlan(ctx context.Context, req resource.Modify
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	_, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, vpcPeeringResourceSuffix)
+	planOneAddress(ctx, req, resp, r.meta, nestedUnder("vpc", vpcPeeringResourceSuffix))
 	warnHeldVPCWrite(ctx, r.meta, req, resp, localVPC, remoteVPC)
 	planTagsAllAtCreation(ctx, r.meta, vpcPeeringKind, req, resp)
 	r.planCreateConflict(ctx, req, resp, derived)

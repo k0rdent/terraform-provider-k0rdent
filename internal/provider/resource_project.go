@@ -63,6 +63,7 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 	defer recordOptIn(ctx, req.State, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
 	state := decodeModel[projectModel](ctx, req.State.Get, &resp.Diagnostics)
+	defer r.meta.countRefresh(ctx, state.UID.ValueString(), req, resp)()
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -180,6 +181,11 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	identity := deleteIdentity{id: id, uid: heldUID(ctx, req.Private)}
+	done, ours := r.meta.startDelete(ctx, nameProject, identity, req, resp)
+	defer done()
+	if !ours {
+		return
+	}
 	guard, ok := checkDerivedDelete(ctx, r.meta, identity, req.Private, &resp.Diagnostics)
 	if !ok {
 		return

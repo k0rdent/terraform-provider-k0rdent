@@ -135,6 +135,7 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	_, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, securityGroupResourceSuffix)
+	planOneAddress(ctx, req, resp, r.meta, projectScoped(securityGroupResourceSuffix))
 	planExplicitID(ctx, req, resp, r.meta, securityGroupResourceSuffix)
 	owned := string(k0rdent.SecurityGroupOwnerKindVpc)
 	planTagsAllOwned(ctx, r.meta, securityGroupKind, nameOwnerKind, owned, req, resp)

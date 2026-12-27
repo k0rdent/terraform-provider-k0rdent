@@ -64,6 +64,7 @@ func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	defer guardPlan(ctx, r, networkTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	_, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, networkResourceSuffix)
+	planOneAddress(ctx, req, resp, r.meta, projectScoped(networkResourceSuffix))
 	planExplicitID(ctx, req, resp, r.meta, networkResourceSuffix)
 	planTagsAllOwned(ctx, r.meta, nameNetwork, nameClusterID, "", req, resp)
 	refusePlatformOwned(ctx, nameClusterID, "", []string{nameDisplayName, nameDescription, "tags"}, req, resp)

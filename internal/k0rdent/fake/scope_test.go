@@ -94,7 +94,7 @@ var scopedKinds = []scopedKind{
 			return scopedRoutes{s.createSubnet, s.getSubnet, s.listSubnets, s.deleteSubnet}
 		},
 		path:    map[string]string{"networkId": "n"},
-		body:    `{"id":"x","addressPool":"tenant","prefixLength":24}`,
+		body:    `{"id":"x","addressPool":"/v1/regions/r/networking/address-pools/tenant","prefixLength":24}`,
 		listKey: "subnets",
 		parent: func(t *testing.T, s *state) {
 			t.Helper()

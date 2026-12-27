@@ -51,6 +51,7 @@ type slowPlatform struct {
 	conflictOnCreate     bool
 	answer               func(r *http.Request, body map[string]any)
 	readFailure          int
+	posted               bool
 }
 
 func (p *slowPlatform) settle() { p.set("active") }
@@ -118,7 +119,7 @@ func (p *slowPlatform) handler() http.Handler {
 				writeTestError(p.t, w, http.StatusConflict, "already exists")
 				return
 			}
-			p.state = "creating"
+			p.state, p.posted = "creating", true
 			if p.createState != "" {
 				p.state = p.createState
 			}
@@ -139,6 +140,9 @@ func (p *slowPlatform) handler() http.Handler {
 			p.state = "deleting"
 		}
 		state, readFailure := p.state, 0
+		if !p.posted && state == "" && ours && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networking/vpcs/"+p.id) {
+			state = "active" // The VPC is there before anything binds to it.
+		}
 		if r.Method == http.MethodGet {
 			readFailure = p.readFailure
 		}
@@ -209,6 +213,13 @@ type protocolRun struct {
 	typeName string
 	obj      tftypes.Object
 	config   tftypes.Value
+	// inputs are the attributes that the provider never computes.
+	inputs map[string]bool
+
+	// Terraform starts the provider's configuration again for every plan and
+	// every apply. configure does that, and planned says this one has a plan.
+	configure func()
+	planned   bool
 }
 
 func newProtocolRun(t *testing.T, endpoint, suffix string, set map[string]tftypes.Value, timeouts map[string]string) *protocolRun {
@@ -241,14 +252,22 @@ func newProtocolRunWithProviderWrapper(t *testing.T, endpoint, suffix string, se
 	providerConfig := nullObjectWith(t, schemas.Provider.ValueType(), map[string]string{
 		"endpoint": endpoint, "region": "test", "project": "test", "poll_interval": "5ms",
 	})
-	configured, err := ps.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: providerConfig})
-	if err != nil || len(diagnosticErrors(configured.Diagnostics)) > 0 {
-		t.Fatalf("configure: %v %v", err, diagnosticErrors(configured.Diagnostics))
+	configure := func() {
+		t.Helper()
+		configured, err := ps.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: providerConfig})
+		if err != nil || len(diagnosticErrors(configured.Diagnostics)) > 0 {
+			t.Fatalf("configure: %v %v", err, diagnosticErrors(configured.Diagnostics))
+		}
 	}
+	configure()
 	typeName := ResourceName(suffix)
 	obj, ok := schemas.ResourceSchemas[typeName].ValueType().(tftypes.Object)
 	if !ok {
 		t.Fatalf("%s isn't an object", typeName)
+	}
+	inputs := map[string]bool{}
+	for _, a := range schemas.ResourceSchemas[typeName].Block.Attributes {
+		inputs[a.Name] = !a.Computed
 	}
 	values := map[string]tftypes.Value{}
 	for name, at := range obj.AttributeTypes {
@@ -262,7 +281,7 @@ func newProtocolRunWithProviderWrapper(t *testing.T, endpoint, suffix string, se
 		if len(timeouts) > 0 {
 			t.Fatalf("%s has no timeouts block", typeName)
 		}
-		return &protocolRun{t: t, ps: ps, typeName: typeName, obj: obj, config: tftypes.NewValue(obj, values)}
+		return &protocolRun{t: t, ps: ps, typeName: typeName, obj: obj, inputs: inputs, config: tftypes.NewValue(obj, values), configure: configure}
 	}
 	limits := map[string]tftypes.Value{}
 	for name, at := range timeoutsType.AttributeTypes {
@@ -272,7 +291,7 @@ func newProtocolRunWithProviderWrapper(t *testing.T, endpoint, suffix string, se
 		}
 	}
 	values["timeouts"] = tftypes.NewValue(timeoutsType, limits)
-	return &protocolRun{t: t, ps: ps, typeName: typeName, obj: obj, config: tftypes.NewValue(obj, values)}
+	return &protocolRun{t: t, ps: ps, typeName: typeName, obj: obj, inputs: inputs, config: tftypes.NewValue(obj, values), configure: configure}
 }
 
 func (r *protocolRun) dynamic(v tftypes.Value) *tfprotov6.DynamicValue {
@@ -297,12 +316,25 @@ func (r *protocolRun) value(dv *tfprotov6.DynamicValue) tftypes.Value {
 }
 
 // proposed is the new state Terraform proposes to a plan: the configuration,
-// with prior state for whatever the configuration leaves null.
+// with prior state for what the configuration leaves null and the provider
+// computes. An attribute that is only an input stays null.
 func (r *protocolRun) proposed(prior tftypes.Value) tftypes.Value {
 	if prior.IsNull() {
 		return r.config
 	}
-	return proposedValue(r.t, r.config, prior)
+	var set, merged map[string]tftypes.Value
+	if err := r.config.As(&set); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := proposedValue(r.t, r.config, prior).As(&merged); err != nil {
+		r.t.Fatal(err)
+	}
+	for name, v := range set {
+		if v.IsNull() && r.inputs[name] {
+			merged[name] = v
+		}
+	}
+	return tftypes.NewValue(r.obj, merged)
 }
 
 // proposedValue merges one object: an attribute the configuration leaves null
@@ -351,8 +383,26 @@ func (r *protocolRun) plan(prior tftypes.Value, private []byte) protoPlan {
 	return p
 }
 
+// configureWith configures the provider for this walk and the ones after it.
+func (r *protocolRun) configureWith(configure func()) {
+	r.t.Helper()
+	r.configure, r.planned = configure, false
+	configure()
+}
+
+// tryPlan is a plan of its own, for one address.
 func (r *protocolRun) tryPlan(prior tftypes.Value, private []byte) (protoPlan, []string) {
 	r.t.Helper()
+	if r.planned && r.configure != nil {
+		r.configure()
+	}
+	return r.tryPlanBeside(prior, private)
+}
+
+// tryPlanBeside plans another address in the plan that's under way.
+func (r *protocolRun) tryPlanBeside(prior tftypes.Value, private []byte) (protoPlan, []string) {
+	r.t.Helper()
+	r.planned = true
 	resp, err := r.ps.PlanResourceChange(context.Background(), &tfprotov6.PlanResourceChangeRequest{
 		TypeName: r.typeName, PriorState: r.dynamic(prior), ProposedNewState: r.dynamic(r.proposed(prior)),
 		Config: r.dynamic(r.config), PriorPrivate: private,
