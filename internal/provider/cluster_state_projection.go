@@ -96,6 +96,7 @@ func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, pri
 		OnDestroyBusy:   prior.OnDestroyBusy,
 		OnFailed:        prior.OnFailed,
 		OnCreateTimeout: prior.OnCreateTimeout,
+		AdoptUID:        prior.AdoptUID,
 
 		ID:                types.StringValue(c.Id),
 		Region:            prior.Region,
@@ -112,8 +113,8 @@ func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, pri
 		SelfLink:          stringOrNull(c.SelfLink),
 		UID:               uidValue(c.Uid),
 		CreateTokenDigest: knownOrNull(prior.CreateTokenDigest),
-
-		APIEndpoint: apiEndpointOf(c.ControlPlane),
+		TakeoverShrink:    knownOrNull(prior.TakeoverShrink),
+		APIEndpoint:       apiEndpointOf(c.ControlPlane),
 
 		ClusterCACertificate: ca,
 

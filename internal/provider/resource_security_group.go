@@ -38,6 +38,14 @@ func (r *securityGroupResource) Create(ctx context.Context, req resource.CreateR
 func (r *securityGroupResource) createPlace(target clusterTarget) scopedCreateTarget {
 	return scopedCreateTarget{
 		target: target, resourceType: securityGroupResourceSuffix, tagged: true, meta: r.meta, kind: securityGroupKind,
+		list: leftoversIn(func(ctx context.Context, ds *diag.Diagnostics) ([]securitygroup.Group, bool) {
+			return listSecurityGroups(ctx, r.meta, target, k0rdent.ListSecurityGroupsParams{}, ds)
+		}, func(g securitygroup.Group) leftover {
+			if g.IsVPCDefault() {
+				return leftover{}
+			}
+			return leftover{id: g.Id, uid: uidOf(g.Uid), token: securityGroupCreateToken(&g, g.Id), state: stateString(g.State)}
+		}),
 	}
 }
 

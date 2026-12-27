@@ -65,8 +65,8 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 			"The same token and scope derive the same ID on a retry under the same `vpc`.",
 		map[string]schema.Attribute{
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("VPC peering"),
-
-			createTokenAttribute: durableCreateTokenAttribute(vpcPeeringKind),
+			adoptUIDAttribute:        adoptUIDSchemaAttribute(vpcPeeringKind, true),
+			createTokenAttribute:     durableCreateTokenAttribute(vpcPeeringKind),
 			"vpc": schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Id of the local VPC this peering is declared under. Find it " +
@@ -155,6 +155,15 @@ func (r *vpcPeeringResource) createPlace(target clusterTarget, plan vpcPeeringMo
 	return scopedCreateTarget{
 		target: target, resourceType: vpcPeeringResourceSuffix, tagged: true, meta: r.meta, kind: vpcPeeringKind,
 		parent: vpc + "/" + remote,
+		list: leftoversIn(func(ctx context.Context, _ *diag.Diagnostics) ([]k0rdent.VPCPeering, bool) {
+			rows, err := readVPCPeerings(ctx, r.meta, target, vpc)
+			return rows, err == nil
+		}, func(p k0rdent.VPCPeering) leftover {
+			if !sameRemoteVPC(target, remote, deref(p.RemoteVpc)) {
+				return leftover{}
+			}
+			return leftover{id: deref(p.Id), uid: uidOf(p.Uid), token: createTokenOf(p.Tags), state: stateString(p.State)}
+		}),
 	}
 }
 
@@ -233,6 +242,12 @@ func (r *vpcPeeringResource) createScoped(ctx context.Context, target clusterTar
 		out.settlement = observedSettlement(vpcPeeringStates, got)
 		return out, diags
 	})
+	finish.claimWait = func(ctx context.Context, made createdAs) error {
+		return r.awaitPeering(ctx, held.through(claimedVPCPeering(r.meta, target, vpc, made, key)))
+	}
+	finish.claimed = func(ctx context.Context, made createdAs) (vpcPeeringModel, diag.Diagnostics, diag.Diagnostics) {
+		return r.readClaimedPeering(ctx, target, plan, claimedVPCPeering(r.meta, target, vpc, made, key))
+	}
 	created, ok := finish.run(ctx, create, createRecordingOf(r.meta, req, resp))
 	local := vpcref.Reference{Region: target.region, Project: target.project, ID: vpc}
 	if peering.RemoteVPCConflicts(local, remote, optionalString(created.RemoteVPC)) {
@@ -412,6 +427,12 @@ func (r *vpcPeeringResource) awaitPeering(ctx context.Context, read stateRead[k0
 	return vpcPeeringStates.awaitSettled(ctx, r.meta.Wait, "this side of the peering to be applied", read)
 }
 
+func claimedVPCPeering(meta *Meta, target clusterTarget, vpc string, made createdAs, key createKey) stateRead[k0rdent.VPCPeering] {
+	return claimedCreateReader(vpcPeeringReader(meta, target, vpc, made.id), key, made, func(p *k0rdent.VPCPeering) (string, string, string) {
+		return deref(p.Id), uidOf(p.Uid), createTokenOf(p.Tags)
+	})
+}
+
 // keepsTags reports whether the peering can keep its tags, because the next plan
 // wouldn't replace it for them. If a default tag has another value than the
 // peering, that takes a plan that saw the peering and left `tags_all` unknown.
@@ -419,6 +440,21 @@ func (r *vpcPeeringResource) keepsTags(plan, have vpcPeeringModel) bool {
 	defaults := r.meta.defaultTags()
 	return !tagsChangeReplaces(have.Tags, have.TagsAll, plan.Tags, defaults) ||
 		plan.TagsAll.IsUnknown() && defaults.onlyTheyDiffer(stringElements(have.TagsAll), stringElements(plan.Tags))
+}
+
+// readClaimedPeering compares every setting a peering has, because the API
+// can't update one. A changed default tag reaches new peerings only.
+func (r *vpcPeeringResource) readClaimedPeering(ctx context.Context, target clusterTarget, plan vpcPeeringModel,
+	read stateRead[k0rdent.VPCPeering]) (have vpcPeeringModel, differs, failed diag.Diagnostics) {
+	got, failed := readObject(ctx, vpcPeeringKind, read)
+	if failed.HasError() {
+		return have, nil, failed
+	}
+	have, projected := r.projectVPCPeering(target, *got, plan.VPC.ValueString(), plan)
+	have.settlement = observedSettlement(vpcPeeringStates, *got)
+	failed.Append(projected...)
+	refuseDifferentSettings(&differs, vpcPeeringKind, vpcPeeringFixedSettings(target, plan, *got, r.keepsTags(plan, have))...)
+	return have, differs, failed
 }
 
 func vpcPeeringFixedSettings(target clusterTarget, plan vpcPeeringModel, got k0rdent.VPCPeering, keepsTags bool) []fixedSetting {

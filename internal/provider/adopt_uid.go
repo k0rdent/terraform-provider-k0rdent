@@ -44,7 +44,7 @@ func adoptUIDAttributeWith(text string) schema.StringAttribute {
 
 func configuredAdoptUID(ctx context.Context, config tfsdk.Config, ds *diag.Diagnostics) types.String {
 	var uid types.String
-	if config.Schema == nil || config.Schema.GetAttributes()[adoptUIDAttribute] == nil || config.Raw.IsNull() {
+	if config.Schema == nil || config.Raw.IsNull() {
 		return types.StringNull()
 	}
 	ds.Append(config.GetAttribute(ctx, path.Root(adoptUIDAttribute), &uid)...)

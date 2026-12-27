@@ -18,6 +18,7 @@ type inProcessGroupProvider struct {
 }
 
 func (p inProcessGroupProvider) Configure(_ context.Context, _ provider.ConfigureRequest, resp *provider.ConfigureResponse) {
+	p.meta.plannedIDs = plannedIDs{} // Each walk starts without one.
 	resp.ResourceData = p.meta
 }
 

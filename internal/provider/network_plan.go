@@ -63,7 +63,7 @@ func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	defer guardPlan(ctx, r, networkTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
-	_, derived := planScopedID(ctx, req, resp, r.meta, projectScoped(networkResourceSuffix))
+	target, derived := planScopedID(ctx, req, resp, r.meta, projectScoped(networkResourceSuffix))
 	planTagsAllOwned(ctx, r.meta, nameNetwork, nameClusterID, "", req, resp)
 	refusePlatformOwned(ctx, nameClusterID, "", []string{nameDisplayName, nameDescription, "tags"}, req, resp)
 	kind := ownedKind{
@@ -73,6 +73,7 @@ func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	}
 	names := r.names()
 	names.plan(ctx, req, resp, warnOwnedCreate(ctx, r.meta, kind, names.under(""), req, resp))
+	r.createPlace(target).planLeftovers(ctx, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
 	}

@@ -167,4 +167,6 @@ type scopedCreateTarget struct {
 	kind string
 	// parent is the network or VPC that contains the kind, "" for the others.
 	parent string
+	// list is every object in the place the create goes to, nil if it's unknown.
+	list func(context.Context) []leftover
 }

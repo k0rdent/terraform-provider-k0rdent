@@ -69,7 +69,7 @@ var tagsAllAdded = stateStep{
 }
 
 func withCreateToken(step stateStep) stateStep {
-	step.addedLater = map[string]string{createTokenAttribute: stateTypeString}
+	step.addedLater = map[string]string{createTokenAttribute: stateTypeString, adoptUIDAttribute: stateTypeString}
 	return step
 }
 
@@ -118,12 +118,12 @@ var stateHistories = map[string]stateHistory{
 				"later is recorded in place, without a replacement, and the plan warns that the nodes keep " +
 				"their users.",
 			addedLater: map[string]string{
-				"on_failed":         stateTypeString,
-				"on_create_timeout": stateTypeString,
-				"create_token":      stateTypeString,
-
-				tokenDigestAttribute: stateTypeString,
-
+				"on_failed":                      stateTypeString,
+				"on_create_timeout":              stateTypeString,
+				"create_token":                   stateTypeString,
+				adoptUIDAttribute:                stateTypeString,
+				tokenDigestAttribute:             stateTypeString,
+				takeoverShrinkAttribute:          stateTypeString,
 				"adopt_only":                     `"bool"`,
 				nameSSHPublicKeysWO:              `["map",["list","string"]]`,
 				"ssh_access.ssh_public_key_refs": `["list","string"]`,
@@ -146,6 +146,7 @@ var stateHistories = map[string]stateHistory{
 				nameGroupReleaseInstances:        `["map",["set","string"]]`,
 				"uid":                            stateTypeString,
 				onCreateTimeoutAttribute:         stateTypeString,
+				adoptUIDAttribute:                stateTypeString,
 			},
 		}},
 		formerNames: []formerName{preReleaseName(instanceGroupResourceSuffix)},
@@ -156,8 +157,8 @@ var stateHistories = map[string]stateHistory{
 		addedLater: map[string]string{
 			createTokenAttribute:     stateTypeString,
 			onCreateTimeoutAttribute: stateTypeString,
-
-			"uid": stateTypeString,
+			adoptUIDAttribute:        stateTypeString,
+			"uid":                    stateTypeString,
 		},
 	}}},
 	subnetResourceSuffix:            {steps: []stateStep{withOwnership(withOnCreateTimeout(withCreateToken(versionDeclared)))}},
@@ -169,7 +170,7 @@ var stateHistories = map[string]stateHistory{
 		why: "Adds `region`, the region the API locks a project to. A state " +
 			"from before it reads null there, and the refresh that follows the upgrade fills it from the " +
 			"project. A project the platform reports with no region keeps the null.",
-		addedLater: map[string]string{createTokenAttribute: stateTypeString, "uid": stateTypeString},
+		addedLater: map[string]string{createTokenAttribute: stateTypeString, adoptUIDAttribute: stateTypeString, "uid": stateTypeString},
 	}}},
 	webhookSubscriptionResourceSuffix: {
 		steps: []stateStep{{

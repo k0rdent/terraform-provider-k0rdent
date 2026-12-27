@@ -51,8 +51,8 @@ type instanceGroupModel struct {
 	VPC             types.String   `tfsdk:"vpc"`
 	Timeouts        timeouts.Value `tfsdk:"timeouts"`
 	OnCreateTimeout types.String   `tfsdk:"on_create_timeout"`
-
-	AllowReplace types.Bool `tfsdk:"allow_replace"`
+	AdoptUID        types.String   `tfsdk:"adopt_uid"`
+	AllowReplace    types.Bool     `tfsdk:"allow_replace"`
 
 	uid           string
 	stateReason   string

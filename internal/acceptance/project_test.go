@@ -159,13 +159,14 @@ resource %q "test" {
 	})
 }
 
-// A project created without an id gets a generated `tf-` one, and another
-// resource can be built inside it through its own `project` argument.
+// A project created without an id gets a `tf-` one from its create token, and
+// another resource can be built inside it through its own `project` argument.
 func TestAccProject_GeneratedIDCarriesAnotherResource(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 resource %q "test" {
   organization_id = %q
+  create_token    = "acc-generated-project"
 }
 
 resource %q "test" {

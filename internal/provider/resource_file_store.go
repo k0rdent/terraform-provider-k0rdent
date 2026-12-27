@@ -249,7 +249,7 @@ func fileStoreState(ctx context.Context, fs filestore.FileStore, prior fileStore
 	out.Region = prior.Region
 	out.Project = prior.Project
 	out.CreateToken = types.StringNull()
-	out.Timeouts, out.OnCreateTimeout = prior.Timeouts, prior.OnCreateTimeout
+	out.Timeouts, out.OnCreateTimeout, out.AdoptUID = prior.Timeouts, prior.OnCreateTimeout, prior.AdoptUID
 	out.DisplayName = md.DisplayName
 	out.Description = md.Description
 	out.Etag = stringOrNull(fs.Etag)

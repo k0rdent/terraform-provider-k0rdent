@@ -35,18 +35,18 @@ func newProjectResource() resource.Resource {
 type projectResource struct{ resourceConfig }
 
 type projectModel struct {
-	UID            types.String `tfsdk:"uid"`
-	ID             types.String `tfsdk:"id"`
-	OrganizationID types.String `tfsdk:"organization_id"`
-	Region         types.String `tfsdk:"region"`
-	CreateToken    types.String `tfsdk:"create_token"`
-
-	DisplayName  types.String   `tfsdk:"display_name"`
-	Description  types.String   `tfsdk:"description"`
-	Status       types.String   `tfsdk:"status"`
-	SelfLink     types.String   `tfsdk:"self_link"`
-	Timeouts     timeouts.Value `tfsdk:"timeouts"`
-	AllowReplace types.Bool     `tfsdk:"allow_replace"`
+	UID            types.String   `tfsdk:"uid"`
+	ID             types.String   `tfsdk:"id"`
+	OrganizationID types.String   `tfsdk:"organization_id"`
+	Region         types.String   `tfsdk:"region"`
+	CreateToken    types.String   `tfsdk:"create_token"`
+	AdoptUID       types.String   `tfsdk:"adopt_uid"`
+	DisplayName    types.String   `tfsdk:"display_name"`
+	Description    types.String   `tfsdk:"description"`
+	Status         types.String   `tfsdk:"status"`
+	SelfLink       types.String   `tfsdk:"self_link"`
+	Timeouts       timeouts.Value `tfsdk:"timeouts"`
+	AllowReplace   types.Bool     `tfsdk:"allow_replace"`
 }
 
 func (m projectModel) metadata() tenantMetadata {
@@ -132,7 +132,7 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	state.Timeouts = plan.Timeouts
+	state.Timeouts, state.AdoptUID = plan.Timeouts, plan.AdoptUID
 	if changed {
 		got := r.sendProjectUpdate(ctx, state, md, resp.Private, &resp.Diagnostics)
 		if got == nil {
@@ -265,8 +265,8 @@ func projectStateFrom(p k0rdent.Project, prior projectModel) projectModel {
 		Status:         entry.Status,
 		SelfLink:       entry.SelfLink,
 		Timeouts:       prior.Timeouts,
-
-		UID: uidValue(p.Uid),
+		AdoptUID:       prior.AdoptUID,
+		UID:            uidValue(p.Uid),
 	}
 }
 

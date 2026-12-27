@@ -21,13 +21,13 @@ type networkResource struct {
 }
 
 type networkModel struct {
-	settlement  createSettlement
-	ID          types.String `tfsdk:"id"`
-	UID         types.String `tfsdk:"uid"`
-	Region      types.String `tfsdk:"region"`
-	Project     types.String `tfsdk:"project"`
-	CreateToken types.String `tfsdk:"create_token"`
-
+	settlement      createSettlement
+	ID              types.String        `tfsdk:"id"`
+	UID             types.String        `tfsdk:"uid"`
+	Region          types.String        `tfsdk:"region"`
+	Project         types.String        `tfsdk:"project"`
+	CreateToken     types.String        `tfsdk:"create_token"`
+	AdoptUID        types.String        `tfsdk:"adopt_uid"`
 	DisplayName     types.String        `tfsdk:"display_name"`
 	Description     types.String        `tfsdk:"description"`
 	Tags            types.Map           `tfsdk:"tags"`

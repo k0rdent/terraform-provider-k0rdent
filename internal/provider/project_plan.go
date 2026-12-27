@@ -25,6 +25,7 @@ func (r *projectResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	if knownOrg && knownRegion {
 		target := clusterTarget{region: region, project: org}
 		planDerivedCreateID(ctx, req, resp, derivedIDScope{target, projectResourceSuffix})
+		r.createPlace(target).planLeftovers(ctx, req, resp)
 	}
 }
 

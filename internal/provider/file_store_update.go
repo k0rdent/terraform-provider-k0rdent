@@ -29,7 +29,7 @@ func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 	if !sent {
-		state.Timeouts, state.OnCreateTimeout = plan.Timeouts, plan.OnCreateTimeout
+		state.Timeouts, state.OnCreateTimeout, state.AdoptUID = plan.Timeouts, plan.OnCreateTimeout, plan.AdoptUID
 		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 		return
 	}

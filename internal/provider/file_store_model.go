@@ -19,7 +19,7 @@ type fileStoreModel struct {
 	Region      types.String `tfsdk:"region"`
 	Project     types.String `tfsdk:"project"`
 	CreateToken types.String `tfsdk:"create_token"`
-
+	AdoptUID    types.String `tfsdk:"adopt_uid"`
 	ShareType   types.String `tfsdk:"share_type"`
 	CapacityGiB types.Int64  `tfsdk:"capacity_gib"`
 	DisplayName types.String `tfsdk:"display_name"`

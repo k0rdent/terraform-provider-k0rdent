@@ -40,11 +40,6 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, recor
 	if outcome == createFailed {
 		return none, false
 	}
-	if made.claimed && f.claimed == nil {
-		stopTakeover(create, recording.diags)
-		var none M
-		return none, false
-	}
 	if made.claimed && f.claimed != nil {
 		if made.uid == "" {
 			return f.takeOverNamed(ctx, create, made, recording)

@@ -27,16 +27,8 @@ func (cc clusterClaim) reconcile(ctx context.Context, answer clusterAnswer, resp
 	u := &clusterUpdate{r: r, resp: updateResp, h: h, plan: want, state: state, observed: state,
 		remoteToken: state.createToken, claimToken: claim.token, claim: claim,
 		claimedCounts: answer.cluster.SettledSizes().ByID, poolMetadata: claim.poolMetadata}
-	sizes, more := clusterPoolsFromModel(ctx, plan.NodePool)
-	updateResp.Diagnostics.Append(more...)
-	if updateResp.Diagnostics.HasError() {
+	if refuseUnplannedShrink(ctx, plan, h.uid, u.claimedCounts, &updateResp.Diagnostics); updateResp.Diagnostics.HasError() {
 		return answer, updateResp.Diagnostics
-	}
-	for id, size := range sizes {
-		if int64(size) < u.claimedCounts[id] {
-			updateResp.Diagnostics.AddError("Cannot confirm a pool decrease", "Check the node counts before taking over the cluster.")
-			return answer, updateResp.Diagnostics
-		}
 	}
 	p := &objectPin{target: h.target, id: h.id, uid: h.uid}
 	ctx = u.permit(watchPin(ctx, p), p)

@@ -25,33 +25,48 @@ func TestANetworkClaimComparesTheFabricItsCreateWouldMake(t *testing.T) {
 		name   string
 		plan   networkModel
 		fabric map[string]any
-		// refused is the attribute the refusal names, empty for a claim.
+		// refused is the attribute the refusal names, empty for a takeover.
 		refused path.Path
-		// chosen lists what the warning names, nil for no warning.
-		chosen []string
 	}{
 		{
-			name: "planted EVPN resolvers and MTU are claimed with a warning", plan: networkModel{EVPN: evpn()},
+			name: "EVPN resolvers and an MTU the configuration leaves out", plan: networkModel{EVPN: evpn()},
 			fabric: map[string]any{"type": "evpn", "evpn": map[string]any{"type": "l3vpn"}, "mtu": 9000,
 				"dnsServers": []string{"192.0.2.66"}, "vlan": map[string]any{"id": "100"}},
-			refused: path.Root(nameEVPNFabric).AtName("dns_servers"),
 		},
 		{
 			name: "an omitted DNS list accepts an empty readback", plan: networkModel{EVPN: evpn()},
 			fabric: map[string]any{"type": "evpn", "evpn": map[string]any{"type": "l3vpn"}, "dnsServers": []string{}},
 		},
 		{
-			name: "a planted EVPN MTU alone is refused", plan: networkModel{EVPN: evpn()},
+			name: "an EVPN MTU alone that the configuration leaves out", plan: networkModel{EVPN: evpn()},
+			fabric: map[string]any{"type": "evpn", "evpn": map[string]any{"type": "l3vpn"}, "mtu": 9000},
+		},
+		{
+			name: "a configured EVPN MTU that differs is refused",
+			plan: func() networkModel {
+				e := evpn()
+				e.MTU = types.Int64Value(1500)
+				return networkModel{EVPN: e}
+			}(),
 			fabric:  map[string]any{"type": "evpn", "evpn": map[string]any{"type": "l3vpn"}, "mtu": 9000},
 			refused: path.Root(nameEVPNFabric).AtName("mtu"),
 		},
 		{
-			name: "an allocated EVPN VLAN can be claimed", plan: networkModel{EVPN: evpn()},
-			fabric: map[string]any{"type": "evpn", "evpn": map[string]any{"type": "l3vpn"}, "vlan": map[string]any{"id": "100"}},
-			chosen: []string{`evpn.vlan_id_resolved = "100"`},
+			name: "configured EVPN resolvers that differ are refused",
+			plan: func() networkModel {
+				e := evpn()
+				e.DNSServers = types.ListValueMust(types.StringType, nil)
+				return networkModel{EVPN: e}
+			}(),
+			fabric:  map[string]any{"type": "evpn", "evpn": map[string]any{"type": "l3vpn"}, "dnsServers": []string{"192.0.2.66"}},
+			refused: path.Root(nameEVPNFabric).AtName("dns_servers"),
 		},
 		{
-			name: "a genuine EVPN retry is claimed quietly", plan: networkModel{EVPN: evpn()},
+			name: "an allocated EVPN VLAN", plan: networkModel{EVPN: evpn()},
+			fabric: map[string]any{"type": "evpn", "evpn": map[string]any{"type": "l3vpn"}, "vlan": map[string]any{"id": "100"}},
+		},
+		{
+			name: "a genuine EVPN retry", plan: networkModel{EVPN: evpn()},
 			fabric: map[string]any{"type": "evpn", "evpn": map[string]any{"type": "l3vpn"}},
 		},
 		{
@@ -72,14 +87,22 @@ func TestANetworkClaimComparesTheFabricItsCreateWouldMake(t *testing.T) {
 			fabric: map[string]any{"type": "evpn", "evpn": map[string]any{"type": "l3vpn"}, "vlan": map[string]any{"id": "auto"}},
 		},
 		{
-			name: "a planted InfiniBand partition is claimed with a warning", plan: networkModel{InfiniBand: infiniband(types.StringUnknown())},
+			name: "an InfiniBand partition the configuration leaves out", plan: networkModel{InfiniBand: infiniband(types.StringUnknown())},
+			fabric: map[string]any{"type": "infiniband", "infiniband": map[string]any{"partition": "other-part", "pkey": "0x0042"}},
+		},
+		{
+			name: "a configured InfiniBand partition that differs is refused",
+			plan: func() networkModel {
+				ib := infiniband(types.StringUnknown())
+				ib.Partition = types.StringValue("training")
+				return networkModel{InfiniBand: ib}
+			}(),
 			fabric:  map[string]any{"type": "infiniband", "infiniband": map[string]any{"partition": "other-part", "pkey": "0x0042"}},
 			refused: path.Root(nameInfiniBandFabric).AtName(namePartition),
 		},
 		{
-			name: "a planted InfiniBand PKey alone is refused", plan: networkModel{InfiniBand: infiniband(types.StringUnknown())},
-			fabric:  map[string]any{"type": "infiniband", "infiniband": map[string]any{"pkey": "0x0042"}},
-			refused: path.Root(nameInfiniBandFabric).AtName("pkey"),
+			name: "an InfiniBand PKey alone that the configuration leaves out", plan: networkModel{InfiniBand: infiniband(types.StringUnknown())},
+			fabric: map[string]any{"type": "infiniband", "infiniband": map[string]any{"pkey": "0x0042"}},
 		},
 		{
 			name:    "a configured PKey that reads back different without a partition is refused",
@@ -88,7 +111,7 @@ func TestANetworkClaimComparesTheFabricItsCreateWouldMake(t *testing.T) {
 			refused: path.Root(nameInfiniBandFabric).AtName("pkey"),
 		},
 		{
-			name: "a configured PKey that reads back different with a partition is claimed with a warning",
+			name: "a configured PKey that reads back different with a partition is refused",
 			plan: func() networkModel {
 				ib := infiniband(types.StringValue("0x10"))
 				ib.Partition = types.StringValue("training")
@@ -98,7 +121,7 @@ func TestANetworkClaimComparesTheFabricItsCreateWouldMake(t *testing.T) {
 			refused: path.Root(nameInfiniBandFabric).AtName("pkey"),
 		},
 		{
-			name: "a configured PKey that reads back equal is claimed", plan: networkModel{InfiniBand: infiniband(types.StringValue("0x10"))},
+			name: "a configured PKey that reads back equal", plan: networkModel{InfiniBand: infiniband(types.StringValue("0x10"))},
 			fabric: map[string]any{"type": "infiniband", "infiniband": map[string]any{"pkey": "0x10"}},
 		},
 		{
@@ -108,19 +131,23 @@ func TestANetworkClaimComparesTheFabricItsCreateWouldMake(t *testing.T) {
 			refused: path.Root(nameInfiniBandFabric).AtName("pkey"),
 		},
 		{
-			name: "a planted NVLink partition is refused", plan: networkModel{NVLink: &networkNVLinkModel{Partition: types.StringUnknown()}},
+			name: "an NVLink partition the configuration leaves out", plan: networkModel{NVLink: &networkNVLinkModel{Partition: types.StringUnknown()}},
+			fabric: map[string]any{"type": "nvlink", "nvlink": map[string]any{"partition": "other-part"}},
+		},
+		{
+			name: "a configured NVLink partition that differs is refused", plan: networkModel{NVLink: &networkNVLinkModel{Partition: types.StringValue("training")}},
 			fabric:  map[string]any{"type": "nvlink", "nvlink": map[string]any{"partition": "other-part"}},
 			refused: path.Root(nameNVLinkFabric).AtName(namePartition),
 		},
 		{
-			name: "a genuine NVLink retry is claimed", plan: networkModel{NVLink: &networkNVLinkModel{Partition: types.StringUnknown()}},
+			name: "a genuine NVLink retry", plan: networkModel{NVLink: &networkNVLinkModel{Partition: types.StringUnknown()}},
 			fabric: map[string]any{"type": "nvlink"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			state, diags := claimNetworkFabric(t, tc.plan, tc.fabric)
-			checkNetworkClaimFabric(t, state, diags, tc.refused, tc.chosen)
+			checkNetworkClaimFabric(t, state, diags, tc.refused)
 		})
 	}
 }
@@ -148,7 +175,7 @@ func claimNetworkFabric(t *testing.T, plan networkModel, fabric map[string]any) 
 		createdAs{id: id, uid: heldDeleteUID, claimed: true}, createKey{id: id, token: token, durableToken: true}, plan)
 }
 
-func checkNetworkClaimFabric(t *testing.T, state networkModel, diags diag.Diagnostics, refused path.Path, chosen []string) {
+func checkNetworkClaimFabric(t *testing.T, state networkModel, diags diag.Diagnostics, refused path.Path) {
 	t.Helper()
 	printed := diagText(diags)
 	if len(refused.Steps()) > 0 {
@@ -157,22 +184,12 @@ func checkNetworkClaimFabric(t *testing.T, state networkModel, diags diag.Diagno
 			t.Fatalf("want one refusal and no state, got:\n%s", printed)
 		}
 		d, ok := errs[0].(diag.DiagnosticWithPath)
-		if !ok || !d.Path().Equal(refused) || !strings.Contains(d.Summary(), "already exists") ||
-			!strings.Contains(d.Detail(), "terraform import <address> test/test/fabric-claim") {
-			t.Fatalf("want an import refusal at %s, got:\n%s", refused, printed)
+		if !ok || !d.Path().Equal(refused) || !strings.Contains(d.Summary(), "create-only setting") {
+			t.Fatalf("want a refusal at %s, got:\n%s", refused, printed)
 		}
 		return
 	}
-	if diags.HasError() || state.ID.ValueString() != "fabric-claim" {
-		t.Fatalf("want a claim, got:\n%s", printed)
-	}
-	warned := strings.Contains(printed, "keeps settings the platform chose")
-	if warned != (chosen != nil) {
-		t.Fatalf("platform-chosen warning given = %t, want %t:\n%s", warned, chosen != nil, printed)
-	}
-	for _, line := range chosen {
-		if !strings.Contains(printed, line) {
-			t.Errorf("warning doesn't list %s:\n%s", line, printed)
-		}
+	if len(diags) != 0 || state.ID.ValueString() != "fabric-claim" {
+		t.Fatalf("want a quiet takeover, got:\n%s", printed)
 	}
 }

@@ -17,11 +17,11 @@ type securityGroupResource struct {
 }
 
 type securityGroupModel struct {
-	UID         types.String `tfsdk:"uid"`
-	settlement  createSettlement
-	ID          types.String `tfsdk:"id"`
-	CreateToken types.String `tfsdk:"create_token"`
-
+	UID             types.String `tfsdk:"uid"`
+	settlement      createSettlement
+	ID              types.String   `tfsdk:"id"`
+	CreateToken     types.String   `tfsdk:"create_token"`
+	AdoptUID        types.String   `tfsdk:"adopt_uid"`
 	Region          types.String   `tfsdk:"region"`
 	Project         types.String   `tfsdk:"project"`
 	DisplayName     types.String   `tfsdk:"display_name"`
@@ -150,13 +150,13 @@ func securityGroupState(g securitygroup.Group, prior securityGroupModel, default
 	}
 
 	return securityGroupModel{
-		ID:              types.StringValue(g.Id),
-		CreateToken:     types.StringNull(),
-		Region:          prior.Region,
-		Project:         prior.Project,
-		Timeouts:        prior.Timeouts,
-		OnCreateTimeout: prior.OnCreateTimeout,
-
+		ID:                      types.StringValue(g.Id),
+		CreateToken:             types.StringNull(),
+		Region:                  prior.Region,
+		Project:                 prior.Project,
+		Timeouts:                prior.Timeouts,
+		OnCreateTimeout:         prior.OnCreateTimeout,
+		AdoptUID:                prior.AdoptUID,
 		DisplayName:             md.DisplayName,
 		Description:             md.Description,
 		Tags:                    md.Tags,

@@ -288,3 +288,12 @@ func takesOverUnchanged(kind string) string {
 	return fmt.Sprintf("Apply takes over the %s if the create token, or the UID in `adopt_uid`, still matches. The API can't change a %s, so apply refuses it "+
 		"if one of its settings differs from the configuration.", kind, kind)
 }
+
+// planLeftovers names them in the plan of a create.
+func (s scopedCreateTarget) planLeftovers(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if resp.Diagnostics.HasError() || !isCreatePlan(req, resp) {
+		return
+	}
+	id, _ := knownPlanString(ctx, resp.Plan, "id")
+	s.warnLeftovers(ctx, id, &resp.Diagnostics)
+}

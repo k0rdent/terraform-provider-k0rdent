@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -202,6 +203,91 @@ func (w *ownedWorld) stopBefore(request int32) (done coreRun, requests, last int
 
 // Rule 4: a takeover saves a row only when it's finished. Whatever stops it,
 // the next plain apply takes the same object over and sends what's still open.
+func TestOwnershipRule_AStoppedTakeoverSavesNoRow(t *testing.T) {
+	t.Parallel()
+	eachRuleKind(t, func(t *testing.T, k ruleKind) {
+		whole := k.openTakeover(t)
+		done, requests, last := whole.stopBefore(0)
+		if done.failed() || last < 2 {
+			t.Fatalf("a takeover that nothing stops read the object last at %d: %q %q", last, done.planErrs, done.applyErrs)
+		}
+		whole.keeps(whole.uid)
+		if got := whole.sent(); got != k.writes {
+			t.Errorf("the takeover sent %q, want %q", got, k.writes)
+		}
+		whole.row = done.row
+		whole.settled()
+		for request := int32(1); request <= requests; request++ {
+			t.Run(fmt.Sprintf("before read %d", request), func(t *testing.T) {
+				t.Parallel()
+				w := k.openTakeover(t)
+				uid := w.uid
+				done, made, _ := w.stopBefore(request)
+				if made < request {
+					t.Fatalf("the takeover ended after %d reads", made)
+				}
+				// Terraform taints a row beside an error.
+				if done.row != nil && (request <= last || len(done.applyErrs) > 0) || done.row == nil && len(done.applyErrs) == 0 {
+					t.Fatalf("a stopped takeover left the row %+v and said %q", done.row, done.applyErrs)
+				}
+				w.row = done.row
+				w.applies()
+				w.keeps(uid)
+				w.settled()
+			})
+		}
+	})
+}
+
+// Rule 4: a setting that no update can change is refused by its name.
+func TestOwnershipRule_ATakeoverRefusesAnotherFixedSetting(t *testing.T) {
+	t.Parallel()
+	eachRuleKind(t, func(t *testing.T, k ruleKind) {
+		refuses := func(name string, differ func(w *ownedWorld)) {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				w := start(t, k.kind, ownership.NoRow, ownership.Ready, ownership.UIDProof)
+				differ(w)
+				done := w.apply()
+				if len(done.planErrs) > 0 || len(done.applyErrs) == 0 || done.row != nil {
+					t.Fatalf("want an error of the apply and no row, got %q %q %+v", done.planErrs, done.applyErrs, done.row)
+				}
+				containsAll(t, "the refusal", strings.Join(done.applyErrs, "\n"), "another `"+name+"` than the configuration")
+				w.sendsNothing(w.uid)
+			})
+		}
+		for name, value := range k.fixed {
+			refuses(name, func(w *ownedWorld) { w.set(map[string]any{name: value}) })
+		}
+		for name, value := range k.moved {
+			refuses(name, func(w *ownedWorld) { w.p.showAs(w.uid, func(o map[string]any) { o[name] = value }) })
+		}
+	})
+}
+
+// Rule 5: a create of our own that's stopped leaves an untainted row, and the
+// next apply goes on with the same object.
+func TestOwnershipRule_AStoppedCreateIsFinishedByTheNextApply(t *testing.T) {
+	t.Parallel()
+	eachRuleKind(t, func(t *testing.T, k ruleKind) {
+		w := start(t, k.kind, ownership.NoRow, ownership.Absent, ownership.NoProof)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		w.p.interruptAfterCreate(stop)
+		w.row = w.core().apply(ctx, nil).row
+		uid := w.liveUID()
+		if w.row == nil || w.row.tainted || w.boundTo(w.row) != uid {
+			t.Fatalf("the stopped create of %s left the row %+v", uid, w.row)
+		}
+		w.p.forget()
+		w.applies()
+		w.sendsNothing(uid)
+		w.settled()
+	})
+}
+
+// Rule 7: only a cluster has an `adopt_only` of its own. The provider block's
+// refuses every change of the other kinds at plan.
 func TestOwnershipRule_AnAdoptOnlyProviderSendsNothing(t *testing.T) {
 	t.Parallel()
 	refuses := func(t *testing.T, w *ownedWorld, done coreRun, row *coreRow, says string) {

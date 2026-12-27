@@ -37,9 +37,9 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			nameRegion:               regionAttribute(),
 			nameProject:              projectAttribute(),
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("instance group"),
-
-			"id":  hardwareIDAttribute("Instance group"),
-			"uid": uidAttribute(instanceGroupKind),
+			adoptUIDAttribute:        adoptUIDSchemaAttribute(instanceGroupKind, false),
+			"id":                     hardwareIDAttribute("Instance group"),
+			"uid":                    uidAttribute(instanceGroupKind),
 			nameClusterType: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Reference to the ClusterType version whose node pools describe the hardware " +

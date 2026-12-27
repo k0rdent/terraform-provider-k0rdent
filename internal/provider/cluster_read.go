@@ -51,7 +51,7 @@ func (c clusterRefresh) record(ctx context.Context, a clusterAnswer) {
 	}
 	c.refreshVersionIntent(ctx, &state)
 	state.CreateTokenDigest = types.StringValue(tokenDigest(state.createToken))
-
+	state.TakeoverShrink = types.StringNull()
 	if prior.ClusterType.IsNull() {
 		state.ClusterType = importedClusterTypeRef(ctx, r.meta, c.h.target.region, state.ClusterType)
 	}

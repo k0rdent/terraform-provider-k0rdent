@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -290,5 +291,70 @@ func TestOwnershipGroup_SecondObject(t *testing.T) {
 				t.Errorf("sent %q for an object without a name", got)
 			}
 		}
+	})
+}
+
+// v0.1.0 made an object under a random name and lost it.
+func TestOwnershipGroup_FirstReleaseLeftover(t *testing.T) {
+	t.Parallel()
+	each(t, unnamedKinds, func(t *testing.T, kind string) {
+		w := start(t, kind, ownership.NoRow, ownership.Leftover, ownership.NoProof)
+		leftover, uid := w.at, w.uid
+		done := w.apply()
+		line := fmt.Sprintf("adopt_uid = %q", uid)
+		for when, said := range map[string][]string{"plan": done.planWarns, "apply": slices.Concat(done.applyWarn, done.applyErrs)} {
+			if text := strings.Join(said, "\n"); !strings.Contains(text, line) || !strings.Contains(text, leftover) {
+				t.Errorf("the %s doesn't name %s with %s: %q", when, leftover, line, said)
+			}
+		}
+		// Both lines from the message take the leftover over.
+		w = start(t, kind, ownership.NoRow, ownership.Leftover, ownership.NoProof)
+		w.set(map[string]any{"id": w.at, adoptUIDAttribute: w.uid})
+		w.applies()
+		if got := w.sent(); got != "" {
+			t.Errorf("the takeover sent %q", got)
+		}
+		w.settled()
+	})
+}
+
+// The state was lost, and the configuration can prove the object.
+func TestOwnershipGroup_EmptyState(t *testing.T) {
+	t.Parallel()
+	proof := map[string]ownership.Proof{
+		ownership.Subnet: ownership.TokenProof, ownership.VPCPeering: ownership.TokenProof,
+		ownership.FileStore: ownership.DerivedProof, ownership.Project: ownership.DerivedProof,
+	}
+	each(t, slices.Sorted(maps.Keys(proof)), func(t *testing.T, kind string) {
+		w := start(t, kind, ownership.NoRow, ownership.Ready, proof[kind])
+		uid := w.uid
+		w.applies()
+		w.keeps(uid)
+		if got := w.sent(); got != "" {
+			t.Errorf("the takeover sent %q", got)
+		}
+		w.settled()
+	})
+}
+
+// Nothing proves the object, so the error has the line that does.
+func TestOwnershipGroup_AdoptUID(t *testing.T) {
+	t.Parallel()
+	kinds := append([]string{ownership.InstanceGroup, ownership.Cluster}, unnamedKinds...)
+	each(t, kinds, func(t *testing.T, kind string) {
+		w := start(t, kind, ownership.NoRow, ownership.Ready, ownership.NoProof)
+		uid := w.uid
+		done := w.apply()
+		line := fmt.Sprintf("adopt_uid = %q", uid)
+		if text := strings.Join(done.applyErrs, "\n"); !strings.Contains(text, line) {
+			t.Errorf("the error doesn't have %s: %q", line, done.applyErrs)
+		}
+		if got := w.sent(); got != "" {
+			t.Errorf("sent %q for somebody else's object", got)
+		}
+		w.set(map[string]any{adoptUIDAttribute: uid})
+		w.applies()
+		w.keeps(uid)
+		w.settled()
 	})
 }

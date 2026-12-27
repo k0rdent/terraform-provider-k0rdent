@@ -57,7 +57,7 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 
 	// No tags, so no create token: only `adopt_uid` can show that an existing group is this one.
 	key, ok := checkedCreateKey(plan.ID, false, instanceGroupKind, &resp.Diagnostics)
-
+	key.adoptUID = plan.AdoptUID.ValueString()
 	if !ok {
 		return
 	}
@@ -114,7 +114,19 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 	create.retryOn = []string{conflictVersion}
 	create.retryWait = r.meta.Wait
 	var last *instancegroup.Group
+	claim := groupClaim{r: r, target: target, key: key, plan: plan, users: sshAccess, state: resp.State}
 	createFinish[instanceGroupModel]{
+		claimWait: func(ctx context.Context, made createdAs) error {
+			return instanceGroupStates.awaitSettled(ctx, r.meta.Wait, waitForGroupSettlement, held.through(claim.reader(made)))
+		},
+		claim: claim.finish,
+		claimed: func(ctx context.Context, made createdAs) (instanceGroupModel, diag.Diagnostics, diag.Diagnostics) {
+			got, failed := claim.read(ctx, made)
+			if failed.HasError() {
+				return got, nil, failed
+			}
+			return got, claim.differs(ctx, got), failed
+		},
 		target:        target,
 		keepOnTimeout: keepsOnTimeout(plan.OnCreateTimeout),
 		reportWait: func(diags *diag.Diagnostics, summary string, err error) {

@@ -662,17 +662,42 @@ func TestAccVPC_PeeringCreateWarnsAfterUpdatedObjectDisappears(t *testing.T) {
 	c.write(string(hclwrite.Format([]byte(withTimeout))))
 	mustSay(t, "timeout update", c.must("apply", "-auto-approve"), "0 added, 1 changed, 0 destroyed")
 	deletePeeringOutOfBand(t, collection+"/"+id)
-	if err := postFake(collection, fmt.Sprintf(`{"id":%q,"remoteVpc":%q}`, otherID, remote)); err != nil {
-		t.Fatal(err)
-	}
 	otherPath := collection + "/" + otherID
 	t.Cleanup(func() { deletePeeringOutOfBand(t, otherPath) })
-	waitForPeeringOutOfBand(t, otherPath, http.StatusOK, `"state":"active"`)
+	makeOther := func(fields string) string {
+		t.Helper()
+		if err := postFake(collection, fmt.Sprintf(`{"id":%q,"remoteVpc":%q%s}`, otherID, remote, fields)); err != nil {
+			t.Fatal(err)
+		}
+		waitForPeeringOutOfBand(t, otherPath, http.StatusOK, `"state":"active"`)
+		return fakeUID(t, otherPath)
+	}
+	takeOver := func(uid string) {
+		t.Helper()
+		config := strings.Replace(peeringConfig(owner, otherID, remote), "remote_vpc", adoptLine(uid)+"\n  remote_vpc", 1)
+		c.write(string(hclwrite.Format([]byte(config))))
+	}
 
+	uid := makeOther("")
 	mustSay(t, "create plan after refresh", c.must("plan"),
 		"1 to add, 0 to change, 0 to destroy",
 		fmt.Sprintf(`The VPC peering %q already declares`, otherID),
-		"terraform import <address> "+scopedImport(vpc)+"/"+otherID)
+		"take it over with these lines in the resource", fmt.Sprintf("id = %q", otherID), adoptLine(uid))
+
+	// It has no display name, and a peering can't get one later.
+	takeOver(uid)
+	c.leaves(otherPath, 1, "`display_name`", "apply", "-auto-approve")
+	if rows := c.rowsAt(peeringAddr); len(rows) != 0 {
+		t.Errorf("the refused takeover left %+v in state", rows)
+	}
+	deletePeeringOutOfBand(t, otherPath)
+	uid = makeOther(`,"displayName":"acceptance"`)
+	takeOver(uid)
+	mustSay(t, "the takeover", c.must("apply", "-auto-approve"), "1 added, 0 changed, 0 destroyed")
+	c.step("plan after the takeover", 0, "No changes", "plan", "-detailed-exitcode")
+	if got := c.heldUID(peeringAddr); got != uid || fakeUID(t, otherPath) != uid {
+		t.Errorf("state holds uid %q after the takeover, want %q", got, uid)
+	}
 }
 
 func deletePeeringOutOfBand(t *testing.T, path string) {
@@ -978,8 +1003,11 @@ func TestAccVPC_PeeringMissingRemote(t *testing.T) {
 		const missing = "vpc-acc-never-created"
 		c.write(peeringConfig(cluster, "acc-plan-peer", missing))
 		out, code := c.runCode("plan", "-detailed-exitcode")
-		if code != 1 || !strings.Contains(out, missing) || !regexp.MustCompile("(?i)not found|does not exist|no such|could not find|cannot find").MatchString(out) {
-			t.Errorf("expected a plan error naming the missing remote, got exit %d:\n%s", code, out)
+		if code != 2 || !strings.Contains(out, "Warning: Remote VPC not found") || !strings.Contains(out, missing) {
+			t.Errorf("expected a plan warning naming the missing remote, got exit %d:\n%s", code, out)
+		}
+		if out, ok := c.run("apply", "-auto-approve"); ok || !strings.Contains(out, "Error: Remote VPC not found") || !strings.Contains(out, missing) {
+			t.Errorf("expected the apply to refuse the missing remote, got %t:\n%s", ok, out)
 		}
 	})
 	// The owner is being created in this plan. Both its computed VPC and
@@ -1027,8 +1055,14 @@ resource %q "test" {
 				ExpectNonEmptyPlan: true,
 			},
 			{
+				// The VPC can go away under an unchanged configuration, so the plan
+				// only warns, and a destroy gets past it. The apply refuses.
+				Config:             fmt.Sprintf(peer, peeringType, group, ""),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
 				Config:      fmt.Sprintf(peer, peeringType, group, ""),
-				PlanOnly:    true,
 				ExpectError: regexp.MustCompile("(?s)Remote VPC not found.*vpc-" + group),
 			},
 		},

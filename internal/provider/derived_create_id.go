@@ -62,6 +62,9 @@ func tokenCreateKey(ctx context.Context, config tfsdk.Config, plannedID types.St
 		return createKey{}, false
 	}
 	if token.IsNull() {
+		if plannedID.ValueString() == "" {
+			scope.warnLeftovers(ctx, "", ds)
+		}
 		return checkedCreateKey(plannedID, tagged, strings.ReplaceAll(resourceType, "_", " "), ds)
 	}
 	if strings.TrimSpace(token.ValueString()) == "" {

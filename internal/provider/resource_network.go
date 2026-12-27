@@ -44,6 +44,14 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 func (r *networkResource) createPlace(target clusterTarget) scopedCreateTarget {
 	return scopedCreateTarget{
 		target: target, resourceType: networkResourceSuffix, tagged: true, meta: r.meta, kind: nameNetwork,
+		list: leftoversIn(func(ctx context.Context, ds *diag.Diagnostics) ([]catalogNetwork, bool) {
+			return listNetworks(ctx, r.meta, target, ds)
+		}, func(n catalogNetwork) leftover {
+			if n.Err != nil || deref(n.ClusterID) != "" {
+				return leftover{}
+			}
+			return leftover{id: n.ID, uid: uidOf(n.UID), token: createTokenOf(n.Tags), state: n.State}
+		}),
 	}
 }
 

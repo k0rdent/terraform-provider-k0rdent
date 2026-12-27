@@ -61,12 +61,12 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			nameTimeouts: hardwareTimeouts(ctx),
 		},
 		Attributes: map[string]schema.Attribute{
-			nameRegion:           regionAttribute(),
-			nameProject:          projectAttribute(),
-			"id":                 hardwareIDAttribute("Cluster"),
-			"uid":                uidAttribute(nameCluster),
-			tokenDigestAttribute: tokenDigestSchema(nameCluster),
-
+			nameRegion:              regionAttribute(),
+			nameProject:             projectAttribute(),
+			"id":                    hardwareIDAttribute("Cluster"),
+			"uid":                   uidAttribute(nameCluster),
+			tokenDigestAttribute:    tokenDigestSchema(nameCluster),
+			takeoverShrinkAttribute: takeoverShrinkSchema(),
 			nameClusterType: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Reference to the ClusterType to create this cluster from, as returned in a cluster type's " +
@@ -227,6 +227,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			onDestroyBusyAttribute:   onDestroyBusySchemaAttribute(),
 			onFailedAttribute:        onFailedSchemaAttribute(),
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttribute(),
+			adoptUIDAttribute:        adoptUIDSchemaAttribute(nameCluster, true),
 		},
 	}
 	declareReplacementGuard(&resp.Schema, clusterTenantState, &resp.Diagnostics)

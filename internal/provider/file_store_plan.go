@@ -134,8 +134,9 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	}
 
 	// Only a create leaves a store `failed`.
-	planScopedID(ctx, req, resp, r.meta, projectScoped(fileStoreResourceSuffix))
+	target, _ := planScopedID(ctx, req, resp, r.meta, projectScoped(fileStoreResourceSuffix))
 	if req.State.Raw.IsNull() {
+		r.createPlace(target).planLeftovers(ctx, req, resp)
 		return
 	}
 	if req.Plan.Raw.IsNull() {

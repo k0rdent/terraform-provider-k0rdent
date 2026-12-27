@@ -71,7 +71,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		if req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() {
 			r.planCreatePoolMetadata(ctx, req.Config, resp)
-
+			r.planTakeoverShrink(ctx, req, resp)
 		}
 		return
 	}
@@ -141,6 +141,9 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	h := heldCluster{r.meta.Client, target, state.ID.ValueString(), cmp.Or(heldUID(ctx, req.Private), state.UID.ValueString())}
 	if r.names().stops(ctx, req, &resp.Diagnostics) {
 		return
+	}
+	if shrink, planned := plannedShrinkKey.get(ctx, req.Private); planned {
+		r.meta.plannedShrinks.keep(scopedImportID(target)(h.id), shrink)
 	}
 	done, ours := r.meta.startDelete(ctx, nameCluster, deleteIdentity{id: h.id, uid: h.uid}, req, resp)
 	defer done()

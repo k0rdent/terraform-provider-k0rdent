@@ -18,7 +18,7 @@ import (
 func clusterUpdateSettings(plan, state clusterModel) clusterModel {
 	state.Timeouts = plan.Timeouts
 	state.OnCreateTimeout = plan.OnCreateTimeout
-
+	state.AdoptUID = plan.AdoptUID
 	state.OnFailed = plan.OnFailed
 	state.AdoptOnly = plan.AdoptOnly
 	return state

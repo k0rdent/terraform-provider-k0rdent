@@ -147,7 +147,7 @@ func warnKeptPlannedRules(ctx context.Context, plan tfsdk.Plan, live securitygro
 func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
-	_, derived := planScopedID(ctx, req, resp, r.meta, projectScoped(securityGroupResourceSuffix))
+	target, derived := planScopedID(ctx, req, resp, r.meta, projectScoped(securityGroupResourceSuffix))
 	owned := string(k0rdent.SecurityGroupOwnerKindVpc)
 	planTagsAllOwned(ctx, r.meta, securityGroupKind, nameOwnerKind, owned, req, resp)
 	refusePlatformOwned(ctx, nameOwnerKind, owned,
@@ -163,6 +163,7 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 		}
 		return found
 	}, req, resp))
+	r.createPlace(target).planLeftovers(ctx, req, resp)
 	warnPlannedRules(ctx, resp)
 	warnCrossDirectionRuleNames(ctx, resp)
 	if resp.Diagnostics.HasError() {

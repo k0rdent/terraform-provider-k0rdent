@@ -38,8 +38,8 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			nameRegion:               regionAttribute(),
 			nameProject:              projectAttribute(),
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("network"),
-
-			createTokenAttribute: withRecoveryText(durableCreateTokenAttribute("network"), networkRecoveryText),
+			adoptUIDAttribute:        adoptUIDSchemaAttribute(nameNetwork, true),
+			createTokenAttribute:     withRecoveryText(durableCreateTokenAttribute("network"), networkRecoveryText),
 			"id": derivableIDAttribute("Network name, and the id this resource is imported by. Set it, or set `create_token` " +
 				"and the provider derives it, the same on every retry. Cannot be changed after creation."),
 			nameDisplayName: metadataStringAttribute("Human-friendly name. One of three mutable fields."),

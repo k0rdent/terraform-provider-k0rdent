@@ -48,7 +48,7 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				"Set it, or set `create_token` and the provider derives it " +
 				"from that token, the organization, and the project's region. The ID is known after apply if the token is unknown at plan time."),
 			createTokenAttribute: durableCreateTokenAttribute(nameProject),
-
+			adoptUIDAttribute:    adoptUIDSchemaAttribute(nameProject, false),
 			nameOrganizationID: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "The organization to create the project in. A project cannot be " +

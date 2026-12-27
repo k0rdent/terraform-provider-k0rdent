@@ -451,9 +451,13 @@ type Meta struct {
 
 	poolCatalogs memo[string, template.ClusterType]
 
+	listedLeftovers memo[string, []leftover]
+
 	caches     familyCaches
 	plannedIDs plannedIDs
 	takeovers  *takeovers
+
+	plannedShrinks plannedShrinks
 
 	DeleteNonemptyProjects bool
 }

@@ -67,8 +67,8 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			"scope derive the same ID on a retry under the same `network`.",
 		map[string]schema.Attribute{
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("subnet"),
-
-			createTokenAttribute: durableCreateTokenAttribute(nameSubnet),
+			adoptUIDAttribute:        adoptUIDSchemaAttribute(nameSubnet, true),
+			createTokenAttribute:     durableCreateTokenAttribute(nameSubnet),
 			nameNetwork: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Id of the parent `" + ResourceName(networkResourceSuffix) +
@@ -144,7 +144,7 @@ func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameIPVersion), string(k0rdent.SubnetIpVersionIPV4))...)
 	}
-	_, derived := planScopedID(ctx, req, resp, r.meta, nestedUnder(nameNetwork, subnetResourceSuffix))
+	target, derived := planScopedID(ctx, req, resp, r.meta, nestedUnder(nameNetwork, subnetResourceSuffix))
 	refusePlatformOwned(ctx, nameClusterID, "", nil, req, resp)
 	kind := ownedKind{kind: nameSubnet, attribute: nameClusterID, derivedID: derived, takes: takesOverUnchanged(nameSubnet)}
 	names := r.names()
@@ -163,6 +163,7 @@ func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if isCreatePlan(req, resp) {
 		var in types.String
 		resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(nameNetwork), &in)...)
+		r.createPlace(target, in).planLeftovers(ctx, req, resp)
 		planNewSubnet(ctx, req, resp)
 	}
 	planResume(ctx, req, resp)
@@ -222,7 +223,17 @@ func (r *subnetResource) createPlace(target clusterTarget, in types.String) scop
 	place := scopedCreateTarget{
 		target: target, resourceType: subnetResourceSuffix, tagged: true, meta: r.meta, kind: nameSubnet, parent: in.ValueString(),
 	}
-
+	if place.parent == "" {
+		return place
+	}
+	place.list = leftoversIn(func(ctx context.Context, ds *diag.Diagnostics) ([]network.Subnet, bool) {
+		return listSubnets(ctx, r.meta, target, place.parent, ds)
+	}, func(s network.Subnet) leftover {
+		if deref(s.ClusterId) != "" {
+			return leftover{}
+		}
+		return leftover{id: deref(s.Id), uid: uidOf(s.Uid), token: subnetCreateToken(&s), state: stateString(s.State)}
+	})
 	return place
 }
 
@@ -307,6 +318,20 @@ func (r *subnetResource) createScoped(ctx context.Context, target clusterTarget,
 		return heldSubnet(ctx, got, networkID, plan)
 	})
 	// Only a create that finished sets the CIDR.
+	finish.createFailed = func(got subnetModel) bool { return got.CIDR.ValueString() == "" }
+	finish.claimWait = func(ctx context.Context, made createdAs) error {
+		return r.awaitSubnet(ctx, held.through(r.claimed(target, networkID, made, key)))
+	}
+	finish.claimed = func(ctx context.Context, made createdAs) (subnetModel, diag.Diagnostics, diag.Diagnostics) {
+		got, failed := readObject(ctx, nameSubnet, r.claimed(target, networkID, made, key))
+		if failed.HasError() {
+			return subnetModel{}, nil, failed
+		}
+		var differs diag.Diagnostics
+		refuseDifferentSettings(&differs, nameSubnet, subnetFixedSettings(plan, excludes, *got)...)
+		out, failed := r.projectSubnet(ctx, target, *got, networkID, plan)
+		return out, differs, failed
+	}
 	if _, ready := finish.run(ctx, create, createRecordingOf(r.meta, req, resp)); !ready && !resp.State.Raw.IsNull() {
 		// A retained create row cannot report an address family before allocation.
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(nameIPVersion), types.StringNull())...)
@@ -407,6 +432,14 @@ func (r *subnetResource) awaitSubnet(ctx context.Context, read stateRead[network
 	return states.awaitSettled(ctx, r.meta.Wait, "the subnet's CIDR to be allocated", read)
 }
 
+func (r *subnetResource) claimed(target clusterTarget, networkID string, made createdAs, key createKey) stateRead[network.Subnet] {
+	return claimedCreateReader(r.reader(target, networkID, made.id), key, made, func(s *network.Subnet) (string, string, string) {
+		return deref(s.Id), uidOf(s.Uid), subnetCreateToken(s)
+	})
+}
+
+// subnetCreateToken is empty for a subnet a cluster made. Its tags can hold a
+// copied token, and the cluster owns it.
 func subnetCreateToken(s *network.Subnet) string {
 	if deref(s.ClusterId) != "" {
 		return ""

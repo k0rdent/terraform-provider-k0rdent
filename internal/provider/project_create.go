@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 
@@ -16,6 +17,14 @@ import (
 func (r *projectResource) createPlace(target clusterTarget) scopedCreateTarget {
 	return scopedCreateTarget{
 		target: target, resourceType: projectResourceSuffix, meta: r.meta, kind: nameProject,
+		list: leftoversIn(func(ctx context.Context, _ *diag.Diagnostics) ([]k0rdent.Project, bool) {
+			return projectsSeen(ctx, r.meta, k0rdent.ListProjectsParams{OrganizationId: &target.project})
+		}, func(p k0rdent.Project) leftover {
+			if deref(p.Region) != target.region {
+				return leftover{}
+			}
+			return leftover{id: deref(p.Id), uid: uidOf(p.Uid), state: stateString(p.Status)}
+		}),
 	}
 }
 
@@ -77,8 +86,13 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 	if made.claimed {
-		resp.Diagnostics.AddError("The project already exists", "Import the project before changing it.")
-		return
+		if !r.meta.takeovers.take(ctx, made.uid, resp.Private, &resp.Diagnostics) {
+			addDeletedElsewhere(nameProject, made.id, &resp.Diagnostics)
+			return
+		}
+		if got = r.takeOver(ctx, plan, *got, made.uid, &resp.Diagnostics); got == nil {
+			return
+		}
 	}
 	out := projectStateFrom(*got, plan)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &out)...)
@@ -86,6 +100,40 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 	warnProjectInherits(ctx, r.meta, out.Region.ValueString(), out.ID.ValueString(), org, &resp.Diagnostics)
 }
 
+// takeOver finishes a project that an earlier run created. It returns the
+// project with the planned name and description, or nil if anything stopped it.
+func (r *projectResource) takeOver(ctx context.Context, plan projectModel, live k0rdent.Project, uid string, ds *diag.Diagnostics) *k0rdent.Project {
+	refuseProjectTakeover(ds, live, fixedSetting{path.Root(nameRegion), !conflicts(deref(live.Region), plan.Region.ValueString())})
+	prior := projectStateFrom(live, plan)
+	md, changed, d := plan.metadata().takeover(ctx, prior.metadata())
+	ds.Append(d...)
+	held, err := setPrivateValue(nil, uidKey.name, uid)
+	if err != nil {
+		ds.AddError("Could not prepare the project's update", err.Error())
+	}
+	if ds.HasError() {
+		return nil
+	}
+	if !changed {
+		return &live
+	}
+	updated := r.sendProjectUpdate(ctx, prior, md, rawPrivate(held), ds)
+	if updated != nil {
+		_, differs, d := plan.metadata().takeover(ctx, projectStateFrom(*updated, plan).metadata())
+		ds.Append(d...)
+		if differs {
+			ds.AddError("The claimed project did not reach the planned settings", "The platform still reports another name or description after the update.")
+		}
+	}
+	if ds.HasError() {
+		warnClaimRetry(ds)
+		return nil
+	}
+	return updated
+}
+
+// sendProjectCreate reports an answer that doesn't name the project and its UID
+// as rejected, unless the ID is derived: then a read finds and proves it.
 func (r *projectResource) sendProjectCreate(ctx context.Context, org string, body k0rdent.ProjectCreateRequest, derived bool) (createAnswer, *k0rdent.Project) {
 	receipt, sendErr := managedWrite(ctx, func(ctx context.Context) (project.Receipt, error) {
 		return r.meta.projectScope().Client.CreateProjectInOrg(ctx, org, body)

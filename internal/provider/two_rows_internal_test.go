@@ -21,7 +21,10 @@ import (
 
 // takenOverKinds find an object of an earlier run, each with what proves it.
 var takenOverKinds = map[string]ownership.Proof{
-	ownership.Cluster: ownership.TokenProof, ownership.Network: ownership.TokenProof, ownership.SecurityGroup: ownership.TokenProof,
+	ownership.Cluster: ownership.TokenProof, ownership.Network: ownership.TokenProof, ownership.Subnet: ownership.TokenProof,
+	ownership.SecurityGroup: ownership.TokenProof, ownership.VPCPeering: ownership.TokenProof,
+	ownership.FileStore: ownership.DerivedProof, ownership.Project: ownership.DerivedProof,
+	ownership.InstanceGroup: ownership.UIDProof,
 }
 
 // createsAnother is an apply after the object went. A webhook subscription has

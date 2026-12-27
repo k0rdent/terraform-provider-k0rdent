@@ -23,9 +23,9 @@ type vpcPeeringModel struct {
 	settlement createSettlement
 	peeringReadFields
 
-	ID          types.String `tfsdk:"id"`
-	CreateToken types.String `tfsdk:"create_token"`
-
+	ID              types.String   `tfsdk:"id"`
+	CreateToken     types.String   `tfsdk:"create_token"`
+	AdoptUID        types.String   `tfsdk:"adopt_uid"`
 	Region          types.String   `tfsdk:"region"`
 	Project         types.String   `tfsdk:"project"`
 	VPC             types.String   `tfsdk:"vpc"`
@@ -88,13 +88,13 @@ func vpcPeeringStateFrom(p k0rdent.VPCPeering, vpc string, prior vpcPeeringModel
 	md, diags := prior.metadata().readTagged(p.DisplayName, p.Description, tagAnswerOf(p.Tags), defaults)
 
 	out := vpcPeeringModel{
-		ID:              types.StringValue(deref(p.Id)),
-		CreateToken:     types.StringNull(),
-		Region:          prior.Region,
-		Project:         prior.Project,
-		Timeouts:        prior.Timeouts,
-		OnCreateTimeout: prior.OnCreateTimeout,
-
+		ID:                types.StringValue(deref(p.Id)),
+		CreateToken:       types.StringNull(),
+		Region:            prior.Region,
+		Project:           prior.Project,
+		Timeouts:          prior.Timeouts,
+		OnCreateTimeout:   prior.OnCreateTimeout,
+		AdoptUID:          prior.AdoptUID,
 		VPC:               types.StringValue(vpc),
 		LocalVPC:          stringOrNull(p.LocalVpc),
 		peeringReadFields: peeringFieldsFrom(p),

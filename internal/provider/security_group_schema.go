@@ -98,8 +98,8 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			nameRegion:               regionAttribute(),
 			nameProject:              projectAttribute(),
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("security group"),
-
-			createTokenAttribute: withRecoveryText(durableCreateTokenAttribute("security group"), securityGroupRecoveryText),
+			adoptUIDAttribute:        adoptUIDSchemaAttribute(securityGroupKind, true),
+			createTokenAttribute:     withRecoveryText(durableCreateTokenAttribute("security group"), securityGroupRecoveryText),
 			"id": derivableIDAttribute("Group name, unique in the project among live groups. Set it, or set `create_token` and " +
 				"the provider derives it, the same on every retry.\n\nA group " +
 				"mid-teardown keeps its name: recreating one with the same `id` is refused with `409` until the " +
