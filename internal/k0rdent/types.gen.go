@@ -9920,7 +9920,6 @@ type NodePool struct {
 	// * `desiredCount` — what was ASKED for. Always present.
 	// * `readyCount` — how many hosts are provisioned and usable NOW.
 	// * `notReadyCount` — how many are attached but not usable yet, or on their
-	//
 	//   way out.
 	//
 	//

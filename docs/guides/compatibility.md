@@ -85,7 +85,7 @@ provider warns once per API operation in the run. The warning says the
 platform published a deprecation notice for the named operation and lists
 the valid Deprecation and Sunset dates in UTC. It omits response `Link`
 headers in Terraform diagnostics and in warnings logged at provider
-shutdown. The pinned API specification (v1.3.2-rc.2) does not advertise these
+shutdown. The pinned API specification (v1.3.2) doesn't advertise these
 headers.
 
 ## Current deprecations

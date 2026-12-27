@@ -1284,7 +1284,7 @@ You need:
   GitHub organization. Ask a platform maintainer for the repository and for
   access to it.
 - Docker, kind, kubectl and helm, as well as what [Set up](#set-up)
-  installs. The API source's `go.work` at tag v1.3.2-rc.2 declares `go 1.27.4`.
+  installs. The API source's `go.work` at tag v1.3.2 declares `go 1.27.5`.
   With automatic toolchain selection, an older Go downloads that version on
   first use.
 
