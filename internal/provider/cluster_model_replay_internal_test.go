@@ -221,6 +221,8 @@ type formalProxy struct {
 	interrupted    bool
 	sawActive      bool
 	servedWrongUID bool
+	calm           bool // pass every call through, for the next plain apply
+	calmDeletes    int  // DELETEs on the cluster sent while calm
 	err            error
 	plant          bool
 }
@@ -385,6 +387,12 @@ func (p *formalProxy) handle(req *http.Request) (formalReply, bool, error) {
 	}
 	sent := formalRequest{req.Method, req.URL.RequestURI(), req.Header, body}
 	switch {
+	case p.calm:
+		if req.Method == http.MethodDelete && req.URL.Path == p.path {
+			p.calmDeletes++
+		}
+		reply, sendErr := p.send(req.Context(), sent)
+		return reply, false, sendErr
 	case req.Method == http.MethodPost && req.URL.Path == formalCollection && p.current != nil:
 		return p.scriptedPost(req.Context(), sent)
 	case req.URL.Path == p.path && req.Method != http.MethodGet:
@@ -552,9 +560,10 @@ func (c formalCase) replay(t *testing.T, endpoint, id string, p *formalProxy) {
 	newRun := formalClusterRun(t, endpoint, id, p, formalDisplay(c.Family))
 	run := newRun(formalToken)
 	null := tftypes.NewValue(run.obj, nil)
+	var seed applied
 	if c.Trace[0].Remote.State == "active" {
 		foreign := newRun(formalForeign)
-		seed := foreign.apply(t.Context(), null, foreign.plan(null, nil))
+		seed = foreign.apply(t.Context(), null, foreign.plan(null, nil))
 		if errs := diagnosticErrors(seed.diags); len(errs) != 0 || protoStateOf(t, seed.state) != "active" {
 			t.Fatalf("seed foreign cluster: %v", errs)
 		}
@@ -571,6 +580,11 @@ func (c formalCase) replay(t *testing.T, endpoint, id string, p *formalProxy) {
 		if stage.end.Phase == "failed" {
 			checkFailurePlansReplacement(t, run, current)
 		}
+	}
+	if end := c.Trace[len(c.Trace)-1].Phase; createStops[end] {
+		// The fake keys a lasting fault on the display name, so the calm run
+		// leaves the marker out: the fault has cleared, as the rule assumes.
+		p.nextPlainApply(t, formalClusterRun(t, endpoint, id, p, formalDisplay("")), current, end, seed)
 	}
 }
 
@@ -831,4 +845,182 @@ func (p *formalProxy) checkHeld(t *testing.T, result applied, phase string) erro
 		return fmt.Errorf("Terraform state %q, model phase %s wanted %q", state, phase, wanted)
 	}
 	return nil
+}
+
+// createStops are the phases a create run can stop in that aren't the goal.
+var createStops = map[string]bool{"refused": true, "exhausted": true, "failed": true, "identity-unconfirmed": true}
+
+// nextPlainApply is the rule for a stop in a plain pipeline: the next plain apply,
+// with nothing scripted and no untaint, import, refresh-only or state edit,
+// reaches the goal. A refusal must leave the other tool's cluster alone, and
+// once it's gone the next apply creates ours. Then a refresh and plan change
+// nothing, and state holds the live cluster's UID.
+func (p *formalProxy) nextPlainApply(t *testing.T, newRun func(string) *protocolRun, current applied, phase string, seed applied) {
+	t.Helper()
+	run := newRun(formalToken)
+	if phase == "identity-unconfirmed" {
+		p.nameReuse(t, newRun, current)
+		return
+	}
+	before, err := p.inspect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	p.calm, p.current = true, nil
+	p.mu.Unlock()
+	prior, private := current.state, current.private
+	if !prior.IsNull() {
+		prior, private = run.read(prior, private)
+	}
+	result := plainApply(t, run, prior, private)
+	errs := diagnosticErrors(result.diags)
+	if phase == "refused" {
+		p.afterRefusal(t, newRun, result, before.UID, seed)
+		return
+	}
+	if len(errs) != 0 || result.state.IsNull() {
+		t.Fatalf("after the %s stop, the next plain apply didn't reach the goal: %v\n%s", phase, errs, protoDiagText(result.diags))
+	}
+	p.checkConverged(t, run, result, phase)
+}
+
+func (p *formalProxy) checkConverged(t *testing.T, run *protocolRun, result applied, phase string) {
+	t.Helper()
+	again, private := run.read(result.state, result.private)
+	if plan := run.plan(again, private); !plan.state.Equal(again) || len(plan.replace) != 0 {
+		t.Fatalf("after the %s stop and the next plain apply, a plan still has changes (replace %v)", phase, plan.replace)
+	}
+	live, err := p.inspect(t.Context())
+	var attrs map[string]tftypes.Value
+	var uid string
+	if err == nil {
+		err = again.As(&attrs)
+	}
+	if err == nil {
+		err = attrs["uid"].As(&uid)
+	}
+	if err != nil || uid != live.UID || live.State != "active" {
+		t.Fatalf("after the %s stop and the next plain apply, state holds UID %q, the cluster is %q %s (%v)", phase, uid, live.UID, live.State, err)
+	}
+}
+
+// nameReuse is the rule for an identity-unconfirmed stop: name
+// reuse without adoption or deletion of the replacement cluster. Another
+// tool's cluster takes the ID. From the stop's state a plain apply refuses,
+// and a plain destroy completes with a warning and sends no DELETE. Neither
+// takes its UID into state or deletes it. Once it's gone, the next apply
+// creates ours.
+func (p *formalProxy) nameReuse(t *testing.T, newRun func(string) *protocolRun, current applied) {
+	t.Helper()
+	p.mu.Lock()
+	p.calm, p.current = true, nil
+	p.mu.Unlock()
+	if gone := newRun(formalToken).destroy(current.state, current.private); len(diagnosticErrors(gone.diags)) != 0 {
+		t.Fatalf("removing our cluster to set up the reuse: %s", protoDiagText(gone.diags))
+	}
+	foreignRun := newRun(formalForeign)
+	null := tftypes.NewValue(foreignRun.obj, nil)
+	foreign := foreignRun.apply(t.Context(), null, foreignRun.plan(null, nil))
+	theirs, err := p.inspect(t.Context())
+	if len(diagnosticErrors(foreign.diags)) != 0 || err != nil || theirs.UID == "" {
+		t.Fatalf("another tool reusing the name: %v %s", err, protoDiagText(foreign.diags))
+	}
+	run := newRun(formalToken)
+	prior, private := run.read(current.state, current.private)
+	applyResult := plainApply(t, run, prior, private)
+	p.checkLeftAlone(t, "plain apply", applyResult, theirs.UID, true)
+	p.mu.Lock()
+	p.calmDeletes = 0
+	p.mu.Unlock()
+	destroyResult := newRun(formalToken).destroy(current.state, current.private)
+	p.checkLeftAlone(t, "plain destroy", destroyResult, theirs.UID, false)
+	p.checkDestroyLeftIt(t, destroyResult)
+	if gone := foreignRun.destroy(foreign.state, foreign.private); len(diagnosticErrors(gone.diags)) != 0 {
+		t.Fatalf("the other tool removing its cluster: %s", protoDiagText(gone.diags))
+	}
+	again := newRun(formalToken)
+	result := plainApply(t, again, applyResult.state, applyResult.private)
+	if errs := diagnosticErrors(result.diags); len(errs) != 0 || result.state.IsNull() {
+		t.Fatalf("after the other tool's cluster was removed, the next plain apply didn't reach the goal: %v", errs)
+	}
+	p.checkConverged(t, again, result, "identity-unconfirmed")
+}
+
+// checkLeftAlone fails unless the other tool's cluster is still there with
+// its UID, state doesn't hold that UID, and the run said why. An apply must
+// refuse with an error. A destroy may drop the resource with a warning.
+func (p *formalProxy) checkLeftAlone(t *testing.T, label string, result applied, theirs string, mustRefuse bool) {
+	t.Helper()
+	live, err := p.inspect(t.Context())
+	if err != nil || live.UID != theirs {
+		t.Fatalf("the %s after the name was reused deleted or replaced the other tool's cluster: now %q (%v)", label, live.UID, err)
+	}
+	if !result.state.IsNull() {
+		var attrs map[string]tftypes.Value
+		var uid string
+		if result.state.As(&attrs) == nil && attrs["uid"].As(&uid) == nil && uid == theirs {
+			t.Fatalf("the %s after the name was reused adopted the other tool's cluster %s", label, theirs)
+		}
+	}
+	if mustRefuse && len(diagnosticErrors(result.diags)) == 0 {
+		t.Fatalf("the %s after the name was reused didn't refuse: %s", label, protoDiagText(result.diags))
+	}
+	if len(result.diags) == 0 {
+		t.Fatalf("the %s after the name was reused said nothing about it", label)
+	}
+	t.Logf("%s after the name was reused: %s", label, protoDiagText(result.diags))
+}
+
+// plainApply runs one terraform apply on prior: a replacement is a destroy
+// then a create, as Terraform core runs it, and anything else is one call.
+func plainApply(t *testing.T, run *protocolRun, prior tftypes.Value, private []byte) applied {
+	t.Helper()
+	plan := run.plan(prior, private)
+	if len(plan.replace) == 0 {
+		return run.apply(t.Context(), prior, plan)
+	}
+	if gone := run.destroy(prior, private); len(diagnosticErrors(gone.diags)) != 0 {
+		return gone
+	}
+	null := tftypes.NewValue(run.obj, nil)
+	return run.apply(t.Context(), null, run.plan(null, nil))
+}
+
+// afterRefusal checks the refused apply left the other tool's cluster as it
+// was and took nothing into state. Then that cluster goes, and the next plain
+// apply, from the state and private data the refused apply left, creates ours.
+func (p *formalProxy) afterRefusal(t *testing.T, newRun func(string) *protocolRun, refused applied, theirs string, seed applied) {
+	t.Helper()
+	after, err := p.inspect(t.Context())
+	if len(diagnosticErrors(refused.diags)) == 0 || !refused.state.IsNull() || err != nil || after.UID != theirs {
+		t.Fatalf("after the refused stop, the next plain apply took or touched the other tool's cluster: %s, read %v", protoDiagText(refused.diags), err)
+	}
+	if gone := newRun(formalForeign).destroy(seed.state, seed.private); len(diagnosticErrors(gone.diags)) != 0 {
+		t.Fatalf("the other tool removing its cluster: %s", protoDiagText(gone.diags))
+	}
+	run := newRun(formalToken)
+	result := plainApply(t, run, refused.state, refused.private)
+	if errs := diagnosticErrors(result.diags); len(errs) != 0 || result.state.IsNull() {
+		t.Fatalf("after the refused stop and the other tool's cluster was removed, the next plain apply didn't reach the goal: %v", errs)
+	}
+	p.checkConverged(t, run, result, "refused")
+}
+
+// checkDestroyLeftIt is the destroy's half of name reuse: the destroy
+// completes, drops the resource with the "another cluster now" warning, and
+// sends no DELETE, so a plain pipeline's teardown can finish without deleting the
+// other tool's cluster.
+func (p *formalProxy) checkDestroyLeftIt(t *testing.T, result applied) {
+	t.Helper()
+	p.mu.Lock()
+	deletes := p.calmDeletes
+	p.mu.Unlock()
+	text := protoDiagText(result.diags)
+	if errs := diagnosticErrors(result.diags); len(errs) != 0 || !result.state.IsNull() {
+		t.Fatalf("the plain destroy after the name was reused didn't complete: %s", text)
+	}
+	if !strings.Contains(text, "is another cluster now") || deletes != 0 {
+		t.Fatalf("the plain destroy after the name was reused sent %d DELETEs or lacked the warning: %s", deletes, text)
+	}
 }

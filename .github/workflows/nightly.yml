@@ -47,17 +47,15 @@ jobs:
       # day. The nightly runs the newer of the two versions of each CLI that
       # ci.yml tests. internal/repocheck/workflow_actions_test.go holds the pins to
       # TESTING.md's rule. Move them deliberately, in every workflow at once.
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
-        id: setup-terraform
+      - uses: ./.github/actions/install-cli
+        id: install-terraform
         if: matrix.cli == 'terraform'
         with:
           terraform_version: "1.17.2"
-          terraform_wrapper: false
-      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4  # v2.0.2
+      - uses: ./.github/actions/install-cli
         if: matrix.cli == 'tofu'
         with:
           tofu_version: "1.13.11"
-          tofu_wrapper: false
       - name: demo
         env:
           TF_BIN: ${{ matrix.cli }}
@@ -72,12 +70,12 @@ jobs:
       # again on its own, whether or not the demo or acceptance step
       # passed, so a failure names the requirement rather than hiding
       # among the rest of the suite. It needs the setup, though: it runs only
-      # once setup-terraform has succeeded, which it can't do after anything
+      # once Terraform is installed, which it can't do after anything
       # before it failed. Terraform only, like the acceptance step. How the
       # same check runs against a live stack is in TESTING.md under
       # `make drift`.
       - name: perpetual diff
-        if: ${{ !cancelled() && matrix.cli == 'terraform' && steps.setup-terraform.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.cli == 'terraform' && steps.install-terraform.outcome == 'success' }}
         run: make test-fake-drift
 
   # The committed release key, read without any secret. It fails when the
@@ -112,9 +110,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           exit "$status"
 
-  # The two newest Terraform and OpenTofu releases against the ones ci.yml
-  # tests. A new release means moving the pins, and this turns the nightly
-  # red until they move. TESTING.md says how.
+  # The Terraform and OpenTofu versions the policy in
+  # internal/repocheck/cli_policy_test.go has today, against the ones ci.yml
+  # tests: the oldest supported Terraform, and the newest patch of the two
+  # newest minors that are a week old and not on hold. When a release
+  # qualifies, this turns the nightly red until the pins move. TESTING.md
+  # says how.
   cli-releases:
     name: "health: Terraform and OpenTofu releases"
     runs-on: ubuntu-latest
@@ -126,8 +127,37 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - name: ci.yml tests the two newest Terraform and OpenTofu releases
+      # OpenTofu's releases come from GitHub's API, which a runner's shared
+      # address runs out of without a token.
+      - name: ci.yml tests the Terraform and OpenTofu versions the policy has today
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: make cli-releases-check
+      # The release-age check takes each pin's release time from the pin
+      # file. This holds those times to the vendors' own records.
+      - name: every pin's release time is its vendor's
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: make pin-dates-check
+
+  # Each Dependabot hold in internal/repocheck/holds_test.go against its
+  # review date. From that date this fails until the hold is lifted or given
+  # a new date, so a hold can't stay on by being forgotten. Pull requests
+  # never run it: a date can't fail them.
+  holds:
+    name: "health: Dependabot holds under review"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: no hold is past its review date
+        run: make holds-check
 
   # One open issue while the key is due to rotate, so the yearly rotation
   # reaches a person rather than a log annotation. Its own job, so the
@@ -171,7 +201,7 @@ jobs:
   # way.
   report:
     name: "health: report the result"
-    needs: [demo, signing-key, cli-releases]
+    needs: [demo, signing-key, cli-releases, holds]
     if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
@@ -185,15 +215,16 @@ jobs:
           DEMO: ${{ needs.demo.result }}
           SIGNING_KEY: ${{ needs.signing-key.result }}
           CLI_RELEASES: ${{ needs.cli-releases.result }}
+          HOLDS: ${{ needs.holds.result }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           label="nightly-failing"
           # Red if any job failed, green only if all of them passed.
           RESULT=other
-          if [[ "$DEMO" == failure || "$SIGNING_KEY" == failure || "$CLI_RELEASES" == failure ]]; then
+          if [[ "$DEMO" == failure || "$SIGNING_KEY" == failure || "$CLI_RELEASES" == failure || "$HOLDS" == failure ]]; then
             RESULT=failure
-          elif [[ "$DEMO" == success && "$SIGNING_KEY" == success && "$CLI_RELEASES" == success ]]; then
+          elif [[ "$DEMO" == success && "$SIGNING_KEY" == success && "$CLI_RELEASES" == success && "$HOLDS" == success ]]; then
             RESULT=success
           fi
           # The oldest open issue with the label that this workflow opened.

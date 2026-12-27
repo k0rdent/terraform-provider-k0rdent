@@ -7,12 +7,12 @@ import (
 )
 
 type scopedUpdate[M scopedModel] struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	plan, prior M
-	target      clusterTarget
-	metadata    metadataFields
-	changed     bool
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	plan, prior, observed M
+	target                clusterTarget
+	metadata              metadataFields
+	changed               bool
 }
 
 // beginScopedUpdate finishes interrupted creation before starting the update timeout.
@@ -23,6 +23,10 @@ func beginScopedUpdate[M interface {
 }, B any](ctx context.Context, ops scopedOps[M, B], req resource.UpdateRequest,
 	resp *resource.UpdateResponse, provisioning string) (scopedUpdate[M], bool) {
 	plan, prior, target, ok := ops.prepareUpdate(ctx, req, resp, provisioning)
+	if !ok {
+		return scopedUpdate[M]{}, false
+	}
+	observed, ok := ops.confirmUpdate(ctx, target, prior, req.Private, &resp.Diagnostics)
 	if !ok {
 		return scopedUpdate[M]{}, false
 	}
@@ -39,6 +43,6 @@ func beginScopedUpdate[M interface {
 		cancel()
 		return scopedUpdate[M]{}, false
 	}
-	return scopedUpdate[M]{ctx: ctx, cancel: cancel, plan: plan, prior: prior,
+	return scopedUpdate[M]{ctx: ctx, cancel: cancel, plan: plan, prior: prior, observed: observed,
 		target: target, metadata: fields, changed: changed}, true
 }

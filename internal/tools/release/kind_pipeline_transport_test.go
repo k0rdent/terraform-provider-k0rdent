@@ -71,7 +71,7 @@ func kindFixtureURL(host string, port int) string {
 func (k *kindFixtureTarget) validate(ctx context.Context, e env) error {
 	return k.validateCluster(func(args ...string) (string, error) {
 		cmd := exec.CommandContext(ctx, "kubectl", append([]string{"--context", k.Context}, args...)...)
-		cmd.Env = e.list()
+		cmd.Env = e.List()
 		out, err := cmd.Output()
 		return strings.TrimSpace(string(out)), err
 	})

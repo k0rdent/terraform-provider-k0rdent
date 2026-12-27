@@ -7,9 +7,16 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
 
 const prefix = "example_"
+
+func TestMain(m *testing.M) {
+	testutil.IsolateGitEnv()
+	os.Exit(m.Run())
+}
 
 func block(typ, body string) string {
 	return "```release-note:" + typ + "\n" + body + "\n```\n"
@@ -174,6 +181,7 @@ func TestDiffChangesReportsOnlyWhatTheBranchDid(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-C", repoDir, "-c", "user.name=t", "-c", "user.email=t@example.com",
 			"-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Env = testutil.GitEnv()
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -230,6 +238,7 @@ func TestDiffChangesIgnoresWhatTheBaseGainedAfterTheEventsBase(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-C", repoDir, "-c", "user.name=t", "-c", "user.email=t@example.com",
 			"-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Env = testutil.GitEnv()
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)

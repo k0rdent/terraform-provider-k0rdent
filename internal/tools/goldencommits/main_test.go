@@ -6,7 +6,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
+
+func TestMain(m *testing.M) {
+	testutil.IsolateGitEnv()
+	os.Exit(m.Run())
+}
 
 func TestGoldenCommits(t *testing.T) {
 	t.Parallel()
@@ -51,6 +58,58 @@ func TestGoldenCommits(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGoldenCommitsRefusesMixedChangesInMergeCommit(t *testing.T) {
+	repo := t.TempDir()
+	repoGit(t, repo, "init", "-q")
+	base := commitFiles(t, repo, "base", "main.go")
+	repoGit(t, repo, "checkout", "-q", "-b", "side")
+	commitFiles(t, repo, "side branch", "side.txt")
+	repoGit(t, repo, "checkout", "-q", "-")
+	commitFiles(t, repo, "main branch", "main.txt")
+	repoGit(t, repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"merge", "-q", "--no-ff", "--no-commit", "side")
+	golden := goldenDir + "merge.golden"
+	code := "internal/provider/merge.go"
+	merge := commitFiles(t, repo, "merge with golden and code", golden, code)
+	if parents := strings.Fields(repoGit(t, repo, "rev-list", "--parents", "-n", "1", merge)); len(parents) != 3 {
+		t.Fatalf("merge has parents %v, want two", parents[1:])
+	}
+
+	var out, stderr bytes.Buffer
+	if status := run(repo, []string{base + ".." + merge}, &out, &stderr); status != 1 {
+		t.Fatalf("exit = %d, want 1\nstdout: %s\nstderr: %s", status, &out, &stderr)
+	}
+	for _, want := range []string{merge + "  merge with golden and code", "golden: " + golden, "code:   " + code} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr = %s, want %s", &stderr, want)
+		}
+	}
+}
+
+func TestGoldenCommitsSkipsPullRequestCheckoutMerge(t *testing.T) {
+	repo := t.TempDir()
+	repoGit(t, repo, "init", "-q")
+	base := commitFiles(t, repo, "base", "main.go")
+	repoGit(t, repo, "checkout", "-q", "-b", "pr")
+	commitFiles(t, repo, "golden alone", goldenDir+"separate.golden")
+	commitFiles(t, repo, "code alone", "internal/provider/separate.go")
+	repoGit(t, repo, "checkout", "-q", "-")
+	repoGit(t, repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+		"merge", "-q", "--no-ff", "--no-gpg-sign", "-m", "CI checkout merge", "pr")
+	merge := strings.TrimSpace(repoGit(t, repo, "rev-parse", "HEAD"))
+	t.Setenv("GITHUB_EVENT_NAME", "pull_request")
+	t.Setenv("GITHUB_SHA", merge)
+
+	var out, stderr bytes.Buffer
+	if status := run(repo, []string{base + ".." + merge}, &out, &stderr); status != 0 {
+		t.Fatalf("exit = %d, want 0\nstdout: %s\nstderr: %s", status, &out, &stderr)
+	}
+	if !strings.Contains(out.String(), "none of 2 commits") {
+		t.Fatalf("stdout = %s, want only the two pull request commits to be counted", &out)
 	}
 }
 

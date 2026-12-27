@@ -17,8 +17,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
+
+func TestGrowRefusesUnsafePoolID(t *testing.T) {
+	dir := t.TempDir()
+	pool := "worker}\ninjected = true"
+	state := `{"values":{"root_module":{"resources":[{"mode":"managed","type":"k0rdent_instance_group","values":{"node_pool":{` +
+		strconv.Quote(pool) + `:{"size":1}}}}]}}}`
+	tf := stub(t, dir, "tf", "cat <<'EOF'\n"+state+"\nEOF")
+	err := (&hwRun{}).grow(&tfRun{bin: tf}, dir)
+	if err == nil {
+		t.Fatal("grow accepted a pool ID that can inject tfvars")
+	}
+	t.Logf("grow error: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "terraform.tfvars")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("grow wrote tfvars for an unsafe pool ID: %v", err)
+	}
+}
 
 // TestHardwareAgainstAStandIn runs hardware mode against the fake standing in
 // for a landscape, five runs at once, each in its own copy of the tree
@@ -529,7 +546,9 @@ func containsAll(have, want []string) bool {
 // the copy a repository, so a run's record and .real-api/ land there.
 func copyTree(t *testing.T, dir string) string {
 	t.Helper()
-	out, err := exec.Command("git", "-C", "../..", "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output()
+	lsFiles := exec.Command("git", "-C", "../..", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	lsFiles.Env = testutil.GitEnv()
+	out, err := lsFiles.Output()
 	if err != nil {
 		t.Fatal(err)
 	}

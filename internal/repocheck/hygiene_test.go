@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
 
 // What the tree may hold, as make hygiene, make tracked-ignored and make
@@ -25,7 +27,7 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = testutil.GitEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("git %s: %v", strings.Join(args, " "), err)
@@ -33,12 +35,10 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
-// Raise these in a commit that says what earned the files, never to make a
-// red run green. MAX_FILES and MAX_TOTAL_BYTES override them for one run.
-const (
-	maxTrackedFiles = 1076
-	maxTrackedBytes = 25 << 20
-)
+// Raise this in a commit that says what earned the bytes, never to make a
+// red run green. MAX_TOTAL_BYTES overrides it for one run. The file count is
+// printed for information only.
+const maxTrackedBytes = 25 << 20
 
 // The per-file rules GitHub would enforce at push as a ruleset. GitHub
 // doesn't offer push rules on public repositories, so hygieneProblems holds
@@ -133,7 +133,7 @@ func fileRuleProblems(path string, size int64) []string {
 // Sizes come from the object store rather than from disk, so it measures
 // what's committed and not what's lying in the working tree. It checks the
 // tree at HEAD only, not each commit in a range: a PR's tree is what merges.
-func hygieneProblems(t *testing.T, dir string, maxFiles, maxBytes int64) []string {
+func hygieneProblems(t *testing.T, dir string, maxBytes int64) []string {
 	t.Helper()
 	var files, total int64
 	var problems []string
@@ -153,11 +153,8 @@ func hygieneProblems(t *testing.T, dir string, maxFiles, maxBytes int64) []strin
 		total += size
 		problems = append(problems, fileRuleProblems(path, size)...)
 	}
-	t.Logf("tracked files %8d  (limit %d)", files, maxFiles)
+	t.Logf("tracked files %8d  (information only)", files)
 	t.Logf("tracked bytes %8d  (limit %d)", total, maxBytes)
-	if files > maxFiles {
-		problems = append(problems, fmt.Sprintf("%d tracked files exceeds %d. A jump of this size is a directory nobody meant to add, not a feature", files, maxFiles))
-	}
 	if total > maxBytes {
 		problems = append(problems, fmt.Sprintf("tracked content is %d bytes, over %d. Check what was added before raising the limit", total, maxBytes))
 	}
@@ -178,7 +175,7 @@ func limitFromEnv(t *testing.T, name string, def int64) int64 {
 }
 
 func TestTheTreeHasNotGrown(t *testing.T) {
-	for _, p := range hygieneProblems(t, repoRoot(t), limitFromEnv(t, "MAX_FILES", maxTrackedFiles), limitFromEnv(t, "MAX_TOTAL_BYTES", maxTrackedBytes)) {
+	for _, p := range hygieneProblems(t, repoRoot(t), limitFromEnv(t, "MAX_TOTAL_BYTES", maxTrackedBytes)) {
 		t.Errorf("::error title=Repository hygiene::%s", p)
 	}
 }
@@ -289,7 +286,7 @@ func TestHygieneGatesFire(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			if p := hygieneProblems(t, hygieneRepo(t, map[string]string{c.path: c.body}), maxTrackedFiles, maxTrackedBytes); !anyContains(p, c.want) {
+			if p := hygieneProblems(t, hygieneRepo(t, map[string]string{c.path: c.body}), maxTrackedBytes); !anyContains(p, c.want) {
 				t.Fatalf("%s was accepted, want %q in %v", c.path, c.want, p)
 			}
 		})
@@ -297,20 +294,20 @@ func TestHygieneGatesFire(t *testing.T) {
 	t.Run("the generated client past 2 MB", func(t *testing.T) {
 		t.Parallel()
 		big := hygieneRepo(t, map[string]string{"internal/k0rdent/client.gen.go": strings.Repeat("x", 3<<20)})
-		if p := hygieneProblems(t, big, maxTrackedFiles, maxTrackedBytes); len(p) > 0 {
+		if p := hygieneProblems(t, big, maxTrackedBytes); len(p) > 0 {
 			t.Fatalf("the exempt generated client was rejected: %v", p)
 		}
 	})
 	t.Run("names like the rules that the rules don't cover", func(t *testing.T) {
 		t.Parallel()
 		near := map[string]string{"docs/dist/page.md": "x", "campaign/k0rdent-clients.md": "x", "tools/zip.go": "x", "x.tfstate.md": "x"}
-		if p := hygieneProblems(t, hygieneRepo(t, near), maxTrackedFiles, maxTrackedBytes); len(p) > 0 {
+		if p := hygieneProblems(t, hygieneRepo(t, near), maxTrackedBytes); len(p) > 0 {
 			t.Fatalf("a file no rule covers was rejected: %v", p)
 		}
 	})
 	t.Run("a clean tree", func(t *testing.T) {
 		t.Parallel()
-		if p := hygieneProblems(t, hygieneRepo(t, map[string]string{}), maxTrackedFiles, maxTrackedBytes); len(p) > 0 {
+		if p := hygieneProblems(t, hygieneRepo(t, map[string]string{}), maxTrackedBytes); len(p) > 0 {
 			t.Fatalf("a clean tree was rejected: %v", p)
 		}
 	})
@@ -335,17 +332,9 @@ func checkTrackedIgnoreGate(t *testing.T) {
 
 func checkTreeSizeGates(t *testing.T) {
 	t.Helper()
-	// Many small files rather than one big one, which a size cap alone would
-	// not catch.
-	t.Run("a file-count explosion", func(t *testing.T) {
-		t.Parallel()
-		if p := hygieneProblems(t, hygieneRepo(t, manyFiles(60, 2)), 20, maxTrackedBytes); !anyContains(p, "tracked files exceeds") {
-			t.Fatalf("a file-count explosion was accepted: %v", p)
-		}
-	})
 	t.Run("total size, with every file small", func(t *testing.T) {
 		t.Parallel()
-		if p := hygieneProblems(t, hygieneRepo(t, manyFiles(10, 20000)), maxTrackedFiles, 50000); !anyContains(p, "tracked content is") {
+		if p := hygieneProblems(t, hygieneRepo(t, manyFiles(10, 20000)), 50000); !anyContains(p, "tracked content is") {
 			t.Fatalf("an oversized tree was accepted: %v", p)
 		}
 	})

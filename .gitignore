@@ -12,6 +12,9 @@ dist/
 # Terraform working files
 .terraform/
 .terraform.lock.hcl
+# Committed for every example that installs a provider from a registry, so
+# init takes only the checksums recorded here.
+!examples/*/*/.terraform.lock.hcl
 *.tfstate
 *.tfstate.*
 # A saved plan is not a lesser artifact than state: `terraform show -json

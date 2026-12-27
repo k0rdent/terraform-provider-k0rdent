@@ -16,13 +16,13 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// The release platforms are written three times: the builds .goreleaser.yaml
-// makes, the Makefile's RELEASE_PLATFORMS that make cross-build compiles on
-// every pull request, and releasePlatforms in the release tool, which checks
-// a built release holds one archive for each. A platform added to goreleaser
-// alone fails the release's own validation, but one dropped from the Makefile
-// would only stop being compiled, and nothing would say so. This holds the
-// three to one list.
+// .goreleaser.yaml defines the release platforms. The Makefile's
+// RELEASE_PLATFORMS is shared by cross-build and vulncheck. The archive
+// validator expects one archive for each platform. Adding a platform to the
+// release config alone fails validation, but dropping one from the Makefile
+// would otherwise stop it from being compiled or scanned on pull requests.
+// Check both lists against the release config, and check that vulncheck uses
+// the shared list.
 
 // goreleaserPlatforms is every os_arch the builds in .goreleaser.yaml make:
 // each build's goos by its goarch, less its ignore entries.
@@ -146,6 +146,9 @@ func releasePlatformProblems(goreleaser, makefile, artifacts string) []string {
 		return []string{err.Error()}
 	}
 	var problems []string
+	if !strings.Contains(vulncheckRecipe(makefile), "\n\tfor p in $(RELEASE_PLATFORMS); do \\") {
+		problems = append(problems, "make vulncheck doesn't loop over RELEASE_PLATFORMS")
+	}
 	for _, c := range []struct {
 		where string
 		read  func(string) ([]string, error)
@@ -209,6 +212,10 @@ func TestReleasePlatformsRefuse(t *testing.T) {
 			func(t *testing.T) string {
 				return replace(t, makefile, " windows/amd64", " windows/amd64 windows/arm64")
 			}, nil, "the Makefile's RELEASE_PLATFORMS"},
+		{"a vulncheck loop that skips the release platforms", nil,
+			func(t *testing.T) string {
+				return replace(t, makefile, "\n\tfor p in $(RELEASE_PLATFORMS)", "\n\tfor p in linux/amd64")
+			}, nil, "make vulncheck doesn't loop over RELEASE_PLATFORMS"},
 		{"a platform dropped from the release tool", nil, nil,
 			func(t *testing.T) string {
 				return replace(t, artifacts, `{name: "windows_amd64", binarySuffix: ".exe"},`, "")

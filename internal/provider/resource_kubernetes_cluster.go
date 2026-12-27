@@ -228,6 +228,9 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"vpc": schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Id of the VPC this cluster brought with it. Name the VPC through this attribute. " +
+					"When a create with `adopt_only = false` reaches `active`, the provider waits up to 2 minutes, within the create timeout, for the platform to list " +
+					"the VPC. If it still isn't listed, the apply keeps the cluster with this attribute null and warns, and " +
+					"the next apply reads it. " +
 					"A data source can leave the ID unknown at plan time. This attribute stays known during an update, " +
 					"so dependent peerings and security group bindings avoid replacement. A peering takes it as " +
 					"`vpc`, and a peering in this project that points at it takes it " +
@@ -457,6 +460,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	var observed clusterCreateObservation
 	if key.durableToken {
 		observed.token = key.token
+		observed.durableToken = key.durableToken
 	}
 	timeoutID := timeoutMetadataID("clusterId")
 	create := convergingCreate{
@@ -467,17 +471,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
 			response, err := r.meta.Client.CreateClusterWithResponse(ctx, target.region, target.project, body)
-			a := createAnswerFrom(response, err, func(created *k0rdent.Cluster) (string, string) {
-				id := created.Id
-				if id == "" || id == key.id {
-					observed.seeCreate(*created)
-				}
-				return id, uidOf(created.Uid)
-			})
-			if a.err == nil {
-				observed.createdHere = statusOf(a.resp)/100 == 2 || timeoutID(a.resp, a.body) == key.id
-			}
-			return a
+			return observed.recordCreateAnswer(key.id, response, err, timeoutID)
 		},
 		lookup:       clusterCreateLookup(heldCluster{client: r.meta.Client, target: target}, &observed),
 		timeoutID:    timeoutID,
@@ -494,7 +488,9 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 	if !resp.State.Raw.IsNull() {
 		resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
-		resp.Diagnostics.Append(saveFingerprints(ctx, resp.Private, fingerprintsOf(sentKeys(body.SshAccess)))...)
+		if observed.createdHere {
+			resp.Diagnostics.Append(saveFingerprints(ctx, resp.Private, fingerprintsOf(sentKeys(body.SshAccess)))...)
+		}
 	}
 }
 
@@ -519,8 +515,10 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.State.RemoveResource(ctx)
 		return
 	case clusterAnother:
+		importAdvice := !record.recoversUnattended(prior.OnCreateTimeout) ||
+			record.TokenSent && !record.matchesToken(createTokenOf(presentMap(a.cluster.Tags)))
 		addAnotherObject(&resp.Diagnostics, nameCluster, h.id, h.uid, a.uid,
-			!record.recoversUnattended(prior.OnCreateTimeout) && !prior.AdoptOnly.ValueBool())
+			importAdvice && !prior.AdoptOnly.ValueBool())
 		droppedFor.Store(h.id, a.uid)
 		resp.State.RemoveResource(ctx)
 		return
@@ -533,7 +531,7 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		addAPIError(&resp.Diagnostics, "read the cluster", a.response, a.raw, a.transport)
 		return
 	}
-	state, diags := r.model(ctx, target, *a.cluster, prior)
+	state, diags := r.model(ctx, target, *a.cluster, prior, false)
 	if resp.Diagnostics.Append(diags...); resp.Diagnostics.HasError() {
 		return
 	}
@@ -848,7 +846,7 @@ func (u *clusterUpdate) readback(ctx context.Context) {
 	prior := recordedOver(ctx, u.plan, &resp.State)
 	next, found, diags, err := settledRead(ctx, u.plan.State, clusterStates.settle,
 		func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
-			return r.projectAnswer(ctx, u.h.target, u.h.get(ctx), prior, "final readback", "read the cluster")
+			return r.projectAnswer(ctx, u.h.target, u.h.get(ctx), prior, "final readback", "read the cluster", false)
 		},
 		func(m clusterModel) types.String { return m.State },
 		func(ctx context.Context) error {

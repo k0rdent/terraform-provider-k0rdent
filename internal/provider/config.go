@@ -38,7 +38,10 @@ const (
 
 	DefaultProvisionalFailureWindow = 2 * time.Minute
 
-	DefaultLeftoverWindow = 3 * time.Minute
+	DefaultLeftoverWindow      = 3 * time.Minute
+	DefaultOwnedVPCWindow      = 2 * time.Minute
+	DefaultOwnedVPCInterval    = time.Second
+	DefaultOwnedVPCMaxInterval = 10 * time.Second
 )
 
 // Loopback can host the real platform, so acceptance tests override this explicitly.
@@ -301,7 +304,7 @@ func endpointIsLoopback(endpoint string) bool {
 
 // Avoid using DNS to decide whether cleartext is safe.
 func isLoopbackHost(host string) bool {
-	if host == "localhost" {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -528,6 +531,8 @@ type waitConfig struct {
 	Interval                 time.Duration
 	ProvisionalFailureWindow time.Duration
 	LeftoverWindow           time.Duration
+	OwnedVPCWindow           time.Duration
+	OwnedVPCInterval         time.Duration
 	Raise                    string
 }
 

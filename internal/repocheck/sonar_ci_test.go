@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
 
 const goSonarProfile = "Sonar way comprehensive"
@@ -31,13 +33,23 @@ func TestSonarCI(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
 	defer cancel()
 	root := repoRoot(t)
-	baseline := readSonarBaseline(t, root)
+	limit := readSonarDuplicationLimit(t, root)
 	scanner := newSonarCI(ctx, t)
 	project := "provider-quality-" + sonarNonce(t)
 	task := scanner.scan(ctx, t, root, project)
 	scanner.wait(ctx, t, "/api/ce/task", url.Values{"id": {task}}, "SUCCESS")
-	got := scanner.result(ctx, t, project)
-	checkSonarQuality(t, got, baseline)
+	issues, err := scanner.issues(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := scanner.result(ctx, t, project, issues)
+	checkSonarQuality(t, got, limit)
+	hotspots, err := scanner.hotspots(ctx, project)
+	if err != nil {
+		t.Fatalf("can't check SonarQube security hotspots: %v", err)
+	}
+	t.Logf("SonarQube reported %d unresolved main-source issues and %d hotspots to review", len(issues), len(hotspots))
+	checkSonarIssues(t, root, append(issues, hotspots...))
 	if destination := os.Getenv("SONAR_RESULT_OUT"); destination != "" {
 		receipt, err := json.Marshal(struct {
 			Status string `json:"ce_status"`
@@ -209,6 +221,7 @@ func sonarExclusions(ctx context.Context, t *testing.T, root string) []string {
 	t.Helper()
 	cmd := exec.CommandContext(ctx, "git", "ls-files", "-z", "--", "*.go")
 	cmd.Dir = root
+	cmd.Env = testutil.GitEnv()
 	data, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
@@ -283,7 +296,7 @@ func (s sonarCI) scan(ctx context.Context, t *testing.T, root, project string) s
 	return ""
 }
 
-func (s sonarCI) result(ctx context.Context, t *testing.T, project string) sonarQuality {
+func (s sonarCI) result(ctx context.Context, t *testing.T, project string, issues []sonarFinding) sonarQuality {
 	t.Helper()
 	var measures struct {
 		Component struct {
@@ -302,20 +315,19 @@ func (s sonarCI) result(ctx context.Context, t *testing.T, project string) sonar
 	if linesErr != nil || complexityErr != nil || values["duplicated_lines_density"] == "" {
 		t.Fatalf("SonarQube did not return all source metrics: %v", values)
 	}
-	query := url.Values{
-		"components": {project}, "resolved": {"false"}, "scopes": {"MAIN"}, "types": {"CODE_SMELL"}, "ps": {"1"},
-	}
-	var issues struct {
-		Total *int64 `json:"total"`
-	}
-	s.get(ctx, t, "/api/issues/search", query, &issues)
-	if issues.Total == nil {
-		t.Fatal("SonarQube did not return the non-test smell count")
-	}
-	functions, excess := s.s3776(ctx, t, query)
-	quality := sonarQuality{
-		Lines: lines, Complexity: complexity, MainSmells: *issues.Total, FunctionsOver15: functions,
-		PointsAbove15: excess, DuplicatedPercent: values["duplicated_lines_density"],
+	quality := sonarQuality{Lines: lines, Complexity: complexity, DuplicatedPercent: values["duplicated_lines_density"]}
+	for _, issue := range issues {
+		if issue.Type == "CODE_SMELL" {
+			quality.MainSmells++
+		}
+		if issue.Rule == "go:S3776" {
+			points, err := cognitiveExcess(issue.Message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			quality.FunctionsOver15++
+			quality.PointsAbove15 += points
+		}
 	}
 	if err := quality.validate(); err != nil {
 		t.Fatal(err)
@@ -324,42 +336,6 @@ func (s sonarCI) result(ctx context.Context, t *testing.T, project string) sonar
 }
 
 var cognitiveIssueMessage = regexp.MustCompile(`Cognitive Complexity from ([0-9]+) to the 15 allowed\.`)
-
-func (s sonarCI) s3776(ctx context.Context, t *testing.T, query url.Values) (int64, int64) {
-	t.Helper()
-	query.Set("rules", "go:S3776")
-	query.Set("ps", "500")
-	var excess int64
-	seen := map[string]bool{}
-	for page := 1; ; page++ {
-		query.Set("p", strconv.Itoa(page))
-		var data struct {
-			Total  *int64                          `json:"total"`
-			Issues []struct{ Key, Message string } `json:"issues"`
-		}
-		s.get(ctx, t, "/api/issues/search", query, &data)
-		if data.Total == nil {
-			t.Fatal("SonarQube did not return the S3776 issue count")
-		}
-		for _, issue := range data.Issues {
-			if issue.Key == "" || seen[issue.Key] {
-				t.Fatalf("missing or duplicate S3776 issue key %q", issue.Key)
-			}
-			seen[issue.Key] = true
-			points, err := cognitiveExcess(issue.Message)
-			if err != nil {
-				t.Fatal(err)
-			}
-			excess += points
-		}
-		if int64(len(seen)) == *data.Total {
-			return *data.Total, excess
-		}
-		if len(data.Issues) == 0 || int64(len(seen)) > *data.Total {
-			t.Fatalf("SonarQube returned %d unique S3776 issues of %d", len(seen), *data.Total)
-		}
-	}
-}
 
 func cognitiveExcess(message string) (int64, error) {
 	match := cognitiveIssueMessage.FindStringSubmatch(message)

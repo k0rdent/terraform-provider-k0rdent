@@ -179,11 +179,14 @@ func pick[T any](rng *rand.Rand, items []T) T {
 
 // TestReplayScripts has TLC dump the state graphs, draws the replay traces
 // from them into FORMAL_OUT, and replays them through the provider against
-// the fake. FORMAL_SEED picks the draw, 55 by default. FORMAL_ROUNDS draws
+// the fake. FORMAL_SEED picks the draw (formalSeed). FORMAL_ROUNDS draws
 // that many create traces per pattern and mixed retry cases, 1 by default.
 func TestReplayScripts(t *testing.T) {
 	c := newTLC(t)
-	seed := envNumber(t, "FORMAL_SEED", 55)
+	seed, seedErr := formalSeed()
+	if seedErr != nil {
+		t.Fatal(seedErr)
+	}
 	rounds := envNumber(t, "FORMAL_ROUNDS", 1)
 	if rounds < 1 {
 		t.Fatal("FORMAL_ROUNDS must be at least 1")
@@ -221,7 +224,7 @@ func TestReplayScripts(t *testing.T) {
 	}
 	writeCases(t, filepath.Join(c.out, "lifecycle.json"), seed, lifecycle)
 	t.Logf("seed %d: %d create cases, %d lifecycle cases in %s", seed, len(create), len(lifecycle), c.out)
-	replay(t, c.out)
+	replay(t, c.out, seed)
 }
 
 func envNumber(t *testing.T, name string, fallback uint64) uint64 {
@@ -774,102 +777,252 @@ func lifecycleCases(destroy, scale machine, seed uint64) ([]map[string]any, erro
 		return nil, err
 	}
 	scaleCases, err := modelCases("scale", scale, rng)
-	return append(destroyCases, scaleCases...), err
+	if err != nil {
+		return nil, err
+	}
+	pinned, err := pinnedFaults(scale)
+	return append(append(destroyCases, scaleCases...), pinned...), err
 }
 
-const lifecycleTests = "^(TestClusterDestroyModelReplay|TestGroupScaleModelReplay)$"
+const providerTests = "./internal/provider"
 
-// replay runs the provider's replay tests on the generated traces, keeping
-// each run's output in out. A case that fails on an open finding is named in
-// known-failures.txt: it runs on its own and must still fail, so the list
-// drops it once its fix lands.
-func replay(t *testing.T, out string) {
+var (
+	lifecycleTests = []string{"TestClusterDestroyModelReplay", "TestGroupScaleModelReplay"}
+	identityTests  = []string{"TestAnInstanceGroupCreateKeepsTheUIDItWasAnswered",
+		"TestAnInstanceGroupDestroyLeavesAGroupMadeSinceThePlan", "TestADestroyLeavesAnObjectMadeSinceThePlan",
+		"TestInstanceGroupReplacementTimingReplay"}
+)
+
+// replay runs the provider's replay tests on the generated traces, and the
+// identity checks of an instance group against another tool's group, keeping
+// each run's output in out. A test or case that fails on an open finding is
+// named in known-failures.txt: it runs on its own and must still fail, so the
+// list drops it once its fix lands.
+func replay(t *testing.T, out string, seed uint64) {
 	t.Helper()
-	known := knownFailures(t, "known-failures.txt")
+	known, says := knownFailures(t, "known-failures.txt", seed)
 	scripts := "FORMAL_REPLAY_JSON=" + filepath.Join(out, "scripts.json")
 	lifecycle := "FORMAL_LIFECYCLE_JSON=" + filepath.Join(out, "lifecycle.json")
+	identity := "FORMAL_REPLACEMENT_REPLAY=1"
 	t.Run("create", func(t *testing.T) {
-		goTest(t, out, "create", scripts, true, "-run", "^TestClusterCreateModelReplay$")
+		goTest(t, out, "create", providerTests, []string{scripts}, true, "-run", "^TestClusterCreateModelReplay$")
 	})
 	t.Run("lifecycle", func(t *testing.T) {
-		goTest(t, out, "lifecycle", lifecycle, true, lifecycleArgs(known)...)
+		goTest(t, out, "lifecycle", providerTests, []string{lifecycle}, true, passing(lifecycleTests, known)...)
+	})
+	t.Run("identity", func(t *testing.T) {
+		goTest(t, out, "identity", providerTests, []string{identity}, true, passing(identityTests, known)...)
 	})
 	t.Run("known failures", func(t *testing.T) {
-		stillFailing(t, out, lifecycle, known)
+		stillFailing(t, out, providerTests, []string{lifecycle, identity}, known, says)
 	})
 }
 
-// lifecycleArgs runs every lifecycle case but the known failures.
-func lifecycleArgs(known []string) []string {
-	if len(known) == 0 {
-		return []string{"-run", lifecycleTests}
+// passing gives the go test flags that run these tests without the known
+// failures: a whole test listed is left out, and a listed case is skipped.
+func passing(tests, known []string) []string {
+	var run, skip []string
+	for _, test := range tests {
+		if !slices.Contains(known, test) {
+			run = append(run, test)
+		}
 	}
-	return []string{"-run", lifecycleTests, "-skip", "/^(" + strings.Join(known, "|") + ")$"}
+	for _, name := range known {
+		if top, sub, ok := strings.Cut(name, "/"); ok && slices.Contains(tests, top) {
+			skip = append(skip, sub)
+		}
+	}
+	args := []string{"-run", "^(" + strings.Join(run, "|") + ")$"}
+	if len(skip) > 0 {
+		args = append(args, "-skip", "/^("+strings.Join(skip, "|")+")$")
+	}
+	return args
 }
 
-// stillFailing runs the known failures on their own and fails the test for
-// each one that passes. An empty list has nothing to run.
-func stillFailing(t *testing.T, out, env string, known []string) {
+// stillFailing runs each test with known failures on its own, all of it when
+// the list names it whole and only its listed cases otherwise, and fails the
+// test for each listed name that passes. An empty list has nothing to run.
+func stillFailing(t *testing.T, out, pkg string, env, known []string, says map[string]string) {
 	t.Helper()
 	if len(known) == 0 {
 		t.Skip("known-failures.txt lists no case")
 	}
-	output := goTest(t, out, "known-failures", env, false, "-run", lifecycleTests+"/^("+strings.Join(known, "|")+")$")
-	for _, name := range known {
-		if !strings.Contains(output, "--- FAIL: TestGroupScaleModelReplay/"+name+" ") &&
-			!strings.Contains(output, "--- FAIL: TestClusterDestroyModelReplay/"+name+" ") {
-			t.Errorf("%s in known-failures.txt doesn't fail any more. Drop it from the list.", name)
+	cases := knownCases(known)
+	var output strings.Builder
+	for _, test := range slices.Sorted(maps.Keys(cases)) {
+		pattern := "^" + test + "$"
+		if subs := cases[test]; subs != nil {
+			pattern += "/^(" + strings.Join(subs, "|") + ")$"
 		}
+		output.WriteString(goTest(t, out, "known-failures-"+test, pkg, env, false, "-run", pattern))
+	}
+	for _, e := range stillFailingErrors(output.String(), known, says) {
+		t.Error(e)
 	}
 }
 
-func knownFailures(t *testing.T, path string) []string {
+// stillFailingErrors is what the known failures step reports for go test -v
+// output: each listed case that no longer fails, or fails without its text.
+func stillFailingErrors(output string, known []string, says map[string]string) []string {
+	logged, _ := logLines(output)
+	var errs []string
+	for _, name := range known {
+		switch text := loggedUnder(logged, name); {
+		case !strings.Contains(output, "--- FAIL: "+name+" "):
+			errs = append(errs, name+" in known-failures.txt doesn't fail any more. Drop it from the list.")
+		case !strings.Contains(text, says[name]):
+			errs = append(errs, fmt.Sprintf("%s fails, but not with %q as known-failures.txt says. It logged:\n%s", name, says[name], text))
+		}
+	}
+	return errs
+}
+
+// loggedUnder is everything a test and its subtests logged.
+func loggedUnder(logged map[string][]string, name string) string {
+	var lines []string
+	for _, test := range slices.Sorted(maps.Keys(logged)) {
+		if test == name || strings.HasPrefix(test, name+"/") {
+			lines = append(lines, logged[test]...)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// knownCases groups the known failures by test, with no cases for a test the
+// list names whole.
+func knownCases(known []string) map[string][]string {
+	cases := map[string][]string{}
+	for _, name := range known {
+		test, sub, ok := strings.Cut(name, "/")
+		if !ok || slices.Contains(known, test) {
+			cases[test] = nil
+			continue
+		}
+		cases[test] = append(cases[test], sub)
+	}
+	return cases
+}
+
+// formalSeeds are the seeds CI replays. known-failures.txt has a section for
+// each, and FORMAL_SEED takes no other.
+var formalSeeds = []uint64{55, 7, 13}
+
+var knownName = regexp.MustCompile(`^Test[A-Za-z0-9_]+(/[A-Za-z0-9._-]+)*$`)
+
+// emptyKnownFailures is a list with every section and no name.
+const emptyKnownFailures = "# Replay cases that fail on an open finding.\n[every seed]\n[seed 55]\n[seed 7]\n[seed 13]\n"
+
+// formalSeed is FORMAL_SEED, one of formalSeeds. Unset, it's 55, except under
+// CI, which GitHub Actions sets, where a job that lost its seed would replay
+// 55 again unnoticed.
+func formalSeed() (uint64, error) {
+	s := os.Getenv("FORMAL_SEED")
+	if s == "" {
+		if os.Getenv("CI") != "" {
+			return 0, errors.New("FORMAL_SEED must be set under CI")
+		}
+		return 55, nil
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || !slices.Contains(formalSeeds, n) {
+		return 0, fmt.Errorf("FORMAL_SEED is %q, want one of %v", s, formalSeeds)
+	}
+	return n, nil
+}
+
+// knownFailures reads the names known-failures.txt lists for seed, and the
+// text each one's failure must log.
+func knownFailures(t *testing.T, path string, seed uint64) ([]string, map[string]string) {
 	t.Helper()
 	body, err := os.ReadFile(path) //nolint:gosec // the list beside this test, or one a test writes
 	if err != nil {
 		t.Fatal(err)
 	}
+	names, says, err := parseKnownFailures(string(body), seed)
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	return names, says
+}
+
+// parseKnownFailures returns the names under seed's "[seed N]" header and
+// under "[every seed]". A replay case's name depends on the seed's draw, and
+// an identity test's doesn't. Those headers, one per seed in formalSeeds,
+// each appear exactly once, and every other line is blank, a "#" comment or
+// an entry under a header: a test name, ": ", and the text its failure logs.
+func parseKnownFailures(body string, seed uint64) ([]string, map[string]string, error) {
+	if !slices.Contains(formalSeeds, seed) {
+		return nil, nil, fmt.Errorf("seed %d isn't one of %v", seed, formalSeeds)
+	}
+	seen := map[string]bool{"[every seed]": false}
+	for _, s := range formalSeeds {
+		seen[fmt.Sprintf("[seed %d]", s)] = false
+	}
+	mine := map[string]bool{"[every seed]": true, fmt.Sprintf("[seed %d]", seed): true}
+	section := ""
 	var names []string
-	for _, line := range strings.Split(string(body), "\n") {
-		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
-			names = append(names, line)
+	says := map[string]string{}
+	for i, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		done, header := seen[line]
+		name, text, _ := strings.Cut(line, ": ")
+		switch {
+		case line == "" || strings.HasPrefix(line, "#"):
+		case header && done:
+			return nil, nil, fmt.Errorf("line %d: %s appears twice", i+1, line)
+		case header:
+			seen[line], section = true, line
+		case !knownName.MatchString(name):
+			return nil, nil, fmt.Errorf("line %d: %q is no header, comment or test name", i+1, line)
+		case strings.TrimSpace(text) == "":
+			return nil, nil, fmt.Errorf("line %d: %s gives no text its failure logs", i+1, name)
+		case section == "":
+			return nil, nil, fmt.Errorf("line %d: %s comes before any header", i+1, name)
+		case mine[section]:
+			names = append(names, name)
+			says[name] = strings.TrimSpace(text)
 		}
 	}
-	return names
+	for _, h := range slices.Sorted(maps.Keys(seen)) {
+		if !seen[h] {
+			return nil, nil, fmt.Errorf("no %s section", h)
+		}
+	}
+	return names, says, nil
 }
 
 // TestAnEmptyKnownFailuresListPasses checks the gate once every finding is
 // fixed: with only comments in the list, the known failures step has nothing
-// to run and passes, and the lifecycle step skips nothing.
+// to run and passes, and the replay steps skip nothing.
 func TestAnEmptyKnownFailuresListPasses(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "known-failures.txt")
-	if err := os.WriteFile(path, []byte("# Replay cases that fail on an open finding.\n\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(emptyKnownFailures), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	known := knownFailures(t, path)
+	known, _ := knownFailures(t, path, 55)
 	if len(known) != 0 {
-		t.Fatalf("a list of comments names %q", known)
+		t.Fatalf("a list with every section empty names %q", known)
 	}
-	if args := lifecycleArgs(known); slices.Contains(args, "-skip") {
-		t.Errorf("the lifecycle step skips cases from an empty list: %q", args)
+	if args := slices.Concat(passing(lifecycleTests, known), passing(identityTests, known)); slices.Contains(args, "-skip") {
+		t.Errorf("the replay steps skip cases from an empty list: %q", args)
 	}
 	// With no traces the replays skip and go test passes, which a step that
 	// still ran would take as a known failure that no longer fails.
 	if !t.Run("known failures", func(t *testing.T) {
-		stillFailing(t, t.TempDir(), "FORMAL_LIFECYCLE_JSON=", known)
+		stillFailing(t, t.TempDir(), providerTests, []string{"FORMAL_LIFECYCLE_JSON=", "FORMAL_REPLACEMENT_REPLAY="}, known, nil)
 	}) {
 		t.Error("the known failures step fails on an empty list")
 	}
 }
 
-// goTest runs the provider's tests with one environment setting, keeps the
-// output in out/step.log, and fails the test, naming every failing case, when
-// the outcome isn't the one wanted.
-func goTest(t *testing.T, out, step, env string, pass bool, args ...string) string {
+// goTest runs a package's tests with the environment settings given, keeps
+// the output in out/step.log, and fails the test, naming every failing case,
+// when the outcome isn't the one wanted.
+func goTest(t *testing.T, out, step, pkg string, env []string, pass bool, args ...string) string {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "go", append([]string{"test", "./internal/provider", "-count=1", "-v"}, args...)...)
+	cmd := exec.CommandContext(t.Context(), "go", append([]string{"test", pkg, "-count=1", "-v"}, args...)...)
 	cmd.Dir = ".."
-	cmd.Env = append(os.Environ(), env)
+	cmd.Env = append(os.Environ(), env...)
 	output, err := cmd.CombinedOutput()
 	log := filepath.Join(out, step+".log")
 	if writeErr := os.WriteFile(log, output, 0o600); writeErr != nil {
@@ -887,21 +1040,7 @@ func goTest(t *testing.T, out, step, env string, pass bool, args ...string) stri
 // panic, comes back as its last 40 lines.
 func failures(output string) string {
 	lines := strings.Split(output, "\n")
-	logged := map[string][]string{}
-	var failed []string
-	current := ""
-	for _, line := range lines {
-		fields := strings.Fields(line)
-		switch {
-		case len(fields) > 2 && fields[0] == "---" && fields[1] == "FAIL:":
-			failed = append(failed, fields[2])
-		case len(fields) > 0 && fields[0] == "---":
-		case len(fields) > 2 && fields[0] == "===":
-			current = fields[2]
-		case strings.HasPrefix(line, "    "):
-			logged[current] = append(logged[current], line)
-		}
-	}
+	logged, failed := logLines(output)
 	if len(failed) == 0 {
 		return strings.Join(lines[max(0, len(lines)-40):], "\n")
 	}
@@ -914,4 +1053,220 @@ func failures(output string) string {
 		}
 	}
 	return strings.Join(report, "\n")
+}
+
+// TestKnownFailureWhole and TestKnownFailureCases stand in for provider
+// tests on the known failures list. They run only when
+// TestAWholeKnownFailureIsRunWhole sets FORMAL_KNOWN_FIXTURE.
+func TestKnownFailureWhole(t *testing.T) {
+	knownFailureFixture(t, "breaks")
+}
+
+func TestKnownFailureCases(t *testing.T) {
+	knownFailureFixture(t, "fails")
+}
+
+func knownFailureFixture(t *testing.T, failing string) {
+	t.Helper()
+	if os.Getenv("FORMAL_KNOWN_FIXTURE") == "" {
+		t.Skip("run by TestAWholeKnownFailureIsRunWhole")
+	}
+	t.Run("holds", func(*testing.T) {})
+	t.Run(failing, func(t *testing.T) { t.Error("an open finding") })
+}
+
+// TestAWholeKnownFailureIsRunWhole checks a list that names a whole test
+// beside one case of another: the whole test runs every case, the one that
+// fails included, so it still counts as failing.
+func TestAWholeKnownFailureIsRunWhole(t *testing.T) {
+	known := []string{"TestKnownFailureWhole", "TestKnownFailureCases/fails"}
+	if !t.Run("known failures", func(t *testing.T) {
+		says := map[string]string{"TestKnownFailureWhole": "an open finding", "TestKnownFailureCases/fails": "an open finding"}
+		stillFailing(t, t.TempDir(), "./formal", []string{"FORMAL_KNOWN_FIXTURE=1"}, known, says)
+	}) {
+		t.Error("a whole test on the list is reported as passing")
+	}
+}
+
+// pinnedFaults are three traces with a fault at a resend: an instance group
+// scale refused 409 busy while a late one runs, folded into the step before,
+// an instance group DELETE whose admitted answer is lost, confirmed by a read
+// before any resend, and a cluster scale refused 409 busy while a late one
+// runs, which waits it out. Every seed replays them, found by a fixed draw.
+func pinnedFaults(scale machine) ([]map[string]any, error) {
+	rng := rand.New(rand.NewPCG(1, 1)) //nolint:gosec // a reproducible draw, not a secret
+	faults := []struct {
+		name, family string
+		at           func(before, after state, s step) bool
+	}{
+		{"busy-scale", "group-", func(before, _ state, s step) bool {
+			return s.action == "Dispatch" && text(before, "intent") == "scale" && text(before, "remote", "state") == "scaling"
+		}},
+		{"lost-delete", "group-", func(before, after state, s step) bool {
+			return s.action == "LoseAnswer" && text(before, "intent") == "delete" &&
+				number(after, "remote", "admissions") > number(before, "remote", "admissions")
+		}},
+		{"busy-scale-on-the-wire", "cluster-to-zero", func(before, _ state, s step) bool {
+			return s.action == "Answer" && text(before, "intent") == "scale" && text(before, "remote", "state") == "scaling"
+		}},
+	}
+	out := make([]map[string]any, 0, len(faults))
+	for _, f := range faults {
+		path, err := pinnedPath(scale, rng, f.family, f.at)
+		if err != nil {
+			return nil, fmt.Errorf("pinned %s: %w", f.name, err)
+		}
+		trace := make([]map[string]any, len(path))
+		for i, s := range path {
+			trace[i] = point(s.action, scale.states[s.node])
+		}
+		fam := familyOf("scale", scale.states[path[0].node])
+		out = append(out, map[string]any{"model": "scale", "family": fam, "name": fam + "-pinned-" + f.name, "trace": trace})
+	}
+	return out, nil
+}
+
+// pinnedPath is the shortest run in a family to a step at matches, then on
+// to a terminal state.
+func pinnedPath(m machine, rng *rand.Rand, family string, at func(before, after state, s step) bool) ([]step, error) {
+	for _, start := range m.initial {
+		if !strings.HasPrefix(familyOf("scale", m.states[start]), family) {
+			continue
+		}
+		r := shortest(m, start, rng, func(string) bool { return true })
+		for _, node := range r.order {
+			for _, s := range m.edges[node] {
+				if !at(m.states[node], m.states[s.node], s) {
+					continue
+				}
+				if rest := toTerminal(m, s.node, rng); rest != nil {
+					return append(append(slices.Clone(r.path[node]), s), rest...), nil
+				}
+			}
+		}
+	}
+	return nil, errors.New("no run in the family has the fault")
+}
+
+// toTerminal finishes the run with no further fault.
+func toTerminal(m machine, start string, rng *rand.Rand) []step {
+	r := shortest(m, start, rng, func(action string) bool { return action != "LoseAnswer" && action != "Interrupt" })
+	for _, end := range r.order {
+		if terminal(m.states[end]) {
+			return r.path[end][1:]
+		}
+	}
+	return nil
+}
+
+// TestKnownFailuresAreReadForTheirSeed checks a seed gets the names under its
+// own header and under "[every seed]", and none of another seed's.
+func TestKnownFailuresAreReadForTheirSeed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "known-failures.txt")
+	body := "# A comment.\n[every seed]\nTestIdentity/always: a\n\n[seed 55]\nTestReplay/fifty-five: b\n[seed 7]\n# Another comment.\nTestReplay/seven: c\n[seed 13]\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for seed, want := range map[uint64][]string{
+		55: {"TestIdentity/always", "TestReplay/fifty-five"},
+		7:  {"TestIdentity/always", "TestReplay/seven"},
+		13: {"TestIdentity/always"},
+	} {
+		if got, _ := knownFailures(t, path, seed); !slices.Equal(got, want) {
+			t.Errorf("seed %d reads %q, want %q", seed, got, want)
+		}
+	}
+}
+
+// TestMalformedKnownFailuresAreRefused checks every list the parser must
+// refuse, each a mistake that would otherwise drop or misplace entries.
+func TestMalformedKnownFailuresAreRefused(t *testing.T) {
+	const tail = "[seed 7]\n[seed 13]\n"
+	for _, tc := range []struct{ name, body, says string }{
+		{"a misspelt seed header", "[every seed]\n[seed 55]\n[seed 7x]\nTestA/b: x\n[seed 7]\n[seed 13]\n", "no header"},
+		{"a seed CI doesn't replay", "[every seed]\n[seed 55]\n[seed 1]\n" + tail, "no header"},
+		{"a header twice", "[every seed]\n[seed 55]\n[seed 7]\nTestA/b: x\n" + tail, "twice"},
+		{"a missing seed section", "[every seed]\n[seed 55]\n[seed 7]\n", "no [seed 13] section"},
+		{"a missing every seed section", "[seed 55]\n" + tail, "no [every seed] section"},
+		{"a name before any header", "TestA/b: x\n[every seed]\n[seed 55]\n" + tail, "before any header"},
+		{"a name without the text its failure logs", "[every seed]\nTestA/b\n[seed 55]\n" + tail, "gives no text"},
+		{"a line that is no name", "[every seed]\nnot a test\n[seed 55]\n" + tail, "no header"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := parseKnownFailures(tc.body, 55)
+			if err == nil || !strings.Contains(err.Error(), tc.says) {
+				t.Errorf("error = %v, want one saying %q", err, tc.says)
+			}
+		})
+	}
+	if _, _, err := parseKnownFailures(emptyKnownFailures, 1); err == nil {
+		t.Error("a seed CI doesn't replay was read")
+	}
+}
+
+// TestFormalSeedRule checks FORMAL_SEED is one of formalSeeds, and that CI
+// must set it.
+func TestFormalSeedRule(t *testing.T) {
+	for _, tc := range []struct {
+		name, seed, ci string
+		want           uint64
+		ok             bool
+	}{
+		{"unset outside CI", "", "", 55, true},
+		{"unset under CI", "", "true", 0, false},
+		{"seed 7 under CI", "7", "true", 7, true},
+		{"seed 13", "13", "", 13, true},
+		{"a seed CI doesn't replay", "1", "", 0, false},
+		{"not a number", "seven", "", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FORMAL_SEED", tc.seed)
+			t.Setenv("CI", tc.ci)
+			got, err := formalSeed()
+			if (err == nil) != tc.ok || got != tc.want {
+				t.Errorf("seed %d, error %v: want %d, ok %v", got, err, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+// logLines is what each test in go test -v output logged, by test name, and
+// the tests that failed, in order.
+func logLines(output string) (map[string][]string, []string) {
+	logged := map[string][]string{}
+	var failed []string
+	current := ""
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		switch {
+		case len(fields) > 2 && fields[0] == "---" && fields[1] == "FAIL:":
+			failed = append(failed, fields[2])
+		case len(fields) > 0 && fields[0] == "---":
+		case len(fields) > 2 && fields[0] == "===":
+			current = fields[2]
+		case strings.HasPrefix(line, "    "):
+			logged[current] = append(logged[current], line)
+		}
+	}
+	return logged, failed
+}
+
+// TestAKnownFailureMustFailTheSameWay checks the known failures step flags a
+// listed case that no longer fails, and one that fails without its text, so a
+// new regression inside a known failure doesn't hide behind it.
+func TestAKnownFailureMustFailTheSameWay(t *testing.T) {
+	failing := "=== RUN   TestX\n=== RUN   TestX/a\n    x_test.go:1: an open finding\n--- FAIL: TestX (0.00s)\n    --- FAIL: TestX/a (0.00s)\n"
+	passing := "=== RUN   TestX\n=== RUN   TestX/a\n--- PASS: TestX (0.00s)\n    --- PASS: TestX/a (0.00s)\n"
+	for _, tc := range []struct{ name, output, says, want string }{
+		{"the same failure", failing, "an open finding", ""},
+		{"another failure", failing, "another reason", "fails, but not with"},
+		{"no failure", passing, "an open finding", "doesn't fail any more"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := stillFailingErrors(tc.output, []string{"TestX/a"}, map[string]string{"TestX/a": tc.says})
+			if got := strings.Join(errs, "\n"); (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+				t.Errorf("errors %q, want one saying %q", got, tc.want)
+			}
+		})
+	}
 }

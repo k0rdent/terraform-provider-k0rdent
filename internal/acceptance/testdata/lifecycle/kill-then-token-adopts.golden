@@ -133,7 +133,6 @@ state:
     vpc = "vpc-lc-kill-token"
     private cluster_create = {"uid":"<uid-2>","tokenSent":true,"tagDigest":"<digest-1>"}
     private ssh_access_recorded = true
-    private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
     identity {"id":"lc-kill-token","project":"demo","region":"us-texas-1"}
 

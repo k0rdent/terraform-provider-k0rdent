@@ -134,7 +134,7 @@ func TestAccCluster_AfterACancelledScale(t *testing.T) {
 	if ok {
 		t.Fatalf("the scale of a failed cluster passed:\n%s", out)
 	}
-	mustSay(t, "the apply", out, "409", "the cluster is failed")
+	mustSay(t, "the apply", out, "409", "is not ACTIVE")
 
 	c.write(cancelledCluster(name, clusterTypeV2ID, stuck, 1))
 	out, _ = c.run("plan")

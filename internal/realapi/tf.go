@@ -337,13 +337,19 @@ func client(endpoint string, cred k0rdent.Credential) (*k0rdent.ClientWithRespon
 		k0rdent.WithUserAgent(provider.ProviderTypeName+"-real-api-check"))
 }
 
+// Cluster type versions are the largest responses because that catalog is unpaginated, while other large lists hold at most 100 rows.
+const maxResponseBytes = 16 << 20
+
 func get(ctx context.Context, call func(context.Context) (*http.Response, error)) ([]byte, error) {
 	for try := 1; ; try++ {
 		resp, err := call(ctx)
 		var body []byte
 		if err == nil {
-			body, err = io.ReadAll(resp.Body)
+			body, err = io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 			_ = resp.Body.Close()
+			if err == nil && len(body) > maxResponseBytes {
+				err = fail("API response body exceeds %d bytes", maxResponseBytes)
+			}
 			if err == nil {
 				err = k0rdent.CheckResponse(resp, body)
 			}

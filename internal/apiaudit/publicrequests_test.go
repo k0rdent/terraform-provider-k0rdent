@@ -111,6 +111,26 @@ func TestAuditProviderRequestsNamesEachNonPublicRequest(t *testing.T) {
 	if harnessOnly.Harness != 2 || harnessOnly.Err() == nil {
 		t.Errorf("a log of only harness requests gave %+v and %v, want two left out and an error", harnessOnly, harnessOnly.Err())
 	}
+
+	for _, test := range []struct {
+		name         string
+		line         string
+		wantRequests int
+	}{
+		{"request without a sequence", `2026/10/10 12:00:10 GET /v1/regions/us-texas-1/compute/cluster-types ` + provider, 1},
+		{"request with a sequence", `2026/10/10 12:00:11 GET /v1/regions/us-texas-1/compute/cluster-types ` + provider + ` seq=17`, 1},
+		{"response status", `2026/10/10 12:00:12 seq=17 status=409`, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := AuditProviderRequests(test.line)
+			if got.Requests != test.wantRequests || len(got.Refused) != 0 {
+				t.Errorf("read %d requests and refused %v, want %d requests and no refusals", got.Requests, got.Refused, test.wantRequests)
+			}
+			if test.wantRequests == 1 && !slices.Equal(got.Public, []string{"listClusterTypes"}) {
+				t.Errorf("public operations %v, want listClusterTypes", got.Public)
+			}
+		})
+	}
 }
 
 // Two routes equally literal that both match a path have to resolve the same

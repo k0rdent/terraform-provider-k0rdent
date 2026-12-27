@@ -401,6 +401,7 @@ func (r *vpcPeeringResource) reader(target clusterTarget, vpc, id string) stateR
 var vpcPeeringStates = stateKind[k0rdent.VPCPeering]{
 	name:     vpcPeeringKind,
 	resource: vpcPeeringResourceSuffix,
+	uid:      func(p k0rdent.VPCPeering) string { return uidOf(p.Uid) },
 	subject:  "this side of the peering",
 	deleting: string(k0rdent.VPCPeeringStateDeleting),
 	busy:     []string{string(k0rdent.VPCPeeringStateCreating)},

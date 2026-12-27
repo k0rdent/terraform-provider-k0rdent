@@ -15,3 +15,19 @@ rules:
     config:
       policies:
         "*": hash-pin
+  # install-cli puts the CLI it checked first on PATH, which is what
+  # GITHUB_PATH is for. The directory is the checkout's
+  # .tools/cli/NAME-VERSION, and NAME and VERSION have to match a line of
+  # ci/pinned-downloads.txt before anything is written. No workflow that
+  # uses it runs on pull_request_target or workflow_run.
+  github-env:
+    ignore:
+      - action.yml
+  # The self-repository form, uses: $/..., is the better one, and the
+  # workflows move to it once actionlint reads it. actionlint 1.7.12, which
+  # make actionlint runs, refuses it. The local action is ./.github/actions/
+  # install-cli, which runs from the checkout every job makes first.
+  self-repository:
+    ignore:
+      - ci.yml
+      - nightly.yml

@@ -20,12 +20,7 @@ var releaseSigningSecretNames = []string{
 	"TERRAFORM_PROVIDER_GPG_PASSPHRASE",
 }
 
-var (
-	workflowTagTrigger     = regexp.MustCompile(`(?m)^[[:space:]]*tags:[[:space:]]*$`)
-	secretDotReference     = regexp.MustCompile(`(?i)\bsecrets\s*\.\s*([A-Z_][A-Z0-9_-]*)\b`)
-	secretBracketReference = regexp.MustCompile(`(?is)\bsecrets\s*\[\s*(.*?)\s*\]`)
-	secretContextReference = regexp.MustCompile(`(?i)\bsecrets\b`)
-)
+var workflowTagTrigger = regexp.MustCompile(`(?m)^[[:space:]]*tags:[[:space:]]*$`)
 
 type workflowSecretReference struct {
 	Name    string
@@ -139,7 +134,7 @@ func validatedReleaseSigningJob(dispatcher, dispatch, signingJob string) (string
 	if !strings.Contains(job, "needs: validate-release-tag") {
 		return "", fmt.Errorf("%s must wait for tag validation", signingJob)
 	}
-	if !strings.Contains(job, "environment: release-signing") {
+	if !workflowJobUsesReleaseSigningEnvironment(dispatch, signingJob) {
 		return "", fmt.Errorf("%s is not gated by the release-signing environment", signingJob)
 	}
 
@@ -217,10 +212,10 @@ func validateSigningCheck(workflows map[string]string) (string, error) {
 	if !strings.Contains(job, "needs: require-main") {
 		return "", fmt.Errorf("%s must wait for the main check", signingCheckJob)
 	}
-	if !strings.Contains(job, "environment: release-signing") {
+	if !workflowJobUsesReleaseSigningEnvironment(check, signingCheckJob) {
 		return "", fmt.Errorf("%s is not gated by the release-signing environment", signingCheckJob)
 	}
-	if !strings.Contains(job, "go run ./internal/tools/release signing-key secret docs/signing-key.asc") {
+	if !strings.Contains(job, "go run ./internal/tools/release/signingkey secret docs/signing-key.asc") {
 		return "", fmt.Errorf("%s doesn't check the key against docs/signing-key.asc", signingCheckJob)
 	}
 	return job, nil
@@ -246,7 +241,7 @@ func workflowTriggers(workflow string) ([]string, error) {
 			if on != nil {
 				return nil, fmt.Errorf("workflow has on: twice")
 			}
-			on = top.Content[i+1]
+			on = resolveYAMLAlias(top.Content[i+1])
 		}
 	}
 	if on == nil {
@@ -258,7 +253,7 @@ func workflowTriggers(workflow string) ([]string, error) {
 		triggers = append(triggers, on.Value)
 	case yaml.SequenceNode:
 		for _, event := range on.Content {
-			triggers = append(triggers, event.Value)
+			triggers = append(triggers, resolveYAMLAlias(event).Value)
 		}
 	case yaml.MappingNode:
 		for i := 0; i < len(on.Content); i += 2 {
@@ -270,27 +265,215 @@ func workflowTriggers(workflow string) ([]string, error) {
 	return triggers, nil
 }
 
+func resolveYAMLAlias(node *yaml.Node) *yaml.Node {
+	seen := map[*yaml.Node]bool{}
+	for node != nil && node.Kind == yaml.AliasNode && !seen[node] {
+		seen[node] = true
+		node = node.Alias
+	}
+	return node
+}
+
+func workflowMappingValue(node *yaml.Node, key string) *yaml.Node {
+	node = resolveYAMLAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if resolveYAMLAlias(node.Content[i]).Value == key {
+			return resolveYAMLAlias(node.Content[i+1])
+		}
+	}
+	return nil
+}
+
+func workflowJobUsesReleaseSigningEnvironment(workflow, name string) bool {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(workflow), &doc); err != nil || len(doc.Content) == 0 {
+		return false
+	}
+
+	jobs := workflowMappingValue(doc.Content[0], "jobs")
+	job := workflowMappingValue(jobs, name)
+	environment := workflowMappingValue(job, "environment")
+	if environment != nil && environment.Kind == yaml.MappingNode {
+		environment = workflowMappingValue(environment, "name")
+	}
+	return environment != nil && environment.Kind == yaml.ScalarNode && environment.Tag == "!!str" && environment.Value == "release-signing"
+}
+
 func workflowSecretReferences(workflow string) []workflowSecretReference {
 	var refs []workflowSecretReference
 	for _, expression := range githubActionsExpressions(workflow) {
-		for _, match := range secretDotReference.FindAllStringSubmatch(expression, -1) {
-			refs = append(refs, workflowSecretReference{Name: match[1]})
-		}
-		expression = secretDotReference.ReplaceAllString(expression, "")
-		for _, match := range secretBracketReference.FindAllStringSubmatch(expression, -1) {
-			key := strings.TrimSpace(match[1])
-			if len(key) >= 2 && (key[0] == '\'' || key[0] == '"') && key[len(key)-1] == key[0] {
-				refs = append(refs, workflowSecretReference{Name: key[1 : len(key)-1]})
-				continue
-			}
-			refs = append(refs, workflowSecretReference{Dynamic: true})
-		}
-		expression = secretBracketReference.ReplaceAllString(expression, "")
-		if secretContextReference.MatchString(expression) {
-			refs = append(refs, workflowSecretReference{Dynamic: true})
-		}
+		refs = append(refs, expressionSecretReferences(expression)...)
 	}
 	return refs
+}
+
+func expressionSecretReferences(expression string) (refs []workflowSecretReference) {
+	const context = "secrets"
+	for i := 0; i < len(expression); {
+		if expression[i] == '\'' || expression[i] == '"' {
+			i = expressionStringEnd(expression, i)
+			continue
+		}
+		if !hasSecretContext(expression, i) {
+			i++
+			continue
+		}
+		end := i + len(context)
+		if isSecretProperty(expression, i) {
+			i = end
+			continue
+		}
+		ref, next := secretReferenceAfter(expression, end)
+		refs = append(refs, ref)
+		i = next
+	}
+	return refs
+}
+
+func isSecretProperty(expression string, start int) bool {
+	previous := previousExpressionToken(expression, start-1)
+	return previous >= 0 && expression[previous] == '.'
+}
+
+func secretReferenceAfter(expression string, start int) (workflowSecretReference, int) {
+	next := nextExpressionToken(expression, start)
+	if next < len(expression) && expression[next] == '.' {
+		if name, end, ok := secretPropertyName(expression, next+1); ok {
+			return workflowSecretReference{Name: name}, end
+		}
+	}
+	if next < len(expression) && expression[next] == '[' {
+		return secretBracketReference(expression, next)
+	}
+	return workflowSecretReference{Dynamic: true}, start
+}
+
+func secretPropertyName(expression string, start int) (string, int, bool) {
+	start = nextExpressionToken(expression, start)
+	if start >= len(expression) || !isSecretNameStart(expression[start]) {
+		return "", start, false
+	}
+	end := start + 1
+	for end < len(expression) && isSecretNameChar(expression[end]) {
+		end++
+	}
+	return expression[start:end], end, true
+}
+
+func secretBracketReference(expression string, start int) (workflowSecretReference, int) {
+	end := expressionBracketEnd(expression, start)
+	if end < 0 {
+		return workflowSecretReference{Dynamic: true}, start
+	}
+	key := strings.TrimSpace(expression[start+1 : end])
+	if isStaticSecretKey(key) {
+		return workflowSecretReference{Name: key[1 : len(key)-1]}, end + 1
+	}
+	return workflowSecretReference{Dynamic: true}, end + 1
+}
+
+func isStaticSecretKey(key string) bool {
+	if len(key) < 2 {
+		return false
+	}
+	quote := key[0]
+	if quote != '\'' && quote != '"' {
+		return false
+	}
+	for i := 1; i < len(key); i++ {
+		if key[i] != quote {
+			continue
+		}
+		if quote == '\'' && i+1 < len(key) && key[i+1] == '\'' {
+			i++
+			continue
+		}
+		return i == len(key)-1
+	}
+	return false
+}
+
+func hasSecretContext(expression string, start int) bool {
+	const context = "secrets"
+	end := start + len(context)
+	if end > len(expression) || !strings.EqualFold(expression[start:end], context) {
+		return false
+	}
+	if start > 0 && isExpressionIdentifierChar(expression[start-1]) {
+		return false
+	}
+	return end == len(expression) || !isExpressionIdentifierChar(expression[end])
+}
+
+func isExpressionIdentifierChar(c byte) bool {
+	return isSecretNameChar(c)
+}
+
+func isSecretNameStart(c byte) bool {
+	return c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
+func isSecretNameChar(c byte) bool {
+	return isSecretNameStart(c) || c >= '0' && c <= '9' || c == '-'
+}
+
+func nextExpressionToken(expression string, start int) int {
+	for start < len(expression) && isExpressionSpace(expression[start]) {
+		start++
+	}
+	return start
+}
+
+func previousExpressionToken(expression string, start int) int {
+	for start >= 0 && isExpressionSpace(expression[start]) {
+		start--
+	}
+	return start
+}
+
+func isExpressionSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// expressionStringEnd returns the byte after a quoted string. Two single
+// quotes inside a single-quoted string are an escaped quote.
+func expressionStringEnd(expression string, start int) int {
+	quote := expression[start]
+	for i := start + 1; i < len(expression); i++ {
+		if expression[i] != quote {
+			continue
+		}
+		if quote == '\'' && i+1 < len(expression) && expression[i+1] == '\'' {
+			i++
+			continue
+		}
+		return i + 1
+	}
+	return len(expression)
+}
+
+func expressionBracketEnd(expression string, start int) int {
+	depth := 0
+	for i := start; i < len(expression); {
+		if expression[i] == '\'' || expression[i] == '"' {
+			i = expressionStringEnd(expression, i)
+			continue
+		}
+		switch expression[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+		i++
+	}
+	return -1
 }
 
 func githubActionsExpressions(workflow string) []string {
@@ -301,13 +484,27 @@ func githubActionsExpressions(workflow string) []string {
 			return expressions
 		}
 		remainder = remainder[start+3:]
-		end := strings.Index(remainder, "}}")
+		end := githubActionsExpressionEnd(remainder)
 		if end == -1 {
 			return expressions
 		}
 		expressions = append(expressions, remainder[:end])
 		remainder = remainder[end+2:]
 	}
+}
+
+func githubActionsExpressionEnd(expression string) int {
+	for i := 0; i < len(expression); {
+		if expression[i] == '\'' {
+			i = expressionStringEnd(expression, i)
+			continue
+		}
+		if i+1 < len(expression) && expression[i:i+2] == "}}" {
+			return i
+		}
+		i++
+	}
+	return -1
 }
 
 func containsStaticSecretReference(refs []workflowSecretReference, name string) bool {
@@ -360,6 +557,68 @@ func TestProtectedReleaseSigningAcceptsCurrentWorkflows(t *testing.T) {
 	}
 }
 
+func TestProtectedReleaseSigningAcceptsEnvironmentForms(t *testing.T) {
+	tests := []struct {
+		name        string
+		environment string
+		alias       bool
+		keyAlias    bool
+	}{
+		{
+			name:        "flow mapping",
+			environment: "environment: {name: release-signing}",
+		},
+		{
+			name:        "block mapping with name and URL",
+			environment: "environment:\n      name: release-signing\n      url: https://example.com/release",
+		},
+		{
+			name:        "alias",
+			environment: "environment: *release-signing-name",
+			alias:       true,
+		},
+		{
+			name:        "alias key",
+			environment: "*release-signing-environment: release-signing",
+			keyAlias:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		for _, workflow := range []string{"release-dispatch.yml", "release-signing-check.yml"} {
+			t.Run(tt.name+"/"+workflow, func(t *testing.T) {
+				workflows := releaseSigningTestWorkflows(t)
+				if tt.alias {
+					workflows[workflow] = strings.Replace(
+						workflows[workflow],
+						"    runs-on: ubuntu-latest",
+						"    environment: &release-signing-name release-signing\n    runs-on: ubuntu-latest",
+						1,
+					)
+				}
+				if tt.keyAlias {
+					workflows[workflow] = strings.Replace(
+						workflows[workflow],
+						"    runs-on: ubuntu-latest",
+						"    &release-signing-environment environment: release-build\n    runs-on: ubuntu-latest",
+						1,
+					)
+				}
+				workflows[workflow] = strings.Replace(
+					workflows[workflow],
+					"    environment: release-signing",
+					"    "+tt.environment,
+					1,
+				)
+
+				if err := validateProtectedReleaseSigning(workflows); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
+
 func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -382,6 +641,108 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 					"environment: release-build",
 					1,
 				)
+			},
+			want: "is not gated by the release-signing environment",
+		},
+		{
+			name: "signing job environment alias key resolves to another field",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"],
+					`    name: "health: Validate release tag"`,
+					`    &environment name: "health: Validate release tag"`,
+					1,
+				)
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"],
+					"    environment: release-signing",
+					"    *environment: release-signing",
+					1,
+				)
+			},
+			want: "is not gated by the release-signing environment",
+		},
+		{
+			name: "signing job protected environment only on another job",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"], "    environment: release-signing\n", "", 1)
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"],
+					"    runs-on: ubuntu-latest",
+					"    environment: release-signing\n    runs-on: ubuntu-latest",
+					1,
+				)
+			},
+			want: "is not gated by the release-signing environment",
+		},
+		{
+			name: "signing job environment alias resolves to another environment",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"],
+					"    runs-on: ubuntu-latest",
+					"    environment: &release-signing-name release-build\n    runs-on: ubuntu-latest",
+					1,
+				)
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"],
+					"    environment: release-signing",
+					"    environment: *release-signing-name",
+					1,
+				)
+			},
+			want: "is not gated by the release-signing environment",
+		},
+		{
+			name: "signing job protected environment only in a comment",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"], "    environment: release-signing", "    # environment: release-signing", 1)
+			},
+			want: "is not gated by the release-signing environment",
+		},
+		{
+			name: "signing job protected environment only in step with",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"], "    environment: release-signing\n", "", 1)
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"],
+					"          ref: ${{ needs.validate-release-tag.outputs.tag_commit }}",
+					"          environment: release-signing\n          ref: ${{ needs.validate-release-tag.outputs.tag_commit }}",
+					1,
+				)
+			},
+			want: "is not gated by the release-signing environment",
+		},
+		{
+			name: "signing job protected environment only in step run",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"], "    environment: release-signing\n", "", 1)
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"],
+					"      - name: Require release secrets\n",
+					"      - run: echo 'environment: release-signing'\n      - name: Require release secrets\n",
+					1,
+				)
+			},
+			want: "is not gated by the release-signing environment",
+		},
+		{
+			name: "signing job environment tagged as something other than a string",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"], "environment: release-signing", "environment: !!null release-signing", 1)
+			},
+			want: "is not gated by the release-signing environment",
+		},
+		{
+			name: "signing job environment expression",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(
+					workflows["release-dispatch.yml"], "environment: release-signing", "environment: ${{ vars.RELEASE_ENVIRONMENT }}", 1)
 			},
 			want: "is not gated by the release-signing environment",
 		},
@@ -426,6 +787,50 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 			mutate: func(workflows map[string]string) {
 				workflows["release-signing-check.yml"] = strings.Replace(
 					workflows["release-signing-check.yml"], "environment: release-signing", "environment: release-build", 1)
+			},
+			want: "check-signing-key is not gated by the release-signing environment",
+		},
+		{
+			name: "signing check protected environment only in a comment",
+			mutate: func(workflows map[string]string) {
+				workflows["release-signing-check.yml"] = strings.Replace(
+					workflows["release-signing-check.yml"], "    environment: release-signing", "    # environment: release-signing", 1)
+			},
+			want: "check-signing-key is not gated by the release-signing environment",
+		},
+		{
+			name: "signing check protected environment only in step with",
+			mutate: func(workflows map[string]string) {
+				workflows["release-signing-check.yml"] = strings.Replace(
+					workflows["release-signing-check.yml"], "    environment: release-signing\n", "", 1)
+				workflows["release-signing-check.yml"] = strings.Replace(
+					workflows["release-signing-check.yml"],
+					"          persist-credentials: false",
+					"          environment: release-signing\n          persist-credentials: false",
+					1,
+				)
+			},
+			want: "check-signing-key is not gated by the release-signing environment",
+		},
+		{
+			name: "signing check protected environment only in step run",
+			mutate: func(workflows map[string]string) {
+				workflows["release-signing-check.yml"] = strings.Replace(
+					workflows["release-signing-check.yml"], "    environment: release-signing\n", "", 1)
+				workflows["release-signing-check.yml"] = strings.Replace(
+					workflows["release-signing-check.yml"],
+					"      - name: Sign and verify with the release key\n",
+					"      - run: \"echo environment: release-signing\"\n      - name: Sign and verify with the release key\n",
+					1,
+				)
+			},
+			want: "check-signing-key is not gated by the release-signing environment",
+		},
+		{
+			name: "signing check environment expression",
+			mutate: func(workflows map[string]string) {
+				workflows["release-signing-check.yml"] = strings.Replace(
+					workflows["release-signing-check.yml"], "environment: release-signing", "environment: ${{ vars.RELEASE_ENVIRONMENT }}", 1)
 			},
 			want: "check-signing-key is not gated by the release-signing environment",
 		},
@@ -489,7 +894,7 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 			name: "signing check against no committed key",
 			mutate: func(workflows map[string]string) {
 				workflows["release-signing-check.yml"] = strings.Replace(
-					workflows["release-signing-check.yml"], "signing-key secret docs/signing-key.asc", "signing-key secret /dev/null", 1)
+					workflows["release-signing-check.yml"], "signingkey secret docs/signing-key.asc", "signingkey secret /dev/null", 1)
 			},
 			want: "doesn't check the key against docs/signing-key.asc",
 		},
@@ -537,6 +942,50 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 			err := validateProtectedReleaseSigning(workflows)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("validateProtectedReleaseSigning() error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestWorkflowSecretReferences(t *testing.T) {
+	tests := []struct {
+		name       string
+		expression string
+		want       []workflowSecretReference
+	}{
+		{
+			name:       "closing delimiter in a string",
+			expression: "${{ format('}}{0}', secrets.X) }}",
+			want:       []workflowSecretReference{{Name: "X"}},
+		},
+		{
+			name:       "escaped quote before a closing delimiter in a string",
+			expression: "${{ format('it''s }}', secrets.X) }}",
+			want:       []workflowSecretReference{{Name: "X"}},
+		},
+		{
+			name:       "literal and bracket property",
+			expression: "${{ 'secrets' }} ${{ needs['secrets'].result }}",
+		},
+		{
+			name:       "dot property",
+			expression: "${{ needs.secrets.result }}",
+		},
+		{
+			name:       "nested index in a bracket key",
+			expression: `${{ secrets['REVIEW_A'&&fromJSON('["REVIEW_B"]')[0]||'REVIEW_C'] }}`,
+			want:       []workflowSecretReference{{Dynamic: true}},
+		},
+		{
+			name:       "format() concatenation in a bracket key",
+			expression: "${{ secrets['' || format('{0}{1}', 'REVIEW_', 'B') || 'REVIEW_C'] }}",
+			want:       []workflowSecretReference{{Dynamic: true}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := workflowSecretReferences(tt.expression); !slices.Equal(got, tt.want) {
+				t.Fatalf("workflowSecretReferences() = %#v, want %#v", got, tt.want)
 			}
 		})
 	}

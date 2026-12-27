@@ -148,8 +148,8 @@ func TestEveryStateAfterARefusedDelete(t *testing.T) {
 	}
 }
 
-// A refused scale is retried only when it is the reason-less 409 an active
-// cluster answers while its quota accounting catches up.
+// A refused scale is retried for a reason-less 409 while the cluster is
+// active, creating or updating, and is final in every other state.
 func TestEveryStateAfterARefusedScale(t *testing.T) {
 	const bare = `{"error":{"code":409,"message":"settling"}}`
 	for _, tc := range []struct {
@@ -159,8 +159,8 @@ func TestEveryStateAfterARefusedScale(t *testing.T) {
 		{"active", bare, true},
 		{"active", `{"error":{"code":409,"message":"over quota","reason":"QUOTA_EXCEEDED"}}`, false},
 		{"active", `{"error":{"code":409,"message":"no","details":[{"reason":"POOL_BUSY"}]}}`, false},
-		{"creating", bare, false},
-		{"updating", bare, false},
+		{"creating", bare, true},
+		{"updating", bare, true},
 		{"failed", bare, false},
 		{"deleting", bare, false},
 		{"deleted", bare, false},

@@ -96,6 +96,37 @@ func TestATransportErrorIsEscaped(t *testing.T) {
 	assertNoControlRunes(t, diags)
 }
 
+func TestPoolAndFingerprintReadErrorsAreEscaped(t *testing.T) {
+	client, err := k0rdent.NewClientWithResponses("http://test.invalid", k0rdent.WithHTTPClient(doerFunc(
+		func(*http.Request) (*http.Response, error) { return nil, errors.New(hostile) })))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("instance group pools", func(t *testing.T) {
+		pools := func(ids ...string) types.Map {
+			entries := map[string]instanceGroupPoolModel{}
+			for _, id := range ids {
+				entries[id] = instanceGroupPoolModel{Size: types.Int64Value(1)}
+			}
+			value, diags := types.MapValueFrom(context.Background(), instanceGroupPoolObjectType(), entries)
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+			return value
+		}
+		r := &instanceGroupResource{meta: &Meta{Client: client}}
+		_, diags := r.scaleUp(context.Background(), clusterTarget{region: "test", project: "test"}, "g1",
+			instanceGroupModel{NodePool: pools("workers", "added")}, instanceGroupModel{NodePool: pools("workers")})
+		assertNoControlRunes(t, diags)
+	})
+
+	t.Run("SSH fingerprints", func(t *testing.T) {
+		diags := holdPlatformFingerprints(context.Background(), &Meta{Client: client}, memPrivate{}, opsWithRefs(t, credA), true)
+		assertNoControlRunes(t, diags)
+	})
+}
+
 // A cluster's `stateMessage` reaches the console through a wait's error.
 func TestAClusterStateMessageIsEscaped(t *testing.T) {
 	t.Parallel()

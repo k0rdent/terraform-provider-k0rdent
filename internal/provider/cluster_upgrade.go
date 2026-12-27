@@ -438,7 +438,7 @@ func (r *clusterResource) upgrade(ctx context.Context, h heldCluster, plan clust
 }
 
 func (r *clusterResource) recordPass(ctx context.Context, h heldCluster, plan clusterModel, st *tfsdk.State, diags *diag.Diagnostics) (string, map[string]int, bool) {
-	reached, found, d := r.projectAnswer(ctx, h.target, h.get(ctx), recordedOver(ctx, plan, st), "upgrade readback", opReadCluster)
+	reached, found, d := r.projectAnswer(ctx, h.target, h.get(ctx), recordedOver(ctx, plan, st), "upgrade readback", opReadCluster, false)
 	diags.Append(d...)
 	if diags.HasError() {
 		return "", nil, false
@@ -549,7 +549,7 @@ func (r *clusterResource) takeStep(ctx context.Context, h heldCluster, plan clus
 func (r *clusterResource) recordReached(ctx context.Context, h heldCluster, plan clusterModel, st *tfsdk.State) bool {
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
-	reached, found, d := r.projectAnswer(readCtx, h.target, h.get(readCtx), recordedOver(ctx, plan, st), "upgrade readback", opReadCluster)
+	reached, found, d := r.projectAnswer(readCtx, h.target, h.get(readCtx), recordedOver(ctx, plan, st), "upgrade readback", opReadCluster, false)
 	if !found || d.HasError() || st.Set(ctx, &reached).HasError() {
 		return false
 	}

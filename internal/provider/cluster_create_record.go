@@ -73,6 +73,10 @@ func (r createRecord) recoversUnattended(onCreateTimeout types.String) bool {
 	return onCreateTimeout.ValueString() == createTimeoutKeeps || r.TokenSent
 }
 
+func (r createRecord) matchesToken(token string) bool {
+	return r.TagDigest != "" && r.TagDigest == tokenDigest(token)
+}
+
 func tokenDigest(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])

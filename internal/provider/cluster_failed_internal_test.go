@@ -197,6 +197,39 @@ func TestATokenCreatedClusterGetsNoManualAdviceAtEachStep(t *testing.T) {
 	}
 }
 
+// A random create token is never sent again, so a replacement without it
+// can't be adopted by the next apply. The refresh advises an import instead.
+func TestARandomTokenCreatedClusterReplacedWithoutTokenAdvisesImport(t *testing.T) {
+	t.Parallel()
+	platform := hardwarePlatform(t, "cluster")
+	platform.createState = "active"
+	run := hardwareRun(t, "cluster", platform, nil, map[string]string{"create": "5s", "update": "5s"})
+	null := tftypes.NewValue(run.obj, nil)
+	created := run.apply(context.Background(), null, run.plan(null, nil))
+	if errs := diagnosticErrors(created.diags); len(errs) != 0 {
+		t.Fatalf("create: %v", errs)
+	}
+	if record := protocolCreateRecord(t, created.private); record.TokenSent || record.TagDigest == "" {
+		t.Fatalf("random-token create record = %+v, want no durable token mark and its digest", record)
+	}
+
+	platform.body["uid"] = identityOther
+	platform.body["tags"] = map[string]any{}
+	read, err := run.ps.ReadResource(context.Background(), &tfprotov6.ReadResourceRequest{
+		TypeName: run.typeName, CurrentState: run.dynamic(created.state), Private: created.private,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refresh string
+	for _, d := range read.Diagnostics {
+		refresh += d.Summary + ": " + d.Detail + "\n"
+	}
+	if !strings.Contains(refresh, "another cluster now") || !strings.Contains(refresh, "import it") {
+		t.Errorf("the refresh that found an untagged replacement says:\n%s", refresh)
+	}
+}
+
 // A destroy has no configuration, so its busy-wait timeout reads the token
 // mark to leave out the untaint advice.
 func TestATokenCreatedClusterDestroyTimeoutAdvisesNoUntaint(t *testing.T) {

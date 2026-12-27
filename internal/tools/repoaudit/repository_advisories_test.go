@@ -1,6 +1,10 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -26,7 +30,7 @@ func TestRepositoryAdvisoriesRejectVulnerableGeneratorPin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := matchRepositoryAdvisories([][]repositoryAdvisory{page}, []goDependency{{Path: generator, Version: tc.pin}})
+			got, err := matchRepositoryAdvisories([][]repositoryAdvisory{page}, []goDependency{{Path: generator, Version: tc.pin}}, noReviewedAdvisory)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -34,6 +38,149 @@ func TestRepositoryAdvisoriesRejectVulnerableGeneratorPin(t *testing.T) {
 				t.Fatalf("pin %s: findings %v, want %s present: %t", tc.pin, got, advisoryID, tc.want)
 			}
 		})
+	}
+}
+
+func TestRepositoryAdvisoriesReadInclusiveThroughRanges(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		version, sequence string
+		want              bool
+	}{
+		{version: "v0.135.9", sequence: " >= 0.136.0 through v0.144.0"},
+		{version: "v0.136.0", sequence: " >= 0.136.0 through v0.144.0", want: true},
+		{version: "v0.144.0", sequence: " >= 0.136.0 through v0.144.0", want: true},
+		{version: "v0.152.0", sequence: " >= 0.136.0 through v0.144.0"},
+		{version: "v1.2.0", sequence: "1.0.0 through 1.2.0", want: true},
+		{version: "v1.2.1", sequence: "1.0.0 through 1.2.0"},
+	} {
+		got, err := inAdvisoryRange(tc.version, tc.sequence)
+		if err != nil {
+			t.Fatalf("%s in %q: %v", tc.version, tc.sequence, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s in %q = %t, want %t", tc.version, tc.sequence, got, tc.want)
+		}
+	}
+	for _, sequence := range []string{"0.1.0 to 0.2.0", "through 0.2.0", "0.1.0 through"} {
+		if _, err := inAdvisoryRange("v0.1.5", sequence); err == nil {
+			t.Errorf("unknown range form %q was accepted", sequence)
+		}
+	}
+}
+
+func noReviewedAdvisory(string, string) (string, error) { return "", nil }
+
+func TestRepositoryAdvisoriesClearOnlyWhenTheReviewedAdvisoryAgrees(t *testing.T) {
+	t.Parallel()
+	const module = "github.com/getkin/kin-openapi"
+	for _, tc := range []struct {
+		name, patched, reviewed, pin string
+		reviewErr                    error
+		want                         bool
+	}{
+		{name: "before the patch", patched: "v0.141.0", reviewed: "0.141.0", pin: "v0.140.0", want: true},
+		{name: "both agree at the patch", patched: "v0.141.0", reviewed: "0.141.0", pin: "v0.141.0"},
+		{name: "both agree after the patch", patched: "0.141.0", reviewed: "0.141.0", pin: "v0.152.0"},
+		{name: "reviewed fix is later", patched: "0.141.0", reviewed: "0.160.0", pin: "v0.152.0", want: true},
+		{name: "no reviewed advisory", patched: "0.141.0", pin: "v0.152.0", want: true},
+		{name: "no patch", reviewed: "0.141.0", pin: "v0.152.0", want: true},
+		{name: "several patches", patched: "0.141.0, 0.139.4", reviewed: "0.141.0", pin: "v0.152.0", want: true},
+		{name: "unreadable patch", patched: "next", reviewed: "0.141.0", pin: "v0.152.0", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			payload := `[{"ghsa_id":"GHSA-test-fixture","state":"published","vulnerabilities":[{"package":{"ecosystem":"go","name":"` + module + `"},"vulnerable_version_range":">= v0.10.0","patched_versions":"` + tc.patched + `"}]}]`
+			page, err := decodeAdvisoryPage(strings.NewReader(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reviewed := func(id, path string) (string, error) {
+				if id != "GHSA-test-fixture" || path != module {
+					t.Errorf("reviewed advisory asked for %s %s", id, path)
+				}
+				return tc.reviewed, nil
+			}
+			got, err := matchRepositoryAdvisories([][]repositoryAdvisory{page}, []goDependency{{Path: module, Version: tc.pin}}, reviewed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if affected := len(got) > 0; affected != tc.want {
+				t.Fatalf("pin %s, patched %q, reviewed %q: findings %v, want affected %t", tc.pin, tc.patched, tc.reviewed, got, tc.want)
+			}
+		})
+	}
+	failing := func(string, string) (string, error) {
+		return "", errors.New("GitHub answered HTTP 502 for the reviewed advisory")
+	}
+	payload := `[{"ghsa_id":"GHSA-test-fixture","state":"published","vulnerabilities":[{"package":{"ecosystem":"go","name":"` + module + `"},"vulnerable_version_range":">= v0.10.0","patched_versions":"0.141.0"}]}]`
+	page, err := decodeAdvisoryPage(strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := matchRepositoryAdvisories([][]repositoryAdvisory{page}, []goDependency{{Path: module, Version: "v0.152.0"}}, failing); err == nil {
+		t.Error("a failed reviewed advisory read cleared the finding instead of failing the check")
+	}
+}
+
+func TestRepositoryAdvisoriesReadTheReviewedFixForTheModule(t *testing.T) {
+	t.Parallel()
+	const module = "github.com/getkin/kin-openapi"
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{name: "one match", body: `{"vulnerabilities":[{"package":{"ecosystem":"go","name":"github.com/getkin/kin-openapi"},"first_patched_version":"0.141.0"}]}`, want: "0.141.0"},
+		{name: "subpackage", body: `{"vulnerabilities":[{"package":{"ecosystem":"go","name":"github.com/getkin/kin-openapi/openapi3filter"},"first_patched_version":"0.141.0"}]}`, want: "0.141.0"},
+		{name: "other module", body: `{"vulnerabilities":[{"package":{"ecosystem":"go","name":"github.com/example/other"},"first_patched_version":"0.141.0"}]}`},
+		{name: "unnamed package", body: `{"vulnerabilities":[{"package":{"ecosystem":"go","name":""},"first_patched_version":"0.141.0"}]}`},
+		{name: "two branches", body: `{"vulnerabilities":[{"package":{"ecosystem":"go","name":"github.com/getkin/kin-openapi"},"first_patched_version":"0.141.0"},{"package":{"ecosystem":"go","name":"github.com/getkin/kin-openapi"},"first_patched_version":"0.139.4"}]}`},
+		{name: "other ecosystem", body: `{"vulnerabilities":[{"package":{"ecosystem":"npm","name":"github.com/getkin/kin-openapi"},"first_patched_version":"0.141.0"}]}`},
+	} {
+		got, err := reviewedFixFor(strings.NewReader(tc.body), module)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s: reviewed fix %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	if _, err := reviewedFixFor(strings.NewReader("not json"), module); err == nil {
+		t.Error("an unreadable reviewed advisory was accepted")
+	}
+}
+
+type cannedAdvisoryTransport struct {
+	status int
+	body   string
+	asked  *string
+}
+
+func (c cannedAdvisoryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	*c.asked = req.URL.String()
+	return &http.Response{StatusCode: c.status, Body: io.NopCloser(strings.NewReader(c.body)), Header: http.Header{}, Request: req}, nil
+}
+
+func TestRepositoryAdvisoriesAskGitHubForTheReviewedAdvisory(t *testing.T) {
+	t.Parallel()
+	const module = "github.com/getkin/kin-openapi"
+	for _, tc := range []struct {
+		name, body, want string
+		status           int
+		wantErr          bool
+	}{
+		{name: "reviewed", status: http.StatusOK, body: `{"vulnerabilities":[{"package":{"ecosystem":"go","name":"github.com/getkin/kin-openapi"},"first_patched_version":"0.141.0"}]}`, want: "0.141.0"},
+		{name: "no reviewed advisory", status: http.StatusNotFound, body: `{"message":"Not Found"}`},
+		{name: "GitHub failed", status: http.StatusBadGateway, wantErr: true},
+	} {
+		var asked string
+		client := &http.Client{Transport: cannedAdvisoryTransport{status: tc.status, body: tc.body, asked: &asked}}
+		got, err := reviewedFixFrom(context.Background(), client, "")("GHSA-test-fixture", module)
+		if asked != "https://api.github.com/advisories/GHSA-test-fixture" {
+			t.Errorf("%s: asked %q", tc.name, asked)
+		}
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Errorf("%s: reviewed fix %q, error %v; want %q, error %t", tc.name, got, err, tc.want, tc.wantErr)
+		}
 	}
 }
 
@@ -76,7 +223,7 @@ func TestRepositoryAdvisoriesRejectIncompleteCollection(t *testing.T) {
 			t.Errorf("incomplete advisory response %q was accepted", response)
 		}
 	}
-	if _, err := matchRepositoryAdvisories([][]repositoryAdvisory{{{}}}, nil); err == nil {
+	if _, err := matchRepositoryAdvisories([][]repositoryAdvisory{{{}}}, nil, noReviewedAdvisory); err == nil {
 		t.Error("advisory missing its identifier and state was accepted")
 	}
 }

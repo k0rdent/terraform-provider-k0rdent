@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
 const (
@@ -139,7 +141,7 @@ func newHardwareReleaseDriver(e env, report io.Writer) (*hardwareReleaseDriver, 
 		return nil, err
 	}
 	scope := sha256.Sum256([]byte(strings.Join([]string{
-		endpoint.Host, e["K0RDENT_REGION"], e["K0RDENT_PROJECT"], e["REAL_API_KUBE_CONTEXT"],
+		strings.TrimSuffix(endpoint.String(), "/"), e["K0RDENT_REGION"], e["K0RDENT_PROJECT"], e["REAL_API_KUBE_CONTEXT"],
 		e["REAL_API_ORGANIZATION_ID"], e["REAL_API_CAPACITY_POOLS"], e["REAL_API_PROMETHEUS_URL"],
 		e["REAL_API_CLUSTER_TYPE"], e["ACC_REAL_CLUSTER_TYPE"], e["ACC_REAL_WORKER_POOL"],
 		e["ACC_REAL_PIPELINE_NODE_POOL"], e["ACC_REAL_PIPELINE_FAILED_CREATE_POOL"],
@@ -218,7 +220,7 @@ func (d *hardwareReleaseDriver) confirmCLIs(ctx context.Context, clis []string) 
 			label = "OpenTofu"
 		}
 		cmd := exec.CommandContext(ctx, d.binary(cli), "version") //nolint:gosec // the operator's pinned CLI binaries
-		cmd.Env = d.do.list()
+		cmd.Env = d.do.List()
 		output, err := cmd.Output()
 		if err != nil {
 			return fmt.Errorf("check CLI %s: %w", cli, err)
@@ -253,6 +255,9 @@ func (d *hardwareReleaseDriver) record(row releaseProofRow, cause error) error {
 		if errors.Is(cause, errHardwareStorageUnavailable) {
 			entry.Failure = "platform storage"
 		}
+		if errors.Is(cause, errHardwareWalkthroughSize) {
+			entry.Failure = "walkthrough configuration"
+		}
 	}
 	entry.Decision = d.tierDecision(row.releaseStep)
 	return errors.Join(d.appendJournal(entry),
@@ -261,12 +266,23 @@ func (d *hardwareReleaseDriver) record(row releaseProofRow, cause error) error {
 
 func (d *hardwareReleaseDriver) appendJournal(entry hardwareJournalEntry) (err error) {
 	path := filepath.Join(d.directory, "hardware-results.jsonl")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // the operator's local results file
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("hardware journal %s is not a regular file", path)
+	}
+	file, err := openHardwareJournal(path)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
 	return errors.Join(json.NewEncoder(file).Encode(entry), file.Sync())
+}
+
+func openHardwareJournal(path string) (*os.File, error) {
+	return cliout.OpenAppend(path, "hardware journal", hardwareJournalNoFollow)
 }
 
 func writeHardwareJSON(path string, value any) (err error) {

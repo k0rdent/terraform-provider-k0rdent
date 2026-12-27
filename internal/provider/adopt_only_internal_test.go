@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -105,6 +106,29 @@ var (
 	renamed       = map[string]any{"displayName": "platform name"}
 	renamedConfig = map[string]tftypes.Value{"display_name": str("platform name")}
 )
+
+func TestAnAdoptedClusterDoesNotHoldFingerprintsOfUnsentKeys(t *testing.T) {
+	platform := hardwarePlatform(t, "cluster")
+	platform.settle()
+	platform.body["tags"] = map[string]string{createTokenTag(): "wanted"}
+	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
+		adoptOnlyAttribute: tftypes.NewValue(tftypes.Bool, true), createTokenAttribute: str("wanted"),
+		onCreateTimeoutAttribute: str(createTimeoutKeeps),
+		"ssh_access":             woUsers(), nameSSHPublicKeysWO: woKeys(keyA),
+	}, nil)
+	null := tftypes.NewValue(run.obj, nil)
+	got := run.apply(context.Background(), null, run.plan(null, nil))
+	if errs := diagnosticErrors(got.diags); len(errs) != 0 || got.state.IsNull() {
+		t.Fatalf("adopt lost the row or returned errors: %v", errs)
+	}
+	var private map[string][]byte
+	if err := json.Unmarshal(got.private, &private); err != nil {
+		t.Fatal(err)
+	}
+	if raw, saved := private[sshKeyFingerprintsKey.name]; saved {
+		t.Errorf("adopt saved fingerprints of keys it never sent: %s", raw)
+	}
+}
 
 func TestAdoptOnlyPlan(t *testing.T) {
 	t.Parallel()

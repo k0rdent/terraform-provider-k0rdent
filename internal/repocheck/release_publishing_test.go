@@ -24,8 +24,8 @@ var (
 // download from, behind the same checks as the signing. goreleaser makes a
 // draft, and the signing job publishes it only after validating the
 // artifacts and checking the draft holds them. That job is the only one in
-// any workflow that can write, apart from two nightly jobs that write issues
-// only: report, and signing-key-reminder.
+// any workflow that can write contents. Two nightly jobs write issues only,
+// and CodeQL's analyze job writes security events only.
 func validateReleasePublishing(workflows map[string]string, goreleaser string) error {
 	if err := validateDraftRelease(goreleaser); err != nil {
 		return err
@@ -78,6 +78,8 @@ func validatePublishingPermissions(name, workflow string) error {
 		}
 	case "nightly.yml":
 		outside = withoutNightlyIssueJobs(workflow)
+	case "codeql.yml":
+		outside = withoutCodeQLAnalyzeJob(workflow)
 	}
 	if m := writePermission.FindString(outside); m != "" {
 		return fmt.Errorf("%s grants %q outside the %s job", name, strings.TrimSpace(m), releaseSigningJob)
@@ -105,6 +107,19 @@ func withoutNightlyIssueJobs(workflow string) string {
 		}
 	}
 	return outside
+}
+
+func withoutCodeQLAnalyzeJob(workflow string) string {
+	job, found := workflowJobBlock(workflow, "analyze")
+	if !found {
+		return workflow
+	}
+	grants := writePermission.FindAllString(job, -1)
+	if len(grants) == 1 && strings.TrimSpace(grants[0]) == "security-events: write" &&
+		strings.Contains(job, "\n    if: ${{ !github.event.repository.private }}\n") {
+		return strings.Replace(workflow, job, "", 1)
+	}
+	return workflow
 }
 
 func validateDraftPublishJob(workflow string) error {
@@ -213,6 +228,10 @@ func TestReleasePublishingRejectsRegressions(t *testing.T) {
 		{"pull-requests token on the rotation reminder", replace("nightly.yml", "    permissions:\n      issues: write\n    steps:\n      - uses: actions/checkout", "    permissions:\n      issues: write\n      pull-requests: write\n    steps:\n      - uses: actions/checkout"), `grants "issues: write" outside`},
 		{"issues token on the signing key check", replace("nightly.yml", "  signing-key:\n", "  signing-key:\n    permissions:\n      issues: write\n"), `grants "issues: write" outside`},
 		{"issues token on a renamed reminder", replace("nightly.yml", "  signing-key-reminder:\n", "  signing-key-reminders:\n"), `grants "issues: write" outside`},
+		{"contents token on CodeQL analysis", replace("codeql.yml", "      security-events: write\n", "      security-events: write\n      contents: write\n"), `grants "security-events: write" outside`},
+		{"write token on another CodeQL job", replace("codeql.yml", "  analyze:\n", "  other:\n    permissions:\n      contents: write\n  analyze:\n"), `grants "contents: write" outside`},
+		{"renamed CodeQL analysis job", replace("codeql.yml", "  analyze:\n", "  analysis:\n"), `grants "security-events: write" outside`},
+		{"CodeQL analysis on a private repository", replace("codeql.yml", "    if: ${{ !github.event.repository.private }}\n", ""), `grants "security-events: write" outside`},
 		{"pull_request_target", replace("changelog.yml", "  pull_request:\n", "  pull_request_target:\n"), "pull_request_target"},
 		{"never published", replace("release-dispatch.yml", "-F draft=false", "-F draft=true"), "never publishes"},
 		{"published before validation", replace("release-dispatch.yml", "- name: Validate release artifact layout", "- name: Validate later"), "before validating"},

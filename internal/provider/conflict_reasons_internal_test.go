@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -51,7 +52,7 @@ func conflictError(body string) *k0rdent.APIError {
 }
 
 // A cluster scale refused while its quota accounting settles, or by another
-// operation that started first, is resent while the cluster reads active.
+// operation that started first, is resent while it's active, creating or updating.
 // v1.3 answers both with no reason, v1.4 with CONFLICT_STATE and
 // CONFLICT_VERSION. Every other reason is the answer.
 func TestScaleMayRetryOnEitherVersion(t *testing.T) {
@@ -63,7 +64,7 @@ func TestScaleMayRetryOnEitherVersion(t *testing.T) {
 		{"v1.3 no reason", conflictV13(""), "active", true},
 		{"v1.4 CONFLICT_STATE", conflictV14("CONFLICT_STATE"), "active", true},
 		{"v1.4 CONFLICT_VERSION", conflictV14("CONFLICT_VERSION"), "active", true},
-		{"v1.4 CONFLICT_STATE on a busy cluster", conflictV14("CONFLICT_STATE"), "updating", false},
+		{"v1.4 CONFLICT_STATE on a busy cluster", conflictV14("CONFLICT_STATE"), "updating", true},
 		{"v1.4 CONFLICT_STATE on a failed cluster", conflictV14("CONFLICT_STATE"), "failed", false},
 		{"v1.4 QUOTA_EXCEEDED", conflictV14("QUOTA_EXCEEDED"), "active", false},
 		{"QUOTA_UNASSIGNED", topLevelOnly("QUOTA_UNASSIGNED"), "active", false},
@@ -453,5 +454,18 @@ func TestACreateWhosePauseEndsReportsTheRefusal(t *testing.T) {
 	}
 	if detail := diags.Errors()[0].Detail(); !strings.Contains(detail, "CONFLICT_VERSION") {
 		t.Errorf("the refusal isn't reported:\n%s", detail)
+	}
+}
+
+// A scale refused because another operation runs, as when a scale an
+// interrupted apply sent lands just before this one, is waited out and sent
+// again once the cluster settles, as an instance group's scale is.
+func TestAScaleRefusedWhileAnotherRunsIsSentAgain(t *testing.T) {
+	api := &upgradeAPI{bound: 1, state: "active", workers: 2, busyScales: 1}
+	if resp := runUpgrade(t, api, 1, 3); resp.Diagnostics.HasError() {
+		t.Fatalf("update: %v", resp.Diagnostics.Errors())
+	}
+	if len(api.calls) < 2 || slices.ContainsFunc(api.calls, func(c string) bool { return c != "scale 3" }) || api.workers != 3 {
+		t.Errorf("calls = %v, workers %d: want the scale sent again until the cluster admits it", api.calls, api.workers)
 	}
 }

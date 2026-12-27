@@ -23,6 +23,7 @@ type clusterCreateObservation struct {
 	sawActive      bool
 	createdHere    bool
 	token          string
+	durableToken   bool
 }
 
 func (o *clusterCreateObservation) proves(c k0rdent.Cluster) bool {
@@ -143,7 +144,7 @@ func (r *createRecord) saveClusterCreate(ctx context.Context, observed *clusterC
 	if observed.uid == "" || resp.State.Raw.IsNull() {
 		return
 	}
-	r.UID, r.TokenSent = observed.uid, observed.token != ""
+	r.UID, r.TokenSent = observed.uid, observed.durableToken
 	if !r.CompletedAt.IsZero() || keep && observed.createdHere {
 		r.Execution = observed.firstExecution
 	}
@@ -169,7 +170,7 @@ func (o *clusterCreateObservation) read(h heldCluster) stateRead[k0rdent.Cluster
 
 func (r *clusterResource) clusterCreateReadback(ctx context.Context, h heldCluster, plan clusterModel, prior createEvidence, intent createReadbackIntent) (clusterModel, createVerdict) {
 	answer := h.get(ctx)
-	m, found, ds := r.projectAnswer(ctx, h.target, answer, plan, "readback", "read the cluster")
+	m, found, ds := r.projectAnswer(ctx, h.target, answer, plan, "readback", "read the cluster", !intent.adopt)
 	if found && !ds.HasError() {
 		users, reported, d := r.readSSHAccess(ctx, h.target, h.id, m.SSHAccess)
 		ds.Append(d...)
@@ -263,7 +264,7 @@ func (u *clusterUpdate) failureWatch() *clusterCreateObservation {
 
 func (u *clusterUpdate) resumeRead(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
 	a := u.h.get(ctx)
-	got, readback, diags := u.r.projectAnswer(ctx, u.h.target, a, u.observed, "readback", "read the cluster")
+	got, readback, diags := u.r.projectAnswer(ctx, u.h.target, a, u.observed, "readback", "read the cluster", true)
 	if a.kind == clusterSame && got.State.IsNull() {
 		diags.AddError("Could not confirm the resumed cluster is ready",
 			"The cluster read returned no lifecycle state. Nothing was written. Plan again to retry readiness.")
@@ -278,4 +279,18 @@ func (u *clusterUpdate) resumeErrorState(ctx context.Context, st *tfsdk.State) d
 	var diags diag.Diagnostics
 	diags.Append(st.Set(ctx, clusterUpdateResult(u.plan, u.observed))...)
 	return diags
+}
+
+func (o *clusterCreateObservation) recordCreateAnswer(requestedID string, response *k0rdent.CreateClusterResponse, err error, timeoutID func(*http.Response, []byte) string) createAnswer {
+	a := createAnswerFrom(response, err, func(created *k0rdent.Cluster) (string, string) {
+		id := created.Id
+		if id == "" || id == requestedID {
+			o.seeCreate(*created)
+		}
+		return id, uidOf(created.Uid)
+	})
+	if a.err == nil {
+		o.createdHere = statusOf(a.resp)/100 == 2 || timeoutID(a.resp, a.body) == requestedID
+	}
+	return a
 }

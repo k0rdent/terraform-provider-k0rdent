@@ -34,12 +34,13 @@ func Build(dir string, env []string) (string, error) {
 }
 
 type Options struct {
-	Bin         string
-	SecretsFile string
-	URLFile     string
-	Log         io.Writer
-	Detach      bool
-	Owned       bool
+	Bin              string
+	SecretsFile      string
+	URLFile          string
+	Log              io.Writer
+	Detach           bool
+	Owned            bool
+	VPCWaitTestTypes bool
 }
 
 type Fake struct {
@@ -49,14 +50,22 @@ type Fake struct {
 	stdin   io.WriteCloser // held open while this process lives, for Owned
 }
 
-func Start(o Options) (*Fake, error) {
-	if err := os.Remove(o.SecretsFile); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
+func (o Options) args() []string {
 	args := []string{"-addr", "127.0.0.1:0", "-secrets-file", o.SecretsFile}
 	if o.Owned {
 		args = append(args, "-exit-with-stdin")
 	}
+	if o.VPCWaitTestTypes {
+		args = append(args, "-test-vpc-wait-types")
+	}
+	return args
+}
+
+func Start(o Options) (*Fake, error) {
+	if err := os.Remove(o.SecretsFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	args := o.args()
 	cmd := exec.Command(o.Bin, args...) //nolint:gosec // the binary Build made
 	cmd.Stderr = o.Log
 	if o.Detach {
@@ -155,9 +164,14 @@ func ReadSecrets(path string) (map[string]string, error) {
 }
 
 // See docs/design/acceptance-api-fixtures.md before changing how the owner token is passed.
-func owner(method, url, token string) int {
-	cmd := exec.Command("curl", "-sS", "-X", method, "-A", apiaudit.HarnessUserAgent, "-o", "/dev/null", "-w", "%{http_code}",
-		"--connect-timeout", "1", "--max-time", "2", "-H", "@-", url)
+func owner(method, rawURL, token string) int {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "http" || u.Host == "" || !net.ParseIP(u.Hostname()).IsLoopback() {
+		return 0
+	}
+	// #nosec G204 -- only loopback HTTP URLs reach curl, with the method and URL passed as separate arguments.
+	cmd := exec.Command("curl", "--disable", "-sS", "-X", method, "-A", apiaudit.HarnessUserAgent, "-o", "/dev/null", "-w", "%{http_code}",
+		"--connect-timeout", "1", "--max-time", "2", "-H", "@-", "--url", rawURL)
 	cmd.Stdin = strings.NewReader("Authorization: Bearer " + token + "\n")
 	out, err := cmd.Output()
 	var exit *exec.ExitError
@@ -177,4 +191,8 @@ func Ready(url, token string) int {
 
 func Shutdown(url, token string) int {
 	return owner(http.MethodPost, url+"/_harness/shutdown", token)
+}
+
+func SetEmptyOwnedVPCLists(url, token string, n int) int {
+	return owner(http.MethodPost, fmt.Sprintf("%s/_harness/owned-vpc-list-empty/%d", url, n), token)
 }

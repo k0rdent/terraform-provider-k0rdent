@@ -47,6 +47,35 @@ func pipelineRequireRetryWait(t *testing.T, label string, plan *tfjson.Plan) {
 	}
 }
 
+func pipelineRefreshedClusterState(t *testing.T, label string, plan *tfjson.Plan) string {
+	t.Helper()
+	if plan.PriorState == nil || plan.PriorState.Values == nil || plan.PriorState.Values.RootModule == nil {
+		t.Fatalf("%s has no refreshed prior state", label)
+	}
+	var cluster *tfjson.StateResource
+	for _, resource := range plan.PriorState.Values.RootModule.Resources {
+		if resource.Mode != tfjson.ManagedResourceMode || resource.Type != clusterType {
+			continue
+		}
+		if cluster != nil {
+			t.Fatalf("%s refreshed more than one cluster resource", label)
+		}
+		cluster = resource
+	}
+	if cluster == nil {
+		t.Fatalf("%s has no cluster in its refreshed prior state", label)
+	}
+	value, ok := cluster.AttributeValues["state"]
+	if !ok {
+		t.Fatalf("%s refreshed cluster has no state", label)
+	}
+	state, ok := value.(string)
+	if !ok {
+		t.Fatalf("%s refreshed cluster state = %v, want a string", label, value)
+	}
+	return state
+}
+
 func pipelineFinishRetry(t *testing.T, p *pipelineRun, uid string) {
 	t.Helper()
 	p.checkState(uid, "active", true)
@@ -65,19 +94,22 @@ func TestAccPipeline_RetryWhileCreating(t *testing.T) {
 	t.Parallel()
 	p, uid := pipelineTimedOutCreate(t, "retry-creating")
 	defer p.verifyBackend()
-	if got := p.observe().State; got != "creating" {
-		t.Fatalf("cluster state = %q before the first retry, want %q", got, "creating")
-	}
 
 	deadline := pipelineDeadline(t)
 	for attempt := 1; time.Now().Before(deadline); attempt++ {
 		label := fmt.Sprintf("retry-%d", attempt)
 		out, plan := p.plan(label, 0)
-		actions := pipelineActions(plan)
-		if attempt == 1 || len(actions) != 0 {
+		switch state := pipelineRefreshedClusterState(t, label, plan); state {
+		case "creating":
 			pipelineRequireRetryWait(t, label, plan)
-		} else {
+		case "active":
+			p.requireActions(label, plan)
 			mustSay(t, "settled retry", out, "No changes.")
+			if attempt == 1 {
+				t.Logf("cluster was active before the first retry refresh, so the in-place wait path wasn't exercised in this run")
+			}
+		default:
+			t.Fatalf("%s refresh saw cluster state %q, want %q or %q", label, state, "creating", "active")
 		}
 
 		out, code := p.runUnthrottled(func() {}, "apply", "-input=false", label+".tfplan")

@@ -45,7 +45,7 @@ func defaultGroupOf(ctx context.Context, meta *Meta, target clusterTarget, v k0r
 	var diags diag.Diagnostics
 	// A binding can replace the default in the VPC's own list, and the group list has no owner filter.
 	groups, ok := listSecurityGroups(ctx, meta, target, k0rdent.ListSecurityGroupsParams{}, &diags)
-	if !ok {
+	if !ok || diags.HasError() || diags.WarningsCount() > 0 {
 		return defaultGroupUnknown
 	}
 	for _, g := range groups {
@@ -106,6 +106,9 @@ func releasedByLeftVPCs(meta *Meta, target clusterTarget, group string, send fun
 			strings.Join(left, ", "))
 		waited := false
 		waitErr := waitFor(ctx, meta.Wait, what, func(ctx context.Context) (bool, error) {
+			if err := confirmHeldWrite(ctx); err != nil {
+				return false, err
+			}
 			resp, body, sendErr = send(ctx)
 			refusedByLeft := sendErr == nil && resp != nil && resp.StatusCode == http.StatusConflict &&
 				heldOnlyBy(ctx, meta, target, group, left)

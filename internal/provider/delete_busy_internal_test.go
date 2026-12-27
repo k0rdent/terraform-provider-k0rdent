@@ -56,7 +56,7 @@ func (a *busyDeleteAPI) serve(t *testing.T) *httptest.Server {
 	if reason == "" {
 		reason = conflictInUse
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withProjectHostingRegion(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == a.hangs {
 			<-r.Context().Done()
 			return
@@ -106,7 +106,7 @@ func (a *busyDeleteAPI) serve(t *testing.T) *httptest.Server {
 		default:
 			writeTestError(t, w, http.StatusMethodNotAllowed, r.Method+" "+r.URL.Path)
 		}
-	}))
+	})))
 	t.Cleanup(server.Close)
 	return server
 }

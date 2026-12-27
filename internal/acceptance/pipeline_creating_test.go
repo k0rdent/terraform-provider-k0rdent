@@ -1,15 +1,27 @@
 package acceptance
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
 
-func TestAccPipeline_DeleteWhileCreating(t *testing.T) {
-	t.Parallel()
+func TestAccPipeline_DeleteWhileCreating(t *testing.T) { //nolint:paralleltest // the kind pause scales a shared worker, so this test must run alone
+	kindRealAPI := realAPI && strings.HasPrefix(os.Getenv("REAL_API_KUBE_CONTEXT"), "kind-")
+	if !kindRealAPI {
+		t.Parallel()
+	}
 	p := newPipelineRun(t, "creating", false)
 	defer p.verifyBackend()
 	if !realAPI {
 		p.addEnv("TF_VAR_display_name", neverSettles)
 	}
 	p.addEnv("TF_VAR_create_timeout", realOr("ACC_REAL_PIPELINE_SHORT_TIMEOUT", "1s"))
+	var resumeWorker func()
+	if kindRealAPI {
+		resumeWorker = pauseKindWorkflowWorker(t)
+	}
+	// A hardware create takes about an hour, so creating holds there without a worker pause.
 	p.plan("timeout", 0)
 	out := p.applyExpect("timeout", 1)
 	mustSay(t, "timed-out create", out, "is still being created", "The cluster isn't active.")
@@ -33,6 +45,14 @@ func TestAccPipeline_DeleteWhileCreating(t *testing.T) {
 			t.Fatalf("adoption polled the create operation: %+v", request)
 		}
 	}
-	p.destroy(1, uid)
+	if resumeWorker == nil {
+		p.destroy(1, uid)
+	} else {
+		p.planDestroy("destroy", uid)
+		resumeWorker()
+		p.apply("destroy")
+		p.requireNoManagedState()
+		p.requireGone()
+	}
 	p.requireCreates(1)
 }

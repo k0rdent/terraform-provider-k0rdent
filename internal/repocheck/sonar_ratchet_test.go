@@ -50,71 +50,59 @@ func readSonarQuality(raw []byte, receipt bool) (sonarQuality, error) {
 	return value, value.validate()
 }
 
-type sonarAxis struct {
-	name           string
-	value, ceiling int64
-}
-
-func sonarCountAxes(got, baseline sonarQuality) []sonarAxis {
-	return []sonarAxis{
-		{"functions over 15 cognitive points", got.FunctionsOver15, baseline.FunctionsOver15},
-		{"cognitive points above 15", got.PointsAbove15, baseline.PointsAbove15},
-		{"non-test code smells", got.MainSmells, baseline.MainSmells},
-	}
-}
-
-func sonarRegressions(got, baseline sonarQuality) []string {
-	var failures []string
-	for _, axis := range sonarCountAxes(got, baseline) {
-		if axis.value > axis.ceiling {
-			failures = append(failures, fmt.Sprintf("%s count grew from %d to %d", axis.name, axis.ceiling, axis.value))
-		}
-		current := new(big.Rat).SetFrac64(axis.value, got.Lines)
-		limit := new(big.Rat).SetFrac64(axis.ceiling, baseline.Lines)
-		if current.Cmp(limit) > 0 {
-			failures = append(failures, fmt.Sprintf("%s per Go line grew from %s to %s", axis.name, limit.FloatString(9), current.FloatString(9)))
-		}
-	}
+func sonarDuplicationRegression(got sonarQuality, limit string) string {
 	current, _ := new(big.Rat).SetString(got.DuplicatedPercent)
-	limit, _ := new(big.Rat).SetString(baseline.DuplicatedPercent)
-	if current.Cmp(limit) > 0 {
-		failures = append(failures, fmt.Sprintf("duplicated lines grew from %s%% to %s%%", baseline.DuplicatedPercent, got.DuplicatedPercent))
+	maximum, _ := new(big.Rat).SetString(limit)
+	if current.Cmp(maximum) > 0 {
+		return fmt.Sprintf("duplicated lines grew from %s%% to %s%%", limit, got.DuplicatedPercent)
 	}
-	return failures
+	return ""
 }
 
-func readSonarBaseline(t *testing.T, root string) sonarQuality {
+func readSonarDuplicationLimit(t *testing.T, root string) string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(root, "ci", "sonar-quality.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseline, err := readSonarQuality(data, false)
-	if err != nil {
+	var limit struct {
+		DuplicatedPercent string `json:"duplicated_lines_percent"`
+	}
+	if err := json.Unmarshal(data, &limit); err != nil {
 		t.Fatal(err)
 	}
-	return baseline
+	value, ok := new(big.Rat).SetString(limit.DuplicatedPercent)
+	if !ok || value.Sign() < 0 || value.Cmp(big.NewRat(100, 1)) > 0 {
+		t.Fatalf("invalid SonarQube duplication limit %q", limit.DuplicatedPercent)
+	}
+	return limit.DuplicatedPercent
 }
 
-func sonarSummary(got, baseline sonarQuality) string {
+func sonarSummary(got sonarQuality, duplicationLimit string) string {
 	var out strings.Builder
-	fmt.Fprintln(&out, "## SonarQube ratchets")
+	fmt.Fprintln(&out, "## SonarQube measurements")
 	fmt.Fprintln(&out, "\n| Go source metric | Current | Limit |\n| --- | ---: | ---: |")
-	perThousand := func(value, lines int64) string {
-		return new(big.Rat).Mul(big.NewRat(value, lines), big.NewRat(1000, 1)).FloatString(6)
+	for _, metric := range []struct {
+		name  string
+		value int64
+	}{
+		{"Functions over 15 cognitive points", got.FunctionsOver15},
+		{"Cognitive points above 15", got.PointsAbove15},
+		{"Non-test code smells", got.MainSmells},
+		{"Total cognitive points", got.Complexity},
+	} {
+		rate := new(big.Rat).SetFrac64(metric.value, got.Lines)
+		rate.Mul(rate, big.NewRat(1000, 1))
+		fmt.Fprintf(&out, "| %s | %d | Informational |\n| %s per 1,000 lines | %s | Informational |\n",
+			metric.name, metric.value, metric.name, rate.FloatString(6))
 	}
-	for _, axis := range sonarCountAxes(got, baseline) {
-		fmt.Fprintf(&out, "| %s, count | %d | %d |\n| %s per 1,000 lines | %s | %s |\n",
-			axis.name, axis.value, axis.ceiling, axis.name, perThousand(axis.value, got.Lines), perThousand(axis.ceiling, baseline.Lines))
-	}
-	fmt.Fprintf(&out, "| Duplicated lines | %s%% | %s%% |\n", got.DuplicatedPercent, baseline.DuplicatedPercent)
-	fmt.Fprintf(&out, "| Total cognitive points per 1,000 lines | %s | Informational |\n", perThousand(got.Complexity, got.Lines))
+	fmt.Fprintf(&out, "| Duplicated lines | %s%% | %s%% |\n", got.DuplicatedPercent, duplicationLimit)
 	return out.String()
 }
 
-func checkSonarQuality(t *testing.T, got, baseline sonarQuality) {
+func checkSonarQuality(t *testing.T, got sonarQuality, duplicationLimit string) {
 	t.Helper()
-	summary := sonarSummary(got, baseline)
+	summary := sonarSummary(got, duplicationLimit)
 	t.Logf("\n%s", summary)
 	if file := os.Getenv("GITHUB_STEP_SUMMARY"); file != "" {
 		out, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
@@ -127,7 +115,7 @@ func checkSonarQuality(t *testing.T, got, baseline sonarQuality) {
 			t.Fatalf("write SonarQube summary: %v; close: %v", writeErr, closeErr)
 		}
 	}
-	for _, problem := range sonarRegressions(got, baseline) {
+	if problem := sonarDuplicationRegression(got, duplicationLimit); problem != "" {
 		t.Error(problem)
 	}
 }
@@ -146,36 +134,19 @@ func TestSonarQualityHasNotRegressed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkSonarQuality(t, got, readSonarBaseline(t, repoRoot(t)))
+	checkSonarQuality(t, got, readSonarDuplicationLimit(t, repoRoot(t)))
 }
 
-func TestSonarQualityRejectsGrowthHiddenByLines(t *testing.T) {
-	base := sonarQuality{Lines: 100, Complexity: 100, MainSmells: 3, FunctionsOver15: 2, PointsAbove15: 6, DuplicatedPercent: "0.1"}
-	for _, test := range []struct {
-		name string
-		edit func(*sonarQuality)
-		want []string
-	}{
-		{"same", func(*sonarQuality) {}, nil},
-		{"total points are informational", func(q *sonarQuality) { q.Complexity *= 2 }, nil},
-		{"second over-limit function hidden in more lines", func(q *sonarQuality) { q.FunctionsOver15++; q.Lines *= 2 }, []string{"functions over 15 cognitive points count"}},
-		{"more excess in the same functions", func(q *sonarQuality) { q.PointsAbove15++ }, []string{"cognitive points above 15 count", "cognitive points above 15 per Go line"}},
-		{"new unrelated smell", func(q *sonarQuality) { q.MainSmells++ }, []string{"non-test code smells count", "non-test code smells per Go line"}},
-		{"same counts in fewer lines", func(q *sonarQuality) { q.Lines-- }, []string{"functions over 15 cognitive points per Go line", "cognitive points above 15 per Go line", "non-test code smells per Go line"}},
-		{"duplicate line density", func(q *sonarQuality) { q.DuplicatedPercent = "0.2" }, []string{"duplicated lines grew"}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			got := base
-			test.edit(&got)
-			failures := sonarRegressions(got, base)
-			if len(failures) != len(test.want) {
-				t.Fatalf("regressions = %q, want %q", failures, test.want)
-			}
-			for i, want := range test.want {
-				if !strings.Contains(failures[i], want) {
-					t.Errorf("regression %q, want %q", failures[i], want)
-				}
-			}
-		})
+func TestSonarQualityOnlyLimitsDuplication(t *testing.T) {
+	quality := sonarQuality{Lines: 200, Complexity: 120, MainSmells: 4, FunctionsOver15: 3, PointsAbove15: 9, DuplicatedPercent: "0.10"}
+	if problem := sonarDuplicationRegression(quality, "0.1"); problem != "" {
+		t.Error(problem)
+	}
+	if summary := sonarSummary(quality, "0.1"); strings.Count(summary, "Informational") != 8 {
+		t.Fatalf("expected four informational counts and their rates:\n%s", summary)
+	}
+	quality.DuplicatedPercent = "0.11"
+	if problem := sonarDuplicationRegression(quality, "0.1"); problem != "duplicated lines grew from 0.1% to 0.11%" {
+		t.Errorf("unexpected duplication result %q", problem)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
@@ -217,6 +218,9 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			"vpc": schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Id of the VPC this instance group brought with it. Name the VPC through this attribute. " +
+					"When the bound ClusterType version declares VPCs and create reaches `active`, the provider waits up to 2 minutes, " +
+					"within the create timeout, for the platform to list the VPC. If it still isn't listed, the apply " +
+					"keeps the instance group with this attribute null and warns, and the next apply reads it. " +
 					"A data source can leave the ID unknown at plan time. This attribute stays known during an update, " +
 					"so dependent peerings and security group bindings avoid replacement. A peering takes it as " +
 					"`vpc`, and a peering in this project that " +
@@ -503,7 +507,7 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 				})
 		},
 		read: func(ctx context.Context, id string) (instanceGroupModel, bool, diag.Diagnostics) {
-			m, found, diags := r.read(ctx, target, id, plan)
+			m, found, diags := r.readAfterCreate(ctx, target, id, plan)
 			m.SSHAccess = sshAccessWithoutUnknownCredentials(ctx, m.SSHAccess, &diags)
 			return m, found, diags
 		},
@@ -587,8 +591,8 @@ func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarge
 		held, err := r.platformPools(ctx, target, id)
 		if err != nil {
 			diags.AddError("Could not read the instance group's pools",
-				fmt.Sprintf("`node_pool` names pools that state doesn't hold, and reading %q to size them "+
-					"failed, so nothing was scaled. Run `terraform apply` again. The error: %s", id, err))
+				redactDiagnosticText(fmt.Sprintf("`node_pool` names pools that state doesn't hold, and reading %q to size them "+
+					"failed, so nothing was scaled. Run `terraform apply` again. The error: %s", id, err)))
 			return false, diags
 		}
 		for _, poolID := range added {
@@ -656,6 +660,9 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 	err := awaitAdmitted(ctx, r.meta.Wait, "the instance group to admit the scale",
 		func(ctx context.Context) (*http.Response, []byte, error) {
 			attempt++
+			if err := r.confirmScaleResend(ctx, target, id, uid, attempt); err != nil {
+				return nil, nil, sendRefused{err}
+			}
 			var err error
 			scaled, err = r.meta.Client.ScaleInstanceGroupWithResponse(ctx, target.region, target.project, id, body)
 			return rawWriteResult(scaled, err)
@@ -693,10 +700,50 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 	return diags
 }
 
+func (r *instanceGroupResource) confirmScaleResend(ctx context.Context, target clusterTarget, id, uid string, attempt int) error {
+	if attempt == 1 || uid == "" {
+		return nil
+	}
+	group, resp, raw, err := r.reader(target, id)(ctx)
+	switch {
+	case err != nil && ctx.Err() == nil && gatewayOrDrop(nil, err):
+		return provisionalFailure{err: err}
+	case err != nil:
+		return err
+	case group != nil:
+	case isNotFound(resp, raw):
+		return fmt.Errorf("the instance group %q disappeared before the scale resend", id)
+	case resp != nil && (resp.StatusCode == http.StatusServiceUnavailable || gatewayOrDrop(resp, nil)):
+		return provisionalFailure{err: k0rdent.CheckResponse(resp, raw)}
+	default:
+		if refused := k0rdent.CheckResponse(resp, raw); refused != nil {
+			return refused
+		}
+		return answeredWithout(resp, instanceGroupKind)
+	}
+	if moved := (deleteIdentity{id: id, uid: uid}).check(instanceGroupKind, uidOf(group.Uid)); moved != nil {
+		return fmt.Errorf("the instance group changed identity before the scale resend: %w", moved)
+	}
+	return nil
+}
+
 func (r *instanceGroupResource) checkGroupScaleConflict(ctx context.Context, target clusterTarget, id string, refusal *k0rdent.APIError) (string, error) {
-	group, _, _, err := r.reader(target, id)(ctx)
-	if err != nil {
+	group, resp, raw, err := r.reader(target, id)(ctx)
+	switch {
+	case err != nil && ctx.Err() == nil && gatewayOrDrop(nil, err):
+		return "", provisionalFailure{err: err}
+	case err != nil:
 		return "", err
+	case group != nil:
+	case isNotFound(resp, raw):
+		return "", refusal
+	case resp != nil && (resp.StatusCode == http.StatusServiceUnavailable || gatewayOrDrop(resp, nil)):
+		return "", provisionalFailure{err: k0rdent.CheckResponse(resp, raw)}
+	default:
+		if refused := k0rdent.CheckResponse(resp, raw); refused != nil {
+			return "", refused
+		}
+		return "", answeredWithout(resp, instanceGroupKind)
 	}
 	state, reported := instanceGroupStates.stateOf(group)
 	if !reported {
@@ -902,14 +949,25 @@ func (r *instanceGroupResource) ops() scopedOps[instanceGroupModel, k0rdent.Inst
 		read: func(ctx context.Context, t clusterTarget, at, prior instanceGroupModel) (instanceGroupModel, bool, diag.Diagnostics) {
 			return r.read(ctx, t, at.ID.ValueString(), prior)
 		},
+		resumeRead: func(ctx context.Context, t clusterTarget, at, prior instanceGroupModel) (instanceGroupModel, bool, diag.Diagnostics) {
+			return r.readAfterCreate(ctx, t, at.ID.ValueString(), prior)
+		},
 	}
 }
 
 func (m instanceGroupModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), cmp.Or(m.uid, m.UID.ValueString()), m.State, m.Timeouts}
 }
 
 func (r *instanceGroupResource) read(ctx context.Context, target clusterTarget, id string, prior instanceGroupModel) (instanceGroupModel, bool, diag.Diagnostics) {
+	return r.readVPC(ctx, target, id, prior, false)
+}
+
+func (r *instanceGroupResource) readAfterCreate(ctx context.Context, target clusterTarget, id string, prior instanceGroupModel) (instanceGroupModel, bool, diag.Diagnostics) {
+	return r.readVPC(ctx, target, id, prior, true)
+}
+
+func (r *instanceGroupResource) readVPC(ctx context.Context, target clusterTarget, id string, prior instanceGroupModel, waitVPC bool) (instanceGroupModel, bool, diag.Diagnostics) {
 	got, diags := readObject(ctx, instanceGroupKind, r.reader(target, id))
 	if got == nil {
 		return instanceGroupModel{}, false, diags
@@ -919,7 +977,12 @@ func (r *instanceGroupResource) read(ctx context.Context, target clusterTarget, 
 	out.VPC = types.StringNull()
 	if got.Uid != nil {
 		uid := got.Uid.String()
-		out.VPC, d = ownedVPC(ctx, r.meta, target, k0rdent.ListVPCsParams{InstanceGroupId: &uid})
+		params := k0rdent.ListVPCsParams{InstanceGroupId: &uid}
+		if waitVPC && stateString(got.State) == string(k0rdent.InstanceGroupStateActive) {
+			out.VPC, d = r.vpcAfterCreate(ctx, target, *got, params)
+		} else {
+			out.VPC, d = ownedVPC(ctx, r.meta, target, params)
+		}
 		diags.Append(d...)
 	}
 	if !diags.HasError() {
@@ -930,6 +993,50 @@ func (r *instanceGroupResource) read(ctx context.Context, target clusterTarget, 
 	}
 	out.uid = uidOf(got.Uid)
 	return out, true, diags
+}
+
+func (r *instanceGroupResource) vpcAfterCreate(ctx context.Context, target clusterTarget, group k0rdent.InstanceGroup, params k0rdent.ListVPCsParams) (types.String, diag.Diagnostics) {
+	out, diags := ownedVPC(ctx, r.meta, target, params)
+	if diags.HasError() || !out.IsNull() || r.meta.Wait.OwnedVPCWindow <= 0 {
+		return out, diags
+	}
+
+	expected, d := r.typeDeclaresVPCs(ctx, target.region, group)
+	diags.Append(d...)
+	if !expected {
+		return out, diags
+	}
+	out, d = ownedVPCAfterCreate(ctx, r.meta, target, instanceGroupKind, group.Id, params)
+	diags.Append(d...)
+	return out, diags
+}
+
+func (r *instanceGroupResource) typeDeclaresVPCs(ctx context.Context, region string, group k0rdent.InstanceGroup) (bool, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	warn := func(failed diag.Diagnostics) (bool, diag.Diagnostics) {
+		detail := fmt.Sprintf("The instance group %q settled, but its bound ClusterType version couldn't be read, "+
+			"so whether it owns a VPC couldn't be confirmed. The instance group is ready to use, and state keeps it "+
+			"with `vpc` null after one lookup. Run apply again: it reads the VPC's id and creates anything that uses `vpc`.", group.Id)
+		for _, e := range failed.Errors() {
+			detail += "\n\n" + e.Summary() + "\n\n" + e.Detail()
+		}
+		diags.AddWarning("The instance group's VPC couldn't be confirmed", detail)
+		return false, diags
+	}
+
+	typeID, versionID := refTypeAndVersion(group.ClusterType)
+	id, err := uuid.Parse(versionID)
+	if typeID == "" || err != nil {
+		return warn(diags)
+	}
+	got, err := r.meta.Client.GetClusterTypeVersionWithResponse(ctx, region, typeID, id)
+	if err != nil || got.JSON200 == nil {
+		var failed diag.Diagnostics
+		httpResp, body := got.HTTPResult()
+		addAPIError(&failed, "read the instance group's version of the cluster type", httpResp, body, err)
+		return warn(failed)
+	}
+	return len(got.JSON200.NetworkSchema.Vpcs) > 0, diags
 }
 
 func instanceGroupStateFrom(ctx context.Context, g k0rdent.InstanceGroup, prior instanceGroupModel) (instanceGroupModel, diag.Diagnostics) {
@@ -1021,6 +1128,7 @@ func (r *instanceGroupResource) reader(target clusterTarget, id string) stateRea
 var instanceGroupStates = stateKind[k0rdent.InstanceGroup]{
 	name:     instanceGroupKind,
 	resource: instanceGroupResourceSuffix,
+	uid:      func(g k0rdent.InstanceGroup) string { return uidOf(g.Uid) },
 	long:     true,
 	deleting: string(k0rdent.InstanceGroupStateDeleting),
 	// A delete of a creating group cancels the create, so only an updating one is waited out.

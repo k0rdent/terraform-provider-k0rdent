@@ -8,13 +8,14 @@ The flow:
 
 1. Push a signed tag on `main`, or on the version's release branch.
 2. Dispatch `release-dispatch.yml` from `main`.
-3. A job with no secrets checks the tag.
+3. A job with no secrets checks the tag, builds and scans each release binary,
+   and records their SHA-256 hashes.
 4. A second maintainer approves the `release-signing` environment.
-5. The signing job builds, signs and checks the release, and uploads it to a
-   draft GitHub Release.
-6. The same job checks the draft holds exactly the checked files, then
-   publishes it. The Terraform and OpenTofu registries read the published
-   release.
+5. The signing job rebuilds the provider, signs and checks the release, and
+   uploads it to a draft GitHub Release.
+6. The same job checks its binaries against the scanned builds' hashes and
+   checks the draft holds exactly the checked files, then publishes it. The
+   Terraform and OpenTofu registries read the published release.
 
 The commands below use this shorthand for the repository's API path:
 
@@ -31,7 +32,7 @@ Each needs a repository admin. Check them before a release.
 | Signing key in environment secrets only | Settings, Environments, `release-signing` | `gh api $R/environments/release-signing/secrets --jq '[.secrets[].name] \| sort'` | The three names below |
 | Not at repository scope | Settings, Secrets and variables, Actions | `gh api $R/actions/secrets --jq '[.secrets[].name \| select(startswith("TERRAFORM_PROVIDER_GPG"))]'` | `[]` |
 | Not at organization scope | Organization settings | `gh api $R/actions/organization-secrets --jq '[.secrets[].name \| select(startswith("TERRAFORM_PROVIDER_GPG"))]'` | `[]` |
-| Two or more reviewers, no self-review | `release-signing`, Required reviewers | `gh api $R/environments/release-signing --jq '.protection_rules[] \| select(.type == "required_reviewers") \| {prevent_self_review, reviewers: (.reviewers \| length)}'` | `reviewers` 2 or more, `prevent_self_review: true` |
+| One approval from the required reviewers, no self-review | `release-signing`, Required reviewers | `gh api $R/environments/release-signing --jq '.protection_rules[] \| select(.type == "required_reviewers") \| {prevent_self_review, reviewers: (.reviewers \| length)}'` | `prevent_self_review: true`, and `reviewers` 2 or more, so someone other than the person who started the run can approve |
 | No admin bypass | `release-signing`, "Allow administrators to bypass" | `gh api $R/environments/release-signing --jq .can_admins_bypass` | `false` |
 | Deploys from `main` only | `release-signing`, Deployment branches, "Selected branches and tags" | `gh api $R/environments/release-signing/deployment-branch-policies --jq '[.branch_policies[] \| {name, type}]'` | `[{"name":"main","type":"branch"}]`, and `.deployment_branch_policy` shows `custom_branch_policies: true` |
 | Fork runs get no secrets | Settings, Actions, General | `gh api $R/actions/permissions/fork-pr-workflows-private-repos` | `send_secrets_and_variables: false`, or approval required |
@@ -269,10 +270,18 @@ branch, `release-vMAJOR.MINOR.x`, so `main` can take new work meanwhile.
    - A pushed tag can't be deleted or moved. If it's wrong, cut the next
      version.
 
-5. **Dispatch from `main`**, then find the run:
+5. **Commit the proof, then dispatch from `main`.** The kind and hardware
+   receipts go under `ci/real-api/release-proof/` in a signed commit whose
+   only parent is the tag commit, on a branch other than `main`. TESTING.md
+   says how the receipts are made. Then find the run:
 
    ```sh
-   gh workflow run release-dispatch.yml --ref main -f tag="v$VERSION"
+   git switch -c "release-proof-v$VERSION" "v$VERSION" && \
+   git add ci/real-api/release-proof/kind.json ci/real-api/release-proof/hardware.json && \
+   git commit -S -m "Release proof for v$VERSION" && \
+   git push origin "release-proof-v$VERSION" && \
+   gh workflow run release-dispatch.yml --ref main \
+     -f tag="v$VERSION" -f proof_commit="$(git rev-parse HEAD)"
    gh run list --workflow release-dispatch.yml --limit 1
    ```
 
@@ -384,6 +393,10 @@ branch, `release-vMAJOR.MINOR.x`, so `main` can take new work meanwhile.
 
 The release is built with the Go version in `.go-release-version`. To change
 it, change that file. `make vulncheck` scans under both CI's Go and that one.
+`make vulncheck-binary` builds with that Go too. The secret-free validation job
+scans its builds and passes their SHA-256 hashes to the signing job. Before
+publication, `scripts/check-release-binaries.sh` compares every goreleaser
+binary with that manifest. A missing, extra or changed binary stops the release.
 
 ## If something fails
 

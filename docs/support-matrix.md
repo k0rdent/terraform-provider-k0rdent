@@ -11,6 +11,9 @@ What this provider runs with, and what's not decided yet.
 - CI runs the acceptance suite on the newest patch of each current minor
   version, plus Terraform 1.15.5 as a pinned compatibility line. The matrices
   are in `.github/workflows/ci.yml`. Other versions aren't tested.
+- A release is tested once it's a week old. Terraform releases from
+  2026-12-05 on wait until HashiCorp confirms that the release-signing keys
+  reported leaked that day are rotated.
 - Terraform 1.16.0 to 1.16.4 can empty the state file when an apply is
   interrupted. See [known limitations](known-limitations.md#terraform-1160-to-1164).
 - The nightly run tests Terraform and OpenTofu on the same configuration.

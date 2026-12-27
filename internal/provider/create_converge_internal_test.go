@@ -285,6 +285,25 @@ func TestALostCreateAnswerIsReadBackRatherThanSentAgain(t *testing.T) {
 	}
 }
 
+func TestSuppliedTokenClaimWarningStaysUnchanged(t *testing.T) {
+	detail := claimWarningForTest(t, createKey{id: "c1", token: "token", durableToken: true})
+	want := `The create for cluster "c1" answered 409. Reading it back found it, and its create token matches the one this apply sent, so this apply carries on with it rather than creating another.`
+	if detail != want || strings.Contains(detail, "Another state") {
+		t.Errorf("supplied-token warning changed:\n%s", detail)
+	}
+}
+
+func claimWarningForTest(t *testing.T, key createKey) string {
+	t.Helper()
+	c := convergingCreate{kind: "cluster", key: key}
+	var diags diag.Diagnostics
+	outcome, _, _ := c.claim(&diags, "c1", createLookup{found: true, token: "token", uid: "uid"}, "answered 409", createAnswer{})
+	if outcome != createDone || len(diags.Warnings()) != 1 {
+		t.Fatalf("claim outcome = %v, diagnostics = %v", outcome, diags)
+	}
+	return diags.Warnings()[0].Detail()
+}
+
 // The answer is lost and the cluster does not read back yet, so the create is
 // sent again under the same id and answers 409. The token it carries is this
 // create's, so it is adopted, with a configured id as with a generated one.

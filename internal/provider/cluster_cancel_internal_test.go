@@ -522,11 +522,19 @@ func TestATimedOutWaitSaysTheOperationKeepsRunning(t *testing.T) {
 	// answer and never reached the wait this test is about.
 	ctx := newTestDeadline(t)
 	var reads atomic.Int32
+	var tags map[string]string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/cancel") {
 			t.Error("a timed-out create was cancelled")
 		}
 		if r.Method == http.MethodPost {
+			var body struct {
+				Tags map[string]string `json:"tags"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode create: %v", err)
+			}
+			tags = body.Tags
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			_, _ = fmt.Fprint(w, `{"id":"c1","state":"creating"}`)
@@ -535,7 +543,7 @@ func TestATimedOutWaitSaysTheOperationKeepsRunning(t *testing.T) {
 		if reads.Add(1) == 2 {
 			ctx.expire()
 		}
-		writeJSON(w, map[string]any{"id": "c1", "state": "creating"})
+		writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "creating", "tags": tags})
 	}))
 	t.Cleanup(server.Close)
 

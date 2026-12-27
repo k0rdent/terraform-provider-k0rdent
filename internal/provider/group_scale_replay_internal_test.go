@@ -45,7 +45,7 @@ type scaleCase struct {
 // scaleApply is one Terraform apply of a generated trace. A model run ends at
 // Reapply, and also where the provider ends the apply itself: a scale or a
 // create whose answer is lost fails the apply, which the model folds into
-// one run. A lost DELETE doesn't: the transport resends it.
+// one run. A lost DELETE doesn't: with the UID held, it's read back first.
 type scaleApply struct {
 	writes      []string
 	env         []scaleEnv
@@ -177,19 +177,21 @@ func TestGroupScaleModelReplay(t *testing.T) {
 }
 
 // replayedScaleFamilies are the PoolScale families this replay drives: an
-// instance group scaled in place, refused or replaced. The missing pool and
-// the cluster families are not replayed yet.
+// instance group scaled in place, refused or replaced, and a cluster scaled
+// in place or refused. The missing pool isn't: the fake has no cluster type
+// with a CPU pool and no GPU pool.
 var replayedScaleFamilies = []string{"group-add-and-grow", "group-drop-and-grow", "group-from-zero-refused",
-	"group-add-replacement", "group-mixed-replacement"}
+	"group-add-replacement", "group-mixed-replacement", "cluster-to-zero", "cluster-mixed-grow", "cluster-mixed-guard"}
 
 // scaleReplay drives one generated case against an instance group.
 type scaleReplay struct {
-	c       scaleCase
-	id      string
-	fake    *fakeserver.Fake
-	sender  *formalProxy
-	url     string
-	current applied
+	c          scaleCase
+	id         string
+	collection string
+	fake       *fakeserver.Fake
+	sender     *formalProxy
+	url        string
+	current    applied
 
 	mu          sync.Mutex
 	held        []formalRequest
@@ -199,7 +201,7 @@ type scaleReplay struct {
 	writeIndex  int
 	pending     []scaleEnv
 	wrote       bool
-	resendable  bool
+	applying    bool
 	conflicted  bool
 	reads       int
 	interrupted bool
@@ -209,38 +211,75 @@ type scaleReplay struct {
 
 func newScaleReplay(t *testing.T, fake *fakeserver.Fake, c scaleCase) *scaleReplay {
 	t.Helper()
-	r := &scaleReplay{c: c, fake: fake, id: replayID("fs", c.Name)}
-	r.sender = &formalProxy{fake: fake, path: formalGroupCollection + "/" + r.id}
+	r := &scaleReplay{c: c, fake: fake, id: replayID("fs", c.Name), collection: formalGroupCollection}
+	if c.Trace[0].Scenario.Kind == "cluster" {
+		r.collection = formalCollection
+	}
+	r.sender = &formalProxy{fake: fake, path: r.collection + "/" + r.id}
 	proxy := httptest.NewServer(r)
 	t.Cleanup(proxy.Close)
 	r.url = proxy.URL
 	return r
 }
 
-// groupRun configures the group with the pools given. A negative size leaves
-// the pool out of node_pool.
+// groupRun configures the group, or the cluster, with the pools given. A
+// negative size leaves the pool out of node_pool. A scenario on an affected
+// API runs the provider against the release with the empty pool scale guard.
 func (r *scaleReplay) groupRun(t *testing.T, cpu, gpu int) *protocolRun {
+	t.Helper()
+	env := map[string]string{
+		EnvVar(envClientID):     r.fake.Secrets["FAKE_CLIENT_ID"],
+		EnvVar(envClientSecret): r.fake.Secrets["FAKE_CLIENT_SECRET"],
+	}
+	if r.c.Trace[0].Scenario.Affected {
+		env[EnvVar("API_VERSION")] = "1.3.1-rc.4"
+	}
+	p := &aiProvider{version: "test", lookupEnv: envMap(saEnv(env))}
+	values := map[string]tftypes.Value{
+		"id": str(r.id), "project": str(formalProject), "region": str(formalRegion),
+		"cluster_type": str("/v1/regions/" + formalRegion + "/compute/cluster-types/mixed-cpu-gpu"),
+		"display_name": str("fake-deletes-slowly fake-creates-slowly"),
+		nameNodePool:   r.pools(t, cpu, gpu),
+	}
+	if r.collection == formalCollection {
+		return newProtocolRunWithProvider(t, r.url, clusterResourceSuffix, values, nil, p)
+	}
+	values["allow_replace"] = tftypes.NewValue(tftypes.Bool, true)
+	return newProtocolRunWithProvider(t, r.url, instanceGroupResourceSuffix, values, nil, p)
+}
+
+func (r *scaleReplay) pools(t *testing.T, cpu, gpu int) tftypes.Value {
 	t.Helper()
 	sizes := map[string]attr.Value{"cpu-workers": types.Int64Value(int64(cpu))}
 	if gpu >= 0 {
 		sizes["gpu-workers"] = types.Int64Value(int64(gpu))
 	}
-	value, err := poolMap(t, sizes).ToTerraformValue(t.Context())
+	m := poolMap(t, sizes)
+	if r.collection == formalCollection {
+		m = clusterPoolMap(t, sizes)
+	}
+	value, err := m.ToTerraformValue(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &aiProvider{version: "test", lookupEnv: envMap(saEnv(map[string]string{
-		EnvVar(envClientID):     r.fake.Secrets["FAKE_CLIENT_ID"],
-		EnvVar(envClientSecret): r.fake.Secrets["FAKE_CLIENT_SECRET"],
-	}))}
-	values := map[string]tftypes.Value{
-		"id": str(r.id), "project": str(formalProject), "region": str(formalRegion),
-		"cluster_type":  str("/v1/regions/" + formalRegion + "/compute/cluster-types/mixed-cpu-gpu"),
-		"display_name":  str("fake-deletes-slowly fake-creates-slowly"),
-		nameNodePool:    value,
-		"allow_replace": tftypes.NewValue(tftypes.Bool, true),
+	return value
+}
+
+func clusterPoolMap(t *testing.T, sizes map[string]attr.Value) types.Map {
+	t.Helper()
+	elems := map[string]attr.Value{}
+	for id, size := range sizes {
+		o, d := types.ObjectValue(clusterNodePoolObjectType().AttrTypes, map[string]attr.Value{nameNodeCount: size})
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		elems[id] = o
 	}
-	return newProtocolRunWithProvider(t, r.url, instanceGroupResourceSuffix, values, nil, p)
+	m, d := types.MapValue(clusterNodePoolObjectType(), elems)
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	return m
 }
 
 func (r *scaleReplay) run(t *testing.T) {
@@ -307,7 +346,8 @@ func (r *scaleReplay) runApply(t *testing.T, a *scaleApply, run *protocolRun) {
 	defer cancel()
 	r.mu.Lock()
 	r.apply, r.interrupt, r.writeIndex, r.pending = a, cancel, 0, slices.Clone(a.env)
-	r.wrote, r.reads, r.resendable, r.conflicted, r.interrupted, r.err, r.calls = false, 0, false, false, false, nil, nil
+	r.wrote, r.reads, r.conflicted, r.interrupted, r.err, r.calls = false, 0, false, false, nil, nil
+	r.applying = false
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -325,6 +365,9 @@ func (r *scaleReplay) runApply(t *testing.T, a *scaleApply, run *protocolRun) {
 		return
 	}
 	var result applied
+	r.mu.Lock()
+	r.applying = true
+	r.mu.Unlock()
 	switch {
 	case len(plan.replace) != 0:
 		result = r.replace(ctx, run, refreshed, plan)
@@ -392,7 +435,7 @@ func (r *scaleReplay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	onGroup := req.URL.Path == r.sender.path || strings.HasPrefix(req.URL.Path, r.sender.path+"/") ||
-		(req.Method == http.MethodPost && req.URL.Path == formalGroupCollection)
+		(req.Method == http.MethodPost && req.URL.Path == r.collection)
 	if r.apply == nil || !onGroup {
 		r.relay(req.Context(), w, call)
 		return
@@ -401,7 +444,7 @@ func (r *scaleReplay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *scaleReplay) scripted(ctx context.Context, w http.ResponseWriter, call formalRequest) {
-	if (call.method == http.MethodDelete && r.resendable) || (strings.HasSuffix(call.path, "/scale") && r.conflicted) {
+	if strings.HasSuffix(call.path, "/scale") && r.conflicted {
 		r.resend(ctx, w, call)
 		return
 	}
@@ -418,7 +461,7 @@ func (r *scaleReplay) scripted(ctx context.Context, w http.ResponseWriter, call 
 		r.fail(w, err)
 		return
 	}
-	if !r.interrupted && r.writeIndex == r.apply.stopAfter && r.apply.interruptAt != "" && !r.stepsDue() &&
+	if r.applying && !r.interrupted && r.writeIndex == r.apply.stopAfter && r.apply.interruptAt != "" && !r.stepsDue() &&
 		slices.Contains(phases, r.apply.interruptAt) && (write || r.apply.interruptAt != "send") {
 		r.interrupted = true
 		r.interrupt()
@@ -427,7 +470,6 @@ func (r *scaleReplay) scripted(ctx context.Context, w http.ResponseWriter, call 
 	}
 	if !write {
 		r.reads++
-		r.resendable = false
 		r.read(ctx, w, call)
 		return
 	}
@@ -488,20 +530,18 @@ func (r *scaleReplay) writeCall(ctx context.Context, w http.ResponseWriter, call
 			r.fail(w, fmt.Errorf("the model admits a write whose answer is lost, and the fake answered %d", reply.status))
 			return
 		}
-		r.resendable = call.method == http.MethodDelete
 		w.WriteHeader(http.StatusGatewayTimeout)
 		return
 	}
 	writeReply(w, reply)
 }
 
-// resend serves a write the provider sends again within one model step: the
-// transport's own resend of an idempotent DELETE right after a lost, admitted
-// answer, and scaleOnce's retry of a scale refused because the group was
-// busy. The model takes either as part of the step before, so it is no write
-// of its own and comes before any platform step.
+// resend serves a scale the provider sends again within one model step:
+// scaleOnce's retry of a scale refused because the group was busy. The model
+// takes it as part of the step before, so it is no write of its own and comes
+// before any platform step. With the UID in state, as every replayed group
+// holds it, a lost DELETE is read back, not resent, so a second is a write.
 func (r *scaleReplay) resend(ctx context.Context, w http.ResponseWriter, call formalRequest) {
-	r.resendable = false
 	r.calls = append(r.calls, call.method+" resent")
 	reply, err := r.forward(ctx, call)
 	if err != nil {
@@ -602,8 +642,8 @@ func (r *scaleReplay) platform(ctx context.Context, step scaleEnv) error {
 type groupRow struct {
 	UID, State string
 	NodePools  []struct {
-		NodePool     string
-		DesiredCount int
+		NodePool, ClusterTypeNodePoolID string
+		DesiredCount, NodeCount         int
 	}
 }
 
@@ -618,8 +658,8 @@ func (r *scaleReplay) inspect(ctx context.Context) (groupRow, bool, error) {
 
 func (row groupRow) count(pool string) int {
 	for _, p := range row.NodePools {
-		if p.NodePool == pool {
-			return p.DesiredCount
+		if p.NodePool == pool || p.ClusterTypeNodePoolID == pool {
+			return p.DesiredCount + p.NodeCount
 		}
 	}
 	return 0

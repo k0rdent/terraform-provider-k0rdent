@@ -452,7 +452,7 @@ func (f kindPipelineFixture) runCases(ctx context.Context, cli string) error {
 		"^TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero",
 	} {
 		cmd := exec.Command("make", "-j1", "testacc-pipeline-real", "TF_BIN="+cli, "RUN="+selector, "TESTACC_REAL_PARALLEL=1")
-		cmd.Env = append(f.env.list(), "ACC_REAL_CONFIRM="+gateway.Host, "ACC_REAL_GAPS=subnet-cidr", "ACC_REAL_CLUSTER_TYPE="+f.clusterType(),
+		cmd.Env = append(f.env.List(), "ACC_REAL_CONFIRM="+gateway.Host, "ACC_REAL_GAPS=subnet-cidr", "ACC_REAL_CLUSTER_TYPE="+f.clusterType(),
 			"ACC_REAL_WORKER_POOL=gpu-worker", "ACC_REAL_PIPELINE_PREFIX=acc-pipeline-"+f.Seed,
 			"ACC_REAL_PIPELINE_FAILED_CREATE_BLOCKER=1", "ACC_REAL_PIPELINE_FAILED_CREATE_POOL=",
 			"ACC_REAL_PIPELINE_KIND_CAPACITY_URL="+capacity.URL,

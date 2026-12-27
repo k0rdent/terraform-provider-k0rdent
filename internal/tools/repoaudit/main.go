@@ -23,6 +23,7 @@ import (
 
 const (
 	secretsAudit      = "secrets"
+	workflowAudit     = "workflows"
 	workflowAuditTool = "zizmor"
 	osvAudit          = "osv-scanner"
 	gosecAudit        = "gosec"
@@ -40,8 +41,8 @@ func run(args []string, out, errOut io.Writer) int {
 		}
 		return 0
 	}
-	if len(args) == 0 || !slices.Contains([]string{secretsAudit, "workflows", osvAudit, gosecAudit, repoAdvisoryAudit, "test-hcl", "provider-lint", "examples-lint"}, args[0]) {
-		fmt.Fprintln(errOut, "usage: repoaudit workflows [options] | secrets [--staged | --range BASE..HEAD] | osv-scanner [--test] | gosec BASE_DIRECTORY | repo-advisories [DIRECTORY] | test-hcl <terraform> <terrafmt> | provider-lint <tfproviderlint> | examples-lint <tflint>")
+	if len(args) == 0 || !slices.Contains([]string{secretsAudit, workflowAudit, osvAudit, gosecAudit, repoAdvisoryAudit, "test-hcl", "provider-lint", "examples-lint", "install-cli"}, args[0]) {
+		fmt.Fprintln(errOut, "usage: repoaudit workflows [options] | secrets [--staged | --range BASE..HEAD] | osv-scanner [--test] | gosec BASE_DIRECTORY | repo-advisories [DIRECTORY] | test-hcl <terraform> <terrafmt> | provider-lint <tfproviderlint> | examples-lint <tflint> | install-cli terraform|tofu VERSION")
 		return 2
 	}
 	name, options := args[0], args[1:]
@@ -49,7 +50,7 @@ func run(args []string, out, errOut io.Writer) int {
 	code, err := sys.run(name, options)
 	if err != nil {
 		label := name
-		if name == "workflows" {
+		if name == workflowAudit {
 			label = workflowAuditTool
 		}
 		fmt.Fprintf(errOut, "%s: %v\n", label, err)
@@ -58,8 +59,8 @@ func run(args []string, out, errOut io.Writer) int {
 }
 
 type auditSystem struct {
-	root, temp     string
-	stdout, stderr io.Writer
+	root, temp, cargoHome string
+	stdout, stderr        io.Writer
 }
 
 func (a auditSystem) run(name string, args []string) (int, error) {
@@ -72,11 +73,22 @@ func (a auditSystem) run(name string, args []string) (int, error) {
 		return failure, errors.New("not in a git repository")
 	}
 	a.root = strings.TrimRight(string(dir), "\n")
-	a.temp, err = os.MkdirTemp("", "repoaudit.")
+	var cleanup string
+	if name == workflowAudit {
+		var cacheDir, parent string
+		cacheDir, err = os.UserCacheDir()
+		if err == nil {
+			parent, a.temp, a.cargoHome, err = newZizmorBuildDir(cacheDir)
+		}
+		cleanup = parent
+	} else {
+		a.temp, err = os.MkdirTemp("", "repoaudit.")
+		cleanup = a.temp
+	}
 	if err != nil {
 		return failure, err
 	}
-	defer os.RemoveAll(a.temp)
+	defer os.RemoveAll(cleanup)
 	switch name {
 	case secretsAudit:
 		return a.secrets(args)
@@ -92,6 +104,8 @@ func (a auditSystem) run(name string, args []string) (int, error) {
 		return a.providerLint(args)
 	case "examples-lint":
 		return a.examplesLint(args)
+	case "install-cli":
+		return a.installCLI(args)
 	}
 	return a.invokeAudit(workflowAuditTool, append(append([]string{"--strict-collection", "--no-progress"}, args...), ".")...)
 }
@@ -453,13 +467,13 @@ var providerLintExceptions = map[string]string{
 	"AT004 internal/provider/cluster_create_timeout.go:30:4":   "\"`keep`, the create returns an error and Terraform taints the cluster. With `keep`, the provider \" +",
 	"AT004 internal/provider/cluster_upgrade.go:723:5":         "\"cluster stays `updating` until the platform's reconciler settles it, so this provider \"+",
 	"AT004 internal/provider/provider.go:93:45":                "\"project lives in. `\" + globalRegion + \"` is the control-plane tier, which the provider \" +",
-	"AT004 internal/provider/resource_instance_group.go:104:4": "\"Kubernetes control plane.\\n\\nRequires `region` and `project`, on the provider \" +",
+	"AT004 internal/provider/resource_instance_group.go:105:4": "\"Kubernetes control plane.\\n\\nRequires `region` and `project`, on the provider \" +",
 	"AT004 internal/provider/resource_project.go:105:5":        "\"Unique inside its organization. Omit it and the provider \" +",
 	"AT004 internal/provider/resource_project.go:131:6":        "\"`hosts_projects`. A project's region can't change, so changing this, or the provider \" +",
 	"R009 internal/provider/busy_conflict.go:68:3":             "panic(fmt.Sprintf(\"%s is not decided as waiting out an unsettled 409\", operation))",
 	"R009 internal/provider/transport.go:50:3":                 "panic(\"the client has no operation \" + id)",
 	"R009 internal/tools/fakeapi/churn_test.go:17:4":           panicOnError,
-	"R009 internal/tools/fakeapi/main.go:1422:3":               "panic(\"the fake refuses to settle a cluster failed from active under the same execution\")",
+	"R009 internal/tools/fakeapi/main.go:1514:3":               "panic(\"the fake refuses to settle a cluster failed from active under the same execution\")",
 	"R009 internal/tools/fakeapi/projects.go:185:3":            panicOnError,
 	"R009 internal/tools/fakeapi/run_guard_test.go:61:3":       panicOnError,
 	"R009 internal/tools/fakeapi/serviceaccounts.go:525:3":     panicOnError,

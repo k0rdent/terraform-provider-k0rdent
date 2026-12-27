@@ -957,7 +957,7 @@ func (s *kindStack) writeEnvFile(c [4]string) error {
 		{envVar("CLIENT_ID"), c[0]}, {envVar("CLIENT_SECRET"), c[1]}, {"REAL_API_ORG_CLIENT_ID", c[2]}, {"REAL_API_ORG_CLIENT_SECRET", c[3]},
 		{"REAL_API_CLUSTER_TYPE", kindClusterType}, {"REAL_API_WALKTHROUGH_GAPS", kindGapsNamed}, {"REAL_API_KUBE_CONTEXT", s.ctx},
 		{"REAL_API_TWO_POOL_CLUSTER_TYPE", kindTwoPoolType}, {"REAL_API_TWO_POOL_VERSION_2", s.twoPoolV2},
-		{"REAL_API_CONTROL_PLANE_POOL", kindControlPlane},
+		{"REAL_API_CONTROL_PLANE_POOL", kindControlPlane}, {"KIND_NAMESPACE", s.srcVar("KIND_NAMESPACE")},
 	} {
 		b.WriteString(envLine(kv[0], kv[1]))
 	}

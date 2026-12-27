@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -60,14 +61,22 @@ func TestACreateRunsUnderItsOperationTimeout(t *testing.T) {
 		{"timeouts.create", "5h", 4 * time.Hour, 5 * time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var tags map[string]string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if r.Method == http.MethodPost {
+					var body struct {
+						Tags map[string]string `json:"tags"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Errorf("decode create: %v", err)
+					}
+					tags = body.Tags
 					w.WriteHeader(http.StatusCreated)
 					_, _ = fmt.Fprint(w, `{"id":"c1","state":"creating"}`)
 					return
 				}
-				writeJSON(w, map[string]any{"id": "c1", "state": "active"})
+				writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "active", "tags": tags})
 			}))
 			t.Cleanup(server.Close)
 

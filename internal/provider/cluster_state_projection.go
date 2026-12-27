@@ -10,7 +10,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-func (r *clusterResource) projectAnswer(ctx context.Context, target clusterTarget, a clusterAnswer, prior clusterModel, phase string, action apiCall) (clusterModel, bool, diag.Diagnostics) {
+func (r *clusterResource) projectAnswer(ctx context.Context, target clusterTarget, a clusterAnswer, prior clusterModel, phase string, action apiCall, waitVPC bool) (clusterModel, bool, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	switch a.kind {
 	case clusterGone:
@@ -22,11 +22,11 @@ func (r *clusterResource) projectAnswer(ctx context.Context, target clusterTarge
 		diags.AddError("Could not confirm the cluster's identity", a.identityError(ctx, phase).Error())
 		return clusterModel{}, true, diags
 	}
-	got, diags := r.model(ctx, target, *a.cluster, prior)
+	got, diags := r.model(ctx, target, *a.cluster, prior, waitVPC)
 	return got, true, diags
 }
 
-func (r *clusterResource) model(ctx context.Context, target clusterTarget, c k0rdent.Cluster, prior clusterModel) (clusterModel, diag.Diagnostics) {
+func (r *clusterResource) model(ctx context.Context, target clusterTarget, c k0rdent.Cluster, prior clusterModel, waitVPC bool) (clusterModel, diag.Diagnostics) {
 	out, diags := clusterStateFrom(ctx, c, prior, r.meta.defaultTags())
 	if resolved := out.ClusterTypeResolved.ValueString(); resolved != "" &&
 		prior.ClusterTypeResolved.ValueString() == resolved && !prior.KubernetesVersion.IsUnknown() && !prior.KubernetesVersion.IsNull() {
@@ -40,13 +40,58 @@ func (r *clusterResource) model(ctx context.Context, target clusterTarget, c k0r
 		uid := c.Uid.String()
 		out.uid = uid
 		var d diag.Diagnostics
-		out.VPC, d = ownedVPC(ctx, r.meta, target, k0rdent.ListVPCsParams{ClusterId: &uid})
+		if waitVPC && stateString(c.State) == string(k0rdent.ClusterStateActive) {
+			out.VPC, d = ownedVPCAfterCreate(ctx, r.meta, target, nameCluster, c.Id, k0rdent.ListVPCsParams{ClusterId: &uid})
+		} else {
+			out.VPC, d = ownedVPC(ctx, r.meta, target, k0rdent.ListVPCsParams{ClusterId: &uid})
+		}
 		diags.Append(d...)
 	}
 	if !diags.HasError() {
 		out.VPC = holdVPCThroughTeardown(r.meta, target, releasedInputs(clusterStates, c), out.VPC, prior.VPC)
 	}
 	return out, diags
+}
+
+func ownedVPCAfterCreate(ctx context.Context, meta *Meta, target clusterTarget, ownerKind, ownerID string, params k0rdent.ListVPCsParams) (types.String, diag.Diagnostics) {
+	window := meta.Wait.OwnedVPCWindow
+	if window <= 0 {
+		return ownedVPC(ctx, meta, target, params)
+	}
+	window = min(window, DefaultOwnedVPCWindow)
+	ctx, cancel := context.WithTimeout(ctx, window)
+	defer cancel()
+
+	interval := meta.Wait.OwnedVPCInterval
+	if interval <= 0 {
+		interval = DefaultOwnedVPCInterval
+	}
+	interval = min(interval, DefaultOwnedVPCMaxInterval)
+
+	var diags diag.Diagnostics
+	var out types.String
+	for {
+		var d diag.Diagnostics
+		out, d = ownedVPC(ctx, meta, target, params)
+		if ctx.Err() == nil {
+			diags.Append(d...)
+			if d.HasError() || !out.IsNull() {
+				return out, diags
+			}
+		}
+		if sleepOrCancel(ctx, interval) != nil {
+			break
+		}
+		interval = min(interval*2, DefaultOwnedVPCMaxInterval)
+	}
+
+	diags.AddWarning(
+		fmt.Sprintf("The %s's VPC was not visible after create", ownerKind),
+		fmt.Sprintf("The %s %q settled, but its owned VPC was still not listed when the post-create "+
+			"wait ended. The %s is ready to use, and state keeps it with `vpc` null. Run apply again: "+
+			"it reads the VPC's id and creates anything that uses `vpc`.", ownerKind, ownerID, ownerKind),
+	)
+	return types.StringNull(), diags
 }
 
 func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel, defaults defaultTags) (clusterModel, diag.Diagnostics) {

@@ -33,13 +33,15 @@ jobs:
     name: "health: Validate release tag"
     runs-on: ubuntu-latest
     # Read-only. pull-requests: read lets the release-branch check ask which
-    # pull request merged each commit.
+    # pull request merged each commit. The collaborator permission check uses
+    # the token's implicit metadata read access.
     permissions:
       contents: read
       pull-requests: read
     outputs:
       tag: ${{ steps.validate.outputs.tag }}
       tag_commit: ${{ steps.validate.outputs.tag_commit }}
+      binary_sha256: ${{ steps.scan.outputs.binary_sha256 }}
     steps:
       # fetch-depth: 0 fetches every branch into refs/remotes/origin and every
       # tag, so the step below reads main, the release branch and the tag from
@@ -97,6 +99,31 @@ jobs:
           PROOF_COMMIT: ${{ inputs.proof_commit }}
           ACCEPT_TIER_3_HARDWARE_WAIT: ${{ inputs.accept_tier_3_hardware_wait && '1' || '0' }}
         run: go run ./internal/tools/release proof-commit "$TAG_COMMIT" "$PROOF_COMMIT"
+      # Build and scan the validated tag here, where no signing key exists.
+      # The signing job rebuilds these targets and accepts only identical bytes.
+      # Go records unignored untracked files in its VCS stamp, so both source
+      # trees have to be clean before their builds can be compared.
+      - id: scan
+        name: Scan tagged release binaries and record their hashes
+        env:
+          RELEASE_TAG: ${{ steps.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/tagged"
+          source_status="$(git status --porcelain --untracked-files=all)"
+          if [ -n "$source_status" ]; then
+            git status --short --untracked-files=all
+            echo "::error title=Release source isn't clean::Remove generated and untracked files before scanning."
+            exit 1
+          fi
+          make VERSION="${RELEASE_TAG#v}" \
+            BINARY_SHA256_MANIFEST="$RUNNER_TEMP/release-binaries.sha256" \
+            vulncheck-binary
+          {
+            printf 'binary_sha256<<RELEASE_BINARY_SHA256\n'
+            cat "$RUNNER_TEMP/release-binaries.sha256"
+            printf 'RELEASE_BINARY_SHA256\n'
+          } >> "$GITHUB_OUTPUT"
 
   build-signed-artifacts:
     name: "health: Build signed provider artifacts"
@@ -174,30 +201,30 @@ jobs:
             1|2|3|17) echo "signing key algorithm $algo is accepted by the registry" ;;
             *) echo "::error title=Unsupported signing key algorithm::The registry accepts RSA (1, 2, 3) and DSA (17). This key reports $algo." >&2; exit 1 ;;
           esac
-      - name: Build signed release artifacts
+      - name: Require a clean release source tree
+        run: |
+          set -euo pipefail
+          source_status="$(git status --porcelain --untracked-files=all)"
+          if [ -n "$source_status" ]; then
+            git status --short --untracked-files=all
+            echo "::error title=Release source isn't clean::Remove generated and untracked files before building."
+            exit 1
+          fi
+      # The secret-free job already scanned identical source builds. The next
+      # step compares this build's bytes with its hashes before anything publishes.
+      - name: Build and sign release artifacts
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GNUPGHOME: ${{ runner.temp }}/gnupg
           GPG_KEY_FINGERPRINT: ${{ secrets.TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT }}
           GPG_PASSPHRASE_FILE: ${{ runner.temp }}/gpg-passphrase
         run: make release
-      - name: Validate release artifact layout
-        env:
-          RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
-          # The validator binds the signature to this fingerprint, so it needs
-          # both the keyring and the key it is checking for.
-          GNUPGHOME: ${{ runner.temp }}/gnupg
-          GPG_KEY_FINGERPRINT: ${{ secrets.TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT }}
-        run: |
-          EXPECTED_VERSION="${RELEASE_TAG#v}" REQUIRE_SIGNATURE=true \
-            go run ./internal/tools/release artifacts dist
       - name: Remove the passphrase file
         if: always()
         run: rm -f "$RUNNER_TEMP/gpg-passphrase"
       # The passphrase file going isn't enough: the imported secret key is in
-      # this keyring, and gpg-agent keeps the unlocked key in memory. Signing
-      # and the signature check above are done with both, and nothing after
-      # this point needs them, so neither outlives this step. Always, so a
+      # this keyring, and gpg-agent keeps the unlocked key in memory. Nothing
+      # after this step needs either, so neither outlives it. Always, so a
       # failed build doesn't leave the key behind for the post-job steps.
       - name: Remove the signing keyring
         if: always()
@@ -206,6 +233,27 @@ jobs:
             gpgconf --homedir "$RUNNER_TEMP/gnupg" --kill all || true
           fi
           rm -rf "$RUNNER_TEMP/gnupg"
+      - name: Check the binaries match the scanned builds
+        env:
+          RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
+          SCANNED_BINARY_SHA256: ${{ needs.validate-release-tag.outputs.binary_sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$SCANNED_BINARY_SHA256" > "$RUNNER_TEMP/release-binaries.sha256"
+          EXPECTED_VERSION="${RELEASE_TAG#v}" \
+            scripts/check-release-binaries.sh dist "$RUNNER_TEMP/release-binaries.sha256"
+      - name: Validate release artifact layout
+        env:
+          RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
+          # Only the committed public key enters this keyring. The secret
+          # keyring and its agent are gone before the Go validator builds.
+          GNUPGHOME: ${{ runner.temp }}/gnupg-public
+          GPG_KEY_FINGERPRINT: ${{ secrets.TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT }}
+        run: |
+          install -d -m 700 "$GNUPGHOME"
+          gpg --batch --homedir "$GNUPGHOME" --import docs/signing-key.asc
+          EXPECTED_VERSION="${RELEASE_TAG#v}" REQUIRE_SIGNATURE=true \
+            go run ./internal/tools/release artifacts dist
       - name: Retain signed artifacts for distribution publishing
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:

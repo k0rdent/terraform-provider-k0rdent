@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,37 +13,21 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
-const signingKeySecretMode = "secret"
-
 func main() {
 	os.Exit(run(os.Args[1:], environ(os.Environ()), os.Stdout, os.Stderr))
 }
 
-type env map[string]string
+type env = cliout.Env
 
-func environ(kvs []string) env {
-	e := env{}
-	for _, kv := range kvs {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			e[k] = v
-		}
-	}
-	return e
-}
+var environ = cliout.Environ
 
 func run(args []string, e env, stdout, stderr io.Writer) int {
-	out, errOut := cliout.New(stdout), cliout.New(stderr)
-	code := subcommand(args, e, out, errOut)
-	if err := errors.Join(out.Err(), errOut.Err()); err != nil && code == 0 {
-		errOut.Printf("release: write the output: %v\n", err)
-		return 1
-	}
-	return code
+	return cliout.Run(args, e, stdout, stderr, subcommand)
 }
 
 func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 	if len(args) == 0 {
-		stderr.Println("usage: release tag|proof|proof-commit|artifacts|signatures|signing-key|signing-reminder|hardware|kind|kind-pipeline-fixture ...")
+		stderr.Println("usage: release tag|proof|proof-commit|artifacts|signatures|signing-reminder|hardware|kind|kind-pipeline-fixture ...")
 		return 2
 	}
 	switch args[0] {
@@ -78,12 +61,6 @@ func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 			return 2
 		}
 		return verifySignatures("", args[1], signatureRepo(e), execGHWithStderr(e, io.Discard), stdout, stderr)
-	case "signing-key":
-		if len(args) != 3 || (args[1] != "public" && args[1] != signingKeySecretMode) {
-			stderr.Println("usage: release signing-key public|secret KEYFILE")
-			return 2
-		}
-		return checkSigningKey(args[1], args[2], e, stdout, stderr)
 	case "signing-reminder":
 		if len(args) != 2 {
 			stderr.Println("usage: release signing-reminder DUE_FILE")
@@ -126,7 +103,7 @@ func execGH(e env) gh {
 func execGHWithStderr(e env, stderr io.Writer) gh {
 	return func(args ...string) ([]byte, error) {
 		cmd := exec.Command("gh", args...)
-		cmd.Env = e.list()
+		cmd.Env = e.List()
 		cmd.Stderr = stderr
 		out, err := cmd.Output()
 		if err != nil {
@@ -134,12 +111,4 @@ func execGHWithStderr(e env, stderr io.Writer) gh {
 		}
 		return out, nil
 	}
-}
-
-func (e env) list() []string {
-	var kvs []string
-	for k, v := range e {
-		kvs = append(kvs, k+"="+v)
-	}
-	return kvs
 }

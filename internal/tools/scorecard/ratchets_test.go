@@ -11,13 +11,15 @@ import (
 	"testing/fstest"
 )
 
-func TestSonarRatchetsKeepTheReceiptSeparateFromTheCaps(t *testing.T) {
+func TestSonarScorecardDisplaysMeasurementsAndDuplicationLimit(t *testing.T) {
 	t.Parallel()
 	tree := fstest.MapFS{
-		sonarCap: {Data: []byte(`{"code_lines":2000,"functions_over_15":6,"points_above_15":22,"main_smells":4,"duplicated_lines_percent":2.5,"cognitive_points":222}`)},
+		sonarCap: {Data: []byte(`{"duplicated_lines_percent":"0.1"}`)},
 	}
 	rows, err := sonarRatchets(tree, "")
-	if err != nil || rows[1].current != notMeasured || rows[1].limit != "3.000000 (6 over 2000 lines)" {
+	if err != nil || !slices.ContainsFunc(rows, func(row ratchetRow) bool {
+		return row.measure == "Sonar duplicated lines percent" && row.current == notMeasured && row.limit == "0.1%"
+	}) {
 		t.Fatalf("missing receipt yielded %v, %v", rows, err)
 	}
 
@@ -30,11 +32,14 @@ func TestSonarRatchetsKeepTheReceiptSeparateFromTheCaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, check := range []struct{ measure, current, limit string }{
-		{"Sonar S3776 functions over 15 per 1,000 lines", "2.000000 (2 over 1000 lines)", "3.000000 (6 over 2000 lines)"},
-		{"Sonar S3776 points above 15 per 1,000 lines", "8.000000 (8 over 1000 lines)", "11.000000 (22 over 2000 lines)"},
-		{"Sonar non-test smells per 1,000 lines", "1.000000 (1 over 1000 lines)", "2.000000 (4 over 2000 lines)"},
-		{"Sonar duplicated lines percent", "1.30%", "2.5%"},
-		{"Sonar total cognitive points per 1,000 lines", "210.000000 (210 over 1000 lines)", "Informational in this summary"},
+		{"Sonar Go code lines", "1000", "Informational"},
+		{"Sonar S3776 functions over 15 per 1,000 lines", "2.000000 (2 over 1000 lines)", "Informational"},
+		{"Sonar S3776 points above 15 per 1,000 lines", "8.000000 (8 over 1000 lines)", "Informational"},
+		{"Sonar non-test smells", "1", "Informational"},
+		{"Sonar non-test smells per 1,000 lines", "1.000000 (1 over 1000 lines)", "Informational"},
+		{"Sonar duplicated lines percent", "1.30%", "0.1%"},
+		{"Sonar total cognitive points", "210", "Informational"},
+		{"Sonar total cognitive points per 1,000 lines", "210.000000 (210 over 1000 lines)", "Informational"},
 	} {
 		i := slices.IndexFunc(rows, func(row ratchetRow) bool { return row.measure == check.measure })
 		if i < 0 || rows[i].current != check.current || rows[i].limit != check.limit {

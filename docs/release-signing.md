@@ -82,7 +82,7 @@ the secrets, checks the signature against `signing-key.asc`, and fails if:
 - GitHub signs with a subkey that isn't the newest one committed, or isn't
   committed at all
 
-`go run ./internal/tools/release signing-key` does the checking, and
+`go run ./internal/tools/release/signingkey` does the checking, and
 `make signing-key-check-test` proves each refusal against throwaway keys.
 
 The nightly reads `signing-key.asc` with no secret. It warns once the signing
@@ -114,12 +114,22 @@ Run the commands below from the repository root.
 | `go run ./internal/tools/release tag` | Validate the tag from the dispatch environment. |
 | `go run ./internal/tools/release artifacts [DIR]` | Check the build output, checksums and signature. |
 | `go run ./internal/tools/release signatures BASE..HEAD` | Check commit signatures with GitHub. |
-| `go run ./internal/tools/release signing-key public\|secret KEYFILE` | Check the public key or test the configured signing secret. |
+| `go run ./internal/tools/release/signingkey public\|secret KEYFILE` | Check the public key or test the configured signing secret. |
 | `go run ./internal/tools/release signing-reminder DUE_FILE` | Update the key rotation issue from the latest check. |
 
 Exit status 0 means the check passed, 1 means it refused and 2 means the
-command was used incorrectly. The release checks use the Go standard
-library and local packages so jobs holding a token can run without third-party Go modules.
+command was used incorrectly. The signing-key check builds from the Go
+standard library and local packages only. The other release checks use
+third-party Go modules, so jobs running those checks need those module
+sources available when they build the tool.
+
+While the release job holds the imported secret key, it checks the key with
+`gpg` and runs `make release`. That target installs and runs the pinned
+goreleaser, which runs the pinned syft and calls `gpg` to sign the checksums
+and SBOMs. The job then removes the passphrase, stops `gpg-agent` and removes
+the secret keyring. No artifact validation runs beside the secret key.
+After cleanup, the artifact validator imports `docs/signing-key.asc` into a
+separate public-only keyring and verifies the signatures there.
 
 ## The API client
 

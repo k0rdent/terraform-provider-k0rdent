@@ -454,7 +454,7 @@ func TestAKeptCreateSavesTheExecutionItsPollLearned(t *testing.T) {
 	}
 	pending := protocolCreateRecord(t, got.private)
 	if pending != (createRecord{UID: uid, Execution: "original"}) {
-		t.Errorf("pending create = %+v, want the polled execution", pending)
+		t.Errorf("pending create = %+v, want the polled execution without a durable token mark", pending)
 	}
 }
 

@@ -77,6 +77,9 @@ type upgradeAPI struct {
 	// with settlingScaleBody first, as while its quota accounting settles.
 	settlingScales    int
 	settlingScaleBody string
+	// busyScales is how many scales find the cluster `updating` and are
+	// refused with a bare 409, as when another scale lands just before.
+	busyScales int
 
 	// busyUpgrades is how many upgrades find that another run started an
 	// operation on the cluster just before them: each is refused with the
@@ -290,6 +293,10 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 		defer a.mu.Unlock()
 		n := req.NodePools[0].NodeCount
 		a.calls = append(a.calls, fmt.Sprint("scale ", n))
+		if a.busyScales > 0 {
+			a.busyScales--
+			a.state = "updating"
+		}
 		switch {
 		case a.state != "active":
 			refuseWith(w, http.StatusConflict)

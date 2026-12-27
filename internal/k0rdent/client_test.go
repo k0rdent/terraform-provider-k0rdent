@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -269,6 +271,85 @@ func TestNew_ValidatesTheEndpoint(t *testing.T) {
 		if (err == nil) != tc.ok {
 			t.Errorf("New(%q) error = %v, want ok = %v", tc.endpoint, err, tc.ok)
 		}
+	}
+}
+
+// Go's proxy environment is process-wide and cached. Run the request in a
+// fresh process so HTTP_PROXY is known to come from this test.
+func TestNew_LocalhostTrailingDotBypassesProxy(t *testing.T) {
+	const helper = "K0RDENT_LOOPBACK_PROXY_HELPER"
+	if os.Getenv(helper) == "1" {
+		// Resolve the fully qualified localhost name explicitly so local DNS
+		// doesn't decide whether this test can exercise proxy selection.
+		transport := ownPool().(*http.Transport)
+		dial := transport.DialContext
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if host, port, err := net.SplitHostPort(address); err == nil && host == "localhost." {
+				address = net.JoinHostPort("127.0.0.1", port)
+			}
+			return dial(ctx, network, address)
+		}
+		c, err := New(os.Getenv("K0RDENT_LOOPBACK_ENDPOINT"),
+			WithCredential(NewServiceAccountCredential("sa-tf@vendor.iam", "k0r_secret", nil)),
+			WithTransport(transport))
+		if err != nil {
+			t.Fatal(err)
+		}
+		read(t, c)
+		return
+	}
+
+	api := func(mints, reads *atomic.Int64) http.Handler {
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /v1/regions/global/auth/token", func(w http.ResponseWriter, _ *http.Request) {
+			mints.Add(1)
+			mintOK(w)
+		})
+		mux.HandleFunc("GET /v1/regions/{region}/compute/cluster-types", func(w http.ResponseWriter, _ *http.Request) {
+			reads.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"clusterTypes":[]}`)
+		})
+		return mux
+	}
+	var originMints, originReads atomic.Int64
+	origin := httptest.NewServer(api(&originMints, &originReads))
+	t.Cleanup(origin.Close)
+	var proxyHits atomic.Int64
+	var proxyBody atomic.Value
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		if strings.HasSuffix(r.URL.Path, "/auth/token") {
+			proxyBody.Store(string(body))
+		}
+		api(new(atomic.Int64), new(atomic.Int64)).ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	for _, name := range []string{"HTTP_PROXY", "http_proxy"} {
+		t.Setenv(name, proxy.URL)
+	}
+	for _, name := range []string{"NO_PROXY", "no_proxy"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv(helper, "1")
+	t.Setenv("K0RDENT_LOOPBACK_ENDPOINT", strings.Replace(origin.URL, "127.0.0.1", "localhost.", 1))
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNew_LocalhostTrailingDotBypassesProxy$")
+	cmd.Env = os.Environ()
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the loopback request failed: %v\n%s", err, output)
+	}
+	if got := proxyHits.Load(); got != 0 {
+		body, _ := proxyBody.Load().(string)
+		t.Errorf("the proxy received %d requests, want none. Last body: %q", got, body)
+	}
+	if got := originMints.Load(); got != 1 {
+		t.Errorf("the origin received %d mints, want one", got)
+	}
+	if got := originReads.Load(); got != 1 {
+		t.Errorf("the origin received %d reads, want one", got)
 	}
 }
 

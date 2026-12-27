@@ -61,6 +61,10 @@ func scaleGroupWithin(t *testing.T, server *httptest.Server, timeout, window tim
 }
 
 func scaleGroupWithMeta(meta *Meta) diag.Diagnostics {
+	return scaleGroupWithMetaAndUID(meta, "")
+}
+
+func scaleGroupWithMetaAndUID(meta *Meta, uid string) diag.Diagnostics {
 	r := &instanceGroupResource{meta: meta}
 	var body k0rdent.InstanceGroupScaleRequest
 	pools := derefOrNil(body.NodePools)
@@ -68,7 +72,7 @@ func scaleGroupWithMeta(meta *Meta) diag.Diagnostics {
 	entry.NodePool, entry.Size = "workers", 3
 	pools = append(pools, entry)
 	body.NodePools = &pools
-	return r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", "", body)
+	return r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", uid, body)
 }
 
 func diagText(diags diag.Diagnostics) string {
@@ -96,6 +100,217 @@ func TestInstanceGroupScaleRetriesTheSettlingConflict(t *testing.T) {
 	server, posts := groupServer(t, "active", 2, http.StatusConflict, settlingBody)
 	if diags := scaleGroup(t, server, time.Minute); diags.HasError() || posts.Load() != 3 {
 		t.Errorf("posts=%d diags=%s", posts.Load(), diagText(diags))
+	}
+}
+
+// A busy answer is a boundary, not permission to write to whatever later
+// takes the group's id. The resend first confirms the held uid again.
+func TestInstanceGroupScaleRechecksTheUIDBeforeAResend(t *testing.T) {
+	posts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			posts++
+			if posts == 1 {
+				w.WriteHeader(http.StatusConflict)
+				if _, err := io.WriteString(w, settlingBody); err != nil {
+					t.Errorf("write: %v", err)
+				}
+				return
+			}
+		}
+		body := `{"id":"g1","clusterType":"/v1/regions/test/compute/cluster-types/t","uid":"` + otherUpdateUID +
+			`","state":"active","nodePools":[{"nodePool":"workers","desiredCount":2}]}`
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	var body k0rdent.InstanceGroupScaleRequest
+	if err := json.Unmarshal([]byte(`{"nodePools":[{"nodePool":"workers","size":3}]}`), &body); err != nil {
+		t.Fatal(err)
+	}
+	r := &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	diags := r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", heldUpdateUID, body)
+	if posts != 1 || !diags.HasError() {
+		t.Fatalf("posts=%d, diagnostics=%s, want the resend refused", posts, diagText(diags))
+	}
+	containsAll(t, "the resend's identity error", diagText(diags), "changed identity", otherUpdateUID)
+}
+
+func refusedResendCheckHandler(t *testing.T, posts, reads *atomic.Int32) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			w.WriteHeader(http.StatusConflict)
+			if _, err := io.WriteString(w, settlingBody); err != nil {
+				t.Errorf("write: %v", err)
+			}
+			return
+		}
+		if reads.Add(1) > 1 {
+			<-r.Context().Done()
+			return
+		}
+		if _, err := io.WriteString(w, `{"id":"g1","clusterType":"/v1/regions/test/compute/cluster-types/t","uid":"`+
+			heldUpdateUID+`","state":"active","nodePools":[{"nodePool":"workers","desiredCount":2}]}`); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	})
+}
+
+// An interrupted read refuses the resend, so no scale request is in flight.
+func TestInstanceGroupScaleRefusedResendCheckIsNotInFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var posts, reads atomic.Int32
+		meta := &Meta{
+			Client: testHandlerClient(t, refusedResendCheckHandler(t, &posts, &reads)),
+			Region: "test", Project: "test",
+			Wait: waitConfig{
+				Timeout: 100 * time.Millisecond, Interval: time.Microsecond,
+				ProvisionalFailureWindow: time.Minute,
+			},
+		}
+		diags := scaleGroupWithMetaAndUID(meta, heldUpdateUID)
+		text := diagText(diags)
+		if !diags.HasError() || posts.Load() != 1 {
+			t.Fatalf("posts=%d diagnostics=%s, want only the refused scale", posts.Load(), text)
+		}
+		if strings.Contains(text, "scale request was on its way") || strings.Contains(text, "may have admitted") {
+			t.Errorf("the refused resend check is reported as a scale in flight:\n%s", text)
+		}
+	})
+}
+
+type transientResendCheckCase struct {
+	name      string
+	code      int
+	drop      bool
+	wantPosts int32
+	wantReads int32
+	wantError string
+}
+
+// A missing group or a permanent read failure refuses the resend. A temporary
+// read failure is retried, with a fresh read before the next scale request.
+func TestInstanceGroupScaleRetriesATransientResendCheck(t *testing.T) {
+	for _, tc := range []transientResendCheckCase{
+		{name: "404", code: http.StatusNotFound, wantPosts: 1, wantReads: 2, wantError: "disappeared"},
+		{name: "500", code: http.StatusInternalServerError, wantPosts: 1, wantReads: 2, wantError: "the infrastructure service did not answer"},
+		{name: "502", code: http.StatusBadGateway, wantPosts: 2, wantReads: 3},
+		{name: "504", code: http.StatusGatewayTimeout, wantPosts: 2, wantReads: 3},
+		{name: "403", code: http.StatusForbidden, wantPosts: 1, wantReads: 2, wantError: "the infrastructure service did not answer"},
+		{name: "429", code: http.StatusTooManyRequests, wantPosts: 1, wantReads: 2, wantError: "the infrastructure service did not answer"},
+		{name: "503", code: http.StatusServiceUnavailable, wantPosts: 2, wantReads: 3},
+		{name: "dropped connection", drop: true, wantPosts: 2, wantReads: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkTransientResendCheck(t, tc)
+		})
+	}
+}
+
+func checkTransientResendCheck(t *testing.T, tc transientResendCheckCase) {
+	t.Helper()
+	meta, posts, reads := transientResendCheckMeta(t, tc)
+	diags := scaleGroupWithMetaAndUID(meta, heldUpdateUID)
+	checkTransientResendCheckResult(t, tc, diags, posts.Load(), reads.Load())
+}
+
+func transientResendCheckMeta(t *testing.T, tc transientResendCheckCase) (*Meta, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	var posts, reads atomic.Int32
+	server := httptest.NewServer(transientResendCheckHandler(t, tc, &posts, &reads))
+	t.Cleanup(server.Close)
+	client, err := k0rdent.NewClientWithResponses(server.URL, k0rdent.WithHTTPClient(doerFunc(func(req *http.Request) (*http.Response, error) {
+		if tc.drop && req.Method == http.MethodGet && reads.Load() == 1 {
+			reads.Add(1)
+			return nil, io.ErrUnexpectedEOF
+		}
+		return server.Client().Do(req)
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Meta{
+		Client: client, Region: "test", Project: "test",
+		Wait: waitConfig{
+			Timeout: time.Minute, Interval: time.Microsecond,
+			ProvisionalFailureWindow: time.Minute,
+		},
+	}, &posts, &reads
+}
+
+func transientResendCheckHandler(t *testing.T, tc transientResendCheckCase, posts, reads *atomic.Int32) http.Handler {
+	t.Helper()
+	group := `{"id":"g1","clusterType":"/v1/regions/test/compute/cluster-types/t","uid":"` + heldUpdateUID +
+		`","state":"active","nodePools":[{"nodePool":"workers","desiredCount":2}]}`
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body := group
+		if r.Method == http.MethodPost && posts.Add(1) == 1 {
+			w.WriteHeader(http.StatusConflict)
+			body = settlingBody
+		} else if r.Method == http.MethodGet && reads.Add(1) == 2 && !tc.drop {
+			w.WriteHeader(tc.code)
+			body = unconfirmed
+		}
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	})
+}
+
+func checkTransientResendCheckResult(t *testing.T, tc transientResendCheckCase, diags diag.Diagnostics, posts, reads int32) {
+	t.Helper()
+	text := diagText(diags)
+	if posts != tc.wantPosts || reads != tc.wantReads {
+		t.Errorf("posts=%d reads=%d, want posts=%d reads=%d", posts, reads, tc.wantPosts, tc.wantReads)
+	}
+	if tc.wantError == "" {
+		if diags.HasError() {
+			t.Errorf("diagnostics=%s, want the scale to land", text)
+		}
+		return
+	}
+	if !diags.HasError() || !strings.Contains(text, tc.wantError) {
+		t.Errorf("diagnostics=%s, want an error containing %q", text, tc.wantError)
+	}
+	if tc.code != http.StatusNotFound && strings.Contains(text, "disappeared") {
+		t.Errorf("the platform's error was reported as a missing group: %s", text)
+	}
+}
+
+// A temporary read failure while checking a conflict doesn't end the wait.
+func TestInstanceGroupScaleRetriesATransientConflictCheck(t *testing.T) {
+	var posts, reads atomic.Int32
+	group := `{"id":"g1","clusterType":"/v1/regions/test/compute/cluster-types/t","uid":"` + heldUpdateUID +
+		`","state":"active","nodePools":[{"nodePool":"workers","desiredCount":2}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body := group
+		if r.Method == http.MethodPost && posts.Add(1) == 1 {
+			w.WriteHeader(http.StatusConflict)
+			body = settlingBody
+		} else if r.Method == http.MethodGet && reads.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			body = unconfirmed
+		}
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	}))
+	defer server.Close()
+	meta := testClusterMeta(t, server.URL, time.Minute)
+	meta.Wait.Interval = time.Microsecond
+	meta.Wait.ProvisionalFailureWindow = time.Minute
+	diags := scaleGroupWithMetaAndUID(meta, heldUpdateUID)
+	if diags.HasError() || posts.Load() != 2 || reads.Load() != 2 {
+		t.Fatalf("posts=%d reads=%d diagnostics=%s, want an active group read before the resend",
+			posts.Load(), reads.Load(), diagText(diags))
 	}
 }
 

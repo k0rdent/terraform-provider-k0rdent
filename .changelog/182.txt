@@ -1,0 +1,91 @@
+```release-note:bug
+resource/k0rdent_instance_group: Preserve a replacement instance group during destroy. Terraform checks its UID before cleanup requests, including retries, and warns when it drops the stale state binding.
+```
+
+```release-note:bug
+resource/k0rdent_security_group: Preserve a replacement security group during destroy. Terraform checks its UID before cleanup requests, including retries, and warns when it drops the stale state binding.
+```
+
+```release-note:bug
+resource/k0rdent_network: Preserve a replacement network during destroy. Terraform checks its UID before cleanup requests, including retries, and warns when it drops the stale state binding.
+```
+
+```release-note:bug
+resource/k0rdent_subnet: Preserve a replacement subnet during destroy. Terraform checks its UID before cleanup requests, including retries, and warns when it drops the stale state binding.
+```
+
+```release-note:bug
+resource/k0rdent_vpc_peering: Preserve a replacement VPC peering during destroy. Terraform checks its UID before cleanup requests, including retries, and warns when it drops the stale state binding.
+```
+
+```release-note:bug
+resource/k0rdent_file_store: Preserve a replacement file store during destroy. Terraform checks its UID before cleanup requests, including retries, and warns when it drops the stale state binding.
+```
+
+```release-note:bug
+resource/k0rdent_vpc_security_groups: Preserve the security groups of a replacement VPC during destroy. Terraform checks the VPC UID before cleanup requests and warns when it drops the stale state binding.
+```
+
+```release-note:bug
+resource/k0rdent_project: Fix a destroy deleting another project that took the same ID after the last refresh, or after the last state write under `-refresh=false`. The destroy now reads the project before each delete it sends, after its check of what the project holds and on resends, and when its UID isn't the one state holds it sends nothing to it, drops the resource from state, and warns that another project holds the ID
+```
+
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Recover an interrupted scale when the cluster already holds every requested pool size
+```
+
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: When a create with `adopt_only = false` reaches `active`, wait up to 2 minutes for the platform to list the cluster's VPC. If the list stays empty, keep the cluster in state with `vpc` null and warn that the next apply picks it up
+```
+
+```release-note:bug
+resource/k0rdent_instance_group: When the bound ClusterType version declares VPCs and create reaches `active`, wait up to 2 minutes for the platform to list the instance group's VPC. If the list stays empty or the version can't be read, keep the instance group in state with `vpc` null and warn that the next apply picks it up
+```
+
+```release-note:bug
+resource/k0rdent_subnet: Refuse a malformed `exclude_ranges` value at plan, naming the value and the accepted forms. It used to pass plan and fail at apply
+```
+
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Wait out a scale refused while another operation runs, so the apply after an interrupted scale finishes instead of failing with 409
+```
+
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Stop saving SSH key fingerprints after adopting a cluster when this configuration did not send those keys
+```
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Escape terminal control characters in SSH fingerprint transport errors
+```
+```release-note:bug
+resource/k0rdent_instance_group: Refuse an update or scale resend when the held UID no longer matches the group. A refused resend check no longer reports a scale as in flight, and transient identity read failures retry within the existing wait
+```
+```release-note:bug
+resource/k0rdent_instance_group: Escape terminal control characters in pool read errors
+```
+```release-note:bug
+resource/k0rdent_file_store: Refuse an update when the platform returns a different UID from the one held in private state. No update is sent
+```
+```release-note:bug
+resource/k0rdent_network: Refuse an update when the platform returns a different UID from the one held in private state. No update is sent
+```
+```release-note:bug
+resource/k0rdent_security_group: Refuse an update when the platform returns a different UID from the one held in private state. No update is sent
+```
+```release-note:bug
+resource/k0rdent_project: Refuse an update when the platform returns a different UID from the one held in private state. No update is sent
+```
+```release-note:bug
+resource/k0rdent_project: Fix deletion checking only the configured region or treating an unreadable holdings list as empty. Deleting a legacy regionless project now checks every project-hosting region, and deletion refuses when a holdings list never settles
+```
+```release-note:bug
+resource/k0rdent_vpc_security_groups: Refuse an update when the platform returns a different UID from the one held in private state. No update is sent
+```
+```release-note:bug
+resource/k0rdent_vpc_security_groups: Fix deletion treating an unsettled security group list as proof that no default group exists. The delete now refuses the write
+```
+```release-note:bug
+resource/k0rdent_webhook_subscription: Keep URL userinfo out of parse and scheme validation errors
+```
+```release-note:bug
+provider: Treat trailing-dot loopback hostnames as loopback and bypass proxies for their token mints
+```
