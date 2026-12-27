@@ -12,7 +12,9 @@ const maxBuildAndTestShellLines = 148
 func TestBuildAndTestScriptsHaveNotGrown(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
-	tracked := gitIn(t, root, "ls-files", "-z", "--", "*.sh", "*.bash", "*.py")
+	// Testdata holds inputs and fixtures for tests. The budget covers
+	// scripts that implement the build and test workflow.
+	tracked := gitIn(t, root, "ls-files", "-z", "--", "*.sh", "*.bash", "*.py", ":(exclude,glob)**/testdata/**")
 	shellLines := 0
 	for _, name := range strings.Split(tracked, "\x00") {
 		if name == "" || strings.HasPrefix(name, "examples/") {

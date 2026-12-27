@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -94,7 +95,11 @@ func (l inventoryList) rows(ctx context.Context) ([]inventoryRow, error) {
 			tokens[next], query.token = true, &next
 			continue
 		}
-		offset += int32(len(rows))
+		count := len(rows)
+		if count > math.MaxInt32 || int64(offset)+int64(count) > math.MaxInt32 {
+			return all, fail("reading %s exceeded the maximum API page offset", l.path)
+		}
+		offset += int32(count)
 		var total *int64
 		if raw := page["totalCount"]; raw != nil && json.Unmarshal(raw, &total) != nil {
 			return all, fail("reading %s returned an invalid totalCount", l.path)
@@ -328,13 +333,17 @@ type destroyInventory struct {
 	managedResources          map[string]struct{}
 }
 
-func (r *tfRun) destroyAndCheck(ctx context.Context, name, dir, region, project, retainedProject string, targets ...string) error {
+func (r *tfRun) destroyAndCheck(ctx context.Context, name, dir, region, project, retainedProject string, actions ...tfAction) error {
 	var types map[string]struct{}
 	var coverageErr error
 	if r.inventory != nil && r.inventory.managedResources != nil {
 		types, coverageErr = r.managedTypes(dir)
 	}
-	err := r.step(ctx, name, dir, append([]string{"destroy", flagAutoApprove, flagNoInput}, targets...)...)
+	action := tfAction{operation: tfDestroy}
+	if len(actions) != 0 {
+		action = actions[0]
+	}
+	err := r.step(ctx, name, dir, action)
 	if r.inventory == nil || err == errStopped {
 		return stopped(err)
 	}
@@ -365,19 +374,19 @@ func (r *tfRun) destroyWalkthrough(ctx context.Context, name, dir string, pick w
 	step := name + "-destroy"
 	if r.inventory != nil && walkthroughOwnProject(name) {
 		// The gateway stops serving regional lists once the project is gone.
-		out, err := r.output(dir, "state", "list")
+		out, err := r.output(dir, tfAction{operation: tfStateLS})
 		if err != nil {
 			return fmt.Errorf("%s: list Terraform state for the staged destroy: %w", step, err)
 		}
 		var targets []string
 		for addr := range strings.FieldsSeq(string(out)) {
 			if !strings.HasPrefix(addr, "data.") && !strings.HasPrefix(addr, resourceName("project")+".") {
-				targets = append(targets, "-target="+addr)
+				targets = append(targets, addr)
 			}
 		}
 		project := prefix + "-walkthrough"
 		if len(targets) > 0 {
-			err = r.destroyAndCheck(ctx, step+"-resources", dir, pick.Region, project, project, targets...)
+			err = r.destroyAndCheck(ctx, step+"-resources", dir, pick.Region, project, project, tfAction{operation: tfDestroy, addresses: targets})
 		} else {
 			err = r.checkDestroyInventory(ctx, step+"-resources", pick.Region, project, project)
 		}

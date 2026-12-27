@@ -10,17 +10,28 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 var apiImage = regexp.MustCompile(`/k0r-[a-z-]*:(.*)$`)
 
-func stackAPIVersion(kubeContext string) (string, error) {
-	out, err := exec.Command("kubectl", "--context", kubeContext, "get", "deploy", "--all-namespaces", "-o", //nolint:gosec // the stack's own context
-		`jsonpath={range .items[*]}{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{end}`).Output()
+func stackAPIVersion(ctx context.Context, kubeContext string) (string, error) {
+	const imageJSONPath = `jsonpath={range .items[*]}{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{end}`
+	// #nosec G204 G702 -- Pin makes the selected kubectl path absolute and checks it is a regular file. The context occupies one --context=value argument and the deployment query and JSONPath are fixed.
+	cmd := exec.CommandContext(ctx, "kubectl", "--context="+kubeContext, "get", "deploy", "--all-namespaces", "-o", imageJSONPath)
+	if err := execpath.Pin(cmd); err != nil {
+		return "", fail("could not locate kubectl: %w", err)
+	}
+	cmd.WaitDelay = 100 * time.Millisecond
+	out, err := cmd.Output()
 	if err != nil {
-		return "", fail("could not read the API's deployments from kube context %s. Set REAL_API_KUBE_CONTEXT to the stack's", kubeContext)
+		if ctx.Err() != nil {
+			return "", fail("could not read the API's deployments from kube context %s: %w", kubeContext, errors.Join(ctx.Err(), err))
+		}
+		return "", fail("could not read the API's deployments from kube context %s: %v. Set REAL_API_KUBE_CONTEXT to the stack's", kubeContext, err)
 	}
 	var tags []string
 	for _, img := range strings.Split(string(out), "\n") {
@@ -81,7 +92,7 @@ func (s stackEnv) vet(ctx context.Context, o *output, repo, why string) (string,
 	if err != nil {
 		return "", err
 	}
-	have, err := stackAPIVersion(kubeContext())
+	have, err := stackAPIVersion(ctx, kubeContext())
 	if err != nil {
 		return "", err
 	}

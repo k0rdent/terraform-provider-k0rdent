@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
@@ -38,7 +40,7 @@ import (
 // It's here, not in the check, because it signs in as the stack's
 // administrator and publishes a catalog through operations no tenant has,
 // which the provider's client doesn't hold.
-func TestRealAPIStack(t *testing.T) { //nolint:paralleltest // it runs alone, from its make target
+func TestRealAPIStack(t *testing.T) {
 	if os.Getenv("REAL_API_STACK") != "1" {
 		t.Skip("make real-api-stack sets REAL_API_STACK=1")
 	}
@@ -134,7 +136,7 @@ func checkStackInputs(o *output, repo string) (*kindStack, error) {
 	if s.src == "" {
 		return nil, errors.New("REAL_API_SOURCE is not set. Check out the platform API's source at the version in ci/real-api/api-version and set REAL_API_SOURCE to it. TESTING.md has the steps")
 	}
-	if mk, err := os.ReadFile(filepath.Join(s.src, "Makefile")); err != nil || !regexp.MustCompile(`(?m)^kind-install:`).Match(mk) { //nolint:gosec // the API source the runner named
+	if mk, err := os.ReadFile(filepath.Join(s.src, "Makefile")); err != nil || !regexp.MustCompile(`(?m)^kind-install:`).Match(mk) {
 		return nil, fail("%s has no kind-install make target. REAL_API_SOURCE must be the platform API's source checkout", s.src)
 	}
 	offset := cmp.Or(os.Getenv("REAL_API_PORT_OFFSET"), "6000")
@@ -179,7 +181,7 @@ func manifestField(manifest, k string) string {
 
 // srcVar is a variable of the API source's Makefile.
 func (s *kindStack) srcVar(name string) string {
-	cmd := exec.Command("make", "-s", "--no-print-directory", "-C", s.src, "-f", "Makefile", "-f", "-", "real-api-print") //nolint:gosec // the API source's own make
+	cmd := exec.Command("make", "-s", "--no-print-directory", "-C", s.src, "-f", "Makefile", "-f", "-", "real-api-print")
 	cmd.Stdin = strings.NewReader(fmt.Sprintf("real-api-print:\n\t@printf \"%%s\\n\" \"$(%s)\"\n", name))
 	out, err := cmd.Output()
 	if err != nil {
@@ -195,7 +197,7 @@ func (s *kindStack) url(port int) string { return "http://localhost:" + strconv.
 func (s *kindStack) logged(ctx context.Context, name, next string, f func(io.Writer) error) error {
 	log := filepath.Join(s.logs, name+".log")
 	s.o.note("%s: log in %s", name, strings.TrimPrefix(log, s.repo+"/"))
-	w, err := os.Create(log) //nolint:gosec // under the stack's own directory
+	w, err := os.Create(log)
 	if err != nil {
 		return err
 	}
@@ -217,7 +219,7 @@ func (s *kindStack) logged(ctx context.Context, name, next string, f func(io.Wri
 
 // cmd runs name with args, its output to w.
 func cmd(w io.Writer, extraEnv []string, name string, args ...string) error {
-	c := exec.Command(name, args...) //nolint:gosec // the stack's own tools
+	c := exec.Command(name, args...)
 	c.Stdout, c.Stderr, c.Env = w, w, append(os.Environ(), extraEnv...)
 	return c.Run()
 }
@@ -227,7 +229,7 @@ func (s *kindStack) make(w io.Writer, args ...string) error {
 }
 
 func (s *kindStack) kubectl(args ...string) string {
-	out, err := exec.Command("kubectl", append([]string{"--context", s.ctx}, args...)...).Output() //nolint:gosec // the stack's own context
+	out, err := exec.Command("kubectl", append([]string{"--context", s.ctx}, args...)...).Output()
 	if err != nil {
 		return ""
 	}
@@ -247,7 +249,7 @@ func (s *kindStack) claim(ctx context.Context) error {
 		return nil
 	}
 	fresh := os.Getenv("REAL_API_FRESH") == "1"
-	out, markerErr := exec.Command("kubectl", "--context", s.ctx, "-n", "default", "get", "configmap", kindMarker, "-o", "json").Output() //nolint:gosec // the stack's own context
+	out, markerErr := exec.Command("kubectl", "--context", s.ctx, "-n", "default", "get", "configmap", kindMarker, "-o", "json").Output()
 	var marker struct {
 		Data struct {
 			MadeBy string `json:"made-by"`
@@ -366,13 +368,13 @@ func (s *kindStack) stackManifest() (string, error) {
 // mark leaves the ConfigMap claim looks for, saying whether the setup made
 // the cluster or installed into one it found.
 func (s *kindStack) mark(w io.Writer) error {
-	gen := exec.Command("kubectl", "--context", s.ctx, "-n", "default", "create", "configmap", kindMarker, //nolint:gosec // the stack's own context
+	gen := exec.Command("kubectl", "--context", s.ctx, "-n", "default", "create", "configmap", kindMarker,
 		"--from-literal=made-by=make real-api-stack", "--from-literal=reused="+strconv.FormatBool(s.reused), "--dry-run=client", "-o", "yaml")
 	yaml, err := gen.Output()
 	if err != nil {
 		return err
 	}
-	apply := exec.Command("kubectl", "--context", s.ctx, "apply", "-f", "-") //nolint:gosec // the stack's own context
+	apply := exec.Command("kubectl", "--context", s.ctx, "apply", "-f", "-")
 	apply.Stdin, apply.Stdout, apply.Stderr = bytes.NewReader(yaml), w, w
 	return apply.Run()
 }
@@ -387,7 +389,7 @@ func (s *kindStack) loadImages(w io.Writer, overlay string) error {
 	if err != nil {
 		return err
 	}
-	rendered, err := exec.Command("helm", "template", "real-api", s.chart, "--set", "global.namespace=real-api", "-f", s.vals, "-f", overlay).Output() //nolint:gosec // the API source's chart
+	rendered, err := exec.Command("helm", "template", "real-api", s.chart, "--set", "global.namespace=real-api", "-f", s.vals, "-f", overlay).Output()
 	if err != nil {
 		return fail("helm template: %v", err)
 	}
@@ -401,11 +403,11 @@ func (s *kindStack) loadImages(w io.Writer, overlay string) error {
 		return fail("the chart rendered no image tagged %s", s.version)
 	}
 	for _, img := range images {
-		if exec.Command("docker", "exec", s.cluster+"-control-plane", "crictl", "inspecti", img).Run() == nil { //nolint:gosec // the stack's own node
+		if exec.Command("docker", "exec", s.cluster+"-control-plane", "crictl", "inspecti", img).Run() == nil {
 			fmt.Fprintln(w, "on the node already:", img)
 			continue
 		}
-		if exec.Command("docker", "image", "inspect", img).Run() != nil { //nolint:gosec // an image the chart names
+		if exec.Command("docker", "image", "inspect", img).Run() != nil {
 			if err := cmd(w, nil, "docker", "pull", "-q", "--platform", "linux/"+strings.TrimSpace(string(arch)), img); err != nil {
 				return fail("could not pull %s", img)
 			}
@@ -419,7 +421,7 @@ func (s *kindStack) loadImages(w io.Writer, overlay string) error {
 
 func status(u string) int {
 	c := http.Client{Timeout: 8 * time.Second, Transport: ownPool()}
-	resp, err := c.Get(u) //nolint:noctx // a probe of the forwarded port
+	resp, err := c.Get(u)
 	if err != nil {
 		return 0
 	}
@@ -464,7 +466,7 @@ func call(token, method, u string, body any) (int, []byte, error) {
 		}
 		r = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, u, r) //nolint:noctx // a short call to the stack
+	req, err := http.NewRequest(method, u, r)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -606,6 +608,40 @@ func workerPoolBody(subnets bool) map[string]any {
 	return map[string]any{"id": "worker", "role": "worker", "machineType": kindMachineType, "nodeCountDefault": 2, "networkAttachment": attach}
 }
 
+func subnetTypeBody(region string) map[string]any {
+	body := clusterTypeBody(kindSubnetType, region, true)
+	pool := workerPoolBody(true)
+	pool["labels"] = map[string]any{"accelerator": "gpu", "node.kubernetes.io/gpu": "true"}
+	pool["taints"] = []any{
+		map[string]any{"key": "accelerator", "effect": "NoExecute"},
+		map[string]any{"key": "gpu", "value": "reserved", "effect": "NoSchedule"},
+	}
+	body["nodePools"] = []any{pool}
+	return body
+}
+
+func TestKindPoolMetadata(t *testing.T) {
+	pools, ok := subnetTypeBody("r")["nodePools"].([]any)
+	if !ok || len(pools) != 1 {
+		t.Fatalf("pools = %v, want one", pools)
+	}
+	pool, ok := pools[0].(map[string]any)
+	if !ok {
+		t.Fatalf("pool = %v, want an object", pools[0])
+	}
+	wantLabels := map[string]any{"accelerator": "gpu", "node.kubernetes.io/gpu": "true"}
+	wantTaints := []any{
+		map[string]any{"key": "accelerator", "effect": "NoExecute"},
+		map[string]any{"key": "gpu", "value": "reserved", "effect": "NoSchedule"},
+	}
+	if !reflect.DeepEqual(pool["labels"], wantLabels) {
+		t.Errorf("labels = %v, want %v", pool["labels"], wantLabels)
+	}
+	if !reflect.DeepEqual(pool["taints"], wantTaints) {
+		t.Errorf("taints = %v, want %v", pool["taints"], wantTaints)
+	}
+}
+
 // seed publishes what the check and the acceptance tests build from: a
 // machine type, an address pool, a cluster type with three versions, one
 // with subnets, one with subnets and a control-plane pool, and a project in
@@ -639,7 +675,7 @@ func (s *kindStack) seed(context.Context) error {
 	if _, err = s.publishVersions(kindClusterType, kindVersions); err != nil {
 		return err
 	}
-	if err = s.publish("cluster type "+kindSubnetType, base+"/compute/cluster-types", clusterTypeBody(kindSubnetType, s.region, true)); err != nil {
+	if err = s.publish("cluster type "+kindSubnetType, base+"/compute/cluster-types", subnetTypeBody(s.region)); err != nil {
 		return err
 	}
 	if err = s.publish("cluster type "+kindTwoPoolType, base+"/compute/cluster-types", twoPoolTypeBody(s.region)); err != nil {
@@ -697,7 +733,7 @@ func (s *kindStack) otherProject() error {
 	if p.UID == "" {
 		return fail("project %s has no uid, so the setup cannot prove it owns the project before a later cleanup", kindOtherProject)
 	}
-	recorded, readErr := os.ReadFile(record) //nolint:gosec // the stack's own run directory
+	recorded, readErr := os.ReadFile(record)
 	if readErr != nil {
 		return fail("refusing to reuse project %s without its prior ownership record", kindOtherProject)
 	}
@@ -744,7 +780,7 @@ func (s *kindStack) dropOtherProject() error {
 		Region string
 		UID    string `json:"uid"`
 	}
-	recorded, readErr := os.ReadFile(record) //nolint:gosec // the stack's own run directory
+	recorded, readErr := os.ReadFile(record)
 	if readErr != nil || len(strings.TrimSpace(string(recorded))) == 0 {
 		return fail("could not prove this setup owns project %s because its recorded uid is unavailable", kindOtherProject)
 	}
@@ -810,7 +846,7 @@ func (s *kindStack) where() error {
 // identity provider, once a run.
 func (s *kindStack) adminToken() (string, error) {
 	var values any
-	out, err := exec.Command("helm", "--kube-context", s.ctx, "-n", s.srcVar("KIND_NAMESPACE"), "get", "values", s.srcVar("KIND_RELEASE_NAME"), "-a", "-o", "json").Output() //nolint:gosec // the stack's own release
+	out, err := exec.Command("helm", "--kube-context", s.ctx, "-n", s.srcVar("KIND_NAMESPACE"), "get", "values", s.srcVar("KIND_RELEASE_NAME"), "-a", "-o", "json").Output()
 	if err == nil {
 		err = json.Unmarshal(out, &values)
 	}
@@ -854,7 +890,7 @@ func tokenFromRedirects(start string) string {
 		}
 		return nil
 	}}
-	resp, err := c.Get(start) //nolint:noctx // one sign-in on the stack
+	resp, err := c.Get(start)
 	if err == nil {
 		_ = resp.Body.Close()
 	}
@@ -1308,18 +1344,18 @@ func (s *kindStack) makeRunDirectories() error {
 func (s *kindStack) checkSourceTag() error {
 	// The tag's commit, not a tag name read off HEAD, which could be another
 	// tag on the same commit.
-	want, err := git(s.src, "", "rev-parse", "-q", "--verify", "refs/tags/"+s.version+"^{commit}")
+	want, err := recordGitOutput(s.src, exec.Command("git", "rev-parse", "--quiet", "--verify", "refs/tags/"+s.version+"^{commit}"))
 	if err != nil {
 		return fail("%s has no tag %s, which %s names. Run: git -C %s fetch --tags && git -C %s checkout %s", s.src, s.version, apiVersionFile, s.src, s.src, s.version)
 	}
-	have, err := git(s.src, "", "rev-parse", "HEAD")
+	have, err := recordGitOutput(s.src, exec.Command("git", "rev-parse", "HEAD"))
 	if err != nil {
 		return fail("could not read %s's HEAD", s.src)
 	}
 	if have != want {
 		return fail("%s is at %s, not at %s, which %s names. Run: git -C %s checkout %s", s.src, strings.TrimSpace(have)[:min(12, len(strings.TrimSpace(have)))], s.version, apiVersionFile, s.src, s.version)
 	}
-	if dirty, derr := git(s.src, "", "status", "--porcelain", "--untracked-files=no"); derr != nil || dirty != "" {
+	if dirty, derr := recordGitOutput(s.src, exec.Command("git", "status", "--porcelain", "--untracked-files=no")); derr != nil || dirty != "" {
 		return fail("%s has local changes. The stack has to run the API as tagged; commit or drop them first", s.src)
 	}
 	return nil
@@ -1328,12 +1364,20 @@ func (s *kindStack) checkSourceTag() error {
 func (s *kindStack) readSourceManifest() error {
 	// The kind manifest the stack extends: the one YAML file in the source
 	// that declares the administrator and its policies.
-	found, err := git(s.src, "", "grep", "-l", "--all-match", "-e", "^users:$", "-e", "^policies:$", "-e", "^  - id: "+kindAdminID+"$", "--", "*.yaml", "*.yml")
+	cmd := exec.Command("git", "grep", "-l", "--all-match", "-e", "^users:$", "-e", "^policies:$", "-e", "^  - id: "+kindAdminID+"$", "--", "*.yaml", "*.yml")
+	var rawFiles []byte
+	err := execpath.Pin(cmd)
+	if err == nil {
+		cmd.Dir = s.src
+		cmd.Env = withoutGitRepoEnv(os.Environ())
+		rawFiles, err = cmd.Output()
+	}
+	found := string(rawFiles)
 	if files := strings.Fields(found); err != nil || len(files) != 1 {
 		return fail("%s has %d manifests declaring %s with policies, not one. The stack setup needs updating for the API's version", s.src, len(files), kindAdminID)
 	}
 	s.manifest = filepath.Join(s.src, strings.TrimSpace(found))
-	raw, err := os.ReadFile(s.manifest) //nolint:gosec // a file in the API source
+	raw, err := os.ReadFile(s.manifest)
 	if err != nil {
 		return err
 	}

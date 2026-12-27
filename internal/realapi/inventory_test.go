@@ -1,7 +1,9 @@
 package realapi
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -47,5 +49,32 @@ func TestInventoryListDecodeRows(t *testing.T) {
 				t.Fatalf("decodeRows returned rows=%v err=%v, want an error containing %q", rows, err, tt.wantError)
 			}
 		})
+	}
+}
+
+func TestInventoryOffsetPagesStopAtReportedTotal(t *testing.T) {
+	t.Parallel()
+	pages := []string{
+		`{"clusters":[{"id":"first"}],"totalCount":2}`,
+		`{"clusters":[{"id":"second"}],"totalCount":2}`,
+	}
+	calls := 0
+	list := inventoryList{
+		path: "/clusters", field: "clusters", offset: true,
+		call: func(_ context.Context, query inventoryQuery) (*http.Response, error) {
+			if calls >= len(pages) {
+				t.Fatal("read a page after the reported total")
+			}
+			if query.offset == nil || int(*query.offset) != calls {
+				t.Fatalf("page %d requested with offset %v", calls, query.offset)
+			}
+			response, err := catalogResponse(pages[calls])
+			calls++
+			return response, err
+		},
+	}
+	rows, err := list.rows(t.Context())
+	if err != nil || calls != len(pages) || len(rows) != 2 || rows[0].ID != "first" || rows[1].ID != "second" {
+		t.Fatalf("read %d pages with rows %+v and error %v", calls, rows, err)
 	}
 }

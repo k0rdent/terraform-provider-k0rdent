@@ -17,8 +17,10 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 
@@ -61,7 +63,7 @@ func record(args []string) error {
 	fs := flag.NewFlagSet("record", flag.ContinueOnError)
 	upstream := fs.String("upstream", "", "the API to forward to")
 	listen := fs.String("listen", "127.0.0.1:0", "where to listen")
-	out := fs.String("out", "", "the recording to append to")
+	out := fs.String("out", "", "the new recording to create")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -72,7 +74,8 @@ func record(args []string) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(*out, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	// Exclusive creation refuses existing files, including dangling symlinks.
+	f, err := os.OpenFile(*out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -94,7 +97,13 @@ func record(args []string) error {
 		return err
 	}
 	fmt.Printf("http://%s\n", ln.Addr())
-	return http.Serve(ln, recorder(target, write))
+	server := &http.Server{
+		Handler:           recorder(target, write),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	return server.Serve(ln)
 }
 
 func recorder(target *url.URL, write func(exchange) error) http.Handler {
@@ -116,6 +125,10 @@ func recorder(target *url.URL, write func(exchange) error) http.Handler {
 		return nil
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !loopbackHost(r.Host) {
+			http.Error(w, "fakedrift requires a loopback Host", http.StatusForbidden)
+			return
+		}
 		if r.Body != nil {
 			sent, err := io.ReadAll(r.Body)
 			_ = r.Body.Close()
@@ -129,6 +142,19 @@ func recorder(target *url.URL, write func(exchange) error) http.Handler {
 		r.Host = target.Host
 		proxy.ServeHTTP(w, r)
 	})
+}
+
+func loopbackHost(authority string) bool {
+	host, port, err := net.SplitHostPort(authority)
+	if err != nil {
+		host = authority
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			return net.ParseIP(host[1 : len(host)-1]).IsLoopback()
+		}
+	} else if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return false
+	}
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 }
 
 type sentKey struct{}
@@ -250,7 +276,7 @@ func readAccepted(file, landscape string) ([]acceptedDiff, error) {
 	if file == "" {
 		return nil, nil
 	}
-	raw, err := os.ReadFile(file)
+	raw, err := cliout.ReadSelectedFile(file)
 	if err != nil {
 		return nil, err
 	}
@@ -261,11 +287,11 @@ func readAccepted(file, landscape string) ([]acceptedDiff, error) {
 	for _, a := range accepted {
 		switch {
 		case a.Reason == "":
-			return nil, fmt.Errorf("%s: %s %s has no reason", file, a.Operation, a.Field)
+			return nil, fmt.Errorf("%s: %s %s has no reason", file, a.Operation, escapeField(a.Field))
 		case a.Landscape != "" && a.Landscape != "kind" && a.Landscape != "hardware":
-			return nil, fmt.Errorf("%s: %s %s names landscape %q, and the landscapes are kind and hardware", file, a.Operation, a.Field, a.Landscape)
+			return nil, fmt.Errorf("%s: %s %s names landscape %q, and the landscapes are kind and hardware", file, a.Operation, escapeField(a.Field), a.Landscape)
 		case a.Landscape != "" && landscape == "":
-			return nil, fmt.Errorf("%s: %s %s is for the %s landscape, so compare needs -landscape kind or hardware to judge it", file, a.Operation, a.Field, a.Landscape)
+			return nil, fmt.Errorf("%s: %s %s is for the %s landscape, so compare needs -landscape kind or hardware to judge it", file, a.Operation, escapeField(a.Field), a.Landscape)
 		}
 	}
 	return accepted, nil
@@ -285,7 +311,7 @@ func compareRecordings(w *cliout.Writer, fake, actual map[string]fields, accepte
 	if len(counts.onlyFake) > 0 {
 		w.Printf("recorded on the fake only, so not compared:\n  %s\n", strings.Join(counts.onlyFake, "\n  "))
 	}
-	return counts.unexcused == 0 && stale == 0, w.Err()
+	return counts.compared > 0 && counts.unexcused == 0 && stale == 0, w.Err()
 }
 
 type comparison struct {
@@ -313,7 +339,7 @@ func compareOperations(w *cliout.Writer, fake, actual map[string]fields, accepte
 				continue
 			}
 			counts.unexcused++
-			w.Printf("%s\n  %s: %s\n", op, d.field, d.what)
+			w.Printf("%s\n  %s: %s\n", op, escapeField(d.field), d.what)
 		}
 	}
 	return counts
@@ -337,14 +363,19 @@ func unusedAcceptances(w *cliout.Writer, accepted []acceptedDiff, landscape stri
 		case !a.appliesTo(landscape):
 		case partial:
 			unseen++
-			w.Printf("not seen in this partial run: %s %s (%s)\n", a.Operation, a.Field, a.Side)
+			w.Printf("not seen in this partial run: %s %s (%s)\n", a.Operation, escapeField(a.Field), a.Side)
 		default:
 			stale++
-			w.Printf("accepted, but no longer differs: %s %s (%s)\n", a.Operation, a.Field, a.Side)
+			w.Printf("accepted, but no longer differs: %s %s (%s)\n", a.Operation, escapeField(a.Field), a.Side)
 		}
 	}
 
 	return stale, unseen
+}
+
+func escapeField(field string) string {
+	quoted := strconv.Quote(field)
+	return quoted[1 : len(quoted)-1]
 }
 
 type fields map[string]map[string]bool
@@ -384,7 +415,7 @@ func typesOf(t map[string]bool) string {
 }
 
 func load(file string, templates []template) (map[string]fields, error) {
-	f, err := os.Open(file)
+	f, err := cliout.OpenSelectedFile(file)
 	if err != nil {
 		return nil, err
 	}
@@ -429,7 +460,7 @@ type template struct {
 var param = regexp.MustCompile(`\\\{[^}]+\\\}`)
 
 func pathTemplates(spec string) ([]template, error) {
-	raw, err := os.ReadFile(spec)
+	raw, err := cliout.ReadSelectedFile(spec)
 	if err != nil {
 		return nil, err
 	}

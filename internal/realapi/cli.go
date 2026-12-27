@@ -25,53 +25,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return o.die(err)
 	}
-	arg := func(i int) string {
-		if i < len(args) {
-			return args[i]
-		}
-		return ""
-	}
-	switch strings.Join(args[:min(len(args), 2)], " ") {
-	case "live preflight":
-		err = livePreflight(ctx, o, repo)
-	case "live run":
-		err = liveRun(ctx, o, repo)
-	case "storage validate":
-		err = storageValidate(ctx, o, repo)
-	case "storage run":
-		err = storageRun(ctx, o, repo)
-	default:
-		switch arg(0) {
-		case "run":
-			err = checkRun(ctx, o, repo)
-		case "hardware":
-			err = hardware(ctx, o, repo)
-		case "verify", "verify-release":
-			release := arg(0) == "verify-release"
-			var tree string
-			if release {
-				tree = arg(1)
-			}
-			if tree == "" {
-				tree, err = git(repo, "", "rev-parse", "--show-toplevel")
-				if err != nil {
-					break
-				}
-				tree = strings.TrimSuffix(tree, "\n")
-			}
-			err = CheckRecord(tree, release, stdout)
-		case "stack-check":
-			_, err = stackCheck(ctx, o, repo)
-		case "api-version":
-			err = printAPIVersion(o.msg)
-		case "capture-live-fixtures":
-			err = captureLiveFixtures(ctx, o, repo)
-		case "hash":
-			err = printHash(o.msg, arg(1), cmpOr(arg(2), repo))
-		default:
-			err = errors.New("usage: realapi run|hardware|verify|verify-release [TREE]|hash fake|code|fake-list|code-list|hashing [TREE]|stack-check|api-version|capture-live-fixtures|live preflight|live run|storage validate|storage run")
-		}
-	}
+	err = runCommand(ctx, o, repo, args)
 	var sig signalled
 	switch {
 	case errors.As(err, &sig):
@@ -85,15 +39,75 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func printAPIVersion(out *cliout.Writer) error {
+func runCommand(ctx context.Context, o *output, repo string, args []string) error {
+	switch strings.Join(args[:min(len(args), 2)], " ") {
+	case "live preflight":
+		return livePreflight(ctx, o, repo)
+	case "live run":
+		return liveRun(ctx, o, repo, standaloneRun)
+	case "storage validate":
+		return storageValidate(ctx, o, repo)
+	case "storage run":
+		return storageRun(ctx, o, repo)
+	default:
+		return runSingleCommand(ctx, o, repo, args)
+	}
+}
+
+func runSingleCommand(ctx context.Context, o *output, repo string, args []string) error {
+	arg := func(i int) string {
+		if i < len(args) {
+			return args[i]
+		}
+		return ""
+	}
+	switch arg(0) {
+	case "run":
+		return checkRun(ctx, o, repo)
+	case "hardware":
+		return hardware(ctx, o, repo)
+	case string(verifyFake), string(verifyKindRelease), string(verifyRelease):
+		return verifyCLIRecord(repo, recordCheck(arg(0)), arg(1), o.out)
+	case "stack-check":
+		_, err := stackCheck(ctx, o, repo)
+		return err
+	case "api-version":
+		return printAPIVersion(ctx, o.msg)
+	case "capture-live-fixtures":
+		return captureLiveFixtures(ctx, o, repo)
+	case "hash":
+		return printHash(o.msg, arg(1), cmpOr(arg(2), repo))
+	default:
+		return errors.New("usage: realapi run|hardware|verify|verify-kind-release [TREE]|verify-release [TREE]|hash fake|code|fake-list|code-list|hashing [TREE]|stack-check|api-version|capture-live-fixtures|live preflight|live run|storage validate|storage run")
+	}
+}
+
+func verifyCLIRecord(repo string, check recordCheck, tree string, stdout io.Writer) error {
+	if check == verifyFake {
+		tree = ""
+	}
+	if tree == "" {
+		root, err := recordGitOutput(repo, exec.Command("git", "rev-parse", "--show-toplevel"))
+		if err != nil {
+			return err
+		}
+		tree = strings.TrimSuffix(root, "\n")
+	}
+	if check == verifyKindRelease {
+		return checkRecord(tree, check, stdout)
+	}
+	return CheckRecord(tree, check == verifyRelease, stdout)
+}
+
+func printAPIVersion(ctx context.Context, out *cliout.Writer) error {
 	if onThisMachine(host(getenv("ENDPOINT"))) && os.Getenv("REAL_API_HARDWARE_TEST_LOOPBACK") != "1" {
-		v, err := stackAPIVersion(kubeContext())
+		v, err := stackAPIVersion(ctx, kubeContext())
 		if err == nil {
 			out.Printf("API %s, read from the API's images, on kind\n", v)
 		}
 		return err
 	}
-	v, source, err := LandscapeAPIVersion()
+	v, source, err := LandscapeAPIVersion(ctx)
 	if err == nil {
 		out.Printf("API %s, %s, on hardware\n", v, source)
 	}

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
@@ -42,20 +43,24 @@ func isLoopbackIP(h string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func terraformBin() (string, error) {
+func terraformBin() (execpath.TerraformCLI, error) {
 	if b := os.Getenv("TF_BIN"); b != "" {
-		return b, nil
+		return execpath.PinTerraformCLI(b)
 	}
 	for _, b := range []string{"terraform", "tofu"} {
-		if p, err := exec.LookPath(b); err == nil {
-			return p, nil
+		if cli, err := execpath.PinTerraformCLI(b); err == nil {
+			return cli, nil
 		}
 	}
-	return "", errors.New("neither terraform nor tofu is on PATH. On macOS: brew install terraform")
+	return execpath.TerraformCLI{}, errors.New("neither terraform nor tofu is on PATH. On macOS: brew install terraform")
 }
 
-func cliVersion(bin string) string {
-	out, err := exec.Command(bin, "version").Output() //nolint:gosec // the CLI under test
+func cliVersion(bin execpath.TerraformCLI) string {
+	if err := bin.Check(); err != nil {
+		return ""
+	}
+	// #nosec G204 -- TerraformCLI checks the executable selected at startup still matches its pinned file. The only argument is version.
+	out, err := exec.Command(bin.Path(), "version").Output()
 	if err != nil {
 		return ""
 	}
@@ -63,8 +68,27 @@ func cliVersion(bin string) string {
 	return line
 }
 
+// openRunFile opens a file directly under its run directory.
+func openRunFile(dir, name string, flags int) (*os.File, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.OpenFile(name, flags, 0o600)
+}
+
+func readTreeFile(tree, name string) ([]byte, error) {
+	root, err := os.OpenRoot(tree)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(name)
+}
+
 func readText(path string) string {
-	b, err := os.ReadFile(path) //nolint:gosec // a file of the run's own
+	b, err := readTreeFile(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return ""
 	}
@@ -84,17 +108,30 @@ func seconds(name string, def int) (time.Duration, error) {
 }
 
 func buildProvider(ctx context.Context, o *output, repo, dir, version string) (string, error) {
-	platform, err := exec.Command("go", "env", "GOOS", "GOARCH").Output()
+	goEnv := exec.Command("go", "env", "GOOS", "GOARCH")
+	if err := execpath.Pin(goEnv); err != nil {
+		return "", fail("could not read go env: %v", err)
+	}
+	platform, err := goEnv.Output()
 	if err != nil {
 		return "", fail("could not read go env: %v", err)
 	}
 	bin := filepath.Join(dir, "plugins", provider.RegistryNamespace, provider.ProviderTypeName, version,
 		strings.Join(strings.Fields(string(platform)), "_"))
-	if err := os.MkdirAll(bin, 0o700); err != nil {
-		return "", err
+	if mkdirErr := os.MkdirAll(bin, 0o700); mkdirErr != nil {
+		return "", mkdirErr
 	}
-	cmd := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X main.version="+version, "-o",
-		filepath.Join(bin, "terraform-provider-"+provider.ProviderTypeName), ".")
+	args, err := (execpath.GoBuild{
+		Output: filepath.Join(bin, "terraform-provider-"+provider.ProviderTypeName), Package: ".", MainVersion: version,
+	}).Args()
+	if err != nil {
+		return "", fail("could not build the provider: %v", err)
+	}
+	// #nosec G204 -- GoBuild.Args checks the provider package and linker version and yields an absolute output path. Pin makes the selected Go path absolute and checks it is a regular file.
+	cmd := exec.CommandContext(ctx, "go", args...)
+	if err := execpath.Pin(cmd); err != nil {
+		return "", fail("could not build the provider: %v", err)
+	}
 	cmd.Dir = repo
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fail("could not build the provider: %v\n%s", err, out)
@@ -103,16 +140,6 @@ func buildProvider(ctx context.Context, o *output, repo, dir, version string) (s
 	rc := filepath.Join(dir, "terraform.rc")
 	return rc, os.WriteFile(rc, fmt.Appendf(nil, "provider_installation {\n  dev_overrides {\n    %q = %q\n  }\n  direct {}\n}\n",
 		provider.RegistryNamespace+"/"+provider.ProviderTypeName, bin), 0o600)
-}
-
-// openRunFile opens a file directly under its run directory.
-func openRunFile(dir, name string, flags int) (*os.File, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	return root.OpenFile(name, flags, 0o600)
 }
 
 type builtTool struct{ path string }
@@ -153,13 +180,22 @@ func privateDir(dir string) error {
 	if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
 		return fail("%s isn't a directory of its own. Refusing to use it as a private directory; point at another path", dir)
 	}
-	if err := checkDirectoryOwnership(dir, st); err != nil {
+	if ownershipErr := checkDirectoryOwnership(dir, st); ownershipErr != nil {
+		return ownershipErr
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	defer root.Close()
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(st, opened) {
+		return fail("%s changed while opening it as a private directory", dir)
+	}
+	if err := root.Chmod(".", 0o700); err != nil {
 		return fail("could not make %s private: %v", dir, err)
 	}
-	if st, err := os.Stat(dir); err != nil || st.Mode().Perm()&0o077 != 0 {
+	if st, err := root.Stat("."); err != nil || st.Mode().Perm()&0o077 != 0 {
 		return fail("%s is still open to other users after chmod, not 0700. Refusing to use it as a private directory; point at another path", dir)
 	}
 	return nil
@@ -167,7 +203,8 @@ func privateDir(dir string) error {
 
 type tfRun struct {
 	o         *output
-	bin, dir  string
+	bin       execpath.TerraformCLI
+	dir       string
 	env       []string
 	pace      time.Duration
 	results   string
@@ -190,20 +227,32 @@ func (r *tfRun) sayAt(format string, args ...any) {
 	r.o.say("%s[%s]%s "+format, append([]any{r.o.dim, time.Now().Format("15:04:05"), r.o.rset}, args...)...)
 }
 
-func (r *tfRun) step(ctx context.Context, name, sub string, args ...string) error {
+func (r *tfRun) step(ctx context.Context, name, sub string, action tfAction) error {
 	if err := sleep(ctx, r.pace); err != nil {
 		return errStopped
 	}
 	log := filepath.Join(r.dir, name+".log")
 	label := filepath.Base(r.dir) + "/" + name
-	f, err := os.Create(log) //nolint:gosec // under the run's own directory
+	f, err := openRunFile(r.dir, name+".log", os.O_CREATE|os.O_TRUNC|os.O_WRONLY)
 	if err != nil {
 		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
 		r.result("FAIL", label, err.Error())
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	cmd := exec.Command(r.bin, append(args, flagNoColor)...) //nolint:gosec // the CLI under test
+	args, err := action.args(true)
+	if err != nil {
+		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
+		r.result("FAIL", label, err.Error())
+		return err
+	}
+	if err = r.bin.Check(); err != nil {
+		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
+		r.result("FAIL", label, err.Error())
+		return err
+	}
+	// #nosec G204 -- TerraformCLI checks the selected file identity, size, modification time and mode. tfAction fixes the Terraform operations and validates variables, targets, import operands and plan filenames.
+	cmd := exec.Command(r.bin.Path(), args...)
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = sub, r.env, f, f
 	setProcessGroup(cmd, r.ownGroup)
 	start := time.Now()
@@ -270,8 +319,16 @@ func (r *tfRun) reportStep(label, log string, start time.Time, code int, stopped
 	return nil
 }
 
-func (r *tfRun) output(dir string, args ...string) ([]byte, error) {
-	cmd := exec.Command(r.bin, args...) //nolint:gosec // the CLI under test
+func (r *tfRun) output(dir string, action tfAction) ([]byte, error) {
+	args, err := action.readArgs()
+	if err != nil {
+		return nil, err
+	}
+	if err := r.bin.Check(); err != nil {
+		return nil, err
+	}
+	// #nosec G204 -- TerraformCLI checks the selected file identity, size, modification time and mode. tfAction supplies fixed read and state operations with checked output names, state addresses and plan filenames.
+	cmd := exec.Command(r.bin.Path(), args...)
 	cmd.Dir, cmd.Env = dir, r.env
 	return cmd.Output()
 }
@@ -294,7 +351,7 @@ func exitCode(err error) int {
 }
 
 func appendLine(path, line string) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) //nolint:gosec // under the run's own directory
+	f, err := openRunFile(filepath.Dir(path), filepath.Base(path), os.O_CREATE|os.O_APPEND|os.O_WRONLY)
 	if err != nil {
 		return
 	}
@@ -333,7 +390,7 @@ var (
 )
 
 func stillDoing(log string) string {
-	f, err := os.Open(log) //nolint:gosec // under the run's own directory
+	f, err := openRunFile(filepath.Dir(log), filepath.Base(log), os.O_RDONLY)
 	if err != nil {
 		return "no resource waiting yet"
 	}

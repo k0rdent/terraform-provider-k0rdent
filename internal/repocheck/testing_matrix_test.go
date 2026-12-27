@@ -586,7 +586,7 @@ func TestTheTestingMatrixIsCurrent(t *testing.T) {
 	page := renderMatrix(types, attrs, cov, gaps)
 	file := filepath.Join(root, matrixPage)
 	if *updateMatrix {
-		if err := os.WriteFile(file, []byte(page), 0o644); err != nil { //nolint:gosec // a committed doc, readable by all
+		if err := os.WriteFile(file, []byte(page), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -630,11 +630,11 @@ func checkCanonicalRecord(t *testing.T, root, record, canonical string, attrs ma
 		canonical = filepath.Join(root, canonical)
 	}
 	if *updateMatrix {
-		raw, err := os.ReadFile(record) //nolint:gosec // the acceptance record this test was given
+		raw, err := os.ReadFile(record)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if writeErr := os.WriteFile(canonical, raw, 0o644); writeErr != nil { //nolint:gosec // a committed record, readable by all
+		if writeErr := os.WriteFile(canonical, raw, 0o644); writeErr != nil {
 			t.Fatal(writeErr)
 		}
 		return

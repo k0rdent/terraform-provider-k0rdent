@@ -2,12 +2,13 @@ package realapi
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -20,9 +21,11 @@ import (
 	"strings"
 	"time"
 
-	tfjson "github.com/hashicorp/terraform-json"
-
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+
+	tfjson "github.com/hashicorp/terraform-json"
+	"golang.org/x/crypto/ssh"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
@@ -145,7 +148,7 @@ func drain(r io.Reader) {
 }
 
 func fakeSecrets(path string) (map[string]string, error) {
-	raw, err := os.ReadFile(path) //nolint:gosec // the fake wrote it, under the run's own directory
+	raw, err := readTreeFile(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return nil, err
 	}
@@ -177,11 +180,41 @@ func buildTools(ctx context.Context, o *output, repo, work string) (tools, error
 }
 
 func sshKey(dir, comment string) (string, error) {
-	key := filepath.Join(dir, "id_ed25519")
-	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", key).CombinedOutput(); err != nil { //nolint:gosec // a path under the run's own directory
-		return "", fail("could not make an SSH key: %v: %s", err, out)
+	const key = "id_ed25519"
+	if err := writeSSHKey(dir, key, comment); err != nil {
+		return "", fail("could not make an SSH key: %v", err)
 	}
-	return key + ".pub", nil
+	return filepath.Join(dir, key+".pub"), nil
+}
+
+func writeSSHKey(dir, key, comment string) error {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	signer, err := ssh.NewPublicKey(public)
+	if err != nil {
+		return err
+	}
+	block, err := ssh.MarshalPrivateKey(private, comment)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	file, err := root.OpenFile(key, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(pem.Encode(file, block), file.Close()); err != nil {
+		return err
+	}
+	line := strings.TrimSuffix(string(ssh.MarshalAuthorizedKey(signer)), "\n") + " " + comment + "\n"
+	return root.WriteFile(key+".pub", []byte(line), 0o644)
 }
 
 func lifecycle(ctx context.Context, r *tfRun, repo, region, project string) error {
@@ -193,21 +226,21 @@ func lifecycle(ctx context.Context, r *tfRun, repo, region, project string) erro
 	}
 	cluster, group := resourceName("kubernetes_cluster")+".c", resourceName("instance_group")+".g"
 	for _, s := range []struct {
-		name string
-		args []string
+		name   string
+		action tfAction
 	}{
-		{"apply", []string{"apply", flagAutoApprove, flagNoInput}},
-		{"replan", []string{"plan", flagDetailedExitcode, flagNoInput}},
-		{"", []string{"state", "rm", cluster, group}},
-		{"import-cluster", []string{"import", flagNoInput, cluster, region + "/" + project + "/real-api-check-c"}},
-		{"import-group", []string{"import", flagNoInput, group, region + "/" + project + "/real-api-check-g"}},
-		{"plan-after-import", []string{"plan", flagDetailedExitcode, flagNoInput}},
+		{"apply", tfAction{operation: tfApply}},
+		{"replan", tfAction{operation: tfPlan, detailed: true}},
+		{"", tfAction{operation: tfStateRM, addresses: []string{cluster, group}}},
+		{"import-cluster", tfAction{operation: tfImport, addresses: []string{cluster}, id: region + "/" + project + "/real-api-check-c"}},
+		{"import-group", tfAction{operation: tfImport, addresses: []string{group}, id: region + "/" + project + "/real-api-check-g"}},
+		{"plan-after-import", tfAction{operation: tfPlan, detailed: true}},
 	} {
 		if s.name == "" {
-			if _, err := r.output(r.dir, s.args...); err != nil {
-				r.o.warn("%s: %v", strings.Join(s.args, " "), err)
+			if _, err := r.output(r.dir, s.action); err != nil {
+				r.o.warn("state rm: %v", err)
 			}
-		} else if r.step(ctx, s.name, r.dir, s.args...) == errStopped {
+		} else if r.step(ctx, s.name, r.dir, s.action) == errStopped {
 			return errStopped
 		}
 	}
@@ -227,39 +260,39 @@ func (r *tfRun) peering(ctx context.Context, repo, region, project, clusterType 
 	if err := os.CopyFS(dir, os.DirFS(filepath.Join(repo, peeringFixture))); err != nil {
 		return err
 	}
-	vars := "-var=cluster_type=" + clusterType
-	target := "-var=enable_peering=true"
+	owners := tfVariables{clusterType: clusterType}
+	peers := tfVariables{clusterType: clusterType, enablePeering: true}
 	steps := []struct {
-		name string
-		args []string
+		name   string
+		action tfAction
 	}{
-		{"peering-owners", []string{"apply", flagAutoApprove, flagNoInput, vars}},
-		{"peering-apply", []string{"apply", flagAutoApprove, flagNoInput, vars, target}},
-		{"peering-replan", []string{"plan", flagDetailedExitcode, flagNoInput, vars, target}},
+		{"peering-owners", tfAction{operation: tfApply, vars: owners}},
+		{"peering-apply", tfAction{operation: tfApply, vars: peers}},
+		{"peering-replan", tfAction{operation: tfPlan, detailed: true, vars: peers}},
 	}
 	var result error
 	for _, step := range steps {
-		result = r.step(ctx, step.name, dir, step.args...)
+		result = r.step(ctx, step.name, dir, step.action)
 		if result != nil {
 			break
 		}
 	}
 	if result == nil {
-		result = r.peeringRefresh(ctx, dir, vars, target)
+		result = r.peeringRefresh(ctx, dir, peers)
 	}
 	if errors.Is(result, errStopped) {
 		return result
 	}
-	return errors.Join(result, r.destroyAndCheck(ctx, peeringDestroyStep, dir, region, project, "", vars, target))
+	return errors.Join(result, r.destroyAndCheck(ctx, peeringDestroyStep, dir, region, project, "", tfAction{operation: tfDestroy, vars: peers}))
 }
 
-func (r *tfRun) peeringRefresh(ctx context.Context, dir string, vars ...string) error {
+func (r *tfRun) peeringRefresh(ctx context.Context, dir string, vars tfVariables) error {
 	const file = "refresh.tfplan"
-	args := append([]string{"plan", "-refresh-only", flagNoInput, "-out=" + file}, vars...)
-	if err := r.step(ctx, "peering-refresh", dir, args...); err != nil {
+	action := tfAction{operation: tfPlan, refresh: true, file: file, vars: vars}
+	if err := r.step(ctx, "peering-refresh", dir, action); err != nil {
 		return err
 	}
-	raw, err := r.output(dir, "show", "-json", file)
+	raw, err := r.output(dir, tfAction{operation: tfShow, file: file})
 	if err != nil {
 		return err
 	}
@@ -338,10 +371,10 @@ func (w *walkthroughRun) prepare(ctx context.Context) (bool, error) {
 	if err := os.CopyFS(w.look, os.DirFS(filepath.Join(w.examples, "look"))); err != nil {
 		return false, err
 	}
-	if err := r.step(ctx, "look", w.look, "apply", flagAutoApprove, flagNoInput); err != nil {
+	if err := r.step(ctx, "look", w.look, tfAction{operation: tfApply}); err != nil {
 		return false, stopped(err)
 	}
-	out, err := r.output(w.look, "output", "-json")
+	out, err := r.output(w.look, tfAction{operation: tfOutput, format: tfJSON})
 	pick, pickErr := walkthrough.Pick(out)
 	if outputErr := cmp.Or(err, pickErr); outputErr != nil {
 		r.failStep("look-output", outputErr)
@@ -412,10 +445,10 @@ func (r *tfRun) failStep(step string, err error) {
 }
 
 func (r *tfRun) applyAndReplan(ctx context.Context, step, dir string) error {
-	if err := r.step(ctx, step+"-apply", dir, "apply", flagAutoApprove, flagNoInput); err != nil {
+	if err := r.step(ctx, step+"-apply", dir, tfAction{operation: tfApply}); err != nil {
 		return err
 	}
-	return r.step(ctx, step+"-replan", dir, "plan", flagDetailedExitcode, flagNoInput)
+	return r.step(ctx, step+"-replan", dir, tfAction{operation: tfPlan, detailed: true})
 }
 
 func (r *tfRun) growAndReplan(ctx context.Context, step, dir string, hw *hwRun) error {
@@ -439,8 +472,13 @@ func kindGaps(f *walkthrough.Tfvars, dir, d string, sd side) error {
 		return nil
 	}
 	if sd == kindReal && slices.Contains(named, "subnet-cidr") {
-		path := filepath.Join(dir, "main.tf")
-		raw, err := os.ReadFile(path) //nolint:gosec // a copy under the run's own directory
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		const path = "main.tf"
+		raw, err := root.ReadFile(path)
 		if err != nil {
 			return err
 		}
@@ -450,11 +488,14 @@ func kindGaps(f *walkthrough.Tfvars, dir, d string, sd side) error {
 			return fail("the subnet-cidr gap: full/main.tf has no subnet postcondition on self.cidr any more")
 		}
 		j := strings.Index(s[i:], "error_message")
+		if j < 0 {
+			return fail("the subnet-cidr gap: full/main.tf's subnet postcondition has no error_message")
+		}
 		k := strings.Index(s[i+j:], "    }\n")
-		if j < 0 || k < 0 {
+		if k < 0 {
 			return fail("the subnet-cidr gap: full/main.tf's subnet postcondition has no end")
 		}
-		if err := os.WriteFile(path, []byte(s[:i]+s[i+j+k+6:]), 0o600); err != nil {
+		if err := root.WriteFile(path, []byte(s[:i]+s[i+j+k+6:]), 0o600); err != nil {
 			return err
 		}
 	}
@@ -502,6 +543,65 @@ func passed(o *output, dir, label string) bool {
 	return true
 }
 
+func checkRun(ctx context.Context, o *output, repo string) error {
+	s, err := readStackEnv("TESTING.md lists what make real-api-check needs.")
+	if err != nil {
+		return err
+	}
+	landscapeGaps, zeroHostPeering, clusterType, err := readCheckInputs()
+	if err != nil {
+		return err
+	}
+	runner, t, api, err := prepareKindRunner(ctx, o, repo, s, zeroHostPeering)
+	if err != nil {
+		return err
+	}
+	fake, stopFake, err := runner.startFakeLeg(ctx, t)
+	if err != nil {
+		return err
+	}
+	defer stopFake()
+	fakePassed, err := runner.run(ctx, fake)
+	if err != nil {
+		return err
+	}
+
+	o.step("Fake drift: the lifecycle against the real API")
+	recorder, err := startRecorder(ctx, t.drift, filepath.Join(runner.work, "real.ndjson.log"), s.endpoint, filepath.Join(runner.work, "real.ndjson"))
+	if err != nil {
+		return err
+	}
+	defer recorder.stop()
+	realPassed, inventory, err := runner.runRealLeg(ctx, s, recorder.url, clusterType)
+	if err != nil {
+		return err
+	}
+	drift := fakePassed && realPassed
+	drift = runner.reportCheckComparison(ctx, t.drift) && drift
+
+	o.step("make live against the stack")
+	if err := prepareCheckLive(ctx, s.endpoint, clusterType); err != nil {
+		return err
+	}
+	liveErr := liveRun(ctx, o, repo, releaseRun)
+	live := liveErr == nil
+	if !drift || !live {
+		status := map[bool]string{true: "PASS", false: "FAIL"}
+		return errors.Join(liveErr, fail("fake drift %s, live %s. %s is unchanged, so CI still asks for a run", status[drift], status[live], recordFile))
+	}
+	return runner.publishCheckRecord(api, landscapeGaps, inventory)
+}
+
+func (r kindRunner) publishCheckRecord(api string, landscapeGaps []string, inventory *destroyInventory) error {
+	observed := slices.Sorted(maps.Keys(inventory.managedResources))
+	if err := WriteRecord(r.repo, api, cliVersion(r.bin), landscapeGaps, inventory.steps, observed); err != nil {
+		return err
+	}
+	r.output.good("wrote %s. Commit it with the change.", recordFile)
+	_ = os.RemoveAll(r.work)
+	return nil
+}
+
 func readCheckInputs() ([]string, bool, string, error) {
 	for _, v := range []string{"CLIENT_ID", "CLIENT_SECRET"} {
 		if getenv(v) == "" {
@@ -522,113 +622,89 @@ func readCheckInputs() ([]string, bool, string, error) {
 	return landscapeGaps, zeroHostPeering, clusterType, nil
 }
 
-func checkRun(ctx context.Context, o *output, repo string) error {
-	s, err := readStackEnv("TESTING.md lists what make real-api-check needs.")
-	if err != nil {
-		return err
-	}
-	landscapeGaps, zeroHostPeering, clusterType, err := readCheckInputs()
-	if err != nil {
-		return err
-	}
-	if err = need("kubectl", "go", "ssh-keygen"); err != nil {
-		return err
+func prepareKindRunner(ctx context.Context, o *output, repo string, s stackEnv, zeroHostPeering bool) (kindRunner, tools, string, error) {
+	if err := need("go"); err != nil {
+		return kindRunner{}, tools{}, "", err
 	}
 	bin, err := terraformBin()
 	if err != nil {
-		return err
+		return kindRunner{}, tools{}, "", err
 	}
 	api, err := s.vet(ctx, o, repo, "the comparison would count it")
 	if err != nil {
-		return err
+		return kindRunner{}, tools{}, "", err
 	}
 	work, err := os.MkdirTemp("", "real-api-check-")
 	if err != nil {
-		return err
+		return kindRunner{}, tools{}, "", err
 	}
 	o.step("Build")
 	t, err := buildTools(ctx, o, repo, work)
 	if err != nil {
-		return err
+		return kindRunner{}, tools{}, "", err
 	}
 	key, err := sshKey(work, "real-api-check")
 	if err != nil {
-		return err
+		return kindRunner{}, tools{}, "", err
 	}
-	pub, err := os.ReadFile(key) //nolint:gosec // under the run's own directory
+	pub, err := readTreeFile(work, filepath.Base(key))
 	if err != nil {
-		return err
+		return kindRunner{}, tools{}, "", err
 	}
 	common := map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", "TF_VAR_ssh_public_key": strings.TrimSpace(string(pub))}
 
-	o.step("Fake drift: the lifecycle against the fake")
-	fake, err := startFake(ctx, t.fake, filepath.Join(work, "fake.log"), fakeServerConfig{kindCatalog: true, reservedTypes: os.Getenv("REAL_API_FAKE_RESERVED_CLUSTER_TYPES"), secrets: filepath.Join(work, "fake-secrets.env")})
-	if err != nil {
-		return err
-	}
-	defer fake.stop()
-	secrets, err := fakeSecrets(filepath.Join(work, "fake-secrets.env"))
-	if err != nil {
-		return err
-	}
-	rec, err := startRecorder(ctx, t.drift, filepath.Join(work, "fake.ndjson.log"), fake.url, filepath.Join(work, "fake.ndjson"))
-	if err != nil {
-		return err
-	}
-	defer rec.stop()
-	fakeEnv := map[string]string{envVar("ENDPOINT"): rec.url, envVar("CLIENT_ID"): secrets["FAKE_CLIENT_ID"], envVar("CLIENT_SECRET"): secrets["FAKE_CLIENT_SECRET"]}
+	return kindRunner{output: o, bin: bin, repo: repo, work: work, common: common, zeroHostPeering: zeroHostPeering}, t, api, nil
+}
 
-	runner := kindRunner{output: o, bin: bin, repo: repo, work: work, common: common, zeroHostPeering: zeroHostPeering}
-	fakePassed, err := runner.run(ctx, kindLeg{
+func (r kindRunner) startFakeLeg(ctx context.Context, t tools) (kindLeg, func(), error) {
+	r.output.step("Fake drift: the lifecycle against the fake")
+	fake, err := startFake(ctx, t.fake, filepath.Join(r.work, "fake.log"), fakeServerConfig{kindCatalog: true, reservedTypes: os.Getenv("REAL_API_FAKE_RESERVED_CLUSTER_TYPES"), secrets: filepath.Join(r.work, "fake-secrets.env")})
+	if err != nil {
+		return kindLeg{}, nil, err
+	}
+	secrets, err := fakeSecrets(filepath.Join(r.work, "fake-secrets.env"))
+	if err != nil {
+		fake.stop()
+		return kindLeg{}, nil, err
+	}
+	rec, err := startRecorder(ctx, t.drift, filepath.Join(r.work, "fake.ndjson.log"), fake.url, filepath.Join(r.work, "fake.ndjson"))
+	if err != nil {
+		fake.stop()
+		return kindLeg{}, nil, err
+	}
+	fakeEnv := map[string]string{envVar("ENDPOINT"): rec.url, envVar("CLIENT_ID"): secrets["FAKE_CLIENT_ID"], envVar("CLIENT_SECRET"): secrets["FAKE_CLIENT_SECRET"]}
+	stop := func() {
+		defer fake.stop()
+		rec.stop()
+	}
+	return kindLeg{
 		side: kindFake, label: "the fake", scope: map[string]string{envVar("REGION"): fakeRegion, envVar("PROJECT"): fakeProject},
 		baseEnv: fakeEnv, region: fakeRegion, project: fakeProject, clusterType: fakeClusterType, peeringType: fakeClusterType,
-	})
-	if err != nil {
-		return err
-	}
+	}, stop, nil
+}
 
-	o.step("Fake drift: the lifecycle against the real API")
-	recorder, err := startRecorder(ctx, t.drift, filepath.Join(work, "real.ndjson.log"), s.endpoint, filepath.Join(work, "real.ndjson"))
-	if err != nil {
-		return err
-	}
-	defer recorder.stop()
+func (r kindRunner) runRealLeg(ctx context.Context, s stackEnv, endpoint, clusterType string) (bool, *destroyInventory, error) {
 	pace, err := seconds("REAL_API_MINT_PACE", 7)
 	if err != nil {
-		return err
+		return false, nil, err
 	}
 	c, err := client(s.endpoint, k0rdent.NewServiceAccountCredential(s.orgID, s.orgSecret, nil))
 	if err != nil {
-		return err
+		return false, nil, err
 	}
 	inventory := &destroyInventory{client: c, seedProject: s.project, otherProject: os.Getenv("REAL_API_OTHER_PROJECT"),
 		managedResources: make(map[string]struct{})}
 
-	realPassed, err := runner.run(ctx, kindLeg{
+	realPassed, err := r.run(ctx, kindLeg{
 		side: kindReal, label: "the real API", region: s.region, project: s.project,
 		clusterType: clusterType, peeringType: kindSubnetType, pace: pace, inventory: inventory,
-		baseEnv:                map[string]string{envVar("ENDPOINT"): recorder.url},
+		baseEnv:                map[string]string{envVar("ENDPOINT"): endpoint},
 		walkthroughCredentials: map[string]string{envVar("CLIENT_ID"): s.orgID, envVar("CLIENT_SECRET"): s.orgSecret},
 	})
-	if err != nil {
-		return err
-	}
-	drift := fakePassed && realPassed
+	return realPassed, inventory, err
+}
 
-	o.step("Fake drift: compare")
-	compared, ok := compare(ctx, t.drift, repo, work, "kind", false)
-	if ok {
-		o.good("%s", firstLine(compared, " operations compared, "))
-		if i := strings.Index(compared, "recorded on the "); i >= 0 {
-			o.say("%s", strings.TrimRight(compared[i:], "\n"))
-		}
-	} else {
-		drift = false
-		o.say("%s", compared)
-		o.warn("fix the fake to answer as the real API does, or add a line with the reason to ci/fake-drift-accepted.json")
-	}
-
-	o.step("make live against the stack")
+func prepareCheckLive(ctx context.Context, endpoint, clusterType string) error {
 	pause, err := seconds("REAL_API_MINT_PAUSE", 60)
 	if err != nil {
 		return err
@@ -639,28 +715,31 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	if os.Getenv("TF_VAR_cluster_type_id") == "" {
 		_ = os.Setenv("TF_VAR_cluster_type_id", clusterType)
 	}
-	_ = os.Setenv("LIVE_CONFIRM", host(s.endpoint))
-	live := liveRun(ctx, o, repo) == nil
-	if raw := []byte(readText(filepath.Join(repo, ".live", "results.txt"))); bytes.Contains(raw, []byte("\nSKIP")) {
-		live = false
-		o.warn("make live skipped a step")
-	}
-	if !drift || !live {
-		status := map[bool]string{true: "PASS", false: "FAIL"}
-		return fail("fake drift %s, live %s. %s is unchanged, so CI still asks for a run", status[drift], status[live], recordFile)
-	}
-	observed := slices.Sorted(maps.Keys(inventory.managedResources))
-	if err := WriteRecord(repo, api, cliVersion(bin), landscapeGaps, inventory.steps, observed); err != nil {
-		return err
-	}
-	o.good("wrote %s. Commit it with the change.", recordFile)
-	_ = os.RemoveAll(work)
+	_ = os.Setenv("LIVE_CONFIRM", host(endpoint))
 	return nil
+}
+
+func (r kindRunner) reportCheckComparison(ctx context.Context, binary builtTool) bool {
+	o := r.output
+	o.step("Fake drift: compare")
+	compared, ok := compare(ctx, binary, r.repo, r.work, "kind", false)
+	if ok {
+		o.good("%s", firstLine(compared, " operations compared, "))
+		if i := strings.Index(compared, "recorded on the "); i >= 0 {
+			o.say("%s", strings.TrimRight(compared[i:], "\n"))
+		}
+	} else {
+		o.say("%s", compared)
+		o.warn("fix the fake to answer as the real API does, or add a line with the reason to ci/fake-drift-accepted.json")
+	}
+
+	return ok
 }
 
 type kindRunner struct {
 	output          *output
-	bin, repo, work string
+	bin             execpath.TerraformCLI
+	repo, work      string
 	common          map[string]string
 	zeroHostPeering bool
 }
@@ -698,7 +777,7 @@ func (r kindRunner) terraform(name string, leg kindLeg, overrides []map[string]s
 		maps.Copy(values, override)
 	}
 	return &tfRun{o: r.output, bin: r.bin, dir: filepath.Join(r.work, name),
-		env: env(values, append(unset, envVar("API_KEY"))...), pace: leg.pace, inventory: leg.inventory}
+		env: env(values, append(unset, envVar("API_KEY"))...), pace: leg.pace, inventory: leg.inventory, ownGroup: true}
 }
 
 func compare(ctx context.Context, drift builtTool, repo, work, landscape string, partial bool) (string, bool) {
@@ -748,7 +827,7 @@ type jsonModule struct {
 
 func showState(r *tfRun, dir string) (jsonState, error) {
 	var s jsonState
-	out, err := r.output(dir, "show", "-json")
+	out, err := r.output(dir, tfAction{operation: tfShow})
 	if err == nil {
 		err = json.Unmarshal(out, &s)
 	}

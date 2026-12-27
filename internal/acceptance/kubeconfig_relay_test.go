@@ -85,7 +85,7 @@ func clusterAPILines(t *testing.T, id string) []string {
 
 func readOut(t *testing.T, dir, name string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(dir, name+".json")) //nolint:gosec // a file this test's run wrote
+	b, err := os.ReadFile(filepath.Join(dir, name+".json"))
 	if err != nil {
 		t.Fatalf("reading what the %s call got: %v", name, err)
 	}

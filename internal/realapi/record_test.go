@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -18,12 +19,23 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestHashFileBatchesRejectsNonHexOutput(t *testing.T) {
+	dir := t.TempDir()
+	bad := strings.Repeat("g", 40)
+	script := "#!/bin/sh\n[ \"$1 $2\" = 'hash-object --' ] || exit 1\nprintf '%s\\n' " + bad + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	hashes, err := hashFileBatches(dir, []string{"file.txt"})
+	if len(hashes) != 0 || err == nil || !strings.Contains(err.Error(), "invalid Git object ID") {
+		t.Fatalf("hashFileBatches returned %q, %v for non-hex Git output", hashes, err)
+	}
+}
+
 // treeFiles is a throwaway tree shaped like this repository, for what the
 // record's hashes cover.
 var treeFiles = map[string]string{
-	"internal/execpath/execpath.go":         "package execpath\n",
-	"internal/realapi/process_unix.go":      "package realapi\n",
-	"internal/realapi/process_windows.go":   "package realapi\n",
 	managedResourceFloor:                    "k0rdent_kubernetes_cluster\nk0rdent_network\n",
 	"ci/real-api/api-version":               "v1.3.0-rc.5\n",
 	"ci/fake-drift-accepted.json":           "[]\n",
@@ -37,10 +49,16 @@ var treeFiles = map[string]string{
 	"internal/realapi/coverage.go":          "package realapi\n",
 	"internal/realapi/cli.go":               "package realapi\n",
 	"internal/realapi/hardware.go":          "package realapi\n",
+	"internal/execpath/execpath.go":         "package execpath\n",
+	"internal/realapi/kubernetes.go":        "package realapi\n",
 	"internal/realapi/inventory.go":         "package realapi\n",
 	"internal/realapi/record.go":            "package realapi\n",
+	"internal/realapi/live_results.go":      "package realapi\n",
+	"internal/realapi/process_unix.go":      "package realapi\n",
+	"internal/realapi/process_windows.go":   "package realapi\n",
 	"internal/realapi/stack.go":             "package realapi\n",
 	"internal/realapi/tf.go":                "package realapi\n",
+	"internal/realapi/tf_args.go":           "package realapi\n",
 	"internal/realapi/live.go":              "package realapi\n",
 	"internal/repocheck/check.go":           "package repocheck\n",
 	"internal/walkthrough/walkthrough.go":   "package walkthrough\n",
@@ -92,7 +110,7 @@ func write(t *testing.T, path, body string) {
 
 func appendTo(t *testing.T, path, s string) {
 	t.Helper()
-	b, err := os.ReadFile(path) //nolint:gosec // a test's own tree
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +119,7 @@ func appendTo(t *testing.T, path, s string) {
 
 func gitIn(t *testing.T, dir string, args ...string) {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...) //nolint:gosec // a test's own repository
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = testutil.GitEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
@@ -121,8 +139,73 @@ func record(t *testing.T, tree, api, step string, hashing int, gaps ...string) {
 		t.Fatal(err)
 	}
 	r.Fake, r.Code, r.Lists["fake"], r.Lists["code"] = h.fake, h.code, h.fakeList, h.codeList
-	if err := writeJSON(filepath.Join(tree, recordFile), r); err != nil {
+	if err := writeJSON(tree, recordFile, r); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCheckRecordRequiresLifecycleSteps(t *testing.T) {
+	for _, missing := range []string{"live", "fake drift"} {
+		t.Run(missing, func(t *testing.T) {
+			repo := newTree(t)
+			record(t, repo, "v1.3.0-rc.5", "PASS", Hashing)
+			path := filepath.Join(repo, recordFile)
+			var saved Record
+			if err := readJSON(filepath.Dir(path), filepath.Base(path), &saved); err != nil {
+				t.Fatal(err)
+			}
+			saved.Steps = slices.DeleteFunc(saved.Steps, func(step [2]string) bool { return step[0] == missing })
+			if err := writeJSON(filepath.Dir(path), filepath.Base(path), saved); err != nil {
+				t.Fatal(err)
+			}
+			failsWith(t, "release without "+missing, repo, true, "missing required passing steps: "+missing)
+		})
+	}
+}
+
+func TestQuotedPathChangesCodeHash(t *testing.T) {
+	repo := newTree(t)
+	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing)
+	before, err := TreeHash("code", repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(repo, "examples/live/é.tf"), "# unicode path\n")
+	gitIn(t, repo, "add", "--", "examples/live/é.tf")
+	after, err := TreeHash("code", repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatalf("adding a quoted Terraform path left code hash %s unchanged", before)
+	}
+	failsWith(t, "old record after adding a quoted path", repo, true, "this release has code the last run did not")
+}
+
+func TestReviewTreeHashManyLongPaths(t *testing.T) {
+	repo := newTree(t)
+	longName := strings.Repeat("x", 180)
+	for i := range 6000 {
+		write(t, filepath.Join(repo, "internal", "provider", longName+strconv.Itoa(i)+".go"), "package provider\n")
+	}
+	gitIn(t, repo, "add", "-A")
+	if _, err := TreeHash("code", repo); err != nil {
+		if strings.Contains(err.Error(), "argument list too long") {
+			t.Fatal("TreeHash rejected 6,000 ordinary long paths: argument list too long")
+		}
+		t.Fatalf("TreeHash rejected 6,000 ordinary long paths: %v", err)
+	}
+}
+
+func TestTreeHashReturnsStatErrors(t *testing.T) {
+	repo := newTree(t)
+	path := filepath.Join(repo, "examples/live/loop.tf")
+	if err := os.Symlink("loop.tf", path); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, repo, "add", "--", "examples/live/loop.tf")
+	if _, err := TreeHash("code", repo); err == nil || !strings.Contains(err.Error(), "loop.tf") {
+		t.Fatalf("TreeHash ignored the stat error for loop.tf: %v", err)
 	}
 }
 
@@ -176,13 +259,13 @@ func TestCheckRecordRequiresZeroHostPeeringDestroyInventory(t *testing.T) {
 
 	path := filepath.Join(repo, recordFile)
 	var saved Record
-	if err := readJSON(path, &saved); err != nil {
+	if err := readJSON(filepath.Dir(path), filepath.Base(path), &saved); err != nil {
 		t.Fatal(err)
 	}
 	saved.Steps = slices.DeleteFunc(saved.Steps, func(step [2]string) bool {
 		return step[0] == "real/peering-destroy inventory"
 	})
-	if err := writeJSON(path, saved); err != nil {
+	if err := writeJSON(filepath.Dir(path), filepath.Base(path), saved); err != nil {
 		t.Fatal(err)
 	}
 	failsWith(t, "zero-host peering without audited destroy", repo, false,
@@ -196,11 +279,11 @@ func TestCheckRecordRequiresManagedResourceCoverage(t *testing.T) {
 	passes(t, "both resources were exercised", repo, false)
 	path := filepath.Join(repo, recordFile)
 	var saved Record
-	if err := readJSON(path, &saved); err != nil {
+	if err := readJSON(filepath.Dir(path), filepath.Base(path), &saved); err != nil {
 		t.Fatal(err)
 	}
 	saved.Managed = []string{"k0rdent_kubernetes_cluster", "k0rdent_project"}
-	if err := writeJSON(path, saved); err != nil {
+	if err := writeJSON(filepath.Dir(path), filepath.Base(path), saved); err != nil {
 		t.Fatal(err)
 	}
 	failsWith(t, "one resource was dropped even though the total is the same", repo, false,
@@ -234,7 +317,7 @@ func passes(t *testing.T, what, tree string, release bool, says ...string) {
 func failsWith(t *testing.T, what, tree string, release bool, want string, not ...string) {
 	t.Helper()
 	out, err := verify(tree, release)
-	if err == nil || !strings.Contains(out, want) {
+	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("%s: want a failure saying %q, got %v:\n%s", what, want, err, out)
 	}
 	for _, n := range not {
@@ -246,7 +329,7 @@ func failsWith(t *testing.T, what, tree string, release bool, want string, not .
 
 func hwRecord(t *testing.T, tree string, r HardwareRecord) {
 	t.Helper()
-	if err := writeJSON(filepath.Join(tree, hwRecordFile), r); err != nil {
+	if err := writeJSON(tree, hwRecordFile, r); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -264,8 +347,13 @@ func TestCheckRecord(t *testing.T) {
 
 	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing, "subnet-cidr", "no-file-store")
 	passes(t, "a record with landscape gaps", repo, false, "without: subnet-cidr, no-file-store")
-	passes(t, "a release with kind gaps and no hardware record", repo, true,
-		"hardware record: none", "kind only, no hardware for: k0rdent_file_store, k0rdent_subnet\n")
+	failsWith(t, "a release with kind gaps and no hardware record", repo, true,
+		"kind only, no hardware for: k0rdent_file_store, k0rdent_subnet")
+	var out, stderr bytes.Buffer
+	if status := Main([]string{"verify-kind-release", repo}, &out, &stderr); status != 0 ||
+		!strings.Contains(out.String(), "kind only, no hardware for: k0rdent_file_store, k0rdent_subnet\n") {
+		t.Fatalf("kind release check exited %d\n%s\n%s", status, &out, &stderr)
+	}
 
 	code, err := TreeHash("code", repo)
 	if err != nil {
@@ -274,23 +362,25 @@ func TestCheckRecord(t *testing.T) {
 	hw := HardwareRecord{Landscape: "lab-a", APIVersion: "v1.3.0-rc.5", APIVersionSource: "stated by the runner", Code: code,
 		Covered: []string{"k0rdent_kubernetes_cluster", "k0rdent_file_store"}, Ran: "2026-11-03T00:00:00Z"}
 	hwRecord(t, repo, hw)
-	passes(t, "a release with a hardware record", repo, true,
-		"hardware record: API v1.3.0-rc.5 (stated by the runner) on lab-a, run 2026-11-03T00:00:00Z, covers this release",
-		"kind only, no hardware for: k0rdent_subnet\n")
+	failsWith(t, "a release with partial hardware coverage", repo, true, "kind only, no hardware for: k0rdent_subnet")
+	hw.Covered = append(hw.Covered, "k0rdent_subnet")
+	hwRecord(t, repo, hw)
+	passes(t, "a release with complete hardware coverage", repo, true,
+		"hardware record: API v1.3.0-rc.5 (stated by the runner) on lab-a, run 2026-11-03T00:00:00Z, covers this release")
 	hw.Code, hw.Covered = "other-code", []string{"k0rdent_kubernetes_cluster", "k0rdent_file_store", "k0rdent_subnet"}
 	hwRecord(t, repo, hw)
-	passes(t, "a release with a hardware record for other code", repo, true,
-		"ran other code than this release", "kind only, no hardware for: k0rdent_file_store, k0rdent_subnet\n")
-	hw.Code, hw.Covered, hw.Ran = code, []string{"k0rdent_file_store", "k0rdent_instance_group"}, "2026-11-04T00:00:00Z"
+	failsWith(t, "a release with a hardware record for other code", repo, true,
+		"kind only, no hardware for: k0rdent_file_store, k0rdent_subnet")
+	hw.Code, hw.Covered, hw.Ran = code, []string{"k0rdent_file_store", "k0rdent_subnet"}, "2026-11-04T00:00:00Z"
 	hw.Runs = []HardwareRun{{ID: "rapi-hw-1", Ran: "2026-11-03T00:00:00Z", Covered: []string{"k0rdent_file_store"}},
-		{ID: "rapi-hw-2", Ran: "2026-11-04T00:00:00Z", Covered: []string{"k0rdent_instance_group"}}}
+		{ID: "rapi-hw-2", Ran: "2026-11-04T00:00:00Z", Covered: []string{"k0rdent_subnet"}}}
 	hwRecord(t, repo, hw)
 	passes(t, "a release with a merged hardware record", repo, true,
-		"runs rapi-hw-1, rapi-hw-2, covers this release: k0rdent_file_store, k0rdent_instance_group")
+		"runs rapi-hw-1, rapi-hw-2, covers this release: k0rdent_file_store, k0rdent_subnet")
 	// A record with runs but no covered list still names what they cover together.
 	hw.Covered = nil
 	hwRecord(t, repo, hw)
-	passes(t, "a release whose merged record has no covered list", repo, true, "covers this release: k0rdent_file_store, k0rdent_instance_group")
+	passes(t, "a release whose merged record has no covered list", repo, true, "covers this release: k0rdent_file_store, k0rdent_subnet")
 	if err := os.Remove(filepath.Join(repo, hwRecordFile)); err != nil {
 		t.Fatal(err)
 	}
@@ -306,12 +396,18 @@ func TestCheckRecord(t *testing.T) {
 	appendTo(t, filepath.Join(repo, "internal/provider/resource.go"), "var _ = 1\n")
 	passes(t, "a change to the provider alone", repo, false)
 	failsWith(t, "a change to the provider, for a release", repo, true, "this release has code the last run did not")
+	out.Reset()
+	stderr.Reset()
+	if status := Main([]string{"verify-kind-release", repo}, &out, &stderr); status == 0 ||
+		!strings.Contains(stderr.String(), "this release has code the last run did not") {
+		t.Fatalf("kind release check for changed code exited %d\n%s\n%s", status, &out, &stderr)
+	}
 	appendTo(t, filepath.Join(repo, "internal/walkthrough/walkthrough.go"), "// more\n")
 	passes(t, "a change to the walkthrough fill alone", repo, false)
 	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing)
 
 	for _, f := range []string{"internal/tools/fakeapi/main.go", "internal/k0rdent/client.go", "ci/fake-drift-accepted.json", "internal/realapi/check.go", "internal/tools/realapi/main.go"} {
-		saved, err := os.ReadFile(filepath.Join(repo, f)) //nolint:gosec // a test's own tree
+		saved, err := os.ReadFile(filepath.Join(repo, f))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -393,7 +489,7 @@ func TestCheckRecordReadsTheTreesOwnLists(t *testing.T) {
 	failsWith(t, "a release tree with no ci/real-api/paths", tagged, true, "has no ci/real-api/paths")
 
 	repo := newTree(t)
-	saved, err := os.ReadFile(filepath.Join(repo, pathsFile)) //nolint:gosec // a test's own tree
+	saved, err := os.ReadFile(filepath.Join(repo, pathsFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,16 +577,16 @@ func TestHardwareMergeSeparatesAPIAndLandscape(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "hardware.json")
 			old := HardwareRecord{Code: "same-code", APIVersion: tc.oldAPI, Landscape: tc.oldLandscape,
 				Covered: []string{"cluster"}, Runs: []HardwareRun{{ID: "old", Covered: []string{"cluster"}}}}
-			if err := writeJSON(path, old); err != nil {
+			if err := writeJSON(filepath.Dir(path), filepath.Base(path), old); err != nil {
 				t.Fatal(err)
 			}
 			current := HardwareRecord{Code: "same-code", APIVersion: "v1.3.1", Landscape: cmpOr(tc.newLandscape, "lab-b")}
 			run := HardwareRun{ID: "new", Covered: []string{"group"}}
-			if err := mergeHardwareRecord(path, current, run); err != nil {
+			if err := mergeHardwareRecord(filepath.Dir(path), filepath.Base(path), current, run); err != nil {
 				t.Fatal(err)
 			}
 			var got HardwareRecord
-			if err := readJSON(path, &got); err != nil {
+			if err := readJSON(filepath.Dir(path), filepath.Base(path), &got); err != nil {
 				t.Fatal(err)
 			}
 			if !slices.Equal(got.Covered, tc.wantCoverage) {
@@ -558,6 +654,13 @@ func TestGoTokensIgnoreCommentsNotCodeOrDirectives(t *testing.T) {
 	t.Parallel()
 	const base = "package p\n\n// F does a thing.\nfunc F() int { return 1 }\n"
 	hash := func(src string) string { return gitBlobHash(goTokens("p.go", []byte(src))) }
+	cmd := exec.Command("git", "hash-object", "--stdin")
+	cmd.Dir = t.TempDir()
+	cmd.Stdin = bytes.NewReader(goTokens("p.go", []byte(base)))
+	want, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(want)) != hash(base) {
+		t.Fatalf("token blob hash = %q, Git returned %q, %v", hash(base), want, err)
+	}
 	for _, c := range []struct {
 		name, src string
 		same      bool

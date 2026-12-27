@@ -3,8 +3,6 @@ package realapi
 import (
 	"bytes"
 	"cmp"
-	"crypto/sha1" //nolint:gosec // git object ids
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +18,10 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/go-git/go-git/v5/plumbing"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
@@ -59,7 +60,7 @@ type pathLists struct{ fake, code, skip []string }
 
 func readPathLists(tree string) (pathLists, error) {
 	file := filepath.Join(tree, pathsFile)
-	raw, err := os.ReadFile(file) //nolint:gosec // the tree being checked
+	raw, err := readTreeFile(tree, pathsFile)
 	if err != nil || len(raw) == 0 {
 		return pathLists{}, fmt.Errorf("%s has no %s, which says what the real-API record's hashes cover. A tree from before it can't be checked: add the file and run make real-api-check on it", tree, pathsFile)
 	}
@@ -72,7 +73,7 @@ func readPathLists(tree string) (pathLists, error) {
 	var wg sync.WaitGroup
 	for i, e := range entries {
 		wg.Go(func() {
-			out, err := git(tree, "", "ls-files", "--cached", "--others", "--exclude-standard", "--", e[1])
+			out, err := listRecordFiles(tree, false, []string{e[1]})
 			matched[i] = err == nil && out != ""
 		})
 	}
@@ -160,25 +161,32 @@ func (l pathLists) treeHash(kind, tree string, version int) (string, error) {
 	for _, path := range l.skip {
 		specs = append(specs, ":!:"+path)
 	}
-	out, err := git(tree, "", append([]string{"ls-files", "--cached", "--others", "--exclude-standard", "--"}, specs...)...)
+	out, err := listRecordFiles(tree, true, specs)
 	if err != nil {
 		return "", err
 	}
 	var files []string
-	for _, f := range slices.Compact(slices.Sorted(slices.Values(strings.Split(strings.TrimSuffix(out, "\n"), "\n")))) {
-		if st, statErr := os.Stat(filepath.Join(tree, f)); f != "" && statErr == nil && st.Mode().IsRegular() {
+	for _, f := range slices.Compact(slices.Sorted(slices.Values(strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")))) {
+		if f == "" {
+			continue
+		}
+		st, statErr := os.Stat(filepath.Join(tree, f))
+		if statErr != nil {
+			return "", fmt.Errorf("stat %s: %w", f, statErr)
+		}
+		if st.Mode().IsRegular() {
 			files = append(files, f)
 		}
 	}
 	if len(files) == 0 {
 		return hashBlob("")
 	}
-	hashes, err := git(tree, strings.Join(files, "\n")+"\n", "hash-object", "--stdin-paths")
+	hashes, err := hashFileBatches(tree, files)
 	if err != nil {
 		return "", err
 	}
 	var listing strings.Builder
-	for i, blob := range strings.Fields(hashes) {
+	for i, blob := range hashes {
 		digest, digestErr := blobForVersion(tree, files[i], blob, version)
 		if digestErr != nil {
 			return "", digestErr
@@ -188,11 +196,39 @@ func (l pathLists) treeHash(kind, tree string, version int) (string, error) {
 	return hashBlob(listing.String())
 }
 
+func hashFileBatches(tree string, files []string) ([]string, error) {
+	const maxArgumentBytes = 128 << 10
+	var hashes []string
+	for start := 0; start < len(files); {
+		size, end := 0, start
+		for end < len(files) && (end == start || size+len(files[end])+1 <= maxArgumentBytes) {
+			size += len(files[end]) + 1
+			end++
+		}
+		out, err := hashRecordFiles(tree, files[start:end])
+		if err != nil {
+			return nil, err
+		}
+		batch := strings.Fields(out)
+		if len(batch) != end-start {
+			return nil, errors.New("git hash-object returned the wrong number of hashes")
+		}
+		for _, id := range batch {
+			if _, err := execpath.GitObjectID(id); err != nil {
+				return nil, err
+			}
+		}
+		hashes = append(hashes, batch...)
+		start = end
+	}
+	return hashes, nil
+}
+
 func blobForVersion(tree, path, gitBlob string, version int) (string, error) {
 	if version < 2 || !strings.HasSuffix(path, ".go") {
 		return gitBlob, nil
 	}
-	src, err := os.ReadFile(filepath.Join(tree, path)) //nolint:gosec // the tree being checked
+	src, err := readTreeFile(tree, path)
 	if err != nil {
 		return "", err
 	}
@@ -283,15 +319,11 @@ func isDirective(c string) bool {
 }
 
 func gitBlobHash(b []byte) string {
-	h := sha1.New() //nolint:gosec // git's object id, not a security hash
-	h.Write(fmt.Appendf(nil, "blob %d\x00", len(b)))
-	h.Write(b)
-	return hex.EncodeToString(h.Sum(nil))
+	return plumbing.ComputeHash(plumbing.BlobObject, b).String()
 }
 
 func hashBlob(s string) (string, error) {
-	out, err := git("", s, "hash-object", "--stdin")
-	return strings.TrimSpace(out), err
+	return gitBlobHash([]byte(s)), nil
 }
 
 func withoutGitRepoEnv(env []string) []string {
@@ -301,25 +333,42 @@ func withoutGitRepoEnv(env []string) []string {
 	})
 }
 
-func git(dir, stdin string, args ...string) (string, error) {
-	if dir != "" {
-		args = append([]string{"-C", dir}, args...)
+func listRecordFiles(dir string, nul bool, specs []string) (string, error) {
+	if nul {
+		// #nosec G204 -- recordGitOutput checks the operation and pins Git to an absolute regular file. Pathspecs follow --.
+		return recordGitOutput(dir, exec.Command("git", append([]string{"ls-files", "--cached", "--others", "--exclude-standard", "-z", "--"}, specs...)...))
 	}
-	cmd := exec.Command("git", args...)
+	// #nosec G204 -- recordGitOutput checks the operation and pins Git to an absolute regular file. Pathspecs follow --.
+	return recordGitOutput(dir, exec.Command("git", append([]string{"ls-files", "--cached", "--others", "--exclude-standard", "--"}, specs...)...))
+}
+
+func hashRecordFiles(dir string, files []string) (string, error) {
+	// Git honors checkouts' clean filters and line-ending attributes for file operands.
+	// #nosec G204 -- recordGitOutput checks the Git operation and pins the selected absolute regular file. Git receives repository filenames after -- and preserves the checkout’s clean filters.
+	return recordGitOutput(dir, exec.Command("git", append([]string{"hash-object", "--"}, files...)...))
+}
+
+func recordGitOutput(dir string, cmd *exec.Cmd) (string, error) {
+	if err := execpath.CheckGitOperation(cmd.Args[1:]); err != nil {
+		return "", err
+	}
+	if err := execpath.Pin(cmd); err != nil {
+		return "", err
+	}
+	cmd.Dir = dir
 	cmd.Env = withoutGitRepoEnv(os.Environ())
-	cmd.Stdin = strings.NewReader(stdin)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, stderr.String())
+		return "", fmt.Errorf("git %s: %w: %s", cmd.Args[1], err, stderr.String())
 	}
 	return string(out), nil
 }
 
 func WantAPIVersion(tree string) (string, error) {
 	file := filepath.Join(tree, apiVersionFile)
-	raw, err := os.ReadFile(file) //nolint:gosec // the tree being checked
+	raw, err := readTreeFile(tree, apiVersionFile)
 	if err != nil || len(raw) == 0 {
 		return "", fmt.Errorf("%s is missing. It names the API version the provider is tested against, such as v1.3.0-rc.5", file)
 	}
@@ -346,6 +395,7 @@ func (s *orderedSteps) UnmarshalJSON(b []byte) error {
 	if t, err := d.Token(); err != nil || t != json.Delim('{') {
 		return fmt.Errorf("steps is not an object: %w", err)
 	}
+	*s = orderedSteps{}
 	for d.More() {
 		k, err := d.Token()
 		if err != nil {
@@ -406,15 +456,15 @@ type HardwareRun struct {
 	Covered []string          `json:"covered"`
 }
 
-func readJSON(path string, v any) error {
-	raw, err := os.ReadFile(path) //nolint:gosec // a record in the tree being checked
+func readJSON(tree, path string, v any) error {
+	raw, err := readTreeFile(tree, path)
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(raw, v)
 }
 
-func writeJSON(path string, v any) error {
+func writeJSON(tree, path string, v any) error {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
@@ -422,7 +472,12 @@ func writeJSON(path string, v any) error {
 	if err := enc.Encode(v); err != nil {
 		return err
 	}
-	return os.WriteFile(path, b.Bytes(), 0o644) //nolint:gosec // a record committed to the tree
+	file, err := openRunFile(tree, path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY)
+	if err != nil {
+		return err
+	}
+	_, writeErr := b.WriteTo(file)
+	return errors.Join(writeErr, file.Close())
 }
 
 func str(v any) string {
@@ -432,7 +487,22 @@ func str(v any) string {
 	return fmt.Sprint(v)
 }
 
-func CheckRecord(tree string, release bool, stdout io.Writer) (err error) {
+type recordCheck string
+
+const (
+	verifyFake        recordCheck = "verify"
+	verifyKindRelease recordCheck = "verify-kind-release"
+	verifyRelease     recordCheck = "verify-release"
+)
+
+func CheckRecord(tree string, release bool, stdout io.Writer) error {
+	if release {
+		return checkRecord(tree, verifyRelease, stdout)
+	}
+	return checkRecord(tree, verifyFake, stdout)
+}
+
+func checkRecord(tree string, check recordCheck, stdout io.Writer) (err error) {
 	out := cliout.New(stdout)
 	defer func() {
 		if err == nil {
@@ -444,11 +514,12 @@ func CheckRecord(tree string, release bool, stdout io.Writer) (err error) {
 		return err
 	}
 	var r Record
-	if rerr := readJSON(filepath.Join(tree, recordFile), &r); errors.Is(rerr, os.ErrNotExist) {
+	if rerr := readJSON(tree, recordFile, &r); errors.Is(rerr, os.ErrNotExist) {
 		return fmt.Errorf("no %s. Run make real-api-check against a kind stack running API %s, then commit the record", recordFile, want)
 	} else if rerr != nil {
 		return fmt.Errorf("%s: %w", recordFile, rerr)
 	}
+	release := check != verifyFake
 	version, sameHashing := knownHashing(str(r.Hashing))
 	h, err := treeHashes(tree, release, cmp.Or(version, Hashing))
 	if err != nil {
@@ -476,7 +547,7 @@ func CheckRecord(tree string, release bool, stdout io.Writer) (err error) {
 	if !release {
 		return nil
 	}
-	return reportRemainingCoverage(tree, r.LandscapeGaps, h.code, want, out)
+	return reportRemainingCoverage(tree, r.LandscapeGaps, h.code, want, check == verifyRelease, out)
 }
 
 func recordProblems(tree string, r Record, h hashes, want string, release, sameHashing bool) ([]string, error) {
@@ -484,7 +555,22 @@ func recordProblems(tree string, r Record, h hashes, want string, release, sameH
 	if r.APIVersion != want {
 		problems = append(problems, fmt.Sprintf("the last run was against API %s, and %s says %s", r.APIVersion, apiVersionFile, want))
 	}
-	var failed []string
+	problems = append(problems, recordStepProblems(r, release)...)
+	if h.destroyInventory {
+		inventoryProblems, err := recordDestroyProblems(tree, r, h)
+		if err != nil {
+			return nil, err
+		}
+		problems = append(problems, inventoryProblems...)
+	}
+	if err := h.requireManagedResources(tree, r.Managed); err != nil {
+		problems = append(problems, err.Error())
+	}
+	return problems, nil
+}
+
+func recordStepProblems(r Record, release bool) []string {
+	var problems, failed []string
 	for _, s := range r.Steps {
 		if s[1] != "PASS" {
 			failed = append(failed, s[0])
@@ -493,20 +579,31 @@ func recordProblems(tree string, r Record, h hashes, want string, release, sameH
 	if len(failed) > 0 || len(r.Steps) == 0 {
 		problems = append(problems, "the record has steps that did not pass: "+cmpOr(strings.Join(failed, ", "), "none recorded"))
 	}
-	if h.destroyInventory {
-		standalonePeering := h.peeringInventory && slices.Contains(r.LandscapeGaps, gapNoHosts)
-		missing, err := missingDestroyChecks(tree, r.Steps, standalonePeering)
-		if err != nil {
-			return nil, err
-		}
-		if len(missing) > 0 {
-			problems = append(problems, "the record is missing destroy inventories: "+strings.Join(missing, ", "))
+	if !release {
+		return problems
+	}
+	var missing []string
+	for _, required := range []string{"live", "fake drift"} {
+		if !slices.ContainsFunc(r.Steps, func(step [2]string) bool { return step[0] == required && step[1] == "PASS" }) {
+			missing = append(missing, required)
 		}
 	}
-	if err := h.requireManagedResources(tree, r.Managed); err != nil {
-		problems = append(problems, err.Error())
+	if len(missing) > 0 {
+		problems = append(problems, "the record is missing required passing steps: "+strings.Join(missing, ", "))
 	}
-	return problems, nil
+	return problems
+}
+
+func recordDestroyProblems(tree string, r Record, h hashes) ([]string, error) {
+	standalonePeering := h.peeringInventory && slices.Contains(r.LandscapeGaps, gapNoHosts)
+	missing, err := missingDestroyChecks(tree, r.Steps, standalonePeering)
+	if err != nil {
+		return nil, err
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	return []string{"the record is missing destroy inventories: " + strings.Join(missing, ", ")}, nil
 }
 
 func hashProblems(r Record, h hashes, release, sameHashing bool) []string {
@@ -533,7 +630,7 @@ func appendHashProblem(problems []string, kind, recordList, treeList, recordDige
 	return problems
 }
 
-func reportRemainingCoverage(tree string, landscapeGaps []string, code, want string, out *cliout.Writer) error {
+func reportRemainingCoverage(tree string, landscapeGaps []string, code, want string, requireHardware bool, out *cliout.Writer) error {
 	var kindOnly []string
 	for _, gap := range landscapeGaps {
 		resources, known := gapResources[gap]
@@ -553,14 +650,18 @@ func reportRemainingCoverage(tree string, landscapeGaps []string, code, want str
 		return slices.Contains(covered, resource)
 	})
 	if len(missing) > 0 {
-		out.Println("kind only, no hardware for: " + strings.Join(missing, ", "))
+		message := "kind only, no hardware for: " + strings.Join(missing, ", ")
+		if requireHardware {
+			return errors.New(message)
+		}
+		out.Println(message)
 	}
 	return nil
 }
 
 func reportHardwareRecord(tree, code, want string, out *cliout.Writer) ([]string, error) {
 	var hw HardwareRecord
-	if err := readJSON(filepath.Join(tree, hwRecordFile), &hw); errors.Is(err, os.ErrNotExist) {
+	if err := readJSON(tree, hwRecordFile, &hw); errors.Is(err, os.ErrNotExist) {
 		out.Println("hardware record: none")
 		return nil, nil
 	} else if err != nil {
@@ -570,25 +671,33 @@ func reportHardwareRecord(tree, code, want string, out *cliout.Writer) ([]string
 		out.Printf("hardware record: API %s on %s, run %s, ran other code than this release\n", hw.APIVersion, hw.Landscape, hw.Ran)
 		return nil, nil
 	}
-	covered := hw.Covered
+	if hw.APIVersion == "" || hw.APIVersion != want {
+		out.Printf("hardware record: ran API %s, and %s says %s\n", hw.APIVersion, apiVersionFile, want)
+		return nil, nil
+	}
+	if !hw.passedSteps() {
+		out.Println("hardware record: missing or unsuccessful steps")
+		return nil, nil
+	}
+	hw.Runs = latestHardwareRuns(hw.Runs)
+	covered := hw.resources()
+	if len(covered) == 0 {
+		out.Println("hardware record: no resources covered")
+		return nil, nil
+	}
 	var ids []string
 	for _, run := range hw.Runs {
-		if len(hw.Covered) == 0 {
-			covered = append(covered, run.Covered...)
-		}
 		if run.ID != "" {
 			ids = append(ids, run.ID)
+		} else {
+			ids = append(ids, "unnamed run")
 		}
 	}
-	covered = slices.Compact(slices.Sorted(slices.Values(covered)))
 	ran := "run " + hw.Ran
 	if len(ids) > 0 {
 		ran = "runs " + strings.Join(ids, ", ")
 	}
 	out.Printf("hardware record: API %s (%s) on %s, %s, covers this release: %s\n", hw.APIVersion, hw.APIVersionSource, hw.Landscape, ran, strings.Join(covered, ", "))
-	if hw.APIVersion != want {
-		out.Printf("hardware record: ran API %s, and %s says %s\n", hw.APIVersion, apiVersionFile, want)
-	}
 	return covered, nil
 }
 
@@ -635,20 +744,63 @@ func WriteRecord(tree, api, cli string, landscapeGaps []string, inventories orde
 		return err
 	}
 	r.Fake, r.Code, r.Lists["fake"], r.Lists["code"] = h.fake, h.code, h.fakeList, h.codeList
-	return writeJSON(filepath.Join(tree, recordFile), r)
+	return writeJSON(tree, recordFile, r)
 }
 
-func mergeHardwareRecord(path string, r HardwareRecord, run HardwareRun) error {
-	var old HardwareRecord
-	r.Covered, r.Runs = run.Covered, []HardwareRun{run}
-	if err := readJSON(path, &old); err == nil && old.Code == r.Code && old.APIVersion == r.APIVersion &&
-		old.Landscape == r.Landscape && old.Landscape != "hardware" && r.Landscape != "hardware" {
-		r.Covered = slices.Compact(slices.Sorted(slices.Values(append(append([]string{}, old.Covered...), run.Covered...))))
-		r.Runs = append(slices.DeleteFunc(old.Runs, func(o HardwareRun) bool { return o.ID == run.ID }), run)
+func (hw HardwareRecord) passedSteps() bool {
+	// Early records did not list individual steps.
+	if hw.Steps == nil {
+		return true
 	}
+	return len(hw.Steps) == 2 && slices.Contains(hw.Steps, [2]string{"walkthroughs", "PASS"}) &&
+		slices.Contains(hw.Steps, [2]string{stepFakeDrift, "PASS"})
+}
+
+// A later run with the same ID replaces the earlier result. Older records
+// without IDs cannot be matched to a particular run.
+func latestHardwareRuns(runs []HardwareRun) []HardwareRun {
+	last := make(map[string]int)
+	for i, run := range runs {
+		last[run.ID] = i
+	}
+	var kept []HardwareRun
+	for i, run := range runs {
+		if run.ID == "" || last[run.ID] == i {
+			kept = append(kept, run)
+		}
+	}
+	return kept
+}
+
+func (hw HardwareRecord) resources() []string {
+	covered := hw.Covered
+	if len(hw.Runs) > 0 {
+		covered = nil
+		for _, run := range hw.Runs {
+			covered = append(covered, run.Covered...)
+		}
+	}
+	return slices.Compact(slices.Sorted(slices.Values(covered)))
+}
+
+func (hw HardwareRecord) canMerge(old HardwareRecord) bool {
+	return hw.Code != "" && hw.Code == old.Code && hw.APIVersion != "" && hw.APIVersion == old.APIVersion &&
+		hw.Landscape != "" && hw.Landscape != "hardware" && hw.Landscape == old.Landscape && old.passedSteps() && hw.passedSteps()
+}
+
+func mergeHardwareRecord(tree, path string, r HardwareRecord, run HardwareRun) error {
+	var old HardwareRecord
+	r.Runs = []HardwareRun{run}
+	if err := readJSON(tree, path, &old); err == nil && r.canMerge(old) {
+		if len(old.Runs) == 0 && len(old.Covered) > 0 {
+			old.Runs = []HardwareRun{{Ran: old.Ran, Build: old.Build, Covered: old.Covered}}
+		}
+		r.Runs = latestHardwareRuns(append(old.Runs, run))
+	}
+	r.Covered = r.resources()
 	if r.Covered == nil {
 		r.Covered = []string{}
 	}
 	r.Build, r.Ran = run.Build, run.Ran
-	return writeJSON(path, r)
+	return writeJSON(tree, path, r)
 }

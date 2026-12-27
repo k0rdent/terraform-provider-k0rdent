@@ -3,13 +3,14 @@ package realapi
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/zclconf/go-cty/cty/function"
 	"github.com/zclconf/go-cty/cty/function/stdlib"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
@@ -30,7 +32,7 @@ import (
 func stub(t *testing.T, bin, name, script string) string {
 	t.Helper()
 	write(t, filepath.Join(bin, name), "#!/bin/sh\n"+script+"\n")
-	if err := os.Chmod(filepath.Join(bin, name), 0o700); err != nil { //nolint:gosec // a test's own stub
+	if err := os.Chmod(filepath.Join(bin, name), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return filepath.Join(bin, name)
@@ -133,7 +135,7 @@ func standIn(t *testing.T, answers map[string]string) string {
 
 func TestStorageClaimChecksRefuseAnEmptySpec(t *testing.T) {
 	path := "../../examples/live/storage/main.tf"
-	raw, err := os.ReadFile(path) //nolint:gosec // a repository fixture
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,15 +322,16 @@ func TestLiveKeepsTheTypeAndVersion(t *testing.T) {
 	for _, broken := range []bool{false, true} {
 		repo := t.TempDir()
 		write(t, filepath.Join(repo, "examples/live/main.tf"), "")
-		bin := t.TempDir()
+		bin, calls := t.TempDir(), t.TempDir()
 		stub(t, bin, "go", `case "$1" in env) echo test ;; build) while [ $# -gt 0 ]; do [ "$1" = -o ] && { : > "$2"; break; }; shift; done ;; esac`)
 		breakKept := ""
 		if broken {
 			breakKept = `mkdir -p "` + repo + `/.live/kept.tfvars";`
 		}
-		tf := stub(t, bin, "tf", `case "$1" in version) echo "Terraform v1.99.0" ;; apply) `+breakKept+` echo "Error: the apply failed on purpose"; exit 1 ;; esac`)
+		tf := stub(t, bin, "tf", `printf '%s\n' "$TF_CLI_CONFIG_FILE" >> "`+calls+`/rc"
+case "$1" in version) echo "Terraform v1.99.0" ;; apply) `+breakKept+` echo "Error: the apply failed on purpose"; exit 1 ;; esac`)
 		t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-		clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), "https://example.invalid", provider.EnvVar("REGION"), "r1", provider.EnvVar("PROJECT"), "p1",
+		clean(t, "TF_BIN", filepath.Base(tf), provider.EnvVar("ENDPOINT"), "https://example.invalid", provider.EnvVar("REGION"), "r1", provider.EnvVar("PROJECT"), "p1",
 			provider.EnvVar("API_KEY"), "dummy-not-a-secret", "LIVE_CONFIRM", "example.invalid", "LIVE_CLUSTER", "tf-live-kept-test",
 			"LIVE_KEEP", "1", "LIVE_UPGRADE", "0", "LIVE_MINT_PACE", "0", "TF_VAR_cluster_type_id", "ct-picked", "TF_VAR_cluster_type_version", "ver-oldest")
 		code, out := runMain(t, repo, "live", "run")
@@ -336,6 +339,176 @@ func TestLiveKeepsTheTypeAndVersion(t *testing.T) {
 			t.Fatalf("a run whose apply failed passed:\n%s", out)
 		}
 		checkKeptLiveVariables(t, repo, out, broken)
+		checkLiveRecoveryCommand(t, out, tf, filepath.Join(repo, ".live", "terraform.rc"), filepath.Join(calls, "rc"))
+	}
+}
+
+func TestReviewKeepFailureBeforeBuildHasNoRecoveryCommand(t *testing.T) {
+	repo := t.TempDir()
+	write(t, filepath.Join(repo, "examples/live/main.tf"), "")
+	bin := t.TempDir()
+	stub(t, bin, "go", `case "$1" in env) echo test ;; build) echo "build failed on purpose" >&2; exit 1 ;; esac`)
+	tf := stub(t, bin, "tf", `[ "$1" = version ] && echo "Terraform v1.99.0"`)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), "https://example.invalid", provider.EnvVar("REGION"), "r1", provider.EnvVar("PROJECT"), "p1",
+		provider.EnvVar("API_KEY"), "dummy-not-a-secret", "LIVE_CONFIRM", "example.invalid", "LIVE_KEEP", "1", "LIVE_MINT_PACE", "0")
+	code, out := runMain(t, repo, "live", "run")
+	if code == 0 {
+		t.Fatal("a provider build failure passed")
+	}
+	if strings.Contains(out, "TF_CLI_CONFIG_FILE=''") || strings.Contains(out, "'' destroy") {
+		t.Errorf("failed build printed a recovery command with an empty binary or override:\n%s", out)
+	}
+}
+
+func checkLiveRecoveryCommand(t *testing.T, out, tf, rc, calls string) {
+	t.Helper()
+	var commands []string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "!"))
+		if strings.Contains(line, "cd ") && strings.Contains(line, " destroy ") {
+			commands = append(commands, line[strings.Index(line, "cd "):])
+		}
+	}
+	if len(commands) != 1 {
+		t.Fatalf("got %d recovery commands, want 1:\n%s", len(commands), out)
+	}
+	if !strings.Contains(commands[0], tf) || !strings.Contains(commands[0], "TF_CLI_CONFIG_FILE=") || !strings.Contains(commands[0], rc) {
+		t.Errorf("recovery command lacks the absolute CLI or provider override: %s", commands[0])
+	}
+	if err := os.WriteFile(calls, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", commands[0])
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("printed recovery command failed: %v: %s", err, output)
+	}
+	if got := strings.TrimSpace(readText(calls)); got != rc {
+		t.Errorf("printed recovery command passed TF_CLI_CONFIG_FILE=%q, want %q", got, rc)
+	}
+}
+
+func TestListAllRejectsAnUnterminatedCatalog(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		emptyAfter int
+		wantErr    bool
+	}{
+		{name: "fifty nonempty pages", emptyAfter: -1, wantErr: true},
+		{name: "empty following page", emptyAfter: 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			all, err := listAll(t.Context(), "items", func(context.Context, int) (*http.Response, error) {
+				calls++
+				body := `{"items":[{"id":"row"}]}`
+				if calls > test.emptyAfter && test.emptyAfter >= 0 {
+					body = `{"items":[]}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			if test.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "50 pages") {
+					t.Fatalf("unterminated catalog accepted: %d rows, %d nonempty pages, err=%v", len(all), calls, err)
+				}
+				return
+			}
+			if err != nil || len(all) != 3 || calls != 4 {
+				t.Fatalf("terminated catalog returned %d rows after %d pages, err=%v", len(all), calls, err)
+			}
+		})
+	}
+}
+
+func TestFixtureTotalDisappears(t *testing.T) {
+	calls := 0
+	all, err := listAll(t.Context(), "items", func(context.Context, int) (*http.Response, error) {
+		calls++
+		body := `{"items":[{"id":"one"}],"totalCount":2}`
+		if calls > 1 {
+			body = `{"items":[]}`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	if err == nil || len(all) != 1 {
+		t.Errorf("received %d of 2 rows, error=%v; a disappeared total must not end the catalog successfully", len(all), err)
+	}
+}
+
+func TestStackVersionHonorsDeadline(t *testing.T) {
+	bin := t.TempDir()
+	stub(t, bin, "kubectl", `sleep 0.35; echo "stub kubectl failed" >&2; exit 1`)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := stackAPIVersion(ctx, "kind-triage")
+	if err == nil || !strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+		t.Fatalf("10ms deadline returned %v after %v, want context deadline exceeded", err, time.Since(start))
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("10ms deadline ignored, ran for %v, error: %v", elapsed, err)
+	}
+	if !strings.Contains(err.Error(), "killed") {
+		t.Fatalf("cancellation discarded the underlying kubectl error: %v", err)
+	}
+	if strings.Contains(err.Error(), "Set REAL_API_KUBE_CONTEXT") {
+		t.Fatalf("cancellation incorrectly recommends changing kube context: %v", err)
+	}
+}
+
+func TestLiveAndStoragePreserveStateBeforeBuild(t *testing.T) {
+	for _, command := range []string{"live", "storage"} {
+		t.Run(command, func(t *testing.T) {
+			repo := t.TempDir()
+			dir := filepath.Join(repo, "examples", "live")
+			if command == "storage" {
+				dir = filepath.Join(dir, "storage")
+			}
+			write(t, filepath.Join(dir, "main.tf"), "")
+			state := filepath.Join(dir, "terraform.tfstate")
+			backup := filepath.Join(dir, "terraform.tfstate.backup")
+			write(t, state, "old state")
+			write(t, backup, "old backup")
+			bin := t.TempDir()
+			stub(t, bin, "go", `case "$1" in env) echo test ;; build) echo "build failed on purpose" >&2; exit 1 ;; esac`)
+			tf := stub(t, bin, "tf", `[ "$1" = version ] && echo "Terraform v1.99.0"`)
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), "https://example.invalid", provider.EnvVar("REGION"), "r1", provider.EnvVar("PROJECT"), "p1",
+				provider.EnvVar("API_KEY"), "dummy-not-a-secret", "LIVE_CONFIRM", "example.invalid", "LIVE_UPGRADE", "0", "LIVE_MINT_PACE", "0")
+			code, out := runMain(t, repo, command, "run")
+			refuses(t, command+" with old state", code, out, state, backup)
+			for path, want := range map[string]string{state: "old state", backup: "old backup"} {
+				if got := readText(path); got != want {
+					t.Errorf("%s changed %s to %q", command, path, got)
+				}
+			}
+		})
+	}
+}
+
+func TestReviewPreserveKeptRun(t *testing.T) {
+	repo := t.TempDir()
+	dir := filepath.Join(repo, "examples", "live")
+	backup := filepath.Join(dir, "terraform.tfstate.backup")
+	write(t, filepath.Join(dir, "main.tf"), "")
+	write(t, backup, "old backup")
+	results := filepath.Join(repo, ".live", "results.txt")
+	kept := filepath.Join(repo, ".live", keptVarsFile)
+	write(t, results, "earlier results")
+	write(t, kept, "earlier kept variables")
+	bin := t.TempDir()
+	stub(t, bin, "go", `case "$1" in env) echo test ;; build) exit 1 ;; esac`)
+	tf := stub(t, bin, "tf", `[ "$1" = version ] && echo "Terraform v1.99.0"`)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), "https://example.invalid", provider.EnvVar("REGION"), "r1", provider.EnvVar("PROJECT"), "p1",
+		provider.EnvVar("API_KEY"), "dummy-not-a-secret", "LIVE_CONFIRM", "example.invalid", "LIVE_KEEP", "1", "LIVE_MINT_PACE", "0")
+	code, out := runMain(t, repo, "live", "run")
+	refuses(t, "live with old state", code, out, backup)
+	for path, want := range map[string]string{backup: "old backup", results: "earlier results", kept: "earlier kept variables"} {
+		if got := readText(path); got != want {
+			t.Errorf("%s = %q, want preserved %q", path, got, want)
+		}
 	}
 }
 
@@ -433,7 +606,11 @@ func TestLivePreflightTokenMintHasTimeout(t *testing.T) {
 		close(release)
 		api.Close()
 	})
-	clean(t, "TF_BIN", "tf", provider.EnvVar("ENDPOINT"), api.URL,
+	bin := t.TempDir()
+	tf := stub(t, bin, "tf", `case "$1" in version) echo "Terraform v1.99.0" ;; esac
+exit 0`)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), api.URL,
 		provider.EnvVar("CLIENT_ID"), "dummy-id", provider.EnvVar("CLIENT_SECRET"), "dummy-secret")
 	var out bytes.Buffer
 	start := time.Now()
@@ -472,6 +649,10 @@ func TestCredentialsStayOnHTTPSAndOffTheCommandLine(t *testing.T) {
 	}))
 	defer api.Close()
 	checkCredentialEndpoints(t, repo, tf, key)
+	providerSetup := filepath.Join(repo, "examples", "live", ".terraform", "existing")
+	providerConfig := filepath.Join(repo, ".live", "terraform.rc")
+	write(t, providerSetup, "existing provider setup")
+	write(t, providerConfig, "existing provider config")
 	clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), api.URL, provider.EnvVar("REGION"), "local", provider.EnvVar("PROJECT"), "p1",
 		provider.EnvVar("CLIENT_ID"), "dummy-id", provider.EnvVar("CLIENT_SECRET"), secret, "LIVE_MINT_PACE", "0")
 	if code, out := runMain(t, repo, "live", "preflight"); code != 0 || minted == 0 {
@@ -479,6 +660,11 @@ func TestCredentialsStayOnHTTPSAndOffTheCommandLine(t *testing.T) {
 	}
 	if argv := []byte(readText(filepath.Join(calls, "argv"))); bytes.Contains(argv, []byte(secret)) || bytes.Contains(argv, []byte(key)) || bytes.Contains(argv, []byte("Bearer")) {
 		t.Errorf("a credential reached a command line:\n%s", argv)
+	}
+	for path, want := range map[string]string{providerSetup: "existing provider setup", providerConfig: "existing provider config"} {
+		if got := readText(path); got != want {
+			t.Errorf("preflight replaced %s with %q", path, got)
+		}
 	}
 
 	checkCredentialRedirect(t, repo, tf, key)
@@ -508,58 +694,153 @@ func TestLandscapeAPIVersion(t *testing.T) {
 	}
 }
 
-// Terraform reads flags only before its arguments, so make live puts its own
-// right after the command's words: an import's address and id come last.
-func TestLiveTerraformTakesFlagsFirst(t *testing.T) {
-	t.Parallel()
-	for _, c := range []struct{ in, want string }{
-		{"import -var a=b k0rdent_kubernetes_cluster.live r/p/c", "import -input=false -no-color -var a=b k0rdent_kubernetes_cluster.live r/p/c"},
-		{"state rm k0rdent_kubernetes_cluster.live", "state rm -no-color k0rdent_kubernetes_cluster.live"},
-		{"output -json project", "output -no-color -json project"},
-	} {
-		if got := strings.Join(withFlags(strings.Fields(c.in)), " "); got != c.want {
-			t.Errorf("%s: got %q, want %q", c.in, got, c.want)
-		}
+func TestReviewRemoteVersionIgnoresCanceledContext(t *testing.T) {
+	bin := t.TempDir()
+	stub(t, bin, "kubectl", `echo "ghcr.io/example/k0r-compute:v1.3.1-rc.2"`)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	clean(t, provider.EnvVar("ENDPOINT"), "https://example.com", "REAL_API_VERSION", "", "REAL_API_KUBE_CONTEXT", "prod")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var out bytes.Buffer
+	err := printAPIVersion(ctx, cliout.New(&out))
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled remote version call returned %v and %q, want context.Canceled", err, out.String())
 	}
 }
 
-// A run whose import fails has already taken the cluster out of state, so
-// the cleanup imports it back before its destroy, or the destroy would find
-// nothing and leave the cluster on the landscape.
+func TestStackVersionPassesTheContextDirectlyToKubectl(t *testing.T) {
+	bin := t.TempDir()
+	const kube = "--kind-test with spaces; still one value"
+	t.Setenv("KUBECONTEXT", "unchanged")
+	stub(t, bin, "kubectl", `
+[ "$KUBECONTEXT" = unchanged ] || exit 1
+[ "$1" = "--context=`+kube+`" ] || exit 2
+[ "$2" = get ] && [ "$3" = deploy ] && [ "$4" = --all-namespaces ] && [ "$5" = -o ] || exit 3
+printf '%s\n' registry.example/platform/k0r-tenant-api:v1.3.1`)
+	t.Setenv("PATH", bin)
+	got, err := stackAPIVersion(t.Context(), kube)
+	if err != nil || got != "v1.3.1" {
+		t.Fatalf("stack version = %q, %v; want v1.3.1", got, err)
+	}
+}
+
+func TestKubernetesEventsUsesTheSelectedContextAndKubeconfig(t *testing.T) {
+	bin := t.TempDir()
+	stub(t, bin, "kubectl", `
+[ "$KUBECONFIG" = "first:second" ] || exit 1
+[ "$1" = "--context=kind with spaces" ] && [ "$2" = get ] && [ "$3" = --raw=/api/v1/events ] || exit 2
+printf '%s\n' '{"items":[{"metadata":{"name":"fixture"}}]}'`)
+	t.Setenv("PATH", bin)
+	items, err := KubernetesEvents(t.Context(), []string{"KUBECONFIG=first:second"}, "kind with spaces")
+	if err != nil || len(items) != 1 || !strings.Contains(string(items[0]), `"name":"fixture"`) {
+		t.Fatalf("Kubernetes events = %q, %v; want the fixture event", items, err)
+	}
+}
+
+func testLiveState(uid string) string {
+	return fmt.Sprintf(`{"version":4,"resources":[{"mode":"managed","type":"k0rdent_kubernetes_cluster","name":"live","instances":[{"attributes":{"uid":%q}}]}]}`, uid)
+}
+
+// Cleanup can destroy only after an import returns the cluster UID that was
+// saved before state rm. A failed import or a reused name leaves state for recovery.
 func TestLiveCleanupBringsBackAClusterTheImportLeftOut(t *testing.T) {
-	for _, tc := range []struct {
-		name                 string
-		failRecovery         string
-		wantTail, wantResult string
-	}{
-		{"recovery import fails", "1", "import import", "FAIL  destroy"},
-		{"recovery import succeeds", "0", "import import destroy", "PASS  destroy"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	const (
+		originalUID    = "00000000-0000-4000-8000-000000000001"
+		replacementUID = "00000000-0000-4000-8000-000000000002"
+	)
+	for _, mode := range []string{"fail", "original", "replacement", "keep-replacement"} {
+		t.Run(mode, func(t *testing.T) {
 			repo := t.TempDir()
 			write(t, filepath.Join(repo, "examples/live/main.tf"), "")
 			bin, calls := t.TempDir(), t.TempDir()
 			stub(t, bin, "go", `case "$1" in env) echo test ;; build) while [ $# -gt 0 ]; do [ "$1" = -o ] && { : > "$2"; break; }; shift; done ;; esac`)
-			tf := stub(t, bin, "tf", `echo "$1" >> "`+calls+`/argv"
+			tf := stub(t, bin, "tf", `echo "$*" >> "`+calls+`/argv"
 case "$1" in
   version) echo "Terraform v1.99.0" ;;
+  apply) printf '%s' '`+testLiveState(originalUID)+`' > terraform.tfstate ;;
   output) case "$*" in *worker_nodes*) printf 0 ;; *project*) printf '{"id":"p1"}' ;; *) echo '{}' ;; esac ;;
   import)
-    n=0; [ ! -f "`+calls+`/imports" ] || n=$(cat "`+calls+`/imports")
-    n=$((n+1)); echo "$n" > "`+calls+`/imports"
-    if [ "$n" -eq 1 ] || [ "`+tc.failRecovery+`" = 1 ]; then exit 1; fi
-    ;;
+    touch "`+calls+`/imported"
+    case "`+mode+`" in
+      original)
+        if [ ! -f "`+calls+`/first-import" ]; then touch "`+calls+`/first-import"; exit 1; fi
+        printf '%s' '`+testLiveState(originalUID)+`' > terraform.tfstate ;;
+      replacement|keep-replacement) printf '%s' '`+testLiveState(replacementUID)+`' > terraform.tfstate ;;
+      *) exit 1 ;;
+    esac ;;
+  plan) [ ! -f "`+calls+`/imported" ] || exit 1 ;;
+  destroy) cp terraform.tfstate "`+calls+`/state-at-destroy" ;;
 esac
 exit 0`)
 			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 			clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), "https://example.invalid", provider.EnvVar("REGION"), "r1", provider.EnvVar("PROJECT"), "p1",
-				provider.EnvVar("API_KEY"), "dummy-not-a-secret", "LIVE_CONFIRM", "example.invalid", "LIVE_UPGRADE", "0", "LIVE_MINT_PACE", "0")
+				provider.EnvVar("API_KEY"), "dummy-not-a-secret", "LIVE_CONFIRM", "example.invalid", "LIVE_CLUSTER", "tf-live-import-failure", "LIVE_UPGRADE", "0", "LIVE_MINT_PACE", "0")
+			if mode == "keep-replacement" {
+				t.Setenv("LIVE_KEEP", "1")
+			}
 			code, out := runMain(t, repo, "live", "run")
 			if code == 0 {
-				t.Fatalf("a run whose initial import failed passed:\n%s", out)
+				t.Fatalf("a run whose import or later plan failed passed:\n%s", out)
 			}
-			if tc.failRecovery == "1" {
-				for _, want := range []string{"TF_CLI_CONFIG_FILE=", keptVarsFile, "import", "k0rdent_kubernetes_cluster.live", "r1/p1/", "confirm the import"} {
+			var imports, destroys []string
+			for _, argv := range strings.Split(strings.TrimSpace(readText(filepath.Join(calls, "argv"))), "\n") {
+				switch {
+				case strings.HasPrefix(argv, "import "):
+					imports = append(imports, argv)
+				case strings.HasPrefix(argv, "destroy "):
+					destroys = append(destroys, argv)
+				}
+			}
+			wantImports := 2
+			if mode == "keep-replacement" {
+				wantImports = 1
+			}
+			if len(imports) != wantImports {
+				t.Errorf("the run made %d imports, want %d: %q", len(imports), wantImports, imports)
+			}
+			for _, argv := range imports {
+				want := "k0rdent_kubernetes_cluster.live r1/p1/tf-live-import-failure"
+				if !strings.HasSuffix(argv, want) {
+					t.Errorf("import targeted %q, want suffix %q", argv, want)
+				}
+			}
+			backup := readText(filepath.Join(repo, ".live", "pre-import.tfstate"))
+			if !strings.Contains(backup, originalUID) {
+				t.Errorf("the pre-import state backup does not retain the original UID: %q", backup)
+			}
+			results := readText(filepath.Join(repo, ".live", "results.txt"))
+			if mode == "original" {
+				if len(destroys) != 1 || strings.Contains(results, "FAIL  destroy") {
+					t.Errorf("recovering the original UID did not permit destroy: %q\n%s", destroys, results)
+				}
+				state := readText(filepath.Join(calls, "state-at-destroy"))
+				if !strings.Contains(state, originalUID) || strings.Contains(state, replacementUID) {
+					t.Errorf("recovery state has the wrong UID: %s", state)
+				}
+				return
+			}
+			if mode == "keep-replacement" {
+				if len(destroys) != 0 {
+					t.Errorf("keep-mode cleanup ran destroy against the replacement UID: %q", destroys)
+				}
+				for _, unsafe := range []string{"Destroy it with", "destroy it with", "check it by hand"} {
+					if strings.Contains(out, unsafe) {
+						t.Errorf("LIVE_KEEP recovery suggests destroying an unverified workspace with %q:\n%s", unsafe, out)
+					}
+				}
+			} else {
+				if len(destroys) != 0 || !strings.Contains(results, "FAIL  destroy") || strings.Contains(results, "PASS  destroy") {
+					t.Errorf("unverified cleanup ran destroy or recorded success: %q\n%s", destroys, results)
+				}
+				if strings.Contains(out, "check it by hand") {
+					t.Errorf("identity recovery suggests a manual destroy against an unverified workspace:\n%s", out)
+				}
+			}
+			if id := "r1/p1/tf-live-import-failure"; !strings.Contains(out, id) {
+				t.Errorf("recovery text does not name the scoped import ID:\n%s", out)
+			}
+			if mode == "fail" {
+				for _, want := range []string{"TF_CLI_CONFIG_FILE=", keptVarsFile, "import", "k0rdent_kubernetes_cluster.live", "confirm the import"} {
 					if !strings.Contains(out, want) {
 						t.Errorf("recovery guidance does not contain %q:\n%s", want, out)
 					}
@@ -567,19 +848,6 @@ exit 0`)
 				if strings.Contains(out, "check it by hand: cd") {
 					t.Errorf("recovery guidance still recommends a bare destroy:\n%s", out)
 				}
-			}
-			argv := strings.Fields(readText(filepath.Join(calls, "argv")))
-			wantTail := strings.Fields(tc.wantTail)
-			if len(argv) < len(wantTail) || !slices.Equal(argv[len(argv)-len(wantTail):], wantTail) {
-				t.Errorf("cleanup commands = %q, want tail %q", argv, wantTail)
-			}
-			results := readText(filepath.Join(repo, ".live/results.txt"))
-			if !strings.Contains(results, tc.wantResult) {
-				t.Errorf("results do not contain %q:\n%s", tc.wantResult, results)
-			}
-			otherResult := map[string]string{"FAIL  destroy": "PASS  destroy", "PASS  destroy": "FAIL  destroy"}[tc.wantResult]
-			if strings.Contains(results, otherResult) {
-				t.Errorf("results also contain contradictory %q:\n%s", otherResult, results)
 			}
 		})
 	}
@@ -595,7 +863,7 @@ func TestLiveQuotesRecoveryCommand(t *testing.T) {
 	// Close the executable fixture before parallel tests can fork.
 	t.Parallel()
 	var out bytes.Buffer
-	l := &live{o: newOutput(&out, &out), bin: tf, dir: work, rc: filepath.Join(home, "cli's config"),
+	l := &live{o: newOutput(&out, &out), bin: testTerraformCLI(t, tf), dir: work, rc: filepath.Join(home, "cli's config"),
 		runDir: filepath.Join(home, "kept state"), cluster: "example", outOfState: "r1/p1/example"}
 	if l.cleanup(t.Context(), "example.invalid") {
 		t.Fatal("the failed recovery import passed")
@@ -604,6 +872,39 @@ func TestLiveQuotesRecoveryCommand(t *testing.T) {
 		"' import -var-file='" + filepath.Join(l.runDir, keptVarsFile) + "' 'k0rdent_kubernetes_cluster.live' 'r1/p1/example'"
 	if !strings.Contains(out.String(), want) {
 		t.Errorf("recovery advice does not contain %s\n%s", want, &out)
+	}
+}
+
+func TestLiveCleanupDestroysResourcesLeftAfterTheClusterIsGone(t *testing.T) {
+	repo := t.TempDir()
+	write(t, filepath.Join(repo, "examples/live/main.tf"), "")
+	bin := t.TempDir()
+	stub(t, bin, "go", `case "$1" in env) echo test ;; build) while [ $# -gt 0 ]; do [ "$1" = -o ] && { : > "$2"; break; }; shift; done ;; esac`)
+	const remaining = `{"version":4,"resources":[{"mode":"managed","type":"k0rdent_network","name":"live"},{"mode":"managed","type":"k0rdent_project","name":"live"}]}`
+	tf := stub(t, bin, "tf", `case "$1" in
+  version) echo "Terraform v1.99.0" ;;
+  apply|import) printf '%s' '`+testLiveState("00000000-0000-4000-8000-000000000001")+`' > terraform.tfstate ;;
+  output) case "$*" in *worker_nodes*) printf 0 ;; *project*) printf '{"id":"p1"}' ;; *) echo '{}' ;; esac ;;
+  destroy)
+    if [ ! -f "$CHECKPOINT" ]; then
+      printf '%s' '`+remaining+`' > terraform.tfstate
+      touch "$CHECKPOINT"
+      exit 1
+    fi
+    [ "$(cat terraform.tfstate)" = '`+remaining+`' ] || exit 1
+    printf '%s' '{"version":4,"resources":[]}' > terraform.tfstate ;;
+esac
+exit 0`)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("CHECKPOINT", filepath.Join(t.TempDir(), "partial-destroy"))
+	clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), "https://example.invalid", provider.EnvVar("REGION"), "r1", provider.EnvVar("PROJECT"), "p1",
+		provider.EnvVar("API_KEY"), "dummy-not-a-secret", "LIVE_CONFIRM", "example.invalid", "LIVE_UPGRADE", "0", "LIVE_MINT_PACE", "0")
+
+	code, out := runMain(t, repo, "live", "run")
+	refuses(t, "partial destroy", code, out, "terraform destroy failed")
+	results := readText(filepath.Join(repo, ".live", "results.txt"))
+	if !strings.Contains(results, "PASS  destroy") || !strings.Contains(results, "on cleanup") {
+		t.Errorf("cleanup did not destroy the remaining network and project:\n%s\n%s", results, out)
 	}
 }
 
@@ -616,7 +917,7 @@ func TestLiveRetainsDiagnosticsAfterImportReconcileFails(t *testing.T) {
   version) echo "Terraform v1.99.0" ;;
   output) case "$*" in *worker_nodes*) printf 0 ;; *project*) printf '{"id":"demo"}' ;; *) echo '{}' ;; esac ;;
   import) touch "$CHECKPOINT.imported" ;;
-  apply) if [ -f "$CHECKPOINT.imported" ]; then touch "$CHECKPOINT.reconciled"; fi ;;
+  apply) if [ -f "$CHECKPOINT.imported" ]; then touch "$CHECKPOINT.reconciled"; else printf '%s' '`+testLiveState("00000000-0000-4000-8000-000000000001")+`' > terraform.tfstate; fi ;;
   plan)
     if [ -f "$CHECKPOINT.reconciled" ]; then
       echo 'Error: fixture post-import plan could not reach the gateway' >&2
