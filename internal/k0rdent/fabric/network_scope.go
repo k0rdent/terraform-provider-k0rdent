@@ -50,7 +50,7 @@ func IsNetworkScopeMismatch(err error) bool {
 }
 
 // Check verifies any reported identity, recognizable self link, and expected fabric kind.
-func (s NetworkScope) Check(id, kind string, link *string, response *http.Response, operation string) error {
+func (s NetworkScope) Check(id, kind string, link *string, answer behavior.Response, operation string) error {
 	var message string
 	switch {
 	case s.Kind != "" && kind != "" && s.Kind != kind:
@@ -60,10 +60,7 @@ func (s NetworkScope) Check(id, kind string, link *string, response *http.Respon
 	default:
 		return nil
 	}
-	failure := k0rdent.NewAPIError(response, nil)
-	failure.Operation = operation
-	failure.Message = message
-	return &networkScopeError{failure}
+	return &networkScopeError{k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, message)}
 }
 
 func (s NetworkScope) conflictsWithLink(id string, link *string) bool {
@@ -111,9 +108,7 @@ func ReadNetworkInventory[Row any](ctx context.Context, policy behavior.RetryPol
 		return InventoryPage[Row]{}, err
 	}
 	if problem := inventoryPageProblem(page, query.Params, query.RequireComplete); problem != "" {
-		failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, nil, operation)
-		failure.Message = problem
-		return InventoryPage[Row]{}, failure
+		return InventoryPage[Row]{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, problem)
 	}
 	scope := NetworkScope{Region: query.Region, Project: query.Project}
 	result := InventoryPage[Row]{networkPageFields: page.networkPageFields}
@@ -125,14 +120,13 @@ func ReadNetworkInventory[Row any](ctx context.Context, policy behavior.RetryPol
 		decodeErr := json.Unmarshal(row, &result.Networks[i])
 		unreadable = unreadable || decodeErr != nil
 		id, link := inventoryIdentity(row, &result.Networks[i], decodeErr, identity)
-		if err := scope.Check(id, "", link, answer.HTTP, operation); err != nil {
+		if err := scope.Check(id, "", link, answer, operation); err != nil {
 			return InventoryPage[Row]{}, err
 		}
 	}
 	if unreadable {
-		failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, nil, operation)
-		failure.Message = "response contains an unreadable network"
-		return InventoryPage[Row]{}, failure
+		return InventoryPage[Row]{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation,
+			"response contains an unreadable network")
 	}
 	return result, nil
 }

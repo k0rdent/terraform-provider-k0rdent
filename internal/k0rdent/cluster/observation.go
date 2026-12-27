@@ -1,6 +1,8 @@
 package cluster
 
 import (
+	"time"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instance"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/lifecycle"
@@ -28,6 +30,25 @@ func LifecycleState(c Observation) k0rdent.ClusterState {
 		return ""
 	}
 	return *c.State
+}
+
+// IsFinalFailure reports whether a failed cluster's reason precludes recovery.
+func IsFinalFailure(reason k0rdent.StateReason) bool {
+	return reason == k0rdent.StateReasonCANCELLED
+}
+
+// HasFinalFailure reports whether the observation carries a final failure reason.
+func (c Observation) HasFinalFailure() bool {
+	return c.StateReason != nil && IsFinalFailure(*c.StateReason)
+}
+
+// FailedAt returns the completion time of a failed operation, if reported.
+func (c Observation) FailedAt() time.Time {
+	op := c.Operation
+	if op != nil && op.Status != nil && *op.Status == k0rdent.OperationStatusFailed && op.CompletedAt != nil {
+		return *op.CompletedAt
+	}
+	return time.Time{}
 }
 
 type clusterNodePoolFields k0rdent.ClusterNodePool

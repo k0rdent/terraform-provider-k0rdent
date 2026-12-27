@@ -32,7 +32,7 @@ func TestSecurityGroupChecksTheResponseIdentity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			client := securityGroupTestClient(t, tc.method, http.StatusOK, tc.body)
+			client := securityGroupTestClient(t, tc.method, http.StatusOK, "application/json", tc.body)
 			var got Response[securitygroup.Group]
 			var err error
 			if tc.method == http.MethodGet {
@@ -58,7 +58,7 @@ func TestSecurityGroupChecksTheResponseIdentity(t *testing.T) {
 func TestSecurityGroupWritesPreserveAnUnreadableRefusal(t *testing.T) {
 	t.Parallel()
 
-	create := securityGroupTestClient(t, http.MethodPost, http.StatusConflict, "{")
+	create := securityGroupTestClient(t, http.MethodPost, http.StatusConflict, "application/json", "{")
 	created, err := create.CreateSecurityGroup(t.Context(), "region", "project", securitygroup.CreateRequest{})
 	if err != nil || created.GetJSON201() != nil {
 		t.Fatalf("create result = %+v, error = %v", created.GetJSON201(), err)
@@ -66,13 +66,34 @@ func TestSecurityGroupWritesPreserveAnUnreadableRefusal(t *testing.T) {
 	response, body := created.HTTPResult()
 	checkGroupRefusal(t, response, body)
 
-	remove := securityGroupTestClient(t, http.MethodDelete, http.StatusConflict, "{")
+	remove := securityGroupTestClient(t, http.MethodDelete, http.StatusConflict, "application/json", "{")
 	deleted, err := remove.DeleteSecurityGroup(t.Context(), "region", "project", "wanted")
 	if err != nil {
 		t.Fatal(err)
 	}
 	response, body = deleted.HTTPResult()
 	checkGroupRefusal(t, response, body)
+}
+
+func TestGroupUsesJSONMediaType(t *testing.T) {
+	const body = `{"id":"wanted"}`
+	for _, tc := range []struct {
+		mediaType string
+		wantJSON  bool
+	}{
+		{"Application/JSON; charset=utf-8", true},
+		{"application/vnd.k0rdent+json", true},
+		{"text/json", false},
+	} {
+		t.Run(tc.mediaType, func(t *testing.T) {
+			client := securityGroupTestClient(t, http.MethodGet, http.StatusOK, tc.mediaType, body)
+			got, err := client.GetSecurityGroup(t.Context(), "region", "project", "wanted")
+			response, raw := got.HTTPResult()
+			if err != nil || (got.GetJSON200() != nil) != tc.wantJSON || response == nil || string(raw) != body {
+				t.Fatalf("decoded=%v, raw=%q, error=%v, want decoded=%t and the original answer", got.GetJSON200(), raw, err, tc.wantJSON)
+			}
+		})
+	}
 }
 
 func checkGroupRefusal(t *testing.T, response *http.Response, body []byte) {
@@ -83,7 +104,7 @@ func checkGroupRefusal(t *testing.T, response *http.Response, body []byte) {
 	}
 }
 
-func securityGroupTestClient(t *testing.T, method string, status int, body string) Client {
+func securityGroupTestClient(t *testing.T, method string, status int, mediaType, body string) Client {
 	t.Helper()
 	wire, err := k0rdent.NewClient("https://api.example.test", k0rdent.WithHTTPClient(securityGroupDoer(
 		func(req *http.Request) (*http.Response, error) {
@@ -93,7 +114,7 @@ func securityGroupTestClient(t *testing.T, method string, status int, body strin
 			return &http.Response{
 				StatusCode: status,
 				Status:     http.StatusText(status),
-				Header:     http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"group-reply"}},
+				Header:     http.Header{"Content-Type": {mediaType}, "X-Request-Id": {"group-reply"}},
 				Body:       io.NopCloser(strings.NewReader(body)),
 			}, nil
 		})))

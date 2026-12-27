@@ -7,6 +7,8 @@ import (
 	"iter"
 	"slices"
 
+	"github.com/google/uuid"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
@@ -42,20 +44,23 @@ func Items(ctx context.Context, params *k0rdent.ListInstancesParams, maxPages in
 	}
 }
 
-// CatalogFilter selects instances by group, node pool, and state. A nil field
+// CatalogFilter selects instances by owner, node pool and state. A nil field
 // and an empty state apply no filter.
 type CatalogFilter struct {
+	ClusterUID    *uuid.UUID
 	InstanceGroup *string
 	NodePool      *string
 	State         string
 }
 
-// Items asks the server for the filter's group and pool, applies the state
-// locally, and yields the matching observations. A zero page budget uses the
-// shared default.
+// Items sends all filters on every page and checks the reported cluster UID
+// and state. It skips conflicting group and pool values. A zero page budget uses the shared default.
 func (f CatalogFilter) Items(ctx context.Context, pageSize, maxPages int,
 	fetch func(context.Context, *k0rdent.ListInstancesParams) (Page, error)) iter.Seq2[Observation, error] {
-	params := k0rdent.ListInstancesParams{InstanceGroupId: f.InstanceGroup, NodePool: f.NodePool, PageSize: &pageSize}
+	params := k0rdent.ListInstancesParams{
+		ClusterUuid: f.ClusterUID, InstanceGroupId: f.InstanceGroup,
+		NodePool: f.NodePool, PageSize: &pageSize,
+	}
 	if f.State != "" {
 		params.InStates = &[]k0rdent.ListInstancesParamsInStates{k0rdent.ListInstancesParamsInStates(f.State)}
 	}
@@ -89,6 +94,15 @@ func CollectByID[T any](items iter.Seq2[Observation, error], project func(Observ
 }
 
 func (f CatalogFilter) keeps(host Observation) bool {
+	if f.NodePool != nil && host.NodePool != nil && *f.NodePool != *host.NodePool {
+		return false
+	}
+	if f.InstanceGroup != nil && (host.ClusterUuid != nil || host.ClusterId != nil || (host.InstanceGroupId != nil && *host.InstanceGroupId != *f.InstanceGroup)) {
+		return false
+	}
+	if f.ClusterUID != nil && (host.ClusterUuid == nil || *host.ClusterUuid != *f.ClusterUID) {
+		return false
+	}
 	return f.State == "" || (host.State != nil && string(*host.State) == f.State)
 }
 

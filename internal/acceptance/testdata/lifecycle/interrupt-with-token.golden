@@ -18,8 +18,6 @@ output:
     | The run was interrupted while the cluster was `creating`. State records it untainted, and nothing was cancelled or deleted. The next `terraform plan` proposes an in-place update whose apply waits for this same cluster, or a refresh reads it settled and plans nothing.
   error [] execution halted
     |
-  error [] execution halted
-    |
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null

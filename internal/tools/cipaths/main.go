@@ -58,7 +58,7 @@ var rules = []rule{
 	{name: "code", matches: goSource, jobs: acceptance + " build sonar-quality lint vulncheck vulncheck-binary gosec-budget code-size"},
 	{name: "provider", matches: providerInput,
 		jobs: behavior + " real-api-record docs " + releaseValidation, release: true},
-	{name: "sdk", matches: paths("internal/k0rdent/"),
+	{name: "sdk", matches: paths("internal/k0rdent/", "internal/tlsconfig/"),
 		jobs: behavior + " build real-api-record docs " + releaseValidation, release: true},
 	{name: "sdk-generator", matches: paths("internal/openapi/", "internal/tools/clientspec/", "internal/tools/clientlimits/"),
 		jobs: "build"},
@@ -74,7 +74,7 @@ var rules = []rule{
 	{name: "lint-suppressions", matches: paths("internal/tools/lintsuppressions/"), jobs: "gosec-budget"},
 	{name: "release", matches: paths(".goreleaser.yaml", ".syft.yaml", ".syft.yml", "terraform-registry-manifest.json"),
 		jobs: releaseValidation, release: true},
-	{name: "release-tools", matches: paths("internal/tools/release/"), jobs: releaseValidation, release: true},
+	{name: "release-tools", matches: paths("internal/tools/release/", "internal/publictext/"), jobs: releaseValidation, release: true},
 	{name: "release-checks", matches: paths("internal/tools/doctor/", "internal/quiet/"), jobs: releaseValidation},
 	{name: "lint-config", matches: paths(".golangci.yml"), jobs: "lint gosec-budget"},
 	{name: "secrets-config", matches: paths(".gitleaks.toml"), jobs: "secrets"},
@@ -102,7 +102,7 @@ func goSource(name string) bool { return strings.HasSuffix(name, ".go") }
 
 func providerInput(name string) bool {
 	return goSource(name) && !strings.Contains(name, "/") ||
-		paths("internal/provider/", "internal/testmatrix/")(name)
+		paths("internal/provider/", "internal/createrun/", "internal/testmatrix/")(name)
 }
 
 func emptySelection() selection {

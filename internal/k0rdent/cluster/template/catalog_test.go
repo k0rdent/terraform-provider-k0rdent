@@ -171,3 +171,32 @@ func TestClusterTypeCatalogChecksIdentityAndKeepsOlderSummaries(t *testing.T) {
 		})
 	}
 }
+
+func TestHiddenClusterTypesOnEitherCatalog(t *testing.T) {
+	for _, key := range []string{"includeDeprecated", "includeUnavailable"} {
+		t.Run(key, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				body := `{"clusterTypes":[]}`
+				if r.URL.Query().Get(key) == "true" {
+					body = `{"clusterTypes":[{"id":"hidden","status":"draft"}]}`
+				}
+				if _, err := io.WriteString(w, body); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			client, err := k0rdent.NewClient(server.URL, k0rdent.WithHTTPClient(server.Client()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			catalog := template.Reader{Wire: client}
+			for _, include := range []*bool{nil, new(false), new(true)} {
+				page, err := catalog.ListClusterTypes(t.Context(), "region", &k0rdent.ListClusterTypesParams{IncludeDeprecated: include})
+				if err != nil || (len(page.ClusterTypes) == 1) != (include != nil && *include) {
+					t.Fatalf("hidden rows %d, error %v", len(page.ClusterTypes), err)
+				}
+			}
+		})
+	}
+}

@@ -51,9 +51,7 @@ func (c Catalog) read(ctx context.Context, operation, orgID, projectID string, s
 		return k0rdent.TenantQuotaView{}, err
 	}
 	if problem := quotaProblem(view, orgID, projectID); problem != "" {
-		failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-		failure.Message = problem
-		return k0rdent.TenantQuotaView{}, failure
+		return k0rdent.TenantQuotaView{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, problem)
 	}
 	return view, nil
 }

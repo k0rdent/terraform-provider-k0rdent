@@ -12,6 +12,9 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/tlsconfig"
 )
 
 // Option configures the client built by New. An option can reject its argument
@@ -125,27 +128,27 @@ func WithClientOption(opts ...ClientOption) Option {
 // New builds a client for the endpoint, leaving any timeout on the HTTP client
 // itself. Use NewForSDK when the SDK's attempt budget must share that timeout.
 func New(endpoint string, opts ...Option) (*ClientWithResponses, error) {
-	return newClient(endpoint, nil, opts...)
+	client, _, err := newClient(endpoint, false, opts...)
+	return client, err
 }
 
-// NewForSDK returns the client and timeout so the SDK can give authentication and I/O one attempt budget.
-func NewForSDK(endpoint string, opts ...Option) (*ClientWithResponses, time.Duration, error) {
-	var timeout time.Duration
-	client, err := newClient(endpoint, &timeout, opts...)
-	return client, timeout, err
+// NewForSDK moves the configured HTTP timeout into the SDK's read policy.
+// A nil timeout leaves the policy's default. An explicit zero disables the cap.
+func NewForSDK(endpoint string, opts ...Option) (*ClientWithResponses, *time.Duration, error) {
+	return newClient(endpoint, true, opts...)
 }
 
-func newClient(endpoint string, sdkTimeout *time.Duration, opts ...Option) (*ClientWithResponses, error) {
+func newClient(endpoint string, forSDK bool, opts ...Option) (*ClientWithResponses, *time.Duration, error) {
 	if endpoint == "" {
-		return nil, errors.New("k0rdent: endpoint is required")
+		return nil, nil, errors.New("k0rdent: endpoint is required")
 	}
 	o := options{skew: DefaultRefreshSkew}
 	for _, opt := range opts {
 		if opt == nil {
-			return nil, errors.New("k0rdent: client option is nil")
+			return nil, nil, errors.New("k0rdent: client option is nil")
 		}
 		if err := opt(&o); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -157,36 +160,41 @@ func newClient(endpoint string, sdkTimeout *time.Duration, opts ...Option) (*Cli
 	}
 
 	httpClient := buildHTTPClient(o)
-	if sdkTimeout != nil {
-		*sdkTimeout, httpClient.Timeout = httpClient.Timeout, 0
+	var timeout *time.Duration
+	if forSDK {
+		if o.timeout != nil || httpClient.Timeout > 0 {
+			timeout = new(httpClient.Timeout)
+		}
+		httpClient.Timeout = 0
 	}
 	origin, err := checkClientOptions(endpoint, httpClient, o.clientOpts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	token, err := o.tokenSource(endpoint, httpClient)
+	auth, err := o.authentication(endpoint, origin, httpClient)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if token != nil {
-		httpClient.Transport = &authTransport{base: httpClient.Transport, origin: origin, token: token}
+	if auth != nil {
+		httpClient.Transport = auth
 	}
 
 	client, err := NewClientWithResponses(endpoint,
 		append([]ClientOption{WithHTTPClient(httpClient)}, o.clientOpts...)...)
 	if err != nil {
-		return nil, fmt.Errorf("k0rdent: build client: %w", err)
+		return nil, nil, fmt.Errorf("k0rdent: build client: %w", err)
 	}
-	return client, nil
+	return client, timeout, nil
 }
 
-func (o options) tokenSource(endpoint string, client *http.Client) (func(context.Context) (string, error), error) {
+func (o options) authentication(endpoint string, origin *url.URL, client *http.Client) (*authTransport, error) {
 	if o.bearer != "" {
 		if o.cred != nil {
 			return nil, errors.New("k0rdent: choose either WithBearerToken or WithCredential")
 		}
-		return func(context.Context) (string, error) { return o.bearer, nil }, nil
+		token := func(context.Context) (string, error) { return o.bearer, nil }
+		return &authTransport{base: client.Transport, origin: origin, token: token}, nil
 	}
 	if o.cred == nil {
 		return nil, nil
@@ -199,7 +207,8 @@ func (o options) tokenSource(endpoint string, client *http.Client) (func(context
 	if err != nil {
 		return nil, fmt.Errorf("k0rdent: build token client: %w", err)
 	}
-	return newTokenCache(o.cred, o.skew, mintWith(minter)).get, nil
+	cache := newTokenCache(o.cred, o.skew, mintWith(minter))
+	return &authTransport{base: client.Transport, origin: origin, token: cache.get, reject: cache.reject}, nil
 }
 
 func buildHTTPClient(o options) *http.Client {
@@ -216,9 +225,56 @@ func buildHTTPClient(o options) *http.Client {
 	if o.timeout != nil {
 		client.Timeout = *o.timeout
 	}
-	client.Transport = &redirectTransport{base: client.Transport, credential: NewCredentialTransport(client.Transport)}
+	client.Transport = &redirectTransport{base: NewCredentialTransport(client.Transport)}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return client
+}
+
+// ErrResponseBodyLimit marks a response that exceeded its byte limit.
+var ErrResponseBodyLimit = errors.New("response body limit exceeded")
+
+const maxResponseBodyBytes = 32 << 20
+
+func limitResponseBody(req *http.Request, resp *http.Response) *http.Response {
+	if resp == nil || resp.Body == nil || resp.Body == http.NoBody {
+		return resp
+	}
+	if _, limited := resp.Body.(*boundedResponseBody); limited {
+		return resp
+	}
+	operation, ok := OperationIDFromContext(req.Context())
+	if !ok {
+		operation = req.Method + " " + req.URL.EscapedPath()
+	}
+	resp.Body = &boundedResponseBody{ReadCloser: resp.Body, operation: operation, remaining: maxResponseBodyBytes}
+	return resp
+}
+
+type boundedResponseBody struct {
+	io.ReadCloser
+	operation string
+	remaining int
+}
+
+// Read reports ErrResponseBodyLimit when the response contains bytes past the limit.
+func (b *boundedResponseBody) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.remaining > 0 {
+		n, err := b.ReadCloser.Read(p[:min(len(p), b.remaining)])
+		b.remaining -= n
+		return n, err
+	}
+	if b.remaining == 0 {
+		var probe [1]byte
+		if n, err := b.ReadCloser.Read(probe[:]); n == 0 {
+			return 0, err
+		}
+		b.remaining = -1
+	}
+	return 0, fmt.Errorf("%s: response body exceeds the %d byte limit: %w",
+		b.operation, maxResponseBodyBytes, ErrResponseBodyLimit)
 }
 
 // A generated option can replace the authenticated doer or change the destination. Verify both on a scratch client.
@@ -243,6 +299,9 @@ func checkClientOptions(endpoint string, own HttpRequestDoer, opts []ClientOptio
 // Allow plain HTTP only for the loopback fake, since mint requests carry credentials.
 func checkEndpoint(endpoint string) (*url.URL, error) {
 	u, err := url.Parse(endpoint)
+	if err == nil && hasControlCharacter(u.Path) || err != nil && hasControlCharacter(endpoint) {
+		return nil, fmt.Errorf("k0rdent: endpoint %q contains a literal or percent-encoded control character", endpoint)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("k0rdent: endpoint %q is not a URL: %w", endpoint, err)
 	}
@@ -252,20 +311,39 @@ func checkEndpoint(endpoint string) (*url.URL, error) {
 	if u.Host == "" {
 		return nil, fmt.Errorf("k0rdent: endpoint %q has no host", endpoint)
 	}
-	if u.Scheme == "http" && !isLoopback(u.Hostname()) {
+	if u.Scheme == "http" && !IsLoopbackHost(u.Hostname()) {
 		return nil, fmt.Errorf("k0rdent: endpoint %q is http, and the credential would cross the wire "+
 			"in cleartext. Use https. http is accepted only for a loopback address", endpoint)
 	}
 	return u, nil
 }
 
-// Recognize localhost without consulting DNS, including its case and trailing-dot variants.
-func isLoopback(host string) bool {
+func hasControlCharacter(value string) bool {
+	return strings.ContainsFunc(value, unicode.IsControl)
+}
+
+// IsLoopbackHost recognizes localhost without consulting DNS, including its
+// case and trailing-dot variants. It decides both where cleartext http is
+// allowed and which hosts never go through a proxy.
+func IsLoopbackHost(host string) bool {
 	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// SkipProxyForLoopback sends every host IsLoopbackHost accepts directly and
+// leaves the rest to proxy. ProxyFromEnvironment bypasses only the exact
+// lowercase localhost, so http://localhost.:8443 or http://LocalHost:8443
+// would otherwise hand the credential to HTTP_PROXY in cleartext.
+func SkipProxyForLoopback(proxy func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+	return func(req *http.Request) (*url.URL, error) {
+		if IsLoopbackHost(req.URL.Hostname()) || proxy == nil {
+			return nil, nil
+		}
+		return proxy(req)
+	}
 }
 
 type requestMethodKey struct{}
@@ -278,24 +356,38 @@ func TrackRequestMethod(ctx context.Context) (context.Context, func() string) {
 	return context.WithValue(ctx, requestMethodKey{}, tracker), func() string { return tracker.method }
 }
 
-// A separate pool protects requests from another client closing idle connections. Keep custom round trippers.
 func ownPool() http.RoundTripper {
-	if t, ok := http.DefaultTransport.(*http.Transport); ok {
-		pool := t.Clone()
-		// ProxyFromEnvironment bypasses localhost but not its fully qualified form, so use the endpoint's loopback check for both.
-		proxy := pool.Proxy
-		pool.Proxy = func(req *http.Request) (*url.URL, error) {
-			if isLoopback(req.URL.Hostname()) {
-				return nil, nil
-			}
-			if proxy == nil {
-				return nil, nil
-			}
-			return proxy(req)
-		}
-		return pool
+	return NewPlatformTransport(http.DefaultTransport)
+}
+
+// NewPlatformTransport gives the caller a separate pool with the platform TLS
+// policy and direct loopback connections. It clones an HTTP transport or uses
+// Go's default transport settings when base is another kind of round tripper.
+func NewPlatformTransport(base http.RoundTripper) *http.Transport {
+	var pool *http.Transport
+	if transport, ok := base.(*http.Transport); ok {
+		pool = transport.Clone()
+	} else {
+		pool = goDefaultTransport()
 	}
-	return http.DefaultTransport
+	pool.Proxy = SkipProxyForLoopback(pool.Proxy)
+	pool.TLSClientConfig = tlsconfig.New(pool.TLSClientConfig)
+	return pool
+}
+
+func goDefaultTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
 }
 
 const mintTokenOperation = "mintToken"
@@ -310,7 +402,7 @@ func mintWith(c *ClientWithResponses) func(context.Context, MintTokenJSONBody) (
 		defer resp.Body.Close()
 		responseBody, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return nil, errors.Join(mintResponseError(resp, nil), mintIOError(ctx, err))
+			return nil, mintResponseErrorWithCause(resp, fmt.Errorf("could not read the token response: %w", mintIOError(ctx, err)))
 		}
 		return DecodeMintResponse(resp, responseBody)
 	}
@@ -318,8 +410,14 @@ func mintWith(c *ClientWithResponses) func(context.Context, MintTokenJSONBody) (
 
 // DecodeMintResponse validates a token answer without retaining its credential-bearing body.
 func DecodeMintResponse(resp *http.Response, body []byte) (*MintTokenResult, error) {
-	if resp.StatusCode != http.StatusOK || !IsJSONMediaType(resp.Header.Get("Content-Type")) {
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil, mintResponseErrorWithCause(resp, errors.New("token endpoint should answer 200 OK"))
+		}
 		return nil, mintResponseError(resp, body)
+	}
+	if !IsJSONMediaType(resp.Header.Get("Content-Type")) {
+		return nil, mintResponseErrorWithCause(resp, errors.New("token response did not have a JSON content type"))
 	}
 	var token *MintTokenResult
 	if err := json.Unmarshal(body, &token); err != nil || token == nil {
@@ -340,8 +438,7 @@ func mintResponseError(resp *http.Response, body []byte) *APIError {
 
 func mintResponseErrorWithCause(resp *http.Response, cause error) error {
 	cause = safeMintResponseCause(cause)
-	failure := mintResponseError(resp, nil)
-	failure.Message = cause.Error()
+	failure := NewAPIErrorWithMessage(resp, nil, mintTokenOperation, cause.Error())
 	return errors.Join(failure, cause)
 }
 
@@ -362,7 +459,8 @@ func safeMintResponseCause(cause error) error {
 
 func mintIOError(ctx context.Context, err error) error {
 	if errors.Is(context.Cause(ctx), ErrAttemptTimeout) && errors.Is(err, context.DeadlineExceeded) {
-		return ErrAttemptTimeout
+		attempt, id := RequestFailureIDs(err)
+		return WithRequestFailure(ErrAttemptTimeout, attempt, id)
 	}
 	return err
 }

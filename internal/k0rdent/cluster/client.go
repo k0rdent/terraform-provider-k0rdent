@@ -3,6 +3,8 @@ package cluster
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"iter"
 	"net/http"
 	"time"
@@ -50,9 +52,8 @@ func (c Client) ListClustersWithEditors(ctx context.Context, region, project str
 	if err != nil || ValidListPage(result.Value, params) {
 		return result, err
 	}
-	failure := k0rdent.NewAPIErrorForOperation(result.Answer.HTTP, result.Answer.Body, operation)
-	failure.Message = "response is missing required array clusters"
-	return behavior.Result[Page]{}, failure
+	return behavior.Result[Page]{}, k0rdent.NewAPIErrorWithMessage(result.Answer.HTTP, result.Answer.Body, operation,
+		"response is missing required array clusters")
 }
 
 // ValidListPage reports whether a decoded cluster page is structurally valid.
@@ -91,18 +92,30 @@ func (c Client) AllClustersWithEditors(ctx context.Context, region, project stri
 	})
 }
 
-// WaitForCluster polls a cluster until it becomes active or failed and returns
-// the last observation read. It fails when interval is not positive, when the
-// cluster reaches a failed state, or when ctx is cancelled, and the returned
-// observation is then the most recent one seen.
+// WaitForCluster polls a cluster until it becomes active or its failure is
+// final. It gives provisional failures two minutes from the reported failure
+// time when available and returns the last observation on error.
 func (c Client) WaitForCluster(ctx context.Context, region, project, id string, interval time.Duration) (Observation, error) {
 	options := behavior.WaitOptions{
 		Interval: interval,
 		Success:  []string{string(k0rdent.ClusterStateActive)},
-		Failure:  []string{string(k0rdent.ClusterStateFailed)},
+		Failure:  []string{string(k0rdent.ClusterStateDeleted)},
 	}
+	var failure behavior.ProvisionalFailure
 	return behavior.Wait(ctx, id, options, func(ctx context.Context) (Observation, string, error) {
 		result, err := c.GetCluster(ctx, region, project, id, nil)
-		return result.Value, string(LifecycleState(result.Value)), err
+		state := LifecycleState(result.Value)
+		if err != nil {
+			return result.Value, string(state), err
+		}
+		switch {
+		case state != k0rdent.ClusterStateFailed:
+			failure = behavior.ProvisionalFailure{}
+		case result.Value.HasFinalFailure():
+			err = fmt.Errorf("cluster failed with final reason %q", *result.Value.StateReason)
+		case failure.Age(true, behavior.LocalFailureTime(result.Value.FailedAt(), result.Answer.HTTP)) >= behavior.ProvisionalFailureWindow:
+			err = errors.New("cluster remained in a failed state")
+		}
+		return result.Value, string(state), err
 	})
 }

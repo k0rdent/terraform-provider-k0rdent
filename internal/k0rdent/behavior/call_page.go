@@ -3,6 +3,8 @@ package behavior
 import (
 	"context"
 	"net/http"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 // CallPage sends one GET, decodes the page with the given statuses and checks
@@ -19,7 +21,6 @@ func CallPage[P any](ctx context.Context, policy RetryPolicy, operation, collect
 	if err != nil || validCollection(page) {
 		return page, err
 	}
-	failure := apiError(response, operation)
-	failure.Message = "response is missing required array " + collection
-	return zero, failure
+	return zero, k0rdent.NewAPIErrorWithMessage(response.HTTP, response.Body, operation,
+		"response is missing required array "+collection)
 }

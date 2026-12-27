@@ -45,9 +45,14 @@ For a service account, build the credential with
 `k0rdent.NewServiceAccountCredential(id, secret, nil)`. For an existing access
 token, call `sdk.New(endpoint, k0rdent.WithBearerToken(token))`. Pass a
 context to every call. Its deadline bounds the full operation, including any
-wait. Use `k0rdent.WithTransport` for a custom round tripper or
-`k0rdent.WithBaseHTTPClient` to use the settings of an existing HTTP client.
-With either option, you configure TLS through the transport you supply.
+wait. The SDK builds its own connection pool by cloning `http.DefaultTransport`
+when it is an `*http.Transport` and using Go's default transport settings for
+other round trippers. The pool uses TLS 1.2 or later, allows only AEAD
+cipher suites in TLS 1.2, checks peer certificate key sizes, and connects to
+loopback endpoints directly. Use `k0rdent.WithTransport` for a custom round
+tripper or `k0rdent.WithBaseHTTPClient` to use an existing HTTP client's
+settings. A transport supplied through either option controls TLS and proxy
+selection.
 A shorter HTTP client timeout limits each SDK attempt, including token
 minting and reading the response. An expired attempt matches
 `k0rdent.ErrAttemptTimeout`, while a caller deadline matches
@@ -98,13 +103,13 @@ used by Terraform acceptance and the fake-drift comparison serves the same
 handlers over loopback.
 
 ```sh
-go test ./internal/k0rdent -run '^Example_' -v
+go test ./internal/k0rdent/sdk -count=1 -run '^Example_' -v
 ```
 
 | Task | What the example verifies | SDK behavior |
 | --- | --- | --- |
 | `Example_createCluster` | A create sends the selected cluster type and returns the cluster ID. | Return the cluster and a single error. Let the caller decide when to wait. |
-| `Example_waitForCluster` | Waiting returns the final active cluster after observing creation in progress. | Own the polling loop in the SDK. Return promptly on terminal failure and keep the resource ID and last state on cancellation. |
+| `Example_waitForCluster` | Waiting returns the final active cluster after observing creation in progress. | Own the polling loop in the SDK. Stop immediately for a final failure. Allow two minutes for a provisional failure to recover, measured from the reported failure time when available. Keep the resource ID and last state on cancellation. |
 | `Example_listClusters` | Listing visits items across multiple pages, including a short final page. | Provide an iterator with one error at most. Keep the single-page operation available. |
 | `Example_handleAPIError` | `errors.As` gives the caller the HTTP status and request ID. | Return the typed API error directly from the operation, including errors with an empty or non-JSON body. |
 | `Example_renewTokenDuringWait` | A later poll uses a fresh bearer and the wait succeeds. | Refresh through the credential automatically, including on read retries. |
@@ -175,8 +180,8 @@ Shared readers verify the requested identity against the identifiers and
 recognizable self links in a reply. A recognized address pool or VPC link
 keeps its own scope. Bare IDs use the caller's scope. A network catalog row
 can still identify the wrong project when the SDK can't decode its fabric
-settings. File stores from older deployments can carry a stale self link
-even when their ID confirms the requested store.
+settings. A file store read refuses a self link that names another store, even
+when the reply's `id` is the requested one, as the project read does.
 
 A complete write refusal carries the HTTP answer for Terraform's lifecycle
 policy. An accepted write with an unreadable receipt can still carry its
@@ -248,7 +253,7 @@ helpers require the expected reason and the fields for that detail shape.
 | What | Source |
 | --- | --- |
 | `spec/openapi.yaml` | The prepared public contract cut to the operations in `spec/operations.txt` by `internal/tools/clientspec` |
-| `spec/SOURCE.json` | The API contract release, upstream source commit, and SHA-256 digest of the prepared contract |
+| `spec/SOURCE.json` | The verified API release asset and the SHA-256 digests of the prepared contract and provider subset |
 | `*.gen.go` | Generated here from `spec/` by `go generate` |
 | `sdk/operations.gen.go` | Typed SDK operations generated from the pinned contract and wire client |
 | `auth.go`, `client.go`, `error.go`, `httpresult.go`, the tests, `oapi-codegen.*.yaml`, `templates/`, `internal/tools/clientlimits` | Originally copied from the upstream Go client |
@@ -289,8 +294,22 @@ A call to a missing operation fails to compile.
 
 ## Moving to a newer API release
 
-Use the upstream Go client checkout that prepared the new API contract.
-`spec/SOURCE.json` records its source commit.
+Verify the new API release asset and prepare its public contract. Point
+`clientspec` at a directory containing `spec/prepared/openapi.yaml` and
+`spec/prepared/PREPARE.json`. Run these commands from the provider repository.
+
+```sh
+go run ./internal/tools/clientspec -from "$PREPARED_API_DIR" \
+  -ops internal/k0rdent/spec/operations.txt \
+  -out internal/k0rdent/spec/openapi.yaml \
+  -source internal/k0rdent/spec/SOURCE.json
+make client-generate
+go run ./internal/tools/apivisibility "$PREPARED_API_DIR/spec/openapi.yaml"
+```
+
+The visibility generator reads the full release asset and its adjacent
+`SOURCE.json`. Commit the subset, its source record, the regenerated Go
+files and `internal/apiaudit/data/visibility.json` together.
 
 The generator is pinned by the `tool` line in `go.mod`. After an upgrade, run
 `make client-template-check` and see `templates/README.md`.

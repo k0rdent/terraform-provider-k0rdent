@@ -180,3 +180,37 @@ func TestLifecycleTraceSortsAddressedDiagnosticsWithinARun(t *testing.T) {
 		t.Errorf("written order:\n%s", lineDiff(strings.Join(want, "\n"), strings.Join(got, "\n")))
 	}
 }
+
+func TestLifecycleTraceFoldsConsecutiveExecutionHalts(t *testing.T) {
+	t.Parallel()
+	const (
+		halt          = `{"type":"diagnostic","diagnostic":{"severity":"error","summary":"execution halted"}}`
+		addressed     = `{"type":"diagnostic","diagnostic":{"severity":"error","summary":"execution halted","address":"data.a"}}`
+		other         = `{"type":"diagnostic","diagnostic":{"severity":"error","summary":"execution halted","detail":"with details"}}`
+		haltLine      = "  error [] execution halted\n    | \n"
+		addressedLine = "  error [data.a] execution halted\n    | \n"
+		otherLine     = "  error [] execution halted\n    | with details\n"
+	)
+	for _, tc := range []struct {
+		name   string
+		stream []string
+		want   string
+	}{
+		{"one halt", []string{halt}, haltLine},
+		{"two halts", []string{halt, halt}, haltLine},
+		{"three halts", []string{halt, halt, halt}, haltLine},
+		{"plain text between halts", []string{halt, "plain text", halt}, haltLine + "  text: plain text\n" + haltLine},
+		{"ignored event between halts", []string{halt, `{"type":"log"}`, halt}, haltLine + haltLine},
+		{"addressed halts", []string{halt, addressed, addressed, halt}, haltLine + addressedLine + addressedLine + haltLine},
+		{"halts with detail", []string{halt, other, other, halt}, haltLine + otherLine + otherLine + haltLine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tr := &lifecycleTrace{t: t, names: map[string]string{}, count: map[string]int{}}
+			tr.writeJSONOutput(strings.Join(tc.stream, "\n"))
+			if diff := lineDiff("output:\n"+tc.want, tr.out.String()); diff != "" {
+				t.Errorf("written output (- want, + got):\n%s", diff)
+			}
+		})
+	}
+}

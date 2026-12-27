@@ -1,9 +1,11 @@
 package sdk
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -73,6 +75,19 @@ func (r InstanceGroupScaleRequest) MarshalJSON() ([]byte, error) {
 	return json.Marshal(r.fields)
 }
 
+// SubmitInstanceGroupScale submits a validated scale request and preserves the
+// server receipt so callers can correlate the accepted operation and readback.
+func SubmitInstanceGroupScale(ctx context.Context, client instancegroup.Client, region, project, id string, body InstanceGroupScaleRequest) (behavior.Result[InstanceGroup], error) {
+	payload, err := body.MarshalJSON()
+	if err != nil {
+		return behavior.Result[InstanceGroup]{}, err
+	}
+	return behavior.Receive[InstanceGroup](ctx, client.Policy, http.MethodPost, "scaleInstanceGroup", http.StatusOK,
+		func(attempt context.Context) (*http.Response, error) {
+			return client.Wire.ScaleInstanceGroupWithBody(attempt, region, project, id, "application/json", bytes.NewReader(payload))
+		})
+}
+
 // InstanceGroup is the observed group identity, lifecycle state, and node pools.
 type InstanceGroup = instancegroup.Group
 
@@ -90,31 +105,27 @@ type InstanceGroupPage = instancegroup.Page
 
 // WaitForInstanceGroup polls until the group is active. It returns the last observed group when failure, deletion, or the context ends the wait.
 func (c *Client) WaitForInstanceGroup(ctx context.Context, region, project, id string, interval time.Duration) (InstanceGroup, error) {
-	return waitForResource(ctx, id, interval, false, "deleted", func(attempt context.Context) (InstanceGroup, string, error) {
+	return waitForResource(ctx, id, behavior.WaitOptions{Interval: interval}, "deleted", func(attempt context.Context) (InstanceGroup, string, error) {
 		group, err := c.GetInstanceGroup(attempt, region, project, id, nil)
 		return group, stateValue(group.State), err
 	})
 }
 
 // WaitForInstanceGroupDeletion waits until the service stops serving the group.
-// Canceling an in-flight create can briefly leave the group in a failed state.
+// A failed state is provisional for two minutes after the first failed read.
 func (c *Client) WaitForInstanceGroupDeletion(ctx context.Context, region, project, id string, interval time.Duration) error {
-	var phase k0rdent.InstanceGroupState
-	opts := behavior.WaitOptions{Interval: interval, Deleting: true}
+	var failure behavior.ProvisionalFailure
+	opts := behavior.WaitOptions{
+		Interval: interval,
+		Deleting: true,
+		Failure:  []string{string(k0rdent.InstanceGroupStateActive), string(k0rdent.InstanceGroupStateUpdating)},
+	}
 	_, err := behavior.Wait(ctx, id, opts, func(attempt context.Context) (InstanceGroup, string, error) {
 		group, err := c.GetInstanceGroup(attempt, region, project, id, nil)
 		state := stateValue(group.State)
-		switch current := k0rdent.InstanceGroupState(state); current {
-		case k0rdent.InstanceGroupStateCreating, k0rdent.InstanceGroupStateActive,
-			k0rdent.InstanceGroupStateUpdating, k0rdent.InstanceGroupStateDeleting:
-			phase = current
-		case k0rdent.InstanceGroupStateFailed:
-			if phase == "" && stateValue(group.StateReason) == string(k0rdent.StateReasonCANCELLED) {
-				phase = k0rdent.InstanceGroupStateCreating
-			}
-			if phase != k0rdent.InstanceGroupStateCreating {
-				return group, state, errors.New("instance group teardown failed")
-			}
+		failing := state == string(k0rdent.InstanceGroupStateFailed)
+		if err == nil && failure.Age(failing, time.Time{}) >= behavior.ProvisionalFailureWindow {
+			err = errors.New("instance group teardown failed")
 		}
 		return group, state, err
 	})

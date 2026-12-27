@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -212,6 +213,112 @@ func TestFilterRefusesOperationsTheSpecDoesNotHave(t *testing.T) {
 	}
 }
 
+func TestFilterPreservesTheTokenEndpointsAcceptedMediaTypes(t *testing.T) {
+	t.Parallel()
+	const raw = `paths:
+  /token:
+    post:
+      operationId: mintToken
+      requestBody:
+        content:
+          application/json: {}
+          application/x-www-form-urlencoded: {}
+      responses:
+        "415":
+          $ref: '#/components/responses/UnsupportedMediaType'
+  /pools:
+    post:
+      operationId: createPool
+      responses:
+        "415":
+          $ref: '#/components/responses/UnsupportedMediaType'
+components:
+  responses:
+    UnsupportedMediaType:
+      description: A JSON request is required.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Error: {type: object}
+`
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := filter(&doc, map[string]bool{"mintToken": true, "createPool": true}); err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := doc.Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	token := at(out, "paths", "/token", "post", "responses", "415")
+	description, ok := at(token, "description").(string)
+	if !ok {
+		t.Fatalf("token 415 has no description: %v", token)
+	}
+	for _, mediaType := range []string{"application/json", "application/x-www-form-urlencoded"} {
+		if !strings.Contains(description, mediaType) {
+			t.Errorf("token 415 description %q omits %s", description, mediaType)
+		}
+	}
+	if got := at(token, "content", "application/json", "schema", "$ref"); got != "#/components/schemas/Error" {
+		t.Errorf("token 415 response body schema = %v, want the shared Error schema", got)
+	}
+	if got := at(out, "paths", "/pools", "post", "responses", "415", "$ref"); got != "#/components/responses/UnsupportedMediaType" {
+		t.Errorf("pool 415 response = %v, want its original shared response", got)
+	}
+}
+
+func TestFilterPreservesTheUpstreamInlineToken415(t *testing.T) {
+	t.Parallel()
+	const raw = `paths:
+  /token:
+    post:
+      operationId: mintToken
+      requestBody:
+        content:
+          application/json: {}
+          application/x-www-form-urlencoded: {}
+      responses:
+        "415":
+          description: Use one of the supported token request media types.
+          headers:
+            X-Request-Id:
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {type: object}
+components:
+  responses:
+    UnsupportedMediaType:
+      description: A JSON request is required.
+      content:
+        application/json:
+          schema: {type: object}
+`
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var before, after map[string]any
+	if err := doc.Decode(&before); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := filter(&doc, map[string]bool{"mintToken": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := doc.Decode(&after); err != nil {
+		t.Fatal(err)
+	}
+	path := []string{"paths", "/token", "post", "responses", "415"}
+	if got, want := at(after, path...), at(before, path...); !reflect.DeepEqual(got, want) {
+		t.Errorf("filtered inline token 415 = %#v, want %#v", got, want)
+	}
+}
+
 func TestReadOpsSkipsCommentsAndRefusesARepeat(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -243,7 +350,7 @@ func TestSyncWritesTheCutAndItsSource(t *testing.T) {
 	}
 	for name, body := range map[string]string{
 		preparedSpec: prepared,
-		preparedInfo: `{"source": {"releaseTag": "v1.2.3", "sourceCommit": "abc", "sha256": "def"}}`,
+		preparedInfo: `{"source": {"repo": "example/contracts", "asset": "openapi.yaml", "releaseTag": "v1.2.3", "sourceCommit": "abc", "sha256": "def"}}`,
 	} {
 		if err := os.WriteFile(filepath.Join(from, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -269,24 +376,25 @@ func TestSyncWritesTheCutAndItsSource(t *testing.T) {
 	if err = json.Unmarshal(raw, &rec); err != nil {
 		t.Fatal(err)
 	}
-	want := source{
-		ClientsCommit:  "0123abc",
-		PreparedSpec:   "go/spec/prepared/openapi.yaml",
-		PreparedSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(prepared))),
-		Contract:       contract{ReleaseTag: "v1.2.3", SourceCommit: "abc", SHA256: "def"},
-		Operations:     2,
-		Paths:          1,
-		Components:     6,
-	}
-	if rec != want {
-		t.Errorf("source = %+v, want %+v", rec, want)
-	}
 	spec, err := os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
 	}
+	want := source{
+		ClientsCommit:      "0123abc",
+		PreparedSpec:       "go/spec/prepared/openapi.yaml",
+		PreparedSHA256:     fmt.Sprintf("%x", sha256.Sum256([]byte(prepared))),
+		ProviderSpecSHA256: fmt.Sprintf("%x", sha256.Sum256(spec)),
+		Contract:           contract{ReleaseTag: "v1.2.3", SourceCommit: "abc", SHA256: "def"},
+		Operations:         2,
+		Paths:              1,
+		Components:         6,
+	}
+	if rec != want {
+		t.Errorf("source = %+v, want %+v", rec, want)
+	}
 	var filtered map[string]any
-	if err := yaml.Unmarshal(spec, &filtered); err != nil {
+	if err = yaml.Unmarshal(spec, &filtered); err != nil {
 		t.Fatal(err)
 	}
 	if got := keys(at(filtered, "paths")); !slices.Equal(got, []string{"/v1/pools"}) {
@@ -300,5 +408,26 @@ func TestSyncWritesTheCutAndItsSource(t *testing.T) {
 		if got := at(pool, op.method, "operationId"); got != op.id {
 			t.Errorf("%s operationId = %v, want %s", op.method, got, op.id)
 		}
+	}
+
+	if err = sync(from, "", opsFile, out, sourceFile); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(sourceFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{`"clientsRepo"`, `"clientsCommit"`, `"preparedSpec"`} {
+		if strings.Contains(string(raw), key) {
+			t.Errorf("standalone SOURCE.json includes %s", key)
+		}
+	}
+	var standalone source
+	if err = json.Unmarshal(raw, &standalone); err != nil {
+		t.Fatal(err)
+	}
+	want.ClientsCommit, want.PreparedSpec = "", ""
+	if standalone != want {
+		t.Errorf("standalone source = %+v, want %+v", standalone, want)
 	}
 }

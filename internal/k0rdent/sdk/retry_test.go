@@ -45,13 +45,14 @@ func TestSDKAutomaticMintDistinguishesItsDeadlineWithoutReplayingTheMint(t *test
 	for _, test := range []struct {
 		name        string
 		deadline    time.Duration
-		httpTimeout time.Duration
+		httpTimeout *time.Duration
 		want        error
 		notWant     error
 	}{
-		{"attempt deadline", 2 * time.Second, 0, k0rdent.ErrAttemptTimeout, context.DeadlineExceeded},
-		{"caller deadline", 500 * time.Millisecond, 0, context.DeadlineExceeded, k0rdent.ErrAttemptTimeout},
-		{"HTTP client timeout", 2 * time.Second, 250 * time.Millisecond, k0rdent.ErrAttemptTimeout, context.DeadlineExceeded},
+		{"attempt deadline", 2 * time.Second, nil, k0rdent.ErrAttemptTimeout, context.DeadlineExceeded},
+		{"caller deadline", 500 * time.Millisecond, nil, context.DeadlineExceeded, k0rdent.ErrAttemptTimeout},
+		{"HTTP client timeout", 2 * time.Second, new(250 * time.Millisecond), k0rdent.ErrAttemptTimeout, context.DeadlineExceeded},
+		{"disabled read cap", 2 * time.Second, new(time.Duration(0)), context.DeadlineExceeded, k0rdent.ErrAttemptTimeout},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -67,8 +68,11 @@ func TestSDKAutomaticMintDistinguishesItsDeadlineWithoutReplayingTheMint(t *test
 				})
 				credential := k0rdent.NewServiceAccountCredential("test-client", "test-secret", nil)
 				policy := sdk.RetryPolicy{Retries: 2, AttemptTimeout: time.Second}
-				client, err := sdk.NewWithRetryPolicy("https://example.test", policy,
-					k0rdent.WithCredential(credential), k0rdent.WithTransport(transport), k0rdent.WithTimeout(test.httpTimeout))
+				options := []k0rdent.Option{k0rdent.WithCredential(credential), k0rdent.WithTransport(transport)}
+				if test.httpTimeout != nil {
+					options = append(options, k0rdent.WithTimeout(*test.httpTimeout))
+				}
+				client, err := sdk.NewWithRetryPolicy("https://example.test", policy, options...)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: K0rdent AI API
-  version: 1.3.1
+  version: 1.3.2
   description: |
     OpenAPI specification for the K0rdent AI GPU-as-a-Service platform.
     **Custom Extensions:**
@@ -80,12 +80,14 @@ paths:
       description: |
         **Visibility:** `internal` · `public` (x-visibility)
 
-        List all ClusterTypes available in the region, newest first. Deprecated
-        types are excluded unless `includeDeprecated=true`.
+        List the ClusterTypes of the region, newest first. Each is reported at its
+        latest `available` version, the one a Cluster or InstanceGroup create that
+        names the ClusterType without a version binds. A ClusterType with no
+        `available` version is excluded unless `includeUnavailable=true`.
 
         Supply any of `offset`, `limit` or `includeTotal` to page by position and
         receive `totalCount`, which counts the ClusterTypes the same
-        `includeDeprecated` setting lists. This is the only way to read past the
+        `includeUnavailable` setting lists. This is the only way to read past the
         first page. Without those parameters the list returns its first page only,
         sized by the deprecated `pageSize`; the deprecated `pageToken` has never
         been implemented here and is rejected with 400 on its own, or with 422
@@ -96,12 +98,8 @@ paths:
         - internal
         - public
       parameters:
-        - name: includeDeprecated
-          in: query
-          schema:
-            type: boolean
-            default: false
-          description: Include deprecated ClusterTypes in the response.
+        - $ref: '#/components/parameters/IncludeUnavailable'
+        - $ref: '#/components/parameters/IncludeDeprecated'
         - $ref: '#/components/parameters/Offset'
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/IncludeTotal'
@@ -139,15 +137,18 @@ paths:
       description: |-
         **Visibility:** `internal` · `public` (x-visibility)
 
-        Get a ClusterType by slug. Always resolves to the head's literal latest version, whatever its status (draft/available/deprecated) — the same version `POST .../versions` most recently created. This is distinct from Cluster/InstanceGroup creation's default (unpinned) resolution, which binds to the latest `available` version instead.
+        Get a ClusterType by slug at its latest `available` version, the one a Cluster or InstanceGroup create that names the ClusterType without a version binds. A ClusterType with no `available` version is not found unless `includeUnavailable=true`, which reports it at its latest version; the list includes the same ClusterTypes under the same setting. Every version, whatever its status, is read through `GET .../versions/{versionId}`.
       tags:
         - cluster-types
       x-visibility:
         - internal
         - public
+      parameters:
+        - $ref: '#/components/parameters/IncludeUnavailable'
       responses:
         '200':
-          description: ClusterType at its literal latest version
+          description: >-
+            ClusterType at its latest `available` version, or at its latest version when it has none and `includeUnavailable=true`
           content:
             application/json:
               schema:
@@ -158,6 +159,13 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '422':
+          description: >-
+            `includeUnavailable` is not a boolean. Refused rather than read as false, which would answer `404` for a ClusterType that exists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           $ref: '#/components/responses/InternalServerError'
   /v1/regions/{region}/compute/cluster-types/{id}/versions:
@@ -537,7 +545,11 @@ paths:
         '422':
           description: |
             Validation failed or invalid state, or the cluster's control plane
-            cannot be placed.
+            cannot be placed. Validation covers a node pool of the ClusterType
+            whose labels or taints carry a key reserved on the pool's machines (a
+            ClusterType stored before such keys were refused) unless the request
+            sends that pool's own labels or taints in place of the ones carrying
+            the key; the message names the pool and the key.
 
             A cluster whose ClusterType references an HCPConfig is placed inside
             the create; when no host can take its control plane, the create is
@@ -659,7 +671,7 @@ paths:
       description: |
         **Visibility:** `internal` · `public` (x-visibility)
 
-        "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, or security groups. Node counts are not changed here; use `scaleCluster`, and a request carrying `nodePools` is refused with `422`.
+        "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, security groups, or the labels and taints of node pools (`nodePools`). Node counts are not changed here; use `scaleCluster`.
       tags:
         - clusters
       x-visibility:
@@ -680,7 +692,18 @@ paths:
                 $ref: '#/components/schemas/Cluster'
         '202':
           description: |
-            Accepted — returned when the body carried `securityGroups`. That binding
+            Accepted — returned when the body carried `securityGroups`, or
+            `nodePools` that changes at least one pool. A `nodePools` change is applied by an operation
+            that settles the cluster on its own: `active` once applied, and also
+            after a failure or cancel once the pools' current sets are confirmed
+            in place (the `operation` then reads `failed` or `cancelled`);
+            `failed` when they could not be confirmed, or when a cancel came before
+            the operation began to run. Until
+            then each changed pool carries its pending set in `targetLabels` /
+            `targetTaints`. Which nodes get the change depends on the cluster's
+            template and the platform, as `ClusterUpdateRequest.nodePools` describes.
+
+            A `securityGroups` binding
             is rendered onto every NetworkBundle the cluster owns, which the platform
             cannot do synchronously, so the cluster is returned in `UPDATING` and
             settles to `ACTIVE` on its own once the re-render completes. Poll
@@ -694,9 +717,10 @@ paths:
             to settle can span both.
 
             Every other field on this PATCH is synchronous and returns `200`, while a
-            request carrying `securityGroups` returns `202`. The two cannot be
-            combined in one request — that is `422` — so each valid request takes
-            exactly one of the `200` or `202` paths.
+            request carrying `securityGroups` returns `202`, and one carrying
+            `nodePools` returns `202` when it changes a pool (`200` when it changes
+            nothing). Neither can be combined with another field in one request —
+            that is `422` — so each valid request takes exactly one path.
           content:
             application/json:
               schema:
@@ -719,6 +743,7 @@ paths:
             Also returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.
 
             - A `storage` raise on a cluster that is not `ACTIVE` answers this `409` without a reason; one whose quota accounting is still settling or whose ceiling changed concurrently answers the same and can be retried shortly.
+            - A `nodePools` change on a cluster that is not `active`, or that anything else changed before the change could start, answers this `409` without a reason; re-read the cluster and retry.
             - `QUOTA_EXCEEDED` — a `storage.ceilingGiB` raise would exceed a `storage_gib` limit; `requested` and `admissible` are increases in GiB, see `Error`.
             - `QUOTA_UNASSIGNED` — a `storage.ceilingGiB` raise while the organization holds no quota limits and a default is designated; see `Error`.
           content:
@@ -726,7 +751,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: Validation failed, including a `storage.ceilingGiB` outside 1..1048576 or below the current ceiling, `storage` combined with `securityGroups`, or a body that carries `nodePools` (alone or with other fields; nothing is applied). Node counts change only through `scaleCluster`.
+          description: Validation failed, including a `storage.ceilingGiB` outside 1..1048576 or below the current ceiling, `storage` combined with `securityGroups`, `nodePools` combined with any other field, or a `nodePools` entry that names no pool of the cluster, sets neither `labels` nor `taints`, sends `null` or `nodeCount`, or sets labels or taints `createClusterType` would refuse or on a control-plane pool, or leaves out the labels or taints of a pool whose current ones carry a key reserved on its machines (nothing is applied). Node counts change only through `scaleCluster`.
           content:
             application/json:
               schema:
@@ -749,6 +774,18 @@ paths:
                   code: 503
                   message: service unavailable
                   requestId: 0f6b1a2c-3d4e-4f50-8a9b-1c2d3e4f5a6b
+        '504':
+          description: |
+            A `nodePools` change was recorded but its operation could not be
+            started (for example, a dependency was unreachable). The cluster stays
+            `updating` until the platform settles it, normally `failed`, as for a
+            scale or an upgrade whose operation could not be started, with the
+            pools' labels and taints unchanged. Until then another change is
+            refused with `409`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     delete:
       operationId: deleteCluster
       summary: Delete Kubernetes cluster
@@ -835,9 +872,31 @@ paths:
         Change node counts on one or more materialized node pools and dispatch
         the asynchronous scale workflow — `cluster-deployment-scale-up` when the
         request grows pools, `cluster-deployment-scale-down` when it shrinks them.
-        A scale-down selects which machines to remove (preferring not-Ready ones),
-        deletes them at the CAPI level, and releases the freed servers from the
-        reservation.
+        A worker pool's scale-down selects which machines to remove, deletes them
+        at the CAPI level, and releases the freed servers from the reservation.
+        It takes
+        first any machines an operator has already marked for deletion with the
+        `cluster.x-k8s.io/delete-machine` annotation on the management cluster,
+        in name order, then machines that are not Ready or whose node is not
+        healthy (for example, powered off), then the newest. Marked machines
+        beyond the number removed stay marked for a later scale-down.
+
+        A scale-up that fails before it changes the cluster, most often because
+        too few servers of the pool's machine type are available, leaves the
+        cluster `active` with its node counts unchanged, and it can be scaled again.
+        Its `operation.status` reads `failed`, and `stateReason` is the failure's
+        code (`INSUFFICIENT_CAPACITY` when servers ran out, otherwise
+        `RESERVATION_FAILED` or `INVALID_CONFIGURATION`). `stateMessage`
+        starts "Scale-up failed, nothing changed:" and gives the reason; for
+        `INSUFFICIENT_CAPACITY` it names the pool, its machine type, how many
+        servers the pool needed and, when known, how many were available. When the
+        scale-up may have left servers reserved that the cluster does not use, the
+        message also says an operator may need to release them. A failure after
+        the scale-up began changing the cluster, an internal error, and a timeout
+        before it changed the cluster (such as waiting for servers) still leave
+        the cluster `failed`; a timeout or cancel after the new nodes were
+        requested ends as described below (nodes not all joined, or the cluster
+        not ready in time).
 
         Each `nodePools[]` entry supplies an absolute desired count (not a
         delta). Only the pools listed are affected; any pool omitted is left
@@ -849,13 +908,31 @@ paths:
         configured node-count bounds (`nodeCountMin`/`nodeCountMax`, each enforced
         only when set — a pool with no `nodeCountMin` may scale to 0), the request
         mixes increases and
-        decreases, or a pool has no bound infrastructure reservation
-        (control-plane pools have none and cannot be scaled here); and with
+        decreases, a pool has no bound infrastructure reservation, or a
+        control-plane pool's request breaks the rules below; and with
         `409` when the cluster is not in the settled `active` state — i.e.
         another lifecycle operation (create, update, delete, or a concurrent
         scale) is already in flight, or the cluster is `failed`. The accepted
         scale atomically moves the cluster to `updating` and returns the
         in-flight snapshot.
+
+        A `standalone` control plane's pool is scaled alone. From an odd count
+        `n` of at least 3, it grows to any larger odd count or goes to `n - 1` to
+        replace a node; from an even count, it goes to `n + 1`. Any other target
+        is refused with `422`. A growth is bounded by `nodeCountMax`; a removal may
+        go below `nodeCountMin`.
+
+        A new control-plane node that has not joined when the scale times out or
+        is cancelled is kept for repair, and `stateMessage` names it. A removal
+        takes the one machine an operator marked with
+        `cluster.x-k8s.io/delete-machine` on the management cluster. If the
+        control plane does not run the recorded count, its newest machine is not
+        ready, not exactly one of its machines is marked, the marked machine has
+        no provisioned server, or the members left would lose their majority,
+        nothing changes and `stateMessage` starts
+        "Scale-down refused, nothing changed:". After a removal, until a node is
+        added, `controlPlane.replacementIncomplete` is `true` and the cluster
+        cannot be upgraded.
 
         Returns the current cluster snapshot with in-flight targets in
         `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
@@ -864,8 +941,8 @@ paths:
         A scale-up succeeds only once every new node has joined the cluster and
         the cluster reports ready; one that could not list the pools' nodes before
         it resized them succeeds once the cluster reports ready.
-        A scale-up whose new nodes have not all joined when it times out or is
-        cancelled removes the ones that did not join, returns their servers to the
+        A worker pool's scale-up whose new nodes have not all joined when it times
+        out or is cancelled removes the ones that did not join, returns their servers to the
         available pool, and leaves the cluster `active`
         with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
         reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
@@ -1092,7 +1169,9 @@ paths:
         workflow, which rebuilds and applies the target's ClusterDeployment chart
         config and cluster template directly. Node counts, reservations, and
         network topology are untouched (they are invariant within one ClusterType
-        across versions).
+        across versions), and so are the node pools' `labels` and `taints`: they
+        are the Cluster's own, so a target version with other defaults does not
+        change them.
 
         The cluster moves to `updating` while the single config is patched and
         reconciled. On success it returns to `active` with `clusterType` at the
@@ -1139,13 +1218,31 @@ paths:
             is rejected, and so is a `failed` cluster (a prior mid-chain upgrade
             failure is not retryable via this call).
 
+            Also returned, with top-level `reason: CONFLICT_STATE`, while a node replacement on the cluster's `standalone` control plane is incomplete (`controlPlane.replacementIncomplete`): add the replacement node, then retry. With top-level `reason: CONFLICT_VERSION`, when the node counts of the cluster's node pools changed while the upgrade was being prepared: retry the upgrade.
+
             Also returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          $ref: '#/components/responses/UnprocessableEntity'
+          description: |
+            Validation failed or invalid state: no next available version, a
+            target that is not the next available one or is BMaaS-only, existing
+            pools outside the target's bounds (a `standalone` control-plane pool
+            only above its `nodeCountMax`: it may sit below `nodeCountMin` after a
+            node was removed to be replaced), or, when the target changes the
+            cluster template (its `clusterTemplateName` or
+            `clusterTemplateVersion`), a pool of the cluster whose labels or taints
+            carry a key reserved on the pool's machines (a cluster built from a
+            ClusterType stored before such keys were refused); that message names
+            the pool and the key. An upgrade that keeps the cluster template is not
+            refused for such a key. Replacing that pool's labels or taints through
+            `nodePools` on `updateCluster` first lets the upgrade through.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -1184,7 +1281,11 @@ paths:
         normally settles `active` with its node counts unchanged, `operation.status`
         `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
         outcome cannot be confirmed, it settles `failed` with `stateReason`
-        `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+        `CANCELLED` instead. A `nodePools` change (`updateCluster`) that is
+        stopped puts back the pools' previous labels and taints if it had begun to
+        change them, then settles `active` the same way; it settles `failed` when
+        they could not be confirmed to be back in place, or when the cancel came
+        before the operation began to run. A scale-up stopped after it resized the cluster, while
         it waits for its new nodes to join and the cluster to report ready,
         removes the new nodes that had not joined and settles `active` at the size
         that joined, with `operation.status` `cancelled`, `operation.reason`
@@ -1212,7 +1313,8 @@ paths:
 
         Retrying the cancel — the same `executionId` on a cluster that has since
         settled with `operation.status` `cancelled` (`failed`, or `active` after a
-        scale stopped before it changed the cluster) — returns `200` with that
+        scale stopped before it changed the cluster or a `nodePools` change whose
+        pools keep their previous labels and taints) — returns `200` with that
         settled cluster, so the operation is idempotent; a cancel that lost to
         completion leaves nothing to cancel, so its retry is refused with `409`
         like any other settled cluster. Cancelling is rejected with `409` when the
@@ -1241,7 +1343,8 @@ paths:
             (`creating` or `updating`) with `operation.status` `cancelling`. Poll
             the cluster until it settles: normally `failed` with `operation.status`
             `cancelled`; normally `active` with `operation.status` `cancelled` for
-            a scale stopped before it changed the cluster, or for a scale-up whose
+            a scale stopped before it changed the cluster, for a `nodePools`
+            change whose pools keep their previous labels and taints, or for a scale-up whose
             new nodes that had not joined were removed; or `active` with
             `operation.status` `succeeded` if the run completed before the stop took
             effect (`failed` with `reason` `TIMEOUT` if it was a scale-up that timed
@@ -1255,7 +1358,8 @@ paths:
             Returned when retrying a cancel that already succeeded — the same
             `executionId` on a cluster that has since settled with
             `operation.status` `cancelled`, whether `failed` or `active` (after a
-            scale stopped before it changed the cluster, or a scale-up whose new
+            scale stopped before it changed the cluster, a `nodePools` change whose
+            pools keep their previous labels and taints, or a scale-up whose new
             nodes that had not joined were removed). The settled cluster is
             returned, so the operation is idempotent.
           content:
@@ -4676,7 +4780,10 @@ paths:
 
         A subscription belongs to the caller's partition: a customer's to its
         organization, and provider personnel's to the provider partition, which
-        receives every platform-wide event, security events included. Creating a
+        receives every platform-wide event, security events included, and a copy of
+        each break-fix report and maintenance event about an organization's nodes,
+        with every field of its data. That organization's own subscriptions receive
+        the same event without the fields only the provider may see. Creating a
         provider subscription therefore requires the platform-admin role (403
         otherwise); a customer needs no platform role to subscribe its own
         organization.
@@ -5623,16 +5730,21 @@ paths:
         re-create the namespace after the teardown removed it, leaving the namespace
         behind with no project to own it.
 
-        Tear down the project's clusters first. A delete is refused with 409 while
-        the project still holds clusters, because removing the namespace would remove
-        every object inside it — including the ClusterDeployment resources backing
-        those clusters — without their normal teardown running. CAPI would never
-        reconcile them, leaving the clusters listed by the compute API with their node
-        reservations still held while their Kubernetes objects were gone. This check
-        is best-effort: it reads the quota records the platform already keeps, so it
-        cannot see a cluster created while quota enforcement was unconfigured, or one
-        admitted under the quota fail-open override before the reconcile sweep caught
-        up.
+        Tear down the project's clusters and file stores first. A delete is refused
+        with 409 while the project still holds clusters or file stores, because
+        removing the namespace would remove every object inside it — including the
+        ClusterDeployment resources backing those clusters — without their normal
+        teardown running. CAPI would never reconcile them, leaving the clusters listed
+        by the compute API with their node reservations still held while their
+        Kubernetes objects were gone, and a file store would stay readable under a
+        project that no longer exists. The cluster check is best-effort: it reads the
+        quota records the platform already keeps, so it cannot see a cluster created
+        while quota enforcement was unconfigured. The file-store check counts every
+        registered file store of the project whose removal is not yet confirmed,
+        with or without quota limits; a store created before registration was
+        in place counts only once the platform has registered it, and a
+        force-deleted store counts until `confirm-removal`. A delete is answered
+        with 503 when the project's file stores cannot be counted.
 
         Two exceptions to the contract above, both on deployments that cannot
         schedule a teardown at all — no workflow integration configured, or an
@@ -5691,12 +5803,11 @@ paths:
         Two limits apply to a re-created project. First, its predecessor's resources
         in other services (networks, subnets, VPCs and the like) key the project id
         and are NOT removed by this call, so they remain addressable under the new
-        project; the 409-while-it-holds-clusters check above reduces the cluster part
-        of that exposure, and only that part: it counts clusters, so resources of
-        every other kind are not covered by it, and even for clusters it is a
-        best-effort check rather than a proof. Its own caveat above says why it
-        cannot see a cluster created while quota enforcement was unconfigured or
-        admitted under the fail-open override, and a ledger read that fails lets the
+        project; the 409 check above reduces that exposure for clusters and file
+        stores, and only for them: resources of every other kind are not covered by
+        it, and for clusters it is a best-effort check rather than a proof. Its own
+        caveat above says why it cannot see a cluster created while quota
+        enforcement was unconfigured, and a ledger read that fails lets the
         delete through as well. Second, quota consumption is accounted per
         organization rather than per project, so deleting a project does not free
         quota; the resources it held must themselves be deleted.
@@ -5989,7 +6100,14 @@ paths:
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '415':
-          $ref: '#/components/responses/UnsupportedMediaType'
+          description: |
+            The request Content-Type must be `application/json` or
+            `application/x-www-form-urlencoded`, the two media types this token
+            endpoint accepts. The response carries the standard error envelope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -6427,6 +6545,21 @@ components:
         `422` rather than returning an empty list, so a typo cannot be mistaken
         for "no stores exist". Combined with the other filters using `AND`; the
         response envelope is unchanged.
+    IncludeDeprecated:
+      name: includeDeprecated
+      in: query
+      required: false
+      deprecated: true
+      x-deprecated-since: "2026-10-26"
+      x-deprecated-in: "1.3"
+      x-sunset: "2027-01-26"
+      x-deprecated-reason: >-
+        Renamed to `includeUnavailable`, which also covers ClusterTypes whose versions are all `draft`.
+      description: >-
+        **Deprecated.** Use `includeUnavailable`, which this parameter is an alias of: `true` here has the same effect as `includeUnavailable=true`, and any other value is ignored. Accepted until at least 2027-01-26.
+      schema:
+        type: boolean
+        default: false
     IncludeTotal:
       name: includeTotal
       in: query
@@ -6442,6 +6575,15 @@ components:
       schema:
         type: boolean
         default: true
+    IncludeUnavailable:
+      name: includeUnavailable
+      in: query
+      required: false
+      description: >-
+        Whether a ClusterType with no `available` version (every version `draft` or `deprecated`) is included, reported at its latest version. Without it the list leaves such a ClusterType out and `getClusterType` answers `404` for it. A ClusterType with an `available` version is reported at its latest `available` version either way. A value that is not a boolean is rejected with 422.
+      schema:
+        type: boolean
+        default: false
     Limit:
       name: limit
       in: query
@@ -7014,6 +7156,7 @@ components:
             turns `failed` and can be deleted; the platform's retry returns it to
             `active`. **Not yet applied:** declared ahead of its implementation.
 
+            A scale-up that failed before it changed the cluster (for example, too few servers were available) returns the cluster to `active` with `stateMessage` and `stateReason` set. So does a failed `nodePools` change (`updateCluster`) that left or put back the pools' previous labels and taints.
             A scale-up whose new nodes had not all joined when it timed out or was cancelled returns the cluster to `active` at the size that joined, with `stateMessage` set and, after a timeout, `stateReason` `TIMEOUT`; so does one whose new nodes all joined but whose cluster did not report ready in time, at the requested size.
         stateMessage:
           type: string
@@ -7023,7 +7166,7 @@ components:
           allOf:
             - $ref: '#/components/schemas/StateReason'
           readOnly: true
-          description: Stable machine-readable form of the failure that put the cluster in `failed`, also set to `TIMEOUT` on a cluster that settled back to `active` after a scale-up timed out with some new nodes not joined or with the cluster not ready (omitted when such a scale-up was cancelled, whose reason is on its operation); carried by failures recorded from this release onward, omitted otherwise.
+          description: Stable machine-readable form of the failure that put the cluster in `failed`, also set on a cluster that settled back to `active` after a scale-up that failed before it changed the cluster (its failure code, such as `INSUFFICIENT_CAPACITY`), after a failed `nodePools` change that left or put back the pools' previous labels and taints (its failure code), and to `TIMEOUT` on one that settled back to `active` after a scale-up timed out with some new nodes not joined or with the cluster not ready (omitted when such a scale-up was cancelled, whose reason is on its operation); carried by failures recorded from this release onward, omitted otherwise.
         runtime:
           allOf:
             - $ref: '#/components/schemas/ClusterRuntime'
@@ -7175,6 +7318,14 @@ components:
           allOf:
             - $ref: '#/components/schemas/HostedControlPlane'
           readOnly: true
+        replacementIncomplete:
+          type: boolean
+          readOnly: true
+          description: |
+            `true` while a node replacement on a `standalone` control plane is in
+            progress: a node was removed by a scale and its replacement not yet
+            added. The cluster cannot be upgraded until a control-plane node is
+            added. Absent otherwise.
     ClusterCreateRequest:
       type: object
       description: 'Request to create Kubernetes cluster.'
@@ -7327,9 +7478,13 @@ components:
         a `ClusterTypeNodePool`. `id` and `clusterTypeNodePoolId` both carry the
         slug of the source pool on the bound ClusterType version; structural fields
         (role/network/subnet/machineType) live on that bound `ClusterTypeNodePool`
-        and are not echoed here. `displayName` is the exception — it is read-only and
-        resolved from that bound `ClusterTypeNodePool`. `nodeCount` is the per-cluster
-        override; `targetNodeCount` is the in-flight scale target.
+        and are not echoed here. `displayName` is read-only and resolved from the
+        bound `ClusterTypeNodePool`. `labels` and `taints` are the Cluster's own for
+        this pool: set at create (the request's, or else copied from the source
+        `ClusterTypeNodePool`), changed through `updateCluster`'s `nodePools`, and
+        not changed by a ClusterType upgrade.
+        `nodeCount` is the per-cluster override; `targetNodeCount` is the in-flight
+        scale target.
 
         Mutability, scalability and defaults are properties of the bound
         `ClusterTypeNodePool`, not of this materialized pool, so they are not echoed
@@ -7339,16 +7494,17 @@ components:
         admits a `nodeCount` change only within those bounds, and a control-plane-role
         pool is not scalable at all — a scale targeting one is rejected with `422`.
 
-        `nodeCount` is the only client-mutable field on this pool, and it changes only
-        through `scaleCluster` — not through `updateCluster` (which does not touch pools)
-        nor by re-sending it on any request. The identity fields (`id`, `uid`,
+        The client-mutable fields on this pool are `nodeCount`, which changes only
+        through `scaleCluster`, and `labels` / `taints`, which change only through
+        `updateCluster`'s `nodePools`; re-sending any of them on another request
+        changes nothing. The identity fields (`id`, `uid`,
         `clusterTypeNodePoolId`) and `createdAt` are fixed at materialization. The rest
         are server-managed and may change: `targetNodeCount` is set and cleared around a
         scale; `reservationId` appears once the pool is first reserved and then persists,
         naming the last reservation even after a scale to zero has released it;
-        `displayName` is resolved from the bound
-        `ClusterTypeNodePool`, so it (and `updatedAt`) follow the bound version when a
-        ClusterType upgrade repoints the pool to the new version.
+        `displayName` is resolved from the bound `ClusterTypeNodePool`, so it (and
+        `updatedAt`) follows the bound version when a ClusterType upgrade repoints the
+        pool to the new version; `labels` and `taints` do not.
       additionalProperties: false
       required:
         - id
@@ -7406,6 +7562,47 @@ components:
           description: >-
             Infrastructure reservation most recently held for this pool. Absent until the pool is first reserved; a pool scaled to zero keeps the id of its last reservation, which has already been released, until the next scale-up reserves again. That scale-up may reserve under the same id, so an unchanged value does not mean the pool holds the same servers.
           example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        labels:
+          allOf:
+            - $ref: '#/components/schemas/NodeLabels'
+          readOnly: true
+          description: |
+            The labels this pool's nodes register with: the Cluster's own,
+            set at create from `nodePools[].labels` or else copied from the
+            source `ClusterTypeNodePool`'s `labels`, and changed through
+            `updateCluster`'s `nodePools`. A ClusterType upgrade does not change
+            them. Absent when there are none.
+        taints:
+          type: array
+          maxItems: 32
+          readOnly: true
+          description: |
+            The taints this pool's nodes register with, sorted by `key` and
+            `effect`: the Cluster's own, set at create from `nodePools[].taints` or
+            else copied from the source `ClusterTypeNodePool`'s `taints`, and
+            changed through `updateCluster`'s `nodePools`. A ClusterType upgrade does
+            not change them. Absent when there are none.
+          items:
+            $ref: '#/components/schemas/NodeTaint'
+        targetLabels:
+          allOf:
+            - $ref: '#/components/schemas/NodeLabels'
+          readOnly: true
+          description: |
+            The labels an in-flight `updateCluster` `nodePools` change will give
+            this pool; they replace `labels` when the change completes (`{}`
+            means none). Absent when no change of the pool's labels is in flight.
+        targetTaints:
+          type: array
+          maxItems: 32
+          readOnly: true
+          description: |
+            The taints an in-flight `updateCluster` `nodePools` change will give this
+            pool, sorted by `key` and `effect`; they replace `taints` when the change
+            completes (`[]` means none). Absent when no change of the pool's taints
+            is in flight.
+          items:
+            $ref: '#/components/schemas/NodeTaint'
         progress:
           allOf:
             - $ref: '#/components/schemas/ClusterNodePoolProgress'
@@ -7478,9 +7675,10 @@ components:
       description: |
         Per-pool entry inside `ClusterCreateRequest.nodePools[]`. The pool itself
         is created by the server when materializing the cluster from the bound
-        ClusterType; this entry only references the source `ClusterTypeNodePool`
-        by `id` and sets its `nodeCount`. Role/network/machineType and any
-        descriptive/tag fields are owned by the bound `ClusterTypeNodePool`.
+        ClusterType; this entry references the source `ClusterTypeNodePool` by `id`
+        and may set its `nodeCount`, its `labels` and its `taints`. Role/network/
+        machineType and any descriptive/tag fields are owned by the bound
+        `ClusterTypeNodePool`.
       additionalProperties: false
       required:
         - id
@@ -7501,6 +7699,29 @@ components:
             Override the number of nodes for this pool. Omit to use the source
             ClusterType pool's `nodeCountDefault`; must lie within
             `[nodeCountMin, nodeCountMax]` when those are set.
+        labels:
+          allOf:
+            - $ref: '#/components/schemas/NodeLabels'
+          description: |
+            The labels this pool's nodes register with. Sent, they replace the
+            source `ClusterTypeNodePool`'s `labels` as a whole (no per-key
+            merge); `{}` means none. Omit to use the source pool's. `null` is
+            refused with 422. A non-empty value is valid only on a worker pool
+            of a Kubernetes ClusterType, and is checked as `createClusterType`
+            checks a pool's labels (422 otherwise). The Cluster owns them from then on: a
+            ClusterType upgrade does not change them.
+        taints:
+          type: array
+          maxItems: 32
+          description: |
+            The taints this pool's nodes register with. Sent, they replace the
+            source `ClusterTypeNodePool`'s `taints` as a whole; `[]` means none.
+            Omit to use the source pool's. `null` is refused with 422. A non-empty
+            value is valid only on a worker pool of a Kubernetes ClusterType, and is
+            checked as `createClusterType` checks a pool's taints (422 otherwise). The Cluster
+            owns them from then on: a ClusterType upgrade does not change them.
+          items:
+            $ref: '#/components/schemas/NodeTaint'
     ClusterNodePoolProgress:
       type: object
       description: >-
@@ -7560,6 +7781,82 @@ components:
           minimum: 0
           readOnly: true
           description: Servers whose Kubernetes node is Ready.
+    ClusterNodePoolScaleRequest:
+      type: object
+      description: |
+        Per-pool entry inside `ClusterScaleRequest.nodePools[]`: a pool of the
+        cluster, by `id`, and its absolute desired `nodeCount`.
+      additionalProperties: false
+      required:
+        - id
+        - nodeCount
+      properties:
+        id:
+          type: string
+          description: |
+            Slug of a node pool of the cluster (its `nodePools[].id`). Unknown id
+            (not on the cluster) ⇒ 422.
+          pattern: ^[a-z]([-a-z0-9]*[a-z0-9])?$
+          minLength: 1
+          maxLength: 63
+          example: workers
+        nodeCount:
+          type: integer
+          minimum: 0
+          description: |
+            The absolute desired number of nodes for this pool. Must lie within
+            the source ClusterType pool's `[nodeCountMin, nodeCountMax]` when those
+            are set.
+        labels:
+          type: object
+          description: >-
+            Refused with 422, whatever its value: a scale changes node counts only; updateCluster nodePools changes them.
+        taints:
+          type: array
+          description: >-
+            Refused with 422, whatever its value: a scale changes node counts only; updateCluster nodePools changes them.
+    ClusterNodePoolUpdate:
+      type: object
+      description: |
+        One entry of `ClusterUpdateRequest.nodePools`: a node pool of the cluster, by
+        `id`, and its new `labels` and/or `taints`. Each field is handled on its own:
+        sent, it replaces the pool's whole set (no per-key merge; `{}` / `[]` for
+        none); omitted, the pool keeps it; `null` is refused with 422. An entry with
+        neither field is refused with 422. Node counts are not changed here: an entry
+        carrying `nodeCount` is refused with 422 (use `scaleCluster`).
+      additionalProperties: false
+      required:
+        - id
+      properties:
+        id:
+          type: string
+          description: |
+            A node pool of the cluster (its `nodePools[].id`). Unknown or repeated
+            id ⇒ 422.
+          pattern: ^[a-z]([-a-z0-9]*[a-z0-9])?$
+          minLength: 1
+          maxLength: 63
+          example: gpu
+        labels:
+          allOf:
+            - $ref: '#/components/schemas/NodeLabels'
+          description: |
+            The labels the pool's nodes register with from now on, replacing its
+            current set as a whole. Checked as `createClusterType` checks a
+            pool's labels; a non-empty set is valid only on a worker pool (422
+            otherwise).
+            Which nodes get them is as `ClusterUpdateRequest.nodePools`
+            describes.
+        taints:
+          type: array
+          maxItems: 32
+          description: |
+            The taints the pool's nodes register with from now on, replacing its
+            current set as a whole. Checked as `createClusterType` checks a pool's
+            taints; a non-empty set is valid only on a worker pool (422 otherwise).
+            Which nodes get them is as `ClusterUpdateRequest.nodePools` describes.
+          items:
+            $ref: '#/components/schemas/NodeTaint'
     ClusterPage:
       type: object
       required:
@@ -7716,8 +8013,8 @@ components:
         A single request must move all the pools it lists in one direction — mixing
         increases and decreases in the same request is rejected. Each listed pool
         must actually change its count; a target equal to the pool's current
-        `nodeCount` is rejected. A decrease removes machines from the pool (the
-        system selects which, preferring not-Ready ones). While the scale
+        `nodeCount` is rejected. A decrease removes machines from the pool; the
+        system selects which, as `scaleCluster` describes. While the scale
         workflow is in flight, the settled count remains in `nodeCount` and the
         in-flight target is exposed as `targetNodeCount` on the pool.
       additionalProperties: false
@@ -7734,14 +8031,12 @@ components:
             configured node-count bounds (`nodeCountMin`/`nodeCountMax`, each
             enforced only when set — a pool with no `nodeCountMin` may scale to 0)
             ⇒ 422; a request mixing increases and
-            decreases ⇒ 422; pools with no bound infrastructure reservation
-            (e.g. control-plane pools) ⇒ 422.
+            decreases ⇒ 422; pools with no bound infrastructure reservation ⇒
+            422; a control-plane pool listed with another pool, or whose target
+            is not a larger odd count or `n - 1` for an odd count `n` of at least
+            3, or `n + 1` for an even count ⇒ 422.
           items:
-            allOf:
-              - $ref: '#/components/schemas/ClusterNodePoolCreateRequest'
-              - required:
-                  - id
-                  - nodeCount
+            $ref: '#/components/schemas/ClusterNodePoolScaleRequest'
     ClusterStorage:
       type: object
       description: Storage the cluster declares; charged against the storage_gib quota and not enforced on the storage array.
@@ -7758,7 +8053,7 @@ components:
           example: 512
     ClusterType:
       type: object
-      description: ClusterType catalog template — full response at the current version.
+      description: ClusterType catalog template — full response at one version.
       additionalProperties: false
       required:
         - id
@@ -7790,7 +8085,7 @@ components:
           type: string
           format: uri-reference
           description: >-
-            Server-defined URL for this resource. Its shape depends on which operation returned this body: `createClusterType`, `getClusterType`, and `addClusterTypeVersion` return the head-scoped form (`.../cluster-types/{id}`), matching "current version, whatever that is right now"; `getClusterTypeVersion` and `setClusterTypeVersionStatus` return the version-scoped form (`.../cluster-types/{id}/versions/{versionId}`), matching "this exact immutable snapshot". Both forms resolve via GET.
+            Server-defined URL for this resource. Its shape depends on which operation returned this body: `createClusterType`, `getClusterType`, and `addClusterTypeVersion` return the head-scoped form (`.../cluster-types/{id}`), matching "the version `getClusterType` reports right now"; `getClusterTypeVersion` and `setClusterTypeVersionStatus` return the version-scoped form (`.../cluster-types/{id}/versions/{versionId}`), matching "this exact immutable snapshot". The version-scoped form always resolves via GET. The head-scoped form resolves to the ClusterType's latest `available` version, which need not be the version in this body: after `addClusterTypeVersion` creates a `draft` it is an older version, and for a ClusterType with no `available` version it answers `404` unless `includeUnavailable=true`.
           readOnly: true
           example: /v1/regions/us-texas-1/compute/cluster-types/ct-0h2wq6dt5m8pjzk3xn4vbr7fcy
         version:
@@ -7801,13 +8096,13 @@ components:
         versionId:
           type: string
           format: uuid
-          description: UUID of the current version row.
+          description: UUID of the version this body reports.
           readOnly: true
         status:
           allOf:
             - $ref: '#/components/schemas/ClusterTypeVersionStatus'
           description: >-
-            Lifecycle status of this version. A `deprecated` version is hidden from list responses unless includeDeprecated=true.
+            Lifecycle status of this version. A ClusterType with no `available` version is left out of the list, and `getClusterType` answers `404` for it, unless `includeUnavailable=true`.
         displayName:
           type: string
           description: Human-readable name for this ClusterType.
@@ -7827,7 +8122,7 @@ components:
             Kubernetes-specific attributes. Present for a Kubernetes ClusterType; omitted for a BMaaS-only ClusterType.
         nodePools:
           type: array
-          description: Node pool definitions effective at the current version.
+          description: Node pool definitions effective at this version.
           items:
             $ref: '#/components/schemas/ClusterTypeNodePool'
         createdAt:
@@ -7870,7 +8165,7 @@ components:
         k0sVersion:
           type: string
           description: >-
-            k0s version, as `vX.Y.Z` or `vX.Y.Z+k0s.N`. Structurally invariant after creation. Must be at least `v1.34.0`: every Kubernetes-flavor cluster is provisioned with a CEL-based OIDC ClusterAuthentication whose groups expression needs kube-apiserver's CEL `ext.Lists` library, gated to Kubernetes 1.34+. A lower version is rejected with 422 at ClusterType creation, when adding a version (including a below-floor value inherited from the current version), and again at cluster creation. The format is validated strictly: a missing `v` prefix, a non-`+k0s.N` build suffix, or extra components are all rejected.
+            k0s version, as `vX.Y.Z` or `vX.Y.Z+k0s.N`. Structurally invariant after creation. Must be at least `v1.34.0`: every Kubernetes-flavor cluster is provisioned with a CEL-based OIDC ClusterAuthentication whose groups expression needs kube-apiserver's CEL `ext.Lists` library, gated to Kubernetes 1.34+. A lower version is rejected with 422 at ClusterType creation, when adding a version (including a below-floor value inherited from the latest version), and again at cluster creation. The format is validated strictly: a missing `v` prefix, a non-`+k0s.N` build suffix, or extra components are all rejected.
           example: v1.36.1+k0s.0
         k0sNetworkProvider:
           type: string
@@ -8168,6 +8463,26 @@ components:
             Node address interface for this pool's nodes, overriding the
             ClusterType's `k8s.nodeNetwork`. Absent when the pool does not
             override it. Invariant across versions.
+        labels:
+          allOf:
+            - $ref: '#/components/schemas/NodeLabels'
+          description: |
+            Default labels for a Cluster's pool built from this one: copied
+            onto the Cluster's pool when the Cluster is created, unless the
+            create sends its own `nodePools[].labels`. A later version can
+            change the default; that reaches only Clusters created on it, never
+            an existing Cluster's pool, upgrades included. Absent when there are
+            none. Worker pools only. Needs a ClusterTemplate built from the
+            `cluster-nico` chart 0.11.2 or later; an older one refuses the
+            cluster's configuration.
+        taints:
+          type: array
+          maxItems: 32
+          description: |
+            Default taints for a Cluster's pool built from this one, copied and
+            changed like `labels`. Absent when there are none. Worker pools only.
+          items:
+            $ref: '#/components/schemas/NodeTaint'
         versionIntroduced:
           type: integer
           format: int32
@@ -8187,7 +8502,7 @@ components:
           format: int64
           example: 42
           description: |-
-            Total ClusterTypes in the region that the request's `includeDeprecated` setting lists, so `ceil(totalCount / limit)` is the page count.
+            Total ClusterTypes in the region that the request's `includeUnavailable` setting lists, so `ceil(totalCount / limit)` is the page count.
 
             Present only on the `offset`/`limit` path, and omitted when the caller passes `includeTotal=false`. Absent otherwise.
         offset:
@@ -8232,7 +8547,8 @@ components:
         selfLink:
           type: string
           format: uri-reference
-          description: Server-defined URL for this resource.
+          description: >-
+            Server-defined URL for this resource, in the head-scoped form (`.../cluster-types/{id}`) that `getClusterType` resolves. A ClusterType with no `available` version, listed only with `includeUnavailable=true`, answers `404` there unless the same flag is passed; see `ClusterType.selfLink`.
           readOnly: true
           example: /v1/regions/us-texas-1/compute/cluster-types/ct-0h2wq6dt5m8pjzk3xn4vbr7fcy
         version:
@@ -8243,12 +8559,13 @@ components:
         versionId:
           type: string
           format: uuid
-          description: UUID of the current version row.
+          description: >-
+            UUID of the reported version: the latest `available` one, or the latest one when the ClusterType has no `available` version.
           readOnly: true
         status:
           allOf:
             - $ref: '#/components/schemas/ClusterTypeVersionStatus'
-          description: Lifecycle status of this ClusterType's latest version.
+          description: Lifecycle status of the reported version.
         displayName:
           type: string
           description: Human-readable name for this ClusterType.
@@ -8417,6 +8734,34 @@ components:
             maxLength: 63
           example:
             - sg-a1b2c3
+        nodePools:
+          type: array
+          minItems: 1
+          description: |
+            Changes the labels and taints of the node pools it lists, each by `id`;
+            pools not listed are untouched. All listed pools change in one
+            operation: asynchronous, so the request returns `202` with the cluster
+            `updating` and each changed pool's pending set in `targetLabels` /
+            `targetTaints`, and the cluster settles to `active` once the change is
+            applied. Whether existing nodes get the change in place, without being
+            replaced, or only nodes that join later get it depends on the cluster's
+            template and the platform. A change the cluster's template cannot take
+            fails, and the pools keep their current sets.
+
+            An entry equal to the pool's current set is skipped, and a request that
+            changes nothing returns `200` with the cluster as it is. If the change
+            fails or is cancelled, the pools keep their current sets: whatever was
+            already applied is undone, and the cluster returns to `active` with the
+            operation reported failed or cancelled. It settles `failed` when the
+            previous sets could not be confirmed to be back in place, or when a
+            cancel came before the operation began to run.
+
+            **Send it on its own.** Combining it with any other field is rejected
+            with `422` (the deprecated `kubernetesVersion` is ignored, as always).
+            The cluster must be `active` (`409` otherwise), as for a scale. Node counts
+            change only through `scaleCluster`.
+          items:
+            $ref: '#/components/schemas/ClusterNodePoolUpdate'
     Consumer:
       type: object
       description: |
@@ -9846,9 +10191,9 @@ components:
       type: object
       description: |-
         A structured failure detail. Conventionally carries a `reason` (machine-readable class), an optional `message`, and an optional `metadata` object of recovery data. The entry's `reason` tells a client which metadata shape applies: `QUOTA_EXCEEDED` entries carry `QuotaRefusal`, `QUOTA_ENFORCEMENT_ACKNOWLEDGEMENT_REQUIRED` entries carry `QuotaEnforcementAcknowledgement`, and every other class carries a free-form object.
-        Well-known metadata keys on the free-form classes: `clusterId` (string) and `selfLink` (string) on compute createCluster 504s; `instanceGroupId` (string) and `selfLink` (string) on compute createInstanceGroup 504s; `addressPoolId` (string) and `selfLink` (string) on compute createAddressPool 504s; `fileStoreId` (string) and `selfLink` (string) on compute createFileStore 504s; `storageBackendId` (string) and `selfLink` (string) on compute createStorageBackend 504s; `securityGroupId` (string) and `selfLink` (string) on compute createSecurityGroup 504s; `controlPlatformId` (string) and `selfLink` (string) on compute createControlPlatform 504s; `batchId` (string) on infrastructure batchCreate 409s; `invalidRoles` and `validRoles` (string arrays) on organizations 422 role-assignment errors; `reservationErrorCode` (string, `not_enough_servers` or `not_enough_symmetric_servers`) on infrastructure addReservationServers 422s; on `INVALID_EMAIL_TEMPLATE` 422s, one entry per violation whose `metadata` carries only the keys that apply: `line` and `column` (integers, 1-based position in the submitted template; `column` is absent when only the line is known, as on a `TEMPLATE_PARSE_ERROR` or `RENDER_ERROR`), and `variable` (string, the template variable).
+        Well-known metadata keys on the free-form classes: `clusterId` (string) and `selfLink` (string) on compute createCluster 504s; `instanceGroupId` (string) and `selfLink` (string) on compute createInstanceGroup 504s; `addressPoolId` (string) and `selfLink` (string) on compute createAddressPool 504s; `fileStoreId` (string) and `selfLink` (string) on compute createFileStore 504s; `storageBackendId` (string) and `selfLink` (string) on compute createStorageBackend 504s; `securityGroupId` (string) and `selfLink` (string) on compute createSecurityGroup 504s; `controlPlatformId` (string) and `selfLink` (string) on compute createControlPlatform 504s; `reportId` (string) on compute createBreakFixReport `CONFLICT_DUPLICATE` 409s, naming the target's open report, or the report that already has the requested `id`, when that report is one the caller's project can read, and absent when it could not be read back after the refusal; and on compute updateBreakFixReport `CONFLICT_DUPLICATE` 409s, naming the target's open report; `eventId` (string) on compute createMaintenanceEvent `CONFLICT_DUPLICATE` 409s; `instanceId` (string) on compute createMaintenanceEvent `NOT_FOUND` 404s, naming the first target that names no instance in the region; `state` (string, the current state) on compute cancelBreakFixReport `CONFLICT_STATE` 409s; `batchId` (string) on infrastructure batchCreate 409s; `invalidRoles` and `validRoles` (string arrays) on organizations 422 role-assignment errors; `reservationErrorCode` (string, `not_enough_servers` or `not_enough_symmetric_servers`) on infrastructure addReservationServers 422s; `requested` and `available` (integers, server counts: the servers asked for and the servers the request could have had, which for a symmetric reservation is the largest group of identical servers) on infrastructure addReservationServers `INSUFFICIENT_CAPACITY` 422s, both absent when the counts are unknown; on `INVALID_EMAIL_TEMPLATE` 422s, one entry per violation whose `metadata` carries only the keys that apply: `line` and `column` (integers, 1-based position in the submitted template; `column` is absent when only the line is known, as on a `TEMPLATE_PARSE_ERROR` or `RENDER_ERROR`), and `variable` (string, the template variable).
         Placement refusals and the refusals of changes to what is placed (operator-only, compute): `controlPlatform` (string, the Control Platform's URI) on each per-platform entry; `dimension` (string: `cpu`, `memory`, `disk` or `loadBalancerAddresses`), `needed` and `free` (integers, in the dimension's capacity unit) on `INSUFFICIENT_CAPACITY` entries; `topologyKey` (string) on a `TOO_FEW_NODES` entry whose count left out workers without a `DoNotSchedule` spread constraint's key, naming that key, and absent otherwise; `cluster` (string, the Cluster's URI) on `HOST_NOT_CONNECTED` and per-Cluster `CONFLICT_IMMUTABLE` entries; `removable` and `requested` (integers, worker counts) on `NODES_HOLD_ETCD_VOLUMES`. Not yet applied: `cluster`, `removable` and `requested`, and every key on the refusals of changes to what is placed, are declared ahead of their implementation.
-        Well-known detail classes: `INSUFFICIENT_CAPACITY` (422 on infrastructure addReservationServers — the region has no matching servers left, as opposed to the request being invalid; the caller can retry later or ask for fewer hosts); `RESERVATION_ID_CONFLICT` (409 on infrastructure createReservation — the caller-supplied `reservationId` cannot be used for this request; generate a new id and retry, or retry the same id once a release in progress completes); `RESERVATION_ID_COUNT_MISMATCH` (409 on the same operation — the id names a live reservation that differs only in `numberOfServers`, typically the caller's own after a resize; do not mint a new id for it); `RESERVATION_REQUEST_EXPIRED` (409 on the same operation — the request came after its `notAfter` and reserved nothing); `QUOTA_EXCEEDED` (409 — the per-dimension breakdown of the top-level class of the same name); `CONFLICT_BACKEND_CAPACITY_EXCEEDED` (409), `CONFLICT_CAPACITY_BELOW_USAGE` (409 on updateFileStore), `CONFLICT_SHARE_TYPE_MISMATCH` (409 on createFileStore) and `STORAGE_BACKEND_MISSING` / `STORAGE_BACKEND_OUT_OF_SERVICE` / `STORAGE_PLACEMENT_NOT_APPLIED` (422) on compute createFileStore/updateFileStore — see those operations for which precondition each names; on `INVALID_EMAIL_TEMPLATE` 422s, one of `TEMPLATE_TOO_LARGE`, `INVALID_ENCODING` (the template is not valid UTF-8), `TEMPLATE_PARSE_ERROR` (the template does not parse), `DISALLOWED_TEMPLATE_ACTION`, `UNKNOWN_VARIABLE`, `MISSING_REQUIRED_VARIABLE` (a required variable is not referenced, or `AcceptURL` is referenced but the accept link does not reach the sent email), `RENDER_ERROR` (the template parses but cannot be rendered, for example `{{if}}` branches that end in different HTML contexts), and a final `TOO_MANY_VIOLATIONS` entry when the list was truncated at 100.
+        Well-known detail classes: `INSUFFICIENT_CAPACITY` (422 on infrastructure addReservationServers — the region has no matching servers left, as opposed to the request being invalid; the caller can retry later or ask for fewer hosts); `RESERVATION_ID_CONFLICT` (409 on infrastructure createReservation — the caller-supplied `reservationId` cannot be used for this request; generate a new id and retry, or retry the same id once a release in progress completes); `RESERVATION_ID_COUNT_MISMATCH` (409 on the same operation — the id names a live reservation that differs only in `numberOfServers`, typically the caller's own after a resize; do not mint a new id for it); `RESERVATION_REQUEST_EXPIRED` (409 on the same operation — the request came after its `notAfter` and reserved nothing); `RESERVATION_NOT_READY` (503 on the same operation, and on infrastructure addReservationServers for a reservation that has no organization yet — the organization of the project could not be determined; nothing was changed and the same request can be repeated); `QUOTA_EXCEEDED` (409 — the per-dimension breakdown of the top-level class of the same name); `CONFLICT_BACKEND_CAPACITY_EXCEEDED` (409), `CONFLICT_CAPACITY_BELOW_USAGE` (409 on updateFileStore), `CONFLICT_SHARE_TYPE_MISMATCH` (409 on createFileStore), `ADMISSION_LIMIT_REACHED` (409 on createBreakFixCategory and createBreakFixRepairAction) and `STORAGE_BACKEND_MISSING` / `STORAGE_BACKEND_OUT_OF_SERVICE` / `STORAGE_PLACEMENT_NOT_APPLIED` (422) on compute createFileStore/updateFileStore — see those operations for which precondition each names; on `INVALID_EMAIL_TEMPLATE` 422s, one of `TEMPLATE_TOO_LARGE`, `INVALID_ENCODING` (the template is not valid UTF-8), `TEMPLATE_PARSE_ERROR` (the template does not parse), `DISALLOWED_TEMPLATE_ACTION`, `UNKNOWN_VARIABLE`, `MISSING_REQUIRED_VARIABLE` (a required variable is not referenced, or `AcceptURL` is referenced but the accept link does not reach the sent email), `RENDER_ERROR` (the template parses but cannot be rendered, for example `{{if}}` branches that end in different HTML contexts), and a final `TOO_MANY_VIOLATIONS` entry when the list was truncated at 100.
         `INSUFFICIENT_CAPACITY` also means a hosted control plane that does not fit (422 on compute createCluster and createControlPlatform; 409 on updateHCPConfig, updateClusterType and the scale-down of a Control Platform's backing Cluster). A tenant caller gets a single entry with a generic message; a caller holding `compute.controlplatforms.read` gets one entry per candidate Control Platform with its own reason, one of the `PlacementReason` codes, or, with no candidate, a single `HCPCONFIG_NOT_ACCEPTED` entry naming none. The 409s carry their codes in `details[].reason` only, with no top-level reason. Further compute classes: `HOST_CLUSTER_TYPE_UNSUITABLE` (422 on createControlPlatform — the ClusterType cannot back a host cluster); `OPERATOR_PROJECT_NOT_CONFIGURED` (503 on the same operation, and on updateControlPlatform when `allowedOrganizations` changes while a backing Cluster's control plane is placed on the platform — the region has no operator project, or names one that does not exist); `HOST_NOT_CONNECTED` (409 on updateClusterType — a live Cluster of the type runs on a host cluster not connected as a Control Platform); `NODES_HOLD_ETCD_VOLUMES` (409 on the scale-down of a backing Cluster — fewer workers without etcd volumes than asked to remove). Not yet applied: `HOST_NOT_CONNECTED` and `NODES_HOLD_ETCD_VOLUMES` are declared ahead of their implementation.
       properties:
         reason:
@@ -11666,7 +12011,7 @@ components:
           type: string
           format: uri-reference
           description: |
-            URI of the `ClusterType` version to bind (`/v1/regions/{region}/compute/cluster-types/{slug}/versions/{versionId}`). The version segment is optional — an absent version binds the current head. Its node pools, `machineType`/`networkAttachment`, and `networkSchema` drive provisioning; the Kubernetes/control-plane fields are unused.
+            URI of the `ClusterType` version to bind (`/v1/regions/{region}/compute/cluster-types/{slug}/versions/{versionId}`). The version segment is optional — an absent version binds the latest `available` version. Its node pools, `machineType`/`networkAttachment`, and `networkSchema` drive provisioning; the Kubernetes/control-plane fields are unused.
           example: /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/a1b2c3d4-e5f6-7890-abcd-ef1234567890
         nodePools:
           type: array
@@ -13649,6 +13994,50 @@ components:
           description: Updated user-defined metadata labels for this network.
           additionalProperties:
             type: string
+    NodeLabels:
+      type: object
+      description: |
+        Kubernetes labels a node pool's nodes register with, as label key to value.
+        At most 64 labels (422 otherwise). Keys and values use Kubernetes label
+        syntax: a key is an optional DNS subdomain prefix of at most 253 characters
+        and `/`, then a name of at most 63 characters; a value is at most 63
+        characters and may be empty.
+
+        A key in the `kubernetes.io` or `k8s.io` namespaces, or a subdomain of
+        either, must be one a node may register with: a key in the
+        `node.kubernetes.io` or `kubelet.kubernetes.io` namespaces (or their
+        subdomains), or one of `kubernetes.io/hostname`, `kubernetes.io/os`,
+        `kubernetes.io/arch`, `beta.kubernetes.io/os`, `beta.kubernetes.io/arch`,
+        `beta.kubernetes.io/instance-type`, `topology.kubernetes.io/zone`,
+        `topology.kubernetes.io/region`, `failure-domain.beta.kubernetes.io/zone` and
+        `failure-domain.beta.kubernetes.io/region` (422 otherwise): with any other
+        key, such as `node-role.kubernetes.io/worker`, the node never joins.
+
+        Keys reserved on the pool's machines are refused with 422: any key in
+        `cluster.x-k8s.io/*` or `topology.cluster.x-k8s.io/*`, `machine-template-hash`
+        and `ufo.mirantis.com/networkbundle`. Keys in `node.cluster.x-k8s.io/*` are
+        allowed.
+
+        Other keys and values are not checked: the platform does not track the labels
+        other components reserve or set on nodes. A label applies to every node in
+        the pool.
+      maxProperties: 64
+      propertyNames:
+        type: string
+        maxLength: 317
+        pattern: ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$
+        anyOf:
+          - not:
+              pattern: ^([^/]*\.)?(kubernetes\.io|k8s\.io)/
+          - pattern: ^([^/]*\.)?(kubelet|node)\.kubernetes\.io/
+          - pattern: ^(kubernetes\.io/(hostname|os|arch)|beta\.kubernetes\.io/(os|arch|instance-type)|topology\.kubernetes\.io/(zone|region)|failure-domain\.beta\.kubernetes\.io/(zone|region))$
+      additionalProperties:
+        type: string
+        maxLength: 63
+        pattern: ^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$
+      example:
+        example.com/pool: gpu
+        example.com/accelerator: b300
     NodeMacAddressFromAnnotation:
       type: object
       description: |
@@ -13833,6 +14222,45 @@ components:
         Role of a node pool. `control-plane` pools host the cluster's control
         plane components; `worker` pools host application workloads. Standalone
         Control Plane (SCP) topologies require exactly one `control-plane` pool.
+    NodeTaint:
+      type: object
+      description: |
+        A Kubernetes taint a node pool's nodes register with. A list of taints holds
+        at most 32 taints, and at most one taint for each `key` and `effect` pair
+        (422 otherwise): the Kubernetes API refuses a node that repeats one.
+      additionalProperties: false
+      required:
+        - key
+        - effect
+      properties:
+        key:
+          type: string
+          description: |
+            Taint key, in Kubernetes label key syntax: an optional DNS subdomain
+            prefix of at most 253 characters and `/`, then a name of at most 63
+            characters. Keys that Kubernetes and the platform's node management set
+            themselves are refused with 422: any key in `node.kubernetes.io/*` except
+            `node.kubernetes.io/out-of-service`, any key in
+            `node.cloudprovider.kubernetes.io/*`, `node-role.kubernetes.io/master`,
+            `node.cluster.x-k8s.io/uninitialized` and
+            `node.cluster.x-k8s.io/outdated-revision`.
+          maxLength: 317
+          pattern: ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$
+          example: nvidia.com/gpu
+        value:
+          type: string
+          description: Taint value, in Kubernetes label value syntax. Omit it for a taint with no value.
+          maxLength: 63
+          pattern: ^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$
+          example: present
+        effect:
+          type: string
+          enum:
+            - NoSchedule
+            - PreferNoSchedule
+            - NoExecute
+          description: What the taint does to pods that do not tolerate it.
+          example: NoSchedule
     NotificationEvent:
       type: object
       description: |-
@@ -13971,9 +14399,11 @@ components:
         Distinct from `state`, which describes the resource itself. `reason` and
         `message` mirror the resource's own failure code and diagnostic
         (`stateReason`/`stateMessage` on a cluster) so the operation can be read
-        from one object. One exception: a cluster whose scale was cancelled before
-        it changed the cluster is normally `active`, so it has no `stateReason`,
-        while its operation carries `reason` `CANCELLED`.
+        from one object. One exception: a cluster that returned to `active` after a
+        cancel has no `stateReason`, while its operation carries `reason`
+        `CANCELLED`. That is normally a scale cancelled before it changed the
+        cluster, a scale-up cancelled while it waited for its new nodes, or a
+        `nodePools` change whose pools keep their previous labels and taints.
 
         Absent on a resource that has never run an operation.
       additionalProperties: false
@@ -14001,8 +14431,15 @@ components:
             failed. A cluster scale cancelled before it changed the cluster is the
             exception: the cluster normally returns to `active`, keeping its node
             counts, and the operation reads `cancelled` with `reason` `CANCELLED`.
-            Likewise a cluster scale-up whose new nodes had not all joined when it
-            timed out or was cancelled: the nodes that did not join are removed and
+            Likewise a cluster scale-up that failed before it changed the cluster
+            leaves it `active` with the operation `failed` and `reason` the
+            failure's code, such as `INSUFFICIENT_CAPACITY`. A cluster's
+            `nodePools` change that failed or was cancelled with the pools'
+            previous labels and taints in place also leaves the cluster `active`,
+            with the operation `failed` or `cancelled`. A cluster scale-up
+            whose new nodes had not all joined when it timed out or was cancelled
+            also leaves the cluster `active`: the nodes that did not join are
+            removed and
             the cluster returns to `active` at the size that joined, while the
             operation reads `failed` with `reason` `TIMEOUT` (or `cancelled` with
             `CANCELLED`). The same holds, with nothing removed, when every new node
@@ -17591,16 +18028,6 @@ components:
             $ref: '#/components/schemas/Error'
     UnprocessableEntity:
       description: Unprocessable entity (validation or invalid state)
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Error'
-    UnsupportedMediaType:
-      description: |
-        The request Content-Type is not `application/json`. Every POST, PUT, and
-        PATCH on this service is gated by the `RequireJSON` middleware, which rejects
-        a missing or non-JSON Content-Type before the handler runs. The response
-        carries the standard error envelope.
       content:
         application/json:
           schema:

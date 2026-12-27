@@ -28,9 +28,7 @@ func (c Client) ListSecurityGroupsEffective(ctx context.Context, region, project
 		return Effective{}, answer, err
 	}
 	if err := report.check(params); err != nil {
-		failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-		failure.Message = err.Error()
-		return Effective{}, answer, failure
+		return Effective{}, answer, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, err.Error())
 	}
 	return report, answer, nil
 }

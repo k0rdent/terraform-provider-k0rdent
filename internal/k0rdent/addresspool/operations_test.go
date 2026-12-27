@@ -101,14 +101,14 @@ func TestListAddressPoolsDistinguishesEmptyFromMissing(t *testing.T) {
 	}
 }
 
-func TestListAddressPoolsRejectsConflictingPagination(t *testing.T) {
+func TestListAddressPoolsPagingMetadata(t *testing.T) {
 	for _, test := range []struct {
 		name, paging, problem string
 		params                *k0rdent.ListAddressPoolsParams
 	}{
 		{"cursor reply on offset request", `"nextPageToken":"more"`, "response returned a continuation cursor for an offset request", &k0rdent.ListAddressPoolsParams{Limit: new(int32(2))}},
-		{"offset reply on cursor request", `"offset":0`, "response returned offset metadata for a cursor request", &k0rdent.ListAddressPoolsParams{PageSize: new(2)}},
-		{"mixed reply on default request", `"totalCount":2,"nextPageToken":"more"`, "response mixed offset and cursor metadata", nil},
+		{"offset reply on cursor request", `"offset":0`, "", &k0rdent.ListAddressPoolsParams{PageSize: new(2)}},
+		{"mixed reply on default request", `"totalCount":2,"nextPageToken":"more"`, "", nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client := addressPoolClient(t, func(_ *http.Request) (*http.Response, error) {
@@ -117,6 +117,12 @@ func TestListAddressPoolsRejectsConflictingPagination(t *testing.T) {
 				return reply, nil
 			})
 			page, err := client.ListAddressPools(t.Context(), "test-region", test.params)
+			if test.problem == "" {
+				if err != nil || len(page.AddressPools) != 1 {
+					t.Fatalf("cursor page returned %#v and %v", page, err)
+				}
+				return
+			}
 			failure, ok := errors.AsType[*k0rdent.APIError](err)
 			if !ok || failure.Operation != "listAddressPools" || failure.StatusCode != http.StatusOK ||
 				failure.RequestID != "address-pool-page" || failure.Message != test.problem ||

@@ -213,6 +213,8 @@ func checkPathParam(operation, param, value, segment string, rule pathParamRule)
 		return refuse("segment", "is empty, and would drop its segment from the URL")
 	case segment == "." || segment == "..":
 		return refuse("segment", "is a dot segment, and would send the request to another route")
+	case hasControlCharacter(value):
+		return refuse("segment", "contains a control character")
 	case strings.ContainsAny(segment, "/?#"):
 		return refuse("segment", "would put a raw `/`, `?` or `#` into the URL")
 	case rule.pattern != nil && !rule.pattern.MatchString(value):

@@ -49,7 +49,7 @@ func (c Catalog) GetServiceAccount(ctx context.Context, org, id string, edits ..
 		return ServiceAccount{}, err
 	}
 	if conflicts(row.Id, id) || !inOrganization(row, org, id) {
-		return ServiceAccount{}, catalogError(answer, operation, "response identifies a different service account or organization")
+		return ServiceAccount{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response identifies a different service account or organization")
 	}
 	return row, nil
 }
@@ -69,11 +69,11 @@ func (c Catalog) ListServiceAccounts(ctx context.Context, org string, params *k0
 		return ServiceAccountPage{}, err
 	}
 	if page.ServiceAccounts == nil {
-		return ServiceAccountPage{}, catalogError(answer, operation, "response is missing required array serviceAccounts")
+		return ServiceAccountPage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response is missing required array serviceAccounts")
 	}
 	for _, row := range page.ServiceAccounts {
 		if !inOrganization(row, org, row.Id) || !matchesScope(row, params) {
-			return ServiceAccountPage{}, catalogError(answer, operation, "response contains a service account outside the requested scope")
+			return ServiceAccountPage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response contains a service account outside the requested scope")
 		}
 	}
 	return page, nil
@@ -95,11 +95,11 @@ func (c Catalog) ListServiceAccountCredentials(ctx context.Context, org, account
 		return k0rdent.ServiceAccountCredentialPage{}, err
 	}
 	if page.Credentials == nil {
-		return k0rdent.ServiceAccountCredentialPage{}, catalogError(answer, operation, "response is missing required array credentials")
+		return k0rdent.ServiceAccountCredentialPage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response is missing required array credentials")
 	}
 	for _, row := range page.Credentials {
 		if row.ServiceAccountId != nil && conflicts(*row.ServiceAccountId, account) {
-			return k0rdent.ServiceAccountCredentialPage{}, catalogError(answer, operation, "response contains a credential belonging to another service account")
+			return k0rdent.ServiceAccountCredentialPage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response contains a credential belonging to another service account")
 		}
 	}
 	return page, nil
@@ -123,10 +123,4 @@ func matchesScope(row ServiceAccount, params *k0rdent.ListServiceAccountsParams)
 
 func conflicts(observed, expected string) bool {
 	return observed != "" && expected != "" && observed != expected
-}
-
-func catalogError(answer behavior.Response, operation, message string) *k0rdent.APIError {
-	failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-	failure.Message = message
-	return failure
 }

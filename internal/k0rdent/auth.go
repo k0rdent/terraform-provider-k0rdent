@@ -2,6 +2,7 @@ package k0rdent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -60,10 +61,8 @@ type tokenCache struct {
 	skew  time.Duration
 	clock func() time.Time
 
-	// The mint gate is a channel so callers can stop waiting when their context ends.
-	gate chan struct{}
-
-	mu          sync.RWMutex
+	mu          sync.Mutex
+	flight      *tokenFlight
 	accessToken string
 	refreshAt   time.Time
 }
@@ -74,30 +73,80 @@ func newTokenCache(cred Credential, skew time.Duration, mint func(context.Contex
 		cred:  cred,
 		skew:  skew,
 		clock: time.Now,
-		gate:  make(chan struct{}, 1),
 	}
 }
 
+type tokenFlight struct {
+	done chan struct{}
+	err  error
+}
+
 func (c *tokenCache) get(ctx context.Context) (string, error) {
-	if tok, ok := c.cached(); ok {
-		return tok, nil
+	for {
+		c.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return "", err
+		}
+		if c.accessToken != "" && c.clock().Before(c.refreshAt) {
+			token := c.accessToken
+			c.mu.Unlock()
+			return token, nil
+		}
+		f := c.flight
+		if f == nil {
+			f = &tokenFlight{done: make(chan struct{})}
+			c.flight = f
+			c.mu.Unlock()
+			return c.runMint(ctx, f)
+		}
+		c.mu.Unlock()
+		if err := f.wait(ctx); err != nil {
+			return "", err
+		}
+		// Recheck freshness after waking. Only one waiter starts a new
+		// mint if the token expired or the owner stopped early.
 	}
+}
 
+func (c *tokenCache) reject(token string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// A delayed 401 for the old bearer must not evict its replacement.
+	if c.accessToken == token {
+		c.accessToken = ""
+	}
+}
+
+func (f *tokenFlight) wait(ctx context.Context) error {
 	select {
-	case c.gate <- struct{}{}:
-		defer func() { <-c.gate }()
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return ctx.Err()
+	case <-f.done:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return f.err
 	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
+}
 
-	// Someone else may have minted while this call waited for the gate.
-	if tok, ok := c.cached(); ok {
-		return tok, nil
+func (c *tokenCache) runMint(ctx context.Context, f *tokenFlight) (string, error) {
+	defer func() {
+		c.mu.Lock()
+		c.flight = nil
+		close(f.done)
+		c.mu.Unlock()
+	}()
+	token, err := c.refresh(ctx)
+	// Only cancellation of this particular caller is private. A service
+	// failure (even a timeout) belongs to everyone waiting on this mint.
+	if err != nil && !errors.Is(err, ctx.Err()) {
+		f.err = err
 	}
+	return token, err
+}
 
+func (c *tokenCache) refresh(ctx context.Context) (string, error) {
 	body, err := c.cred.Grant()
 	if cause := ctx.Err(); cause != nil {
 		return "", cause
@@ -174,23 +223,12 @@ func checkAccessToken(token string, tokenType TokenResponseTokenType, lifetime i
 	return nil
 }
 
-func (c *tokenCache) cached() (string, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.accessToken == "" {
-		return "", false
-	}
-	if !c.clock().Before(c.refreshAt) {
-		return "", false
-	}
-	return c.accessToken, true
-}
-
-// authTransport adds a bearer only for the configured origin and never retries a 401.
+// authTransport adds a bearer only for the configured origin.
 type authTransport struct {
 	base   http.RoundTripper
 	origin *url.URL
 	token  func(context.Context) (string, error)
+	reject func(string)
 }
 
 // RoundTrip adds the bearer token for the configured origin. The mint request and
@@ -204,6 +242,28 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return t.base.RoundTrip(req)
 	}
 
+	resp, err := t.send(req)
+	if !t.rejected(resp, err) || (req.Body != nil && req.Body != http.NoBody && req.GetBody == nil) {
+		return resp, err
+	}
+
+	if resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	retry := req.Clone(ctx)
+	if req.GetBody != nil {
+		retry.Body, err = req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+	}
+	resp, err = t.send(retry)
+	t.rejected(resp, err)
+	return resp, err
+}
+
+func (t *authTransport) send(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
 	tok, err := t.token(ctx)
 	if err == nil {
 		err = ctx.Err()
@@ -215,10 +275,23 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	// RoundTrip must not modify its argument.
 	clone := req.Clone(ctx)
 	clone.Header.Set("Authorization", "Bearer "+tok)
-	return t.base.RoundTrip(clone)
+	resp, err := t.base.RoundTrip(clone)
+	if resp != nil && resp.Request == nil {
+		resp.Request = clone
+	}
+	return resp, err
+}
+
+func (t *authTransport) rejected(resp *http.Response, err error) bool {
+	if t.reject == nil || err != nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		return false
+	}
+	// The provider can refresh the bearer while waiting to resend a deferred request.
+	token, _ := strings.CutPrefix(resp.Request.Header.Get("Authorization"), "Bearer ")
+	t.reject(token)
+	return true
 }
 
 func (t *authTransport) ownsHost(u *url.URL) bool {
@@ -227,12 +300,14 @@ func (t *authTransport) ownsHost(u *url.URL) bool {
 
 const getClusterKubeconfigOperation = "getClusterKubeconfig"
 
-// NewCredentialTransport prevents the standard library from replaying a credential download.
+// NewCredentialTransport limits every wire response and prevents the standard library
+// from replaying a credential download.
 // Custom transports receive a request that closes its connection and must not replay it themselves.
 func NewCredentialTransport(base http.RoundTripper) http.RoundTripper {
 	transport := &credentialTransport{base: base}
 	if pool, ok := base.(*http.Transport); ok {
 		transport.credential = pool.Clone()
+		transport.credential.Proxy = SkipProxyForLoopback(pool.Proxy)
 		transport.credential.DisableKeepAlives = true
 		transport.credential.ForceAttemptHTTP2 = false
 		transport.credential.Protocols = new(http.Protocols)
@@ -247,19 +322,20 @@ type credentialTransport struct {
 }
 
 // RoundTrip sends a kubeconfig download over a connection pool that cannot be
-// reused, so the credential is not replayed on a shared connection. Other
-// operations use the base transport.
+// reused, and applies the response limit before any provider retry can read it.
 func (t *credentialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
 	operation, _ := OperationIDFromContext(req.Context())
-	if operation != getClusterKubeconfigOperation {
-		return t.base.RoundTrip(req)
+	if operation == getClusterKubeconfigOperation {
+		if t.credential != nil {
+			base = t.credential
+		} else {
+			req = req.Clone(req.Context())
+			req.Close = true
+		}
 	}
-	if t.credential != nil {
-		return t.credential.RoundTrip(req)
-	}
-	clone := req.Clone(req.Context())
-	clone.Close = true
-	return t.base.RoundTrip(clone)
+	resp, err := base.RoundTrip(req)
+	return limitResponseBody(req, resp), err
 }
 
 // CloseIdleConnections closes idle connections in the base pool and, when one
@@ -275,8 +351,7 @@ func (t *credentialTransport) CloseIdleConnections() {
 
 // redirectTransport refuses redirects before the HTTP client can expose Location or replay a credential body.
 type redirectTransport struct {
-	base       http.RoundTripper
-	credential http.RoundTripper
+	base http.RoundTripper
 }
 
 // RoundTrip records the method that reached the transport and turns a redirect
@@ -286,11 +361,7 @@ func (t *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if tracker, ok := req.Context().Value(requestMethodKey{}).(*requestMethodTracker); ok {
 		tracker.method = req.Method
 	}
-	base := t.base
-	if operation, _ := OperationIDFromContext(req.Context()); operation == getClusterKubeconfigOperation && t.credential != nil {
-		base = t.credential
-	}
-	resp, err := base.RoundTrip(req)
+	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
 		return resp, err
 	}
@@ -304,37 +375,35 @@ func (t *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			return nil, refusedRedirect(req, resp, location)
 		}
 	}
-	return resp, nil
+	return limitResponseBody(req, resp), nil
 }
 
-// CloseIdleConnections closes idle connections on the credential transport when
-// one is set, otherwise on the base transport.
+// CloseIdleConnections closes idle connections on the wrapped transport.
 func (t *redirectTransport) CloseIdleConnections() {
-	if t.credential != nil {
-		if pool, ok := t.credential.(interface{ CloseIdleConnections() }); ok {
-			pool.CloseIdleConnections()
-		}
-		return
-	}
 	if pool, ok := t.base.(interface{ CloseIdleConnections() }); ok {
 		pool.CloseIdleConnections()
 	}
 }
 
 func refusedRedirect(req *http.Request, resp *http.Response, location string) error {
-	failure := NewAPIError(resp, nil)
-	failure.Operation, _ = OperationIDFromContext(req.Context())
-	failure.Header = failure.Header.Clone()
-	failure.Header.Del("Location")
+	operation, _ := OperationIDFromContext(req.Context())
 	destination := "an invalid destination"
 	if target, err := req.URL.Parse(location); err == nil && target.Host != "" {
 		origin := url.URL{Scheme: target.Scheme, Host: target.Host}
 		destination = fmt.Sprintf("%q", origin.String())
 	}
-	failure.cause = fmt.Errorf("k0rdent: refusing to follow %q from %s %s to %s: "+
+	cause := fmt.Errorf("k0rdent: refusing to follow %q from %s %s to %s: "+
 		"a redirect replays the request, credential included. "+
 		"Point the endpoint at the address the API is served on",
 		resp.Status, req.Method, req.URL.EscapedPath(), destination)
+	var message string
+	if operation == mintTokenOperation {
+		message = cause.Error()
+	}
+	failure := NewAPIErrorWithMessage(resp, nil, operation, message)
+	failure.Header = failure.Header.Clone()
+	failure.Header.Del("Location")
+	failure.cause = cause
 	return failure
 }
 

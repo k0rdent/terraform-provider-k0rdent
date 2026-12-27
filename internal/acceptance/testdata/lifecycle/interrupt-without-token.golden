@@ -29,8 +29,6 @@ output:
     | Don't run `terraform apply` first: Terraform would plan to destroy the cluster, cancelling what the platform has built so far, and create it again.
   error [] execution halted
     |
-  error [] execution halted
-    |
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null

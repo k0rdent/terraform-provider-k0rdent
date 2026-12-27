@@ -78,6 +78,21 @@ func TestBuildersRefuseAPathParameterBeforeBuildingTheURL(t *testing.T) {
 	}
 }
 
+func TestBuildersRefuseControlCharactersInPathParameters(t *testing.T) {
+	t.Parallel()
+
+	for _, value := range []string{"cluster\x00", "cluster\n", "cluster\x7f", "cluster\t"} {
+		req, err := NewDeleteClusterRequest(testServer, "r1", "proj", value)
+		if req != nil {
+			t.Errorf("NewDeleteClusterRequest with %q built %s", value, req.URL)
+		}
+		var pe *PathParamError
+		if !errors.As(err, &pe) || pe.Rule != "segment" || !strings.Contains(pe.Reason, "control character") {
+			t.Errorf("NewDeleteClusterRequest with %q error = %v, want a control character refusal", value, err)
+		}
+	}
+}
+
 // The check refuses only what changes which URL is built, and what the
 // contract itself refuses. Everything else is escaped into its own segment,
 // so `/`, `?`, `#`, `%` and `\` arrive inside it rather than editing the path.

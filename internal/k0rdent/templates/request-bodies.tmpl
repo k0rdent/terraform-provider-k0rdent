@@ -11,6 +11,7 @@
 {{- /* k0rdent: alias a body over a union or a map, so it keeps the
      MarshalJSON its underlying type carries. See templates/README.md. */}}
 type {{.TypeName}} {{if or .IsAlias .Schema.UnionElements .Schema.HasAdditionalProperties}}={{end}} {{.Schema.TypeDecl}}
+{{template "credential-json.tmpl" .TypeName}}
 {{end}}
 {{end}}
 {{end}}

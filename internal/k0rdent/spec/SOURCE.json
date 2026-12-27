@@ -1,13 +1,13 @@
 {
-  "clientsCommit": "cc78b52fc5ac5e1b28f76d6fdebb8e02eb8eb752",
-  "preparedSpec": "go/spec/prepared/openapi.yaml",
-  "preparedSHA256": "5c4257185ba9c5e7ce6d71ab8b205237832f5754ac4a21fdd3c2f0f9333486cd",
+  "preparedSHA256": "895fc220967fdb8012535c8afe925fecb0b0d0fbf1294c347f1ba6a50088df19",
+  "providerSpecSHA256": "eddf99b332dac222a2573efeced8c911f6aaa832d59c1642d6d99ebce9482299",
   "contract": {
-    "releaseTag": "v1.3.1-rc.4",
-    "sourceCommit": "119a31d2570bd59c96eb217021c8eed85b80466e",
-    "sha256": "73ee8880a901305c096b5d0c35584afea279540126b48cdaa2056f4c98abdaa0"
+    "releaseTag": "v1.3.2-rc.2",
+    "sourceCommit": "19eacff7b26e391f3fad2a285fbc44793d855cb4",
+    "sha256": "d1a11681986df2b0a35bbbf0de117429d7dc50191daad530ebaedf1512a3ecd2",
+    "provenance": "Built from the tagged source with make api-bundle while the release asset was unavailable. The published openapi.yaml asset later matched the build byte for byte and matched the GitHub release SHA-256."
   },
   "operations": 78,
   "paths": 55,
-  "components": 208
+  "components": 213
 }

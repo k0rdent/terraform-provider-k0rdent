@@ -52,7 +52,7 @@ func NewEVPNCreate(options CreateOptions, settings EVPNOptions) NetworkCreateReq
 	}
 	wire.Evpn.Type = k0rdent.NetworkCreateRequestEVPNEvpnType(settings.ServiceType)
 	if settings.VLAN != nil {
-		wire.Vlan = allocate(wire.Vlan)
+		wire.Vlan = k0rdent.Allocate(wire.Vlan)
 		wire.Vlan.Id = settings.VLAN.ID
 	}
 	type evpnFields k0rdent.NetworkCreateRequestEVPN
@@ -83,13 +83,11 @@ func NewNVLinkCreate(options CreateOptions, settings *NVLinkOptions) NetworkCrea
 		Tags: options.Tags, Type: k0rdent.NetworkCreateRequestNVLinkTypeNvlink,
 	}
 	if settings != nil {
-		wire.Nvlink = allocate(wire.Nvlink)
+		wire.Nvlink = k0rdent.Allocate(wire.Nvlink)
 		wire.Nvlink.Partition = settings.Partition
 	}
 	return NetworkCreateRequest{body: wire}
 }
-
-func allocate[T any](_ *T) *T { return new(T) }
 
 // MarshalJSON encodes the selected fabric body. It fails when the request was
 // not built by one of the New create helpers.

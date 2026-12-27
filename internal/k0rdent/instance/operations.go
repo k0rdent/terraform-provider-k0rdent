@@ -20,8 +20,14 @@ type Operations struct {
 // GetInstance reads one instance and refuses a reply that identifies another
 // instance, project, or region.
 func (c Operations) GetInstance(ctx context.Context, region, project, id string, params *k0rdent.GetInstanceParams, edits ...k0rdent.RequestEditorFn) (Observation, error) {
+	result, err := c.GetInstanceWithResponse(ctx, region, project, id, params, edits...)
+	return result.Value, err
+}
+
+// GetInstanceWithResponse also preserves the raw answer for prewrite scope checks.
+func (c Operations) GetInstanceWithResponse(ctx context.Context, region, project, id string, params *k0rdent.GetInstanceParams, edits ...k0rdent.RequestEditorFn) (behavior.Result[Observation], error) {
 	scope := instanceScope{region: region, project: project, id: id}
-	return checkedReply(ctx, c.Policy, http.MethodGet, "getInstance", http.StatusOK, scope.observationProblem,
+	return checkedResult(ctx, c.Policy, http.MethodGet, "getInstance", http.StatusOK, scope.observationProblem,
 		func(ctx context.Context) (*http.Response, error) {
 			return c.Wire.GetInstance(ctx, region, project, id, params, edits...)
 		})
@@ -48,21 +54,20 @@ func (c Operations) ExecuteInstancePowerAction(ctx context.Context, region, proj
 }
 
 func checkedReply[T any](ctx context.Context, policy behavior.RetryPolicy, method, operation string, status int, check func(T) string, send func(context.Context) (*http.Response, error)) (T, error) {
-	var zero T
-	answer, err := behavior.Send(ctx, policy, method, operation, send)
+	result, err := checkedResult(ctx, policy, method, operation, status, check, send)
+	return result.Value, err
+}
+
+func checkedResult[T any](ctx context.Context, policy behavior.RetryPolicy, method, operation string, status int, check func(T) string, send func(context.Context) (*http.Response, error)) (behavior.Result[T], error) {
+	var zero behavior.Result[T]
+	result, err := behavior.Receive[T](ctx, policy, method, operation, status, send)
 	if err != nil {
 		return zero, err
 	}
-	value, err := behavior.Decode[T](answer, operation, status)
-	if err != nil {
-		return zero, err
+	if problem := check(result.Value); problem != "" {
+		return zero, k0rdent.NewAPIErrorWithMessage(result.Answer.HTTP, result.Answer.Body, operation, problem)
 	}
-	if problem := check(value); problem != "" {
-		failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-		failure.Message = problem
-		return zero, failure
-	}
-	return value, nil
+	return result, nil
 }
 
 type instanceScope struct {

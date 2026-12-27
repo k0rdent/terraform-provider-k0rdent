@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -625,11 +626,15 @@ func TestScaleComparesWithThePlatformsCount(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if r.Method == http.MethodPost {
-			var req k0rdent.ClusterScaleRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var payload json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				t.Errorf("scale body: %v", err)
 			}
-			sent = append(sent, fmt.Sprint(req.NodePools))
+			var req k0rdent.ClusterScaleRequest
+			if err := json.Unmarshal(payload, &req); err != nil {
+				t.Errorf("scale targets: %v", err)
+			}
+			sent = append(sent, string(payload))
 			for _, pool := range req.NodePools {
 				counts[pool.Id] = pool.NodeCount
 			}
@@ -668,8 +673,9 @@ func TestScaleComparesWithThePlatformsCount(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if got := fmt.Sprint(sent); got != "[[{gpus 3}] [{workers 1}]]" {
-		t.Errorf("scale requests = %s, want the increase and the decrease apart", got)
+	want := []string{`{"nodePools":[{"id":"gpus","nodeCount":3}]}`, `{"nodePools":[{"id":"workers","nodeCount":1}]}`}
+	if !slices.Equal(sent, want) {
+		t.Errorf("scale requests = %v, want %v", sent, want)
 	}
 }
 

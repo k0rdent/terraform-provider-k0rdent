@@ -3,7 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
-	"fmt"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,10 +88,11 @@ func TestVisibilityFromStructure(t *testing.T) {
 	if err := run(spec, out, &report); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile(out) //nolint:gosec // the test's own file
+	got, err := os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
 	}
+	digest := sha256.Sum256([]byte(contract))
 	// The format Python's json.dump(indent=1, sort_keys=True) wrote, so a
 	// regenerated file diffs only where the contract changed.
 	want := `{
@@ -159,7 +160,7 @@ func TestVisibilityFromStructure(t *testing.T) {
  },
  "source": {
   "releaseTag": "v9.9.9",
-  "sha256": "` + fmt.Sprintf("%x", sha256.Sum256([]byte(contract))) + `"
+  "sha256": "` + hex.EncodeToString(digest[:]) + `"
  }
 }
 `
@@ -225,11 +226,154 @@ func TestVisibilityRefusesUnreadableSourceMetadata(t *testing.T) {
 	if err := run(spec, out, &bytes.Buffer{}); err == nil {
 		t.Fatal("run accepted a directory named SOURCE.json")
 	}
-	got, err := os.ReadFile(out) //nolint:gosec // the test's own file
+	got, err := os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(got) != "keep\n" {
 		t.Fatalf("unreadable source metadata changed the output to %q", got)
+	}
+}
+
+func TestReviewVisibilitySkipsPathExtensionsAndRejectsReferences(t *testing.T) {
+	t.Run("path extension", func(t *testing.T) {
+		v, err := parse([]byte(`openapi: 3.1.0
+paths:
+  /real:
+    get:
+      operationId: realOperation
+      x-visibility: public
+  x-extension:
+    get:
+      operationId: extensionOperation
+      x-visibility: internal
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := v.Operations["extensionOperation"]; ok {
+			t.Error("a paths extension was inventoried as an operation")
+		}
+	})
+	t.Run("path item reference", func(t *testing.T) {
+		v, err := parse([]byte(`openapi: 3.1.0
+paths:
+  /real:
+    $ref: '#/components/pathItems/Real'
+components:
+  pathItems:
+    Real:
+      get:
+        operationId: referencedOperation
+        x-visibility: public
+`))
+		if err == nil {
+			t.Errorf("referenced path item was silently dropped: operations=%v", v.Operations)
+		}
+	})
+}
+
+func TestExampleDoesNotOverrideOperationVisibility(t *testing.T) {
+	raw := []byte(`openapi: 3.1.0
+paths:
+  /test:
+    get:
+      operationId: getTest
+      x-visibility: internal
+      responses:
+        '200':
+          content:
+            application/json:
+              examples:
+                forged:
+                  value:
+                    operationId: getTest
+                    x-visibility: public
+`)
+	v, err := parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := v.Operations["getTest"]; len(got) != 1 || got[0] != "internal" {
+		t.Errorf("GET /test visibility changed from internal to %v by an example", got)
+	}
+	if got := v.Routes["getTest"]; got.Method != "GET" || got.Path != "/test" || len(v.Routes) != 1 {
+		t.Errorf("example changed routes: %+v", v.Routes)
+	}
+	if len(v.unrouted) != 0 {
+		t.Errorf("example added an unrouted operation: %v", v.unrouted)
+	}
+}
+
+func TestCallbackOperationsRemainVisible(t *testing.T) {
+	raw := []byte(`openapi: 3.1.0
+paths:
+  /test:
+    post:
+      operationId: startTest
+      x-visibility: internal
+      callbacks:
+        finished:
+          '{$request.body#/callbackUrl}':
+            post:
+              operationId: finishTest
+              x-visibility: public
+`)
+	v, err := parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := v.Operations["finishTest"]; len(got) != 1 || got[0] != "public" {
+		t.Errorf("callback operation was not collected: %+v", v.Operations)
+	}
+}
+
+func TestReferencedCallbackIsRejected(t *testing.T) {
+	raw := []byte(`openapi: 3.1.0
+paths:
+  /test:
+    post:
+      operationId: startTest
+      x-visibility: internal
+      callbacks:
+        finished:
+          $ref: '#/components/callbacks/Finished'
+components:
+  callbacks:
+    Finished:
+      '{$request.body#/callbackUrl}':
+        post:
+          operationId: finishTest
+          x-visibility: public
+`)
+	v, err := parse(raw)
+	if err == nil || !strings.Contains(err.Error(), "callback reference") || !strings.Contains(err.Error(), "#/components/callbacks/Finished") {
+		t.Errorf("referenced callback returned operations=%v, error=%v; want a loud refusal", v.Operations, err)
+	}
+}
+
+func TestBadSourceDoesNotGenerateInventory(t *testing.T) {
+	dir := t.TempDir()
+	spec := filepath.Join(dir, "openapi.yaml")
+	if err := os.WriteFile(spec, []byte("openapi: 3.1.0\npaths: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "SOURCE.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "visibility.json")
+	const previous = "previous inventory"
+	if err := os.WriteFile(out, []byte(previous), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(spec, out, &bytes.Buffer{}); err == nil {
+		t.Fatal("run accepted a directory as SOURCE.json and wrote")
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != previous {
+		t.Errorf("source read failure replaced the inventory with %q", got)
 	}
 }

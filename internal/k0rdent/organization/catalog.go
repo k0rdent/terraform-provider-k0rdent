@@ -72,7 +72,5 @@ func linkMatches(link *string, id string) bool {
 }
 
 func identityError(answer behavior.Response, operation string) *k0rdent.APIError {
-	failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-	failure.Message = "response identifies a different organization"
-	return failure
+	return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response identifies a different organization")
 }

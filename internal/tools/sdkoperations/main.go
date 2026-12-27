@@ -398,6 +398,9 @@ func (b *binding) bindArguments(method reflect.Type, names []string, hasBody boo
 			if b.bodyOptional {
 				argType = "*" + argType
 			}
+		case b.id == "getClusterType" && arg == reflect.TypeFor[*k0rdent.GetClusterTypeParams]():
+			// The SDK already exposes this query through request editors.
+			continue
 		case strings.HasSuffix(argType, "Params"):
 			argName = "params"
 			b.params = arg.Elem()
@@ -611,8 +614,8 @@ func (b binding) checkedArguments(signature reflect.Type, imports map[string]str
 
 func (b binding) writePageReceipt(out *bytes.Buffer, call string, paging pagination) {
 	fmt.Fprintf(out, "receipt, err := %s\nif err != nil {\nreturn %s{}, err\n}\n", call, b.output)
-	fmt.Fprintf(out, "if receipt.Value.%s == nil {\nfailure := k0rdent.NewAPIErrorForOperation(receipt.Answer.HTTP, nil, %q)\n", paging.items, b.id)
-	fmt.Fprintf(out, "failure.Message = %q\nreturn %s{}, failure\n}\n", "response is missing required array "+paging.requiredArray, b.output)
+	fmt.Fprintf(out, "if receipt.Value.%s == nil {\nreturn %s{}, k0rdent.NewAPIErrorWithMessage(receipt.Answer.HTTP, receipt.Answer.Body, %q, %q)\n}\n",
+		paging.items, b.output, b.id, "response is missing required array "+paging.requiredArray)
 	fmt.Fprintf(out, "return %s(receipt.Value), nil\n", b.output)
 }
 

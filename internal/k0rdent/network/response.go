@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
@@ -40,7 +39,7 @@ func (r Response[T]) GetJSON201() *T {
 
 func projectNetworkResponse[T any](answer behavior.Response, value T, err error, status int) (Response[T], error) {
 	result, answerErr := networkHTTPAnswer[T](answer, err)
-	if answerErr != nil || result.http == nil || result.http.StatusCode != status || !strings.Contains(result.http.Header.Get("Content-Type"), "json") {
+	if answerErr != nil || result.http == nil || result.http.StatusCode != status || !k0rdent.IsJSONMediaType(result.http.Header.Get("Content-Type")) {
 		return result, answerErr
 	}
 	if err == nil {

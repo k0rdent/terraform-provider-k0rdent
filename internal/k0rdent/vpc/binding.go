@@ -16,21 +16,25 @@ func checkBindingUID(expected, observed *uuid.UUID, answer behavior.Response, op
 		return nil
 	}
 	if observed == nil {
-		return vpcResponseError(answer, operation, "response did not confirm the VPC's UID")
+		return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response did not confirm the VPC's UID")
 	}
-	return vpcResponseError(answer, operation, "response reports a different VPC UID")
+	return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response reports a different VPC UID")
 }
 
 // BindingRequest preserves order and sends an empty array to request the default group.
 func BindingRequest(groups []string) k0rdent.VPCSecurityGroupsRequest {
+	return k0rdent.VPCSecurityGroupsRequest{SecurityGroups: bindingGroups(groups)}
+}
+
+func bindingGroups(groups []string) []string {
 	if groups == nil {
-		groups = []string{}
+		return []string{}
 	}
-	return k0rdent.VPCSecurityGroupsRequest{SecurityGroups: groups}
+	return groups
 }
 
 // BindingObservation is one read of a VPC reduced to what binding logic needs.
-// A field is nil when the reply left it out.
+// An omitted group list is represented as an empty list.
 type BindingObservation struct {
 	UID    *uuid.UUID
 	Groups []string
@@ -42,7 +46,7 @@ type BindingObservation struct {
 // ObserveBinding reduces a VPC read to the identity, groups and state that
 // binding logic compares.
 func ObserveBinding(observed k0rdent.VPC) BindingObservation {
-	return BindingObservation{UID: observed.Uid, Groups: observed.SecurityGroups, State: observed.State, stateMessage: observed.StateMessage}
+	return BindingObservation{UID: observed.Uid, Groups: bindingGroups(observed.SecurityGroups), State: observed.State, stateMessage: observed.StateMessage}
 }
 
 // LifecycleState returns the reported state as a string. It reports false when
@@ -122,7 +126,9 @@ type BindingSnapshot struct {
 	DefaultLookupError error
 }
 
-func (w *BindingWatch) describeBinding(ctx context.Context, observed BindingObservation, mode BindingMode) BindingSnapshot {
+// DescribeBinding resolves the configured groups from a checked observation
+// without reading the VPC again.
+func (w *BindingWatch) DescribeBinding(ctx context.Context, observed BindingObservation, mode BindingMode) BindingSnapshot {
 	binding := BindingSnapshot{
 		Attached: observed.Groups, Configured: observed.Groups, UID: observed.UID, State: observed.State,
 	}
@@ -139,7 +145,7 @@ func (w *BindingWatch) describeBinding(ctx context.Context, observed BindingObse
 
 func requireBindingGroups(groups []string, answer behavior.Response, operation string) error {
 	if groups == nil {
-		return vpcResponseError(answer, operation, "response is missing required array securityGroups")
+		return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response is missing required array securityGroups")
 	}
 	return nil
 }

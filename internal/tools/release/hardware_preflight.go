@@ -114,7 +114,7 @@ func checkHardwareWalkthroughSize(ctx context.Context, e env) error {
 	if err != nil {
 		return errors.New("the hardware walkthrough needs a valid API endpoint")
 	}
-	result, err := api.GetClusterTypeWithResponse(ctx, e["K0RDENT_REGION"], id)
+	result, err := api.GetClusterTypeWithResponse(ctx, e["K0RDENT_REGION"], id, nil)
 	if err != nil || result.JSON200 == nil || result.JSON200.Status != k0rdent.ClusterTypeVersionStatusAvailable {
 		return errors.New("could not read an available hardware walkthrough cluster type")
 	}

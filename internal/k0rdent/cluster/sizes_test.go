@@ -8,7 +8,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
-func TestSettledPoolSizesUsesTheReportedTotalWhenPresent(t *testing.T) {
+func TestSettledSizesFromWire(t *testing.T) {
 	pools := []k0rdent.ClusterNodePool{
 		{Id: "workers", NodeCount: 2, TargetNodeCount: new(4)},
 		{Id: "control-plane", NodeCount: 1},
@@ -23,8 +23,8 @@ func TestSettledPoolSizesUsesTheReportedTotalWhenPresent(t *testing.T) {
 		{"higher than pool sum", new(5), 5},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got := cluster.SettledPoolSizes(k0rdent.Cluster{NodePools: pools, NodeCount: test.reported})
-			if got.Total != test.total || !maps.Equal(got.ByID, map[string]int{"workers": 2, "control-plane": 1}) {
+			got := cluster.FromWire(k0rdent.Cluster{NodePools: pools, NodeCount: test.reported}).SettledSizes()
+			if got.Total != test.total || !maps.Equal(got.ByID, map[string]int64{"workers": 2, "control-plane": 1}) {
 				t.Fatalf("pool sizes = %+v, want settled sizes and total %d", got, test.total)
 			}
 		})

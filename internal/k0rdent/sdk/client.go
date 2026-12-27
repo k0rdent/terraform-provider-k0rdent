@@ -1,4 +1,11 @@
 // Package sdk provides typed operations over the pinned platform API.
+//
+// The SDK builds its own connection pool with the platform TLS policy and
+// direct loopback connections. If [http.DefaultTransport] is a pointer to an
+// [http.Transport], the SDK clones it. Otherwise the pool uses Go's default
+// transport settings.
+// Supply a transport using [k0rdent.WithTransport] or [k0rdent.WithBaseHTTPClient]
+// to configure TLS and proxy settings.
 package sdk
 
 import (
@@ -12,13 +19,13 @@ import (
 )
 
 // Client calls the platform using the generated request builders and a shared
-// retry policy. It is safe for simultaneous use by multiple goroutines.
+// retry policy for reads. It is safe for simultaneous use by multiple goroutines.
 type Client struct {
 	wire   *k0rdent.Client
 	policy RetryPolicy
 }
 
-// RetryPolicy sets the read retry budget and the per-attempt deadline.
+// RetryPolicy sets the read retry budget and the read attempt deadline.
 type RetryPolicy = behavior.RetryPolicy
 
 // New constructs a client with the default read retry policy.
@@ -55,7 +62,7 @@ type KubeconfigMetadataList = kubeconfig.MetadataList
 
 // ListKubeconfigs calls the listKubeconfigs operation and validates its required total.
 func (c *Client) ListKubeconfigs(ctx context.Context, region, project, clusterID string, params *k0rdent.ListKubeconfigsParams, reqEditors ...k0rdent.RequestEditorFn) (k0rdent.KubeconfigPage, error) {
-	page, err := c.readKubeconfigPage(ctx, region, project, clusterID, params, reqEditors...)
+	page, err := c.readKubeconfigPage(ctx, region, project, clusterID, params, true, reqEditors...)
 	if err != nil {
 		return k0rdent.KubeconfigPage{}, err
 	}
@@ -63,17 +70,17 @@ func (c *Client) ListKubeconfigs(ctx context.Context, region, project, clusterID
 }
 
 // AllKubeconfigs yields every kubeconfig under a cluster one at a time,
-// starting from the cursor in params. A failed page ends the sequence with that
-// error.
+// starting from the cursor in params. A page may omit its total. A failed page
+// ends the sequence with that error.
 func (c *Client) AllKubeconfigs(ctx context.Context, region, project, clusterID string, params *k0rdent.ListKubeconfigsParams, reqEditors ...k0rdent.RequestEditorFn) iter.Seq2[k0rdent.Kubeconfig, error] {
 	return kubeconfig.Items(ctx, params, 0, func(ctx context.Context, next *k0rdent.ListKubeconfigsParams) (kubeconfig.Page, error) {
-		return c.readKubeconfigPage(ctx, region, project, clusterID, next, reqEditors...)
+		return c.readKubeconfigPage(ctx, region, project, clusterID, next, false, reqEditors...)
 	})
 }
 
-func (c *Client) readKubeconfigPage(ctx context.Context, region, project, clusterID string, params *k0rdent.ListKubeconfigsParams, reqEditors ...k0rdent.RequestEditorFn) (kubeconfig.Page, error) {
+func (c *Client) readKubeconfigPage(ctx context.Context, region, project, clusterID string, params *k0rdent.ListKubeconfigsParams, requireTotal bool, reqEditors ...k0rdent.RequestEditorFn) (kubeconfig.Page, error) {
 	reader := kubeconfig.Reader{Wire: c.wire, Policy: c.policy}
-	return reader.ListKubeconfigs(ctx, region, project, clusterID, params, true, reqEditors...)
+	return reader.ListKubeconfigs(ctx, region, project, clusterID, params, requireTotal, reqEditors...)
 }
 
 // GetClusterKubeconfig returns the raw kubeconfig document for a cluster. It

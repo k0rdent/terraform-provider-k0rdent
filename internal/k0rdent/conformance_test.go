@@ -38,6 +38,27 @@ import (
 // passes, the entry has to go, so the table cannot outlive the bug.
 var knownFailures = map[string]string{}
 
+func TestToken415MatchesAcceptedMediaTypes(t *testing.T) {
+	spec := loadSpec(t)
+	for _, op := range spec.operations() {
+		if op.id != "mintToken" {
+			continue
+		}
+		response := spec.resolve(op.responses["415"])
+		description, _ := response["description"].(string)
+		for _, mediaType := range []string{"application/json", "application/x-www-form-urlencoded"} {
+			if !strings.Contains(description, mediaType) {
+				t.Errorf("token 415 description does not name accepted media type %q: %s", mediaType, description)
+			}
+		}
+		if strings.Contains(description, "Every POST") || strings.Contains(description, "RequireJSON") {
+			t.Errorf("token 415 description claims every POST requires JSON: %s", description)
+		}
+		return
+	}
+	t.Fatal("mintToken operation not found")
+}
+
 // TestConformance_EveryOperationHasAClientMethod checks the mapping both
 // ways, so an operation the generator skipped and a method the spec no longer
 // declares both fail here rather than as a confusing subtest below.

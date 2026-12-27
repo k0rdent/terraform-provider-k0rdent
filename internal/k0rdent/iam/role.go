@@ -65,7 +65,7 @@ func (c Catalog) ListRoles(ctx context.Context, orgID string, params *k0rdent.Li
 	}
 	for _, role := range *page.Roles {
 		if role.Id == "" || !roleInOrganization(role, orgID) {
-			return k0rdent.RolePage{}, catalogError(answer, listRoles, "response contains a role with missing or conflicting identity")
+			return k0rdent.RolePage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, listRoles, "response contains a role with missing or conflicting identity")
 		}
 	}
 	return page, nil

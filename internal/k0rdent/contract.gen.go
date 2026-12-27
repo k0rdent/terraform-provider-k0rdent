@@ -6,9 +6,9 @@ package k0rdent
 // the pin: the hash of the release asset the prepared spec was made from.
 const (
 	// ContractRelease is the k0rdent API release tag.
-	ContractRelease = "v1.3.1-rc.4"
+	ContractRelease = "v1.3.2-rc.2"
 	// ContractCommit is the commit the release was cut from.
-	ContractCommit = "119a31d2570bd59c96eb217021c8eed85b80466e"
+	ContractCommit = "19eacff7b26e391f3fad2a285fbc44793d855cb4"
 	// ContractSHA256 is the SHA-256 of the release's openapi.yaml asset.
-	ContractSHA256 = "73ee8880a901305c096b5d0c35584afea279540126b48cdaa2056f4c98abdaa0"
+	ContractSHA256 = "d1a11681986df2b0a35bbbf0de117429d7dc50191daad530ebaedf1512a3ecd2"
 )

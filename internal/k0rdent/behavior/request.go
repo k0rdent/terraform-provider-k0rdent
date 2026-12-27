@@ -21,14 +21,14 @@ import (
 )
 
 // ErrResponseBodyLimit marks a response that exceeded the caller's byte budget.
-var ErrResponseBodyLimit = errors.New("response body limit exceeded")
+var ErrResponseBodyLimit = k0rdent.ErrResponseBodyLimit
 
 // RetryPolicy bounds how often a safe read is retried, how long one attempt may
 // take including its body, and how long a Retry-After header may hold a retry off.
 type RetryPolicy struct {
 	// Retries caps additional read attempts. Zero leaves one attempt.
 	Retries int
-	// AttemptTimeout bounds a single attempt, including reading its body.
+	// AttemptTimeout bounds a read attempt, including reading its body.
 	AttemptTimeout time.Duration
 	MaxRetryAfter  time.Duration
 }
@@ -64,8 +64,8 @@ func (r Response) HTTPResult() (*http.Response, []byte) {
 	return r.HTTP, r.Body
 }
 
-// Connect builds the wire client and narrows the policy's attempt timeout to the
-// client's own timeout. An invalid policy, endpoint or client option is an error.
+// Connect builds the wire client and applies its timeout override to reads.
+// An invalid policy, endpoint or client option is an error.
 func Connect(endpoint string, policy RetryPolicy, options ...k0rdent.Option) (*k0rdent.Client, RetryPolicy, error) {
 	if err := policy.Validate(); err != nil {
 		return nil, RetryPolicy{}, err
@@ -78,8 +78,8 @@ func Connect(endpoint string, policy RetryPolicy, options ...k0rdent.Option) (*k
 	if !ok {
 		return nil, RetryPolicy{}, errors.New("generated client did not provide its HTTP pipeline")
 	}
-	if timeout > 0 {
-		policy.AttemptTimeout = min(policy.AttemptTimeout, timeout)
+	if timeout != nil {
+		policy.AttemptTimeout = min(policy.AttemptTimeout, *timeout)
 	}
 	return wire, policy, nil
 }
@@ -132,14 +132,21 @@ func Exchange(ctx context.Context, policy RetryPolicy, method, operation string,
 
 func exchange(ctx context.Context, policy RetryPolicy, method, operation string, maxBodyBytes int64,
 	send func(context.Context) (*http.Response, error)) (Response, error) {
+	ctx = k0rdent.WithRequestOperation(ctx, operation)
 	remaining := max(0, policy.Retries)
+	// Writes, including creates, use the caller's operation deadline.
+	var timeout time.Duration
+	if isRead(method) {
+		timeout = policy.AttemptTimeout
+	}
 	backoff := 200 * time.Millisecond
 	var lastAPIError *k0rdent.APIError
+	var lastFailure error
 	for {
 		if err := ctx.Err(); err != nil {
-			return Response{}, operationError(operation, withLastAPIError(err, lastAPIError))
+			return Response{}, operationError(operation, withLastAPIError(withFailureIDs(err, lastFailure), lastAPIError))
 		}
-		response, retryable, err := attempt(ctx, policy.AttemptTimeout, operation, maxBodyBytes, send)
+		response, retryable, err := attempt(ctx, timeout, operation, maxBodyBytes, send)
 		if err == nil {
 			return response, nil
 		}
@@ -155,16 +162,23 @@ func exchange(ctx context.Context, policy RetryPolicy, method, operation string,
 		if actualMethod == "" {
 			actualMethod = method
 		}
-		if remaining == 0 || operation == "getClusterKubeconfig" || !retryable ||
-			(actualMethod != http.MethodGet && actualMethod != http.MethodHead) {
+		if remaining == 0 || operation == "getClusterKubeconfig" || !retryable || !isRead(actualMethod) {
 			return completeAnswer(response), operationError(operation, err)
 		}
 		if delayErr := waitForRetry(ctx, response.HTTP, backoff, policy.MaxRetryAfter, err); delayErr != nil {
 			return completeAnswer(response), operationError(operation, delayErr)
 		}
+		lastFailure = err
 		remaining--
 		backoff = min(backoff*2, 2*time.Second)
 	}
+}
+
+// isRead reports whether method only reads.
+// Only reads get the per-attempt timeout and can be retried. Writes run once,
+// to the caller's deadline.
+func isRead(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
 }
 
 func completeAnswer(response Response) Response {
@@ -213,6 +227,12 @@ func completeResponseError(response Response, err error) *k0rdent.APIError {
 func withLastAPIError(cause error, last *k0rdent.APIError) error {
 	if last == nil {
 		return cause
+	}
+	attempt, _ := k0rdent.RequestFailureIDs(cause)
+	if attempt.ID != "" && attempt.ID == last.Attempt.ID && attempt.Number > last.Attempt.Number {
+		answer := *last
+		answer.LastIncompleteAttempt = attempt.Number
+		return errors.Join(&answer, cause)
 	}
 	return errors.Join(last, cause)
 }
@@ -265,19 +285,7 @@ func attempt(ctx context.Context, timeout time.Duration, operation string, maxBo
 	if resp == nil {
 		return Response{method: requestMethod()}, false, errors.New("HTTP client returned no response")
 	}
-	var body []byte
-	var readErr error
-	if resp.Body != nil {
-		reader := io.Reader(resp.Body)
-		if maxBodyBytes > 0 {
-			reader = io.LimitReader(resp.Body, maxBodyBytes+1)
-		}
-		body, readErr = io.ReadAll(reader)
-		if readErr == nil && maxBodyBytes > 0 && int64(len(body)) > maxBodyBytes {
-			readErr = fmt.Errorf("response body exceeds %d byte limit: %w", maxBodyBytes, ErrResponseBodyLimit)
-		}
-		_ = resp.Body.Close() // Read errors determine whether the response was complete.
-	}
+	body, readErr := readAttemptBody(resp, maxBodyBytes)
 	response := Response{HTTP: resp, incomplete: readErr != nil, method: requestMethod()}
 	// A valid JSON prefix alone cannot establish that the service sent a
 	// complete error envelope.
@@ -285,28 +293,66 @@ func attempt(ctx context.Context, timeout time.Duration, operation string, maxBo
 		response.Body = body
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		retryable := slices.Contains([]int{429, 502, 503, 504}, resp.StatusCode)
-		err = apiError(response, operation)
-		if cause := ctx.Err(); cause != nil {
-			return response, false, errors.Join(cause, err, readErr)
-		}
-		if readErr != nil {
-			_, cause := attemptFailure(ctx, attemptCtx, readErr, retryable)
-			err = errors.Join(err, cause)
-		}
-		return response, retryable, err
+		return errorAnswer(ctx, attemptCtx, response, readErr, operation)
 	}
-	if readErr == nil {
-		// A completed response can arrive after the request context ends,
-		// especially through an injected transport.
-		readErr = attemptCtx.Err()
-	}
+	// A fully read success is authoritative even if the context has ended.
 	if readErr != nil {
 		retryable, failure := attemptFailure(ctx, attemptCtx, readErr, true)
 		metadata := apiError(response, operation)
 		return response, retryable, errors.Join(metadata, failure)
 	}
 	return response, false, nil
+}
+
+// readAttemptBody reads resp's body, up to maxBodyBytes when that is set,
+// and closes it. A read error, including a body over the limit, means the
+// response was incomplete.
+func readAttemptBody(resp *http.Response, maxBodyBytes int64) ([]byte, error) {
+	if resp.Body == nil {
+		return nil, nil
+	}
+	reader := io.Reader(resp.Body)
+	if maxBodyBytes > 0 {
+		reader = io.LimitReader(resp.Body, maxBodyBytes+1)
+	}
+	body, readErr := io.ReadAll(reader)
+	if readErr == nil && maxBodyBytes > 0 && int64(len(body)) > maxBodyBytes {
+		readErr = fmt.Errorf("response body exceeds %d byte limit: %w", maxBodyBytes, ErrResponseBodyLimit)
+	}
+	_ = resp.Body.Close() // Read errors determine whether the response was complete.
+	return body, readErr
+}
+
+// errorAnswer decides an attempt the service answered with a status outside
+// 2xx: whether a retry may replace the answer, and the error it returns. Once
+// ctx has ended, only a final readback's complete, non-retryable answer is
+// returned as the service's answer alone.
+func errorAnswer(ctx, attemptCtx context.Context, response Response, readErr error, operation string) (Response, bool, error) {
+	status := response.HTTP.StatusCode
+	retryable := !errors.Is(readErr, ErrResponseBodyLimit) &&
+		(status == http.StatusTooManyRequests || isTransientStatus(status))
+	var err error = apiError(response, operation)
+	finalRefusal := readErr == nil && !retryable && recordFinalRefusal(ctx)
+	if cause := ctx.Err(); cause != nil {
+		if finalRefusal {
+			return response, false, err // A final readback's complete answer.
+		}
+		return response, false, errors.Join(cause, err, readErr)
+	}
+	if readErr != nil {
+		_, cause := attemptFailure(ctx, attemptCtx, readErr, retryable)
+		err = errors.Join(err, cause)
+	}
+	return response, retryable, err
+}
+
+func isTransientStatus(status int) bool {
+	switch status {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
 }
 
 func isTransportFailure(err error) bool {
@@ -317,12 +363,12 @@ func isTransportFailure(err error) bool {
 
 func attemptFailure(ctx, attemptCtx context.Context, cause error, retryable bool) (bool, error) {
 	switch {
-	case errors.Is(cause, k0rdent.ErrTokenMint):
+	case errors.Is(cause, k0rdent.ErrTokenMint), errors.Is(cause, ErrResponseBodyLimit):
 		return false, cause
 	case ctx.Err() != nil:
 		canceled := ctx.Err()
 		if completeResponseError(Response{}, cause) == nil {
-			return false, canceled
+			return false, withFailureIDs(canceled, cause)
 		}
 		// A caller's transport can return the platform's earlier error after an interrupted retry wait.
 		if errors.Is(cause, canceled) {
@@ -330,10 +376,15 @@ func attemptFailure(ctx, attemptCtx context.Context, cause error, retryable bool
 		}
 		return false, errors.Join(cause, canceled)
 	case errors.Is(context.Cause(attemptCtx), k0rdent.ErrAttemptTimeout):
-		return true, k0rdent.ErrAttemptTimeout
+		return true, withFailureIDs(k0rdent.ErrAttemptTimeout, cause)
 	default:
 		return retryable, cause
 	}
+}
+
+func withFailureIDs(err, cause error) error {
+	attempt, id := k0rdent.RequestFailureIDs(cause)
+	return k0rdent.WithRequestFailure(err, attempt, id)
 }
 
 // ParseRetryAfter reads a Retry-After header given as seconds or as an HTTP date
@@ -358,21 +409,45 @@ func ParseRetryAfter(header string, now time.Time) (time.Duration, bool) {
 }
 
 // Decode requires one of the given statuses and a JSON content type, then
-// unmarshals the body. A wrong status, a non-JSON body or a null document is
-// reported as an *APIError.
+// unmarshals the body. An unreadable 2xx returns an *APIError with a sanitized
+// *k0rdent.ResponseDecodeError.
 func Decode[T any](response Response, operation string, statuses ...int) (T, error) {
 	var zero T
 	if err := ExpectStatus(response, operation, statuses...); err != nil {
 		return zero, err
 	}
 	if !k0rdent.IsJSONMediaType(response.HTTP.Header.Get("Content-Type")) {
-		return zero, apiError(response, operation)
+		return zero, decodeError(response, operation, k0rdent.ResponseDecodeError{Kind: k0rdent.DecodeContentType})
 	}
 	value := new(T)
-	if err := json.Unmarshal(response.Body, &value); err != nil || value == nil {
-		return zero, apiError(response, operation)
+	if err := json.Unmarshal(response.Body, &value); err != nil {
+		return zero, decodeError(response, operation, classifyJSONError(err))
+	}
+	if value == nil {
+		return zero, decodeError(response, operation, k0rdent.ResponseDecodeError{Kind: k0rdent.DecodeJSONNull})
 	}
 	return *value, nil
+}
+
+func decodeError(response Response, operation string, cause k0rdent.ResponseDecodeError) *k0rdent.APIError {
+	if response.HTTP.StatusCode/100 != 2 {
+		return apiError(response, operation)
+	}
+	return k0rdent.NewAPIErrorForDecode(response.HTTP, operation, cause)
+}
+
+func classifyJSONError(err error) k0rdent.ResponseDecodeError {
+	if syntax, ok := errors.AsType[*json.SyntaxError](err); ok && syntax != nil {
+		return k0rdent.ResponseDecodeError{Kind: k0rdent.DecodeJSONSyntax, Offset: syntax.Offset}
+	}
+	if mismatch, ok := errors.AsType[*json.UnmarshalTypeError](err); ok && mismatch != nil {
+		cause := k0rdent.ResponseDecodeError{Kind: k0rdent.DecodeJSONType, Offset: mismatch.Offset}
+		if mismatch.Type != nil {
+			cause.ExpectedKind = mismatch.Type.Kind()
+		}
+		return cause
+	}
+	return k0rdent.ResponseDecodeError{Kind: k0rdent.DecodeJSONValue}
 }
 
 // ExpectStatus reports an *APIError unless the response carries one of the given

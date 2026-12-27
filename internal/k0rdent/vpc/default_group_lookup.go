@@ -48,6 +48,7 @@ func (r DefaultGroupReader) Find(ctx context.Context, region, project string, ui
 	}
 	type page = behavior.OffsetPage[catalogGroup]
 	var pages int
+	var rows, total int64
 	seen := map[string]bool{}
 	sharedBudget := behavior.PageBudgetForLocalLimit(maxPages)
 	items := behavior.OffsetItemsWithBudget(ctx, 0, math.MaxInt32, sharedBudget, func(ctx context.Context, offset int64) (page, error) {
@@ -66,9 +67,18 @@ func (r DefaultGroupReader) Find(ctx context.Context, region, project string, ui
 		if err := checkCatalogDuplicates(reply.Items, seen); err != nil {
 			return page{}, err
 		}
+		rows = offset + int64(len(reply.Items))
+		if reply.Total != nil {
+			total = *reply.Total
+		}
 		return reply, nil
 	})
-	return HasDefaultGroup(uid, items, func(group catalogGroup) GroupOwner { return group.GroupOwner })
+	found, walkErr := HasDefaultGroup(uid, items, func(group catalogGroup) GroupOwner { return group.GroupOwner })
+	// An early end leaves the default group's absence unconfirmed.
+	if walkErr == nil && !found && rows < total {
+		return false, k0rdent.NewRequestError(securityGroupCatalogOperation, errors.New("empty page before the reported total"))
+	}
+	return found, walkErr
 }
 
 func catalogPageLimit(pageSize *int) (*int32, error) {
@@ -105,7 +115,7 @@ func (r DefaultGroupReader) readPage(ctx context.Context, region, project string
 		return page{}, err
 	}
 	if checkErr := value.check(region, project, params.Limit); checkErr != nil {
-		return page{}, vpcResponseError(answer, securityGroupCatalogOperation, checkErr.Error())
+		return page{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, securityGroupCatalogOperation, checkErr.Error())
 	}
 	result := page{Items: value.SecurityGroups, Total: value.TotalCount}
 	if value.Offset != nil {

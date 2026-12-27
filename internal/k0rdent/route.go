@@ -34,7 +34,7 @@ func (r OperationRoute) Params(ref string) (map[string]string, bool) {
 			continue
 		}
 		v, err := url.PathUnescape(got[i])
-		if err != nil || v == "" {
+		if err != nil || v == "" || hasControlCharacter(v) {
 			return nil, false
 		}
 		out[strings.TrimSuffix(name, "}")] = v

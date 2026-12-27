@@ -135,6 +135,12 @@ var specBindings = func() map[string]specBinding {
 	}
 	each([]string{"createCluster", "scaleCluster"}, "body.nodePools[].id", onResource(cluster, "node_pool", asKey))
 	each([]string{"createCluster", "scaleCluster"}, "body.nodePools[].nodeCount", onResource(cluster, "node_pool.node_count", asValue))
+	for _, loc := range []string{"body.nodePools[].labels", "body.nodePools[].labels{}", "body.nodePools[].taints",
+		"body.nodePools[].taints[].key", "body.nodePools[].taints[].value", "body.nodePools[].taints[].effect"} {
+		each([]string{"createCluster", "updateCluster"}, loc, notConfigurable("the provider does not send pool labels or taints"))
+	}
+	b["updateCluster body.nodePools"] = notConfigurable("the provider sends node counts through scaleCluster and omits nodePools from cluster PATCHes")
+	b["updateCluster body.nodePools[].id"] = b["updateCluster body.nodePools"]
 	b["scaleCluster body.nodePools"] = notConfigurable("the provider scales only when a pool it manages changes, so the list it sends always has one")
 	each([]string{"createCluster", "updateCluster"}, "body.storage.ceilingGiB", onResource(cluster, nameStorageCeilingGiB, asValue))
 	each([]string{"createCluster", "updateCluster"}, "body.securityGroups", onResource(cluster, "security_groups", asSize))

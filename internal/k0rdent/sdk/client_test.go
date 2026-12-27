@@ -796,7 +796,7 @@ func TestAllClusterTypesUsesOffsetsWithLegacyPageSize(t *testing.T) {
 		}
 		ids = append(ids, *clusterType.Id)
 	}
-	wantQueries := []string{"includeDeprecated=true&pageSize=1", "includeDeprecated=true&limit=1&offset=0", "includeDeprecated=true&limit=1&offset=1"}
+	wantQueries := []string{"includeDeprecated=true&includeUnavailable=true&pageSize=1", "includeDeprecated=true&includeUnavailable=true&limit=1&offset=0", "includeDeprecated=true&includeUnavailable=true&limit=1&offset=1"}
 	if !slices.Equal(ids, []string{"first", "second"}) || !slices.Equal(queries, wantQueries) {
 		t.Fatalf("visited %v, requests %v", ids, queries)
 	}
@@ -1050,7 +1050,7 @@ func TestAllNetworksForwardsEachPagerQuery(t *testing.T) {
 				PageToken: new("start"), PageSize: new(1), Owner: new(k0rdent.ListNetworksParamsOwner("tenant")),
 			},
 			query: []string{"owner=tenant&pageSize=1&pageToken=start", "owner=tenant&pageSize=1&pageToken=end"},
-			pages: []string{`{"nextPageToken":"end","networks":[{"id":"a","type":"nvlink"}]}`, `{"networks":[{"id":"b","type":"nvlink"}]}`},
+			pages: []string{`{"nextPageToken":"end","offset":0,"limit":1,"totalCount":20,"networks":[{"id":"a","type":"nvlink"}]}`, `{"totalCount":20,"networks":[{"id":"b","type":"nvlink"}]}`},
 			ids:   []string{"a", "b"},
 		},
 	} {
@@ -1136,12 +1136,6 @@ func TestAllNetworksStopsOnMalformedPages(t *testing.T) {
 			wantAPIError: true,
 		},
 		{
-			name:      "empty page omits the previous total",
-			firstPage: `{"offset":0,"limit":1,"totalCount":2,"networks":[{"id":"first","type":"nvlink"}]}`,
-			lastPage:  `{"offset":1,"limit":1,"networks":[]}`,
-			wantError: "empty page before the reported total",
-		},
-		{
 			name:      "offset total shrinks",
 			firstPage: `{"offset":0,"limit":1,"totalCount":2,"networks":[{"id":"first","type":"nvlink"}]}`,
 			lastPage:  `{"offset":1,"limit":1,"totalCount":1,"networks":[]}`,
@@ -1152,13 +1146,6 @@ func TestAllNetworksStopsOnMalformedPages(t *testing.T) {
 			firstPage: `{"offset":0,"limit":1,"totalCount":2,"networks":[{"id":"first","type":"nvlink"}]}`,
 			lastPage:  `{"offset":1,"limit":2,"totalCount":2,"networks":[{"id":"second","type":"nvlink"},{"id":"extra","type":"nvlink"}]}`,
 			wantError: "page extends beyond the reported total",
-		},
-		{
-			name:      "cursor gets offset total",
-			params:    k0rdent.ListNetworksParams{PageSize: new(1)},
-			firstPage: `{"nextPageToken":"next","networks":[{"id":"first","type":"nvlink"}]}`,
-			lastPage:  `{"totalCount":2,"networks":[{"id":"unexpected","type":"nvlink"}]}`,
-			wantError: "offset metadata for a cursor request",
 		},
 		{
 			name:         "offset gets a null collection",
@@ -1243,6 +1230,38 @@ func listNetworkPages(t *testing.T, params k0rdent.ListNetworksParams, pages []s
 		ids = append(ids, network.ID)
 	}
 	return requests, ids
+}
+
+func TestAllNetworksStopsOnAnEmptyPageBeforeTotal(t *testing.T) {
+	var offsets []string
+	transport := transportFunc(func(req *http.Request) (*http.Response, error) {
+		offset := req.URL.Query().Get("offset")
+		offsets = append(offsets, offset)
+		switch offset {
+		case "0":
+			return sdkJSONReply(http.StatusOK, `{"offset":0,"limit":2,"totalCount":3,"networks":[{"id":"first","type":"nvlink"},{"id":"second","type":"nvlink"}]}`), nil
+		case "2":
+			return sdkJSONReply(http.StatusOK, `{"offset":2,"limit":2,"networks":[]}`), nil
+		default:
+			t.Fatalf("unexpected fetch at offset %q", offset)
+			return nil, nil
+		}
+	})
+	client, err := sdk.New("https://example.test", k0rdent.WithTransport(transport))
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := k0rdent.ListNetworksParams{Limit: new(int32(2))}
+	var ids []string
+	for network, err := range client.AllNetworks(t.Context(), "us-texas-1", "demo", &params) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, network.ID)
+	}
+	if !slices.Equal(ids, []string{"first", "second"}) || !slices.Equal(offsets, []string{"0", "2"}) {
+		t.Fatalf("requested %v, yielded %v", offsets, ids)
+	}
 }
 
 const addressPoolListPath = "/v1/regions/us-texas-1/networking/address-pools"

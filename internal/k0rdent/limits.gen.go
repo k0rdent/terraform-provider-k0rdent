@@ -93,6 +93,11 @@ const (
 	ClusterNodePoolCreateRequestNodeCountMinimum = 0
 )
 
+// ClusterNodePoolCreateRequest.taints
+const (
+	ClusterNodePoolCreateRequestTaintsMaxItems = 32
+)
+
 // ClusterNodePool.id
 const (
 	ClusterNodePoolIdPattern   = `^[a-z]([-a-z0-9]*[a-z0-9])?$`
@@ -150,9 +155,43 @@ const (
 	ClusterNodePoolProgressServersTotalMinimum = 0
 )
 
+// ClusterNodePoolScaleRequest.id
+const (
+	ClusterNodePoolScaleRequestIdPattern   = `^[a-z]([-a-z0-9]*[a-z0-9])?$`
+	ClusterNodePoolScaleRequestIdMinLength = 1
+	ClusterNodePoolScaleRequestIdMaxLength = 63
+)
+
+// ClusterNodePoolScaleRequest.nodeCount
+const (
+	ClusterNodePoolScaleRequestNodeCountMinimum = 0
+)
+
+// ClusterNodePool.taints
+const (
+	ClusterNodePoolTaintsMaxItems = 32
+)
+
 // ClusterNodePool.targetNodeCount
 const (
 	ClusterNodePoolTargetNodeCountMinimum = 0
+)
+
+// ClusterNodePool.targetTaints
+const (
+	ClusterNodePoolTargetTaintsMaxItems = 32
+)
+
+// ClusterNodePoolUpdate.id
+const (
+	ClusterNodePoolUpdateIdPattern   = `^[a-z]([-a-z0-9]*[a-z0-9])?$`
+	ClusterNodePoolUpdateIdMinLength = 1
+	ClusterNodePoolUpdateIdMaxLength = 63
+)
+
+// ClusterNodePoolUpdate.taints
+const (
+	ClusterNodePoolUpdateTaintsMaxItems = 32
 )
 
 // ClusterScaleRequest.nodePools
@@ -223,11 +262,21 @@ const (
 	ClusterTypeNodePoolNodeCountMinMinimum = 0
 )
 
+// ClusterTypeNodePool.taints
+const (
+	ClusterTypeNodePoolTaintsMaxItems = 32
+)
+
 // ClusterTypeSummary.id
 const (
 	ClusterTypeSummaryIdPattern   = `^[a-z]([-a-z0-9]*[a-z0-9])?$`
 	ClusterTypeSummaryIdMinLength = 1
 	ClusterTypeSummaryIdMaxLength = 63
+)
+
+// ClusterUpdateRequest.nodePools
+const (
+	ClusterUpdateRequestNodePoolsMinItems = 1
 )
 
 // ClusterUpdateRequest.securityGroups
@@ -547,7 +596,7 @@ const (
 
 // listServiceAccountCredentials path orgId
 const (
-	ListServiceAccountCredentialsPathOrgIdPattern   = `^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`
+	ListServiceAccountCredentialsPathOrgIdPattern   = `^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$` // #nosec G101 -- This OpenAPI pattern constrains organization ID characters.
 	ListServiceAccountCredentialsPathOrgIdMinLength = 1
 	ListServiceAccountCredentialsPathOrgIdMaxLength = 63
 )
@@ -817,6 +866,12 @@ const (
 	NetworkSchemaVpcsMinItems = 1
 )
 
+// NodeLabels{}
+const (
+	NodeLabelsValuePattern   = `^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$`
+	NodeLabelsValueMaxLength = 63
+)
+
 // NodeMacAddressFromAnnotation.annotation
 const (
 	NodeMacAddressFromAnnotationAnnotationMinLength = 1
@@ -847,6 +902,18 @@ const (
 // NodePool.readyCount
 const (
 	NodePoolReadyCountMinimum = 0
+)
+
+// NodeTaint.key
+const (
+	NodeTaintKeyPattern   = `^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$`
+	NodeTaintKeyMaxLength = 317
+)
+
+// NodeTaint.value
+const (
+	NodeTaintValuePattern   = `^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$`
+	NodeTaintValueMaxLength = 63
 )
 
 // NotificationEvent.project
@@ -1090,7 +1157,7 @@ const (
 
 // ServiceAccountCredential.id
 const (
-	ServiceAccountCredentialIdPattern = `^cred[-_][0-9a-f]{32}$`
+	ServiceAccountCredentialIdPattern = `^cred[-_][0-9a-f]{32}$` // #nosec G101 -- This OpenAPI pattern constrains the credential ID format.
 )
 
 // ServiceAccount.description
@@ -1187,7 +1254,7 @@ const (
 
 // SshUser.sshPublicKeyCredentials[]
 const (
-	SshUserSshPublicKeyCredentialsItemPattern = `^/v1/regions/[^/]+/projects/[^/]+/credentials/mcred-[0-9A-TV-Za-tv-z]{26}$`
+	SshUserSshPublicKeyCredentialsItemPattern = `^/v1/regions/[^/]+/projects/[^/]+/credentials/mcred-[0-9A-TV-Za-tv-z]{26}$` // #nosec G101 -- This OpenAPI pattern constrains the SSH credential reference path.
 )
 
 // SshUser.sshPublicKeys

@@ -10,7 +10,7 @@ import (
 // counts to int64 and moving pools, progress, instances, and the operation into
 // provider types. A nil pools slice stays nil.
 func FromWire(c k0rdent.Cluster) Observation {
-	out := Observation{clusterFields: clusterFields(c), NodeCount: widen(c.NodeCount), Operation: lifecycle.FromWire(c.Operation)}
+	out := Observation{clusterFields: clusterFields(c), NodeCount: k0rdent.WidenInt(c.NodeCount), Operation: lifecycle.FromWire(c.Operation)}
 	out.clusterFields.NodeCount = nil
 	out.clusterFields.NodePools = nil
 	out.clusterFields.Operation = nil
@@ -18,7 +18,7 @@ func FromWire(c k0rdent.Cluster) Observation {
 		out.NodePools = make([]Pool, len(c.NodePools))
 		for i, pool := range c.NodePools {
 			view := Pool{clusterNodePoolFields: clusterNodePoolFields(pool), NodeCount: int64(pool.NodeCount),
-				TargetNodeCount: widen(pool.TargetNodeCount)}
+				TargetNodeCount: k0rdent.WidenInt(pool.TargetNodeCount)}
 			view.clusterNodePoolFields.Progress = nil
 			view.Progress = progressFromWire(pool.Progress)
 			if raw := pool.Instances; raw != nil {
@@ -51,18 +51,11 @@ func progressFromWire(progress *k0rdent.ClusterNodePoolProgress) *NodePoolProgre
 	if progress == nil {
 		return nil
 	}
-	view := &NodePoolProgress{NodesReady: widen(progress.NodesReady)}
+	view := &NodePoolProgress{NodesReady: k0rdent.WidenInt(progress.NodesReady)}
 	if counts := progress.Servers; counts != nil {
 		view.Servers = &PoolServerCounts{Acquiring: int64(counts.Acquiring), Deprovisioning: int64(counts.Deprovisioning),
 			Failed: int64(counts.Failed), Provisioned: int64(counts.Provisioned), Provisioning: int64(counts.Provisioning),
 			Releasing: int64(counts.Releasing), Total: int64(counts.Total)}
 	}
 	return view
-}
-
-func widen(n *int) *int64 {
-	if n == nil {
-		return nil
-	}
-	return new(int64(*n))
 }
