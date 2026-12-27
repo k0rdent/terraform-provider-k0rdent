@@ -27,6 +27,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsimple"
 	tfjson "github.com/hashicorp/terraform-json"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"golang.org/x/mod/semver"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
@@ -464,14 +465,46 @@ func previousRelease(t *testing.T) (v string, chosen bool) {
 		t.Logf("upgrading from %s, as PREVIOUS says. Accepted findings from other releases aren't read", v)
 		return v, true
 	}
-	changelog, err := os.ReadFile("../../CHANGELOG.md")
+	return previousReleaseIn(t, "../..", func(host, version string) bool { return served(t, host, version) })
+}
+
+func previousReleaseIn(t *testing.T, root string, serves func(host, version string) bool) (string, bool) {
+	t.Helper()
+	changelog, err := os.ReadFile(filepath.Join(root, "CHANGELOG.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	releases := provider.Releases(changelog)
+	headTags := strings.Fields(upgradeGit(t, root, "tag", "--points-at", "HEAD", "-l", "v*"))
+	branch := strings.TrimSpace(upgradeGit(t, root, "branch", "--show-current"))
+	line := ""
+	if match := regexp.MustCompile(`^release-v([0-9]+\.[0-9]+)\.x$`).FindStringSubmatch(branch); match != nil {
+		line = match[1]
+	}
+	var candidates []string
+	for _, v := range releases {
+		switch {
+		case slices.Contains(headTags, "v"+v):
+			t.Logf("%s is tagged at this checkout, so it isn't a predecessor", v)
+		case line != "" && !releaseAtOrBefore(v, line):
+			t.Logf("%s is newer than release line %s", v, line)
+		default:
+			candidates = append(candidates, v)
+		}
+	}
 	var why []string
-	for _, v := range releases[:min(2, len(releases))] {
-		missing := unserved(t, v)
+	limit := min(2, len(candidates))
+	if limit == 0 {
+		candidates = firstReleaseCandidates(t, root, releases, headTags)
+		limit = len(candidates)
+	}
+	for _, v := range candidates[:limit] {
+		var missing []string
+		for _, host := range []string{"registry.terraform.io", openTofuRegistry} {
+			if !serves(host, v) {
+				missing = append(missing, host)
+			}
+		}
 		if len(missing) == 0 {
 			for _, w := range why {
 				t.Log(w)
@@ -484,6 +517,31 @@ func previousRelease(t *testing.T) (v string, chosen bool) {
 	return "", false
 }
 
+func firstReleaseCandidates(t *testing.T, root string, releases, headTags []string) []string {
+	t.Helper()
+	if len(releases) != 1 {
+		return nil
+	}
+	finalTag := "v" + releases[0]
+	if !slices.Contains(headTags, finalTag) {
+		return nil
+	}
+	tags := strings.Fields(upgradeGit(t, root, "tag", "--merged", "HEAD", "--list", finalTag+"-rc.*"))
+	semver.Sort(tags)
+	slices.Reverse(tags)
+	var versions []string
+	for _, tag := range tags {
+		if !semver.IsValid(tag) || slices.Contains(headTags, tag) {
+			continue
+		}
+		path := filepath.Join(root, "internal", "acceptance", "testdata", "upgrade-locks", tag+".lock.hcl")
+		if entry, err := os.Stat(path); err == nil && entry.Mode().IsRegular() {
+			versions = append(versions, strings.TrimPrefix(tag, "v"))
+		}
+	}
+	return versions
+}
+
 var releaseVersion = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
 
 // parsePrevious reads PREVIOUS: a release or a candidate, with or without a v.
@@ -492,6 +550,18 @@ func parsePrevious(s string) (string, error) {
 		return v, nil
 	}
 	return "", fmt.Errorf("PREVIOUS is %q, not a release such as 0.1.0 or 0.1.0-rc.2", s)
+}
+
+func releaseAtOrBefore(v, line string) bool {
+	var major, minor, patch int
+	if _, err := fmt.Sscanf(strings.SplitN(v, "-", 2)[0], "%d.%d.%d", &major, &minor, &patch); err != nil {
+		return false
+	}
+	var lineMajor, lineMinor int
+	if _, err := fmt.Sscanf(line, "%d.%d", &lineMajor, &lineMinor); err != nil {
+		return false
+	}
+	return major < lineMajor || major == lineMajor && minor <= lineMinor
 }
 
 func notServedBy(hosts []string) string {
@@ -510,6 +580,75 @@ func unserved(t *testing.T, v string) []string {
 		}
 	}
 	return missing
+}
+
+func upgradeGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(environWithout("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return string(out)
+}
+
+func TestPreviousReleaseSkipsCheckoutAndHonoursReleaseBranch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, branch, headTag, want string
+		releases                    []string
+	}{
+		{"published HEAD", "", "v0.2.0", "0.1.0", []string{"0.2.0", "0.1.0"}},
+		{"maintenance branch", "release-v0.1.x", "", "0.1.0", []string{"0.3.0", "0.2.0", "0.1.0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			upgradeGit(t, root, "init", "-q")
+			var changelog strings.Builder
+			for _, release := range tc.releases {
+				fmt.Fprintf(&changelog, "## [%s] - 2026-11-06\n", release)
+			}
+			writeFile(t, filepath.Join(root, "CHANGELOG.md"), changelog.String())
+			upgradeGit(t, root, "add", "CHANGELOG.md")
+			upgradeGit(t, root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "fixture")
+			if tc.headTag != "" {
+				upgradeGit(t, root, "tag", tc.headTag)
+			}
+			if tc.branch != "" {
+				upgradeGit(t, root, "checkout", "-q", "-b", tc.branch)
+			}
+			got, chosen := previousReleaseIn(t, root, func(_, _ string) bool { return true })
+			if chosen || got != tc.want {
+				t.Fatalf("previousReleaseIn() = %q, chosen %t, want %q, chosen false", got, chosen, tc.want)
+			}
+		})
+	}
+}
+
+func TestFirstReleaseUsesCandidate(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	upgradeGit(t, root, "init", "-q")
+	writeFile(t, filepath.Join(root, "CHANGELOG.md"), "## [0.1.0] - 2026-11-06\n")
+	locks := filepath.Join(root, "internal", "acceptance", "testdata", "upgrade-locks")
+	if err := os.MkdirAll(locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(locks, "v0.1.0-rc.2.lock.hcl"), "fixture lock")
+	upgradeGit(t, root, "add", ".")
+	upgradeGit(t, root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "fixture")
+	for _, tag := range []string{"v0.1.0-rc.2", "v0.1.0-rc.3"} {
+		upgradeGit(t, root, "tag", tag)
+	}
+	upgradeGit(t, root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "first final release")
+	upgradeGit(t, root, "tag", "v0.1.0")
+	upgradeGit(t, root, "checkout", "--detach", "v0.1.0")
+	got, chosen := previousReleaseIn(t, root, func(_, _ string) bool { return true })
+	if got != "0.1.0-rc.2" || chosen {
+		t.Fatalf("predecessor = %q, explicitly chosen=%t, want the locked release candidate", got, chosen)
+	}
 }
 
 func TestPreviousTakesAReleaseOrACandidate(t *testing.T) {

@@ -4,8 +4,10 @@ Run `make doctor` from the repository root before starting the test suite.
 It reports two groups. The local fake tools must be available to run
 `make check`, `make demo` and `make plan-fake`. A kind cluster and its tools
 are needed for the [local real API checks](../TESTING.md#make-real-api-check).
-A missing kind prerequisite produces a warning. The command exits 1 if a
-local fake prerequisite is missing and 2 if it cannot write the report.
+A missing kind prerequisite produces a warning. `make doctor` fails when a
+local fake prerequisite is missing or the report can't be written. The
+compiled doctor utility uses status 1 for a missing prerequisite and 2 for a
+report write failure. Make reports its own failure status.
 
 The Go version in `go.mod` sets the floor, including its patch number.
 Install the linter through `make lint-install`. The configuration needs

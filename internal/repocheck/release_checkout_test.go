@@ -321,12 +321,14 @@ func TestReleaseDispatchDocumentsEveryRequiredInput(t *testing.T) {
 	}
 	sort.Strings(required)
 
-	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "RELEASE.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := validateReleaseDispatchDocumentation(string(raw), required); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"RELEASE.md", "docs/release-signing.md"} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot(t), name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateReleaseDispatchDocumentation(string(raw), required); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 

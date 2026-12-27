@@ -76,6 +76,36 @@ func TestOffsetPagingStopsWhereTheTotalSays(t *testing.T) {
 	}
 }
 
+func TestOffsetCatalogRowBudget(t *testing.T) {
+	p := pager{size: 3, maxPages: 4, maxRows: 4}
+	for _, tc := range []struct {
+		name  string
+		total int64
+	}{
+		{name: "complete at the budget", total: 4},
+		{name: "last page exceeds the budget", total: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []string{"a", "b", "c", "d", "e"}[:tc.total]
+			got, err := readByOffsetAt(p, "projects", func(row string) string { return row },
+				func(offset, limit int32) (page[string], error) {
+					end := min(int64(offset+limit), tc.total)
+					return page[string]{items: rows[offset:end], total: &tc.total}, nil
+				})
+			if tc.total == int64(p.maxRows) {
+				if err != nil || !slices.Equal(got, rows) {
+					t.Fatalf("complete list at the budget returned %v, %v", got, err)
+				}
+				return
+			}
+			var bound errListDidNotEnd
+			if got != nil || !errors.As(err, &bound) || bound.maxRows != p.maxRows {
+				t.Fatalf("list beyond the budget returned %v, %v, want a row limit error and no rows", got, err)
+			}
+		})
+	}
+}
+
 // Without `totalCount` a full page says nothing, and only a short one ends the
 // list. Stopping at the first full page was the bug in the project list.
 func TestOffsetPagingWithoutATotalReadsUntilAShortPage(t *testing.T) {
@@ -302,9 +332,9 @@ func TestOffsetListingRereadsARowSkippedByACreate(t *testing.T) {
 	}
 }
 
-// A list that changes on every walk comes back as last read, with a warning
-// rather than an error, after the bounded number of re-reads.
-func TestOffsetListingThatNeverSettlesWarns(t *testing.T) {
+// A list that changes on every walk is known to be incomplete. Returning the
+// last walk would let a caller destroy rows that the walk never saw.
+func TestOffsetListingThatNeverSettlesReturnsNothing(t *testing.T) {
 	withOffsetLimit(t, 2)
 	l := &shiftingList{rows: []string{"a", "b", "c"}}
 	var walks int
@@ -318,17 +348,46 @@ func TestOffsetListingThatNeverSettlesWarns(t *testing.T) {
 	}
 	var diags diag.Diagnostics
 	got, ok := listByOffset(&diags, "VPCs", identity, fetch)
-	if !ok || diags.HasError() {
-		t.Fatal(diags)
+	if ok || !diags.HasError() || got != nil {
+		t.Fatalf("list returned %v, ok %v, diagnostics %v, want no rows and an error", got, ok, diags)
 	}
 	if walks != 1+offsetRereads {
 		t.Errorf("%d walks, want %d", walks, 1+offsetRereads)
 	}
-	w := diags.Warnings()
-	if len(w) != 1 || w[0].Summary() != "The list of VPCs changed while it was read" {
-		t.Errorf("warnings %v, want the one saying the list changed", w)
+}
+
+// Duplicates can leave a walk short of a count that never moved. Both public
+// offset reads refuse that partial catalog without blaming count movement or
+// promising that a retry will be complete.
+func TestUnsettledOffsetCatalogReturnsNoRowsOrMovingCountClaim(t *testing.T) {
+	withOffsetLimit(t, 2)
+	fetch := func() func(offset, limit int32) (page[string], error) {
+		calls := 0
+		return func(_, _ int32) (page[string], error) {
+			calls++
+			total := int64(2)
+			return page[string]{items: []string{"a"}, total: &total}, nil
+		}
 	}
-	if len(got) == 0 {
-		t.Error("the last read was dropped, want it returned")
-	}
+
+	t.Run("data source list", func(t *testing.T) {
+		var diags diag.Diagnostics
+		got, ok := listByOffset(&diags, "projects", identity, fetch())
+		if ok || got != nil || !diags.HasError() {
+			t.Fatalf("list returned %v, ok %v, diagnostics %v, want no rows and an error", got, ok, diags)
+		}
+		text := diagText(diags)
+		for _, unwanted := range []string{"moved between pages", "gives the whole list"} {
+			if strings.Contains(text, unwanted) {
+				t.Errorf("error makes the old count claim %q: %s", unwanted, text)
+			}
+		}
+	})
+
+	t.Run("identity read", func(t *testing.T) {
+		got, err := readByOffsetAt(cappedPager(OffsetPageLimit), "projects", identity, fetch())
+		if err == nil || got != nil {
+			t.Fatalf("read returned %v, %v, want no rows and an error", got, err)
+		}
+	})
 }

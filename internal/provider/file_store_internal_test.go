@@ -1101,6 +1101,67 @@ func TestFileStoreCreateWarnsAboutAGrantThatFailed(t *testing.T) {
 	}
 }
 
+func TestFileStoreWarnsThatAnUngrantableGrantIsStillEnforced(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+		t.Run(method, func(t *testing.T) {
+			checkFileStoreUngrantableGrantWarning(t, method)
+		})
+	}
+}
+
+func checkFileStoreUngrantableGrantWarning(t *testing.T, method string) {
+	t.Helper()
+	body := fileStoreBody("active")
+	body["consumerStatus"] = []any{map[string]any{
+		"ref": "trainers", "state": "failed", "stateReason": "GROUP_NO_LONGER_GRANTABLE",
+		"resolvedAddresses": []string{"10.0.1.7"},
+	}}
+	writes := 0
+	client := testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == method {
+			writes++
+		}
+		if req.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+		}
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			t.Error(err)
+		}
+	}))
+	r := &fileStoreResource{meta: &Meta{
+		Client: client, Region: "test", Project: "test",
+		Wait: waitConfig{Timeout: time.Second, Interval: time.Microsecond},
+	}}
+	consumers := groupConsumerValue(t, r, "trainers")
+	diagnostics := writeFileStoreWithUngrantableConsumer(t, r, method, consumers)
+	if writes != 1 || diagnostics.HasError() {
+		t.Fatalf("%s writes = %d, want one successful write: %s", method, writes, diagText(diagnostics))
+	}
+	warnings := diagText(diagnostics.Warnings())
+	if !strings.Contains(warnings, `"trainers"`) || !strings.Contains(warnings, "grant is still enforced") ||
+		strings.Contains(warnings, "cannot mount it") {
+		t.Errorf("want an enforcement warning for trainers, got:\n%s", warnings)
+	}
+}
+
+func writeFileStoreWithUngrantableConsumer(
+	t *testing.T, r *fileStoreResource, method string, consumers tftypes.Value,
+) diag.Diagnostics {
+	t.Helper()
+	if method == http.MethodPost {
+		raw, s := testValue(t, r, fileStorePlan(map[string]tftypes.Value{"consumers": consumers}))
+		resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
+		r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
+		return resp.Diagnostics
+	}
+	resp := runFileStoreUpdate(r, t,
+		map[string]tftypes.Value{"etag": str("e1"), "consumers": consumers},
+		map[string]tftypes.Value{"etag": str("e1"), "consumers": consumers, "capacity_gib": num(200)},
+	)
+	return resp.Diagnostics
+}
+
 // The detach sends an empty `consumers` list. A PATCH that left the field out
 // would leave every grant in place, and the delete would stay refused.
 func TestDetachConsumersSendsAnEmptyList(t *testing.T) {

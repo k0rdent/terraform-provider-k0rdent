@@ -90,11 +90,15 @@ BODY=$(api "$T" | sed '$d' | jq -c --arg id "$NAME" '{
 }')
 echo "$BODY" | jq .
 date -u
-api -X POST -H 'Content-Type: application/json' --data-binary "$BODY" "$P" | sed '$s/^/HTTP /'
+r=$(api -X POST -H 'Content-Type: application/json' --data-binary "$BODY" "$P")
+printf '%s\n' "$r" | sed '$s/^/HTTP /'
+code=$(printf '%s\n' "$r" | tail -1)
+[ "$code" = 201 ] || { echo "create was not accepted; stop before the wait and delete steps" >&2; exit 1; }
 ```
 
 `201` means the create was accepted. Anything else prints the platform's
-error above the code. Note the time.
+error above the code and stops the script before the wait and delete steps.
+Note the time.
 
 ## 4. Wait for it to be active
 

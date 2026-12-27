@@ -275,6 +275,77 @@ mkdir -p "$RELEASE_TOOLS_WORK/tools" && echo "$RELEASE_TOOLS_WORK/tools"
 	requireReleaseFixtureAbsent(t, dir, "tools")
 }
 
+func TestDoctorCompiledStatusesAndMakeFailure(t *testing.T) {
+	root := repoRoot(t)
+	doctor := filepath.Join(t.TempDir(), "doctor")
+	expectReleaseTool(t, []int{0}, root, "go", "build", "-o", doctor, "./internal/tools/doctor")
+	makePath, err := exec.LookPath("make")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	code, out := runReleaseTool(t, root, doctor)
+	if code != 1 || !strings.Contains(out, "prerequisite(s) missing") {
+		t.Fatalf("compiled doctor with missing prerequisites exited %d:\n%s", code, out)
+	}
+	report, err := os.OpenFile(filepath.Join(t.TempDir(), "read-only-report"), os.O_CREATE|os.O_RDONLY, 0o400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = report.Close() }()
+	cmd := exec.Command(doctor)
+	cmd.Dir = root
+	cmd.Env = os.Environ()
+	cmd.Stdout = report
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	var exited *exec.ExitError
+	if !errors.As(err, &exited) || exited.ExitCode() != 2 || !strings.Contains(stderr.String(), "write the report") {
+		t.Fatalf("compiled doctor with an unwritable report: %v, stderr %q", err, stderr.String())
+	}
+	code, out = runReleaseTool(t, root, makePath, "doctor")
+	if code != 2 || !strings.Contains(out, "MISS go") {
+		t.Fatalf("make doctor with no Go exited %d:\n%s", code, out)
+	}
+}
+
+func TestAPIWalkthroughTargetUsesAPIOnlyMode(t *testing.T) {
+	root := repoRoot(t)
+	code, out := runReleaseTool(t, root, "make", "-n", "walkthrough-api-test")
+	if code != 0 {
+		t.Fatalf("dry run exited %d:\n%s", code, out)
+	}
+	for _, want := range []string{"WALKTHROUGH_API_ONLY=1", "TF_ACC=1", "AGAINST_FAKE=1", "go test ./internal/acceptance/"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dry run doesn't contain %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "testacc") {
+		t.Errorf("API walkthrough still routes through general acceptance:\n%s", out)
+	}
+}
+
+func TestUpgradeTargetAlwaysRunsAcceptance(t *testing.T) {
+	root := repoRoot(t)
+	code, out := runReleaseTool(t, root, "make", "-s", "test-fake-upgrade", "UPGRADE_CLIS=")
+	if code == 0 || !strings.Contains(out, "UPGRADE_CLIS is empty") {
+		t.Fatalf("empty UPGRADE_CLIS exited %d:\n%s", code, out)
+	}
+	code, out = runReleaseTool(t, root, "make", "-n", "test-fake-upgrade", "UPGRADE_CLIS=terraform", "TESTACC_HCL=1")
+	if code != 0 {
+		t.Fatalf("dry run exited %d:\n%s", code, out)
+	}
+	for _, want := range []string{"TESTACC_HCL=0", "go test ./internal/acceptance/", "TestAccPipeline_UpgradeFromPreviousRelease"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dry run doesn't contain %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "testacc-hcl") {
+		t.Errorf("dry run still routes through testacc-hcl:\n%s", out)
+	}
+}
+
 func requireReleaseFixtureAbsent(t *testing.T, dir, name string) {
 	t.Helper()
 	if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {

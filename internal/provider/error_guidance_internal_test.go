@@ -145,6 +145,14 @@ func TestAForbiddenCallSaysWhichRoleItNeeds(t *testing.T) {
 				"`compute-admin` role covers both create and destroy",
 			}, 2)
 		})
+		t.Run(operation+"/detail-only unknown reason", func(t *testing.T) {
+			resp, body := refusal(t, http.StatusForbidden, "SOMETHING_NEW", "forbidden", true)
+			apiErr := k0rdent.NewAPIError(resp, body)
+			apiErr.Operation = operation
+			if got := guidanceFor(apiErr); got != "" {
+				t.Errorf("a specific detail-only refusal got generic role advice: %s", got)
+			}
+		})
 	}
 	for _, tt := range tests {
 		tested[tt.operation] = true

@@ -21,6 +21,8 @@ var uidKey = privateKey[string]{"uid", "the object's uid"}
 const replacedObjectDetail = "This state's %s %q has uid %s. The platform's %s under that id has uid %s, so the one " +
 	"this state was for was deleted, and another was created under the same id. "
 
+const deleteCommandAdvice = "Next: run the command that asked for this delete again: `terraform apply` if it came from removing or replacing the resource, otherwise `terraform destroy`. If that command applied a saved plan, make a new plan and apply it."
+
 func recordUID(ctx context.Context, private privateWriter, uid string) diag.Diagnostics {
 	if uid == "" {
 		return nil
@@ -56,6 +58,7 @@ func (d deleteIdentity) check(kind, observed string) error {
 type anotherObject struct {
 	kind, id, held, now string
 	binding             bool
+	afterDelete         bool
 }
 
 func (e anotherObject) Error() string {
@@ -84,6 +87,15 @@ func (e anotherObject) reportNoUID(diags *diag.Diagnostics) {
 	action, undo := "deleting it", "delete it there"
 	if e.binding {
 		action, undo = "returning it to its default security group", "set its security groups to [] there"
+	}
+	if e.afterDelete {
+		diags.AddError(fmt.Sprintf("Could not confirm the %s %q while waiting for deletion", e.kind, e.id),
+			fmt.Sprintf("The platform's %s under %q came back without a uid while waiting for deletion, so the destroy could not confirm "+
+				"it's the one this state holds, uid %s. The resource stays in state while its UID is unresolved.\n\n"+
+				deleteCommandAdvice+" If the platform keeps leaving the uid out, check in the console or the CLI whether the %s under %q is the one this "+
+				"configuration made. If it is, %s. Either way, then run `terraform state rm` on this resource, "+
+				"which removes it from state and sends nothing.", e.kind, e.id, e.held, e.kind, e.id, undo))
+		return
 	}
 	diags.AddError(fmt.Sprintf("Could not confirm the %s %q before %s", e.kind, e.id, action),
 		fmt.Sprintf("The platform's %s under %q came back without a uid, so the destroy could not confirm "+

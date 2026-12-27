@@ -11,6 +11,8 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/action"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 const testPowerInstance = "inst-fedcba0987654321fedcba0987654321"
@@ -19,8 +21,9 @@ const testPowerInstance = "inst-fedcba0987654321fedcba0987654321"
 // answers the action instead of accepting it, and hang never answers it,
 // holding the request open until the client gives up, or for 5 seconds.
 type powerAPI struct {
-	refuse func(w http.ResponseWriter)
-	hang   bool
+	refuse        func(w http.ResponseWriter)
+	hang          bool
+	withRateLimit bool
 
 	mu    sync.Mutex
 	sent  []string // the action in each power request's path
@@ -81,7 +84,16 @@ func (a *powerAPI) action(t *testing.T) *instancePowerAction {
 // actionWaiting is action with the provider's operation_timeout set to wait.
 func (a *powerAPI) actionWaiting(t *testing.T, wait time.Duration) *instancePowerAction {
 	t.Helper()
-	return &instancePowerAction{meta: testClusterMeta(t, a.serve(t).URL, wait)}
+	endpoint := a.serve(t).URL
+	meta := testClusterMeta(t, endpoint, wait)
+	if a.withRateLimit {
+		client, err := k0rdent.New(endpoint, k0rdent.WithTransport(newRateLimitTransport(testTransport(t))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta.Client = client
+	}
+	return &instancePowerAction{meta: meta}
 }
 
 func powerConfig(verb string) map[string]tftypes.Value {
@@ -154,6 +166,30 @@ func TestThePowerActionIsSentOnceAndNotWaitedOn(t *testing.T) {
 		if !strings.Contains(said, want) {
 			t.Errorf("the action never said %q:\n%s", want, said)
 		}
+	}
+}
+
+func TestPowerActionRetriesATransportDeferral(t *testing.T) {
+	t.Parallel()
+	deferral := powerRefusal(t, http.StatusTooManyRequests, "", map[string]string{"Retry-After": "0"}, nil)
+	api := &powerAPI{withRateLimit: true}
+	api.refuse = func(w http.ResponseWriter) {
+		if len(api.sent) == 1 {
+			deferral(w)
+			return
+		}
+		writeTestJSON(t, w, http.StatusAccepted, map[string]any{"id": testPowerInstance})
+	}
+	got := api.invoke(t, "powerCycle")
+	if got.diags.HasError() {
+		t.Fatalf("invoke after a 429: %v", got.diags.Errors())
+	}
+	sent, reads := api.seen()
+	if len(sent) != 2 || sent[0] != "powerCycle" || sent[1] != "powerCycle" {
+		t.Errorf("sent %q, want two requests for one invocation", sent)
+	}
+	if reads != 0 {
+		t.Errorf("read the instance %d times, want no power-state wait", reads)
 	}
 }
 

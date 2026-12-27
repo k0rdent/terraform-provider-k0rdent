@@ -16,6 +16,94 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
+var apiWalkthroughLifecycleSays = []string{"token ok", `"status": "available"`, "HTTP 201", "active", "HTTP 200", "kubectl --kubeconfig", "HTTP 204", "gone"}
+
+func TestAccWalkthrough_ModeRejectsFakeAndReal(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAccWalkthrough_PublicAPIRequests$", "-test.v")
+	cmd.Env = append(environWithout("TF_ACC", "AGAINST_FAKE", realConfirm, provider.EnvVar("ENDPOINT")),
+		"TF_ACC=1", "AGAINST_FAKE=1", realConfirm+"=example.invalid")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !bytes.Contains(out, []byte("AGAINST_FAKE and ACC_REAL_CONFIRM cannot be set together")) {
+		t.Fatalf("conflicting modes were not refused before real API setup: %v\n%s", err, out)
+	}
+}
+
+func TestAPIOnlyModeRejectsReal(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAccWalkthrough_PublicAPIRequests$", "-test.v")
+	cmd.Env = append(environWithout("TF_ACC", "AGAINST_FAKE", "WALKTHROUGH_API_ONLY", realConfirm, provider.EnvVar("ENDPOINT")),
+		"TF_ACC=1", "WALKTHROUGH_API_ONLY=1", realConfirm+"=example.invalid", provider.EnvVar("ENDPOINT")+"=https://example.invalid")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !bytes.Contains(out, []byte("WALKTHROUGH_API_ONLY and ACC_REAL_CONFIRM cannot be set together")) {
+		t.Fatalf("API-only real mode was not refused before real API setup: %v\n%s", err, out)
+	}
+}
+
+func TestAPIWalkthroughStopsAfterCreateConflict(t *testing.T) {
+	t.Parallel()
+	page, err := os.ReadFile("../../docs/walkthrough-api.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths, err := apiWalkthroughPaths(string(page), "http://api.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	requests := filepath.Join(work, "requests.log")
+	bin := filepath.Join(work, "bin")
+	if mkdirErr := os.Mkdir(bin, 0o700); mkdirErr != nil {
+		t.Fatal(mkdirErr)
+	}
+	const curl = `#!/bin/sh
+printf '%s\n' "$*" >> "$REQUEST_LOG"
+case "$*" in
+  *"/auth/token"*) printf '{"access_token":"token"}\n' ;;
+  *"-X POST"*"/clusters") printf '{"message":"already exists"}\n409\n' ;;
+  *"-X DELETE"*) : > "$REQUEST_LOG.deleted"; printf '{}\n204\n' ;;
+  *"/kubeconfig"*) printf '200' ;;
+  *"/runtime/events"*) printf '{"events":[]}\n200\n' ;;
+  *"/cluster-types/"*) printf '{"status":"available","selfLink":"cluster-type","nodePools":[{"id":"workers","role":"worker","nodeCountMin":1}]}\n200\n' ;;
+  *"/clusters/curl-walkthrough")
+    if [ -f "$REQUEST_LOG.deleted" ]; then printf '{"message":"gone"}\n404\n'; else printf '{"state":"active"}\n200\n'; fi ;;
+  *) printf '{}\n200\n' ;;
+esac
+`
+	for name, body := range map[string]string{
+		"curl":    curl,
+		"kubectl": "#!/bin/sh\necho kubectl\n",
+		"mktemp":  "#!/bin/sh\numask 077\np=\"$TMPDIR/kubeconfig.$$\"\n: > \"$p\" || exit 1\nprintf '%s\\n' \"$p\"\n",
+	} {
+		if writeErr := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+	}
+	script := filepath.Join(work, "lifecycle.sh")
+	writeFile(t, script, paths["lifecycle"])
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", script)
+	cmd.Dir = work
+	cmd.Env = append(environWithout("PATH"),
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"TMPDIR="+work, "REQUEST_LOG="+requests, "FAKE_CLIENT_ID=id", "FAKE_CLIENT_SECRET=secret")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Errorf("the script succeeded after its create was refused\n%s", out)
+	}
+	if !bytes.Contains(out, []byte("HTTP 409")) {
+		t.Errorf("the script did not reach the create conflict\n%s", out)
+	}
+	if log, readErr := os.ReadFile(requests); readErr != nil || bytes.Contains(log, []byte("-X DELETE")) {
+		t.Errorf("the script sent DELETE after its create was refused: %v\n%s", readErr, log)
+	}
+}
+
 // TestAccWalkthrough_PublicAPIRequests runs the sh blocks docs/walkthrough-api.md shows
 // against the fake, as make walkthrough-api-test does, in bash and, when it's
 // installed, zsh: once in the page's order, and once with the cancel after
@@ -46,6 +134,7 @@ func TestAccWalkthrough_PublicAPIRequests(t *testing.T) { //nolint:paralleltest 
 	for name, body := range map[string]string{
 		"curl":    fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> '%s'\nexec '%s' \"$@\"\n", argv, curl),
 		"kubectl": "#!/bin/sh\necho \"kubectl $*\"\n",
+		"mktemp":  "#!/bin/sh\numask 077\np=\"$TMPDIR/kubeconfig.$$\"\n: > \"$p\" || exit 1\nprintf '%s\\n' \"$p\"\n",
 	} {
 		if err = os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil { //nolint:gosec // a stand-in on this test's PATH
 			t.Fatal(err)
@@ -53,7 +142,7 @@ func TestAccWalkthrough_PublicAPIRequests(t *testing.T) { //nolint:paralleltest 
 	}
 	id, secret := os.Getenv(provider.EnvVar("CLIENT_ID")), os.Getenv(provider.EnvVar("CLIENT_SECRET"))
 	env := append(environWithout(slices.Concat(realEnvNames, []string{"PATH", provider.EnvVar("API_KEY")})...),
-		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_CLIENT_ID="+id, "FAKE_CLIENT_SECRET="+secret)
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "TMPDIR="+work, "FAKE_CLIENT_ID="+id, "FAKE_CLIENT_SECRET="+secret)
 	for _, shell := range []string{"bash", "zsh"} {
 		if _, err := exec.LookPath(shell); err != nil {
 			if shell == "bash" {
@@ -65,7 +154,7 @@ func TestAccWalkthrough_PublicAPIRequests(t *testing.T) { //nolint:paralleltest 
 			path string
 			says []string
 		}{
-			{"lifecycle", []string{"token ok", `"status": "available"`, "HTTP 201", "active", "HTTP 204", "gone"}},
+			{"lifecycle", apiWalkthroughLifecycleSays},
 			{"cancel", []string{"token ok", "HTTP 201", "cancelling", "HTTP 202", "failed", `"stateReason":"CANCELLED"`, "HTTP 204", "gone"}},
 		} {
 			step(t, shell+"/"+c.path, func(t *testing.T) {
@@ -120,7 +209,20 @@ func apiWalkthroughPaths(page, url string) (map[string]string, error) {
 	}
 	setup = read.ReplaceAllLiteralString(setup, "export "+provider.EnvVar("CLIENT_SECRET")+`="$FAKE_CLIENT_SECRET"`+"\n")
 	b := blocks
-	paths := map[string][]string{"lifecycle": append([]string{setup}, b[1:8]...), "cancel": {setup, b[1], b[2], b[8], b[3], b[5], b[6], b[7]}}
+	const callNodes = "[ \"$code\" = 200 ] && kubectl --kubeconfig \"$KC\" get nodes -o wide\nrm -f \"$KC\""
+	kubeconfig := b[4]
+	if !strings.Contains(kubeconfig, callNodes) {
+		return nil, fmt.Errorf("step 5 no longer calls the node client on HTTP 200")
+	}
+	kubeconfig = strings.Replace(kubeconfig, callNodes, `if [ "$code" = 200 ]; then
+  kubectl --kubeconfig "$KC" get nodes -o wide
+  rm -f "$KC"
+  break
+fi
+rm -f "$KC"
+sleep 30`, 1)
+	kubeconfig = "for attempt in 1 2 3 4 5; do\n" + kubeconfig + "\ndone"
+	paths := map[string][]string{"lifecycle": append([]string{setup, b[1], b[2], b[3], kubeconfig}, b[5:8]...), "cancel": {setup, b[1], b[2], b[8], b[3], b[5], b[6], b[7]}}
 	out := map[string]string{}
 	for name, parts := range paths {
 		out[name] = strings.ReplaceAll(strings.Join(parts, "\n"), "sleep 30", "sleep 1")
@@ -174,6 +276,14 @@ func TestAPIWalkthroughPaths(t *testing.T) {
 		if (refusal == "9 of them") != (err == nil) || (err != nil && !strings.Contains(err.Error(), refusal)) {
 			t.Errorf("%s: %v", refusal, err)
 		}
+	}
+}
+
+func TestAPIWalkthroughRefusesMissingKubeconfig(t *testing.T) {
+	t.Parallel()
+	out := "token ok\n\"status\": \"available\"\nHTTP 201\nactive\nHTTP 404\nHTTP 204\ngone\n"
+	if err := saysInOrder(out, apiWalkthroughLifecycleSays); err == nil {
+		t.Fatal("lifecycle accepted a kubeconfig 404 with no node-client invocation")
 	}
 }
 

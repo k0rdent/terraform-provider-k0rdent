@@ -7,6 +7,8 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -55,22 +57,20 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		*slot = req.Header.Get("Authorization")
 		return nil, errStampProbe
 	}
-	confirm, held := ctx.Value(confirmKey{}).(func(context.Context) error)
-	// Confirming a deferred mint would wait on the same token.
-	if !held || operation == mintTokenOperation ||
-		req.Method == http.MethodGet || req.Method == http.MethodHead {
-		confirm = nil
-	}
+	confirm := resendConfirmation(ctx, req, operation)
 
+	var earlier []string
 	for attempt := 0; ; attempt++ {
 		resp, err := t.base.RoundTrip(req)
+		noteDeleteAnswer(ctx, req, resp, err)
 		retry, waitErr := t.waitToResend(ctx, req, resp, err, operation, confirm, attempt)
 		if waitErr != nil {
-			return nil, waitErr
+			return nil, withEarlierAttempts(waitErr, earlier)
 		}
 		if !retry {
-			return resp, err
+			return answerWithEarlierAttempts(resp, earlier), err
 		}
+		earlier = rememberEarlierAttempt(earlier, resp, err)
 		req, err = t.requestForResend(req)
 		if err != nil {
 			return nil, err
@@ -112,10 +112,15 @@ type resendStopped struct {
 	answered, method, path string
 	status                 int
 	err                    error
+	earlier                string
 }
 
 func (e resendStopped) Error() string {
-	return fmt.Sprintf("%s %s %s, and the read before sending it again stopped it: %v", e.answered, e.method, e.path, e.err)
+	msg := fmt.Sprintf("%s %s %s, and the read before sending it again stopped it: %v", e.answered, e.method, e.path, e.err)
+	if e.earlier != "" {
+		msg += "; earlier attempts had unknown outcomes: " + e.earlier
+	}
+	return msg
 }
 
 func (e resendStopped) Unwrap() error { return e.err }
@@ -128,6 +133,61 @@ func confirmResend(ctx context.Context, req *http.Request, confirm func(context.
 		return resendStopped{answered: answered, method: req.Method, path: req.URL.EscapedPath(), status: status, err: err}
 	}
 	return nil
+}
+
+func resendConfirmation(ctx context.Context, req *http.Request, operation string) func(context.Context) error {
+	confirm, held := ctx.Value(confirmKey{}).(func(context.Context) error)
+	// Confirming a deferred mint would wait on the same token.
+	if !held || operation == mintTokenOperation || req.Method == http.MethodGet || req.Method == http.MethodHead {
+		return nil
+	}
+	return confirm
+}
+
+func withEarlierAttempts(err error, earlier []string) error {
+	var stopped resendStopped
+	if len(earlier) > 0 && errors.As(err, &stopped) {
+		stopped.earlier = strings.Join(earlier, ", ")
+		return stopped
+	}
+	return err
+}
+
+type earlierAttemptsKey struct{}
+
+func answerWithEarlierAttempts(resp *http.Response, earlier []string) *http.Response {
+	if resp == nil || len(earlier) == 0 {
+		return resp
+	}
+	req := resp.Request
+	if req == nil {
+		req = new(http.Request)
+	}
+	ctx := context.WithValue(req.Context(), earlierAttemptsKey{}, strings.Join(earlier, ", "))
+	resp.Request = req.WithContext(ctx)
+	return resp
+}
+
+func earlierAttemptsFrom(resp *http.Response) string {
+	if resp == nil || resp.Request == nil {
+		return ""
+	}
+	earlier, ok := resp.Request.Context().Value(earlierAttemptsKey{}).(string)
+	if !ok {
+		return ""
+	}
+	return earlier
+}
+
+func rememberEarlierAttempt(earlier []string, resp *http.Response, err error) []string {
+	switch {
+	case err != nil:
+		return append(earlier, err.Error())
+	case resp != nil && resp.StatusCode != http.StatusTooManyRequests:
+		return append(earlier, resp.Status)
+	default:
+		return earlier
+	}
 }
 
 func (t rateLimitTransport) requestForResend(req *http.Request) (*http.Request, error) {
@@ -430,4 +490,81 @@ func sleepOrCancel(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// deleteAnswers holds each transport answer for one destroy, resends included.
+// A gateway or dropped connection can lose the answer, so the delete may have run.
+type deleteAnswers struct {
+	path string
+	mu   sync.Mutex
+	sent int
+	lost []lostDeleteAnswer
+}
+
+type lostDeleteAnswer struct {
+	attempt int
+	answer  string
+}
+
+type deleteAnswersKey struct{}
+
+func deleteRequestOrigin(endpoint string) string {
+	client, err := k0rdent.NewClient(endpoint, k0rdent.WithHTTPClient(&http.Client{Transport: NewPlatformTransport()}))
+	if err != nil {
+		return endpoint
+	}
+	return client.Server
+}
+
+func deleteRequestPath(req *http.Request, err error) (string, error) {
+	if err != nil {
+		return "", err
+	}
+	return req.URL.EscapedPath(), nil
+}
+
+func watchDeleteAnswers(ctx context.Context, targetPath string) context.Context {
+	if _, ok := ctx.Value(deleteAnswersKey{}).(*deleteAnswers); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, deleteAnswersKey{}, &deleteAnswers{path: targetPath})
+}
+
+func noteDeleteAnswer(ctx context.Context, req *http.Request, resp *http.Response, err error) {
+	seen, ok := ctx.Value(deleteAnswersKey{}).(*deleteAnswers)
+	if !ok {
+		return
+	}
+	switch req.Method {
+	case http.MethodDelete:
+	default:
+		return
+	}
+	if req.URL.EscapedPath() != seen.path {
+		return
+	}
+	seen.mu.Lock()
+	defer seen.mu.Unlock()
+	seen.sent++
+	switch {
+	case err != nil && gatewayOrDrop(nil, err):
+		seen.lost = append(seen.lost, lostDeleteAnswer{seen.sent, err.Error()})
+	case err == nil && gatewayOrDrop(resp, nil):
+		seen.lost = append(seen.lost, lostDeleteAnswer{seen.sent, resp.Status})
+	}
+}
+
+func lostDeleteAnswers(ctx context.Context, callerReportsLast bool) (listed []string, anyLost bool) {
+	seen, ok := ctx.Value(deleteAnswersKey{}).(*deleteAnswers)
+	if !ok {
+		return nil, false
+	}
+	seen.mu.Lock()
+	defer seen.mu.Unlock()
+	for _, l := range seen.lost {
+		if !callerReportsLast || l.attempt != seen.sent {
+			listed = append(listed, l.answer)
+		}
+	}
+	return listed, len(seen.lost) > 0
 }

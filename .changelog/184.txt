@@ -1,0 +1,131 @@
+```release-note:bug
+provider: Stop adding missing-role advice to an HTTP 403 whose error details give a reason
+```
+
+```release-note:bug
+resource/k0rdent_instance_group: Fix a destroy when another instance group is created under the same ID while the delete runs. The destroy now counts the one it deleted as gone, drops it from state and warns, and fails with the resource kept in state when the object under that ID comes back without a UID
+```
+
+```release-note:bug
+resource/k0rdent_network: Fix a destroy when another network is created under the same ID while the delete runs. The destroy now counts the one it deleted as gone, drops it from state and warns, and fails with the resource kept in state when the object under that ID comes back without a UID
+```
+
+```release-note:bug
+resource/k0rdent_subnet: Fix a destroy when another subnet is created under the same ID while the delete runs. The destroy now counts the one it deleted as gone, drops it from state and warns, and fails with the resource kept in state when the object under that ID comes back without a UID
+```
+
+```release-note:bug
+resource/k0rdent_security_group: Fix a destroy when another security group is created under the same ID while the delete runs. The destroy now counts the one it deleted as gone, drops it from state and warns, and fails with the resource kept in state when the object under that ID comes back without a UID
+```
+
+```release-note:bug
+resource/k0rdent_vpc_peering: Fix a destroy when another VPC peering is created under the same ID while the delete runs. The destroy now counts the one it deleted as gone, drops it from state and warns, and fails with the resource kept in state when the object under that ID comes back without a UID
+```
+
+```release-note:bug
+resource/k0rdent_project: Fix a destroy when another project is created under the same ID while the delete runs. The destroy now counts the one it deleted as gone, drops it from state and warns, and fails with the resource kept in state when the object under that ID comes back without a UID
+```
+
+```release-note:bug
+resource/k0rdent_file_store: Fix a destroy when another file store is created under the same ID while the delete runs. The destroy now counts the one it deleted as gone, drops it from state and warns, and fails with the resource kept in state when the object under that ID comes back without a UID
+```
+
+```release-note:bug
+resource/k0rdent_file_store: Stop a refresh warning that a consumer can't mount the store when its grant reads `failed` but the addresses the grant resolved to show it's still enforced
+```
+
+```release-note:bug
+resource/k0rdent_webhook_subscription: Fix the advice after a lost create reply saying to import the subscription the `k0rdent_webhook_subscriptions` data source finds for the `url`. It now says to compare `created_at`, `is_active` and `event_types` with the interrupted create and import only an entry that create made
+```
+
+```release-note:bug
+data-source/k0rdent_address_pools: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+data-source/k0rdent_cluster_types: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+data-source/k0rdent_networks: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+data-source/k0rdent_organizations: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+data-source/k0rdent_organizations: Read more than 40 organizations when the platform answers one per page, instead of failing that the list did not end
+```
+
+```release-note:bug
+data-source/k0rdent_projects: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+data-source/k0rdent_projects: Read more than 40 projects when the platform answers one per page, instead of failing that the list did not end
+```
+
+```release-note:bug
+data-source/k0rdent_roles: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+data-source/k0rdent_security_groups: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+data-source/k0rdent_service_accounts: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+data-source/k0rdent_service_account_credentials: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+data-source/k0rdent_subnets: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+data-source/k0rdent_vpcs: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+list-resource/k0rdent_network: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+list-resource/k0rdent_subnet: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+list-resource/k0rdent_security_group: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+list-resource/k0rdent_vpc_peering: Fail, saying the list could not be verified, when four reads of the VPC list don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+list-resource/k0rdent_vpc_security_groups: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+list-resource/k0rdent_project: Fail, saying the list could not be verified, when four reads don't agree with the platform's count of rows, instead of returning a list that may be missing rows
+```
+
+```release-note:bug
+list-resource/k0rdent_project: Read more than 40 projects when the platform answers one per page, instead of failing that the list did not end
+```
+
+```release-note:note
+data-source/k0rdent_vpc: The `security_groups` description no longer says the list is never empty. A VPC with no subnet prefixes, or more than 16, has no default group and starts with an empty binding
+```
+
+```release-note:note
+data-source/k0rdent_vpcs: The `security_groups` description no longer says the list is never empty. A VPC with no subnet prefixes, or more than 16, has no default group and starts with an empty binding
+```
+
+```release-note:note
+data-source/k0rdent_webhook_subscriptions: The description says to compare `created_at`, `is_active` and `event_types` with an interrupted create before importing an entry, since a matching `url` alone doesn't show which create made it
+```

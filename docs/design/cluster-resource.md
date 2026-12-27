@@ -95,7 +95,7 @@ A cluster made before `create_token` was configured carries a per-call token in 
 
 `failed` isn't final (see `shared-lifecycle.md`), so a plan over a `failed` cluster warns with the platform's reason and plans an update that waits for it. Without that update, `terraform apply` would exit 0 with "No changes" on a cluster that doesn't work. The plan warns and never errors, because `terraform destroy` plans first.
 
-Reason `CANCELLED` is final and plans nothing, because the tenant asked for that stop. `on_failed = "keep"` plans nothing either. Every other reason is waited on, and so is a `failed` with no reason. The reason and the message move without a write, so the read keeps them in private state, not in attributes.
+Reason `CANCELLED` is final and plans nothing, because the tenant asked for that stop. `on_failed = "keep"` plans nothing either. Every other reason is waited on, and so is a `failed` with no reason. A confirmed failed create is the exception in an ordinary recovery plan. Outside an adopt-only plan, with a known `on_failed` other than `keep`, the plan replaces it when the recorded create evidence still matches the same UID, create execution and completion time. Missing or changed evidence keeps the wait path. The reason and the message move without a write, so the read keeps them in private state, not in attributes.
 
 ## Destroy
 
@@ -103,7 +103,7 @@ The platform deletes a cluster only from `active` or `failed`, and its 409 names
 
 - `warnOnBusyDestroy` reads state from the last refresh, so it can't see an operation started since, or a tainted replacement, which plans with a null prior state.
 - A destroy that stopped waiting leaves the cluster `deleting`, and another DELETE is a 409, so `preread` waits that out first. With a held UID, the read also tells this cluster from another made under the id.
-- The transport doesn't resend a DELETE. After a 502, 504 or a dropped connection, `confirmUnanswered` reads the cluster to learn whether it landed. Only a 504 or a drop is resent there, because the transport already retried 429 and 503.
+- Transport deferral retries 429 and 503 separately. After a 502, 504 or a dropped connection, `confirmUnanswered` reads the cluster and resends only when the same settled UID remains. The cluster-specific `maxDeleteAsks = 3` bound covers these asks.
 - `maxDeleteAsks` doesn't count an ask after a wait, since another run can start an operation in the gap.
 - The platform cancels only the operation named by execution id, and refuses a stale id with a 409, so `cancelOperation` cancels the current one once. A cancel without an id is a 400.
 - An accepted cancel can lose the race and settle `active`, so `cancelEnd` reads the result from the operation and every ending is a warning.

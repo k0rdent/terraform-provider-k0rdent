@@ -4,14 +4,14 @@ page_title: "k0rdent_webhook_subscriptions Data Source - k0rdent"
 subcategory: ""
 description: |-
   Every webhook subscription the credential's organization has, with each endpoint's delivery health.
-  Set url to find the subscriptions to one endpoint. Look here when a create reply is lost. The platform chooses the subscription ID and returns it in the list. Use that ID to import the subscription.
+  Set url to find the subscriptions to one endpoint. Look here when a create reply is lost. The platform chooses the subscription ID and returns it in the list. Compare created_at, is_active, and event_types with the interrupted create, even if only one entry matches. URL alone is insufficient. Import only an entry you can confirm was created by that attempt.
 ---
 
 # k0rdent_webhook_subscriptions (Data Source)
 
 Every webhook subscription the credential's organization has, with each endpoint's delivery health.
 
-Set `url` to find the subscriptions to one endpoint. Look here when a create reply is lost. The platform chooses the subscription ID and returns it in the list. Use that ID to import the subscription.
+Set `url` to find the subscriptions to one endpoint. Look here when a create reply is lost. The platform chooses the subscription ID and returns it in the list. Compare `created_at`, `is_active`, and `event_types` with the interrupted create, even if only one entry matches. URL alone is insufficient. Import only an entry you can confirm was created by that attempt.
 
 ## Example Usage
 

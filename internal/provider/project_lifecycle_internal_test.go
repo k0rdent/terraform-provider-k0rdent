@@ -481,6 +481,32 @@ func TestProjectDeleteRefusesAProjectThatStillHoldsObjects(t *testing.T) {
 	}
 }
 
+func TestLegacyProjectDeleteNeedsARegionOrExplicitOverride(t *testing.T) {
+	t.Run("no region", func(t *testing.T) {
+		api := leftovers(false)
+		resp := deleteProjectStateTuned(t, api, nil, func(meta *Meta) { meta.Region = "" })
+		if !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics.Errors()), "regions:") {
+			t.Fatalf("delete without a region: %v", resp.Diagnostics)
+		}
+		if slices.Contains(api.calls, projectDeletePath) {
+			t.Errorf("a DELETE was sent: %v", api.calls)
+		}
+	})
+	t.Run("explicit override", func(t *testing.T) {
+		api := leftovers(false)
+		resp := deleteProjectStateTuned(t, api, nil, func(meta *Meta) {
+			meta.Region = ""
+			meta.DeleteNonemptyProjects = true
+		})
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("delete with the override: %v", resp.Diagnostics.Errors())
+		}
+		if !slices.Contains(api.calls, projectDeletePath) {
+			t.Errorf("no DELETE was sent: %v", api.calls)
+		}
+	})
+}
+
 // A list that can't be read refuses the delete too, naming the list and the
 // setting that skips the check. A project that wasn't checked isn't deleted.
 func TestProjectDeleteRefusesAProjectItCouldntCheck(t *testing.T) {
@@ -1140,7 +1166,13 @@ func TestProjectOrganizationLookupSaysHowToGetPastTheBound(t *testing.T) {
 	for i := range rows {
 		rows[i] = map[string]any{"id": fmt.Sprintf("cp-production-%d", i), "organizationId": "org-ml"}
 	}
-	api := &projectAPI{list: func(*http.Request) map[string]any { return map[string]any{"projects": rows} }}
+	api := &projectAPI{list: func(r *http.Request) map[string]any {
+		// The next full-page offset is already outside the catalog budget.
+		if r.URL.Query().Get("offset") == strconv.Itoa(catalogPageSize*maxCatalogPages) {
+			return map[string]any{"projects": []any{}}
+		}
+		return map[string]any{"projects": rows}
+	}}
 	server := api.serve(t)
 	defer server.Close()
 
@@ -1153,6 +1185,9 @@ func TestProjectOrganizationLookupSaysHowToGetPastTheBound(t *testing.T) {
 	e := diags.Errors()[0]
 	if e.Summary() != "The list of projects did not end" || !strings.Contains(e.Detail(), "Name the organization") {
 		t.Errorf("got %q: %q, want the bound and how to get past it", e.Summary(), e.Detail())
+	}
+	if len(api.calls) != maxCatalogPages {
+		t.Errorf("project lookup made %d requests, want %d full pages", len(api.calls), maxCatalogPages)
 	}
 }
 

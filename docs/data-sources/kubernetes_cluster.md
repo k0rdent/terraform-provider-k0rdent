@@ -36,7 +36,7 @@ data "k0rdent_kubernetes_cluster" "training" {
 # Health, control plane state and the current operation are only here, not on
 # the resource.
 output "is_degraded" {
-  description = "Whether the cluster reports a degraded state."
+  description = "True for health other than reported healthy, including null or unknown."
   value       = data.k0rdent_kubernetes_cluster.training.health_state != "healthy"
 }
 

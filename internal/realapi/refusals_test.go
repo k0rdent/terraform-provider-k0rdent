@@ -14,6 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/ext/tryfunc"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/function"
+	"github.com/zclconf/go-cty/cty/function/stdlib"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
@@ -121,6 +128,85 @@ func standIn(t *testing.T, answers map[string]string) string {
 	}))
 	t.Cleanup(s.Close)
 	return s.URL
+}
+
+func TestStorageClaimChecksRefuseAnEmptySpec(t *testing.T) {
+	path := "../../examples/live/storage/main.tf"
+	raw, err := os.ReadFile(path) //nolint:gosec // a repository fixture
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, diags := hclsyntax.ParseConfig(raw, path, hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	body, ok := file.Body.(*hclsyntax.Body)
+	if !ok {
+		t.Fatalf("parsed configuration body has type %T", file.Body)
+	}
+	var conditions []hcl.Expression
+	for _, block := range body.Blocks {
+		if block.Type != "check" || len(block.Labels) != 1 || block.Labels[0] != "claim_bound" {
+			continue
+		}
+		for _, assertion := range block.Body.Blocks {
+			if assertion.Type == "assert" {
+				conditions = append(conditions, assertion.Body.Attributes["condition"].Expr)
+			}
+		}
+	}
+	if len(conditions) != 2 {
+		t.Fatalf("found %d claim conditions, want volume and storage class", len(conditions))
+	}
+	alltrue := function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "values", Type: cty.DynamicPseudoType}},
+		Type:   function.StaticReturnType(cty.Bool),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			for it := args[0].ElementIterator(); it.Next(); {
+				_, value := it.Element()
+				if value.IsNull() || !value.True() {
+					return cty.False, nil
+				}
+			}
+			return cty.True, nil
+		},
+	})
+	for _, tc := range []struct {
+		name string
+		spec cty.Value
+		want [2]bool
+	}{
+		{"empty", cty.EmptyTupleVal, [2]bool{false, false}},
+		{"populated", cty.TupleVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{
+			"volume_name": cty.StringVal("pv-1"), "storage_class_name": cty.StringVal("fast"),
+		})}), [2]bool{true, true}},
+		{"null volume", cty.TupleVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{
+			"volume_name": cty.NullVal(cty.String), "storage_class_name": cty.StringVal("fast"),
+		})}), [2]bool{false, true}},
+		{"null storage class", cty.TupleVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{
+			"volume_name": cty.StringVal("pv-1"), "storage_class_name": cty.NullVal(cty.String),
+		})}), [2]bool{true, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &hcl.EvalContext{
+				Variables: map[string]cty.Value{"data": cty.ObjectVal(map[string]cty.Value{
+					"kubernetes_persistent_volume_claim_v1": cty.ObjectVal(map[string]cty.Value{
+						"probe": cty.ObjectVal(map[string]cty.Value{"spec": tc.spec}),
+					}),
+				})},
+				Functions: map[string]function.Function{"alltrue": alltrue, "try": tryfunc.TryFunc, "coalesce": stdlib.CoalesceFunc, "length": stdlib.LengthFunc},
+			}
+			for i, condition := range conditions {
+				got, diags := condition.Value(ctx)
+				if diags.HasErrors() {
+					t.Fatalf("condition %d: %s", i, diags)
+				}
+				if got.True() != tc.want[i] {
+					t.Errorf("condition %d = %s, want %t", i, got.GoString(), tc.want[i])
+				}
+			}
+		})
+	}
 }
 
 // run and stack-check refuse an endpoint off this machine, and a stack they

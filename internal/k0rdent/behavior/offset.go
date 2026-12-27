@@ -109,6 +109,7 @@ func ReadOffsetPages[T any](size, maxPages int, fetch func(offset, limit int32) 
 		}
 		rows = append(rows, page.Items...)
 		switch {
+		// Stop even when the total disagrees, or an empty page could keep the walk open.
 		case len(page.Items) == 0:
 			return rows, nil
 		case page.Total == nil && len(page.Items) < size:

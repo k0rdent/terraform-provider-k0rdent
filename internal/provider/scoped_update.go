@@ -15,7 +15,7 @@ type scopedUpdate[M scopedModel] struct {
 	changed               bool
 }
 
-// beginScopedUpdate finishes interrupted creation before starting the update timeout.
+// beginScopedUpdate finishes interrupted creation for resume-only plans before starting the update timeout.
 // The caller owns all writes and decides whether the resulting patch is needed.
 func beginScopedUpdate[M interface {
 	scopedModel

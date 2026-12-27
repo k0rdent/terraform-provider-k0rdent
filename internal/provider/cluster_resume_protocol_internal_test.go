@@ -90,12 +90,17 @@ type keptRun struct {
 	base, change map[string]tftypes.Value
 	// limits is the timeouts block, 5s each when nil.
 	limits map[string]string
+	// legacy is the pre-consolidation private state, or nil to store record under cluster_create.
+	legacy map[string][]byte
+	// planOnly stops after planning so a test can inspect a replacement.
+	planOnly bool
 }
 
 type keptResult struct {
-	plan    protoPlan
-	applied applied
-	record  createRecord
+	plan             protoPlan
+	applied          applied
+	record           createRecord
+	refreshedPrivate []byte
 }
 
 func (k keptRun) run(t *testing.T, p *keptPlatform) keptResult {
@@ -120,17 +125,27 @@ func (k keptRun) run(t *testing.T, p *keptPlatform) keptResult {
 	}
 	prior = with(prior, map[string]tftypes.Value{"region": str("test"), "project": str("test"),
 		"uid": str(identityHeld), "state": state})
-	saved, err := json.Marshal(k.record)
-	if err != nil {
-		t.Fatal(err)
+	private := map[string][]byte{"uid": []byte(`"` + identityHeld + `"`)}
+	if k.legacy == nil || k.record.UID != "" {
+		saved, err := json.Marshal(k.record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		private["cluster_create"] = saved
 	}
-	raw, err := json.Marshal(map[string][]byte{"uid": []byte(`"` + identityHeld + `"`), "cluster_create": saved})
+	for key, value := range k.legacy {
+		private[key] = value
+	}
+	raw, err := json.Marshal(private)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	refreshed, refreshedPrivate := run.read(tftypes.NewValue(run.obj, prior), raw)
 	plan := run.plan(refreshed, refreshedPrivate)
+	if k.planOnly {
+		return keptResult{plan: plan, refreshedPrivate: refreshedPrivate}
+	}
 	if len(plan.replace) != 0 {
 		t.Fatalf("the plan replaces the cluster: %v", plan.replace)
 	}
@@ -170,6 +185,133 @@ func protoStateOf(t *testing.T, v tftypes.Value) string {
 		return ""
 	}
 	return *state
+}
+
+func TestLegacyCreateRecordRecovery(t *testing.T) {
+	t.Parallel()
+	encode := func(value any) []byte {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	digest := tokenDigest("durable-token")
+	legacyFailure := func() memPrivate {
+		return memPrivate{
+			"failed_create": encode(map[string]any{"uid": identityHeld, "execution": pendingExecution, "completedAt": pendingCompleted}),
+			"token_create":  []byte("true"), "create_token_tag": encode(digest),
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		private memPrivate
+		want    createRecord
+	}{
+		{"failed create", legacyFailure(), createRecord{UID: identityHeld, Execution: pendingExecution,
+			CompletedAt: pendingCompleted, TokenSent: true, TagDigest: digest}},
+		{"pending create", memPrivate{
+			"pending_create": encode(map[string]any{"uid": identityHeld, "execution": pendingExecution}),
+			"token_create":   []byte("true"), "create_token_tag": encode(digest),
+		}, createRecord{UID: identityHeld, Execution: pendingExecution, TokenSent: true, TagDigest: digest}},
+		{"another UID", memPrivate{
+			"failed_create": encode(map[string]any{"uid": "another", "execution": "other", "completedAt": pendingCompleted}),
+			"token_create":  []byte("true"), "create_token_tag": encode(digest),
+		}, createRecord{UID: identityHeld, TokenSent: true, TagDigest: digest}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := loadCreateRecord(context.Background(), tc.private, identityHeld); got != tc.want {
+				t.Errorf("record = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("partial migration with only the tag digest", func(t *testing.T) {
+		now := clusterNow{uid: identityHeld, state: failedState, execution: pendingExecution,
+			completed: pendingCompleted, status: "failed"}
+		record := createRecord{UID: identityHeld, TagDigest: digest}
+		got := recoverLegacyCreateRecord(context.Background(), legacyFailure(), record, now)
+		want := createRecord{UID: identityHeld, Execution: pendingExecution,
+			CompletedAt: pendingCompleted, TokenSent: true, TagDigest: digest}
+		if got != want {
+			t.Errorf("recovered record = %+v, want %+v", got, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		record createRecord
+		legacy map[string][]byte
+	}{
+		{"consolidated control", createRecord{UID: identityHeld, Execution: pendingExecution,
+			CompletedAt: pendingCompleted, TokenSent: true, TagDigest: digest}, nil},
+		{"legacy protocol", createRecord{}, legacyFailure()},
+		{"earlier partial migration", createRecord{UID: identityHeld, TokenSent: true, TagDigest: digest}, legacyFailure()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &keptPlatform{reads: []func(map[string]any){failedUnderItsCreate}}
+			got := keptRun{state: failedState, record: tc.record, legacy: tc.legacy, planOnly: true}.run(t, p)
+			if len(got.plan.replace) != 1 || got.plan.replace[0].String() != `AttributeName("state")` {
+				t.Errorf("replacement paths = %v, want only state", got.plan.replace)
+			}
+		})
+	}
+}
+
+func TestLegacyPendingRecord(t *testing.T) {
+	t.Parallel()
+	raw, err := json.Marshal(map[string]any{"uid": identityHeld, "execution": pendingExecution})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &keptPlatform{reads: []func(map[string]any){failedUnderItsCreate}}
+	got := keptRun{
+		state:    failedState,
+		record:   createRecord{UID: identityHeld, TagDigest: tokenDigest("durable-token")},
+		legacy:   memPrivate{"pending_create": raw, "token_create": []byte("true")},
+		planOnly: true,
+	}.run(t, p)
+	if len(got.plan.replace) != 1 || got.plan.replace[0].String() != `AttributeName("state")` {
+		t.Errorf("replacement paths = %v, want only state", got.plan.replace)
+	}
+	var private memPrivate
+	if err := json.Unmarshal(got.refreshedPrivate, &private); err != nil {
+		t.Fatal(err)
+	}
+	if len(private["pending_create"]) != 0 {
+		t.Error("refresh retained the pending key after saving the confirmed failure")
+	}
+}
+
+func TestCreateRecordMigrationDoesNotRestoreClearedLegacyEvidence(t *testing.T) {
+	raw, err := json.Marshal(createRecord{UID: identityHeld, Execution: pendingExecution, CompletedAt: pendingCompleted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := memPrivate{"failed_create": raw}
+	ctx := context.Background()
+	migrated := createRecord{UID: identityHeld, Execution: pendingExecution, CompletedAt: pendingCompleted}
+	if diags := migrated.save(ctx, private); diags.HasError() {
+		t.Fatal(diags)
+	}
+	cleared := createRecord{UID: identityHeld}
+	if diags := cleared.save(ctx, private); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if got := loadCreateRecord(ctx, private, identityHeld); got != cleared {
+		t.Errorf("record after an intentional clear = %+v, want %+v", got, cleared)
+	}
+}
+
+func TestAUIDOnlyCreateRecordIsNotWrittenWithoutLegacyKeys(t *testing.T) {
+	private := memPrivate{}
+	ctx := context.Background()
+	if diags := (createRecord{UID: identityHeld}).save(ctx, private); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if raw := private[createRecordKey.name]; len(raw) != 0 {
+		t.Errorf("a record with only the UID was written with no legacy keys: %s", raw)
+	}
 }
 
 // A kept cluster whose own create is pending, with a plan that resumes it and

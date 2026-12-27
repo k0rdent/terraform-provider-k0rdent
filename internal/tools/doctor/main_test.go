@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -128,7 +129,7 @@ func TestDoctorGivesLinuxHints(t *testing.T) {
 	var path []string
 	for i, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if _, err := os.Stat(filepath.Join(dir, "kind")); err == nil {
-			dir = mirrorWithoutKind(t, dir, filepath.Join(mirrors, fmt.Sprint(i)))
+			dir = mirrorPathWithoutKind(t, dir, filepath.Join(mirrors, fmt.Sprint(i)))
 		}
 		path = append(path, dir)
 	}
@@ -145,13 +146,54 @@ func TestDoctorGivesLinuxHints(t *testing.T) {
 	}
 }
 
+func TestDoctorSucceedsOnAReadyHost(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	scripts := map[string]string{
+		"make":      "#!/bin/sh\nprintf 'GNU Make 4.4\\n'\n",
+		"go":        "#!/bin/sh\nif [ \"$1\" = env ] && [ \"$2\" = GOVERSION ]; then\n  printf 'go1.26.12\\n'\n  exit 0\nfi\nexit 1\n",
+		"terraform": "#!/bin/sh\nprintf 'Terraform v1.15.5\\n'\n",
+	}
+	for name, script := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, code := doctorWith(t, "darwin", nil, t.TempDir(), dir,
+		stubLint(t, "golangci-lint has version 2.13.2 built with go1.26.12 from abc on 2025-01-01"))
+	if code != 0 || !strings.Contains(out, "Tier 1 is ready") {
+		t.Fatalf("a fully provisioned tier 1 exited %d:\n%s", code, out)
+	}
+	if strings.Contains(out, "python3") {
+		t.Errorf("the ready-host check still requires Python:\n%s", out)
+	}
+}
+
+func TestSetupGuideMatchesDoctorPrerequisites(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(filepath.Join(repo, "TESTING.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, found := strings.Cut(string(raw), "\n## Set up\n")
+	setup, _, endFound := strings.Cut(rest, "\n## ")
+	if !found || !endFound {
+		t.Fatal("could not find the setup section")
+	}
+	for _, outdated := range []string{"Python 3", "brew install make go python", "checks every local prerequisite"} {
+		if strings.Contains(setup, outdated) {
+			t.Errorf("setup still says %q", outdated)
+		}
+	}
+}
+
 // A tool missing from tier 1 fails it, with an install hint, and the result
 // says how many are missing.
 func TestDoctorFailsTierOneOnAMissingTool(t *testing.T) {
 	t.Parallel()
 	out, code := doctorWith(t, "darwin", nil, t.TempDir())
 	for _, want := range []string{"make is not on PATH", "go is not on PATH", "neither terraform nor tofu is on PATH",
-		"golangci-lint is not on PATH", "python3 is not on PATH", "install: brew install go", "Tier 1 cannot run"} {
+		"golangci-lint is not on PATH", "install: brew install go", "Tier 1 cannot run"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("an empty PATH: the doctor didn't say %q\n%s", want, out)
 		}
@@ -161,10 +203,52 @@ func TestDoctorFailsTierOneOnAMissingTool(t *testing.T) {
 	}
 }
 
-func mirrorWithoutKind(t *testing.T, dir, mirror string) string {
+func TestDoctorNamesRealAPIStackForLowCPU(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	script := "#!/bin/sh\ncase \"$1\" in\n  version) printf '27.0\\n' ;;\n  info) printf '4\\n' ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := doctorWith(t, "darwin", nil, t.TempDir(), dir)
+	if !strings.Contains(out, "make real-api-stack") || strings.Contains(out, "kind-up") {
+		t.Fatalf("low-CPU advice names the wrong target:\n%s", out)
+	}
+}
+
+func TestDoctorMakefileHintsWhenGoIsTooOld(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+if [ "$1" = env ]; then
+  case "$2" in
+    GOOS) printf 'darwin\n' ;;
+    GOARCH) printf 'arm64\n' ;;
+  esac
+  exit 0
+fi
+if { [ "$1" = list ] && [ "$2" = -m ]; } || [ "$1" = run ]; then
+  printf '%s\n' 'go: go.mod requires go >= 1.27.5 (running go 1.27.4; GOTOOLCHAIN=local)' >&2
+  exit 1
+fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("make", "--no-print-directory", "-C", repo, "doctor")
+	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "GOTOOLCHAIN=local")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("make doctor succeeded with an old Go:\n%s", out)
+	}
+	if !strings.Contains(string(out), "Install Go 1.26.12 or newer: https://go.dev/doc/install") {
+		t.Fatalf("make doctor didn't print the Go installation hint:\n%s", out)
+	}
+}
+
+func mirrorPathWithoutKind(t *testing.T, dir, mirror string) string {
 	t.Helper()
-	// A mirror of everything else in the directory, so go, terraform
-	// and python stay visible.
 	if err := os.MkdirAll(mirror, 0o750); err != nil {
 		t.Fatal(err)
 	}

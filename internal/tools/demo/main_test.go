@@ -2,19 +2,24 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/apiaudit"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // demoBinary builds this command once per test.
@@ -281,6 +286,304 @@ func checkFailedDemoCleanup(t *testing.T, bin, dir string) {
 		}
 	}
 
+}
+
+func TestDemoRefusesExistingStateInUnownedDirectory(t *testing.T) {
+	for _, name := range []string{"terraform.tfstate", "terraform.tfstate.backup", ".terraform.lock.hcl"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("DEMO_RUN_DIR", filepath.Join(root, "run"))
+			t.Setenv("DEMO_TF_DIR", filepath.Join(root, "existing"))
+			d, setupErr := newDemo(io.Discard, io.Discard)
+			if setupErr != nil {
+				t.Fatal(setupErr)
+			}
+			for _, dir := range []string{d.runDir, d.tfDir} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := filepath.Join(d.tfDir, name)
+			const marker = "user file"
+			if err := os.WriteFile(path, []byte(marker), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.skipInit(); err == nil || !strings.Contains(err.Error(), "preexisting Terraform state or lock file "+name) {
+				t.Errorf("skipInit error = %v, want a refusal naming %s", err, name)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != marker {
+				t.Errorf("%s = %q, %v, want unchanged %q", name, got, err, marker)
+			}
+		})
+	}
+}
+
+func writeDemoCleanupFiles(t *testing.T, dir string, count int) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < count; i++ {
+		name := filepath.Join(dir, fmt.Sprintf("%04d", i))
+		if err := os.WriteFile(name, []byte("remove me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func waitForDemoRemoval(t *testing.T, path string) {
+	t.Helper()
+	if !testwait.Within(t.Context(), 10*time.Second, 100*time.Microsecond, func() bool {
+		_, err := os.Stat(path)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return os.IsNotExist(err)
+	}) {
+		t.Fatalf("timed out waiting for %s to be removed", path)
+	}
+}
+
+func TestDemoPreservesStateCreatedAfterUnownedDirectoryCheck(t *testing.T) {
+	root := t.TempDir()
+	runDir, tfDir := filepath.Join(root, "run"), filepath.Join(root, "outside")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeDemoCleanupFiles(t, filepath.Join(tfDir, ".terraform"), 1000)
+	t.Setenv("DEMO_RUN_DIR", runDir)
+	t.Setenv("DEMO_TF_DIR", tfDir)
+	d, err := newDemo(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- d.skipInit() }()
+	waitForDemoRemoval(t, filepath.Join(tfDir, ".terraform", "0000"))
+	for _, name := range []string{"terraform.tfstate", "terraform.tfstate.backup"} {
+		if err := os.WriteFile(filepath.Join(tfDir, name), []byte("keep me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"terraform.tfstate", "terraform.tfstate.backup"} {
+		got, err := os.ReadFile(filepath.Join(tfDir, name))
+		if err != nil || string(got) != "keep me" {
+			t.Errorf("%s created after the check = %q, %v, want it preserved", name, got, err)
+		}
+	}
+}
+
+func TestDemoCleanupDoesNotFollowTerraformDirectorySwap(t *testing.T) {
+	root := t.TempDir()
+	runDir, tfDir := filepath.Join(root, "run"), filepath.Join(root, "run", "terraform")
+	replacement := filepath.Join(root, "replacement")
+	for _, dir := range []string{tfDir, replacement} {
+		writeDemoCleanupFiles(t, filepath.Join(dir, ".terraform.lock.hcl"), 1000)
+		if err := os.WriteFile(filepath.Join(dir, "terraform.tfstate"), []byte(dir), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DEMO_RUN_DIR", runDir)
+	t.Setenv("DEMO_TF_DIR", tfDir)
+	d, err := newDemo(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- d.skipInit() }()
+	waitForDemoRemoval(t, filepath.Join(tfDir, ".terraform.lock.hcl", "0000"))
+	if err := os.Rename(tfDir, filepath.Join(root, "checked")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, tfDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".terraform.lock.hcl/0001", "terraform.tfstate"} {
+		if _, err := os.Stat(filepath.Join(tfDir, name)); err != nil {
+			t.Errorf("cleanup followed the directory swap to %s: %v", name, err)
+		}
+	}
+}
+
+func TestDemoCleanupDoesNotFollowTerraformSymlinkSwapAfterOwnershipCheck(t *testing.T) {
+	root := t.TempDir()
+	runDir, tfDir := filepath.Join(root, "run"), filepath.Join(root, "run", "terraform")
+	outside := filepath.Join(root, "outside")
+	for _, dir := range []string{tfDir, outside} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := filepath.Join(outside, "terraform.tfstate")
+	if err := os.WriteFile(state, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEMO_RUN_DIR", runDir)
+	t.Setenv("DEMO_TF_DIR", tfDir)
+	d, err := newDemo(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.afterOwnership = func() {
+		if err := os.Remove(tfDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, tfDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.skipInit(); err != nil {
+		t.Logf("cleanup stopped after the directory swap: %v", err)
+	}
+	if got, err := os.ReadFile(state); err != nil || string(got) != "keep me" {
+		t.Fatalf("external state after symlink swap = %q, %v; want it preserved", got, err)
+	}
+}
+
+func TestDemoCleanupDoesNotFollowRunDirectorySwapAfterOwnershipCheck(t *testing.T) {
+	root := t.TempDir()
+	runDir, tfDir := filepath.Join(root, "run"), filepath.Join(root, "run", "terraform")
+	checked := filepath.Join(root, "checked")
+	replacement := filepath.Join(root, "replacement")
+	for _, dir := range []string{tfDir, filepath.Join(replacement, "terraform")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replacementState := filepath.Join(replacement, "terraform", "terraform.tfstate")
+	if err := os.WriteFile(replacementState, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(runDir, "terraform", "terraform.tfstate")
+	t.Setenv("DEMO_RUN_DIR", runDir)
+	t.Setenv("DEMO_TF_DIR", tfDir)
+	d, err := newDemo(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runRootOpens := 0
+	d.openRoot = func(path string) (*os.Root, error) {
+		if path == runDir {
+			runRootOpens++
+		}
+		return os.OpenRoot(path)
+	}
+	d.afterOwnership = func() {
+		if err := os.Rename(runDir, checked); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacement, runDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.skipInit(); err != nil {
+		t.Logf("cleanup stopped after the run directory swap: %v", err)
+	}
+	if got, err := os.ReadFile(state); err != nil || string(got) != "keep me" {
+		t.Fatalf("replacement state after run directory swap = %q, %v; want it preserved", got, err)
+	}
+	if runRootOpens != 1 {
+		t.Errorf("run directory root opened %d times, want once", runRootOpens)
+	}
+}
+
+func TestDemoRefusesStateThroughSymlinkedTerraformDirectory(t *testing.T) {
+	root := t.TempDir()
+	runDir := filepath.Join(root, "run")
+	outside := filepath.Join(root, "outside")
+	for _, dir := range []string{runDir, outside} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := filepath.Join(outside, "terraform.tfstate")
+	if err := os.WriteFile(state, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(runDir, "terraform")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEMO_RUN_DIR", runDir)
+	t.Setenv("DEMO_TF_DIR", filepath.Join(runDir, "terraform"))
+	d, err := newDemo(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.skipInit(); err == nil || !strings.Contains(err.Error(), "preexisting Terraform state or lock") {
+		t.Fatalf("skipInit error = %v, want a preexisting-state refusal", err)
+	}
+	if got, err := os.ReadFile(state); err != nil || string(got) != "keep me" {
+		t.Fatalf("external state = %q, %v; want it preserved", got, err)
+	}
+}
+
+func TestDemoTextMatchesCurrentFake(t *testing.T) {
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "docs/local-demo.md") {
+		t.Error("the demo doesn't link to its current documentation")
+	}
+	for _, outdated := range []string{"Read the header of internal/tools/demo/main.go", "drops an empty tag map"} {
+		if strings.Contains(text, outdated) {
+			t.Errorf("the demo still contains outdated text %q", outdated)
+		}
+	}
+}
+
+func TestDemoWorkersIsTarget(t *testing.T) {
+	for _, tc := range []struct{ name, setting, want, note string }{
+		{"zero", "0", "worker_nodes=0", "worker pool 2 -> 0 nodes"},
+		{"starting count", "2", "worker_nodes=2", "scale is a no-op"},
+		{"default", "", "worker_nodes=4", "worker pool 2 -> 4 nodes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DEMO_WORKERS", tc.setting)
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+			cli := filepath.Join(dir, "terraform")
+			if err := os.WriteFile(cli, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DEMO_TEST_CALLS\"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var output strings.Builder
+			d := &demo{tfDir: dir, tfBin: cli, env: append(os.Environ(), "DEMO_TEST_CALLS="+calls),
+				stdout: io.Discard, stderr: io.Discard, out: cliout.New(&output), errOut: cliout.New(io.Discard)}
+			vars, err := d.scaleAndReplan("endpoint=http://127.0.0.1:1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(output.String(), tc.note) {
+				t.Errorf("scale output doesn't contain %q:\n%s", tc.note, output.String())
+			}
+			if !slices.Contains(vars, tc.want) {
+				t.Errorf("scale variables = %q, want %q", vars, tc.want)
+			}
+			raw, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if len(lines) != 3 || !strings.HasPrefix(lines[0], "apply ") || !strings.HasPrefix(lines[1], "plan ") {
+				t.Fatalf("calls = %q, want apply, plan and output", lines)
+			}
+			for _, line := range lines[:2] {
+				if !strings.Contains(line, tc.want) {
+					t.Errorf("call %q doesn't contain %q", line, tc.want)
+				}
+			}
+		})
+	}
 }
 
 func checkManagedDemoSession(t *testing.T, bin, dir string) {

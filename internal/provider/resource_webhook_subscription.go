@@ -265,8 +265,10 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 func addLostCreateAdvice(diags *diag.Diagnostics) {
 	diags.AddWarning("The subscription may have been created anyway",
 		fmt.Sprintf("When a create fails this way the platform may still have made the subscription, and "+
-			"there's no id to look it up by. Read the `%s` data source with this `url`, and import the "+
-			"one you find rather than applying again, or the endpoint receives every event twice.",
+			"there's no id to look it up by. Before applying again, read the `%s` data source with this `url`. "+
+			"Compare `created_at`, `is_active`, and `event_types` with the interrupted create, "+
+			"even if only one entry matches. Import only an entry you can confirm was created by that attempt. "+
+			"Applying again before you confirm what happened can create a duplicate subscription.",
 			ResourceName(webhookSubscriptionsDataSourceSuffix)))
 }
 

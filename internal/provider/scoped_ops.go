@@ -177,6 +177,7 @@ func (o scopedOps[M, B]) refresh(ctx context.Context, req resource.ReadRequest, 
 }
 
 func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse,
+	deletePath func(t clusterTarget, at M) (string, error),
 	send func(t clusterTarget, at M) func(context.Context) (*http.Response, []byte, error)) {
 	defer syncIdentity(ctx, o.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var state M
@@ -202,8 +203,13 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	}) {
 		return
 	}
+	path, err := deletePath(target, state)
+	if err != nil {
+		addAPIError(&resp.Diagnostics, apiCall("delete the "+o.states.name), nil, nil, err)
+		return
+	}
 	identity := deleteIdentity{id: s.id, uid: cmp.Or(heldUID(ctx, req.Private), s.uid)}
-	if o.states.destroy(ctx, o.meta.Wait, send(target, state), o.reader(target, state), identity, &resp.Diagnostics) == deleteRefused &&
+	if o.states.destroy(ctx, o.meta.Wait, path, send(target, state), o.reader(target, state), identity, &resp.Diagnostics) == deleteRefused &&
 		o.refused != nil {
 		o.refused(ctx, target, state, &resp.Diagnostics)
 	}

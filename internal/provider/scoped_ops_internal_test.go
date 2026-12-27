@@ -2,6 +2,9 @@ package provider
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -253,6 +256,24 @@ func checkUpdateUIDResult(t *testing.T, diags any, writes int, tc updateUIDCase)
 
 // A delete the platform refuses with a 409 is reported, and the kind then adds
 // what it knows. A security group names what still holds it.
+func TestScopedUpdateCommentLimitsCreationResume(t *testing.T) {
+	t.Parallel()
+	file, err := parser.ParseFile(token.NewFileSet(), "scoped_update.go", nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if ok && fn.Name.Name == "beginScopedUpdate" {
+			if doc := fn.Doc.Text(); !strings.Contains(doc, "resume-only") || !strings.Contains(doc, "interrupted creation") {
+				t.Errorf("comment overpromises creation recovery: %q", doc)
+			}
+			return
+		}
+	}
+	t.Fatal("beginScopedUpdate was not found")
+}
+
 func TestARefusedDeleteGetsTheKindsOwnExplanation(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

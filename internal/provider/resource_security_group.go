@@ -359,6 +359,9 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 	// An omitted `rules` keeps the platform's rules, so it's always sent.
 	rules := rulesRequest(update.plan)
 	if update.changed || !rules.Equal(rulesRequest(update.prior)) {
+		if !r.keepGroupCreateToken(ctx, target, id, req.Private, &update.metadata, &resp.Diagnostics) {
+			return
+		}
 		busy := newBusyRetry("updateSecurityGroup", r.meta.Wait, dependsOn(fmt.Sprintf("the security group %q", id),
 			securityGroupReader(r.meta, target, id), securityGroupStates.state,
 			string(k0rdent.SecurityGroupStateCreating), string(k0rdent.SecurityGroupStateUpdating)))
@@ -390,8 +393,24 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 		"The security group did not settle after the change", resp)
 }
 
+func (r *securityGroupResource) keepGroupCreateToken(ctx context.Context, target clusterTarget, id string,
+	private privateState, md *metadataFields, diags *diag.Diagnostics) bool {
+	if md.Tags == nil {
+		return true
+	}
+	current := readTagUpdateTarget(ctx, securityGroupKind, id, securityGroupReader(r.meta, target, id), diags)
+	if current == nil || !confirmUpdateIdentity(ctx, private, securityGroupKind, id, diags,
+		func(context.Context) (string, bool, diag.Diagnostics) { return uidOf(current.Uid), true, nil }) {
+		return false
+	}
+	md.Tags = keepCreateToken(md.Tags, createTokenOfFreeform(presentMap(current.Tags)))
+	return true
+}
+
 func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at securityGroupModel) func(context.Context) (*http.Response, []byte, error) {
+	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at securityGroupModel) (string, error) {
+		return deleteRequestPath(k0rdent.NewDeleteSecurityGroupRequest(deleteRequestOrigin(r.meta.Endpoint), t.region, t.project, at.ID.ValueString()))
+	}, func(t clusterTarget, at securityGroupModel) func(context.Context) (*http.Response, []byte, error) {
 		id := at.ID.ValueString()
 		send := func(ctx context.Context) (*http.Response, []byte, error) {
 			return rawWriteResult(r.meta.networkScope().Client.DeleteSecurityGroup(ctx, t.region, t.project, id))

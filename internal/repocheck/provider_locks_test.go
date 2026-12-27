@@ -14,6 +14,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
@@ -69,12 +70,98 @@ func registryProviders(name string, src []byte) (map[string]string, error) {
 
 var (
 	exactVersionConstraint = regexp.MustCompile(`^=?\s*([0-9]+\.[0-9]+\.[0-9]+)$`)
-	lockProvider           = regexp.MustCompile(`(?s)provider\s+"registry\.terraform\.io/([^"]+)" \{(.*?)\n\}`)
-	lockVersion            = regexp.MustCompile(`\n\s*version\s*=\s*"([^"]+)"`)
 	lockH1                 = regexp.MustCompile(`"h1:[A-Za-z0-9+/=]{44}"`)
 	lockZH                 = regexp.MustCompile(`"zh:[0-9a-f]{64}"`)
+	wholeLockH1            = regexp.MustCompile(`^h1:[A-Za-z0-9+/=]{44}$`)
+	wholeLockZH            = regexp.MustCompile(`^zh:[0-9a-f]{64}$`)
 	hclProviderSource      = regexp.MustCompile(`(?:^|[^A-Za-z0-9_.])source\s*=\s*\\?"([A-Za-z0-9_-]+/[A-Za-z0-9_-]+)\\?"`)
 )
+
+type registryLock struct {
+	version string
+	hashes  []string
+}
+
+// registryLocks decodes the lock's provider blocks instead of finding
+// checksum-shaped text elsewhere in the file.
+func registryLocks(name, src string) (map[string]registryLock, error) {
+	file, diags := hclsyntax.ParseConfig([]byte(src), name, hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		return nil, fmt.Errorf("%s isn't valid HCL: %s", name, diags.Error())
+	}
+	body, ok := file.Body.(*hclsyntax.Body)
+	if !ok {
+		return nil, fmt.Errorf("%s isn't native HCL syntax", name)
+	}
+	out := map[string]registryLock{}
+	for _, block := range body.Blocks {
+		if block.Type != "provider" || len(block.Labels) != 1 {
+			return nil, fmt.Errorf("%s has an invalid provider block", name)
+		}
+		source, found := strings.CutPrefix(block.Labels[0], "registry.terraform.io/")
+		if !found {
+			continue
+		}
+		source = strings.ToLower(source)
+		if _, duplicate := out[source]; duplicate {
+			return nil, fmt.Errorf("%s locks %s more than once", name, source)
+		}
+		versionAttr, hashesAttr := block.Body.Attributes["version"], block.Body.Attributes["hashes"]
+		if versionAttr == nil || hashesAttr == nil {
+			return nil, fmt.Errorf("%s locks %s without version and hashes attributes", name, source)
+		}
+		version, diags := versionAttr.Expr.Value(nil)
+		if diags.HasErrors() || version.Type() != cty.String {
+			return nil, fmt.Errorf("%s locks %s with a version that isn't a literal string", name, source)
+		}
+		hashes, diags := hashesAttr.Expr.Value(nil)
+		if diags.HasErrors() || (!hashes.Type().IsListType() && !hashes.Type().IsTupleType()) {
+			return nil, fmt.Errorf("%s locks %s with hashes that aren't a literal list", name, source)
+		}
+		entry := registryLock{version: version.AsString()}
+		for _, hash := range hashes.AsValueSlice() {
+			if hash.Type() != cty.String {
+				return nil, fmt.Errorf("%s locks %s with a hash that isn't a string", name, source)
+			}
+			text := hash.AsString()
+			if !wholeLockH1.MatchString(text) && !wholeLockZH.MatchString(text) {
+				return nil, fmt.Errorf("%s locks %s with invalid hash %q", name, source, text)
+			}
+			entry.hashes = append(entry.hashes, text)
+		}
+		out[source] = entry
+	}
+	return out, nil
+}
+
+// pinnedRegistryHashes is the registry checksum set for each provider release
+// the repository locks. Updating a provider updates these pins with its lock.
+var pinnedRegistryHashes = map[string]string{
+	"hashicorp/kubernetes@2.38.0": `
+    "h1:5CkveFo5ynsLdzKk+Kv+r7+U9rMrNjfZPT3a0N/fhgE=",
+    "h1:7nJdsd1RMPBtOjDXidB37+KSDN5VcOWkbkow69qJVGc=",
+    "h1:XCkL/mxjWTawg6gg+jlpCQhF/+SNRoCEZxbbkDTj42s=",
+    "h1:soK8Lt0SZ6dB+HsypFRDzuX/npqlMU6M0fvyaR1yW0k=",
+    "zh:0af928d776eb269b192dc0ea0f8a3f0f5ec117224cd644bdacdc682300f84ba0",
+    "zh:1be998e67206f7cfc4ffe77c01a09ac91ce725de0abaec9030b22c0a832af44f",
+    "zh:326803fe5946023687d603f6f1bab24de7af3d426b01d20e51d4e6fbe4e7ec1b",
+    "zh:4a99ec8d91193af961de1abb1f824be73df07489301d62e6141a656b3ebfff12",
+    "zh:5136e51765d6a0b9e4dbcc3b38821e9736bd2136cf15e9aac11668f22db117d2",
+    "zh:63fab47349852d7802fb032e4f2b6a101ee1ce34b62557a9ad0f0f0f5b6ecfdc",
+    "zh:924fb0257e2d03e03e2bfe9c7b99aa73c195b1f19412ca09960001bee3c50d15",
+    "zh:b63a0be5e233f8f6727c56bed3b61eb9456ca7a8bb29539fba0837f1badf1396",
+    "zh:d39861aa21077f1bc899bc53e7233262e530ba8a3a2d737449b100daeb303e4d",
+    "zh:de0805e10ebe4c83ce3b728a67f6b0f9d18be32b25146aa89116634df5145ad4",
+    "zh:f569b65999264a9416862bca5cd2a6177d94ccb0424f3a4ef424428912b9cb3c",
+    "zh:faf23e45f0090eef8ba28a8aac7ec5d4fdf11a36c40a8d286304567d71c1e7db",`,
+}
+
+func sameLockHashes(got, want []string) bool {
+	got, want = slices.Clone(got), slices.Clone(want)
+	slices.Sort(got)
+	slices.Sort(want)
+	return slices.Equal(got, want)
+}
 
 // providerLockProblems holds the tracked files to the rule: each directory
 // whose .tf files require a registry provider pins it to an exact version
@@ -114,16 +201,36 @@ func providerLockProblems(files map[string]string) []string {
 			problems = append(problems, fmt.Sprintf("%s requires a provider from a registry and has no tracked %s. Run terraform providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_amd64 -platform=darwin_arm64 there and commit it", dir, lockName))
 			continue
 		}
+		locks, err := registryLocks(lockName, lock)
+		if err != nil {
+			problems = append(problems, err.Error())
+			continue
+		}
 		locked := map[string]string{}
-		for _, m := range lockProvider.FindAllStringSubmatch(lock, -1) {
-			body := m[2]
-			version := ""
-			if v := lockVersion.FindStringSubmatch(body); v != nil {
-				version = v[1]
+		for source, entry := range locks {
+			version := entry.version
+			locked[source] = version
+			h1, zh := []string{}, []string{}
+			for _, hash := range entry.hashes {
+				if strings.HasPrefix(hash, "h1:") {
+					h1 = append(h1, `"`+hash+`"`)
+				} else {
+					zh = append(zh, `"`+hash+`"`)
+				}
 			}
-			locked[strings.ToLower(m[1])] = version
-			if len(lockH1.FindAllString(body, -1)) < 4 || len(lockZH.FindAllString(body, -1)) == 0 {
-				problems = append(problems, fmt.Sprintf("%s locks %s without h1 checksums for four platforms and its zh checksums", lockName, m[1]))
+			distinct := map[string]bool{}
+			for _, hash := range h1 {
+				distinct[hash] = true
+			}
+			if len(h1) < 4 || len(distinct) < 4 || len(zh) == 0 {
+				problems = append(problems, fmt.Sprintf("%s locks %s without h1 checksums for four platforms (four distinct values) and its zh checksums", lockName, source))
+			}
+			pin, pinned := pinnedRegistryHashes[source+"@"+version]
+			switch {
+			case !pinned:
+				problems = append(problems, fmt.Sprintf("%s locks %s at %s without a pinned checksum set", lockName, source, version))
+			case !sameLockHashes(h1, lockH1.FindAllString(pin, -1)) || !sameLockHashes(zh, lockZH.FindAllString(pin, -1)):
+				problems = append(problems, fmt.Sprintf("%s locks %s at %s with hashes that don't match the pinned release", lockName, source, version))
 			}
 		}
 		for _, source := range slices.Sorted(maps.Keys(need[dir])) {
@@ -206,6 +313,36 @@ func TestRegistryProvidersAreLockedRefuse(t *testing.T) {
 			problems := providerLockProblems(edited)
 			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, c.want) }) {
 				t.Fatalf("no problem says %q: %q", c.want, problems)
+			}
+		})
+	}
+	for name, corrupt := range map[string]func(string) string{
+		"malformed hash list": func(lock string) string {
+			return strings.Replace(lock, "hashes = [", "hashes = \"malformed\"\n  expected_hashes = [", 1)
+		},
+		"repeated h1": func(lock string) string {
+			return lockH1.ReplaceAllString(lock, `"h1:`+strings.Repeat("A", 43)+`="`)
+		},
+		"all-zero archive hashes": func(lock string) string {
+			return lockZH.ReplaceAllString(lock, `"zh:`+strings.Repeat("0", 64)+`"`)
+		},
+		"wrong archive hash": func(lock string) string {
+			return strings.Replace(lock, "zh:0af928d776eb269b192dc0ea0f8a3f0f5ec117224cd644bdacdc682300f84ba0",
+				"zh:1af928d776eb269b192dc0ea0f8a3f0f5ec117224cd644bdacdc682300f84ba0", 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			edited := maps.Clone(files)
+			const lockName = nodes + ".terraform.lock.hcl"
+			edited[lockName] = corrupt(files[lockName])
+			if edited[lockName] == files[lockName] {
+				t.Fatal("the corruption didn't change the lock")
+			}
+			problems := providerLockProblems(edited)
+			if !slices.ContainsFunc(problems, func(p string) bool {
+				return strings.Contains(p, lockName) && strings.Contains(p, "hashicorp/kubernetes")
+			}) {
+				t.Fatalf("corruption produced no named lock problem: %q", problems)
 			}
 		})
 	}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -85,6 +86,28 @@ func TestThePlatformTransportKeepsGoDefaults(t *testing.T) {
 		t.Error("two calls returned the same pool")
 	}
 	sameAsGoDefaults(t, own, shared)
+}
+
+func TestTheFallbackTransportUsesProxyEnvironment(t *testing.T) {
+	if os.Getenv("PROXY_FALLBACK_HELPER") == "1" {
+		req, err := http.NewRequest(http.MethodGet, "https://nonloopback.example.invalid", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy, err := goDefaultTransport().Proxy(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if proxy == nil || proxy.String() != "http://proxy.example:8080" {
+			t.Fatalf("fallback proxy URL = %v, want http://proxy.example:8080", proxy)
+		}
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTheFallbackTransportUsesProxyEnvironment$")
+	cmd.Env = append(os.Environ(), "PROXY_FALLBACK_HELPER=1", "HTTPS_PROXY=http://proxy.example:8080", "NO_PROXY=", "no_proxy=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("isolated proxy check: %v\n%s", err, out)
+	}
 }
 
 // sameAsGoDefaults checks own carries every setting of Go's default

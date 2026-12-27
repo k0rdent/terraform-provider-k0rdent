@@ -448,6 +448,14 @@ func TestClusterListIncludesResourceWithoutPrivateState(t *testing.T) {
 		}
 		t.Fatalf("list returned %d resources, want one without diagnostics", len(got))
 	}
+	var attrs map[string]tftypes.Value
+	if err := got[0].resource.As(&attrs); err != nil {
+		t.Fatalf("decode the listed cluster: %v", err)
+	}
+	var state string
+	if err := attrs["state"].As(&state); err != nil || state != "active" {
+		t.Errorf("listed cluster state = %q, %v, want active from the cluster GET", state, err)
+	}
 }
 
 func identityValue(t *testing.T, server tfprotov6.ProviderServer, typeName string, set map[string]string) tftypes.Value {

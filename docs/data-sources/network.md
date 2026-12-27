@@ -28,7 +28,7 @@ data "k0rdent_network" "training" {
 
 # The VLAN id the network was created with. The API reports "auto" as written.
 output "vlan" {
-  description = "Resolved VLAN ID for the EVPN network."
+  description = "VLAN setting returned for the EVPN network, which can remain \"auto\" after import."
   value       = data.k0rdent_network.training.vlan_id
 }
 

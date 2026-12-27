@@ -566,12 +566,7 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 	}
 	resp.Diagnostics.Append(recordFailed(ctx, resp.Private, state.State.ValueString(), state.failed)...)
 	if resp.Private != nil && a.uid != "" {
-		record.UID = a.uid
-		record.observeTag(a.uid, state.createToken)
-		if state.State.ValueString() == string(k0rdent.ClusterStateActive) {
-			record.forgetFailure()
-		}
-		resp.Diagnostics.Append(record.save(ctx, resp.Private)...)
+		resp.Diagnostics.Append(record.saveRead(ctx, req.Private, resp.Private, a.snapshot(), state.createToken)...)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }

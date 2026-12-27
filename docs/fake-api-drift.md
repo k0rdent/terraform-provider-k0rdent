@@ -17,9 +17,10 @@ or a different type. An exception in `ci/fake-drift-accepted.json` names an
 operation, the field path and the side that alone has it, or `type` for a
 type difference. A field ending in an asterisk matches a prefix. The
 exception records why the difference is expected, such as an optional field
-missing from the fixture data. An exception that matches nothing fails a
-full comparison.
+missing from the fixture data. Full comparisons fail stale accepted entries
+that match nothing. By contrast, partial comparisons only report unseen
+accepted entries, since the absent operations may be outside their scope.
 
-An exception with a deployment applies only to that real API run. An exception
-with no deployment applies to both kind and hardware. The hardware and kind
-runs each keep their own exceptions current.
+An exception with `"landscape": "hardware"` applies only to that real API run.
+An exception with no `landscape` applies to both kind and hardware. The
+hardware and kind runs each keep their own exceptions current.
