@@ -20,8 +20,6 @@ type privateWriter interface {
 // name. what names it in the error for a value that can't be encoded.
 type privateKey[T any] struct{ name, what string }
 
-// get is the value held, and whether there is one. Nothing held, or something
-// that doesn't decode, is the zero value.
 func (k privateKey[T]) get(ctx context.Context, private privateState) (T, bool) {
 	var v T
 	if absent(private) {
@@ -42,7 +40,6 @@ func (k privateKey[T]) set(ctx context.Context, private privateWriter, v T) diag
 	raw, err := json.Marshal(v)
 	if err != nil {
 		var diags diag.Diagnostics
-		// Local: the provider could not encode its own record.
 		diags.AddError("Could not record "+k.what, err.Error())
 		return diags
 	}

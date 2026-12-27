@@ -64,7 +64,10 @@ func (d *doctor) getenv(k string) string {
 
 func (d *doctor) lookPath(name string) string {
 	for _, dir := range filepath.SplitList(d.getenv("PATH")) {
-		p := filepath.Join(cmp.Or(dir, "."), name)
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		p := filepath.Join(dir, name)
 		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
 			return p
 		}
@@ -191,7 +194,7 @@ var (
 
 func (d *doctor) tierOne() {
 	if executable := d.lookPath("make"); executable != "" {
-		// #nosec G204 -- Doctor selects make from its diagnostic PATH. quiet pins the command to the absolute regular file and --version is fixed.
+		// #nosec G204 -- lookPath checks the absolute path to a regular make executable on the diagnostic PATH. The --version argument is fixed.
 		v := d.output(exec.Command(executable, "--version"))
 		d.good(firstLine(v))
 	} else {
@@ -202,7 +205,7 @@ func (d *doctor) tierOne() {
 	}
 
 	executable := d.lookPath("go")
-	// #nosec G204 -- Doctor selects Go from its diagnostic PATH. quiet pins the absolute regular file and env GOVERSION is fixed.
+	// #nosec G204 -- lookPath checks the absolute path to a regular Go executable on the diagnostic PATH. The env GOVERSION arguments are fixed.
 	v := strings.TrimPrefix(strings.TrimSpace(d.output(exec.Command(executable, "env", "GOVERSION"))), "go")
 	switch {
 	case executable == "":
@@ -229,7 +232,7 @@ func (d *doctor) tierOne() {
 		d.hint(hints["terraform"])
 		d.tier1++
 	} else {
-		// #nosec G204 -- Doctor's lookPath checks for a regular executable on its diagnostic PATH. quiet pins the path and version is fixed.
+		// #nosec G204 -- lookPath checks the absolute path to a regular Terraform or OpenTofu executable on the diagnostic PATH. The version argument is fixed.
 		out := d.output(exec.Command(executable, "version"))
 		var version string
 		if fields := strings.Fields(firstLine(out)); len(fields) > 1 {
@@ -252,7 +255,7 @@ func (d *doctor) checkLinter() {
 		d.tier1++
 		return
 	}
-	// #nosec G204 -- Doctor selects golangci-lint from its diagnostic PATH. quiet pins the absolute regular file and version is fixed.
+	// #nosec G204 -- lookPath checks the absolute path to a regular golangci-lint executable on the diagnostic PATH. The version argument is fixed.
 	out := d.output(exec.Command(executable, "version"))
 	ver, goVer := "", ""
 	if m := lintVersion.FindStringSubmatch(out); m != nil {
@@ -389,14 +392,14 @@ func (d *doctor) tierTwo() {
 
 	const kindMinCPU = 6
 	if executable := d.lookPath(toolDocker); executable != "" {
-		// #nosec G204 -- Doctor selects Docker from its diagnostic PATH. quiet pins the absolute regular file and supplies fixed version and format arguments.
+		// #nosec G204 -- lookPath checks the absolute path to a regular Docker executable on the diagnostic PATH. The version and format arguments are fixed.
 		if _, running := quiet.Run(d.env, d.repo, exec.Command(executable, "version", "--format", "{{.Server.Version}}")); !running {
 			d.warn("docker is installed but the daemon is not running")
 			d.hint(hints["daemon"])
 			d.tier2++
 		} else {
 			d.good("docker daemon is running")
-			// #nosec G204 -- Doctor selects Docker from its diagnostic PATH. quiet pins the absolute regular file and supplies fixed info and format arguments.
+			// #nosec G204 -- lookPath checks the absolute path to a regular Docker executable on the diagnostic PATH. The info and format arguments are fixed.
 			out := d.output(exec.Command(d.lookPath(toolDocker), "info", "--format", "{{.NCPU}}"))
 			cpus, err := strconv.Atoi(strings.TrimSpace(out))
 			switch {

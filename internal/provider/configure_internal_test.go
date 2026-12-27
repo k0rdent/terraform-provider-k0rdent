@@ -60,8 +60,6 @@ func configWith(t *testing.T, obj tftypes.Object, attrs map[string]tftypes.Value
 
 func str(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
 
-// configure runs the real Configure against a config and an injected
-// environment, and returns the Meta it produced.
 func configure(t *testing.T, attrs map[string]tftypes.Value, env map[string]string) (*Meta, fwprovider.ConfigureResponse) {
 	t.Helper()
 
@@ -74,7 +72,6 @@ func configure(t *testing.T, attrs map[string]tftypes.Value, env map[string]stri
 	return metaFrom(t, resp), resp
 }
 
-// metaFrom returns the Meta Configure produced, or nil when it produced none.
 func metaFrom(t *testing.T, resp fwprovider.ConfigureResponse) *Meta {
 	t.Helper()
 
@@ -298,7 +295,6 @@ func (f *fakeAPI) stringValue(t *testing.T, v *atomic.Value) string {
 	return s
 }
 
-// grant returns the body of the most recent mint.
 func (f *fakeAPI) grant(t *testing.T) map[string]any {
 	t.Helper()
 

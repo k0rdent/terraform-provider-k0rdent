@@ -13,7 +13,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-func (u *clusterUpdate) finishPending(ctx context.Context) (resumed resumable[clusterModel], done bool) {
+func (u *clusterUpdate) finishPending(ctx context.Context, editContext func() context.Context) (resumed resumable[clusterModel], done bool) {
 	r, plan, resp := u.r, u.plan, u.resp
 	if u.unconfirmed && u.state.State.ValueString() == stateDeleting {
 		resp.Diagnostics.Append(tearingDownCluster(stateDeleting).diagnostics...)
@@ -52,13 +52,13 @@ func (u *clusterUpdate) finishPending(ctx context.Context) (resumed resumable[cl
 		},
 	}
 
-	if u.unconfirmed || u.state.State.ValueString() == creatingState || u.record.pending() && u.state.State.ValueString() == failedState {
+	if u.resumesCreate() {
 		if !resumed.finish(ctx, *u.req, resp) {
 			// Preflight may already have seen settlement. Confirm that
 			// observation before calculating any edits against it.
-			return resumed, u.unconfirmed && u.stopOnChangedSettlement(ctx, resumed)
+			return resumed, u.unconfirmed && u.stopOnChangedSettlement(ctx, editContext, resumed)
 		}
-		done = u.stopAfterRecovery(ctx, &resumed, classified)
+		done = u.stopAfterRecovery(ctx, editContext, &resumed, classified)
 		return resumed, done
 	}
 	return resumed, !u.mixed && resumed.finish(ctx, *u.req, resp)

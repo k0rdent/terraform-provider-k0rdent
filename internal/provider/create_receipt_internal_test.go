@@ -220,7 +220,6 @@ var bodyReceiptShapes = []struct {
 	{"text/plain", func(string) string { return "created" }},
 }
 
-// bodyReceiptIDs are the two ways a create gets its id.
 var bodyReceiptIDs = []struct {
 	name string
 	id   tftypes.Value

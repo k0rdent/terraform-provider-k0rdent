@@ -11,7 +11,6 @@ import (
 	"testing"
 )
 
-// statusNumber is a three-digit HTTP status as prose writes one.
 var statusNumber = regexp.MustCompile(`\b[1-5][0-9]{2}\b`)
 
 // answersToAResentDelete are the statuses the section names as what a DELETE
@@ -19,7 +18,6 @@ var statusNumber = regexp.MustCompile(`\b[1-5][0-9]{2}\b`)
 // statuses it retries, so the section may name them in any paragraph.
 var answersToAResentDelete = map[string]bool{"204": true, "409": true}
 
-// notRetriedLead opens the paragraph that names what isn't retried.
 const notRetriedLead = "Nothing else is retried"
 
 // everyRetriedStatusIsDocumented holds the "Behavior under load" section of

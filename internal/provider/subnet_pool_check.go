@@ -49,14 +49,8 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	if meta == nil || meta.Client == nil || req.Plan.Raw.IsNull() {
 		return
 	}
-	var pool, region types.String
-	var length types.Int64
-	if resp.Plan.GetAttribute(ctx, path.Root(nameAddressPool), &pool).HasError() ||
-		resp.Plan.GetAttribute(ctx, path.Root(namePrefixLength), &length).HasError() ||
-		resp.Plan.GetAttribute(ctx, path.Root(nameRegion), &region).HasError() {
-		return
-	}
-	if pool.IsUnknown() || pool.IsNull() || length.IsUnknown() || length.IsNull() {
+	pool, region, length, ok := plannedSubnetAllocation(ctx, resp.Plan)
+	if !ok {
 		return
 	}
 	if !subnetAllocationChanged(ctx, req.State, pool, length) {
@@ -77,6 +71,20 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 		return
 	}
 	resp.Diagnostics.Append(subnetPoolProblems(id, got, length.ValueInt64())...)
+}
+
+func plannedSubnetAllocation(ctx context.Context, plan tfsdk.Plan) (types.String, types.String, types.Int64, bool) {
+	var pool, region types.String
+	var length types.Int64
+	if plan.GetAttribute(ctx, path.Root(nameAddressPool), &pool).HasError() ||
+		plan.GetAttribute(ctx, path.Root(namePrefixLength), &length).HasError() ||
+		plan.GetAttribute(ctx, path.Root(nameRegion), &region).HasError() {
+		return pool, region, length, false
+	}
+	if pool.IsUnknown() || pool.IsNull() || length.IsUnknown() || length.IsNull() {
+		return pool, region, length, false
+	}
+	return pool, region, length, true
 }
 
 func subnetAllocationChanged(ctx context.Context, state tfsdk.State, pool types.String, length types.Int64) bool {

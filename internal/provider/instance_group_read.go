@@ -14,8 +14,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
-// read reads the group into state. The held UID, when private state has one,
-// is the UID a refresh expects in place of the prior state's.
 func (g heldGroup) read(ctx context.Context, prior instanceGroupModel, mode instanceGroupReadMode) (instanceGroupModel, bool, diag.Diagnostics) {
 	r, target := g.r, g.target
 	got, diags := readObject(ctx, instanceGroupKind, r.reader(target, g.held.id))

@@ -39,6 +39,7 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 	}
 	markClusterVersionUnknown(ctx, resp)
 	markClusterPoolMetadataUnknown(ctx, resp)
+	r.keepUpgradedPoolMetadata(ctx, req, resp)
 	// Another attribute can require replacement even when the version
 	// change alone would be handled by the upgrade route.
 	update := poolBoundsUpdate{meta: r.meta, req: req, resp: resp, what: clusterTenantState, countAttr: nameNodeCount}
@@ -87,10 +88,44 @@ func keepManagedPoolMetadata(ctx context.Context, state tfsdk.State, resp *resou
 			continue
 		}
 		next, before := pool.Attributes(), old.Attributes()
-		for _, name := range []string{nameLabels, nameTaints} {
+		for _, name := range []string{nameLabels, nameEffectiveTaints} {
 			if next[name].IsUnknown() && before[name].IsNull() {
 				resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, poolsPath.AtMapKey(id).AtName(name), before[name])...)
 			}
+		}
+	}
+}
+
+// keepUpgradedPoolMetadata plans each pool the cluster has as keeping its
+// labels and taints through the upgrade, as the API says from v1.3.2-rc.2:
+// "A ClusterType upgrade does not change them." An earlier or unknown API
+// version can change them, and a pool state doesn't record has nothing to
+// keep, so those stay unknown.
+func (r *clusterResource) keepUpgradedPoolMetadata(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if r.meta == nil || !apiReportsPoolMetadata(r.meta.apiVersion) {
+		return
+	}
+	var prior clusterModel
+	if req.State.Get(ctx, &prior).HasError() || prior.UID.ValueString() == "" || !hasKnownValue(prior.NodePool) {
+		return
+	}
+	if deferred, _ := deferredPoolMetadataKey.get(ctx, req.Private); deferred {
+		return
+	}
+	poolsPath := path.Root(nameNodePool)
+	var planned types.Map
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, poolsPath, &planned)...)
+	if resp.Diagnostics.HasError() || !hasKnownValue(planned) {
+		return
+	}
+	recorded := prior.NodePool.Elements()
+	for id, value := range planned.Elements() {
+		old, kept := recorded[id].(types.Object)
+		if pool, ok := value.(types.Object); !ok || !hasKnownValue(pool) || !kept || !hasKnownValue(old) {
+			continue
+		}
+		for _, name := range []string{nameLabels, nameEffectiveTaints} {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, poolsPath.AtMapKey(id).AtName(name), old.Attributes()[name])...)
 		}
 	}
 }
@@ -108,6 +143,6 @@ func markClusterPoolMetadataUnknown(ctx context.Context, resp *resource.ModifyPl
 		}
 		poolPath := poolsPath.AtMapKey(name)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, poolPath.AtName(nameLabels), types.MapUnknown(types.StringType))...)
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, poolPath.AtName(nameTaints), types.ListUnknown(nodeTaintObjectType()))...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, poolPath.AtName(nameEffectiveTaints), types.ListUnknown(nodeTaintObjectType()))...)
 	}
 }

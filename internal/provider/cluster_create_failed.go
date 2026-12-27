@@ -48,7 +48,6 @@ type createVerdict struct {
 
 type createEvidence createRecord
 
-// createEvent is the evidence one create reply or observation adds.
 type createEvent interface {
 	kind(createRecord) createEventKind
 	snapshot() clusterNow
@@ -373,7 +372,6 @@ func readbackVerdict(id string, received receivedReadback, diagnostics diag.Diag
 	return uncertainCreate(uid, intent.state, intent.keep, diagnostics)
 }
 
-// receivedReadback is what a create's final cluster GET received.
 type receivedReadback struct {
 	intent   createReadbackIntent
 	failure  failedRead
@@ -382,8 +380,6 @@ type receivedReadback struct {
 	advanced evidenceResult
 }
 
-// verdict is the verdict a teardown or failure the GET received gives a
-// created cluster, and whether it showed one. An adopted cluster has neither.
 func (r receivedReadback) verdict() (createVerdict, bool) {
 	now := r.event.now
 	switch {

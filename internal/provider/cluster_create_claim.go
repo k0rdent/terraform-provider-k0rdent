@@ -25,7 +25,8 @@ func (cc clusterClaim) reconcile(ctx context.Context, answer clusterAnswer, resp
 	// Keep the update's intermediate results out of the Create response.
 	updateResp := &resource.UpdateResponse{State: resp.State, Private: resp.Private, Diagnostics: ds}
 	u := &clusterUpdate{r: r, resp: updateResp, h: h, plan: want, state: state, observed: state,
-		remoteToken: state.createToken, claimToken: claim.token, claimReceipt: claim.receipt, claim: claim}
+		remoteToken: state.createToken, claimToken: claim.token, claimReceipt: claim.receipt, claim: claim,
+		poolMetadata: claim.poolMetadata}
 	p := &objectPin{target: h.target, id: h.id, uid: h.uid, proof: proofFor(claim.token, claim.adoptedReceipt)}
 	ctx = u.permit(watchPin(ctx, p), p)
 	ctx = u.withResendCheck(ctx)
@@ -90,7 +91,9 @@ func (u *clusterUpdate) checkClaimResult(ctx context.Context, c cluster.Observat
 	change, _ := classifyRefChange(u.plan.ClusterType.ValueString(), boundRef(got), k0rdent.ClusterState(state))
 	_, _, lowered := storageLowered(u.plan, got)
 	settled := state == string(k0rdent.ClusterStateActive) && change == refUnchanged
-	if !settled || !u.claimedSettingsMatch(got, metadataDiffers, lowered) || unequalPools != "" {
+	kept, missing := poolMetadataUpdates(u.poolMetadata, c)
+	poolsKept := len(kept) != 0 || len(missing) != 0
+	if !settled || !u.claimedSettingsMatch(got, metadataDiffers, lowered) || unequalPools != "" || poolsKept {
 		ds.AddError("The claimed cluster did not reach the planned settings",
 			fmt.Sprintf("The platform still reports different settings for %q after the update.", u.h.id))
 	}
@@ -124,7 +127,7 @@ func (u *clusterUpdate) busySettingOnly(ctx context.Context) bool {
 	if onlyResumeExcept(u.req.Plan.Raw, u.req.State.Raw, onDestroyBusyAttribute) {
 		return true
 	}
-	if u.state.State.ValueString() != creatingState {
+	if u.state.State.ValueString() != creatingState || !poolMetadataRecorded(ctx, u.req.Config, u.req.State) {
 		return false
 	}
 	plan := planOverPrior(u.plan, u.state)

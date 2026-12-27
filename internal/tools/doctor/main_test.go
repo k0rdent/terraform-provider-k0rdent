@@ -198,6 +198,25 @@ func TestDoctorSucceedsOnAReadyHost(t *testing.T) {
 	}
 }
 
+func TestDoctorSkipsRelativePathEntries(t *testing.T) {
+	current, diagnostic, process := t.TempDir(), t.TempDir(), t.TempDir()
+	for dir, version := range map[string]string{current: "v0.0.1", diagnostic: "v1.2.3", process: "v9.9.9"} {
+		script := "#!/bin/sh\nprintf 'Terraform " + version + "\\n'\n"
+		if err := os.WriteFile(filepath.Join(dir, "terraform"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(current)
+	t.Setenv("PATH", process)
+
+	path := strings.Join([]string{".", "", diagnostic}, string(os.PathListSeparator))
+	var out bytes.Buffer
+	run([]string{"PATH=" + path}, "darwin", current, &out)
+	if !strings.Contains(out.String(), "ok   terraform v1.2.3\n") {
+		t.Fatalf("doctor did not run Terraform from the absolute diagnostic PATH entry:\n%s", &out)
+	}
+}
+
 func TestSetupGuideMatchesDoctorPrerequisites(t *testing.T) {
 	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join(repo, "TESTING.md"))

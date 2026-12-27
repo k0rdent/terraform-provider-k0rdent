@@ -85,7 +85,6 @@ func refuse(t *testing.T, w http.ResponseWriter, body string) {
 	}
 }
 
-// etags is the etag each PATCH carried.
 func (a *storeAPI) etags() []any {
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -49,10 +49,8 @@ type slowPlatform struct {
 	createState          string
 	accessToken          string
 	conflictOnCreate     bool
-	// answer, when set, rewrites each answer's body before it's sent.
-	answer func(r *http.Request, body map[string]any)
-	// readFailure answers a read of the object with this status once set.
-	readFailure int
+	answer               func(r *http.Request, body map[string]any)
+	readFailure          int
 }
 
 func (p *slowPlatform) settle() { p.set("active") }
@@ -338,10 +336,9 @@ func proposedValue(t *testing.T, config, prior tftypes.Value) tftypes.Value {
 }
 
 type protoPlan struct {
-	state   tftypes.Value
-	private []byte
-	replace []*tftypes.AttributePath
-	// warnings are the plan's warnings, summary and detail.
+	state    tftypes.Value
+	private  []byte
+	replace  []*tftypes.AttributePath
 	warnings []string
 }
 
@@ -798,8 +795,6 @@ func answerHoldsTheCluster(t *testing.T, answer applied, uid string) {
 	}
 }
 
-// nextPlanWaitsForTheCluster refreshes and plans from the answer: the in-place
-// update that waits for the same cluster, with no replacement.
 func nextPlanWaitsForTheCluster(t *testing.T, run *protocolRun, answer applied, uid string) {
 	t.Helper()
 	refreshed, private := run.read(answer.state, answer.private)
@@ -818,7 +813,6 @@ func nextPlanWaitsForTheCluster(t *testing.T, run *protocolRun, answer applied, 
 	}
 }
 
-// valueUID is a cluster value's uid attribute.
 func valueUID(t *testing.T, v tftypes.Value) string {
 	t.Helper()
 	var attrs map[string]tftypes.Value

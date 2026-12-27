@@ -12478,53 +12478,15 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "MapNestedAttribute",
-          "MarkdownDescription": "Node counts keyed by pool ID. Supply a count for every pool whose `node_count_default` is null. For other pools, omit the key to use the ClusterType default at creation. Terraform checks for count drift only on pools you name.\n\nChanging a worker count requests an in-place resize. Control-plane pools cannot scale. See [Known platform limitations](#known-platform-limitations) before resizing an empty pool. **Known gap.** The platform exposes the machine type by name only. To choose a pool for its hardware, write the pool ID as a literal. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Constraints:** Each pool id must use lowercase letters, digits and hyphens. Start with a letter. End with a letter or digit. Use at most 63 characters.",
+          "MarkdownDescription": "Node counts, labels and taints keyed by pool ID. Supply a count for every pool whose `node_count_default` is null. For other pools, omit the key to use the ClusterType default at creation. Terraform checks for count drift only on pools you name.\n\nChanging a worker count requests an in-place resize. Control-plane pools cannot scale. See [Known platform limitations](#known-platform-limitations) before resizing an empty pool. **Known gap.** The platform exposes the machine type by name only. To choose a pool for its hardware, write the pool ID as a literal. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Constraints:** Each pool id must use lowercase letters, digits and hyphens. Start with a letter. End with a letter or digit. Use at most 63 characters.",
           "NestedObject": {
             "Attributes": {
-              "labels": {
-                "Computed": true,
-                "DeprecationMessage": "",
-                "Description": "",
-                "Kind": "MapAttribute",
-                "MarkdownDescription": "Read-only Kubernetes labels reported for this worker pool. Null when the pool has no labels. If the platform omits a pool from your configuration in its response, the provider keeps the last known value. Without a prior value, this attribute is null. Labels require a ClusterTemplate built with the `cluster-nico` chart 0.11.2 or later.",
-                "Optional": false,
-                "PlanModifiers": [
-                  {
-                    "Description": "Once set to a non-null value, the value of this attribute in state will not change.",
-                    "MarkdownDescription": "Once set to a non-null value, the value of this attribute in state will not change."
-                  }
-                ],
-                "Required": false,
-                "Sensitive": false,
-                "Type": "types.MapType[basetypes.StringType]",
-                "Validators": [],
-                "WriteOnly": false
-              },
-              "node_count": {
-                "Computed": false,
-                "DeprecationMessage": "",
-                "Description": "",
-                "Kind": "Int64Attribute",
-                "MarkdownDescription": "Number of nodes in this pool. Must lie within the ClusterType pool's `node_count_min` and `node_count_max` where those are set. The plan checks known counts on creation and when a pool count changes. **Constraints:** Value must be at least 0.",
-                "Optional": false,
-                "PlanModifiers": [],
-                "Required": true,
-                "Sensitive": false,
-                "Type": "basetypes.Int64Type",
-                "Validators": [
-                  {
-                    "Description": "value must be at least 0",
-                    "MarkdownDescription": "value must be at least 0"
-                  }
-                ],
-                "WriteOnly": false
-              },
-              "taints": {
+              "effective_taints": {
                 "Computed": true,
                 "DeprecationMessage": "",
                 "Description": "",
                 "Kind": "ListNestedAttribute",
-                "MarkdownDescription": "Read-only Kubernetes taints reported for this worker pool. Null when the pool has no taints. If the platform omits a pool from your configuration in its response, the provider keeps the last known value. Without a prior value, this attribute is null.",
+                "MarkdownDescription": "The pool's whole set of taints as the platform's API reports it for the pool, including ClusterType defaults the configuration never wrote. Null when the pool has none. It isn't read from the cluster's Node objects. A taint a controller or `kubectl` puts on a Node, or removes from one, doesn't show here. Read this, not `taints`, for the pool's set.",
                 "NestedObject": {
                   "Attributes": {
                     "effect": {
@@ -12546,7 +12508,7 @@
                       "DeprecationMessage": "",
                       "Description": "",
                       "Kind": "StringAttribute",
-                      "MarkdownDescription": "Kubernetes taint key reported for this pool.",
+                      "MarkdownDescription": "Taint key, as the platform reports it for this pool.",
                       "Optional": false,
                       "PlanModifiers": [],
                       "Required": false,
@@ -12560,7 +12522,7 @@
                       "DeprecationMessage": "",
                       "Description": "",
                       "Kind": "StringAttribute",
-                      "MarkdownDescription": "Value associated with the taint key. Null when the taint has no value.",
+                      "MarkdownDescription": "Taint value. Null for a taint with no value.",
                       "Optional": false,
                       "PlanModifiers": [],
                       "Required": false,
@@ -12586,6 +12548,160 @@
                 "Type": "types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]]",
                 "Validators": [],
                 "WriteOnly": false
+              },
+              "labels": {
+                "Computed": true,
+                "DeprecationMessage": "",
+                "Description": "",
+                "Kind": "MapAttribute",
+                "MarkdownDescription": "Kubernetes labels this worker pool's nodes register with. Left out, the provider sends none and reads the pool's labels without planning a change. A new cluster's pool then takes its ClusterType's defaults, and a cluster a `create_token` claims keeps its own. Set, Terraform owns the pool's whole set, and `{}` removes them all. Removing the argument leaves the labels as they are. A change is made in place. See [Pool labels and taints](#pool-labels-and-taints). Labels require a ClusterTemplate built with the `cluster-nico` chart 0.11.2 or later. **Constraints:** Map must contain at most 64 elements. Each key uses Kubernetes label key syntax, and isn't reserved for the platform or refused to a node. No value is null. Each value uses Kubernetes label value syntax.",
+                "Optional": true,
+                "PlanModifiers": [
+                  {
+                    "Description": "Once set to a non-null value, the value of this attribute in state will not change.",
+                    "MarkdownDescription": "Once set to a non-null value, the value of this attribute in state will not change."
+                  }
+                ],
+                "Required": false,
+                "Sensitive": false,
+                "Type": "types.MapType[basetypes.StringType]",
+                "Validators": [
+                  {
+                    "Description": "map must contain at most 64 elements",
+                    "MarkdownDescription": "map must contain at most 64 elements"
+                  },
+                  {
+                    "Description": "each key uses Kubernetes label key syntax, and isn't reserved for the platform or refused to a node",
+                    "MarkdownDescription": "each key uses Kubernetes label key syntax, and isn't reserved for the platform or refused to a node"
+                  },
+                  {
+                    "Description": "no value is null",
+                    "MarkdownDescription": "no value is null"
+                  },
+                  {
+                    "Description": "each value uses Kubernetes label value syntax",
+                    "MarkdownDescription": "each value uses Kubernetes label value syntax"
+                  }
+                ],
+                "WriteOnly": false
+              },
+              "node_count": {
+                "Computed": false,
+                "DeprecationMessage": "",
+                "Description": "",
+                "Kind": "Int64Attribute",
+                "MarkdownDescription": "Number of nodes in this pool. Must lie within the ClusterType pool's `node_count_min` and `node_count_max` where those are set. The plan checks known counts on creation and when a pool count changes. **Constraints:** Value must be at least 0.",
+                "Optional": false,
+                "PlanModifiers": [],
+                "Required": true,
+                "Sensitive": false,
+                "Type": "basetypes.Int64Type",
+                "Validators": [
+                  {
+                    "Description": "value must be at least 0",
+                    "MarkdownDescription": "value must be at least 0"
+                  }
+                ],
+                "WriteOnly": false
+              },
+              "taints": {
+                "Computed": false,
+                "DeprecationMessage": "",
+                "Description": "",
+                "Kind": "ListNestedAttribute",
+                "MarkdownDescription": "Kubernetes taints this worker pool's nodes register with. Left out, the provider sends none and the pool keeps the taints it has, which `effective_taints` reports. A new cluster's pool then takes its ClusterType's defaults, and a cluster a `create_token` claims keeps its own. Set, Terraform owns the pool's whole set, and `[]` removes them all. Removing the argument after setting it removes them all too, and so does removing the pool's entry or the whole `node_pool`. Import leaves it null. A change is made in place. The platform reports taints sorted by key and effect. Reordering them in the configuration plans an update that sends nothing. See [Pool labels and taints](#pool-labels-and-taints). **Constraints:** List must contain at most 32 elements. Each key and effect pair appears once.",
+                "NestedObject": {
+                  "Attributes": {
+                    "effect": {
+                      "Computed": false,
+                      "DeprecationMessage": "",
+                      "Description": "",
+                      "Kind": "StringAttribute",
+                      "MarkdownDescription": "What happens to pods that don't tolerate this taint: `NoSchedule`, `PreferNoSchedule` or `NoExecute`. **Constraints:** Value must be one of: [\"NoSchedule\" \"PreferNoSchedule\" \"NoExecute\"].",
+                      "Optional": false,
+                      "PlanModifiers": [],
+                      "Required": true,
+                      "Sensitive": false,
+                      "Type": "basetypes.StringType",
+                      "Validators": [
+                        {
+                          "Description": "value must be one of: [\"NoSchedule\" \"PreferNoSchedule\" \"NoExecute\"]",
+                          "MarkdownDescription": "value must be one of: [\"NoSchedule\" \"PreferNoSchedule\" \"NoExecute\"]"
+                        }
+                      ],
+                      "WriteOnly": false
+                    },
+                    "key": {
+                      "Computed": false,
+                      "DeprecationMessage": "",
+                      "Description": "",
+                      "Kind": "StringAttribute",
+                      "MarkdownDescription": "Taint key, in Kubernetes label key syntax. **Constraints:** String length must be at most 317. Use Kubernetes label key syntax. An optional prefix is a DNS subdomain of at most 253 characters, then `/`. The name is 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit. Isn't a key Kubernetes or the platform sets itself.",
+                      "Optional": false,
+                      "PlanModifiers": [],
+                      "Required": true,
+                      "Sensitive": false,
+                      "Type": "basetypes.StringType",
+                      "Validators": [
+                        {
+                          "Description": "string length must be at most 317",
+                          "MarkdownDescription": "string length must be at most 317"
+                        },
+                        {
+                          "Description": "Use Kubernetes label key syntax. An optional prefix is a DNS subdomain of at most 253 characters, then `/`. The name is 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit.",
+                          "MarkdownDescription": "Use Kubernetes label key syntax. An optional prefix is a DNS subdomain of at most 253 characters, then `/`. The name is 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit."
+                        },
+                        {
+                          "Description": "isn't a key Kubernetes or the platform sets itself",
+                          "MarkdownDescription": "isn't a key Kubernetes or the platform sets itself"
+                        }
+                      ],
+                      "WriteOnly": false
+                    },
+                    "value": {
+                      "Computed": false,
+                      "DeprecationMessage": "",
+                      "Description": "",
+                      "Kind": "StringAttribute",
+                      "MarkdownDescription": "Taint value. Leave it out for a taint with no value. **Constraints:** String length must be at most 63. Use at most 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit, or leave it empty.",
+                      "Optional": true,
+                      "PlanModifiers": [],
+                      "Required": false,
+                      "Sensitive": false,
+                      "Type": "basetypes.StringType",
+                      "Validators": [
+                        {
+                          "Description": "string length must be at most 63",
+                          "MarkdownDescription": "string length must be at most 63"
+                        },
+                        {
+                          "Description": "Use at most 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit, or leave it empty.",
+                          "MarkdownDescription": "Use at most 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit, or leave it empty."
+                        }
+                      ],
+                      "WriteOnly": false
+                    }
+                  },
+                  "Kind": "NestedAttributeObject",
+                  "PlanModifiers": [],
+                  "Validators": []
+                },
+                "Optional": true,
+                "PlanModifiers": [],
+                "Required": false,
+                "Sensitive": false,
+                "Type": "types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]]",
+                "Validators": [
+                  {
+                    "Description": "list must contain at most 32 elements",
+                    "MarkdownDescription": "list must contain at most 32 elements"
+                  },
+                  {
+                    "Description": "each key and effect pair appears once",
+                    "MarkdownDescription": "each key and effect pair appears once"
+                  }
+                ],
+                "WriteOnly": false
               }
             },
             "Kind": "NestedAttributeObject",
@@ -12601,7 +12717,7 @@
           ],
           "Required": false,
           "Sensitive": false,
-          "Type": "types.MapType[types.ObjectType[\"labels\":types.MapType[basetypes.StringType], \"node_count\":basetypes.Int64Type, \"taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]]]]",
+          "Type": "types.MapType[types.ObjectType[\"effective_taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]], \"labels\":types.MapType[basetypes.StringType], \"node_count\":basetypes.Int64Type, \"taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]]]]",
           "Validators": [
             {
               "Description": "each pool id must use lowercase letters, digits and hyphens. Start with a letter. End with a letter or digit. Use at most 63 characters",
@@ -13109,7 +13225,7 @@
       "Description": "",
       "Kind": "Schema",
       "MarkdownDescription": "A Kubernetes cluster, created from a ClusterType in a project.\n\nRequires `region` and `project`, on the provider block or on this resource. Create, scale and destroy run asynchronously. The resource waits for each to settle, up to its `timeouts` block. Create and delete default to `3h`, the rest to the provider's `operation_timeout`.\n\nA timeout or interruption stops the wait. The operation can keep running. An interrupted wait for an accepted create with a verified UID keeps the row untainted by default. The next apply waits for the same cluster. A timeout taints a retained create row by default. Verify its UID before running `terraform untaint \u003caddress\u003e` to keep it. For an accepted create with a verified UID, `on_create_timeout = \"keep\"` preserves the row without taint after a timeout too. An unsettled claim leaves no new row before transfer. A later refusal can retain the UID and proposed receipt. Retry with the original token after settlement. Apply waits for an unfinished create when the plan schedules recovery. A refresh reporting `failed` follows `on_failed`. An unsuccessful GET cannot confirm failure. Use an active-state postcondition to require readiness.\n\nA token cannot prove the original UID after state loss. Anyone with tag access can copy it. Adoption checks the scope, token and returned UID. Without a held row, `adopt_only` requires explicit import. Check for another owner first. A regular claim also checks settings and transfers the receipt before success. A mismatch can require import. Without a durable token, a new random token can also fail proof and produce import advice. Check the replacement order before approval. A destroy-first replacement can delete the cluster and its workloads. A create-before-destroy replacement can claim the cluster or fail before deletion. A destroy that stops waiting leaves the cluster in state. After an accepted delete, the next `terraform destroy` waits for the same delete. A busy wait can expire before acceptance. A killed run can leave a cluster building without a state row. Check the platform before retrying. With the same durable `create_token` on the next apply, the provider checks the cluster again and can still refuse it.\n\nA failed create retained with [`on_create_timeout = \"keep\"`](#optional) is an exception to the provider's replacement guard. It can plan replacement without `allow_replace` when the failure policy allows it. The original non-cancelled execution, UID, completion time and failed state must still match. Terraform's own `-replace` and taint-driven replacement are outside that guard.\n\nThe platform deletes a cluster once its operation stops. If the cluster is `creating` or `updating`, destroy can request cancellation by default or wait under `on_destroy_busy`. The operation can finish before cancellation, and either path can time out. If the last refresh saw an operation, a plan that destroys the cluster warns before approval. So does a plan that replaces an untainted cluster. Cancellation stops the operation. A cancelled upgrade leaves the cluster `failed`. A plan that replaces a tainted cluster warns from the platform's read, since Terraform doesn't show the provider the tainted one. Only destroy requests cancellation automatically. This includes the destroy in a replacement. Set `on_destroy_busy = \"wait\"` to wait for the work to finish. To cancel it and keep the cluster, invoke the `k0rdent_cluster_cancel_operation` action.\n\n**What replaces it.** Changing `id` or `project` cannot be done in place and replaces the cluster. Some changes to `cluster_type`, `region` or `ssh_access` replace it too. `cluster_type`: only a different ClusterType can replace the cluster. A new version of the same ClusterType upgrades in place or is refused. `ssh_access`: replaced when it changes, unless state has no record of the nodes' users. To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. `allow_replace = true` doesn't change that. Deleting the old cluster removes its nodes and workloads. Check whether the plan creates or destroys first. So a plan that would replace it fails and names the attribute, unless `allow_replace = true` is set on the resource. Everything else changes in place.",
-      "Type": "types.ObjectType[\"adopt_only\":basetypes.BoolType, \"allow_replace\":basetypes.BoolType, \"api_endpoint\":basetypes.StringType, \"cluster_ca_certificate\":basetypes.StringType, \"cluster_type\":basetypes.StringType, \"cluster_type_resolved\":basetypes.StringType, \"create_receipt_digest\":basetypes.StringType, \"create_token\":basetypes.StringType, \"description\":basetypes.StringType, \"display_name\":basetypes.StringType, \"id\":basetypes.StringType, \"kubernetes_version\":basetypes.StringType, \"node_count\":basetypes.Int64Type, \"node_pool\":types.MapType[types.ObjectType[\"labels\":types.MapType[basetypes.StringType], \"node_count\":basetypes.Int64Type, \"taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]]]], \"on_create_timeout\":basetypes.StringType, \"on_destroy_busy\":basetypes.StringType, \"on_failed\":basetypes.StringType, \"project\":basetypes.StringType, \"region\":basetypes.StringType, \"security_groups\":types.ListType[basetypes.StringType], \"self_link\":basetypes.StringType, \"ssh_access\":types.SetType[types.ObjectType[\"display_name\":basetypes.StringType, \"ssh_public_key_refs\":types.ListType[basetypes.StringType], \"ssh_public_keys\":types.ListType[basetypes.StringType], \"sudo\":basetypes.StringType, \"username\":basetypes.StringType]], \"ssh_public_keys_wo\":types.MapType[types.ListType[basetypes.StringType]], \"state\":basetypes.StringType, \"storage_ceiling_gib\":basetypes.Int64Type, \"tags\":types.MapType[basetypes.StringType], \"tags_all\":types.MapType[basetypes.StringType], \"timeouts\":timeouts.Type, \"uid\":basetypes.StringType, \"vpc\":basetypes.StringType]",
+      "Type": "types.ObjectType[\"adopt_only\":basetypes.BoolType, \"allow_replace\":basetypes.BoolType, \"api_endpoint\":basetypes.StringType, \"cluster_ca_certificate\":basetypes.StringType, \"cluster_type\":basetypes.StringType, \"cluster_type_resolved\":basetypes.StringType, \"create_receipt_digest\":basetypes.StringType, \"create_token\":basetypes.StringType, \"description\":basetypes.StringType, \"display_name\":basetypes.StringType, \"id\":basetypes.StringType, \"kubernetes_version\":basetypes.StringType, \"node_count\":basetypes.Int64Type, \"node_pool\":types.MapType[types.ObjectType[\"effective_taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]], \"labels\":types.MapType[basetypes.StringType], \"node_count\":basetypes.Int64Type, \"taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]]]], \"on_create_timeout\":basetypes.StringType, \"on_destroy_busy\":basetypes.StringType, \"on_failed\":basetypes.StringType, \"project\":basetypes.StringType, \"region\":basetypes.StringType, \"security_groups\":types.ListType[basetypes.StringType], \"self_link\":basetypes.StringType, \"ssh_access\":types.SetType[types.ObjectType[\"display_name\":basetypes.StringType, \"ssh_public_key_refs\":types.ListType[basetypes.StringType], \"ssh_public_keys\":types.ListType[basetypes.StringType], \"sudo\":basetypes.StringType, \"username\":basetypes.StringType]], \"ssh_public_keys_wo\":types.MapType[types.ListType[basetypes.StringType]], \"state\":basetypes.StringType, \"storage_ceiling_gib\":basetypes.Int64Type, \"tags\":types.MapType[basetypes.StringType], \"tags_all\":types.MapType[basetypes.StringType], \"timeouts\":timeouts.Type, \"uid\":basetypes.StringType, \"vpc\":basetypes.StringType]",
       "Version": 6
     },
     "k0rdent_network": {

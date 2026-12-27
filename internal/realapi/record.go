@@ -335,33 +335,35 @@ func withoutGitRepoEnv(env []string) []string {
 
 func listRecordFiles(dir string, nul bool, specs []string) (string, error) {
 	if nul {
-		// #nosec G204 -- recordGitOutput checks the operation and pins Git to an absolute regular file. Pathspecs follow --.
+		// #nosec G204 -- recordGitOutput checks the Git operation, pins the absolute Git path, and disables fsmonitor. Pathspecs follow --.
 		return recordGitOutput(dir, exec.Command("git", append([]string{"ls-files", "--cached", "--others", "--exclude-standard", "-z", "--"}, specs...)...))
 	}
-	// #nosec G204 -- recordGitOutput checks the operation and pins Git to an absolute regular file. Pathspecs follow --.
+	// #nosec G204 -- recordGitOutput checks the Git operation, pins the absolute Git path, and disables fsmonitor. Pathspecs follow --.
 	return recordGitOutput(dir, exec.Command("git", append([]string{"ls-files", "--cached", "--others", "--exclude-standard", "--"}, specs...)...))
 }
 
 func hashRecordFiles(dir string, files []string) (string, error) {
 	// Git honors checkouts' clean filters and line-ending attributes for file operands.
-	// #nosec G204 -- recordGitOutput checks the Git operation and pins the selected absolute regular file. Git receives repository filenames after -- and preserves the checkout’s clean filters.
+	// #nosec G204 -- recordGitOutput checks the Git operation, pins the absolute Git path, and disables fsmonitor. Filenames follow -- and Git honors the checkout's clean filters.
 	return recordGitOutput(dir, exec.Command("git", append([]string{"hash-object", "--"}, files...)...))
 }
 
 func recordGitOutput(dir string, cmd *exec.Cmd) (string, error) {
-	if err := execpath.CheckGitOperation(cmd.Args[1:]); err != nil {
+	args := cmd.Args[1:]
+	if err := execpath.CheckGitOperation(args); err != nil {
 		return "", err
 	}
 	if err := execpath.Pin(cmd); err != nil {
 		return "", err
 	}
+	cmd.Args = append([]string{cmd.Args[0], "-c", "core.fsmonitor=false"}, args...)
 	cmd.Dir = dir
 	cmd.Env = withoutGitRepoEnv(os.Environ())
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", cmd.Args[1], err, stderr.String())
+		return "", fmt.Errorf("git %s: %w: %s", args[0], err, stderr.String())
 	}
 	return string(out), nil
 }

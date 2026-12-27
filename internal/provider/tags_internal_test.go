@@ -26,7 +26,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/securitygroup"
 )
 
-// tagMap is a known map of strings, or a null one for nil.
 func tagMap(t *testing.T, m map[string]string) types.Map {
 	t.Helper()
 	if m == nil {
@@ -851,7 +850,6 @@ func TestASecurityGroupUpdateThatChangesNothingSendsNothing(t *testing.T) {
 	}
 }
 
-// ingressValue is one ingress rule, typed from the schema.
 func ingressValue(t *testing.T, s resource.SchemaResponse) tftypes.Value {
 	t.Helper()
 	obj, ok := s.Schema.Type().TerraformType(context.Background()).(tftypes.Object)

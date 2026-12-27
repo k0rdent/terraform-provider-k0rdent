@@ -61,7 +61,7 @@ help: ## List targets
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: check
-check: hygiene pin-age-check dependency-age-check public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check sdk-godoc-check vet lint nolint-check test-provider-gosec deadcode test client-check docs-check docs-hcl-check provider-lint examples-fmt-check examples-lint vulncheck vulncheck-binary security-exceptions-check osv-check changelog-check actionlint zizmor build shellcheck install-syft-test signing-key-check-test repo-advisories ## The default local verification suite
+check: hygiene pin-age-check dependency-age-check public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check sdk-godoc-check vet lint nolint-check test-provider-gosec deadcode test client-check docs-check docs-hcl-check test-hcl-ratchet provider-lint examples-fmt-check examples-lint vulncheck vulncheck-binary security-exceptions-check osv-check changelog-check actionlint zizmor provider-file-size-check build shellcheck install-syft-test signing-key-check-test repo-advisories examples-python-check ## The default local verification suite
 
 # List the split SDK release checks for one resolved commit. Each machine uses
 # a detached worktree at that commit and records its results with the full SHA.
@@ -95,6 +95,7 @@ sdk-gates: ## List the SDK release checks for TREE=<sha>
 	  '  Hardware runs once on the final tree after fake and kind pass there. Use make test-hardware-release.' \
 	  '' 'Independent SDK verification' \
 	  '  SONAR_CI_RUN=1 SONAR_RESULT_OUT="$$RECEIPT" go test ./internal/repocheck -count=1 -v -run "^TestSonarCI$$"' \
+	  '  Run the paired mutation replay and planted checks in TESTING.md#sdk-verification.'
 
 .PHONY: vulncheck
 vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the release Go
@@ -289,7 +290,7 @@ test-fake-walkthrough: ## Run the Terraform walkthrough against the local fake
 test-fake-walkthrough-api: ## Run the API walkthrough against the local fake
 	@$(MAKE) --no-print-directory walkthrough-api-test ACC_REAL_CONFIRM=
 
-test-fake-plan-quality: ## Check refresh-only plans and the unknown-value budget
+test-fake-plan-quality: ## Check clean replans and in-place metadata changes
 	@$(MAKE) --no-print-directory plan-quality ACC_REAL_CONFIRM=
 
 test-fake-upgrade: ## Replan prior-release state against the local fake
@@ -342,15 +343,9 @@ test-hardware-release: ## Run the ordered hardware tiers and write their release
 # every go test flag it takes, for make drift too. RUN=<regexp> runs only the
 # tests it matches.
 #
-# A whole run records what each test did (internal/testmatrix) and compares
-# those cells with ci/testing-matrix-record.jsonl (internal/repocheck).
-# docs-check checks the page the canonical record generates. The page is
-# terraform's run, so TF_BIN=tofu, where some tests skip, neither records
-# nor checks, and nor does a run that RUN or a -run or -skip flag narrows,
-# which leaves the last whole run's record alone. testing-matrix rewrites
-# the canonical record and page instead of checking them.
-# testing-matrix-page rewrites only the page from the canonical record,
-# without the suite, after a change to the gap list.
+# A whole Terraform run records which tests exercise each schema cell.
+# PRs check gaps in the fresh observations. Release CI also checks the
+# canonical record and page, which make testing-matrix refreshes.
 #
 # A TF_BIN that isn't on PATH fails here, because an empty
 # TF_ACC_TERRAFORM_PATH would quietly run terraform instead.
@@ -410,6 +405,10 @@ testacc-pipeline-real: ## Pipeline acceptance tests against a real API. CREATES 
 .PHONY: testing-matrix
 testing-matrix: ## make testacc, rewriting the canonical matrix record and docs page instead of checking them
 	@$(MAKE) --no-print-directory testacc TF_BIN=terraform MATRIX_UPDATE=-update-matrix
+
+.PHONY: testing-matrix-check
+testing-matrix-check: ## Verify the testing matrix page against the release record
+	$(call MATRIX_CHECK,$(CANONICAL_MATRIX_RECORD))
 
 .PHONY: testing-matrix-page
 testing-matrix-page: ## Rewrite docs/testing-matrix.md from ci/testing-matrix-record.jsonl
@@ -639,6 +638,14 @@ endef
 gosec-check: ## Reject new native gosec findings, including AIX release code, against GOSEC_BASE
 	@$(call with-base,GOSEC_BASE,go run ./internal/tools/repoaudit gosec)
 
+.PHONY: complexity-check
+complexity-check: ## Reject newly complex Go functions against COMPLEXITY_BASE
+	@$(call with-base,COMPLEXITY_BASE,go run ./internal/tools/measure -complexity-base)
+
+.PHONY: provider-file-size-check
+provider-file-size-check: ## Reject handwritten provider Go files over 500 code lines
+	@go run ./internal/tools/measure -provider-file-size
+
 .PHONY: test-provider-gosec
 test-provider-gosec: ## Require zero unsuppressed gosec findings in the provider and print suppression reasons
 	go run ./internal/tools/repoaudit provider-gosec
@@ -648,16 +655,18 @@ measure: ## Measure each product for manual comparison
 	@GOTOOLCHAIN=go$(MODULE_GO_VERSION) go run ./internal/tools/measure
 
 .PHONY: deadcode
-deadcode: ## Fail on a function the provider binary never reaches that ci/deadcode-kept.tsv doesn't list, or a listed one it reaches
+deadcode: ## Fail on a function the provider binary never reaches that ci/deadcode-kept.tsv doesn't list
 	go test ./internal/repocheck/ -count=1 -run '^TestNoUnlistedDeadCode$$'
-
-.PHONY: provider-lint
-provider-lint: $(TFPROVIDERLINT) ## Run the pinned Terraform provider analyzer
-	@$(call with-base,PROVIDER_LINT_BASE,go run ./internal/tools/repoaudit provider-lint "$(TFPROVIDERLINT)")
 
 $(TFPROVIDERLINT):
 	mkdir -p "$(TOOLS_BIN)"
 	GOTOOLCHAIN=go$(MODULE_GO_VERSION) GOBIN="$(TOOLS_BIN)" go install github.com/bflad/tfproviderlint/cmd/tfproviderlint@$(TFPROVIDERLINT_VERSION)
+
+export PROVIDER_LINT_BASE ?= HEAD
+
+.PHONY: provider-lint
+provider-lint: $(TFPROVIDERLINT) ## Run the pinned Terraform provider analyzer
+	@$(call with-base,PROVIDER_LINT_BASE,go run ./internal/tools/repoaudit provider-lint "$(TFPROVIDERLINT)")
 
 $(TFLINT):
 	mkdir -p "$(TOOLS_BIN)"
@@ -666,6 +675,17 @@ $(TFLINT):
 $(TERRAFMT):
 	mkdir -p "$(TOOLS_BIN)"
 	GOTOOLCHAIN=go$(MODULE_GO_VERSION) GOBIN="$(TOOLS_BIN)" go install github.com/katbyte/terrafmt@$(TERRAFMT_VERSION)
+
+.PHONY: test-hcl-ratchet
+test-hcl-ratchet: $(TERRAFMT) ## Check static Terraform fixtures in Go source
+	GOTOOLCHAIN=go$(MODULE_GO_VERSION) go run ./internal/tools/repoaudit test-hcl-static "$(TERRAFMT)"
+	GOTOOLCHAIN=go$(MODULE_GO_VERSION) go test ./internal/repocheck -count=1 -run '^TestComposedHCLFixturesAreFormatted$$'
+
+.PHONY: examples-python-check
+examples-python-check: ## Reject Python files and interpreter calls in examples
+	go test ./internal/repocheck -count=1 -run '^TestExamplesDoNotRunPython$$'
+
+export EXAMPLES_BASE ?= HEAD
 
 .PHONY: examples-lint
 examples-lint: $(TFLINT) ## Lint the complete examples tree with pinned TFLint
@@ -1051,25 +1071,3 @@ client-sync: ## Re-cut the spec from the upstream Go client (CLIENTS_GO), then r
 clean: ## Remove build output
 	rm -f $(BINARY)
 	rm -rf dist .tools
-.PHONY: complexity-check
-complexity-check: ## Reject newly complex Go functions against COMPLEXITY_BASE
-	@$(call with-base,COMPLEXITY_BASE,go run ./internal/tools/measure -complexity-base)
-
-.PHONY: provider-file-size-check
-provider-file-size-check: ## Reject handwritten provider Go files over 500 code lines
-	@go run ./internal/tools/measure -provider-file-size
-
-.PHONY: test-hcl-ratchet
-test-hcl-ratchet: $(TERRAFMT) ## Check static Terraform fixtures in Go source
-	GOTOOLCHAIN=go$(MODULE_GO_VERSION) go run ./internal/tools/repoaudit test-hcl-static "$(TERRAFMT)"
-	GOTOOLCHAIN=go$(MODULE_GO_VERSION) go test ./internal/repocheck -count=1 -run '^TestComposedHCLFixturesAreFormatted$$'
-
-.PHONY: examples-python-check
-examples-python-check: ## Reject Python files and interpreter calls in examples
-	go test ./internal/repocheck -count=1 -run '^TestExamplesDoNotRunPython$$'
-
-export EXAMPLES_BASE ?= HEAD
-
-.PHONY: testing-matrix-check
-testing-matrix-check: ## Verify the testing matrix page against the release record
-	$(call MATRIX_CHECK,$(CANONICAL_MATRIX_RECORD))

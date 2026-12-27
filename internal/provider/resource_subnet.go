@@ -366,8 +366,6 @@ func (r *subnetResource) poolIsRoutable(ctx context.Context, region string, ref 
 	return ok && pool.Routable
 }
 
-// waitForSettled waits for the subnet's CIDR, holding each answer in held
-// when it isn't nil.
 func (r *subnetResource) waitForSettled(ctx context.Context, target clusterTarget, networkID, id string, held *heldAnswer[network.Subnet]) error {
 	states := subnetStates
 	states.settle.missing = stateRule{verdict: keepWaiting}
@@ -437,7 +435,6 @@ func subnetState(ctx context.Context, s network.Subnet, networkID string, prior 
 	// A cluster-provisioned subnet reads back with no `addressPool`.
 	out.AddressPool = keepConfigured(prior.AddressPool, s.AddressPool)
 
-	// Keep a null for absent exclusions unless the plan or prior state recorded a list.
 	ranges, d := stringListOrNull(ctx, presentList(s.ExcludeRanges))
 	diags.Append(d...)
 	out.ExcludeRanges = ranges

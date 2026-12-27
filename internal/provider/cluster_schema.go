@@ -132,7 +132,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.Map{mapplanmodifier.UseStateForUnknown()},
-				MarkdownDescription: "Node counts keyed by pool ID. Supply a count for every pool whose `node_count_default` is null. " +
+				MarkdownDescription: "Node counts, labels and taints keyed by pool ID. Supply a count for every pool whose `node_count_default` is null. " +
 					"For other pools, omit the key to use the ClusterType default at creation. Terraform checks for count drift only on pools you name.\n\n" +
 					"Changing a worker count requests an in-place resize. Control-plane pools cannot scale. " +
 					"See [Known platform limitations](#known-platform-limitations) before resizing an empty pool." +
@@ -147,28 +147,9 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 								"on creation and when a pool count changes.",
 							Validators: []validator.Int64{int64validator.AtLeast(0)},
 						},
-						nameLabels: schema.MapAttribute{
-							Computed:      true,
-							ElementType:   types.StringType,
-							PlanModifiers: []planmodifier.Map{mapplanmodifier.UseNonNullStateForUnknown()},
-							MarkdownDescription: "Read-only Kubernetes labels reported for this worker pool. " +
-								"Null when the pool has no labels. " +
-								"If the platform omits a pool from your configuration in its response, the provider keeps the last known value. Without a prior value, this attribute is null. " +
-								"Labels require a ClusterTemplate built with the `cluster-nico` chart 0.11.2 or later.",
-						},
-						nameTaints: schema.ListNestedAttribute{
-							Computed:      true,
-							PlanModifiers: []planmodifier.List{listplanmodifier.UseNonNullStateForUnknown()},
-							MarkdownDescription: "Read-only Kubernetes taints reported for this worker pool. " +
-								"Null when the pool has no taints. " +
-								"If the platform omits a pool from your configuration in its response, the provider keeps the last known value. Without a prior value, this attribute is null.",
-							NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
-								nameTaintKey:   computedResourceString("Kubernetes taint key reported for this pool."),
-								nameTaintValue: computedResourceString("Value associated with the taint key. Null when the taint has no value."),
-								nameTaintEffect: computedResourceString("What happens to pods that don't tolerate this taint: " +
-									"`NoSchedule`, `PreferNoSchedule` or `NoExecute`."),
-							}},
-						},
+						nameLabels:          nodeLabelsAttribute(),
+						nameTaints:          nodeTaintsAttribute(),
+						nameEffectiveTaints: effectiveTaintsAttribute(),
 					},
 				},
 				Validators: []validator.Map{poolKeys()},

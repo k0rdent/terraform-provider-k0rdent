@@ -63,7 +63,6 @@ func TestEveryExampleMatchesItsSchema(t *testing.T) {
 	if check.files == 0 {
 		t.Fatalf("no examples found under %s", examplesDir)
 	}
-	// Every registered surface is configured by at least one example.
 	for key := range schemas {
 		if !check.checked[key] {
 			t.Errorf("no example configures %s", key)
@@ -212,9 +211,6 @@ var listArguments = map[string]bool{
 	"provider": true, "count": true, "for_each": true, "include_resource": true, "limit": true,
 }
 
-// checkList checks a `list` block in a .tfquery.hcl file: the type is
-// registered, its own arguments are Terraform's, and its `config` block
-// matches the list resource's schema.
 func checkList(b *hclsyntax.Block, schemas map[string]schemadocs.Surface) []string {
 	s, ok := schemas["list "+b.Labels[0]]
 	if !ok {
@@ -244,8 +240,6 @@ func checkList(b *hclsyntax.Block, schemas map[string]schemadocs.Surface) []stri
 	return out
 }
 
-// identitySchemas maps each resource with an identity to its identity
-// attributes.
 func identitySchemas(ctx context.Context) map[string]map[string]bool {
 	out := map[string]map[string]bool{}
 	for _, newResource := range New("docs")().Resources(ctx) {
@@ -267,8 +261,6 @@ func identitySchemas(ctx context.Context) map[string]map[string]bool {
 	return out
 }
 
-// checkImport checks an import block's identity keys against the resource's
-// identity schema.
 func checkImport(body *hclsyntax.Body, identities map[string]map[string]bool) []string {
 	to, ok := body.Attributes["to"]
 	if !ok {
@@ -300,7 +292,6 @@ func checkImport(body *hclsyntax.Body, identities map[string]map[string]bool) []
 	return out
 }
 
-// checkBody checks one block body against an attribute map and a block map.
 func checkBody(body *hclsyntax.Body, attrs, blocks reflect.Value, top bool) []string {
 	var out []string
 	for name, a := range body.Attributes {
@@ -489,8 +480,6 @@ func lookup(m reflect.Value, name string) reflect.Value {
 	return schemawalk.Concrete(m.MapIndex(reflect.ValueOf(name)))
 }
 
-// nestedOf returns the attribute and block maps inside a nested attribute or
-// block.
 func nestedOf(v reflect.Value) (attrs, blocks reflect.Value) {
 	holder := v
 	if obj := v.FieldByName("NestedObject"); obj.IsValid() && obj.Kind() == reflect.Struct {
@@ -538,9 +527,6 @@ func checkExampleLinks(t *testing.T, file, page string, registered map[string]sc
 	}
 }
 
-// referencedPages finds the surfaces an example refers to by address:
-// data.<prefix>x.name, ephemeral.<prefix>x.name, action.<prefix>x.name and
-// <prefix>x.name.
 func referencedPages(src string, registered map[string]schemadocs.Surface) []string {
 	ref := regexp.MustCompile(`\b(data\.|ephemeral\.|action\.)?(` + regexp.QuoteMeta(ResourcePrefix()) + `[a-z0-9_]+)\.[a-z_]`)
 	seen := map[string]bool{}
@@ -564,7 +550,6 @@ func referencedPages(src string, registered map[string]schemadocs.Surface) []str
 	return out
 }
 
-// boolField is a schema attribute's flag, such as Computed, by its field name.
 func boolField(v reflect.Value, name string) bool {
 	f := v.FieldByName(name)
 	return f.IsValid() && f.Bool()

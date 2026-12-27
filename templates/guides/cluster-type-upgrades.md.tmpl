@@ -34,10 +34,10 @@ Hosted control planes follow the same workflow and keep their HCPConfig settings
 
 - An upgrade that changes the cluster template returns HTTP 422 if a pool
   still uses a label or taint key reserved on its machines. The error names
-  the pool and key. The provider cannot change pool labels or taints in this
-  release. Call the API operation `updateCluster` directly with `nodePools`
-  to replace the pool's labels or taints without the reserved key, then retry
-  the upgrade.
+  the pool and key. Set that pool's `labels` or `taints` in `node_pool`,
+  whichever carries the key, to a set without it, such as `{}` or `[]`, and
+  apply that change. Then retry the upgrade. See
+  [Pool labels and taints](../resources/kubernetes_cluster.md#pool-labels-and-taints).
 - An upgrade returns HTTP 409 with reason `CONFLICT_STATE` while a node
   replacement on a standalone control plane is incomplete. Ask your platform
   operator to add the replacement node, then retry the upgrade.

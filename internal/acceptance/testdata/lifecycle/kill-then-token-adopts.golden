@@ -79,7 +79,7 @@ output:
     | The platform reports cluster "lc-kill-token" as `active`. Its create token equals the `create_token` this configuration supplied. If this plan lists a create for it and the token still matches, the provider adopts the cluster without sending a create request, records its UID and waits for it. A settled claim transfers its receipt before success and applies planned changes in place. An unsettled claim fails retryably with no new state row. Applying refuses a different ClusterType or changed `ssh_access` before any update. It refuses, with import advice when available, unexpected security groups, SSH users, or storage. A platform without the SSH access listing needs import instead. The usual update refusals still apply. An already failed cluster requires `on_create_timeout = "keep"`. If it lists a replace, check the order. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy cluster delete can request cancellation or wait under `on_destroy_busy`. Either can time out. If this state holds a tainted row you want to keep, verify its UID and untaint it before applying. Changing the timeout policy does not clear an earlier taint.
 plan:
   k0rdent_kubernetes_cluster.test [create]  replace=null
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_receipt_digest kubernetes_version node_count node_pool.control-plane.labels node_pool.control-plane.taints self_link state uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_receipt_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels self_link state uid vpc
 state:
   (no managed rows)
 
@@ -128,18 +128,20 @@ state:
     id = "lc-kill-token"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.control-plane.effective_taints = null
     node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
     node_pool.control-plane.taints = null
+    node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.effective_taints[0].key = "accelerator"
+    node_pool.gpu-workers.effective_taints[0].value = null
+    node_pool.gpu-workers.effective_taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.effective_taints[1].key = "gpu"
+    node_pool.gpu-workers.effective_taints[1].value = "reserved"
     node_pool.gpu-workers.labels.accelerator = "gpu"
     node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
-    node_pool.gpu-workers.taints[0].effect = "NoExecute"
-    node_pool.gpu-workers.taints[0].key = "accelerator"
-    node_pool.gpu-workers.taints[0].value = null
-    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
-    node_pool.gpu-workers.taints[1].key = "gpu"
-    node_pool.gpu-workers.taints[1].value = "reserved"
+    node_pool.gpu-workers.taints = null
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null

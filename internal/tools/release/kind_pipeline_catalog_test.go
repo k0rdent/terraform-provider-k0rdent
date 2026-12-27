@@ -67,15 +67,16 @@ type kindPipelinePool struct {
 func kindPipelinePools(mode string) []kindPipelinePool {
 	control := kindPipelinePool{name: "control-plane", role: "control-plane", cpu: 473, memory: 7351, count: 3}
 	gpu := kindPipelinePool{name: kindFixtureGPU, role: "worker", cpu: 479, memory: 7357, count: 2}
-	if mode == kindFixtureWalkthrough || mode == kindFixtureKilledUpdate {
+	system := kindPipelinePool{name: "cpu-worker", role: "worker", cpu: 478, memory: 7355, count: 1}
+	switch mode {
+	case kindFixtureKilledUpdate:
 		control.count = 1
 		return []kindPipelinePool{control, gpu}
+	case kindFixtureWalkthrough:
+		control.count = 1
+		system.name = "system-worker"
 	}
-	return []kindPipelinePool{
-		control,
-		{name: "cpu-worker", role: "worker", cpu: 478, memory: 7355, count: 1},
-		gpu,
-	}
+	return []kindPipelinePool{control, system, gpu}
 }
 
 var runLocalKindFixture = flag.Bool("local-kind-fixture", false, "exercise or clean up the isolated kind fixture")
@@ -350,8 +351,14 @@ func (f kindPipelineFixture) clusterTypeBody() map[string]any {
 			replicas = p.count
 		case kindFixtureGPU:
 			pool["nodeCountMin"], pool["nodeCountMax"] = 0, 2
+			if f.mode == kindFixtureWalkthrough {
+				pool["labels"] = map[string]string{"accelerator": "gpu", "node.kubernetes.io/gpu": "true"}
+				pool["taints"] = []map[string]string{{"key": "gpu", "value": "reserved", "effect": "NoSchedule"}}
+			}
 		case "cpu-worker":
 			pool["nodeCountMin"], pool["nodeCountMax"] = 1, 1
+		case "system-worker":
+			pool["nodeCountMin"], pool["nodeCountMax"], pool["nodeCountDefault"] = 0, 1, 0
 		}
 		pools = append(pools, pool)
 	}
@@ -583,7 +590,8 @@ func (f kindPipelineFixture) runWalkthrough(ctx context.Context, cli string) err
 	}
 	makeEnv["LIVE_CONFIRM"] = gateway.Host
 	makeEnv["TF_VAR_cluster_type_id"] = f.clusterType()
-	makeEnv["REAL_API_FAKE_RESERVED_CLUSTER_TYPES"] = "cpu-general,gpu-chain"
+	makeEnv["REAL_API_FAKE_RESERVED_CLUSTER_TYPES"] = "cpu-general,gpu-chain,walkthrough-two-workers"
+	makeEnv["REAL_API_POOL_METADATA_CLUSTER_TYPE"] = f.clusterType()
 	makeEnv["LIVE_WORKERS"] = "1"
 	makeEnv["LIVE_UPGRADE"] = "1"
 	makeEnv["LIVE_KEEP"] = "0"

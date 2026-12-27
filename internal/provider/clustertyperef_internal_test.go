@@ -233,7 +233,6 @@ func TestACosmeticHostDifferenceIsTheSameBinding(t *testing.T) {
 		}
 	}
 
-	// A genuinely different host still is one.
 	other := "https://api.other.example/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
 	if got := clusterTypeRefEquivalent(configured, other); got != refMismatch {
 		t.Errorf("a different host read as the same binding, got %v", got)

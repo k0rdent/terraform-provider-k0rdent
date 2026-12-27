@@ -935,7 +935,6 @@ func removedAttributes(before, after tftypes.Type, prefix string) []string {
 	return out
 }
 
-// elementOf looks through lists, sets and maps to what they hold.
 func elementOf(typ tftypes.Type) tftypes.Type {
 	for {
 		switch tt := typ.(type) {

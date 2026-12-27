@@ -37,15 +37,16 @@ state:
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.effective_taints[0].key = "accelerator"
+    node_pool.gpu-workers.effective_taints[0].value = null
+    node_pool.gpu-workers.effective_taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.effective_taints[1].key = "gpu"
+    node_pool.gpu-workers.effective_taints[1].value = "reserved"
     node_pool.gpu-workers.labels.accelerator = "gpu"
     node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
-    node_pool.gpu-workers.taints[0].effect = "NoExecute"
-    node_pool.gpu-workers.taints[0].key = "accelerator"
-    node_pool.gpu-workers.taints[0].value = null
-    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
-    node_pool.gpu-workers.taints[1].key = "gpu"
-    node_pool.gpu-workers.taints[1].value = "reserved"
+    node_pool.gpu-workers.taints = null
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -91,7 +92,7 @@ output:
     | Through version 3, one upgrade per version, each waited out before the next. If a step fails, the apply stops there and state records the version the cluster reached.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: cluster_type_resolved node_count node_pool.gpu-workers.labels node_pool.gpu-workers.taints
+    unknown: cluster_type_resolved node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
@@ -107,15 +108,16 @@ state:
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.effective_taints[0].key = "accelerator"
+    node_pool.gpu-workers.effective_taints[0].value = null
+    node_pool.gpu-workers.effective_taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.effective_taints[1].key = "gpu"
+    node_pool.gpu-workers.effective_taints[1].value = "reserved"
     node_pool.gpu-workers.labels.accelerator = "gpu"
     node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
-    node_pool.gpu-workers.taints[0].effect = "NoExecute"
-    node_pool.gpu-workers.taints[0].key = "accelerator"
-    node_pool.gpu-workers.taints[0].value = null
-    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
-    node_pool.gpu-workers.taints[1].key = "gpu"
-    node_pool.gpu-workers.taints[1].value = "reserved"
+    node_pool.gpu-workers.taints = null
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -195,15 +197,16 @@ state:
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.effective_taints[0].key = "accelerator"
+    node_pool.gpu-workers.effective_taints[0].value = null
+    node_pool.gpu-workers.effective_taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.effective_taints[1].key = "gpu"
+    node_pool.gpu-workers.effective_taints[1].value = "reserved"
     node_pool.gpu-workers.labels.accelerator = "gpu"
     node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
-    node_pool.gpu-workers.taints[0].effect = "NoExecute"
-    node_pool.gpu-workers.taints[0].key = "accelerator"
-    node_pool.gpu-workers.taints[0].value = null
-    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
-    node_pool.gpu-workers.taints[1].key = "gpu"
-    node_pool.gpu-workers.taints[1].value = "reserved"
+    node_pool.gpu-workers.taints = null
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -262,15 +265,16 @@ state:
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.effective_taints[0].key = "accelerator"
+    node_pool.gpu-workers.effective_taints[0].value = null
+    node_pool.gpu-workers.effective_taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.effective_taints[1].key = "gpu"
+    node_pool.gpu-workers.effective_taints[1].value = "reserved"
     node_pool.gpu-workers.labels.accelerator = "gpu"
     node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
-    node_pool.gpu-workers.taints[0].effect = "NoExecute"
-    node_pool.gpu-workers.taints[0].key = "accelerator"
-    node_pool.gpu-workers.taints[0].value = null
-    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
-    node_pool.gpu-workers.taints[1].key = "gpu"
-    node_pool.gpu-workers.taints[1].value = "reserved"
+    node_pool.gpu-workers.taints = null
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -329,15 +333,16 @@ state:
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.effective_taints[0].key = "accelerator"
+    node_pool.gpu-workers.effective_taints[0].value = null
+    node_pool.gpu-workers.effective_taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.effective_taints[1].key = "gpu"
+    node_pool.gpu-workers.effective_taints[1].value = "reserved"
     node_pool.gpu-workers.labels.accelerator = "gpu"
     node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
-    node_pool.gpu-workers.taints[0].effect = "NoExecute"
-    node_pool.gpu-workers.taints[0].key = "accelerator"
-    node_pool.gpu-workers.taints[0].value = null
-    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
-    node_pool.gpu-workers.taints[1].key = "gpu"
-    node_pool.gpu-workers.taints[1].value = "reserved"
+    node_pool.gpu-workers.taints = null
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -380,7 +385,7 @@ output:
   Plan: 1 to add, 0 to change, 1 to destroy.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["cluster_type"]]
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved kubernetes_version node_count node_pool.workers.labels node_pool.workers.taints self_link state uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved kubernetes_version node_count node_pool.workers.effective_taints node_pool.workers.labels self_link state uid vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
@@ -396,15 +401,16 @@ state:
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.effective_taints[0].key = "accelerator"
+    node_pool.gpu-workers.effective_taints[0].value = null
+    node_pool.gpu-workers.effective_taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.effective_taints[1].key = "gpu"
+    node_pool.gpu-workers.effective_taints[1].value = "reserved"
     node_pool.gpu-workers.labels.accelerator = "gpu"
     node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
-    node_pool.gpu-workers.taints[0].effect = "NoExecute"
-    node_pool.gpu-workers.taints[0].key = "accelerator"
-    node_pool.gpu-workers.taints[0].value = null
-    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
-    node_pool.gpu-workers.taints[1].key = "gpu"
-    node_pool.gpu-workers.taints[1].value = "reserved"
+    node_pool.gpu-workers.taints = null
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null

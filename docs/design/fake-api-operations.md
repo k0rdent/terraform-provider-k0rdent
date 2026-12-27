@@ -18,6 +18,21 @@ doesn't manage a subnet's tags.
   accounting still settling, then admits the same request.
   `fake-scale-unconfirmed` does the same with the 503 `UNAVAILABLE` of a
   pool size that can't be confirmed.
+- `fake-pool-metadata-fails` (`pool_metadata_writes.go`) fails a cluster's
+  `nodePools` change and settles it `active` with the pools' previous
+  labels and taints, as a change the cluster's template can't take does.
+  The cluster and operation report `INVALID_CONFIGURATION`, with the detail
+  in the message.
+- `fake-pool-metadata-rollback-unconfirmed` settles a failed or cancelled
+  `nodePools` change `failed` with reason `INTERNAL`, as the contract says
+  when the previous sets can't be confirmed back in place.
+- `fake-pool-metadata-cancel-early` settles a cancelled `nodePools` change
+  `failed` with reason `CANCELLED`, as a cancel that came before the change
+  began to run does.
+- `fake-legacy-reserved-taint` gives the `cpu-workers` pool the reserved
+  taint `node.kubernetes.io/not-ready:NoExecute` at create, as a cluster
+  built from a ClusterType stored before such keys were refused has. An
+  update that leaves out that pool's taints is refused with 422.
 - A cluster id carrying `no-subnets` gets a VPC with no network or subnet,
   as a cluster type with no subnets in its `networkSchema` does, so it has
   no default security group.

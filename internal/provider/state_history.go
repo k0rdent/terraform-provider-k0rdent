@@ -127,6 +127,7 @@ var stateHistories = map[string]stateHistory{
 				"ssh_access.ssh_public_key_refs": `["list","string"]`,
 				"node_pool.labels":               `["map","string"]`,
 				"node_pool.taints":               `["list",["object",{"effect":"string","key":"string","value":"string"}]]`,
+				"node_pool.effective_taints":     `["list",["object",{"effect":"string","key":"string","value":"string"}]]`,
 				"uid":                            stateTypeString,
 				nameAPIEndpoint:                  stateTypeString,
 				nameClusterCACertificate:         stateTypeString,

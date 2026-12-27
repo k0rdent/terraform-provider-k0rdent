@@ -265,7 +265,10 @@ func orZero[T any](p *T) T {
 }
 
 func (s *state) listNetworks(w http.ResponseWriter, r *http.Request) {
-	serveObjects(s, w, r, networkKind, networkList, networkJSON, nil)
+	vpc := r.URL.Query().Get("vpc")
+	serveObjects(s, w, r, networkKind, networkList, networkJSON, func(n *fakeNetwork) bool {
+		return vpc == "" || n.vpc == vpc
+	})
 }
 
 func (s *state) createNetwork(w http.ResponseWriter, r *http.Request) {
@@ -517,13 +520,19 @@ func (s *state) listVPCs(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	cluster := query.Get("clusterId")
 	group := query.Get("instanceGroupId")
+	owner := query.Get("owner")
+	ownerKind := query.Get("ownerKind")
+	ownerID := query.Get("ownerId")
 	if (cluster != "" || group != "") && s.consumeEmptyOwnedVPCList() {
 		vpcList.serve(w, r, []any{})
 		return
 	}
 	serveObjects(s, w, r, vpcKind, vpcList, vpcJSON, func(v *fakeVPC) bool {
 		return (cluster == "" || (v.ownerKind == "cluster" && v.ownerUID == cluster)) &&
-			(group == "" || (v.ownerKind == "instance_group" && v.ownerUID == group))
+			(group == "" || (v.ownerKind == "instance_group" && v.ownerUID == group)) &&
+			(owner == "" || v.ownerKind == owner) &&
+			(ownerKind == "" || v.ownerKind == ownerKind) &&
+			(ownerID == "" || v.ownerUID == ownerID)
 	})
 }
 

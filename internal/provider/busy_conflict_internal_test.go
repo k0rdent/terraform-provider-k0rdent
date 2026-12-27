@@ -38,7 +38,6 @@ type busyFake struct {
 	// reason is the details[].reason a path's refusal carries,
 	// CONFLICT_IN_USE when unset.
 	reason map[string]string
-	// writes counts the writes each path was sent.
 	writes map[string]int
 	// Record writes and missing reads so a retry can be checked against the preceding 404.
 	events []string
@@ -172,7 +171,6 @@ const (
 	groupPath  = groupsPath + "/g1"
 )
 
-// createPeering runs a peering Create against the fake, to remote.
 func createPeering(t *testing.T, f *busyFake, remote string, timeout time.Duration) resource.CreateResponse {
 	t.Helper()
 	return createPeeringWithMeta(t, remote, testClusterMeta(t, f.serve().URL, timeout))
@@ -335,7 +333,6 @@ func assertConflictReported(t *testing.T, diags diag.Diagnostics) {
 func TestABindingRefusedWhileTheVPCIsUpdatingIsSentAgain(t *testing.T) {
 	f := newBusyFake(t)
 	f.refusals[nearVPC] = 1
-	// The VPC is rendering when the first write is refused.
 	f.reads[nearVPC] = []string{"updating", "updating", "active"}
 	f.extra[nearVPC] = map[string]any{"securityGroups": []any{"g1"}, "uid": "00000000-0000-4000-8000-0000000000aa"}
 
@@ -501,10 +498,16 @@ var busyConflictDecisions = map[string]busyConflictDecision{
 	"updateCluster": {
 		says: "A `storage` raise on a cluster that is not `ACTIVE` answers this `409` without a reason; one " +
 			"whose quota accounting is still settling or whose ceiling changed concurrently answers the same " +
-			"and can be retried shortly.",
+			"and can be retried shortly. - A `nodePools` change on a cluster that is not `active`, or that " +
+			"anything else changed before the change could start, answers this `409` without a reason; " +
+			"re-read the cluster and retry.",
 		elsewhere: "the cluster resource sends a storage raise as a PATCH of its own after the security groups " +
 			"settle, and resends it after the cluster settles when it meets a 409 with no reason, " +
-			"CONFLICT_STATE or CONFLICT_VERSION, at most maxStorageRaises times (raiseStorage)",
+			"CONFLICT_STATE or CONFLICT_VERSION, at most maxStorageRaises times (raiseStorage). It sends a " +
+			"`nodePools` change as a PATCH of its own too, and when its read before the PATCH shows an " +
+			"operation still running it waits for the cluster to settle and compares the sets again " +
+			"(poolMetadataEntriesOnceSettled). A cluster that changes between that read and the PATCH " +
+			"still fails the apply with the 409, and the next apply reads it again",
 	},
 	"createFileStore": {
 		says: "`details[].reason` is `CONFLICT_DUPLICATE` when a store with the supplied `id` already exists " +
@@ -671,7 +674,6 @@ func TestABusyRetryNeedsAWaitingDecision(t *testing.T) {
 func TestABindingDestroyWhileTheVPCIsUpdatingIsSentAgain(t *testing.T) {
 	f := newBusyFake(t)
 	f.refusals[nearVPC] = 1
-	// The VPC is rendering when the first write is refused.
 	f.reads[nearVPC] = []string{"updating", "updating", "active"}
 	f.extra[nearVPC] = map[string]any{"securityGroups": []any{"g1"}, "uid": identityHeld}
 

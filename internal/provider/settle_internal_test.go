@@ -180,8 +180,6 @@ func TestAProvisionalVerdictIsHeldForTheWindow(t *testing.T) {
 	}
 }
 
-// deleting is widgets with a delete table and the state a running delete
-// reads, as a kind a resource deletes has.
 func deletingWidgets() stateKind[widget] {
 	k := widgets
 	k.resource, k.deleting = "widget", "deleting"

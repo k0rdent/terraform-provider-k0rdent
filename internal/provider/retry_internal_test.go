@@ -71,7 +71,6 @@ func (s *scriptedServer) calls() int {
 	return len(s.bodies)
 }
 
-// sleeps records every wait instead of taking it.
 type sleeps struct{ waits []time.Duration }
 
 func (s *sleeps) sleep(ctx context.Context, d time.Duration) error {
@@ -1280,7 +1279,6 @@ func TestReviewDeleteReconcilesWhenBackoffExceedsDeadline(t *testing.T) {
 	}
 }
 
-// droppingTransport drops the first connection before any answer.
 type droppingTransport struct {
 	base  http.RoundTripper
 	calls *int

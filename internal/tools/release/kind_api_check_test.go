@@ -72,7 +72,7 @@ printf 'live run received the API version\n'
 	t.Setenv("PATH", repo+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	var output bytes.Buffer
-	code := run([]string{"kind-api-check"}, env{}, &output, &output)
+	code := run([]string{"kind-api-check"}, env{"REAL_API_POOL_METADATA_CLUSTER_TYPE": "reserved-test"}, &output, &output)
 	if code != 0 || !strings.Contains(output.String(), "live run received the API version") {
 		t.Fatalf("kind check exited %d, want the live run with its API version:\n%s", code, &output)
 	}

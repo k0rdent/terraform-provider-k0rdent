@@ -44,8 +44,6 @@ import (
 // TestEverySpecConstraintIsCheckedAtPlanTime until it is bound or explained,
 // and a binding whose validator doesn't hold the line fails it too.
 
-// specConstraint is one constrained value: where it is, and the keywords that
-// constrain it.
 type specConstraint struct {
 	op, loc string
 	schema  map[string]any
@@ -53,7 +51,6 @@ type specConstraint struct {
 
 func (c specConstraint) key() string { return c.op + " " + c.loc }
 
-// constraintKeywords are the JSON Schema keywords that limit a value.
 var constraintKeywords = []string{
 	"enum", "const", "pattern", "minLength", "maxLength", "minimum", "maximum",
 	"exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minItems", "maxItems",
@@ -135,12 +132,15 @@ var specBindings = func() map[string]specBinding {
 	}
 	each([]string{"createCluster", "scaleCluster"}, "body.nodePools[].id", onResource(cluster, "node_pool", asKey))
 	each([]string{"createCluster", "scaleCluster"}, "body.nodePools[].nodeCount", onResource(cluster, "node_pool.node_count", asValue))
-	for _, loc := range []string{"body.nodePools[].labels", "body.nodePools[].labels{}", "body.nodePools[].taints",
-		"body.nodePools[].taints[].key", "body.nodePools[].taints[].value", "body.nodePools[].taints[].effect"} {
-		each([]string{"createCluster", "updateCluster"}, loc, notConfigurable("pool labels and taints are computed from the API response"))
-	}
-	b["updateCluster body.nodePools"] = notConfigurable("the provider sends node counts through scaleCluster and omits nodePools from cluster PATCHes")
-	b["updateCluster body.nodePools[].id"] = b["updateCluster body.nodePools"]
+	labelsAndTaints := []string{"createCluster", "updateCluster"}
+	each(labelsAndTaints, "body.nodePools[].labels", onResource(cluster, "node_pool.labels", asSize))
+	each(labelsAndTaints, "body.nodePools[].labels{}", onResource(cluster, "node_pool.labels", asElement))
+	each(labelsAndTaints, "body.nodePools[].taints", onResource(cluster, "node_pool.taints", asSize))
+	each(labelsAndTaints, "body.nodePools[].taints[].key", onResource(cluster, "node_pool.taints.key", asValue))
+	each(labelsAndTaints, "body.nodePools[].taints[].value", onResource(cluster, "node_pool.taints.value", asValue))
+	each(labelsAndTaints, "body.nodePools[].taints[].effect", onResource(cluster, "node_pool.taints.effect", asValue))
+	b["updateCluster body.nodePools"] = notConfigurable("the provider sends `nodePools` only when a configured pool's labels or taints differ, with one entry for each such pool, so the list it sends is never empty")
+	b["updateCluster body.nodePools[].id"] = onResource(cluster, "node_pool", asKey)
 	b["scaleCluster body.nodePools"] = notConfigurable("the provider scales only when a pool it manages changes, so the list it sends always has one")
 	each([]string{"createCluster", "updateCluster"}, "body.storage.ceilingGiB", onResource(cluster, "storage_ceiling_gib", asValue))
 	each([]string{"createCluster", "updateCluster"}, "body.securityGroups", onResource(cluster, "security_groups", asSize))
@@ -296,7 +296,6 @@ var specBindings = func() map[string]specBinding {
 // every list itself, and no configuration sets how.
 var pagingParameters = []string{"query:offset", "query:limit", "query:pageSize"}
 
-// bindingFor is a constraint's binding, and false when it has none.
 func bindingFor(c specConstraint) (specBinding, bool) {
 	if slices.Contains(pagingParameters, c.loc) {
 		return notConfigurable(paging), true
@@ -352,8 +351,6 @@ func specDocument(t *testing.T) map[string]any {
 	return doc
 }
 
-// asMap and asList read a decoded YAML node as the shape it should have, and
-// as empty when it hasn't.
 func asMap(v any) map[string]any {
 	if m, ok := v.(map[string]any); ok {
 		return m
@@ -368,7 +365,6 @@ func asList(v any) []any {
 	return nil
 }
 
-// resolve follows $ref until it reaches a schema.
 func resolve(doc map[string]any, node any) map[string]any {
 	for range 32 {
 		m, ok := node.(map[string]any)
@@ -388,7 +384,6 @@ func resolve(doc map[string]any, node any) map[string]any {
 	return nil
 }
 
-// specConstraints lists every constrained value in the operations named.
 func specConstraints(t *testing.T, doc map[string]any, ops []string) []specConstraint {
 	t.Helper()
 	byID, pathParams := specOperationIndex(doc)
@@ -631,7 +626,6 @@ func probeConstraint(c specConstraint, b specBinding, a any) []string {
 	return failures
 }
 
-// probe is one value to try: a string, a number, or a collection size.
 type probe struct {
 	str  string
 	num  int64
@@ -652,7 +646,6 @@ func (p probe) String() string {
 	return strconv.Quote(p.str)
 }
 
-// probes makes the values to try from a constraint's keywords.
 func probes(s map[string]any, mode probeMode) (refuse, accept []probe) {
 	if mode == asSize {
 		return sizeProbes(s)
@@ -666,6 +659,13 @@ func probes(s map[string]any, mode probeMode) (refuse, accept []probe) {
 func sizeProbes(s map[string]any) (refuse, accept []probe) {
 	lo, hasLo := intKeyword(s, "minItems")
 	hi, hasHi := intKeyword(s, "maxItems")
+	// An object's properties count as a map's elements.
+	if !hasLo {
+		lo, hasLo = intKeyword(s, "minProperties")
+	}
+	if !hasHi {
+		hi, hasHi = intKeyword(s, "maxProperties")
+	}
 	if hasLo && lo > 0 {
 		refuse = append(refuse, probe{kind: "size", size: int(lo) - 1})
 		accept = append(accept, probe{kind: "size", size: int(lo)})
@@ -745,8 +745,6 @@ var probeCorpus = []string{
 	"not-a-uuid", "00000000-0000-0000-0000-00000000000g", "inst-", "inst-XYZ",
 }
 
-// stringAcceptor reports whether the contract accepts a string under these
-// keywords.
 func stringAcceptor(s map[string]any) func(string) bool {
 	var re *regexp.Regexp
 	if p, ok := s["pattern"].(string); ok {
@@ -779,8 +777,6 @@ func isDateTime(v string) bool {
 	return err == nil
 }
 
-// sampleString makes a short value the keywords accept: the shortest match of
-// the pattern, padded to minLength.
 func sampleString(s map[string]any) (string, bool) {
 	ok := stringAcceptor(s)
 	sample := "a"
@@ -851,8 +847,6 @@ func classRune(ranges []rune) rune {
 	return ranges[0]
 }
 
-// padTo lengthens a sample to n characters with a filler the keywords still
-// accept, trying a few.
 func padTo(sample string, n int, ok func(string) bool) (string, bool) {
 	if len(sample) > n {
 		return "", false
@@ -883,8 +877,6 @@ func intKeyword(s map[string]any, k string) (int64, bool) {
 	return 0, false
 }
 
-// runValidators runs an attribute's own validators on one probe, placed as
-// the binding says, and reports whether they accepted it.
 func runValidators(a any, b specBinding, p probe) (bool, error) {
 	ctx := context.Background()
 	at := path.Root("probe")

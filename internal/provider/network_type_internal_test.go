@@ -65,7 +65,6 @@ func TestNetworkTypeFollowsTheFabric(t *testing.T) {
 		})
 	}
 
-	// A destroy plans nothing.
 	destroy := planmodifier.StringRequest{
 		Plan:      tfsdk.Plan{Raw: tftypes.NewValue(object, nil), Schema: s.Schema},
 		PlanValue: types.StringNull(),

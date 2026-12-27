@@ -361,10 +361,12 @@ has to change to remove it. In short:
   You can resize existing worker pools within their configured bounds, subject
   to the deployment's [scale-from-zero limits](../resources/kubernetes_cluster.md#known-platform-limitations).
   The platform selects which nodes to remove when a pool shrinks.
-- Node labels and taints. Terraform shows the pool defaults set by the
-  ClusterType operator. You can't edit them on the cluster resource.
-  A cluster's `tags` don't reach the nodes. Terraform can't detect changes
-  on live nodes. After scaling or replacing nodes, run
+- Labels and taints on a node. The cluster resource sets each worker pool's
+  `labels` and `taints`, the set the platform keeps for the pool's nodes. See
+  [Pool labels and taints](../resources/kubernetes_cluster.md#pool-labels-and-taints).
+  It reads and writes that set on the platform and never a Node, so Terraform
+  can't detect changes on live nodes. A cluster's `tags` don't reach the
+  nodes. After scaling or replacing nodes, run
   `kubectl describe node <node-name>` for each affected node. Check that
   the expected labels and persistent taints remain and that temporary
   taints have cleared once initialization finishes.

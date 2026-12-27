@@ -15,7 +15,6 @@ import (
 	vpcapi "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/vpc"
 )
 
-// resumeBindingRender reports whether the plan needs another write.
 func (r *vpcSecurityGroupsResource) resumeBindingRender(ctx context.Context, plan vpcSecurityGroupsModel,
 	result bindingApplyState, watch *vpcapi.BindingWatch, held string) bool {
 	dst, private, diags := result.state, result.private, result.diagnostics

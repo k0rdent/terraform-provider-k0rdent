@@ -5,15 +5,18 @@ import (
 	"context"
 	"slices"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
 )
 
 func planClusterPoolReadback(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, intent clusterVersionIntent) {
-	if inputsChanged(ctx, resp.Plan, req.State, []string{nameNodePool}, &resp.Diagnostics) ||
+	if poolCountsChange(ctx, resp.Plan, req.State, &resp.Diagnostics) ||
 		bindingMoves(ctx, resp.Plan, req.State, intent, &resp.Diagnostics) {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameNodeCount), types.Int64Unknown())...)
 	}
@@ -21,6 +24,35 @@ func planClusterPoolReadback(ctx context.Context, req resource.ModifyPlanRequest
 	if deferred, _ := deferredPoolMetadataKey.get(ctx, req.Private); deferred {
 		markClusterPoolMetadataUnknown(ctx, resp)
 	}
+}
+
+// poolCountsChange reports a plan whose node pools differ from state's in
+// their IDs or node counts, or aren't known. Only those can move the
+// cluster's total `node_count`. A pool's labels and taints can't.
+func poolCountsChange(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, diags *diag.Diagnostics) bool {
+	var planned, prior types.Map
+	diags.Append(plan.GetAttribute(ctx, path.Root(nameNodePool), &planned)...)
+	diags.Append(state.GetAttribute(ctx, path.Root(nameNodePool), &prior)...)
+	if diags.HasError() || planned.IsUnknown() || len(planned.Elements()) != len(prior.Elements()) {
+		return true
+	}
+	before := prior.Elements()
+	for id, pool := range planned.Elements() {
+		if !samePoolCount(pool, before[id]) {
+			return true
+		}
+	}
+	return false
+}
+
+func samePoolCount(planned, prior attr.Value) bool {
+	pool, isPool := planned.(types.Object)
+	old, existed := prior.(types.Object)
+	if !isPool || !existed || !hasKnownValue(pool) || !hasKnownValue(old) {
+		return false
+	}
+	count := pool.Attributes()[nameNodeCount]
+	return hasKnownValue(count) && count.Equal(old.Attributes()[nameNodeCount])
 }
 
 func planClusterCreateDefaults(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -44,7 +76,7 @@ func planClusterCreateDefaults(ctx context.Context, req resource.ModifyPlanReque
 	}
 }
 
-func (r *clusterResource) planCreatePoolMetadata(ctx context.Context, resp *resource.ModifyPlanResponse) {
+func (r *clusterResource) planCreatePoolMetadata(ctx context.Context, config tfsdk.Config, resp *resource.ModifyPlanResponse) {
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -61,8 +93,20 @@ func (r *clusterResource) planCreatePoolMetadata(ctx context.Context, resp *reso
 	if !ok {
 		return
 	}
+	// A create that may claim an existing cluster keeps that cluster's own
+	// sets, and one not pinned to a version may bind to a newer one whose pool
+	// has others. Both stay unknown until the apply reads the cluster.
+	var d diag.Diagnostics
+	if source.pin == "" || !configuredCreateToken(ctx, config, &d).IsNull() || d.HasError() {
+		return
+	}
+	// From v1.3.2-rc.2 the catalog leaves out a pool's labels or taints only
+	// when it has none, and the new cluster's pool copies that. An earlier
+	// API's catalog may not report them at all.
+	none := r.meta != nil && apiReportsPoolMetadata(r.meta.apiVersion)
 	for _, pool := range source.snapshot.NodePools {
 		if fields, ok := pending[pool.Id]; ok {
+			fields.absentIsNone = none
 			fields.fill(ctx, resp, pool)
 		}
 	}
@@ -70,6 +114,7 @@ func (r *clusterResource) planCreatePoolMetadata(ctx context.Context, resp *reso
 
 type unknownPoolFields struct {
 	labels, taints bool
+	absentIsNone   bool
 }
 
 func pendingPoolMetadata(pools types.Map) map[string]unknownPoolFields {
@@ -80,7 +125,7 @@ func pendingPoolMetadata(pools types.Map) map[string]unknownPoolFields {
 			continue
 		}
 		attrs := pool.Attributes()
-		fields := unknownPoolFields{labels: attrs[nameLabels].IsUnknown(), taints: attrs[nameTaints].IsUnknown()}
+		fields := unknownPoolFields{labels: attrs[nameLabels].IsUnknown(), taints: attrs[nameEffectiveTaints].IsUnknown()}
 		if fields.labels || fields.taints {
 			pending[id] = fields
 		}
@@ -94,7 +139,7 @@ func (r *clusterResource) createPoolSources(ctx context.Context, plan clusterMod
 
 func (fields unknownPoolFields) fill(ctx context.Context, resp *resource.ModifyPlanResponse, source template.ClusterTypeNodePool) {
 	p := path.Root(nameNodePool).AtMapKey(source.Id)
-	if fields.labels && source.LabelsPresent {
+	if fields.labels && (source.LabelsPresent || fields.absentIsNone) {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, p.AtName(nameLabels), nodeLabelsFromAPI(source.Labels))...)
 	}
 	if fields.taints && source.TaintsPresent {
@@ -103,7 +148,9 @@ func (fields unknownPoolFields) fill(ctx context.Context, resp *resource.ModifyP
 		slices.SortFunc(taints, func(a, b nodeTaintModel) int {
 			return cmp.Or(cmp.Compare(a.Key.ValueString(), b.Key.ValueString()), cmp.Compare(a.Effect.ValueString(), b.Effect.ValueString()))
 		})
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, p.AtName(nameTaints), taints)...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, p.AtName(nameEffectiveTaints), taints)...)
+	} else if fields.taints && fields.absentIsNone {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, p.AtName(nameEffectiveTaints), types.ListNull(nodeTaintObjectType()))...)
 	}
 }
 

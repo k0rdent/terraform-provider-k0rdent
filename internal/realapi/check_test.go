@@ -27,7 +27,7 @@ func TestWalkthroughRecordsBlockedReplan(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(examples, "full"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(examples, "full", "terraform.tfvars"), []byte("build = { cluster = true }\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(examples, "full", "terraform.tfvars"), []byte("build = {\n  cluster = true\n  instance_group = true\n  file_store = true\n  vpc_peering = true\n}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runDir := filepath.Join(root, "run")
@@ -46,11 +46,12 @@ func TestWalkthroughRecordsBlockedReplan(t *testing.T) {
 	}
 	var out bytes.Buffer
 	o := newOutput(&out, &out)
-	runner := &tfRun{o: o, bin: testTerraformCLI(t, succeeds), dir: runDir}
+	runner := &tfRun{o: o, bin: testTerraformCLI(t, succeeds), dir: runDir, env: testKindPoolCatalog(t, fakePoolMetadataType)}
 	w := walkthroughRun{runner: runner, examples: examples, mode: kindFake, prefix: "test"}
+	w.pick.Region = "local"
 	err = w.run(context.Background(), fullEverything)
 	if err == nil || !strings.Contains(err.Error(), "full-everything-replan.log") {
-		t.Errorf("walkthrough discarded the blocked replan: %v", err)
+		t.Errorf("walkthrough discarded the blocked replan: %v\n%s", err, readText(filepath.Join(runDir, "full-everything-tfvars.log")))
 	}
 	steps, readErr := os.ReadFile(filepath.Join(runDir, "steps"))
 	if readErr != nil {

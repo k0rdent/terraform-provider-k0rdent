@@ -23,7 +23,7 @@ func (u *clusterUpdate) writeChanges(ctx context.Context) bool {
 	if u.metadataOnly {
 		return u.confirm(ctx)
 	}
-	return u.writeSecurityGroups(ctx) && u.writeStorage(ctx) && u.upgradeOrScale(ctx)
+	return u.writeSecurityGroups(ctx) && u.writeStorage(ctx) && u.writePoolMetadata(ctx) && u.upgradeOrScale(ctx)
 }
 
 func (u *clusterUpdate) upgradeOrScale(ctx context.Context) bool {
@@ -39,7 +39,9 @@ func (u *clusterUpdate) upgradeOrScale(ctx context.Context) bool {
 	case refUpgrade, refRefused:
 		u.queued = true
 		ctx = context.WithValue(ctx, clusterVersionBaseKey{}, u.versionBase())
-		resp.Diagnostics.Append(u.r.upgrade(ctx, u.recording(), u.addedPools)...)
+		recording := u.recording()
+		recording.unadded = u.poolsThePlanAdds()
+		resp.Diagnostics.Append(u.r.upgrade(ctx, recording, u.addedPools, u.introducedPoolSets)...)
 	default:
 		want, have, d := u.poolCounts(ctx, u.state)
 		resp.Diagnostics.Append(d...)
@@ -57,6 +59,18 @@ func (u *clusterUpdate) upgradeOrScale(ctx context.Context) bool {
 // recording is where this update's writes record what they read back.
 func (u *clusterUpdate) recording() clusterRecording {
 	return clusterRecording{h: u.h, plan: u.plan, state: &u.resp.State, private: u.resp.Private}
+}
+
+// poolsThePlanAdds is the pools in the plan's `node_pool` that prior state's
+// doesn't hold.
+func (u *clusterUpdate) poolsThePlanAdds() map[string]bool {
+	added, before := map[string]bool{}, u.prior.NodePool.Elements()
+	for id := range u.plan.NodePool.Elements() {
+		if _, held := before[id]; !held {
+			added[id] = true
+		}
+	}
+	return added
 }
 
 func (u *clusterUpdate) updateStates() stateKind[cluster.Observation] {

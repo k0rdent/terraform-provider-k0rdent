@@ -268,7 +268,6 @@ type bindingApplyState struct {
 	diagnostics *diag.Diagnostics
 }
 
-// bindingVPC is the VPC a binding resource manages: its scope and its ID.
 type bindingVPC struct {
 	target clusterTarget
 	id     string

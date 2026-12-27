@@ -92,39 +92,28 @@ func RunCommand() {
 	kindStorageExports := flag.Bool("kind-storage-exports", false, "publish the single preferred mount target of the kind mock storage backend")
 	validateContract := flag.Bool("validate-contract", false, "validate SDK requests against the pinned OpenAPI contract")
 	vpcWaitTestTypes := flag.Bool("test-vpc-wait-types", false, "add the instance-group VPC-wait test cluster types")
+	workloadNodes := flag.Bool("workload-nodes", false, "serve simulated Kubernetes Nodes for the hardware rehearsal")
 	flag.Parse()
-	var middleware []func(http.Handler) http.Handler
-	if *validateContract {
-		validate, err := contractRequests()
-		if err != nil {
-			log.Fatalf("fakeapi: load the request contract: %v", err)
-		}
-		middleware = append(middleware, validate)
+	middleware, contractErr := commandMiddleware(*validateContract)
+	if contractErr != nil {
+		log.Fatalf("fakeapi: load the request contract: %v", contractErr)
 	}
 	if *withCaller {
 		go exitWhenStdinCloses()
 	}
 
-	requireLoopbackAddress(*addr)
-	if *secretsFile == "" {
-		log.Fatalf("fakeapi: -secrets-file is required. Each run makes its own credentials " +
-			"and writes them there for the harness to read. See guard.go.")
+	if err := validateCommandInputs(*addr, *secretsFile); err != nil {
+		log.Fatalf("fakeapi: %v", err)
 	}
 	secrets, err := newRunSecrets()
 	if err != nil {
 		log.Fatalf("fakeapi: %v", err)
 	}
-	s := newState()
-	if *emptyShareTypes {
-		s.shareTypes = nil
-	}
-	if *kindCatalog {
-		seedKindCatalog(s.catalog)
-	}
-	if *vpcWaitTestTypes {
-		s.catalog = append(s.catalog, cloneCatalog(vpcWaitTestCatalog)...)
-	}
-	if err = reserveClusterTypes(s.catalog, *reservedTypes); err != nil {
+	s, err := newCommandState(commandCatalog{
+		kind: *kindCatalog, hardware: *workloadNodes, withoutStorage: *emptyShareTypes,
+		vpcWait: *vpcWaitTestTypes, reservations: *reservedTypes,
+	})
+	if err != nil {
 		log.Fatal(err)
 	}
 	if err = secrets.write(*secretsFile, s.credentialMarker); err != nil {
@@ -141,10 +130,11 @@ func RunCommand() {
 		log.Fatalf("fakeapi: refusing non-loopback listener %q", ln.Addr())
 	}
 
-	s.serveFake(ln, tcpAddr, secrets, *latency, *kindStorageExports, middleware...)
+	s.kindStorageExports = *kindStorageExports
+	s.serveFake(ln, tcpAddr, secrets, *latency, middleware...)
 }
 
-func (s *state) serveFake(ln net.Listener, addr *net.TCPAddr, secrets runSecrets, latency time.Duration, kindStorageExports bool, middleware ...func(http.Handler) http.Handler) {
+func (s *state) serveFake(ln net.Listener, addr *net.TCPAddr, secrets runSecrets, latency time.Duration, middleware ...func(http.Handler) http.Handler) {
 	var srv *http.Server
 	shutdown := func(requestCtx context.Context) {
 		go func() {
@@ -160,7 +150,6 @@ func (s *state) serveFake(ln net.Listener, addr *net.TCPAddr, secrets runSecrets
 		log.Fatalf("fakeapi: start the cluster API: %v", apiErr)
 	}
 	s.clusterAPI = api
-	s.kindStorageExports = kindStorageExports
 	s.legacyTimeoutEventStage = true
 	handler := delayed(latency, newHandler(s, secrets, strconv.Itoa(addr.Port), shutdown, middleware...))
 	srv = &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
@@ -170,16 +159,6 @@ func (s *state) serveFake(ln net.Listener, addr *net.TCPAddr, secrets runSecrets
 
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("fakeapi: serve: %v", err)
-	}
-}
-
-func requireLoopbackAddress(addr string) {
-	host, _, hostErr := net.SplitHostPort(addr)
-	if hostErr != nil {
-		log.Fatalf("fakeapi: -addr %q is not host:port: %v", addr, hostErr)
-	}
-	if !isLoopback(host) {
-		log.Fatalf("fakeapi: -addr %q is not a loopback address, and this process mints tokens.", addr)
 	}
 }
 
@@ -406,8 +385,13 @@ type cluster struct {
 	events         []fakeEvent
 	eventStart     int
 
+	// In-flight `nodePools` changes, by pool: each sent field replaces the pool's set when it settles.
+	metadataTargets map[string]poolMetadataSent
+
 	replacementIncomplete   bool
 	legacyTimeoutEventStage bool
+
+	nodeLocalTaints map[string][]fakeTaint
 
 	kubeconfigReads  int // kubeconfig reads since the cluster became active
 	kubeconfigIssued bool
@@ -501,6 +485,7 @@ type state struct {
 	organizations map[string]bool
 
 	clusterAPI       *clusterAPI
+	workloadNodes    bool
 	credentialMarker string
 
 	shareTypes              []fakeShareType
@@ -658,38 +643,39 @@ func writePoolMetadata(out map[string]any, pool fakePoolMetadata) {
 		out["labels"] = labels
 	}
 	if len(pool.taints) > 0 {
-		taints := make([]any, 0, len(pool.taints))
-		ordered := slices.Clone(pool.taints)
-		slices.SortFunc(ordered, func(a, b fakeTaint) int {
-			if a.Key != b.Key {
-				return strings.Compare(a.Key, b.Key)
-			}
-			return strings.Compare(a.Effect, b.Effect)
-		})
-		for _, taint := range ordered {
-			entry := map[string]any{"key": taint.Key, "effect": taint.Effect}
-			if taint.Value != nil {
-				entry["value"] = *taint.Value
-			}
-			taints = append(taints, entry)
-		}
-		out["taints"] = taints
+		out["taints"] = taintBodies(pool.taints)
 	}
+}
+
+// taintBodies is taints as the contract answers them, sorted by key and effect.
+func taintBodies(taints []fakeTaint) []any {
+	out := make([]any, 0, len(taints))
+	ordered := slices.Clone(taints)
+	slices.SortFunc(ordered, compareTaints)
+	for _, taint := range ordered {
+		entry := map[string]any{"key": taint.Key, "effect": taint.Effect}
+		if taint.Value != nil {
+			entry["value"] = *taint.Value
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func (p fakePool) at(v int32) bool { return p.since == 0 || v >= p.since }
 
 type fakeClusterType struct {
-	reservesPools    bool
-	id               string
-	displayName      string
-	description      string
-	status           string
-	version          int32
-	pools            []fakePool
-	versions         []fakeVersion
-	noGroupInterface bool
-	versionReadFails bool
+	reservesPools      bool
+	id                 string
+	displayName        string
+	description        string
+	status             string
+	version            int32
+	pools              []fakePool
+	versions           []fakeVersion
+	noGroupInterface   bool
+	versionReadFails   bool
+	kindMockStandalone bool
 }
 
 func (ct fakeClusterType) updatedAt(version fakeVersion) string {
@@ -844,6 +830,7 @@ var catalogFixture = []fakeClusterType{
 		}},
 		fakeVersion{bmaasOnly: true}, fakeVersion{}),
 	poolGrowType(),
+	poolGrowSkipType(),
 	singleWorkerType(fakeClusterType{
 		id:          "gpu-preview",
 		displayName: "GPU preview",
@@ -911,10 +898,27 @@ func singleWorkerType(ct fakeClusterType, version fakeVersion) fakeClusterType {
 }
 
 func poolGrowType() fakeClusterType {
-	ct := boundsType("gpu-poolgrow", "eeeeeeee", "The second version brings a one-node system pool.",
-		fakeVersion{}, fakeVersion{})
+	ct := boundsType("gpu-poolgrow", "eeeeeeee",
+		"The second version brings a one-node system pool; the third gives that pool a label.",
+		fakeVersion{}, fakeVersion{},
+		fakeVersion{poolMetadata: map[string]fakePoolMetadata{"system": {labels: map[string]string{"role": "v3"}}}})
 	ct.pools = append(ct.pools,
 		fakePool{id: "system", role: "worker", displayName: "System", def: i32(1), min: i32(1), max: i32(1), since: 2})
+	return ct
+}
+
+// poolGrowSkipType is gpu-poolgrow with its second version deprecated, so an
+// upgrade from the first to the third skips it and the `system` pool first
+// appears at the third, labelled `role = "v3"`.
+func poolGrowSkipType() fakeClusterType {
+	ct := poolGrowType()
+	ct.id, ct.displayName = "gpu-poolgrow-skip", "gpu-poolgrow-skip"
+	ct.description = "gpu-poolgrow with the second version deprecated, so the system pool first appears at the third."
+	for i := range ct.versions {
+		ct.versions[i].versionID = strings.Replace(ct.versions[i].versionID, "eeeeeeee", "aeaeaeae", 1)
+		ct.versions[i].displayName = fmt.Sprintf("%s v%d", ct.id, ct.versions[i].version)
+	}
+	ct.versions[1].status = "deprecated"
 	return ct
 }
 
@@ -1406,7 +1410,7 @@ type clusterCreate struct {
 	DisplayName    *string            `json:"displayName"`
 	Description    *string            `json:"description"`
 	Tags           *map[string]string `json:"tags"`
-	NodePools      *[]createPoolEntry `json:"nodePools"`
+	NodePools      json.RawMessage    `json:"nodePools"`
 	SecurityGroups *[]string          `json:"securityGroups"`
 	Storage        *clusterStorage    `json:"storage"`
 	SSHAccess      []sshUser          `json:"sshAccess"`
@@ -1420,6 +1424,10 @@ func (s *state) createCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !body.valid(w) {
+		return
+	}
+	overrides, ok := decodeCreatePools(w, body.NodePools)
+	if !ok {
 		return
 	}
 	resolved, ct, version, ok := s.admitComputeType(w, region, body.ClusterType)
@@ -1438,7 +1446,7 @@ func (s *state) createCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pools, poolMetadata, ok := admitCreatePoolOverrides(w, ct, version, body.NodePools)
+	pools, poolMetadata, ok := admitCreatePoolOverrides(w, ct, version, overrides)
 	if !ok {
 		return
 	}
@@ -1448,6 +1456,9 @@ func (s *state) createCluster(w http.ResponseWriter, r *http.Request) {
 		if !o.admitsGroups(w, ct, groups) {
 			return
 		}
+	}
+	if nameCarries(body.DisplayName, legacyReservedTaint) {
+		addLegacyReservedTaint(poolMetadata)
 	}
 
 	c := &cluster{
@@ -1484,37 +1495,51 @@ func (s *state) createCluster(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, s.clusterBody(region, c, false))
 }
 
-type createPoolEntry struct {
-	ID        string `json:"id"`
-	NodeCount *int   `json:"nodeCount"`
-}
-
-func admitCreatePoolOverrides(w http.ResponseWriter, ct fakeClusterType, version fakeVersion, overrides *[]createPoolEntry) (map[string]int, map[string]fakePoolMetadata, bool) {
+func admitCreatePoolOverrides(w http.ResponseWriter, ct fakeClusterType, version fakeVersion, overrides []createPoolEntry) (map[string]int, map[string]fakePoolMetadata, bool) {
 	versionPools := poolsForVersion(ct, version)
 	pools := make(map[string]int, len(versionPools))
 	poolMetadata := make(map[string]fakePoolMetadata, len(versionPools))
+	roles := make(map[string]string, len(versionPools))
 	for _, pool := range versionPools {
 		metadata := poolMetadataAt(pool, version)
-		if key := machineReservedSchedulingKey(metadata); key != "" {
-			metadataError(w, fmt.Sprintf("node pool %q carries a key %q reserved on its machines", pool.id, key))
-			return nil, nil, false
-		}
 		poolMetadata[pool.id] = fakePoolMetadata{labels: maps.Clone(metadata.labels), taints: slices.Clone(metadata.taints)}
+		roles[pool.id] = pool.role
 		pools[pool.id] = 0
 		if pool.def != nil {
 			pools[pool.id] = int(*pool.def)
 		}
 	}
-	if overrides != nil {
-		for _, override := range *overrides {
-			if _, known := pools[override.ID]; !known {
-				apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-					fmt.Sprintf("no node pool %s on the bound cluster type", override.ID))
-				return nil, nil, false
-			}
-			if override.NodeCount != nil {
-				pools[override.ID] = *override.NodeCount
-			}
+	seen := make(map[string]bool, len(overrides))
+	for i, override := range overrides {
+		if _, known := pools[override.ID]; !known {
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
+				fmt.Sprintf("no node pool %s on the bound cluster type", override.ID))
+			return nil, nil, false
+		}
+		field := fmt.Sprintf("nodePools[%d]", i)
+		// Overrides apply in order, so a repeated pool would let a later entry win.
+		if msg := repeatedPool(field, override.ID, seen); msg != "" {
+			metadataError(w, msg)
+			return nil, nil, false
+		}
+		if override.NodeCount != nil {
+			pools[override.ID] = *override.NodeCount
+		}
+		// Sent labels or taints replace the source pool's as a whole.
+		sent, msg := decodePoolMetadata(field, override.Labels, override.Taints)
+		if msg == "" {
+			msg = sent.validate(field, roles[override.ID], !version.bmaasOnly)
+		}
+		if msg != "" {
+			metadataError(w, msg)
+			return nil, nil, false
+		}
+		poolMetadata[override.ID] = sent.over(poolMetadata[override.ID])
+	}
+	for _, id := range sortedMapKeys(poolMetadata) {
+		if key := machineReservedSchedulingKey(poolMetadata[id]); key != "" {
+			metadataError(w, fmt.Sprintf("node pool %q carries a key %q reserved on its machines", id, key))
+			return nil, nil, false
 		}
 	}
 	if msg := outOfBounds(ct, version, pools, false); msg != "" {
@@ -1582,13 +1607,21 @@ type clusterPatch struct {
 	Tags           *map[string]string `json:"tags"`
 	SecurityGroups *[]string          `json:"securityGroups"`
 	Storage        *clusterStorage    `json:"storage"`
+	NodePools      json.RawMessage    `json:"nodePools"`
+	// Deprecated and ignored, as the contract says.
+	KubernetesVersion json.RawMessage `json:"kubernetesVersion"`
 }
 
 func (s *state) updateCluster(w http.ResponseWriter, r *http.Request) {
 	region := r.PathValue("region")
 
 	var body clusterPatch
-	if !decode(w, r, &body) {
+	raw, ok := readBody(w, r)
+	if !ok || !decodeBytes(w, raw, &body) {
+		return
+	}
+	entries, ok := patchPoolEntries(w, raw)
+	if !ok {
 		return
 	}
 	if !body.valid(w) {
@@ -1605,6 +1638,10 @@ func (s *state) updateCluster(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.SecurityGroups != nil {
 		s.patchClusterGroups(w, region, o, c, *body.SecurityGroups)
+		return
+	}
+	if entries != nil {
+		s.patchPoolMetadata(w, region, c, *entries)
 		return
 	}
 	if c.state == "deleting" {
@@ -1674,6 +1711,26 @@ func (s *state) patchClusterGroups(w http.ResponseWriter, region string, o *obje
 	}
 	c.securityGroups = groups
 	c.beginUpdate("applying security groups", "rendering-network-bundles")
+	writeJSON(w, http.StatusAccepted, s.clusterBody(region, c, false))
+}
+
+// patchPoolMetadata changes pools' labels and taints: 202 while the change
+// runs, 200 with nothing started when every entry equals the pool's set.
+func (s *state) patchPoolMetadata(w http.ResponseWriter, region string, c *cluster, entries []poolUpdateEntry) {
+	changes, ok := c.admitPoolMetadata(w, entries)
+	if !ok {
+		return
+	}
+	if c.released || c.state != "active" {
+		errorEnvelope(w, http.StatusConflict, "", fmt.Sprintf("cluster %q is %s; a node pool change needs it active", c.id, c.state), nil)
+		return
+	}
+	if len(changes) == 0 {
+		writeJSON(w, http.StatusOK, s.clusterBody(region, c, false))
+		return
+	}
+	c.metadataTargets = changes
+	c.beginUpdate("applying node pool labels and taints", "rendering-pool-configuration")
 	writeJSON(w, http.StatusAccepted, s.clusterBody(region, c, false))
 }
 
@@ -1923,6 +1980,8 @@ func (o *objects) settleClusterRead(c *cluster) error {
 	switch {
 	case c.state == "updating" && c.targets != nil && c.upgradeTo == nil:
 		return c.settleScale(o)
+	case c.state == "updating" && c.metadataTargets != nil:
+		return c.settlePoolMetadata(o)
 	case c.state == "creating" || c.state == "updating":
 		return c.complete(o)
 	}
@@ -2059,6 +2118,7 @@ func clusterPoolBodies(region string, c *cluster) ([]any, int) {
 		if target, pending := c.targets[id]; pending {
 			pool["targetNodeCount"] = target
 		}
+		writePoolMetadataTargets(pool, c.metadataTargets[id])
 		pools = append(pools, pool)
 		total += count
 	}
@@ -2139,7 +2199,9 @@ func clusterHealth(c *cluster) map[string]any {
 	case "deleting":
 		health["reason"] = "health assessment is withheld while the cluster is being deleted"
 	case "active", "updating":
-		health["state"], health["observedAt"] = "healthy", fixedTime
+		if !c.ct.kindMockStandalone {
+			health["state"], health["observedAt"] = "healthy", fixedTime
+		}
 	}
 	return health
 }
@@ -2149,7 +2211,7 @@ var fixedTime = fixedEpoch.Format(time.RFC3339)
 
 // The contract's deprecated counters are still always present beside state.
 func (s *state) hostedControlPlane(c *cluster) map[string]any {
-	if c.state == "creating" || c.standalone {
+	if c.state == "creating" || c.standalone || c.ct.kindMockStandalone {
 		return nil
 	}
 	_, v, _ := s.boundVersion(c.clusterType)
@@ -2175,7 +2237,7 @@ func (s *state) hostedControlPlane(c *cluster) map[string]any {
 }
 
 func clusterEndpoint(region string, c *cluster) string {
-	if c.state == "creating" || c.endpointHeld {
+	if c.state == "creating" || c.endpointHeld || c.ct.kindMockStandalone {
 		return ""
 	}
 	return fmt.Sprintf("https://%s.%s.k8s.example.invalid:%d", c.id, region, 6443+c.endpointMoves)
@@ -2312,7 +2374,7 @@ func (s *state) serveKubeconfig(w http.ResponseWriter, r *http.Request, kid stri
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", c.id+"-kubeconfig.yaml"))
 	w.WriteHeader(http.StatusOK)
-	if body, ok := s.expiringKubeconfig(c); ok {
+	if body, ok := s.clusterKubeconfig(c); ok {
 		if _, err := io.WriteString(w, body); err != nil {
 			log.Printf("fakeapi: write response: %v", err)
 		}
@@ -2631,6 +2693,15 @@ const (
 	scaleNotReady         = "fake-scale-not-ready"
 	createFailsFired      = "fake-create-fails-fired"
 	watchdogFails         = "fake-watchdog-fails"
+	// A `nodePools` change fails, and every pool keeps its current labels and taints.
+	poolMetadataFails = "fake-pool-metadata-fails"
+	// An undone `nodePools` change can't confirm the previous sets, so the cluster settles failed.
+	poolMetadataRollbackUnconfirmed = "fake-pool-metadata-rollback-unconfirmed"
+	// A cancel of a `nodePools` change arrives before the change runs, so the cluster settles failed.
+	poolMetadataCancelEarly = "fake-pool-metadata-cancel-early"
+	// The cluster's cpu-workers pool carries a taint key reserved on its machines, as a
+	// cluster built from a ClusterType stored before such keys were refused does.
+	legacyReservedTaint = "fake-legacy-reserved-taint"
 )
 
 const gpuWorkersPoolID = "gpu-workers"
@@ -3019,6 +3090,24 @@ func decode(w http.ResponseWriter, r *http.Request, into any) bool {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(into); err != nil {
+		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "cannot decode the request body: "+err.Error())
+		return false
+	}
+	return true
+}
+
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "cannot read the request body: "+err.Error())
+		return nil, false
+	}
+	return raw, true
+}
+
+// decodeBytes is decode for a body already read.
+func decodeBytes(w http.ResponseWriter, raw []byte, into any) bool {
+	if err := strictJSON(raw, into); err != nil {
 		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "cannot decode the request body: "+err.Error())
 		return false
 	}

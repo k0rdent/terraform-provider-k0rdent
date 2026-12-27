@@ -10,6 +10,7 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
 )
 
 type upgradeVersions struct{ cluster.VersionIndex }
@@ -57,9 +58,26 @@ func (v versionBounds) allows(pool string) string {
 }
 
 type upgradeRoute struct {
-	steps      []k0rdent.ClusterTypeVersion
-	bounds     []versionBounds
+	steps  []k0rdent.ClusterTypeVersion
+	bounds []versionBounds
+	// catalogs is the bound version's snapshot, then each step's.
+	catalogs   []template.ClusterType
 	kubernetes string
+}
+
+// firstListing is pool id from the first version on the route whose catalog
+// lists it, the bound one included: a pool materializes on the step to that
+// version, with its sets, and keeps them through the later steps. at is that
+// version's place on the route, 0 for the bound one.
+func (rt upgradeRoute) firstListing(id string) (pool template.ClusterTypeNodePool, at int, found bool) {
+	for i, catalog := range rt.catalogs {
+		for _, listed := range catalog.NodePools {
+			if listed.Id == id {
+				return listed, i, true
+			}
+		}
+	}
+	return pool, 0, false
 }
 
 func (r *clusterResource) route(ctx context.Context, region, bound, want string, diags *diag.Diagnostics) (upgradeRoute, string, bool) {
@@ -79,7 +97,7 @@ func (r *clusterResource) route(ctx context.Context, region, bound, want string,
 	if !found {
 		return upgradeRoute{}, "", false
 	}
-	out := upgradeRoute{steps: steps, bounds: []versionBounds{newVersionBounds(*from.Version, held.NodePools)}}
+	out := upgradeRoute{steps: steps, bounds: []versionBounds{newVersionBounds(*from.Version, held.NodePools)}, catalogs: []template.ClusterType{held}}
 	for _, step := range steps {
 		v, found := readHistoryVersion(ctx, r.meta, region, typeID, step, diags)
 		if !found {
@@ -94,6 +112,7 @@ func (r *clusterResource) route(ctx context.Context, region, bound, want string,
 		}
 		out.kubernetes = v.K8s.K0sVersion
 		out.bounds = append(out.bounds, newVersionBounds(number, v.NodePools))
+		out.catalogs = append(out.catalogs, v)
 	}
 	return out, "", true
 }

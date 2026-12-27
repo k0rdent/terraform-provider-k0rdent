@@ -385,7 +385,7 @@ func upgradeTo(t *testing.T, api *upgradeAPI, want string) resource.UpdateRespon
 	defer cancel()
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: planRaw, Schema: s.Schema}}
 	h := heldTestCluster(r, identityHeld)
-	resp.Diagnostics = r.upgrade(clusterWriteContext(ctx, h), clusterRecording{h: h, plan: plan, state: &resp.State, private: memPrivate{}}, nil)
+	resp.Diagnostics = r.upgrade(clusterWriteContext(ctx, h), clusterRecording{h: h, plan: plan, state: &resp.State, private: memPrivate{}}, nil, nil)
 	return resp
 }
 

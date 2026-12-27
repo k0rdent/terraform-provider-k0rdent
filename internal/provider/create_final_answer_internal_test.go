@@ -55,7 +55,6 @@ func refuseFinalRead(t *testing.T, status int, how finalAnswer, cancel context.C
 	}
 }
 
-// stopAtBodyEnd interrupts the run once the whole body has been read.
 type stopAtBodyEnd struct {
 	io.ReadCloser
 	cancel context.CancelFunc
@@ -163,8 +162,6 @@ var finalReadKinds = map[string]finalReadKind{
 	},
 }
 
-// createWithFinalRefusal runs a create whose final readback the platform
-// refuses with status, arriving as how says.
 func createWithFinalRefusal(t *testing.T, kind finalReadKind, keep bool, status int, how finalAnswer) finalReadOutcome {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())

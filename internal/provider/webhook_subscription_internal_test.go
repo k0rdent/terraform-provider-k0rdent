@@ -868,7 +868,6 @@ func checkRecordedRotation(t *testing.T, rotations int, resp resource.UpdateResp
 
 }
 
-// createSubscription runs a Create of a subscription to hooks.example.test.
 func createSubscription(t *testing.T, r *webhookSubscriptionResource, events ...string) resource.CreateResponse {
 	t.Helper()
 	unknown := func(typ tftypes.Type) tftypes.Value { return tftypes.NewValue(typ, tftypes.UnknownValue) }

@@ -35,6 +35,10 @@ k0rdent_kubernetes_cluster allow_replace import
 k0rdent_kubernetes_cluster adopt_only import
 k0rdent_kubernetes_cluster description import
 # Provider-only create policy. The platform can't return it, so an import leaves it null.
+k0rdent_kubernetes_cluster node_pool.taints import
+k0rdent_kubernetes_cluster node_pool.taints.effect import
+k0rdent_kubernetes_cluster node_pool.taints.key import
+k0rdent_kubernetes_cluster node_pool.taints.value import
 k0rdent_kubernetes_cluster on_create_timeout import
 k0rdent_kubernetes_cluster on_destroy_busy import
 k0rdent_kubernetes_cluster on_failed import

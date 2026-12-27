@@ -65,7 +65,6 @@ func (a notFoundAnswer) write(t *testing.T, w http.ResponseWriter) {
 	}
 }
 
-// answering404 answers every request with the 404 and records each method.
 func answering404(t *testing.T, a notFoundAnswer) (*httptest.Server, func() []string) {
 	var mu sync.Mutex
 	var calls []string

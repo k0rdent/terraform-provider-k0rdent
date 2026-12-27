@@ -278,10 +278,8 @@ jobs:
           path: *go-cache-paths
           key: *go-cache-key
 
-  # make real-api-check runs on a local kind stack with the real API, which
-  # public CI can't reach, and commits ci/real-api/record.json. When path
-  # selection runs this job, the recorded fake and API version must match
-  # this tree. TESTING.md has how to run the real check.
+  # Release CI verifies the record from the local kind run. The negative
+  # controls also run when a PR changes the fake or real API tooling.
   real-api-record:
     name: "verify: real API record"
     runs-on: ubuntu-latest
@@ -521,8 +519,8 @@ jobs:
       - name: go test
         run: make test-unit
         env:
-          LIFECYCLE_GOLDEN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           FORMAL_SEED: "55"
+          LIFECYCLE_GOLDEN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - name: diagnostic growth without the race detector
         if: matrix.suite == 'remaining'
         run: make test-linear
@@ -810,6 +808,26 @@ jobs:
           path: *go-cache-paths
           key: *go-cache-key
 
+
+  fixture-quality:
+    name: "quality: examples and fixtures"
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['fixture-quality']
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Reject Python in examples
+        run: make examples-python-check
+      - name: ratchet Terraform embedded in Go tests
+        run: make test-hcl-ratchet
 
   sonar-quality:
     name: "quality: SonarQube quality"
@@ -1597,26 +1615,6 @@ jobs:
         if: inputs.release_sha != ''
         run: go run ./internal/tools/openssfscorecard ci/scorecard-baseline.json scorecard-results.json
 
-  fixture-quality:
-    name: "quality: examples and fixtures"
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['fixture-quality']
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ inputs.release_sha || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: false
-      - name: Reject Python in examples
-        run: make examples-python-check
-      - name: ratchet Terraform embedded in Go tests
-        run: make test-hcl-ratchet
-
   ci:
     name: CI
     runs-on: ubuntu-latest
@@ -1626,7 +1624,6 @@ jobs:
       - changes
       - tracked-ignored
       - records
-      - fixture-quality
       - workflow-audit
       - public-text
       - real-api-record
@@ -1641,6 +1638,7 @@ jobs:
       - cbd-recovery
       - cbd-recovery-opentofu
       - sonar-quality
+      - fixture-quality
       - lint
       - code-size
       - vulncheck

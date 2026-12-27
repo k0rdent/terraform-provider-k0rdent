@@ -136,7 +136,7 @@ func TestUpgradeRejectsInheritedRealMode(t *testing.T) {
 	t.Parallel()
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestUpgradeRejectsInheritedRealMode$")
-	cmd.Env = append(quietEnviron(), "UPGRADE_INHERITED_REAL_CHILD=1", "TF_ACC=1", "UPGRADE_TEST=1", "ACC_REAL_CONFIRM=inherited-real-run")
+	cmd.Env = append(quietEnviron(), "UPGRADE_INHERITED_REAL_CHILD=1", "TF_ACC=1", "UPGRADE_TEST=1", "AGAINST_FAKE=", "ACC_REAL_CONFIRM=inherited-real-run")
 	out, err := cmd.CombinedOutput()
 	var exited *exec.ExitError
 	if !errors.As(err, &exited) || exited.ExitCode() != 1 {

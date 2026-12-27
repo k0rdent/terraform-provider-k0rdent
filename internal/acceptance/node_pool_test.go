@@ -122,7 +122,7 @@ resource %q "test" {
 						ConfigPlanChecks: inPlace(),
 						Check: resource.ComposeAggregateTestCheckFunc(
 							resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".labels.accelerator", "gpu"),
-							resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.1.value", "reserved"),
+							resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".effective_taints.1.value", "reserved"),
 						),
 					},
 					{Config: withWorkers, PlanOnly: true},
@@ -250,18 +250,10 @@ resource %q "test" {
 				Config: config,
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{
-						plancheck.ExpectKnownValue(clusterAddr, workers.AtMapKey("labels"), knownvalue.MapExact(map[string]knownvalue.Check{
-							"accelerator":            knownvalue.StringExact("gpu"),
-							"node.kubernetes.io/gpu": knownvalue.StringExact("true"),
-						})),
-						plancheck.ExpectKnownValue(clusterAddr, workers.AtMapKey("taints"), knownvalue.ListExact([]knownvalue.Check{
-							knownvalue.ObjectExact(map[string]knownvalue.Check{
-								"key": knownvalue.StringExact("accelerator"), "effect": knownvalue.StringExact("NoExecute"), "value": knownvalue.Null(),
-							}),
-							knownvalue.ObjectExact(map[string]knownvalue.Check{
-								"key": knownvalue.StringExact("gpu"), "effect": knownvalue.StringExact("NoSchedule"), "value": knownvalue.StringExact("reserved"),
-							}),
-						})),
+						// The create names no version, so it may bind to a later one.
+						plancheck.ExpectUnknownValue(clusterAddr, workers.AtMapKey("labels")),
+						plancheck.ExpectKnownValue(clusterAddr, workers.AtMapKey("taints"), knownvalue.Null()),
+						plancheck.ExpectUnknownValue(clusterAddr, workers.AtMapKey("effective_taints")),
 					},
 					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
 				},
@@ -269,15 +261,18 @@ resource %q "test" {
 					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".labels.%", "2"),
 					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".labels.accelerator", "gpu"),
 					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".labels.node.kubernetes.io/gpu", "true"),
-					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.#", "2"),
-					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.0.key", "accelerator"),
-					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.0.effect", "NoExecute"),
-					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.0.value"),
-					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.1.key", "gpu"),
-					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.1.value", "reserved"),
-					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.1.effect", "NoSchedule"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".effective_taints.#", "2"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".effective_taints.0.key", "accelerator"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".effective_taints.0.effect", "NoExecute"),
+					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".effective_taints.0.value"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".effective_taints.1.key", "gpu"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".effective_taints.1.value", "reserved"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".effective_taints.1.effect", "NoSchedule"),
 					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.control-plane.labels"),
 					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.control-plane.taints"),
+					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.control-plane.effective_taints"),
+					// Never written: `taints` stays null, so removing nothing clears nothing.
+					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints"),
 				),
 			},
 			{Config: config, PlanOnly: true},

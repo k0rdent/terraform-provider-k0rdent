@@ -9,7 +9,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
-// waitForCreatedCluster waits for this create's cluster from start.
 func (r *clusterResource) waitForCreatedCluster(ctx context.Context, start clusterWaitStart, h heldCluster, observed *clusterCreateObservation) error {
 	read := observed.read(h)
 	if observed.createdHere && observed.sentCreate && !observed.lostReply && h.uid != "" {
@@ -32,22 +31,17 @@ func (r *clusterResource) observeClusterSettlement(ctx context.Context, h heldCl
 	return r.settleCluster(ctx, h, clusterSettlement{what, read, states}, clusterWaitStart{})
 }
 
-// clusterWaitStart is what a create's wait starts from. answered is the last
-// verified answer before it, the create's own response or the read that
-// proved its UID, whose failure a wait stopped before its first read still
-// reports. budget is the create's own `timeouts.create` context. It bounds
-// the failure's event lookup, which then never runs past that timeout, nor
-// after an interrupt. reserved marks a wait that ends before budget does,
-// at the reserve keptFillReserve holds back.
+// clusterWaitStart supplies the observation and budget a wait starts from.
+// answered is the verified create response or read whose failure a wait
+// stopped before its first read still reports. budget bounds the failure's
+// event lookup by the operation's timeout and cancellation. reserved marks
+// a create wait that ends at the reserve keptFillReserve holds back.
 type clusterWaitStart struct {
 	answered *cluster.Observation
 	budget   context.Context
 	reserved bool
 }
 
-// waitStart is where this create's wait starts, inside budget, its
-// `timeouts.create` context. Under `keep` with a deadline, the wait ends at
-// keptFillReserve's reserve.
 func (o *clusterCreateObservation) waitStart(budget context.Context, keep bool) clusterWaitStart {
 	_, bounded := budget.Deadline()
 	return clusterWaitStart{answered: o.lifecycle, budget: budget, reserved: keep && bounded}
@@ -109,8 +103,6 @@ func (r *clusterResource) waitForDeleted(ctx context.Context, h heldCluster) err
 	return events.explainWait(ctx, err, failed, execution)
 }
 
-// explainWait adds what the followed cluster's events and failure say to the
-// error that ended a wait on it.
 func (f *eventFollower) explainWait(ctx context.Context, err error, failed bool, execution string) error {
 	switch {
 	case err == nil:

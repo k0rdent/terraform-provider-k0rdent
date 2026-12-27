@@ -393,8 +393,6 @@ var remoteVPCReference = stringCheck{
 	},
 }
 
-// waitForSettled waits for this side of the peering, holding each answer in
-// held when it isn't nil.
 func (r *vpcPeeringResource) waitForSettled(ctx context.Context, target clusterTarget, vpc, id string, held *heldAnswer[k0rdent.VPCPeering]) error {
 	read := held.through(vpcPeeringReader(r.meta, target, vpc, id))
 	return vpcPeeringStates.awaitSettled(ctx, r.meta.Wait, "this side of the peering to be applied", read)

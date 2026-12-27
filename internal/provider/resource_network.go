@@ -119,7 +119,6 @@ func (r *networkResource) createScoped(ctx context.Context, target clusterTarget
 	finish.run(ctx, create, createRecordingOf(req, resp))
 }
 
-// holdNetworkAnswer holds a network create's answer as the view its wait reads.
 func holdNetworkAnswer(held *heldAnswer[networkView], created *network.Network, uid string, err error) {
 	if known, knownErr := knownNetwork(*created); knownErr == nil {
 		held.answeredWith(&known, uid, err)
@@ -165,8 +164,6 @@ func (r *networkResource) read(ctx context.Context, target clusterTarget, id str
 	return r.readNetwork(ctx, r.getNetwork(target, id), prior)
 }
 
-// waitForSettled waits for the network, holding each answer in held when
-// it isn't nil.
 func (r *networkResource) waitForSettled(ctx context.Context, target clusterTarget, id, what string, held *heldAnswer[networkView]) error {
 	return r.waitForNetwork(ctx, what, held.through(r.reader(target, id)))
 }

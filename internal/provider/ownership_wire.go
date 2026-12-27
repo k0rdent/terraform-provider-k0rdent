@@ -33,17 +33,20 @@ func (w wireOwner) checkRoute(resp *http.Response) error {
 	return nil
 }
 
-// The parent segments of a project-scoped selfLink.
 const regionsSegment, projectsSegment = "regions", "projects"
 
 func (w wireOwner) scope(t clusterTarget, id string) error {
 	if conflicts(w.Region, t.region) || conflicts(w.RegionID, t.region) || conflicts(w.Project, t.project) || conflicts(w.ProjectID, t.project) {
 		return errors.New("the returned region or project conflicts with the requested scope")
 	}
-	if w.SelfLink == "" {
+	return checkOwnerSelfLink(w.SelfLink, t, id)
+}
+
+func checkOwnerSelfLink(selfLink string, t clusterTarget, id string) error {
+	if selfLink == "" {
 		return nil
 	}
-	link, err := url.Parse(w.SelfLink)
+	link, err := url.Parse(selfLink)
 	if err != nil || link.RawQuery != "" || link.Fragment != "" || strings.Contains(link.Path, "//") {
 		return errors.New("invalid resource selfLink")
 	}

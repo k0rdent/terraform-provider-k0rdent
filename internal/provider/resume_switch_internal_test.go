@@ -24,7 +24,6 @@ import (
 // create reports a wait that stopped again.
 const resumedStopSwitch = "reportStopped"
 
-// stillRunningOutputs is where TestStillRunningCreateOutputs writes, when set.
 const stillRunningOutputs = "K0RDENT_STILL_RUNNING_OUTPUTS"
 
 // TestTheResumedSwitchIsNotTheInitialOne misclassifies a still-running timeout
@@ -106,7 +105,6 @@ func funcBodyFile(t *testing.T, fset *token.FileSet, fn string) (string, *ast.Bl
 	return file, body
 }
 
-// funcBodies answers the body of each function f declares named fn.
 func funcBodies(f *ast.File, fn string) []*ast.BlockStmt {
 	var out []*ast.BlockStmt
 	for _, decl := range f.Decls {
@@ -117,8 +115,6 @@ func funcBodies(f *ast.File, fn string) []*ast.BlockStmt {
 	return out
 }
 
-// overlayFile writes mutated to a temporary copy of file, and answers a build
-// overlay that swaps the copy in.
 func overlayFile(t *testing.T, file, mutated string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -197,8 +193,6 @@ func TestStillRunningCreateOutputs(t *testing.T) {
 	}
 }
 
-// diagnosticText is every diagnostic in order, with its severity, summary,
-// detail and attribute path.
 func diagnosticText(diags []*tfprotov6.Diagnostic) string {
 	var b strings.Builder
 	for _, d := range diags {

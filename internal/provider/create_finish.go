@@ -127,7 +127,6 @@ func (f createFinish[M]) afterWait(ctx context.Context, create convergingCreate,
 	return bound, f.readyAfterCreate(ctx, create, bound, private, diags)
 }
 
-// recordStopped records the row a create's stopped wait leaves.
 func (f createFinish[M]) recordStopped(ctx context.Context, create convergingCreate, waitErr error, stop createStop, recording createRecording) {
 	state, diags := recording.state, recording.diags
 	if waitErr != nil {

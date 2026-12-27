@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/tools/internal/gosecbuild"
 )
 
 type auditArchive struct {
@@ -828,6 +829,11 @@ func (a auditSystem) buildGoTool(tool, pkg string) (string, error) {
 	}
 	build.Dir = filepath.Join(a.root, "ci", tool)
 	build.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=0", "GOTOOLCHAIN=go"+strings.TrimSpace(string(version)))
+	if tool == gosecAudit {
+		if err := gosecbuild.Prepare(build, a.temp); err != nil {
+			return "", fmt.Errorf("prepare gosec: %w", err)
+		}
+	}
 	if code, err := a.command(build); code != 0 || err != nil {
 		return "", fmt.Errorf("couldn't build %s: exit %d: %v", tool, code, err)
 	}

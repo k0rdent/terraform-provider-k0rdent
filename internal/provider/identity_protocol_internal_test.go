@@ -238,8 +238,6 @@ func identityType(t *testing.T, server tfprotov6.ProviderServer, typeName string
 	return s.ValueType()
 }
 
-// nullObjectWith is an object of the given type with every attribute null but
-// the named strings.
 func nullObjectWith(t *testing.T, typ tftypes.Type, strings map[string]string) *tfprotov6.DynamicValue {
 	t.Helper()
 	obj, ok := typ.(tftypes.Object)

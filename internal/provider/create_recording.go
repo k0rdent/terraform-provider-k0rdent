@@ -15,8 +15,6 @@ type createRecording struct {
 	diags   *diag.Diagnostics
 }
 
-// createRecordingOf is where a Create records the new object: its plan,
-// and the response's state, private data and diagnostics.
 func createRecordingOf(req resource.CreateRequest, resp *resource.CreateResponse) createRecording {
 	return createRecording{plan: req.Plan, state: &resp.State, private: resp.Private, diags: &resp.Diagnostics}
 }

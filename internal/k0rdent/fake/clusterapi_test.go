@@ -42,7 +42,7 @@ func TestTheClusterAPIRefusesATokenOnceItExpires(t *testing.T) {
 		return resp.StatusCode
 	}
 
-	jwt, opaque := a.mint(false, "c1"), a.mint(true, "c1")
+	jwt, opaque := a.mint(false, "c1", nil), a.mint(true, "c1", nil)
 	checkMintedTokenShapes(t, jwt, opaque)
 	for _, tok := range []string{jwt, opaque} {
 		if code := get(tok); code != http.StatusOK {

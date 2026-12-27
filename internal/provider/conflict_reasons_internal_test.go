@@ -27,7 +27,6 @@ import (
 // CONFLICT_VERSION. The bodies here are each version's shape, from its
 // contract's examples.
 
-// conflictV13 is a v1.3 409: reason, when there is one, on details[] only.
 func conflictV13(reason string) string {
 	if reason == "" {
 		return `{"error":{"code":409,"message":"conflict: refused","requestId":"req-1"}}`
@@ -36,7 +35,6 @@ func conflictV13(reason string) string {
 		`"details":[{"reason":%q,"message":"conflict: refused"}]}}`, reason)
 }
 
-// conflictV14 is a v1.4 409: reason at the top level and on details[].
 func conflictV14(reason string) string {
 	return fmt.Sprintf(`{"error":{"code":409,"message":"conflict: refused","requestId":"req-1","reason":%q,`+
 		`"details":[{"reason":%q,"message":"conflict: refused"}]}}`, reason, reason)

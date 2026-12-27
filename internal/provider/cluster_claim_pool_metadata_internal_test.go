@@ -77,7 +77,7 @@ func assertPoolClaimReceiptTransfer(t *testing.T, platform *slowPlatform) {
 func assertWorkerMetadataUnknown(t *testing.T, state tftypes.Value) {
 	t.Helper()
 	workers := recoveryValue(t, recoveryValue(t, state, nameNodePool), "workers")
-	for _, field := range []string{nameLabels, nameTaints} {
+	for _, field := range []string{nameLabels, nameEffectiveTaints} {
 		if recoveryValue(t, workers, field).IsKnown() {
 			t.Errorf("plan fixed workers.%s before the claim", field)
 		}

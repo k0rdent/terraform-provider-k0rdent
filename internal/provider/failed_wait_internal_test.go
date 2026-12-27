@@ -271,7 +271,6 @@ func (p *pendingPlatform) serve(t *testing.T) *httptest.Server {
 	return server
 }
 
-// destructive is every request that removes something or stops it.
 func (p *pendingPlatform) destructive() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()

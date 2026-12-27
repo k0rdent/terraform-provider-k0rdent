@@ -56,13 +56,13 @@ type upgradeAPI struct {
 	goneAtRead int    // the cluster read with this number, from 1, and every later one answer 404
 	stuck      bool   // an accepted upgrade settles `active` without moving the version
 	origin     string // prefixed to the clusterType the cluster read reports
-	clusterGET int    // cluster reads so far
-	lists      int    // version list reads so far
+	clusterGET int
+	lists      int // version list reads so far
 
 	events eventLog // the runtime event log, served a page at a time
 
 	versionStatus map[int]int // status to answer a read of this version with
-	versionGETs   int         // version reads so far
+	versionGETs   int
 	// versionFailsOnceUpgrading answers every version read with a 500 from
 	// the first accepted upgrade on.
 	versionFailsOnceUpgrading bool
@@ -103,9 +103,10 @@ type upgradeAPI struct {
 	forbiddenAfterWrite bool
 	omitPoolsAt         int
 	decorateRead        func(bound int, body map[string]any)
+	// decorateVersion, when set, edits the read of version n before it's sent.
+	decorateVersion func(n int, body map[string]any)
 }
 
-// k8sAt is the Kubernetes version that version n carries.
 func k8sAt(n int) string { return fmt.Sprintf("v1.3%d.0+k0s.0", n) }
 
 var upgradeStatuses = map[int]string{1: "available", 2: "available", 3: "draft", 4: "available", 5: "available"}
@@ -192,6 +193,9 @@ func (a *upgradeAPI) handler(t *testing.T) http.Handler {
 		body := map[string]any{"id": "gpu", "version": n, "nodePools": pools}
 		if !a.bmaas[n] {
 			body["k8s"] = map[string]any{"clusterTemplateName": "t", "clusterTemplateVersion": "v", "k0sVersion": k8sAt(n)}
+		}
+		if a.decorateVersion != nil {
+			a.decorateVersion(n, body)
 		}
 		writeJSON(w, body)
 	})
@@ -416,7 +420,7 @@ func TestRefusedVersionPlanLeavesPoolMetadataOpenForRecovery(t *testing.T) {
 	if resp.Diagnostics.HasError() || len(resp.Diagnostics.Warnings()) == 0 {
 		t.Fatalf("want a warning for the refused version change: %v", resp.Diagnostics)
 	}
-	for _, name := range []string{nameLabels, nameTaints} {
+	for _, name := range []string{nameLabels, nameEffectiveTaints} {
 		var planned attr.Value
 		if d := resp.Plan.GetAttribute(t.Context(), path.Root(nameNodePool).AtMapKey("workers").AtName(name), &planned); d.HasError() {
 			t.Fatal(d)
@@ -436,7 +440,7 @@ func TestLegacyClusterPlansPoolMetadataWithoutRefresh(t *testing.T) {
 	plan := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Raw: prior, Schema: schema.Schema}}
 	markClusterPoolMetadataUnknown(ctx, &plan)
 	keepManagedPoolMetadata(ctx, tfsdk.State{Raw: prior, Schema: schema.Schema}, &plan)
-	for _, name := range []string{nameLabels, nameTaints} {
+	for _, name := range []string{nameLabels, nameEffectiveTaints} {
 		var planned attr.Value
 		if d := plan.Plan.GetAttribute(ctx, path.Root(nameNodePool).AtMapKey("workers").AtName(name), &planned); d.HasError() {
 			t.Fatal(d)
@@ -1133,7 +1137,6 @@ func mustUUID(t *testing.T, s string) openapi_types.UUID {
 	return id
 }
 
-// runUpgradeWithin is runUpgrade bounded by timeout.
 func runUpgradeWithin(t *testing.T, api *upgradeAPI, target, workers int, timeout time.Duration) resource.UpdateResponse {
 	t.Helper()
 	server := api.serve(t)
@@ -1290,7 +1293,7 @@ func checkUpgradeReadIdentity(t *testing.T, tc upgradeIdentityCase, held, other 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
-	diags := r.upgrade(clusterWriteContext(ctx, heldTestCluster(r, held)), clusterRecording{h: heldTestCluster(r, held), plan: plan, state: &st, private: memPrivate{}}, nil)
+	diags := r.upgrade(clusterWriteContext(ctx, heldTestCluster(r, held)), clusterRecording{h: heldTestCluster(r, held), plan: plan, state: &st, private: memPrivate{}}, nil, nil)
 	var recorded clusterModel
 	if d := st.Get(context.Background(), &recorded); d.HasError() {
 		t.Fatal(d)
@@ -1391,7 +1394,7 @@ func TestUpgradeAndScaleRefusalsSayWhatWasSent(t *testing.T) {
 			t.Fatal(d)
 		}
 		st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
-		diags := r.upgrade(clusterWriteContext(trackSent(context.Background()), heldTestCluster(r, held)), clusterRecording{h: heldTestCluster(r, held), plan: plan, state: &st, private: memPrivate{}}, nil)
+		diags := r.upgrade(clusterWriteContext(trackSent(context.Background()), heldTestCluster(r, held)), clusterRecording{h: heldTestCluster(r, held), plan: plan, state: &st, private: memPrivate{}}, nil, nil)
 		if text := strings.Join(strings.Fields(diagText(diags)), " "); !strings.Contains(text, "The upgrade request was sent. Nothing more was written.") {
 			t.Errorf("calls %v, diagnostics:\n%s", api.calls, text)
 		}

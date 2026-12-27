@@ -177,14 +177,10 @@ type clusterListFilter struct {
 	scoped, provenance bool
 }
 
-// excludes reports a row with a different id than the configured one, or
-// whose create token doesn't prove it is the configured create.
 func (f clusterListFilter) excludes(id, candidateToken string) bool {
 	return (f.scoped && id != f.wantedID) || (f.provenance && unprovenToken(f.token, candidateToken))
 }
 
-// unprovenToken reports a candidate whose create token doesn't prove it is
-// the wanted cluster: either token is missing, or the two differ.
 func unprovenToken(want, candidate string) bool {
 	return want == "" || candidate == "" || candidate != want
 }

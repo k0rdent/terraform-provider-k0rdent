@@ -100,6 +100,7 @@ func TestHardwareStepsPassedRequiresBothWalkthroughJournals(t *testing.T) {
 		want                      bool
 	}{
 		{name: "both passed", fake: "look 0\n", real: "look 0\n", results: "PASS build\n", want: true},
+		{name: "no worker pool", fake: "look 0\n", real: "look 0\n", results: "PASS build\nSKIP pool metadata no worker-role pool\n", want: true},
 		{name: "fake journal empty", real: "look 0\n", results: "PASS build\n"},
 		{name: "real journal empty", fake: "look 0\n", results: "PASS build\n"},
 		{name: "a result failed", fake: "look 0\n", real: "look 0\n", results: "PASS build\nFAIL real/look\n"},
@@ -176,6 +177,14 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 			checkHardwareRunWithoutShareTypes(t, s(fmt.Sprintf("no-storage-%d", minimum), "0s", "1s"), minimum)
 		})
 	}
+	t.Run("node failure keeps baseline", func(t *testing.T) {
+		t.Parallel()
+		checkNodeFailureKeepsBaseline(t, s("node-failure", "0s", "1s"))
+	})
+	t.Run("control-plane-only", func(t *testing.T) {
+		t.Parallel()
+		checkControlPlaneOnlyHardwareRun(t, s("control-plane-only", "0s", "1s"))
+	})
 	t.Run("group-only", func(t *testing.T) {
 		t.Parallel()
 		checkGroupOnlyHardwareRun(t, s("group-only", "50ms", "1s"))
@@ -198,6 +207,48 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 	})
 }
 
+func checkNodeFailureKeepsBaseline(t *testing.T, sc *scenario) {
+	t.Helper()
+	sc.rejectNodes = true
+	sc.start(t)
+	if code := sc.wait(); code == 0 {
+		t.Fatal("hardware accepted a forbidden workload kubeconfig")
+	}
+	sc.passed("real/full-everything-apply", "real/full-everything-replan", "real/full-everything-destroy", "real/pool-metadata-destroy")
+	sc.says(`FAIL +real/full-everything-pool-create-nodes .*HTTP 403`)
+	log := sc.read("real", "full-everything-apply.log")
+	for _, resource := range []string{"instance_group", "vpc_peering", "file_store"} {
+		created := slices.ContainsFunc(createdLine.FindAllStringSubmatch(log, -1), func(m []string) bool {
+			return m[1] == "k0rdent_"+resource
+		})
+		if !created {
+			t.Errorf("baseline never created %s before the Node failure", resource)
+		}
+	}
+	sc.leftNothing()
+}
+
+func checkControlPlaneOnlyHardwareRun(t *testing.T, sc *scenario) {
+	t.Helper()
+	sc.prepare(t)
+	sc.clusterType = controlPlaneOnlyType
+	sc.run(t)
+	if code := sc.wait(); code != 0 {
+		t.Fatalf("control-plane-only hardware run exited %d:\n%s", code, sc.output())
+	}
+	sc.says(`SKIP +pool metadata +no worker-role pool`)
+	sc.passed("real/full-everything-apply", "real/full-everything-replan", "real/full-everything-destroy", "record")
+	var r HardwareRecord
+	if err := readJSON(filepath.Dir(sc.record), filepath.Base(sc.record), &r); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(r.Build["pool_metadata"], "skipped, no worker-role pool") ||
+		!containsAll(r.Covered, []string{"k0rdent_kubernetes_cluster", "k0rdent_instance_group", "k0rdent_vpc_peering", "k0rdent_file_store"}) {
+		t.Fatalf("control-plane-only record lost baseline coverage: build %v, covered %v", r.Build, r.Covered)
+	}
+	sc.leftNothing()
+}
+
 func checkPassingHardwareRun(t *testing.T, sc *scenario) {
 	t.Helper()
 	sc.start(t)
@@ -206,7 +257,8 @@ func checkPassingHardwareRun(t *testing.T, sc *scenario) {
 	}
 	sc.passed("preflight", "build", "real/look", "real/full-everything-apply", "real/full-everything-replan",
 		"real/full-everything-destroy", "real/look-destroy", "fake drift", "record")
-	sc.says(`real/full-everything-apply: [0-9]+[sm] so far, still creating k0rdent_`, "nothing left on "+sc.host+" from this run")
+	checkHardwarePoolSteps(t, sc)
+	sc.says(`real/full-everything(-pool-hosts)?-apply: [0-9]+[sm] so far, still creating k0rdent_`, "nothing left on "+sc.host+" from this run")
 	sc.leftNothing()
 	var r HardwareRecord
 	if err := readJSON(filepath.Dir(sc.record), filepath.Base(sc.record), &r); err != nil {
@@ -227,6 +279,28 @@ func checkPassingHardwareRun(t *testing.T, sc *scenario) {
 	sc.unlocked()
 }
 
+func checkHardwarePoolSteps(t *testing.T, sc *scenario) {
+	t.Helper()
+	steps := []string{"create-state", "create-nodes", "update-apply", "update-replan", "update-state", "update-nodes",
+		"grow-apply", "grow-replan", "grow-state", "grow-nodes", "node-local-replan", "node-local"}
+	if sc.clusterType == "" {
+		steps = append(steps, "drain-system-apply")
+	}
+	for _, side := range []string{"fake", "real"} {
+		sc.passed(side+"/pool-metadata-apply", side+"/pool-metadata-destroy")
+		for _, step := range steps {
+			name := side + "/full-everything-pool-" + step
+			sc.passed(name)
+			for _, line := range strings.Split(sc.output(), "\n") {
+				if strings.HasPrefix(strings.TrimSpace(line), "PASS  "+name+" ") {
+					t.Log(strings.TrimSpace(line))
+					break
+				}
+			}
+		}
+	}
+}
+
 // On 2026-12-16, production returned {"shareTypes":[],"totalCount":0,"offset":0,"limit":100}
 // for a paged request to /v1/regions/global/storage/share-types.
 const emptyShareTypePage = `{"shareTypes":[],"totalCount":0,"offset":0,"limit":100}`
@@ -234,8 +308,33 @@ const emptyShareTypePage = `{"shareTypes":[],"totalCount":0,"offset":0,"limit":1
 func checkHardwareRunWithoutShareTypes(t *testing.T, sc *scenario, minimum int) {
 	t.Helper()
 	sc.prepare(t)
-	sc.clusterType = "terraform-small-gb300"
+	sc.clusterType = fmt.Sprintf("walkthrough-one-worker-minimum-%d", minimum)
 	seedHardwareClusterType(t, sc, minimum)
+	sc.withoutShareTypes(t)
+	sc.run(t)
+	if code := sc.wait(); code != 0 {
+		t.Fatalf("worker minimum %d: hardware mode exited %d:\n%s", minimum, code, sc.output())
+	}
+	sc.passed("preflight", "real/look", "real/full-everything-apply", "real/full-everything-replan",
+		"real/full-everything-destroy", "fake drift", "record")
+	checkHardwarePoolSteps(t, sc)
+	checkUnmodifiedHardwareLook(t, sc)
+	sc.says(regexp.QuoteMeta(UpgradeStorageSkip))
+	sc.leftNothing()
+	r := checkNoShareTypeRecord(t, sc)
+	for _, line := range strings.Split(sc.output(), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.Contains(line, UpgradeStorageSkip) || strings.HasPrefix(line, "PASS  real/look ") ||
+			strings.HasPrefix(line, "PASS  real/full-everything-") ||
+			strings.HasPrefix(line, "PASS  fake drift") || strings.HasPrefix(line, "PASS  record") {
+			t.Log(line)
+		}
+	}
+	t.Logf("hardware record covered: %s", strings.Join(r.Covered, ", "))
+}
+
+func (sc *scenario) withoutShareTypes(t *testing.T) {
+	t.Helper()
 	upstream, err := url.Parse(sc.landURL)
 	if err != nil {
 		t.Fatal(err)
@@ -259,12 +358,10 @@ func checkHardwareRunWithoutShareTypes(t *testing.T, sc *scenario, minimum int) 
 	}))
 	t.Cleanup(land.Close)
 	sc.landURL, sc.host = land.URL, strings.TrimPrefix(land.URL, "http://")
-	sc.run(t)
-	if code := sc.wait(); code != 0 {
-		t.Fatalf("worker minimum %d: hardware mode exited %d:\n%s", minimum, code, sc.output())
-	}
-	sc.passed("preflight", "real/look", "real/full-everything-apply", "real/full-everything-replan",
-		"real/full-everything-destroy", "fake drift", "record")
+}
+
+func checkUnmodifiedHardwareLook(t *testing.T, sc *scenario) {
+	t.Helper()
 	look := filepath.Join(sc.runDir(), "real", "look")
 	original := filepath.Join(sc.repo, "examples", "walkthrough", "look", "main.tf")
 	copied := filepath.Join(look, "main.tf")
@@ -291,8 +388,10 @@ func checkHardwareRunWithoutShareTypes(t *testing.T, sc *scenario, minimum int) 
 		t.Log("real/look/ contains only the unmodified main.tf")
 		t.Log(read)
 	}
-	sc.says(regexp.QuoteMeta(UpgradeStorageSkip))
-	sc.leftNothing()
+}
+
+func checkNoShareTypeRecord(t *testing.T, sc *scenario) HardwareRecord {
+	t.Helper()
 	var r HardwareRecord
 	if err := readJSON(filepath.Dir(sc.record), filepath.Base(sc.record), &r); err != nil {
 		t.Fatal(err)
@@ -304,15 +403,7 @@ func checkHardwareRunWithoutShareTypes(t *testing.T, sc *scenario, minimum int) 
 	if r.Build["file_store"] != "off, zero share types" {
 		t.Fatalf("hardware record did not log why file_store was omitted: %+v", r.Build)
 	}
-	for _, line := range strings.Split(sc.output(), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.Contains(line, UpgradeStorageSkip) || strings.HasPrefix(line, "PASS  real/look ") ||
-			strings.HasPrefix(line, "PASS  real/full-everything-") ||
-			strings.HasPrefix(line, "PASS  fake drift") || strings.HasPrefix(line, "PASS  record") {
-			t.Log(line)
-		}
-	}
-	t.Logf("hardware record covered: %s", strings.Join(r.Covered, ", "))
+	return r
 }
 
 func seedHardwareClusterType(t *testing.T, sc *scenario, minimum int) {
@@ -323,11 +414,12 @@ func seedHardwareClusterType(t *testing.T, sc *scenario, minimum int) {
 		"id": sc.clusterType, "status": "available", "displayName": "Hardware release fixture",
 		"networkSchema": map[string]any{"vpcs": []map[string]string{{"id": "fabric"}}},
 		"k8s":           map[string]any{"k0sVersion": "v1.35.0+k0s.0"},
-		"nodePools": []map[string]any{
-			{"id": "control-plane", "role": "control-plane", "nodeCountMin": 1, "nodeCountMax": 3, "nodeCountDefault": 1, "machineType": gpu},
-			{"id": "workers", "role": "worker", "nodeCountMin": minimum, "nodeCountMax": 32, "nodeCountDefault": 1, "machineType": gpu},
-		},
 	}
+	pools := []map[string]any{
+		{"id": "control-plane", "role": "control-plane", "nodeCountMin": 1, "nodeCountMax": 3, "nodeCountDefault": 1, "machineType": gpu},
+	}
+	pools = append(pools, map[string]any{"id": "workers", "role": "worker", "nodeCountMin": minimum, "nodeCountMax": 32, "nodeCountDefault": 1, "machineType": gpu})
+	body["nodePools"] = pools
 	token, err := sc.mintToken()
 	if err != nil {
 		t.Fatal(err)
@@ -717,6 +809,7 @@ type scenario struct {
 	work, tree, name, latency, poll       string
 	dir, repo, record, out, landURL, host string
 	off, clusterType                      string
+	rejectNodes                           bool
 	secrets                               map[string]string
 	cmd, land                             *exec.Cmd
 	done                                  chan int
@@ -731,7 +824,7 @@ func (sc *scenario) prepare(t *testing.T) {
 	}
 	sc.record = filepath.Join(sc.repo, hwRecordFile)
 	sc.out = filepath.Join(sc.dir, "out")
-	sc.land = exec.Command(filepath.Join(sc.work, "fakeapi"), "-secrets-file", filepath.Join(sc.dir, "land.env"), "-latency", sc.latency)
+	sc.land = exec.Command(filepath.Join(sc.work, "fakeapi"), "-secrets-file", filepath.Join(sc.dir, "land.env"), "-latency", sc.latency, "-workload-nodes")
 	stdout, err := sc.land.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -750,6 +843,29 @@ func (sc *scenario) prepare(t *testing.T) {
 	if sc.secrets, err = fakeSecrets(filepath.Join(sc.dir, "land.env")); err != nil {
 		t.Fatal(err)
 	}
+	sc.withQuota(t)
+}
+
+func (sc *scenario) withQuota(t *testing.T) {
+	t.Helper()
+	upstream, err := url.Parse(sc.landURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream) }}
+	land := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/regions/global/organizations/org-demo/projects/demo/quota":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"dimensions":[{"dimension":"node_count","unit":"count","enforced":true,"overLimit":false,"limit":12,"used":0,"headroom":12,"bindingScope":"tenant","scopes":[{"scope":"tenant","targetId":"org-demo","limit":12,"used":0,"headroom":12,"overLimit":false}]}]}`)
+		case sc.rejectNodes && strings.HasSuffix(r.URL.Path, "/kubeconfig"):
+			http.Error(w, "Forbidden: do not leak this credential", http.StatusForbidden)
+		default:
+			proxy.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(land.Close)
+	sc.landURL, sc.host = land.URL, strings.TrimPrefix(land.URL, "http://")
 }
 
 func (sc *scenario) start(t *testing.T) *scenario {
@@ -773,9 +889,9 @@ func (sc *scenario) run(t *testing.T) {
 	}
 	sc.cmd.Env = env(map[string]string{"TF_DATA_DIR": tfdata, envVar("ENDPOINT"): sc.landURL, "REAL_API_CONFIRM": sc.host, "REAL_API_HARDWARE_TEST_LOOPBACK": "1",
 		envVar("REGION"): "us-texas-1", envVar("PROJECT"): "demo", envVar("CLIENT_ID"): sc.secrets["FAKE_CLIENT_ID"],
-		envVar("CLIENT_SECRET"): sc.secrets["FAKE_CLIENT_SECRET"], envVar("POLL_INTERVAL"): sc.poll, "REAL_API_CLUSTER_TYPE": cmp.Or(sc.clusterType, "gpu-chain"),
+		envVar("CLIENT_SECRET"): sc.secrets["FAKE_CLIENT_SECRET"], envVar("POLL_INTERVAL"): sc.poll, "REAL_API_CLUSTER_TYPE": cmp.Or(sc.clusterType, fakePoolMetadataType),
 		"REAL_API_VERSION": "v1.3.0-rc.5", "REAL_API_LANDSCAPE": "stand-in", "REAL_API_HEARTBEAT": "5", "REAL_API_MINT_PACE": "0",
-		"REAL_API_BUILD_OFF": sc.off}, envVar("API_KEY"), "REAL_API_KUBE_CONTEXT", "REAL_API_ADDRESS_POOL", "REAL_API_KEEP")
+		"REAL_API_BUILD_OFF": sc.off, "REAL_API_ORGANIZATION_ID": "org-demo"}, envVar("API_KEY"), "REAL_API_KUBE_CONTEXT", "REAL_API_ADDRESS_POOL", "REAL_API_KEEP")
 	if err := sc.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

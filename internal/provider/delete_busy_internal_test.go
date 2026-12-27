@@ -98,7 +98,7 @@ func (a *busyDeleteAPI) serve(t *testing.T) *httptest.Server {
 				return
 			case "deleting":
 				writeTestJSON(t, w, http.StatusOK, a.body(a.state))
-				a.state = "" // gone on the next read
+				a.state = ""
 				return
 			}
 			writeTestJSON(t, w, http.StatusOK, a.body(a.state))

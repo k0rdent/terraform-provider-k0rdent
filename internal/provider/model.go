@@ -333,7 +333,6 @@ func known(v types.String) (string, bool) {
 	return v.ValueString(), true
 }
 
-// hasKnownValue reports whether v is neither null nor unknown.
 func hasKnownValue(v attr.Value) bool {
 	return !v.IsNull() && !v.IsUnknown()
 }

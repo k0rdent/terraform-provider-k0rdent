@@ -197,7 +197,7 @@ func assertLegacyPoolState(t *testing.T, state tftypes.Value, private []byte, bi
 			"key": str("dedicated"), "value": str(metadata), "effect": str("NoSchedule"),
 		})
 		workers = withValues(t, workers, map[string]tftypes.Value{
-			nameLabels: labels, nameTaints: tftypes.NewValue(taintsType, []tftypes.Value{taint}),
+			nameLabels: labels, nameEffectiveTaints: tftypes.NewValue(taintsType, []tftypes.Value{taint}),
 		})
 	}
 	for name, want := range map[string]tftypes.Value{

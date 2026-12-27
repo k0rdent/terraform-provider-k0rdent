@@ -178,8 +178,14 @@ var inputClasses = map[attrRef]inputClass{
 	{"resource", "instance_group", "node_pool.size"}:            free,
 	{"resource", "instance_group", "release_instances"}:         readAt("instances", "ids"),
 	{"resource", "kubernetes_cluster", "node_pool.node_count"}:  free,
-	{"resource", "kubernetes_cluster", "security_groups"}:       read("security_groups"),
-	{"resource", "kubernetes_cluster", "storage_ceiling_gib"}:   free,
+	// The pool's own labels and taints, which the configuration chooses.
+	{"resource", "kubernetes_cluster", "node_pool.labels"}:        free,
+	{"resource", "kubernetes_cluster", "node_pool.taints"}:        free,
+	{"resource", "kubernetes_cluster", "node_pool.taints.key"}:    free,
+	{"resource", "kubernetes_cluster", "node_pool.taints.value"}:  free,
+	{"resource", "kubernetes_cluster", "node_pool.taints.effect"}: free,
+	{"resource", "kubernetes_cluster", "security_groups"}:         read("security_groups"),
+	{"resource", "kubernetes_cluster", "storage_ceiling_gib"}:     free,
 	// The regions that hold a project, which the contract asks a client to
 	// offer rather than every regional one.
 	{"resource", "project", "region"}:                         readAt("regions", "project_region_ids"),
