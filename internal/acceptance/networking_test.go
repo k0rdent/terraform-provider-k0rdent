@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -43,7 +44,7 @@ func subnetConfig(network, name string) string {
 resource %q "test" {
   id               = %q
   network          = %s.test.id
-  address_pool     = "/v1/regions/us-texas-1/networking/address-pools/tenant"
+  address_pool     = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
   prefix_length    = 24
   allocate_gateway = true
   exclude_ranges   = ["10.0.0.10-10.0.0.20"]
@@ -58,7 +59,7 @@ resource %q "test" {
 func TestAccNetworkEVPN(t *testing.T) {
 	t.Parallel()
 	const name = "acc-fabric"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -68,8 +69,8 @@ func TestAccNetworkEVPN(t *testing.T) {
 					resource.TestCheckResourceAttr(networkAddr, "id", name),
 					resource.TestCheckResourceAttr(networkAddr, "type", "evpn"),
 					resource.TestCheckResourceAttr(networkAddr, "state", "active"),
-					resource.TestCheckResourceAttr(networkAddr, "region", "us-texas-1"),
-					resource.TestCheckResourceAttr(networkAddr, "project", "demo"),
+					resource.TestCheckResourceAttr(networkAddr, "region", accRegion),
+					resource.TestCheckResourceAttr(networkAddr, "project", accProject),
 					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
 					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", "4001"),
 				),
@@ -87,7 +88,7 @@ func TestAccNetworkEVPN(t *testing.T) {
 				Config:            evpnConfig(name, "renamed"),
 				ResourceName:      networkAddr,
 				ImportState:       true,
-				ImportStateId:     "us-texas-1/demo/" + name,
+				ImportStateId:     accRegion + "/" + accProject + "/" + name,
 				ImportStateVerify: true,
 				// An import has no configured vlan_id, so it adopts the one the
 				// platform resolved "auto" to. Every other attribute, including
@@ -110,7 +111,7 @@ resource %q "test" {
 }
 `, networkType, name)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -136,7 +137,7 @@ resource %q "test" {
 func TestAccSubnet(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-subnet-net", "acc-pods"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -161,7 +162,7 @@ func TestAccSubnet(t *testing.T) {
 				Config:            subnetConfig(network, name),
 				ResourceName:      subnetAddr,
 				ImportState:       true,
-				ImportStateId:     "us-texas-1/demo/" + network + "/" + name,
+				ImportStateId:     accRegion + "/" + accProject + "/" + network + "/" + name,
 				ImportStateVerify: true,
 			},
 		},
@@ -175,7 +176,7 @@ func TestAccSubnet(t *testing.T) {
 func TestAccSubnetWithoutMetadataStaysNull(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-nometa-net", "acc-nometa"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -211,7 +212,7 @@ data %q "all" {
 }
 `, vpcsType, clusterType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: stepsInProject(project, []resource.TestStep{
@@ -244,7 +245,7 @@ resource %q "test" {
 }
 `, vpcBindingType, clusterType)
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: stepsInProject(project, []resource.TestStep{
@@ -285,8 +286,8 @@ func TestAccNetworkImportDoesNotReplace(t *testing.T) {
 	t.Parallel()
 	const name = "acc-adopt-evpn"
 	seed := strings.Replace(evpnConfig(name, "a"), `"test"`, `"seed"`, 1)
-	adopted := adopt(evpnConfig(name, "a"), networkType, "us-texas-1/demo/"+name)
-	resource.Test(t, resource.TestCase{
+	adopted := adopt(evpnConfig(name, "a"), networkType, accRegion+"/"+accProject+"/"+name)
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -326,13 +327,13 @@ resource %q "test" {
 `, networkType, name, pkey)
 	}
 	seed := strings.Replace(config(""), `"test"`, `"seed"`, 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
 			{Config: seed},
 			{
-				Config: adopt(config(`pkey = "0x10"`), networkType, "us-texas-1/demo/"+name),
+				Config: adopt(config(`pkey = "0x10"`), networkType, accRegion+"/"+accProject+"/"+name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionUpdate),
 				}},
@@ -365,7 +366,7 @@ resource %q "test" {
   }
 }
 `, networkType, name)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -387,7 +388,7 @@ resource %q "test" {
 }
 
 func clusterLocalSubnetConfig(network, name string) string {
-	return strings.Replace(subnetConfig(network, name), "address-pools/tenant", "address-pools/cluster-local", 1)
+	return strings.Replace(subnetConfig(network, name), "address-pools/"+accAddressPool, "address-pools/cluster-local", 1)
 }
 
 // `allocate_gateway` is not in the response, and on a pool that is not routable
@@ -399,8 +400,8 @@ func TestAccSubnetImportDoesNotReplace(t *testing.T) {
 	seed := strings.Replace(config, `"test" {
   id               = "`+name, `"seed" {
   id               = "`+name, 1)
-	adopted := adopt(config, subnetType, "us-texas-1/demo/"+network+"/"+name)
-	resource.Test(t, resource.TestCase{
+	adopted := adopt(config, subnetType, accRegion+"/"+accProject+"/"+network+"/"+name)
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -430,7 +431,7 @@ func TestAccSubnetImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
 	config := strings.Replace(clusterLocalSubnetConfig(network, name),
 		`id               = "`+name+`"`,
 		"id               = \""+name+"\"\n  display_name     = \""+createsSlowly+"\"", 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -440,8 +441,8 @@ func TestAccSubnetImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
 			{Config: evpnConfig(network, "acceptance")},
 			{
 				PreConfig: func() {
-					if err := postFake("/v1/regions/us-texas-1/projects/demo/networking/networks/"+network+"/subnets",
-						fmt.Sprintf(`{"id":%q,"addressPool":"/v1/regions/us-texas-1/networking/address-pools/cluster-local","prefixLength":24,"allocateGateway":true,"excludeRanges":["10.0.0.10-10.0.0.20"],"displayName":%q}`,
+					if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/networking/networks/"+network+"/subnets",
+						fmt.Sprintf(`{"id":%q,"addressPool":"/v1/regions/`+accRegion+`/networking/address-pools/cluster-local","prefixLength":24,"allocateGateway":true,"excludeRanges":["10.0.0.10-10.0.0.20"],"displayName":%q}`,
 							name, createsSlowly)); err != nil {
 						t.Fatal(err)
 					}
@@ -449,7 +450,7 @@ func TestAccSubnetImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
 				Config: config + fmt.Sprintf(`
 import {
   to = %s
-  id = "us-texas-1/demo/%s/%s"
+  id = "`+accRegion+`/`+accProject+`/%s/%s"
 }
 `, subnetAddr, network, name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -470,7 +471,7 @@ func TestAccSubnetTimeoutsChangeInPlace(t *testing.T) {
 	withTimeouts := strings.Replace(base, `exclude_ranges   = ["10.0.0.10-10.0.0.20"]`,
 		`exclude_ranges   = ["10.0.0.10-10.0.0.20"]
   timeouts { create = "30m" }`, 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -506,12 +507,12 @@ resource %q "test" {
 `, networkType, name, pkey)
 	}
 	seed := strings.Replace(config(""), `"test"`, `"seed"`, 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
 			{Config: seed},
-			{Config: adopt(config(""), networkType, "us-texas-1/demo/"+name)},
+			{Config: adopt(config(""), networkType, accRegion+"/"+accProject+"/"+name)},
 			{Config: config(""), PlanOnly: true},
 			{
 				Config: permitReplace(config(`pkey = "0x20"`), networkType),
@@ -541,7 +542,7 @@ func TestAccNetworkInfiniBandSendsNoUnsetFlag(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ib-unset"
 	config := ibUnsetFlagsConfig(name, "")
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -552,7 +553,7 @@ func TestAccNetworkInfiniBandSendsNoUnsetFlag(t *testing.T) {
 						var n struct {
 							Infiniband map[string]any `json:"infiniband"`
 						}
-						readStored(t, networkPath(map[string]string{"region": "us-texas-1", "project": "demo", "id": name}), &n)
+						readStored(t, networkPath(map[string]string{"region": accRegion, "project": accProject, "id": name}), &n)
 						for _, flag := range []string{"index0", "ipOverIb"} {
 							if v, ok := n.Infiniband[flag]; ok {
 								return fmt.Errorf("the platform holds %s = %v, which the configuration never set", flag, v)
@@ -577,13 +578,13 @@ func TestAccNetworkInfiniBandImportKeepsASetFlag(t *testing.T) {
 	config = strings.Replace(config, `partition = "training"`, `partition = "training"
     ip_over_ib = true`, 1)
 	seed := strings.Replace(config, `"test"`, `"seed"`, 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
 			{Config: seed},
 			{
-				Config: adopt(config, networkType, "us-texas-1/demo/"+name),
+				Config: adopt(config, networkType, accRegion+"/"+accProject+"/"+name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionUpdate),
 				}},
@@ -600,23 +601,28 @@ func TestAccNetworkInfiniBandImportWithoutIPOverIB(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ib-console"
 	config := func(extra string) string { return ibUnsetFlagsConfig(name, extra) }
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
 			{
 				PreConfig: func() {
-					if err := postFake("/v1/regions/us-texas-1/projects/demo/networking/networks",
+					if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/networking/networks",
 						`{"id":"`+name+`","type":"infiniband","infiniband":{"partition":"training"}}`); err != nil {
 						t.Fatal(err)
 					}
 					// The fake settles a network by being read, and one made
 					// in the console has long settled by the time of an import.
-					path := networkPath(map[string]string{"region": "us-texas-1", "project": "demo", "id": name})
+					path := networkPath(map[string]string{"region": accRegion, "project": accProject, "id": name})
 					var n struct {
 						State string `json:"state"`
 					}
 					for range 20 {
+						if realAPI {
+							// A real network settles in its own time, not
+							// by being read.
+							time.Sleep(3 * time.Second)
+						}
 						if _, body, err := readFake(path); err != nil || json.Unmarshal(body, &n) != nil {
 							t.Fatalf("reading %s: %v %s", path, err, body)
 						}
@@ -631,7 +637,7 @@ func TestAccNetworkInfiniBandImportWithoutIPOverIB(t *testing.T) {
 				Config: config("") + fmt.Sprintf(`
 import {
   to = %s
-  id = "us-texas-1/demo/%s"
+  id = "`+accRegion+`/`+accProject+`/%s"
 }
 `, networkAddr, name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -660,7 +666,7 @@ func TestAccSubnetChangeAfterQuietImportReplaces(t *testing.T) {
 	seed := strings.Replace(config, `"test" {
   id               = "`+name, `"seed" {
   id               = "`+name, 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -668,7 +674,7 @@ func TestAccSubnetChangeAfterQuietImportReplaces(t *testing.T) {
 		),
 		Steps: []resource.TestStep{
 			{Config: seed},
-			{Config: adopt(config, subnetType, "us-texas-1/demo/"+network+"/"+name)},
+			{Config: adopt(config, subnetType, accRegion+"/"+accProject+"/"+network+"/"+name)},
 			{Config: config, PlanOnly: true},
 			{
 				Config: permitReplace(strings.Replace(config, "allocate_gateway = true", "allocate_gateway = false", 1), subnetType),
@@ -688,7 +694,7 @@ func TestAccSubnetExcludeRangesCompareAsAddresses(t *testing.T) {
 		return strings.Replace(subnetConfig(network, name),
 			`exclude_ranges   = ["10.0.0.10-10.0.0.20"]`, `exclude_ranges   = [`+ranges+`]`, 1)
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -746,7 +752,7 @@ func TestAccNetworkStopsOnAFailedOrUnrecognisedState(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				Steps: []resource.TestStep{{
 					Config:      evpnConfig("acc-"+tt.marker, tt.marker),
@@ -786,7 +792,7 @@ resource %q "adopted" {
 `, networkType, owned, displayName, clusterType)
 	}
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
@@ -798,7 +804,7 @@ resource %q "adopted" {
 				Config:             adoption("cluster network"),
 				ResourceName:       networkType + ".adopted",
 				ImportState:        true,
-				ImportStateId:      "us-texas-1/demo/" + owned,
+				ImportStateId:      accRegion + "/" + accProject + "/" + owned,
 				ImportStatePersist: true,
 				ImportStateVerify:  false,
 			},
@@ -819,7 +825,7 @@ func subnetWithoutRangesConfig(network, name, extra string) string {
 resource %q "test" {
   id            = %q
   network       = %s.test.id
-  address_pool  = "/v1/regions/us-texas-1/networking/address-pools/tenant"
+  address_pool  = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
   prefix_length = 24
   %s
 }
@@ -831,7 +837,7 @@ resource %q "test" {
 func TestAccSubnetWithoutRangesStillChanges(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-noranges-net", "acc-noranges"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -853,7 +859,7 @@ func TestAccSubnetWithoutRangesStillChanges(t *testing.T) {
 // The contract caps a subnet prefix at /32, so /33 fails the plan, not the apply.
 func TestAccSubnetPrefixPastThirtyTwoFailsThePlan(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config:      strings.Replace(subnetWithoutRangesConfig("acc-p33-net", "acc-p33", ""), "prefix_length = 24", "prefix_length = 33", 1),
@@ -866,8 +872,9 @@ func TestAccSubnetPrefixPastThirtyTwoFailsThePlan(t *testing.T) {
 // The tenant pool gives /16 to /28, so a /12 fails the plan with the pool's
 // range, not the create.
 func TestAccSubnetPrefixOutsideItsPoolFailsThePlan(t *testing.T) {
+	fakeOnly(t, "it expects the fake's address pool and its prefix range in the error")
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config:      strings.Replace(subnetWithoutRangesConfig("acc-p12-net", "acc-p12", ""), "prefix_length = 24", "prefix_length = 12", 1),
@@ -891,7 +898,7 @@ resource %q "test" {
 }
 `, networkType, name)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -940,7 +947,7 @@ resource %q "test" {
 func TestAccNetworkFabricFromAVariable(t *testing.T) {
 	t.Parallel()
 	const name = "acc-fabric-var"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -955,7 +962,7 @@ func TestAccNetworkFabricFromAVariable(t *testing.T) {
 
 func TestAccNetworkFabricFromAVariableStillRefusesTwo(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config:      fabricFromVariableConfig("acc-fabric-two", "both"),
@@ -968,6 +975,7 @@ func TestAccNetworkFabricFromAVariableStillRefusesTwo(t *testing.T) {
 // A network imported while it's still `creating` plans an update that waits
 // for it. Once that apply has seen it settle, the next plan is empty.
 func TestAccNetworkImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
+	fakeOnly(t, "it imports a network while the fake holds it creating")
 	t.Parallel()
 	for _, tc := range []struct{ name, body, fabric string }{
 		{"acc-import-creating-evpn", `"type":"evpn","evpn":{"type":"l3vpn"},"vlan":{"id":"4001"}`,
@@ -985,13 +993,13 @@ resource %q "test" {
   %s
 }
 `, networkType, tc.name, tc.fabric)
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				CheckDestroy:             checkGone(networkType, networkPath),
 				Steps: []resource.TestStep{
 					{
 						PreConfig: func() {
-							if err := postFake("/v1/regions/us-texas-1/projects/demo/networking/networks",
+							if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/networking/networks",
 								`{"id":"`+tc.name+`",`+tc.body+`}`); err != nil {
 								t.Fatal(err)
 							}
@@ -999,7 +1007,7 @@ resource %q "test" {
 						Config: config + fmt.Sprintf(`
 import {
   to = %s
-  id = "us-texas-1/demo/%s"
+  id = "`+accRegion+`/`+accProject+`/%s"
 }
 `, networkAddr, tc.name),
 						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{

@@ -544,3 +544,10 @@ func TestADestroyClearsABindingItWroteItself(t *testing.T) {
 		}
 	})
 }
+
+// lookup is the groups last written to the VPC in this run, by any instance.
+func (l *bindingLedger) lookup(target clusterTarget, vpc string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.byVPC[bindingKey(target, vpc)].groups
+}

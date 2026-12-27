@@ -683,6 +683,18 @@ func TestThePlanToCreateReadsTheIDFirst(t *testing.T) {
 				t.Errorf("an id on its way out was refused: %v", errs)
 			}
 		})
+		t.Run(kind+" that is deleted", func(t *testing.T) {
+			platform := hardwarePlatform(t, kind)
+			platform.set("deleted")
+			run := hardwareRun(t, kind, platform, nil, nil)
+			planned, errs := run.replanTainted()
+			if len(errs) > 0 {
+				t.Errorf("a deleted id was refused: %v", errs)
+			}
+			if len(planned.warnings) > 0 {
+				t.Errorf("a deleted id was warned about: %v", planned.warnings)
+			}
+		})
 		t.Run(kind+" that doesn't exist", func(t *testing.T) {
 			platform := hardwarePlatform(t, kind)
 			run := hardwareRun(t, kind, platform, nil, nil)

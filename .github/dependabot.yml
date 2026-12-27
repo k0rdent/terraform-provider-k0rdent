@@ -1,6 +1,6 @@
 # Weekly update pull requests for the Go modules and the pinned actions.
 # Action updates move the commit pin and its "# vX.Y.Z" comment together, which
-# is the form scripts/check-workflow-actions.sh requires. A bump needs no
+# is the form make workflow-actions-test requires. A bump needs no
 # changelog entry unless it changes what a configuration sees: then take the
 # label off and add one.
 version: 2

@@ -1,4 +1,4 @@
-# The lifecycle scripts/real-api-check.sh records against the fake and against
+# The lifecycle make real-api-check records against the fake and against
 # the real API, so fakedrift can compare the two: a cluster and an instance
 # group, each with an SSH user whose key is write-only. The cluster names
 # every pool its type has, so the plan after an import is empty on both.

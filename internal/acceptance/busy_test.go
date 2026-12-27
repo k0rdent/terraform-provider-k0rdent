@@ -51,6 +51,7 @@ func fakeServed(method, path string) (int, error) {
 // configuration says `on_destroy_busy = "wait"`. CheckDestroy shows the
 // cluster is gone and that no cancel was sent for it.
 func TestAccDestroyWaitsForABusyClusterWhenAsked(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	const name = "acc-destroy-waits"
 	config := fmt.Sprintf(`
@@ -65,12 +66,12 @@ resource %q "test" {
 }
 `, clusterType, name, clusterTypeRef, busyUntilRefused)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(clusterType, clusterPath),
 			func(*terraform.State) error {
-				cancels, err := fakeServed("POST", "/v1/regions/us-texas-1/projects/demo/compute/clusters/"+name+"/cancel")
+				cancels, err := fakeServed("POST", "/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters/"+name+"/cancel")
 				if err != nil {
 					return err
 				}
@@ -103,6 +104,7 @@ resource %q "test" {
 // cluster is an update that sends the platform nothing, and the plan after it
 // is empty.
 func TestAccOnDestroyBusyChangesInPlace(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	const name = "acc-on-destroy-busy"
 	config := func(onBusy string) string {
@@ -110,10 +112,10 @@ func TestAccOnDestroyBusyChangesInPlace(t *testing.T) {
 			`display_name = "acceptance"`+"\n  on_destroy_busy = "+onBusy, 1)
 	}
 	patches := func() (int, error) {
-		return fakeServed("PATCH", "/v1/regions/us-texas-1/projects/demo/compute/clusters/"+name)
+		return fakeServed("PATCH", "/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters/"+name)
 	}
 	var before int
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -156,7 +158,7 @@ func TestAccOnDestroyBusyRefusesAnotherValue(t *testing.T) {
 	t.Parallel()
 	config := strings.Replace(clusterConfig("acc-on-destroy-busy-bad", 2), `display_name = "acceptance"`,
 		`display_name = "acceptance"`+"\n  on_destroy_busy = \"sometimes\"", 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config:      config,
@@ -171,6 +173,7 @@ func TestAccOnDestroyBusyRefusesAnotherValue(t *testing.T) {
 // for that operation and takes the step: two upgrade requests, the refused
 // one and the one taken, and the cluster lands on the version asked for.
 func TestAccUpgradeWaitsOutAnotherRunsOperation(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	const name = "acc-upgrade-busy"
 	config := func(version int) string {
@@ -185,7 +188,7 @@ resource %q "test" {
 }
 `, clusterType, name, inferenceVersion(version), busyAtFirstUpgrade)
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -200,7 +203,7 @@ resource %q "test" {
 					resource.TestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(2)),
 					resource.TestCheckResourceAttr(clusterAddr, "state", "active"),
 					func(*terraform.State) error {
-						sent, err := fakeServed("POST", "/v1/regions/us-texas-1/projects/demo/compute/clusters/"+name+"/upgrade")
+						sent, err := fakeServed("POST", "/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters/"+name+"/upgrade")
 						if err != nil {
 							return err
 						}
@@ -229,6 +232,7 @@ resource %q "test" {
 // the destroy's included, so that fails here by name. The update this test
 // expects settles in a few polls.
 func TestAccFileStoreUpdateWaitsForACreatingStore(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	const name = "acc-busy-store"
 	config := fmt.Sprintf(`
@@ -250,12 +254,12 @@ resource %[1]q "test" {
 }
 `, fileStoreType, name, busyUntilRefused, provider.ProviderTypeName)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{{
 			PreConfig: func() {
-				if err := postFake("/v1/regions/us-texas-1/projects/demo/storage/file-stores", fmt.Sprintf(
+				if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/storage/file-stores", fmt.Sprintf(
 					`{"id":%q,"shareType":"general","capacityGiB":10,"displayName":%q}`, name, busyUntilRefused)); err != nil {
 					t.Fatal(err)
 				}
@@ -265,7 +269,7 @@ resource %[1]q "test" {
 				resource.TestCheckResourceAttr(fileStoreAddr, "description", "changed while it was creating"),
 				resource.TestCheckResourceAttr(fileStoreAddr, "state", "active"),
 				func(*terraform.State) error {
-					sent, err := fakeServed("PATCH", "/v1/regions/us-texas-1/projects/demo/storage/file-stores/"+name)
+					sent, err := fakeServed("PATCH", "/v1/regions/"+accRegion+"/projects/"+accProject+"/storage/file-stores/"+name)
 					if err != nil {
 						return err
 					}

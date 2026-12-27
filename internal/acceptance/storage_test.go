@@ -58,7 +58,7 @@ func TestAccFileStore(t *testing.T) {
 	t.Parallel()
 	const name = "acc-datasets"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -69,8 +69,8 @@ func TestAccFileStore(t *testing.T) {
 					resource.TestCheckResourceAttr(fileStoreAddr, "state", "active"),
 					resource.TestCheckResourceAttr(fileStoreAddr, "share_type", "general"),
 					resource.TestCheckResourceAttr(fileStoreAddr, "capacity_gib", "1024"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "region", "us-texas-1"),
-					resource.TestCheckResourceAttr(fileStoreAddr, "project", "demo"),
+					resource.TestCheckResourceAttr(fileStoreAddr, "region", accRegion),
+					resource.TestCheckResourceAttr(fileStoreAddr, "project", accProject),
 					resource.TestCheckResourceAttr(fileStoreAddr, "consumers.%", "2"),
 					// The defaults have to land in state, or the next plan
 					// proposes setting them.
@@ -132,7 +132,7 @@ func TestAccFileStore(t *testing.T) {
 				Config:                  fileStoreConfig(name, "renamed", 2048, oneConsumer),
 				ResourceName:            fileStoreAddr,
 				ImportState:             true,
-				ImportStateId:           "us-texas-1/demo/" + name,
+				ImportStateId:           accRegion + "/" + accProject + "/" + name,
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"timeouts"},
 			},
@@ -146,7 +146,7 @@ func TestAccFileStoreShrinkIsRefusedAtPlanTime(t *testing.T) {
 	t.Parallel()
 	const name = "acc-shrink"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -179,7 +179,7 @@ resource %q "test" {
 `, fileStoreType, name, class, capacity)
 	}
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -300,7 +300,7 @@ resource %q "test" {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				Steps: []resource.TestStep{{
 					Config:      store(tc.consumers),
@@ -325,12 +325,12 @@ data %q "one" {
 }
 `, shareTypesType, shareTypeType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: config,
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(shareTypesAddr, "region", "us-texas-1"),
+				resource.TestCheckResourceAttr(shareTypesAddr, "region", accRegion),
 				resource.TestCheckResourceAttrSet(shareTypesAddr, "share_types.0.id"),
 				resource.TestCheckTypeSetElemAttr(shareTypesAddr, "ids.*", "general"),
 				resource.TestCheckTypeSetElemAttr(shareTypesAddr, "ids.*", "high-speed"),
@@ -354,7 +354,7 @@ data %q "one" {
 }
 `, shareTypeType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config:      config,
@@ -369,7 +369,7 @@ data %q "one" {
 func checkStoreHasNoConsumers(name string) resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		status, body, err := readFake(fmt.Sprintf(
-			"/v1/regions/us-texas-1/projects/demo/storage/file-stores/%s", name))
+			"/v1/regions/"+accRegion+"/projects/"+accProject+"/storage/file-stores/%s", name))
 		if err != nil {
 			return err
 		}
@@ -398,7 +398,7 @@ func TestAccFileStoreConsumersDetach(t *testing.T) {
 	t.Parallel()
 	const name = "acc-detach"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -422,7 +422,7 @@ func TestAccFileStoreConsumersDetach(t *testing.T) {
 // shortly. The destroy sends it again rather than failing.
 func TestAccFileStoreDestroyRetriesASettlingDetach(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -447,7 +447,7 @@ resource %q "test" {
 }
 `, fileStoreType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config:      config,
@@ -471,7 +471,7 @@ resource %q "test" {
 }
 `, fileStoreType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: config,
@@ -511,7 +511,7 @@ func TestAccFileStoreRepairedGroupPlansNothing(t *testing.T) {
 	const group = "acc-trainers-repaired"
 	status := "consumer_status." + group + "."
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -537,7 +537,7 @@ func TestAccFileStoreDriftedGroupIsResolvedAgain(t *testing.T) {
 	status := "consumer_status." + group + "."
 	grown := groupStoreConfig("acc-drifted", group, 3)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -573,7 +573,7 @@ func TestAccFileStoreUnresolvableDriftDoesNotBlockTheStore(t *testing.T) {
 	const group = "acc-trainers-fake-unknown-host"
 	grown := groupStoreConfig("acc-unknown-host", group, 3)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -599,7 +599,7 @@ func TestAccFileStoreUngrantableGroupFailsTheApply(t *testing.T) {
 	t.Parallel()
 	const group = "acc-trainers-fake-ungrantable"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -634,7 +634,7 @@ func TestAccFileStoreUngrantableGroupDoesNotStopADestroy(t *testing.T) {
 	t.Parallel()
 	config := groupStoreConfig("acc-ungrantable-destroy", "acc-destroy-fake-ungrantable", 2)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -650,7 +650,7 @@ func TestAccFileStoreFailedExpansionFailsTheApply(t *testing.T) {
 	t.Parallel()
 	const name = "acc-expansion-fails"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -677,7 +677,7 @@ func TestAccFileStoreAnUnrelatedRefusalDoesNotSuppressDrift(t *testing.T) {
 			"capacity_gib = 512", fmt.Sprintf("capacity_gib = %d", capacity), 1)
 	}
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{

@@ -81,7 +81,7 @@ resource %[1]q "test" {
   on_create_timeout = "keep"
   display_name      = "acceptance"
   node_pool = {
-    "gpu-workers" = { node_count = 2 }
+    "`+accWorkerPool+`" = { node_count = 2 }
   }
   timeouts {
     create = "10m"
@@ -97,6 +97,7 @@ resource %[1]q "test" {
 }
 
 func TestTheAdoptOnlyGuideUsesTheTestedModule(t *testing.T) {
+	fakeOnly(t, "it compares the guide's HCL with the module as the fake's names fill it in")
 	t.Parallel()
 	doc, err := os.ReadFile("../../templates/guides/import.md.tmpl")
 	if err != nil {
@@ -142,6 +143,7 @@ func adoptWorkspace(t *testing.T, name, token string) *cliRun {
 
 func countRequests(t *testing.T, method, path string) func(int) {
 	t.Helper()
+	fakeOnly(t, countsServed)
 	before, err := fakeServed(method, path)
 	if err != nil {
 		t.Fatal(err)
@@ -164,7 +166,7 @@ func seedCluster(t *testing.T, collection, name, display, token, state string) s
 		tags = fmt.Sprintf(`,"tags":{%q:%q}`, createTokenKey, token)
 	}
 	if err := postFake(collection, fmt.Sprintf(
-		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"gpu-workers","nodeCount":2}]%s}`,
+		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"`+accWorkerPool+`","nodeCount":2}]%s}`,
 		name, clusterTypeRef, display, tags)); err != nil {
 		t.Fatal(err)
 	}

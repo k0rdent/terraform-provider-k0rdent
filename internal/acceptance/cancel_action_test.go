@@ -44,7 +44,7 @@ resource %q "test" {
   cluster_type = %q
   display_name = "acceptance fake-holds-upgrade"
   node_pool = {
-    "gpu-workers" = { node_count = 1 }
+    "`+accWorkerPool+`" = { node_count = 1 }
   }
 }
 %s`, clusterType, name, clusterTypeV2, trigger)
@@ -73,7 +73,7 @@ resource "terraform_data" "cancel" {
 }
 
 func clusterAPIPath(name string) string {
-	return "/v1/regions/us-texas-1/projects/demo/compute/clusters/" + name
+	return "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters/" + name
 }
 
 func holdAnUpgrade(t *testing.T, name string) func() {
@@ -118,7 +118,7 @@ func TestAccCancelActionStopsAnUpgradeAndKeepsTheCluster(t *testing.T) {
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)
 	const name = "acc-cancel-action"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		TerraformVersionChecks:   actionsVersion,
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
@@ -155,11 +155,12 @@ func TestAccCancelActionStopsAnUpgradeAndKeepsTheCluster(t *testing.T) {
 // and the step wants at least one and no cancel. The last step adopts it
 // again, so the destroy deletes it.
 func TestAccCancelActionWithNothingToCancelSucceeds(t *testing.T) {
+	fakeOnly(t, "it reads the fake's request log")
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)
 	const name = "acc-cancel-idle"
 	var mark int64
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		TerraformVersionChecks:   actionsVersion,
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
@@ -257,7 +258,7 @@ func TestAccCancelActionPinnedToAnotherOperationCancelsNothing(t *testing.T) {
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)
 	const name = "acc-cancel-pinned"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		TerraformVersionChecks:   actionsVersion,
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
@@ -291,7 +292,7 @@ func TestAccCancelActionByInvoke(t *testing.T) {
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)
 	const name = "acc-cancel-invoke"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		TerraformVersionChecks:   actionsVersion,
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),

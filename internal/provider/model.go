@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -115,43 +116,32 @@ func providerConfigured(meta *Meta, diags *diag.Diagnostics) bool {
 // resolves the scope from the provider block and proposes a replacement.
 func importID(raw, resourceName string) (id, region, project string, diags diag.Diagnostics) {
 	id = strings.TrimSpace(raw)
-
-	switch strings.Count(id, "/") {
-	case 0:
-		if id == "" {
-			diags.AddError(
-				"Empty import id",
-				fmt.Sprintf("Import %s with the resource's id, for example:\n\n"+
-					"    terraform import %s.example my-cluster\n\n"+
-					"The region and project come from the provider configuration.",
-					resourceName, resourceName),
-			)
-			return id, "", "", diags
-		}
-		return id, "", "", importParts([]string{id}, "id")
-	case 2:
-		parts := strings.Split(id, "/")
-		for i, part := range parts {
-			if strings.TrimSpace(part) == "" {
-				diags.AddError(
-					"Incomplete import id",
-					fmt.Sprintf("Got %q. Segment %d of <region>/<project>/<id> is empty.", id, i+1),
-				)
-				return "", "", "", diags
-			}
-		}
-		if diags = importParts(parts, "id"); diags.HasError() {
-			return "", "", "", diags
-		}
-		return parts[2], parts[0], parts[1], diags
-	default:
+	parts, counted, empty := splitImportID(id, 1, 3)
+	switch {
+	case !counted:
 		diags.AddError(
 			"Unrecognised import id",
 			fmt.Sprintf("Got %q. Import %s as <id> or <region>/<project>/<id>.",
 				id, resourceName),
 		)
-		return "", "", "", diags
+	case id == "":
+		diags.AddError(
+			"Empty import id",
+			fmt.Sprintf("Import %s with the resource's id, for example:\n\n"+
+				"    terraform import %s.example my-cluster\n\n"+
+				"The region and project come from the provider configuration.",
+				resourceName, resourceName),
+		)
+	case empty > 0:
+		diags.AddError(
+			"Incomplete import id",
+			fmt.Sprintf("Got %q. Segment %d of <region>/<project>/<id> is empty.", id, empty),
+		)
+	default:
+		region, project, parts, diags = importParts(parts, "id")
+		return parts[0], region, project, diags
 	}
+	return "", "", "", diags
 }
 
 // zeroPtr allocates the zero value of whatever a pointer field points at.
@@ -301,50 +291,55 @@ func joinWithAnd(names []string) string {
 //
 // The parent and the id are checked as importID checks its id.
 func nestedImportID(raw, resourceName, parentName, example string) (parent, id, region, project string, diags diag.Diagnostics) {
-	parts := strings.Split(strings.TrimSpace(raw), "/")
-	for i, part := range parts {
-		if strings.TrimSpace(part) == "" {
-			diags.AddError(
-				"Incomplete import id",
-				fmt.Sprintf("Got %q. Segment %d is empty.", raw, i+1),
-			)
-			return "", "", "", "", diags
-		}
-	}
-
-	switch len(parts) {
-	case 2, 4:
-		if diags = importParts(parts, parentName, "id"); diags.HasError() {
-			return "", "", "", "", diags
-		}
-		if len(parts) == 2 {
-			return parts[0], parts[1], "", "", diags
-		}
-		return parts[2], parts[3], parts[0], parts[1], diags
-	default:
+	parts, counted, empty := splitImportID(strings.TrimSpace(raw), 2, 4)
+	switch {
+	case empty > 0:
+		diags.AddError(
+			"Incomplete import id",
+			fmt.Sprintf("Got %q. Segment %d is empty.", raw, empty),
+		)
+	case !counted:
 		diags.AddError(
 			"Unrecognised import id",
 			fmt.Sprintf("Got %q. Import %s as <%s>/<id> or <region>/<project>/<%s>/<id>, "+
 				"for example:\n\n    terraform import %s.example %s",
 				raw, resourceName, parentName, parentName, resourceName, example),
 		)
-		return "", "", "", "", diags
+	default:
+		region, project, parts, diags = importParts(parts, parentName, "id")
+		return parts[0], parts[1], region, project, diags
 	}
+	return "", "", "", "", diags
+}
+
+// splitImportID splits an import id at its slashes, for every kind's import.
+// counted is whether it has one of counts segments, and empty is its first
+// blank segment, counted from 1, or 0 when none is.
+func splitImportID(id string, counts ...int) (parts []string, counted bool, empty int) {
+	parts = strings.Split(id, "/")
+	for i, part := range parts {
+		if empty == 0 && strings.TrimSpace(part) == "" {
+			empty = i + 1
+		}
+	}
+	return parts, slices.Contains(counts, len(parts)), empty
 }
 
 // importParts checks an import id's segments: the region and project when it
-// leads with them, then one segment for each name.
-func importParts(parts []string, names ...string) diag.Diagnostics {
-	var diags diag.Diagnostics
+// leads with them, then one segment for each name. It returns the region and
+// project, empty when the id leaves them to the provider, and the named
+// segments.
+func importParts(parts []string, names ...string) (region, project string, named []string, diags diag.Diagnostics) {
+	named = parts
 	if len(parts) == len(names)+2 {
-		diags.Append(validateRegion(parts[0])...)
-		diags.Append(validateProject(parts[1])...)
-		parts = parts[2:]
+		region, project, named = parts[0], parts[1], parts[2:]
+		diags.Append(validateRegion(region)...)
+		diags.Append(validateProject(project)...)
 	}
 	for i, name := range names {
-		diags.Append(validatePathSegment(name, parts[i])...)
+		diags.Append(validatePathSegment(name, named[i])...)
 	}
-	return diags
+	return region, project, named, diags
 }
 
 // freeformTags maps the string tags a request carries onto the contract's

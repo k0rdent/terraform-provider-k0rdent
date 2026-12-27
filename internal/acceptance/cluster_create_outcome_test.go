@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	outcomeToken      = "create-outcome-token"
-	keepCreate        = "  on_create_timeout = \"keep\"\n"
-	clusterCollection = "/v1/regions/us-texas-1/projects/demo/compute/clusters"
+	outcomeToken = "create-outcome-token"
+	keepCreate   = "  on_create_timeout = \"keep\"\n"
 )
+
+var clusterCollection = "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters"
 
 func createOutcomeConfig(name, display, extras string) string {
 	return importedFailed(name, display, fmt.Sprintf("  create_token = %q\n", outcomeToken)+extras)
@@ -229,7 +230,7 @@ func TestAccKeptCreateRefusesBeforeAcceptance(t *testing.T) {
 	t.Parallel()
 	const name = "acc-keep-before-acceptance"
 	c := newCLIRun(t)
-	c.write(strings.Replace(createOutcomeConfig(name, name, keepCreate), `"gpu-workers"`, `"nonexistent-pool"`, 1))
+	c.write(strings.Replace(createOutcomeConfig(name, name, keepCreate), `"`+accWorkerPool+`"`, `"nonexistent-pool"`, 1))
 	out, code := c.runCode("apply", "-auto-approve")
 	if code != 1 {
 		t.Fatalf("unaccepted create exited %d:\n%s", code, out)

@@ -171,7 +171,7 @@ func TestAccKubernetesClusterCreateTokenChecksProjectAndRegion(t *testing.T) {
 				if code != 1 {
 					t.Fatalf("plan in the wrong region exited %d:\n%s", code, out)
 				}
-				mustSay(t, "region refusal", out, "another region", `region is "us-east-1"`, "us-texas-1")
+				mustSay(t, "region refusal", out, "another region", `region is "us-east-1"`, accRegion)
 				requireNoManagedState(t, c)
 			} else {
 				t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })

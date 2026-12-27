@@ -6,6 +6,12 @@
 # `git commit --no-verify` skips it, and CI still runs both.
 set -euo pipefail
 
-scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-"$scripts/check-public-text.sh" --staged
-"$scripts/check-secrets.sh" --staged
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+bin="$(mktemp -d)"
+trap 'rm -rf "$bin"' EXIT
+# Built from the clone that holds this hook, and run in the repository being
+# committed to, which is the same one unless a test points a scratch
+# repository's hooks here.
+go build -C "$repo" -o "$bin/publictext" ./internal/tools/publictext
+"$bin/publictext" --staged
+"$repo/scripts/check-secrets.sh" --staged

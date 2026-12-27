@@ -1,0 +1,341 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// testGit runs git in dir with nothing from the user's config and nothing in
+// the background: the long history below would start gc or maintenance after
+// a clone, and it would rewrite a repository while the next case reads it.
+func testGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.invalid",
+		"-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// fakeGitHub answers gh api from what a case put in it, or fails like an
+// API error.
+type fakeGitHub struct {
+	rules    string
+	releases string
+	pulls    map[string]string // by commit
+	reviews  map[string]string // by pull request number
+	down     bool
+}
+
+func (f *fakeGitHub) gh(args ...string) ([]byte, error) {
+	if f.down {
+		return nil, errors.New("gh: HTTP 502")
+	}
+	if len(args) < 2 || args[0] != "api" {
+		return nil, fmt.Errorf("unexpected gh %v", args)
+	}
+	path := args[len(args)-1]
+	switch {
+	case strings.Contains(path, "/rules/branches/"):
+		return []byte(f.rules), nil
+	case strings.Contains(path, "/releases?"):
+		return []byte(cmpOr(f.releases, "[]")), nil
+	case strings.HasSuffix(path, "/pulls") && strings.Contains(path, "/commits/"):
+		sha := filepath.Base(strings.TrimSuffix(path, "/pulls"))
+		return []byte(cmpOr(f.pulls[sha], "[]")), nil
+	case strings.HasSuffix(path, "/reviews"):
+		// Two pages, the way gh --paginate prints them.
+		n := filepath.Base(strings.TrimSuffix(path, "/reviews"))
+		return []byte(cmpOr(f.reviews[n], "[]") + "\n[]"), nil
+	}
+	return nil, fmt.Errorf("unexpected path %s", path)
+}
+
+func cmpOr(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
+}
+
+const fullRules = `[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},
+  {"type":"pull_request","parameters":{"required_approving_review_count":1}},
+  {"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI"}]}}]`
+
+func withoutRule(t *testing.T, rule string) string {
+	t.Helper()
+	var rules []map[string]any
+	if err := json.Unmarshal([]byte(fullRules), &rules); err != nil {
+		t.Fatal(err)
+	}
+	var kept []map[string]any
+	for _, r := range rules {
+		if r["type"] != rule {
+			kept = append(kept, r)
+		}
+	}
+	out, err := json.Marshal(kept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+// The tag validation release-dispatch.yml runs, against a throwaway
+// repository and a stand-in for GitHub. Each check has to refuse what it is
+// for, and fail closed when GitHub doesn't answer.
+func TestTagValidation(t *testing.T) {
+	t.Parallel()
+	work := t.TempDir()
+	origin := filepath.Join(work, "origin")
+	testGit(t, work, "init", "-q", "-b", "main", origin)
+
+	// A long history, so rev-list prints more than a pipe holds. A check
+	// that stops reading at the first match would see only part of it.
+	var history bytes.Buffer
+	for i := 1; i <= 2001; i++ {
+		fmt.Fprintf(&history, "commit refs/heads/main\nmark :%d\ncommitter t <t@example.invalid> %d +0000\n", i, 1700000000+i)
+		msg := fmt.Sprintf("history %d", i)
+		fmt.Fprintf(&history, "data %d\n%s\n", len(msg), msg)
+		if i > 1 {
+			fmt.Fprintf(&history, "from :%d\n", i-1)
+		}
+		history.WriteString("\n")
+	}
+	imp := exec.Command("git", "fast-import", "--quiet")
+	imp.Dir, imp.Stdin = origin, &history
+	if out, err := imp.CombinedOutput(); err != nil {
+		t.Fatalf("fast-import: %v\n%s", err, out)
+	}
+	g := func(args ...string) string { t.Helper(); return testGit(t, origin, args...) }
+	g("reset", "-q", "--hard", "main")
+
+	g("checkout", "-q", "-b", "feature")
+	g("commit", "-q", "--allow-empty", "-m", "feature")
+	feature := g("rev-parse", "HEAD")
+	g("checkout", "-q", "main")
+	g("merge", "-q", "--no-ff", "-m", "merge feature", "feature")
+	g("tag", "v0.1.0")
+
+	g("checkout", "-q", "-b", "release-v0.1.x")
+	g("checkout", "-q", "-b", "backport")
+	g("commit", "-q", "--allow-empty", "-m", "fix")
+	g("checkout", "-q", "release-v0.1.x")
+	g("merge", "-q", "--no-ff", "-m", "merge backport", "backport")
+	merged := g("rev-parse", "HEAD")
+	g("tag", "v0.1.1")
+	g("commit", "-q", "--allow-empty", "-m", "pushed straight to the branch")
+	g("tag", "v0.1.2")
+	g("tag", "v0.2.0", merged)
+
+	// A release branch cut from inside a merged feature branch, not from main.
+	g("checkout", "-q", "-b", "release-v0.3.x", feature)
+	g("checkout", "-q", "-b", "backport3")
+	g("commit", "-q", "--allow-empty", "-m", "fix3")
+	g("checkout", "-q", "release-v0.3.x")
+	g("merge", "-q", "--no-ff", "-m", "merge backport3", "backport3")
+	offMain := g("rev-parse", "HEAD")
+	g("tag", "v0.3.1")
+	g("checkout", "-q", "main")
+
+	// The typo from RELEASE.md's major gate: v1.0.0-rc.1 pushed for
+	// v0.1.0-rc.1. Tags can't be deleted, so it stays on main forever.
+	g("commit", "-q", "--allow-empty", "-m", "mistyped candidate")
+	g("tag", "v1.0.0-rc.1")
+	g("commit", "-q", "--allow-empty", "-m", "the real v1")
+	g("tag", "v1.0.0")
+
+	// prMerge is a pull request by "author", number 7, whose head h2 merged
+	// into branch as sha, approved by approver at approvedHead.
+	prMerge := func(f *fakeGitHub, branch, sha, approver, approvedHead string) {
+		f.pulls[sha] = fmt.Sprintf(`[{"number":7,"user":{"login":"author"},"merged_at":"2026-01-01T00:00:00Z","base":{"ref":%q},"merge_commit_sha":%q,"head":{"sha":"h2"}}]`, branch, sha)
+		f.reviews["7"] = fmt.Sprintf(`[{"state":"COMMENTED","user":{"login":"someone"},"commit_id":"h2"},{"state":"APPROVED","user":{"login":%q},"commit_id":%q}]`, approver, approvedHead)
+	}
+	reset := func() *fakeGitHub {
+		f := &fakeGitHub{rules: fullRules, pulls: map[string]string{}, reviews: map[string]string{}}
+		prMerge(f, "release-v0.1.x", merged, "reviewer", "h2")
+		prMerge(f, "release-v0.3.x", offMain, "reviewer", "h2")
+		return f
+	}
+	// validate clones origin fresh and runs the validation in the clone. The
+	// workflow's checkout keeps no credentials, so it must work from what the
+	// checkout fetched: an origin that can't be reached makes any fetch fail
+	// the case.
+	validate := func(f *fakeGitHub, tag string) (int, string) {
+		t.Helper()
+		clone := filepath.Join(t.TempDir(), "clone")
+		testGit(t, work, "clone", "-q", origin, clone)
+		testGit(t, clone, "remote", "set-url", "origin", filepath.Join(work, "no-such-origin"))
+		var out bytes.Buffer
+		output := filepath.Join(t.TempDir(), "output")
+		code := validateTag(tagValidation{env: env{"GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "k0rdent/test",
+			"GITHUB_OUTPUT": output, "RELEASE_TAG": tag, "ALLOW_MAJOR": "0"}, gh: f.gh, dir: clone, out: &out})
+		if code == 0 {
+			written, err := os.ReadFile(output) //nolint:gosec // the test's own file
+			if err != nil || !strings.Contains(string(written), "tag="+tag+"\ntag_commit=") {
+				t.Fatalf("%s passed without writing its outputs: %q, %v", tag, written, err)
+			}
+		}
+		return code, out.String()
+	}
+	// Each case is a tag, why, what the refusal says ("" for accepted), and
+	// what GitHub answers differently from reset.
+	type edit func(*fakeGitHub)
+	rules := func(r string) edit { return func(f *fakeGitHub) { f.rules = r } }
+	reviews := func(r string) edit { return func(f *fakeGitHub) { f.reviews["7"] = r } }
+	merge := func(branch, approver, head string) edit {
+		return func(f *fakeGitHub) { prMerge(f, branch, merged, approver, head) }
+	}
+	release := func(author string, draft bool) edit {
+		return func(f *fakeGitHub) {
+			f.releases = fmt.Sprintf(`[{"tag_name":"v1.0.0-rc.1","draft":%t,"author":{"login":%q}}]`, draft, author)
+		}
+	}
+	down := func(f *fakeGitHub) { f.down = true }
+	const unreviewed, v1 = "nobody but its author approved", "raises the major version from 0 to 1"
+	cases := []struct {
+		tag, why, want string
+		edit           edit
+	}{
+		{"v0.1.0", "a tag on main", "", nil},
+		{"v0.9.9", "a tag that was never pushed", "isn't a tag in this repository", nil},
+		{"v0.1", "a tag that isn't SemVer", "Invalid release tag", nil},
+		{"v0.1.0+build", "build metadata", "Invalid release tag", nil},
+		{"v0.1.1", "a pull request's merge on a protected release branch", "", nil},
+		{"v0.1.2", "a commit pushed straight to the release branch", "is not the merge of a pull request", nil},
+		{"v0.2.0", "a v0.2 tag on release-v0.1.x", "neither origin/main nor origin/release-v0.2.x", nil},
+		{"v0.3.1", "a release branch that doesn't start from main's own history", "doesn't start from main", nil},
+		{"v0.1.1", "a pull request rule with no approval", "without an approval",
+			rules(strings.Replace(fullRules, `"required_approving_review_count":1`, `"required_approving_review_count":0`, 1))},
+		{"v0.1.1", "required checks without CI", "doesn't require the CI check", rules(strings.Replace(fullRules, `{"context":"CI"}`, `{"context":"lint"}`, 1))},
+		{"v0.1.1", "an empty rules answer", "has no pull_request rule", rules("[]")},
+		{"v0.1.1", "a merge whose pull request went to another branch", "is not the merge of a pull request", merge("main", "reviewer", "h2")},
+		{"v0.1.1", "a pull request nobody approved", unreviewed, reviews(`[{"state":"COMMENTED","user":{"login":"reviewer"}}]`)},
+		{"v0.1.1", "a pull request only its author approved", unreviewed, merge("release-v0.1.x", "author", "h2")},
+		{"v0.1.1", "an approval of an earlier head than the one that merged", unreviewed, merge("release-v0.1.x", "reviewer", "h1")},
+		{"v0.1.1", "an approval its reviewer followed with changes requested", unreviewed,
+			reviews(`[{"state":"APPROVED","user":{"login":"reviewer"},"commit_id":"h2"},{"state":"CHANGES_REQUESTED","user":{"login":"reviewer"},"commit_id":"h2"}]`)},
+		{"v0.1.1", "an approval after changes requested, beside another reviewer's changes requested", "",
+			reviews(`[{"state":"CHANGES_REQUESTED","user":{"login":"reviewer"},"commit_id":"h2"},{"state":"APPROVED","user":{"login":"reviewer"},"commit_id":"h2"},{"state":"CHANGES_REQUESTED","user":{"login":"other"},"commit_id":"h2"}]`)},
+		{"v0.1.1", "GitHub's API failing", "HTTP 502", down},
+		// The major gate counts only releases this workflow published. The
+		// mistyped v1.0.0-rc.1 is a tag on main and nothing more, so v1.0.0
+		// still needs the decision.
+		{"v1.0.0", "a v1 tag that was never released", v1, nil},
+		{"v1.0.0", "a v1 that only got as far as a draft", v1, release("github-actions[bot]", true)},
+		{"v1.0.0", "a v1 release made by hand", v1, release("someone", false)},
+		{"v1.0.0", "v1.0.0-rc.1 published by the workflow", "", release("github-actions[bot]", false)},
+		{"v0.1.0", "GitHub's releases API failing", "HTTP 502", down},
+	}
+	for _, rule := range []string{"pull_request", "required_signatures", "required_status_checks", "non_fast_forward", "deletion"} {
+		cases = append(cases, struct {
+			tag, why, want string
+			edit           edit
+		}{"v0.1.1", "a release branch without " + rule, "has no " + rule + " rule", rules(withoutRule(t, rule))})
+	}
+	for _, c := range cases {
+		f := reset()
+		if c.edit != nil {
+			c.edit(f)
+		}
+		code, out := validate(f, c.tag)
+		switch {
+		case c.want == "" && code != 0:
+			t.Errorf("%s was refused (%s)\n%s", c.tag, c.why, out)
+		case c.want != "" && code == 0:
+			t.Errorf("%s was accepted (%s)", c.tag, c.why)
+		case !strings.Contains(out, c.want):
+			t.Errorf("%s was refused, but not for %s\n%s", c.tag, c.why, out)
+		}
+	}
+
+	var out bytes.Buffer
+	if code := validateTag(tagValidation{env: env{"GITHUB_REF": "refs/heads/release-v0.1.x", "RELEASE_TAG": "v0.1.0"}, gh: reset().gh, out: &out}); code == 0 ||
+		!strings.Contains(out.String(), "Dispatcher must run from main") {
+		t.Errorf("a dispatch from another branch was accepted: %d\n%s", code, out.String())
+	}
+}
+
+// The major gate refuses a tag that raises the major version past the latest
+// published release, lets every other release through, and says what is
+// open when it refuses. A gate that blocks every v1 patch only teaches
+// people to tick the override.
+func TestMajorReleaseGate(t *testing.T) {
+	t.Parallel()
+	gate := func(allow bool, tag string, published ...string) (bool, string) {
+		var out bytes.Buffer
+		ok := majorGate(tag, published, allow, &out, &out)
+		return ok, out.String()
+	}
+	v0 := []string{"v0.1.0", "v0.2.0-rc.1", "v0.2.0"}
+	v1 := append(slices.Clone(v0), "v1.0.0")
+	with := func(list []string, more ...string) []string { return append(slices.Clone(list), more...) }
+	for _, c := range []struct {
+		why       string
+		tags      []string
+		published []string
+		allow, ok bool
+	}{
+		// Nothing published yet: 0.x is free, v1 is a decision. The dispatch
+		// passes one empty entry when there is no release at all.
+		{"no release yet", []string{"v0.1.0"}, nil, false, true},
+		{"no release yet, one empty entry", []string{"v0.1.0"}, []string{""}, false, true},
+		{"v0 to v1 with no release", []string{"v1.0.0"}, nil, false, false},
+		{"v0 to v1 with no release, one empty entry", []string{"v1.0.0"}, []string{""}, false, false},
+		{"0.x after 0.x", []string{"v0.2.1", "v0.3.0", "v0.12.3", "v0.3.0-rc1", "v0.3.0-beta.1"}, v0, false, true},
+		{"past the latest major, 0", []string{"v1.0.0", "v1.0.0-rc.1", "v2.0.0"}, v0, false, false},
+		// A tag can't be its own precedent, even if it shows up in the list.
+		{"v1.0.0 is its own only v1", []string{"v1.0.0"}, with(v0, "v1.0.0"), false, false},
+		// Only well-formed versions count, so junk in the list opens nothing.
+		{"junk in the list", []string{"v1.0.0"}, with(v0, "v1", "v1.0", "v01.0.0", "v1.0.0+build", "v1.0.0 ", "not-a-tag"), false, false},
+		{"the override", []string{"v1.0.0"}, v0, true, true},
+		// A published candidate opens its major: the override was ticked for
+		// it.
+		{"v1.0.0-rc.1 is published", []string{"v1.0.0"}, with(v0, "v1.0.0-rc.1"), false, true},
+		// Once v1 is published, v1 releases are routine.
+		{"v1 is published", []string{"v1.0.1", "v1.2.3", "v1.3.0-rc.1", "v0.2.2"}, v1, false, true},
+		{"v2 after v1", []string{"v2.0.0", "v2.0.0-rc.1"}, v1, false, false},
+		// Order doesn't matter: the highest published major wins.
+		{"v3 published before older ones", []string{"v3.0.1"}, []string{"v3.0.0", "v1.0.0", "v0.1.0"}, false, true},
+		// Malformed tags are refused even with the override.
+		{"malformed", []string{"not-a-tag", "v1.2", "v1.2.3+build.1", "v1.2.3-rc.1+build", "v01.2.3", "v1.02.3", "v1.2.03", "v1.2.3-01", "v1.2.3;id"}, nil, true, false},
+	} {
+		for _, tag := range c.tags {
+			if ok, out := gate(c.allow, tag, c.published...); ok != c.ok {
+				t.Errorf("%s: %s allowed %v, want %v\n%s", c.why, tag, ok, c.ok, out)
+			}
+		}
+	}
+	// A refusal says what is open, and how to clear it.
+	for tag, needles := range map[string][]string{"v1.0.0": {"allow_major", "history", "0.x"}, "v2.0.0": {"allow_major", "BREAKING CHANGES"}} {
+		published := map[string][]string{"v1.0.0": v0, "v2.0.0": v1}[tag]
+		_, out := gate(false, tag, published...)
+		for _, needle := range needles {
+			if !strings.Contains(out, needle) || strings.Contains(out, "RELEASE_ALLOW_MAJOR") {
+				t.Errorf("the %s refusal doesn't mention %s, or names internal plumbing\n%s", tag, needle, out)
+			}
+		}
+	}
+
+	// The subcommand reads the override from RELEASE_ALLOW_MAJOR, as the
+	// gate on its own always has.
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"major", "v1.0.0", "v0.1.0"}, env{"RELEASE_ALLOW_MAJOR": "1"}, &stdout, &stderr); code != 0 {
+		t.Errorf("release major with RELEASE_ALLOW_MAJOR=1 exited %d\n%s", code, stderr.String())
+	}
+	if code := run([]string{"major", "v1.0.0", "v0.1.0"}, env{}, &stdout, &stderr); code != 1 {
+		t.Errorf("release major without the override exited %d, want 1", code)
+	}
+}

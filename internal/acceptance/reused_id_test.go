@@ -34,6 +34,7 @@ import (
 //     `terraform destroy -refresh=false` finishes
 //  5. the other tool's cluster is still there
 func TestAccADestroyLeavesAClusterMadeUnderAReusedID(t *testing.T) { //nolint:paralleltest // it counts every create the fake serves
+	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
@@ -59,8 +60,8 @@ func TestAccADestroyLeavesAClusterMadeUnderAReusedID(t *testing.T) { //nolint:pa
 				t.Fatalf("deleting it outside Terraform: %d %s %v", status, body, err)
 			}
 			awaitFakeGone(t, path)
-			if err := postFake("/v1/regions/us-texas-1/projects/demo/compute/clusters", fmt.Sprintf(
-				`{"id": %q, "clusterType": %q, "displayName": "another tool's", "nodePools": [{"id": "gpu-workers", "nodeCount": 2}]}`,
+			if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters", fmt.Sprintf(
+				`{"id": %q, "clusterType": %q, "displayName": "another tool's", "nodePools": [{"id": "`+accWorkerPool+`", "nodeCount": 2}]}`,
 				name, clusterTypeRef)); err != nil {
 				t.Fatalf("another tool's create: %v", err)
 			}
@@ -85,7 +86,7 @@ func TestAccADestroyLeavesAClusterMadeUnderAReusedID(t *testing.T) { //nolint:pa
 			deletes.start(t)()
 			cancels := &requestCounter{method: http.MethodPost, path: path + "/cancel"}
 			cancels.start(t)()
-			creates := &requestCounter{method: http.MethodPost, path: "/v1/regions/us-texas-1/projects/demo/compute/clusters"}
+			creates := &requestCounter{method: http.MethodPost, path: "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters"}
 			creates.start(t)()
 			sentNothing := func(step string) {
 				t.Helper()

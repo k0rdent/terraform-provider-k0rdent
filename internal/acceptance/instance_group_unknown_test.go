@@ -19,7 +19,7 @@ resource %q "test" {
   id           = %q
   cluster_type = %q
   node_pool = {
-    "gpu-workers" = %s
+    "`+accWorkerPool+`" = %s
   }
 }
 `, size, instanceGroupType, name, clusterTypeRef, pool)
@@ -29,7 +29,7 @@ func TestAccInstanceGroupGrowsToASizeKnownOnlyAtApply(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ig-unknown-size"
 	pool := "{ size = terraform_data.size.output }"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{
@@ -39,7 +39,7 @@ func TestAccInstanceGroupGrowsToASizeKnownOnlyAtApply(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(instanceGroupAddr, plancheck.ResourceActionUpdate),
 				}},
-				Check: resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.gpu-workers.size", "3"),
+				Check: resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "3"),
 			},
 			{
 				Config:           unknownSizeConfig(name, pool, 3),
@@ -56,7 +56,7 @@ func TestAccInstanceGroupShrinkKnownOnlyAtApplyDeletesNothing(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ig-unknown-shrink"
 	pool := "{ size = terraform_data.size.output }"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{
@@ -71,7 +71,7 @@ func TestAccInstanceGroupShrinkKnownOnlyAtApplyDeletesNothing(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(instanceGroupAddr, plancheck.ResourceActionUpdate),
 				}},
-				Check: resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.gpu-workers.size", "2"),
+				Check: resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "2"),
 			},
 		},
 	})

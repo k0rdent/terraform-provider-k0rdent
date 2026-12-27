@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/netip"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -716,10 +717,7 @@ func (o *objects) resolveGroupConsumer(entry fakeConsumer, status *fakeConsumerS
 		// store was found.
 		return "no instance group named " + entry.Ref + " in this project"
 	}
-	members := 0
-	for _, size := range group.pools {
-		members += int(size)
-	}
+	addresses, members := o.groupMemberAddresses(group)
 	if members == 0 {
 		return "instance group " + entry.Ref + " has no members to grant"
 	}
@@ -727,21 +725,24 @@ func (o *objects) resolveGroupConsumer(entry fakeConsumer, status *fakeConsumerS
 	// A selector narrowed by a MAC address or a GUID grants only the interface
 	// it names, and one that names no interface in the group is a 422.
 	if entry.Network.MacAddress != nil || entry.Network.GUID != nil {
-		addresses, ok := o.narrowedAddresses(group, *entry.Network)
+		narrowed, ok := o.narrowedAddresses(group, *entry.Network)
 		if !ok {
 			return "the selector on " + entry.Ref + " matches no interface on any member of the group"
 		}
-		status.addresses, status.narrowed = addresses, true
+		status.addresses, status.narrowed = narrowed, true
 		return ""
 	}
 
 	// One address per member machine on the selected interface, which is what
 	// makes `resolvedAddresses` the record of which machines the grant was
-	// derived from rather than a restatement of the ref.
-	octet := len(entry.Ref)%200 + 10
-	for i := 1; i <= members; i++ {
-		status.addresses = append(status.addresses, fmt.Sprintf("10.80.%d.%d", octet, i))
+	// derived from rather than a restatement of the ref. A member that
+	// contributes none leaves the entry nothing to grant, which API v1.3.1
+	// refuses with group_no_ready_hosts.
+	if len(addresses) == 0 {
+		return "no member of instance group " + entry.Ref + " carries a grantable IPv4 address yet; " +
+			"attach it once its machines are addressed (group_no_ready_hosts)"
 	}
+	status.addresses = addresses
 
 	if strings.Contains(entry.Ref, consumerUngrantableMarker) {
 		status.target, status.reason = "failed", "GROUP_NO_LONGER_GRANTABLE"
@@ -760,11 +761,20 @@ func (o *objects) sweepGroupGrants(fs *fakeFileStore) {
 		if !ok || cs.state != "active" || cs.narrowed {
 			continue
 		}
-		members := 0
-		for _, size := range group.pools {
-			members += int(size)
+		addresses, _ := o.groupMemberAddresses(group)
+		if slices.Equal(addresses, cs.addresses) {
+			continue
 		}
-		if members == len(cs.addresses) {
+		if len(addresses) == 0 {
+			// API v1.3.1 keeps the stored set while no member contributes an
+			// address (file_store_drift.go, compareFileStoreConsumer). The
+			// fake's checked members always match the selector, so the
+			// verdict turns on a stored grant and a degraded member.
+			cs.state, cs.target, cs.reads = "failed", "failed", 0
+			cs.reason = "GROUP_NO_READY_HOSTS"
+			if len(cs.addresses) > 0 && !o.groupHasDegraded(group) {
+				cs.reason = "GROUP_MEMBERSHIP_DRIFTED"
+			}
 			continue
 		}
 		if strings.Contains(cs.ref, consumerDriftsMarker) || strings.Contains(cs.ref, consumerUnknownHostMarker) {
@@ -774,13 +784,43 @@ func (o *objects) sweepGroupGrants(fs *fakeFileStore) {
 		}
 		// Repaired on the platform's own initiative: `creating` with no reason
 		// while it is under way.
-		octet := len(cs.ref)%200 + 10
-		cs.addresses = cs.addresses[:0]
-		for i := 1; i <= members; i++ {
-			cs.addresses = append(cs.addresses, fmt.Sprintf("10.80.%d.%d", octet, i))
-		}
+		cs.addresses = addresses
 		cs.state, cs.target, cs.reason, cs.reads = "creating", "active", "", 0
 	}
+}
+
+// groupMemberAddresses is what a type-only grant to g resolves to on API
+// v1.3.1 (commit f86ea359c), and how many members it has. A running host is
+// checked and contributes its address. A host being provisioned, which a
+// group creating or scaling has until it settles, and a `degraded` one are
+// not checked and contribute only an address they already have, which in the
+// fake is none. The caller holds the lock.
+//
+// ASSUMPTION: the address is the host's Ethernet one whichever fabric the
+// entry names, as the fake granted before it modeled hosts. No fake path
+// releases the host of a live group, which contributes nothing on v1.3.1.
+func (o *objects) groupMemberAddresses(g *instanceGroup) ([]string, int) {
+	var addresses []string
+	members := 0
+	for _, in := range o.instancesOf(g) {
+		members++
+		if !in.degraded {
+			addresses = append(addresses, in.ethernet)
+		}
+	}
+	if g.state == "creating" || g.state == "updating" {
+		for _, pool := range g.provisioning {
+			if more := int(g.pools[pool] - g.held[pool]); more > 0 {
+				members += more
+			}
+		}
+	}
+	return addresses, members
+}
+
+// groupHasDegraded says whether a member of g is `degraded`.
+func (o *objects) groupHasDegraded(g *instanceGroup) bool {
+	return slices.ContainsFunc(o.instancesOf(g), func(in fakeInstance) bool { return in.degraded })
 }
 
 // mergeConsumerStatuses keeps the entries a replaced list no longer names.

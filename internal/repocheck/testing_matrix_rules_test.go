@@ -232,79 +232,25 @@ func TestTheUpgradeSummaryIsOneLineWhenItCantBeWorkedOut(t *testing.T) {
 	}
 }
 
-// upgradeFromScratch runs ci/upgrade-against-fake.sh --previous in a copy of
-// the scripts, against tags made for the test, with the registries serving
-// served. go and curl are stand-ins, so it needs no network.
-func upgradeFromScratch(t *testing.T, tags []string, served string, env ...string) (string, []string, error) {
-	t.Helper()
+// The summary's release is the one the upgrade test recorded, or else the
+// newest one CHANGELOG.md dates.
+func TestTheUpgradeSummaryUpgradesFromTheNewestDatedRelease(t *testing.T) {
 	root := t.TempDir()
-	for _, f := range []string{previousRule, "scripts/lib/common.sh", "scripts/lib/walkthrough.sh"} {
-		b, err := os.ReadFile(filepath.Join(repoRoot(t), f))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, f)), 0o750); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(root, f), b, 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(filepath.Join(root, "CHANGELOG.md"), []byte("## 0.3.0 (Unreleased)\n\n## 0.2.0 (January 5, 2027)\n\n## 0.1.0 (November 6, 2026)\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	run := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com",
-			"-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
+	if tag, _, err := upgradeFrom(root); err != nil || tag != "v0.2.0" {
+		t.Fatalf("got %q %v, want v0.2.0", tag, err)
 	}
-	run("init", "-q")
-	for _, tag := range append(tags, "") {
-		run("commit", "-q", "--allow-empty", "-m", "commit")
-		if tag != "" {
-			run("tag", tag)
-		}
+	// The release the upgrade test used, when it recorded one.
+	if err := os.MkdirAll(filepath.Join(root, ".testing-matrix"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	run("update-ref", "refs/remotes/origin/main", "HEAD")
-	bin := t.TempDir()
-	stubs := map[string]string{
-		"go":   "#!/bin/sh\nprintf 'Provider type name: example\\nRegistry namespace: example\\n'\n",
-		"curl": "#!/bin/sh\ncat <<'JSON'\n" + served + "\nJSON\n",
+	if err := os.WriteFile(filepath.Join(root, ".testing-matrix", "upgrade-release"), []byte("v0.1.0\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	for name, body := range stubs {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil { //nolint:gosec // a stand-in to run
-			t.Fatal(err)
-		}
-	}
-	// What CI sets would pick a release line from the job, not the repo.
-	var base []string
-	for _, kv := range os.Environ() {
-		name, _, _ := strings.Cut(kv, "=")
-		switch name {
-		case "GITHUB_ACTIONS", "GITHUB_BASE_REF", "GITHUB_REF_NAME", "PREVIOUS", "PATH":
-		default:
-			base = append(base, kv)
-		}
-	}
-	base = append(base, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return upgradeFromEnv(root, append(base, env...))
-}
-
-// The summary's release is the upgrade job's: the newest published one, a
-// tagged but unpublished one skipped, and PREVIOUS when it's set.
-func TestTheUpgradeSummaryUsesTheUpgradeJobsRule(t *testing.T) {
-	served := `{"versions":[{"version":"0.1.0"},{"version":"0.2.0"}]}`
-	tag, skipped, err := upgradeFromScratch(t, []string{"v0.1.0", "v0.2.0", "v0.3.0"}, served)
-	if err != nil || tag != "v0.2.0" || len(skipped) != 1 ||
-		skipped[0] != "v0.3.0 is tagged but registry.terraform.io and registry.opentofu.org doesn't serve it yet, so it's skipped" {
-		t.Fatalf("got %q %q %v, want v0.2.0 with v0.3.0 skipped", tag, skipped, err)
-	}
-	if pinned, _, pinErr := upgradeFromScratch(t, []string{"v0.1.0", "v0.2.0"}, served, "PREVIOUS=0.1.0"); pinErr != nil || pinned != "v0.1.0" {
-		t.Fatalf("with PREVIOUS=0.1.0 got %q %v", pinned, pinErr)
-	}
-	_, _, err = upgradeFromScratch(t, nil, served)
-	if err == nil || !strings.Contains(err.Error(), "no published release tag to upgrade from") {
-		t.Fatalf("with no tags want the rule's failure, got %v", err)
+	if tag, _, err := upgradeFrom(root); err != nil || tag != "v0.1.0" {
+		t.Fatalf("got %q %v, want the recorded v0.1.0", tag, err)
 	}
 }
 

@@ -123,8 +123,9 @@ func replacementParagraph(s schema.Schema, what tenantState) string {
 	for _, name := range ReplacingAttributes(s) {
 		when, conditional := "", false
 		if name != "region" && name != "project" {
-			when, conditional = replacementCondition(replacementDescriptions(context.Background(),
-				reflect.ValueOf(attributeAt(s, name))))
+			var mode replacementMode
+			when, mode = replacementCondition(context.Background(), reflect.ValueOf(attributeAt(s, name)))
+			conditional = mode == replacesSometimes
 		}
 		if !conditional {
 			always = append(always, name)

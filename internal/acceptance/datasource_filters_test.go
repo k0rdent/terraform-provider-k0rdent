@@ -41,7 +41,7 @@ func TestAccNetworksDataSourceFiltersOnTagsNameAndState(t *testing.T) {
 	t.Parallel()
 	list := "data." + networksType + ".prod"
 	project := ownProject(t, "acc-networks-filtered")
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: stepsInProject(project, []resource.TestStep{{
@@ -85,7 +85,7 @@ func TestAccSecurityGroupsDataSourceFiltersOnTagsNameAndState(t *testing.T) {
 	t.Parallel()
 	list := "data." + securityGroupsType + ".mine"
 	project := ownProject(t, "acc-groups-filtered")
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(securityGroupType, securityGroupPath),
 		Steps: stepsInProject(project, []resource.TestStep{{
@@ -144,11 +144,11 @@ data %[2]q "failed" {
 func TestAccVPCPeeringsDataSourceFiltersOnTagsAndName(t *testing.T) {
 	t.Parallel()
 	const cluster = "acc-filter-peer-owner"
-	const remote = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
-	const remote2 = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-serving"
-	const remote3 = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-batch"
+	var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
+	var remote2 = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-serving"
+	var remote3 = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-batch"
 	list := "data." + peeringsType + ".tagged"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(peeringType, peeringPath),
@@ -217,9 +217,10 @@ data %[2]q "failed" {
 // The organizations come from the fake's fixture, so nothing is created:
 // `org-empty` is the one whose display name is exactly "empty".
 func TestAccOrganizationsDataSourceFiltersOnName(t *testing.T) {
+	fakeOnly(t, "it reads the empty organization the fake seeds")
 	t.Parallel()
 	list := "data." + organizationsType + ".empty"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf(`
@@ -242,7 +243,7 @@ func TestAccInstancesDataSourceFiltersOnState(t *testing.T) {
 	t.Parallel()
 	const group = "acc-filter-hosts"
 	running, stopped := "data."+instancesType+".running", "data."+instancesType+".stopped"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{{
@@ -290,7 +291,7 @@ data %[1]q "running" {
   depends_on     = [%[2]s.test]
 }
 `, instancesType, instanceGroupType)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{
@@ -339,7 +340,7 @@ func TestAccDataSourceFiltersAreCheckedAtPlan(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				Steps: []resource.TestStep{{
 					Config:      tc.config,

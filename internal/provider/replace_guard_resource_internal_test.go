@@ -240,19 +240,16 @@ func TestTheRegionAttributeSaysAChangeAloneIsRefused(t *testing.T) {
 		if got := strings.Contains(region, "`allow_replace = true` or not"); got != tc.wantOpt {
 			t.Errorf("%s: names allow_replace in the refusal = %v:\n%s", tc.name, got, region)
 		}
-		if tc.project && !strings.Contains(s.Attributes["project"].GetMarkdownDescription(), forcesReplacementMarker) {
-			t.Errorf("%s: project no longer says it forces replacement", tc.name)
+		marker := "**Forces replacement**"
+		if tc.project {
+			marker = "**Can force replacement**"
+			if !strings.Contains(s.Attributes["project"].GetMarkdownDescription(), "**Forces replacement**") {
+				t.Errorf("%s: project no longer says it forces replacement", tc.name)
+			}
 		}
-	}
-	// The gap check wants that line on a region in a project.
-	m := reflect.ValueOf(map[string]schema.Attribute{"region": regionAttribute(), "project": projectAttribute()})
-	if scopeOf(m, "region", true) != regionInProject || scopeOf(m, "project", true) != scopeReplaces {
-		t.Fatal("region and project in one schema aren't told apart")
-	}
-	forces := schema.StringAttribute{MarkdownDescription: "Region this resource lives in. **Forces replacement**."}
-	gaps := attributeGaps(context.Background(), "stub.region", reflect.ValueOf(forces), regionInProject)
-	if !strings.Contains(strings.Join(gaps, "\n"), "can force replacement, and its description doesn't say so") {
-		t.Errorf("a region in a project documented as always replacing passes: %v", gaps)
+		if !strings.Contains(region, marker) {
+			t.Errorf("%s: region doesn't carry %q:\n%s", tc.name, marker, region)
+		}
 	}
 }
 

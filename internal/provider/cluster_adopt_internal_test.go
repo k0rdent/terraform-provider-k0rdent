@@ -31,7 +31,7 @@ func TestTheAdoptPlanKeepsRefreshedValues(t *testing.T) {
 	put(&input, adoptOnlyAttribute, types.BoolValue(true))
 	put(&input, "ssh_public_keys_wo", map[string][]string{"ops": {"ssh-ed25519 AAAA"}})
 	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan(input), RequiresReplace: []path.Path{path.Root("cluster_type"), path.Root("region")}}
-	planAdoptedCluster(ctx, resource.ModifyPlanRequest{State: prior, Config: tfsdk.Config(input)}, &resp)
+	planAdoptedCluster(resource.ModifyPlanRequest{State: prior, Config: tfsdk.Config(input)}, &resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatal(resp.Diagnostics.Errors())
 	}
@@ -62,7 +62,7 @@ func TestTheAdoptPlanRefusesAnUnrepresentableNull(t *testing.T) {
 		t.Fatal(d)
 	}
 	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan(input)}
-	planAdoptedCluster(ctx, resource.ModifyPlanRequest{State: prior, Config: tfsdk.Config(input)}, &resp)
+	planAdoptedCluster(resource.ModifyPlanRequest{State: prior, Config: tfsdk.Config(input)}, &resp)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("the plan tried to return null for a non-null configured value without a non-null prior value")
 	}

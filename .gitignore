@@ -5,8 +5,6 @@ terraform-provider-*
 !terraform-provider-*.json
 dist/
 .tools/
-# make bench's results. docs/performance.md publishes the ones that count.
-.bench/
 # The testing matrix's record, from make testacc or make testing-matrix.
 # docs/testing-matrix.md publishes what it saw.
 .testing-matrix/
@@ -35,17 +33,14 @@ crash.*.log
 terraform.rc
 .terraformrc
 
-# Everything `scripts/demo.sh` builds and runs: the provider binary it installs
+# Everything `make demo` builds and runs: the provider binary it installs
 # for dev_overrides, the fake control plane, its request log, and the CLI config.
 .demo/
 
-# `scripts/capture-live-fixtures.sh` writes what it fetched from a real
-# landscape under .conformance/fixtures by default. Redacted, but still real.
-.conformance/
-
-# `scripts/live.sh`: the provider binary it builds, the CLI config, Terraform
-# state for a run against a real landscape, and the PASS/FAIL results file. The
-# state in here describes real resources, so it must never be committed.
+# make live, make live-storage and the real-API check: the provider binary
+# they build, the CLI config, Terraform state for a run against a real
+# landscape, and the PASS/FAIL results file. The state in here describes real
+# resources, so it must never be committed.
 .live/
 .real-api/
 
@@ -60,8 +55,8 @@ coverage.txt
 *.swp
 .DS_Store
 
-# Go build, module, and lint caches. `scripts/check-tracked-ignored.sh` fails
-# CI if any tracked file matches a rule in this file.
+# Go build, module, and lint caches. `make tracked-ignored` fails CI if any
+# tracked file matches a rule in this file.
 **/go-cache/
 **/build-cache/
 **/lint-cache/

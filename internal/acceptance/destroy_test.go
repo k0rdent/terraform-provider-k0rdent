@@ -108,7 +108,7 @@ func defaultGroupOf(project, vpc string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	status, body, err := readFake("/v1/regions/us-texas-1/projects/" + project + "/networking/security-groups?limit=500")
+	status, body, err := readFake("/v1/regions/" + accRegion + "/projects/" + project + "/networking/security-groups?limit=500")
 	if err != nil {
 		return "", err
 	}
@@ -136,7 +136,7 @@ func defaultGroupOf(project, vpc string) (string, error) {
 
 // vpcAPIPath is where the fake serves vpc in project.
 func vpcAPIPath(project, vpc string) string {
-	return "/v1/regions/us-texas-1/projects/" + project + "/networking/vpcs/" + vpc
+	return "/v1/regions/" + accRegion + "/projects/" + project + "/networking/vpcs/" + vpc
 }
 
 // vpcUID reads a VPC's uid, which no data source reports.
@@ -193,6 +193,11 @@ func readFake(path string) (int, []byte, error) {
 // readFakeStore reads an API path from the fake's own store, past the bearer
 // check and the gateway, with the owner token.
 func readFakeStore(path string) (int, []byte, error) {
+	if realAPI {
+		// A real API has no store to read past the gateway, so this is an
+		// ordinary read with the harness's token.
+		return readReal(path)
+	}
 	return getFake("/_harness/store"+path, fakeOwnerToken)
 }
 
@@ -286,7 +291,7 @@ func TestCheckGoneFailsOnSomethingStillThere(t *testing.T) {
 	t.Parallel()
 	const name = "acc-checkdestroy-proof"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: evpnConfig(name, "acceptance"),

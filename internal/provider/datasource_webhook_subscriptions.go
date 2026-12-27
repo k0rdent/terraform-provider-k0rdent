@@ -109,6 +109,7 @@ type webhookSubscriptionView struct {
 	LastSuccessAt           types.String `tfsdk:"last_success_at"`
 	ConsecutiveFailures     types.Int64  `tfsdk:"consecutive_failures"`
 	FailingSince            types.String `tfsdk:"failing_since"`
+	DisabledAt              types.String `tfsdk:"disabled_at"`
 }
 
 func webhookSubscriptionViewFrom(ctx context.Context, row k0rdent.WebhookSubscription) (webhookSubscriptionView, diag.Diagnostics) {
@@ -129,6 +130,7 @@ func webhookSubscriptionViewFrom(ctx context.Context, row k0rdent.WebhookSubscri
 		LastSuccessAt:           timeOrNull(row.LastSuccessAt),
 		ConsecutiveFailures:     int64OrNull(row.ConsecutiveFailures),
 		FailingSince:            timeOrNull(row.FailingSince),
+		DisabledAt:              timeOrNull(row.DisabledAt),
 	}, diags
 }
 
@@ -188,8 +190,19 @@ func webhookSubscriptionViewAttributes() map[string]schema.Attribute {
 				"`consecutive_failures` is 0. Read the two together to tell a blip from an endpoint " +
 				"that's been down for days.",
 		},
+		"disabled_at": schema.StringAttribute{
+			Computed:            true,
+			MarkdownDescription: webhookDisabledAtDescription,
+		},
 	}
 }
+
+// webhookDisabledAtDescription is `disabled_at`'s, on the resource and both
+// data sources, which read it from the same list.
+const webhookDisabledAtDescription = "When the platform turned the subscription off because deliveries to its " +
+	"`url` kept failing, as RFC 3339. `is_active` then reads `false`. Null while it hasn't been. A " +
+	"subscription turned off is never delivered to again and can't be turned back on: fix the endpoint, then " +
+	"delete the subscription and create it again."
 
 // ---------------------------------------------------------------------------
 // One subscription

@@ -16,7 +16,7 @@ import (
 // The fake's gpu-inference history: v1 and v2 available, v2 allowing at most
 // four workers, v3 a draft, v4 available, and v5 available but failing to
 // reconcile when upgraded into.
-const inferenceRef = "/v1/regions/us-texas-1/compute/cluster-types/gpu-inference"
+var inferenceRef = "/v1/regions/" + accRegion + "/compute/cluster-types/gpu-inference"
 
 func inferenceVersion(n int) string {
 	return fmt.Sprintf("%s/versions/aaaaaaaa-0000-4000-8000-%012d", inferenceRef, n)
@@ -40,7 +40,7 @@ resource %q "test" {
 
 // boundsVersion spells version n of one of the fake's bounds types.
 func boundsVersion(typeID, prefix string, n int) string {
-	return fmt.Sprintf("/v1/regions/us-texas-1/compute/cluster-types/%s/versions/%s-0000-4000-8000-%012d",
+	return fmt.Sprintf("/v1/regions/"+accRegion+"/compute/cluster-types/%s/versions/%s-0000-4000-8000-%012d",
 		typeID, prefix, n)
 }
 
@@ -56,7 +56,7 @@ func inPlace() resource.ConfigPlanChecks {
 func TestAccClusterUpgradesAcrossTwoVersions(t *testing.T) {
 	t.Parallel()
 	const name = "acc-upgrade"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -110,7 +110,7 @@ func TestAccClusterUpgradeThatBringsAPoolMovesTheNodeTotal(t *testing.T) {
 	t.Parallel()
 	const name = "acc-upgrade-pool-grow"
 	from, to := boundsVersion("gpu-poolgrow", "eeeeeeee", 1), boundsVersion("gpu-poolgrow", "eeeeeeee", 2)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -145,7 +145,7 @@ func TestAccClusterUpgradeStopsAtAFailedStep(t *testing.T) {
 	kept := func(version int) string {
 		return strings.Replace(config(version), "  on_create_timeout", "  on_failed = \"keep\"\n  on_create_timeout", 1)
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -206,7 +206,7 @@ data %q "read" {
 func TestAccClusterUpgradeAndScaleDownInOneApply(t *testing.T) {
 	t.Parallel()
 	const name = "acc-upgrade-shrink"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -247,7 +247,7 @@ resource %q "test" {
 }
 `, inferenceVersion(version), clusterType, name)
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -277,7 +277,7 @@ func TestAccClusterUpgradeOrdersScalesByBounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "acc-order-" + regexp.MustCompile(" ").ReplaceAllString(tc.name, "-")
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				CheckDestroy:             checkGone(clusterType, clusterPath),
 				Steps: []resource.TestStep{
@@ -318,7 +318,7 @@ resource %q "test" {
 `, workers, clusterType, name, ref)
 	}
 	from, to := boundsVersion("gpu-minraise", "bbbbbbbb", 1), boundsVersion("gpu-minraise", "bbbbbbbb", 2)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -341,7 +341,7 @@ func TestAccClusterUpgradeRefusesARouteAtApply(t *testing.T) {
 	t.Parallel()
 	const name = "acc-upgrade-route"
 	chain := func(n int) string { return boundsVersion("gpu-chain", "dddddddd", n) }
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{

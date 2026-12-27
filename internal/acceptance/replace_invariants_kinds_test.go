@@ -38,7 +38,7 @@ func q(name, value string) string { return fmt.Sprintf("%s = %q", name, value) }
 
 func noPrelude(string) string { return "" }
 
-func scopedImport(name string) string { return "us-texas-1/demo/" + name }
+func scopedImport(name string) string { return accRegion + "/" + accProject + "/" + name }
 
 func invKinds() []invKind {
 	return []invKind{
@@ -52,7 +52,7 @@ func invKinds() []invKind {
 					"id":           q("id", name),
 					"cluster_type": q("cluster_type", clusterTypeV2),
 					"display_name": q("display_name", "inv"),
-					"node_pool":    `node_pool = { "control-plane" = { node_count = 1 }, "gpu-workers" = { node_count = 2 } }`,
+					"node_pool":    `node_pool = { "control-plane" = { node_count = 1 }, "` + accWorkerPool + `" = { node_count = 2 } }`,
 				}
 			},
 			importID: scopedImport,
@@ -75,7 +75,7 @@ func invKinds() []invKind {
 					edit: func(b block) block { return b.with("cluster_type", q("cluster_type", endpoint+clusterTypeV2)) }},
 				invChange{label: "cluster_type, another ClusterType", attr: "cluster_type", rule: replaces,
 					edit: func(b block) block {
-						return b.with("cluster_type", q("cluster_type", "/v1/regions/us-texas-1/compute/cluster-types/cpu-general")).
+						return b.with("cluster_type", q("cluster_type", "/v1/regions/"+accRegion+"/compute/cluster-types/cpu-general")).
 							with("node_pool", "")
 					}},
 				invChange{label: "ssh_access, a user added", attr: "ssh_access", rule: replaces,
@@ -93,12 +93,12 @@ func invKinds() []invKind {
 					"id":           q("id", name),
 					"cluster_type": q("cluster_type", clusterTypeRef),
 					"display_name": q("display_name", "inv"),
-					"node_pool":    `node_pool = { "gpu-workers" = { size = 2 } }`,
+					"node_pool":    `node_pool = { "` + accWorkerPool + `" = { size = 2 } }`,
 				}
 			},
 			importID: scopedImport,
 			pathOf: func(name string) string {
-				return instanceGroupPath(map[string]string{"region": "us-texas-1", "project": "demo", "id": name})
+				return instanceGroupPath(map[string]string{"region": accRegion, "project": accProject, "id": name})
 			},
 			changes: append(scopeRows(`id = "acc-inv-renamed"`),
 				invChange{label: "display_name", rule: changesInPlace, edit: set("display_name", q("display_name", "inv-renamed"))},
@@ -106,12 +106,12 @@ func invKinds() []invKind {
 				// is replaced when a pool shrinks, or when pools are added or
 				// removed, and scaled in place when a pool grows.
 				invChange{label: "node_pool, a larger size", rule: changesInPlace,
-					edit: set("node_pool", `node_pool = { "gpu-workers" = { size = 3 } }`)},
+					edit: set("node_pool", `node_pool = { "`+accWorkerPool+`" = { size = 3 } }`)},
 				invChange{label: "node_pool, a smaller size", attr: "node_pool", rule: replaces,
-					edit: set("node_pool", `node_pool = { "gpu-workers" = { size = 1 } }`)},
+					edit: set("node_pool", `node_pool = { "`+accWorkerPool+`" = { size = 1 } }`)},
 				invChange{label: "cluster_type, another ClusterType", attr: "cluster_type", rule: replaces,
 					edit: func(b block) block {
-						return b.with("cluster_type", q("cluster_type", "/v1/regions/us-texas-1/compute/cluster-types/cpu-general")).
+						return b.with("cluster_type", q("cluster_type", "/v1/regions/"+accRegion+"/compute/cluster-types/cpu-general")).
 							with("node_pool", `node_pool = { "workers" = { size = 1 } }`)
 					}},
 				invChange{label: "ssh_access, a user added", attr: "ssh_access", rule: replaces,
@@ -135,7 +135,7 @@ func invKinds() []invKind {
 			},
 			importID: scopedImport,
 			pathOf: func(name string) string {
-				return fileStorePath(map[string]string{"region": "us-texas-1", "project": "demo", "id": name})
+				return fileStorePath(map[string]string{"region": accRegion, "project": accProject, "id": name})
 			},
 			changes: append(scopeRows(`id = "acc-inv-renamed"`),
 				invChange{label: "display_name", rule: changesInPlace, edit: set("display_name", q("display_name", "inv-renamed"))},
@@ -165,7 +165,7 @@ func invKinds() []invKind {
 			},
 			importID: scopedImport,
 			pathOf: func(name string) string {
-				return networkPath(map[string]string{"region": "us-texas-1", "project": "demo", "id": name})
+				return networkPath(map[string]string{"region": accRegion, "project": accProject, "id": name})
 			},
 			changes: append(scopeRows(`id = "acc-inv-renamed"`),
 				invChange{label: "display_name", rule: changesInPlace, edit: set("display_name", q("display_name", "inv-renamed"))},
@@ -200,15 +200,15 @@ resource %[1]q "other" {
 				return block{
 					"id":               q("id", name),
 					"network":          fmt.Sprintf("network = %s.test.id", networkType),
-					"address_pool":     q("address_pool", "/v1/regions/us-texas-1/networking/address-pools/tenant"),
+					"address_pool":     q("address_pool", "/v1/regions/"+accRegion+"/networking/address-pools/"+accAddressPool),
 					"prefix_length":    "prefix_length = 24",
 					"allocate_gateway": "allocate_gateway = true",
 					"exclude_ranges":   `exclude_ranges = ["10.0.0.10-10.0.0.20"]`,
 				}
 			},
-			importID: func(name string) string { return "us-texas-1/demo/" + name + "-net/" + name },
+			importID: func(name string) string { return accRegion + "/" + accProject + "/" + name + "-net/" + name },
 			pathOf: func(name string) string {
-				return subnetPath(map[string]string{"region": "us-texas-1", "project": "demo", "network": name + "-net", "id": name})
+				return subnetPath(map[string]string{"region": accRegion, "project": accProject, "network": name + "-net", "id": name})
 			},
 			changes: append(scopeRows(`id = "acc-inv-renamed"`),
 				invChange{label: "description", attr: "description", rule: replaces, edit: set("description", q("description", "renamed"))},
@@ -223,7 +223,7 @@ resource %[1]q "other" {
 					edit: set("exclude_ranges", `exclude_ranges = ["10.0.0.10-10.0.0.15", "10.0.0.16-10.0.0.20"]`)},
 				invChange{label: "network", attr: "network", rule: replaces, edit: set("network", fmt.Sprintf("network = %s.other.id", networkType))},
 				invChange{label: "address_pool", attr: "address_pool", rule: replaces,
-					edit: set("address_pool", q("address_pool", "/v1/regions/us-texas-1/networking/address-pools/cluster-local"))},
+					edit: set("address_pool", q("address_pool", "/v1/regions/"+accRegion+"/networking/address-pools/cluster-local"))},
 			),
 			starts: []invStart{madeByApply, imported},
 		},
@@ -275,7 +275,7 @@ resource %[1]q "other" {
 				}
 			},
 			pathOf: func(name string) string {
-				return securityGroupPath(map[string]string{"region": "us-texas-1", "project": "demo", "id": name})
+				return securityGroupPath(map[string]string{"region": accRegion, "project": accProject, "id": name})
 			},
 			changes: append(scopeRows(`id = "acc-inv-renamed"`),
 				invChange{label: "display_name", rule: changesInPlace, edit: set("display_name", q("display_name", "inv-renamed"))},
@@ -293,13 +293,13 @@ resource %[1]q "other" {
 				return block{
 					"id":           q("id", name),
 					"vpc":          q("vpc", "vpc-"+name+"-owner"),
-					"remote_vpc":   q("remote_vpc", "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"),
+					"remote_vpc":   q("remote_vpc", "/v1/regions/"+accRegion+"/projects/other/networking/vpcs/vpc-inference"),
 					"display_name": q("display_name", "inv"),
 					"depends_on":   fmt.Sprintf("depends_on = [%s.test]", clusterType),
 				}
 			},
 			pathOf: func(name string) string {
-				return peeringPath(map[string]string{"region": "us-texas-1", "project": "demo", "vpc": "vpc-" + name + "-owner", "id": name})
+				return peeringPath(map[string]string{"region": accRegion, "project": accProject, "vpc": "vpc-" + name + "-owner", "id": name})
 			},
 			changes: append(scopeRows(`id = "acc-inv-renamed"`),
 				invChange{label: "description", attr: "description", rule: replaces, edit: set("description", q("description", "renamed"))},
@@ -307,13 +307,13 @@ resource %[1]q "other" {
 				invChange{label: "tags", attr: "tags", rule: replaces, edit: set("tags", `tags = { team = "ml" }`)},
 				invChange{label: "vpc", attr: "vpc", rule: replaces, edit: set("vpc", q("vpc", "vpc-elsewhere"))},
 				invChange{label: "remote_vpc, another VPC", attr: "remote_vpc", rule: replaces,
-					edit: set("remote_vpc", q("remote_vpc", "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-training"))},
+					edit: set("remote_vpc", q("remote_vpc", "/v1/regions/"+accRegion+"/projects/other/networking/vpcs/vpc-training"))},
 				// remote_vpc doc: moving between an id, a self_link, and a path
 				// or absolute URL that name the same VPC replaces nothing, and
 				// the plan is an in-place update.
 				invChange{label: "remote_vpc, the same VPC as a URL", rule: changesInPlace,
 					edit: func(b block) block {
-						return b.with("remote_vpc", q("remote_vpc", endpoint+"/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"))
+						return b.with("remote_vpc", q("remote_vpc", endpoint+"/v1/regions/"+accRegion+"/projects/other/networking/vpcs/vpc-inference"))
 					}},
 			),
 			starts: []invStart{madeByApply},

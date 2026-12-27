@@ -1225,3 +1225,36 @@ func TestTheBusyDestroyWarningReadsTheTokenMark(t *testing.T) {
 		}
 	}
 }
+
+// Only the scale the apply sent, settled with its operation `cancelled`, is
+// reported as cancelled: a scale that landed, or a later operation, isn't.
+func TestAScaleIsReportedCancelledOnlyWhenItsOperationWas(t *testing.T) {
+	t.Parallel()
+	var body k0rdent.ClusterScaleRequest
+	if err := json.Unmarshal([]byte(`{"nodePools":[{"id":"workers","nodeCount":3}]}`), &body); err != nil {
+		t.Fatal(err)
+	}
+	settled := func(execution string, status k0rdent.OperationStatus) k0rdent.Cluster {
+		state := k0rdent.ClusterStateActive
+		return k0rdent.Cluster{Id: "c", State: &state, NodePools: []k0rdent.ClusterNodePool{{Id: "workers", NodeCount: 2}},
+			Operation: &k0rdent.Operation{ExecutionId: &execution, Status: &status}}
+	}
+	for _, tc := range []struct {
+		name      string
+		after     k0rdent.Cluster
+		cancelled bool
+	}{
+		{"cancelled", settled("scale-1", k0rdent.OperationStatusCancelled), true},
+		{"landed", settled("scale-1", k0rdent.OperationStatusSucceeded), false},
+		{"another operation cancelled", settled("scale-2", k0rdent.OperationStatusCancelled), false},
+	} {
+		var diags diag.Diagnostics
+		addScaleCancelledError(&diags, "scale-1", body, tc.after)
+		if diags.HasError() != tc.cancelled {
+			t.Errorf("%s: reported cancelled %v, want %v: %v", tc.name, diags.HasError(), tc.cancelled, diags)
+		}
+		if tc.cancelled && !strings.Contains(diags[0].Detail(), "still has 2 node(s) in `workers`, not 3") {
+			t.Errorf("%s: %s", tc.name, diags[0].Detail())
+		}
+	}
+}

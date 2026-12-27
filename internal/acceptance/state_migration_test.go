@@ -102,8 +102,8 @@ terraform {
 
 provider %q {
   endpoint = %q
-  region   = "us-texas-1"
-  project  = "demo"
+  region   = "`+accRegion+`"
+  project  = "`+accProject+`"
 }
 `, provider.ProviderTypeName, provider.RegistryNamespace+"/"+provider.ProviderTypeName, provider.ProviderTypeName, api.URL)+config)
 	writeFile(t, filepath.Join(dir, "terraform.tfstate"), state)
@@ -137,8 +137,13 @@ func quietEnviron() []string {
 	return out
 }
 
+// writeFile writes body to path. A Terraform configuration is checked for
+// what a real-API run can't send first, as accTest checks a step's.
 func writeFile(t *testing.T, path, body string) {
 	t.Helper()
+	if strings.HasSuffix(path, ".tf") {
+		skipOnFakeMarker(t, "the configuration", body)
+	}
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -244,13 +249,13 @@ func TestAStateFromBeforeVersionsUpgradesUnderTerraform(t *testing.T) {
 	project := provider.ResourceName("project")
 
 	w := newMigrationWorkspace(t, fmt.Sprintf(`
-resource %q "demo" {
+resource %q "`+accProject+`" {
   id              = "tf-0123456789abcdef"
   organization_id = "org-demo"
   display_name    = "Demo"
   description     = "created by the demo"
 }
-`, project), stateFile(providerAddress(t), project, "demo", `{
+`, project), stateFile(providerAddress(t), project, accProject, `{
             "allow_replace": null,
             "description": "created by the demo",
             "display_name": "Demo",
@@ -267,7 +272,7 @@ resource %q "demo" {
 	}
 	w.mustRun("apply", "-refresh=false", "-auto-approve")
 
-	got := w.storedInstance(project, "demo")
+	got := w.storedInstance(project, accProject)
 	// Version 2 since the k0rdent API v1.3.0-dev.4 added the project's region.
 	if got.SchemaVersion != 2 {
 		t.Errorf("the state was written back at schema version %d, want 2", got.SchemaVersion)
@@ -315,22 +320,22 @@ moved {
 
 resource %q "training" {
   id           = "tf-demo"
-  cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+  cluster_type = "/v1/regions/`+accRegion+`/compute/cluster-types/`+accClusterType+`"
   display_name = "Training"
   tags         = { team = "ml" }
   node_pool = {
-    gpu-workers = { node_count = 2 }
+    "`+accWorkerPool+`" = { node_count = 2 }
   }
 }
 `, oldType, cluster, cluster), stateFile(oldProvider, oldType, "training", `{
-            "cluster_type": "/v1/regions/us-texas-1/compute/cluster-types/gpu-training",
-            "cluster_type_resolved": "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/3",
+            "cluster_type": "/v1/regions/`+accRegion+`/compute/cluster-types/`+accClusterType+`",
+            "cluster_type_resolved": "/v1/regions/`+accRegion+`/compute/cluster-types/`+accClusterType+`/versions/3",
             "description": null,
             "display_name": "Training",
             "id": "tf-demo",
             "node_count": 2,
-            "node_pool": {"gpu-workers": {"node_count": 2}},
-            "self_link": "/v1/regions/us-texas-1/projects/demo/compute/clusters/tf-demo",
+            "node_pool": {"`+accWorkerPool+`": {"node_count": 2}},
+            "self_link": "/v1/regions/`+accRegion+`/projects/`+accProject+`/compute/clusters/tf-demo",
             "state": "ready",
             "tags": {"team": "ml"}
           }`))

@@ -40,138 +40,33 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
+      # No cache, as in the signing job: this job decides what may be signed.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version-file: .go-release-version
+          cache: false
+      # internal/tools/release/tag.go holds the checks: run from main, a
+      # SemVer tag that exists, on main's own first-parent history or on its
+      # own minor's release branch, that branch protected like main and
+      # started from main, every commit on it the approved merge of a pull
+      # request, and a new major only once its decision is made. It reads
+      # main, the release branch and the tag from this checkout and fetches
+      # nothing, and it needs only the standard library.
       - id: validate
         name: Validate SemVer tag and protected-branch ancestry
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
           ALLOW_MAJOR: ${{ inputs.allow_major && '1' || '0' }}
-        run: |
-          set -euo pipefail
-
-          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
-            echo "::error title=Dispatcher must run from main::Start this workflow from the default branch."
-            exit 1
-          fi
-
-          numeric_identifier='(0|[1-9][0-9]*)'
-          non_numeric_identifier='[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*'
-          prerelease_identifier="(${numeric_identifier}|${non_numeric_identifier})"
-          semver_regex="^v${numeric_identifier}\\.${numeric_identifier}\\.${numeric_identifier}(-${prerelease_identifier}(\\.${prerelease_identifier})*)?$"
-
-          if [[ ! "$RELEASE_TAG" =~ $semver_regex ]]; then
-            echo "::error title=Invalid release tag::Expected vMAJOR.MINOR.PATCH, optionally followed by a SemVer prerelease. Build metadata is not accepted."
-            exit 1
-          fi
-
-          if ! tag_commit="$(git rev-parse --verify --quiet "refs/tags/${RELEASE_TAG}^{commit}")"; then
-            echo "::error title=Release tag not found::$RELEASE_TAG isn't a tag in this repository. Push the tag before dispatching."
-            exit 1
-          fi
-          # A tag is built from main's own history, or from its own minor's
-          # release branch: v0.1.0-rc.2 and v0.1.1 from release-v0.1.x.
-          # Reachable isn't reviewed. Both branches take merge commits, so every
-          # commit on a merged branch is reachable, including one a later commit
-          # on that branch undid before review saw the result. A release is
-          # built only from a branch's own first-parent history: a merge, or a
-          # commit made on it. Release branches never merge back into main, so
-          # a tag that is reachable from main but not on its own history takes
-          # the release-branch path below and has to pass it.
-          # Whether commit $1 is on ref $2's own history. rev-list's output is
-          # taken whole before grep looks at it. Piped, grep would stop at the
-          # first match, rev-list would die of SIGPIPE, and pipefail would
-          # turn the match into a failure.
-          on_own_history() {
-            local history
-            history="$(git rev-list --first-parent "$2")"
-            grep -qxF "$1" <<< "$history"
-          }
-          if ! on_own_history "$tag_commit" origin/main; then
-            [[ "$RELEASE_TAG" =~ ^v([0-9]+)\.([0-9]+)\. ]]
-            release_branch="release-v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.x"
-            if ! git rev-parse --verify --quiet "refs/remotes/origin/$release_branch" >/dev/null ||
-              ! on_own_history "$tag_commit" "origin/$release_branch"; then
-              echo "::error title=Release tag is not a commit of a release branch::$RELEASE_TAG resolves to $tag_commit, which is on the own history of neither origin/main nor origin/$release_branch. Tag a commit made on one of them, such as a pull request's merge."
-              exit 1
-            fi
-
-            # The branch's rules, as GitHub enforces them now. Every one main
-            # has, plus no deletion. A failed or empty answer stops here, since
-            # set -e and the padded match below both fail closed.
-            rules="$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$release_branch")"
-            types=" $(jq -r '[.[].type] | join(" ")' <<< "$rules") "
-            for rule in pull_request required_signatures required_status_checks non_fast_forward deletion; do
-              if [[ "$types" != *" $rule "* ]]; then
-                echo "::error title=Release branch is not protected::$release_branch has no $rule rule. Protect it like main before releasing from it."
-                exit 1
-              fi
-            done
-            approvals="$(jq '[.[] | select(.type == "pull_request") | .parameters.required_approving_review_count // 0] | max' <<< "$rules")"
-            if (( approvals < 1 )); then
-              echo "::error title=Release branch is not protected::$release_branch lets a pull request merge without an approval."
-              exit 1
-            fi
-            if ! jq -e '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context] | index("CI")' <<< "$rules" >/dev/null; then
-              echo "::error title=Release branch is not protected::$release_branch doesn't require the CI check."
-              exit 1
-            fi
-
-            # Rules say what GitHub refuses from now on, not how the branch got
-            # its commits. A pull_request rule doesn't stop the push that
-            # creates a branch, so a branch could start with commits nobody
-            # reviewed. The branch has to start from main's own history, and
-            # every commit on its own history since then has to be the merge
-            # of a pull request into it.
-            branch_point="$(git merge-base origin/main "origin/$release_branch")"
-            if ! on_own_history "$branch_point" origin/main; then
-              echo "::error title=Release branch doesn't start from main::$release_branch leaves main at $branch_point, which is not a commit of main's own history."
-              exit 1
-            fi
-            # Each pull request also needs an approval from someone other than
-            # its author, since the rule may have been added, or loosened,
-            # after it merged. The approval has to be of the head that merged:
-            # GitHub keeps an approval through later pushes unless stale
-            # reviews are dismissed, so an approval of an earlier head proves
-            # nothing about what merged.
-            while IFS= read -r commit; do
-              pull="$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls" \
-                --jq "[.[] | select(.merged_at != null and .base.ref == \"$release_branch\" and .merge_commit_sha == \"$commit\")] | .[0] | if . == null then \"\" else \"\\(.number) \\(.user.login) \\(.head.sha)\" end")"
-              if [[ -z "$pull" ]]; then
-                echo "::error title=Release branch has an unreviewed commit::$commit on $release_branch is not the merge of a pull request into it. Release from a branch that only takes pull requests."
-                exit 1
-              fi
-              read -r number author head <<< "$pull"
-              # Each reviewer's last word on the merged head counts, so an
-              # approval they followed with changes requested doesn't.
-              reviews="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$number/reviews" \
-                --jq ".[] | select(.user.login != \"$author\" and .commit_id == \"$head\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\")) | \"\\(.user.login) \\(.state)\"")"
-              approvals="$(awk '{ last[$1] = $2 } END { n = 0; for (u in last) if (last[u] == "APPROVED") n++; print n }' <<< "$reviews")"
-              if (( approvals < 1 )); then
-                echo "::error title=Release branch has an unreviewed commit::$commit on $release_branch merged pull request #$number, whose merged head $head nobody but its author approved."
-                exit 1
-              fi
-            done < <(git rev-list --first-parent "$tag_commit" "^$branch_point")
-          fi
-
-          # A major version is a decision, not a step. The gate prints what is
-          # still open rather than only refusing, because the person holding
-          # the tag is the person who has to answer it. A major counts as
-          # released only once this workflow has published it: not a draft,
-          # and made by this workflow's token rather than by hand. A tag alone
-          # doesn't count, since a mistaken one can never be deleted.
-          published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq '.[] | select((.draft | not) and .author.login == "github-actions[bot]") | .tag_name')"
-          mapfile -t published_tags <<< "$published"
-          RELEASE_ALLOW_MAJOR="$ALLOW_MAJOR" ./scripts/check-major-release.sh "$RELEASE_TAG" "${published_tags[@]}"
-
-          {
-            echo "tag=$RELEASE_TAG"
-            echo "tag_commit=$tag_commit"
-          } >> "$GITHUB_OUTPUT"
+        run: go run ./internal/tools/release tag
       # The tagged commit's ci/real-api/record.json has to name all of its
       # code, not only its fake. main's copy of the check reads the tagged
       # tree, so the dispatcher still runs only main's code.
+      # main's check is Go, so the release Go builds it. No cache, as below.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version-file: .go-release-version
+          cache: false
       - name: Check the tagged code ran against the real API
         shell: bash
         env:
@@ -179,7 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           git worktree add --detach "$RUNNER_TEMP/tagged" "$TAG_COMMIT"
-          ./scripts/real-api-check.sh verify-release "$RUNNER_TEMP/tagged"
+          go run ./internal/tools/realapi verify-release "$RUNNER_TEMP/tagged"
 
   build-signed-artifacts:
     name: Build signed provider artifacts
@@ -273,7 +168,7 @@ jobs:
           GPG_KEY_FINGERPRINT: ${{ secrets.TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT }}
         run: |
           EXPECTED_VERSION="${RELEASE_TAG#v}" REQUIRE_SIGNATURE=true \
-            ./scripts/validate-release-artifacts.sh dist
+            go run ./internal/tools/release artifacts dist
       - name: Remove the passphrase file
         if: always()
         run: rm -f "$RUNNER_TEMP/gpg-passphrase"

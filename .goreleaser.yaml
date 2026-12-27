@@ -70,7 +70,7 @@ signs:
       - --detach-sign
       - "${artifact}"
   # The SBOMs get their own detached signatures. Only the checksum manifest was
-  # signed, and validate-release-artifacts.sh asserts that manifest covers
+  # signed, and the release artifacts check asserts that manifest covers
   # exactly the five archives and nothing else, so the SBOMs were reachable
   # through no hash and no signature at all.
   - id: sbom

@@ -15,7 +15,7 @@ import (
 func TestEveryOperationHasARoute(t *testing.T) {
 	for op := range APIVisibility {
 		if _, ok := APIRoutes[op]; !ok {
-			t.Errorf("%s has a visibility and no method and path: re-run scripts/gen-api-visibility.py", op)
+			t.Errorf("%s has a visibility and no method and path: re-run internal/tools/apivisibility", op)
 		}
 	}
 }
@@ -150,7 +150,7 @@ func TestVisibilityWasGeneratedFromThePinnedSpec(t *testing.T) {
 	}
 	if VisibilitySource.ReleaseTag != src.Contract.ReleaseTag || VisibilitySource.SHA256 != src.Contract.SHA256 {
 		t.Errorf("data/visibility.json records contract %s (sha256 %s), and the client is generated from %s "+
-			"(sha256 %s). Run scripts/gen-api-visibility.py against that contract",
+			"(sha256 %s). Run go run ./internal/tools/apivisibility against that contract",
 			VisibilitySource.ReleaseTag, VisibilitySource.SHA256, src.Contract.ReleaseTag, src.Contract.SHA256)
 	}
 }

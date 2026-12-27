@@ -46,7 +46,7 @@ func TestAccSubnetReplacementNeedsThePermission(t *testing.T) {
 	const network, name = "acc-guard-net", "acc-guard-sub"
 	before := subnetConfig(network, name)
 	after := strings.Replace(before, "prefix_length    = 24", "prefix_length    = 24\n  description      = \"renamed\"", 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -82,7 +82,7 @@ func TestAccSubnetPrefixChangeIsRefused(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-guard-prefix-net", "acc-guard-prefix"
 	before := subnetConfig(network, name)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -102,7 +102,7 @@ func TestAccSubnetPrefixChangeIsRefused(t *testing.T) {
 func TestAccClusterReplacementNeedsThePermission(t *testing.T) {
 	t.Parallel()
 	const name, renamed = "acc-guard-cluster", "acc-guard-cluster-2"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -145,7 +145,7 @@ resource %q "test" {
 }
 `, networkType, displayName)
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -164,7 +164,7 @@ resource %q "test" {
 func TestAccInstanceGroupShrinkNeedsThePermission(t *testing.T) {
 	t.Parallel()
 	const name = "acc-guard-hosts"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{
@@ -181,7 +181,7 @@ func TestAccInstanceGroupShrinkNeedsThePermission(t *testing.T) {
 			{
 				Config:           permitReplace(instanceGroupConfig(name, 1), instanceGroupType),
 				ConfigPlanChecks: expect(instanceGroupAddr, plancheck.ResourceActionReplace),
-				Check:            resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.gpu-workers.size", "1"),
+				Check:            resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "1"),
 			},
 		},
 	})
@@ -198,7 +198,7 @@ resource %q "test" {
   }
 }
 `, networkType, name)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -219,7 +219,7 @@ resource %q "test" {
 func TestAccProjectReplacementNeedsThePermission(t *testing.T) {
 	t.Parallel()
 	const id, renamed = "acc-guard-project", "acc-guard-project-2"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(projectType, projectPath),
 		Steps: []resource.TestStep{
@@ -259,7 +259,7 @@ resource %q "test" {
 }
 `, securityGroupType, id)
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{Config: config("acc-guard-sg")},

@@ -7,11 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
-
-	"github.com/hashicorp/terraform-plugin-framework/action"
-	"github.com/hashicorp/terraform-plugin-framework/list"
-	fwprovider "github.com/hashicorp/terraform-plugin-framework/provider"
-	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"strings"
 )
 
 // The deprecation policy: a deprecated resource or attribute warns for a
@@ -34,9 +30,21 @@ var removalVersion = regexp.MustCompile(`(?i)\bremoved in v([0-9]+)\.0\.0\b`)
 
 // releasedHeading matches a dated release heading in CHANGELOG.md in either
 // style the file uses, Keep a Changelog's "## [0.3.0] - 2026-10-20" and
-// HashiCorp's "## 1.0.0 (November 3, 2026)", and captures the major.
-var releasedHeading = regexp.MustCompile(`(?m)^## (?:\[([0-9]+)\.[0-9]+\.[0-9]+[^\]]*\][^\n]*[0-9]{4}-[0-9]{2}-[0-9]{2}|` +
-	`([0-9]+)\.[0-9]+\.[0-9]+\S* \([A-Z][a-z]+ [0-9]{1,2}, [0-9]{4}\))`)
+// HashiCorp's "## 1.0.0 (November 3, 2026)", and captures the version.
+var releasedHeading = regexp.MustCompile(`(?m)^## (?:\[([0-9]+\.[0-9]+\.[0-9]+[^\]]*)\][^\n]*[0-9]{4}-[0-9]{2}-[0-9]{2}|` +
+	`([0-9]+\.[0-9]+\.[0-9]+\S*) \([A-Z][a-z]+ [0-9]{1,2}, [0-9]{4}\))`)
+
+// Releases is every release CHANGELOG.md records with a date, once each, in
+// the file's order, which is newest first.
+func Releases(changelog []byte) []string {
+	var out []string
+	for _, m := range releasedHeading.FindAllSubmatch(changelog, -1) {
+		if v := string(m[1]) + string(m[2]); !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
 
 // ReleasedMajor is the major version of the latest release CHANGELOG.md
 // records, or 0 when it records none. A deprecation made now is removed in
@@ -47,11 +55,9 @@ var releasedHeading = regexp.MustCompile(`(?m)^## (?:\[([0-9]+)\.[0-9]+\.[0-9]+[
 // writes the dated heading, so this moves on the day a major ships.
 func ReleasedMajor(changelog []byte) int {
 	major := 0
-	for _, m := range releasedHeading.FindAllSubmatch(changelog, -1) {
-		for _, g := range m[1:] {
-			if n, err := strconv.Atoi(string(g)); err == nil && n > major {
-				major = n
-			}
+	for _, v := range Releases(changelog) {
+		if n, err := strconv.Atoi(strings.SplitN(v, ".", 2)[0]); err == nil && n > major {
+			major = n
 		}
 	}
 	return major
@@ -62,52 +68,15 @@ func ReleasedMajor(changelog []byte) int {
 // lists the ones that don't name the major after released as the version
 // they're removed in.
 func Deprecations(ctx context.Context, released int) (int, []string) {
-	surfaces := append(docSurfaces(ctx), listAndActionSurfaces(ctx, New("docs")())...)
 	total := 0
 	var gaps []string
-	for _, s := range surfaces {
+	for _, s := range docSurfaces(ctx) {
 		n, g := deprecationGaps(s, released)
 		total += n
 		gaps = append(gaps, g...)
 	}
 	slices.Sort(gaps)
 	return total, gaps
-}
-
-// listAndActionSurfaces reads the list resources and actions a provider
-// registers, which the documentation surfaces don't cover. Both schemas carry
-// a DeprecationMessage of their own and on their attributes.
-func listAndActionSurfaces(ctx context.Context, p fwprovider.Provider) []docSurface {
-	var out []docSurface
-	if lp, ok := p.(fwprovider.ProviderWithListResources); ok {
-		for _, newList := range lp.ListResources(ctx) {
-			l := newList()
-			var md resource.MetadataResponse
-			l.Metadata(ctx, resource.MetadataRequest{ProviderTypeName: ProviderTypeName}, &md)
-			var sr list.ListResourceSchemaResponse
-			l.ListResourceConfigSchema(ctx, list.ListResourceSchemaRequest{}, &sr)
-			out = append(out, docSurface{
-				kind: "list resource", name: md.TypeName,
-				attributes: reflect.ValueOf(sr.Schema.Attributes), blocks: reflect.ValueOf(sr.Schema.Blocks),
-				deprecation: sr.Schema.DeprecationMessage,
-			})
-		}
-	}
-	if ap, ok := p.(fwprovider.ProviderWithActions); ok {
-		for _, newAction := range ap.Actions(ctx) {
-			a := newAction()
-			var md action.MetadataResponse
-			a.Metadata(ctx, action.MetadataRequest{ProviderTypeName: ProviderTypeName}, &md)
-			var sr action.SchemaResponse
-			a.Schema(ctx, action.SchemaRequest{}, &sr)
-			out = append(out, docSurface{
-				kind: "action", name: md.TypeName,
-				attributes: reflect.ValueOf(sr.Schema.Attributes), blocks: reflect.ValueOf(sr.Schema.Blocks),
-				deprecation: sr.Schema.DeprecationMessage,
-			})
-		}
-	}
-	return out
 }
 
 func deprecationGaps(s docSurface, released int) (int, []string) {
@@ -142,10 +111,11 @@ func deprecationGaps(s docSurface, released int) (int, []string) {
 	prefix := s.kind + " " + s.name
 	visit(prefix, s.deprecation)
 	for _, m := range []reflect.Value{s.attributes, s.blocks} {
-		walkDocumented(m, prefix+".", false, func(path string, v reflect.Value, _ scopeRole) {
-			if f := v.FieldByName("DeprecationMessage"); f.IsValid() && f.Kind() == reflect.String {
-				visit(path, f.String())
+		walkSchema(m, prefix+".", func(path string, v reflect.Value) reflect.Value {
+			if d, ok := v.Interface().(interface{ GetDeprecationMessage() string }); ok {
+				visit(path, d.GetDeprecationMessage())
 			}
+			return reflect.Value{}
 		})
 	}
 	slices.Sort(gaps)

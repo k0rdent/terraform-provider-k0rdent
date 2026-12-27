@@ -11,7 +11,7 @@ import (
 // built for the tenant plane, so an operator-only operation is simply not in
 // it. The contract records which is which per operation as `x-visibility`.
 // That field survives nowhere downstream, so it is captured from the spec into
-// data/visibility.json by scripts/gen-api-visibility.py and embedded here.
+// data/visibility.json by internal/tools/apivisibility and embedded here.
 
 //go:embed data/visibility.json
 var visibilityJSON []byte

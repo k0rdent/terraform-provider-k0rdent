@@ -1,0 +1,939 @@
+package realapi
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestRealAPIStack is make real-api-stack: it builds the local kind stack make
+// real-api-check runs against, from the platform API's source, and writes the
+// env file the check sources. It creates the kind cluster, loads the API's
+// images, installs the API in mock mode with the in-cluster mock identity
+// provider, starts the port-forwards, seeds what the check needs and issues
+// its two service accounts. Every step reuses what's already there, so it
+// also refreshes a stack after a reboot, which stops the port-forwards. It
+// writes the env file on every run, keeping only credentials that still work.
+// TESTING.md has the steps around it, and what it reads.
+//
+// It's here, not in the check, because it signs in as the stack's
+// administrator and publishes a catalog through operations no tenant has,
+// which the provider's client doesn't hold.
+func TestRealAPIStack(t *testing.T) { //nolint:paralleltest // it runs alone, from its make target
+	if os.Getenv("REAL_API_STACK") != "1" {
+		t.Skip("make real-api-stack sets REAL_API_STACK=1")
+	}
+	repo, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := newOutput(os.Stdout, os.Stderr)
+	if err := buildStack(context.Background(), o, repo); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// What the API source's kind manifest seeds, and what the stack seeds on top.
+// The organization and the administrator are the manifest's; the rest are
+// this stack's.
+const (
+	kindOrg     = "kind"
+	kindAdminID = "usr-kind-admin"
+	// The ConfigMap that marks a kind cluster as one make real-api-stack made.
+	kindMarker      = "real-api-kind-setup"
+	kindMachineType = "mt-standard"
+	kindPool        = "pool-tenant-v4"
+	// make live upgrades across this type's versions, so it gets three.
+	kindClusterType = "seed-ct-local"
+	kindVersions    = 3
+	// Subnets on a VPC and an interface on the worker pool, for full/'s
+	// subnets and security group. The walkthroughs take the newest type, and
+	// the API lists the newest first, so it's published after the other.
+	kindSubnetType = "kind-ct-subnets"
+	kindProjectSA  = "sa-terraform-real-api-project"
+	kindOrgSA      = "sa-terraform-real-api-org"
+	// What a kind stack can't do that a walkthrough asks for. TESTING.md says why.
+	kindGapsNamed = "subnet-cidr no-file-store no-hosts"
+)
+
+// kindStack is one run of make real-api-stack.
+type kindStack struct {
+	o                                  *output
+	repo, src, cluster, ctx, envFile   string
+	run, logs, version, manifest       string
+	adminEmail, adminKind, chart, vals string
+	offset                             int
+	reused                             bool
+	gw, auth, mock, admin              string
+	region, project                    string
+}
+
+func buildStack(ctx context.Context, o *output, repo string) error {
+	s, err := checkStackInputs(o, repo)
+	if err != nil {
+		return err
+	}
+	started := time.Now()
+	for _, step := range []func(context.Context) error{s.install, s.forward, s.seed, s.credentials} {
+		if err := step(ctx); err != nil {
+			return err
+		}
+	}
+	o.say("\n%sReady%s in %s. API %s on %s, gateway %s.\n\nRun the check from this repository:\n\n    . %s\n    make real-api-check\n",
+		o.green+o.b, o.rset, took(time.Since(started)), s.version, s.ctx, s.gw, s.envFile)
+	return nil
+}
+
+// checkStackInputs checks the API source is the tagged release
+// ci/real-api/api-version names, unchanged, and reads what the stack needs
+// from it.
+func checkStackInputs(o *output, repo string) (*kindStack, error) {
+	s := &kindStack{o: o, repo: repo, src: os.Getenv("REAL_API_SOURCE"), cluster: cmp.Or(os.Getenv("REAL_API_KIND_CLUSTER"), "k0rdent-rc5"),
+		envFile: cmp.Or(os.Getenv("REAL_API_ENV_FILE"), filepath.Join(repo, ".live", "real-api-kind.env")), run: filepath.Join(repo, ".live", "real-api-kind")}
+	// A ~ that reached here unexpanded, as from `env REAL_API_SOURCE=~/...` in zsh.
+	if rest, ok := strings.CutPrefix(s.src, "~"); ok && (rest == "" || strings.HasPrefix(rest, "/")) {
+		s.src = os.Getenv("HOME") + rest
+	}
+	s.ctx, s.logs = "kind-"+s.cluster, filepath.Join(s.run, "logs")
+	if err := need("kind", "kubectl", "helm", "docker", "go", "make", "git"); err != nil {
+		return nil, err
+	}
+	if s.src == "" {
+		return nil, errors.New("REAL_API_SOURCE is not set. Check out the platform API's source at the version in ci/real-api/api-version and set REAL_API_SOURCE to it. TESTING.md has the steps")
+	}
+	if mk, err := os.ReadFile(filepath.Join(s.src, "Makefile")); err != nil || !regexp.MustCompile(`(?m)^kind-install:`).Match(mk) { //nolint:gosec // the API source the runner named
+		return nil, fail("%s has no kind-install make target. REAL_API_SOURCE must be the platform API's source checkout", s.src)
+	}
+	offset := cmp.Or(os.Getenv("REAL_API_PORT_OFFSET"), "6000")
+	n, err := strconv.Atoi(offset)
+	if err != nil || n < 0 || (len(offset) > 1 && offset[0] == '0') || strings.ContainsAny(offset, "+-") {
+		return nil, errors.New("REAL_API_PORT_OFFSET must be a whole number, such as 6000")
+	}
+	s.offset = n
+	if s.version, err = WantAPIVersion(repo); err != nil {
+		return nil, err
+	}
+	// The tag's commit, not a tag name read off HEAD, which could be another
+	// tag on the same commit.
+	want, err := git(s.src, "", "rev-parse", "-q", "--verify", "refs/tags/"+s.version+"^{commit}")
+	if err != nil {
+		return nil, fail("%s has no tag %s, which %s names. Run: git -C %s fetch --tags && git -C %s checkout %s", s.src, s.version, apiVersionFile, s.src, s.src, s.version)
+	}
+	have, err := git(s.src, "", "rev-parse", "HEAD")
+	if err != nil {
+		return nil, fail("could not read %s's HEAD", s.src)
+	}
+	if have != want {
+		return nil, fail("%s is at %s, not at %s, which %s names. Run: git -C %s checkout %s", s.src, strings.TrimSpace(have)[:min(12, len(strings.TrimSpace(have)))], s.version, apiVersionFile, s.src, s.version)
+	}
+	if dirty, derr := git(s.src, "", "status", "--porcelain", "--untracked-files=no"); derr != nil || dirty != "" {
+		return nil, fail("%s has local changes. The stack has to run the API as tagged; commit or drop them first", s.src)
+	}
+	// The kind manifest the stack extends: the one YAML file in the source
+	// that declares the administrator and its policies.
+	found, err := git(s.src, "", "grep", "-l", "--all-match", "-e", "^users:$", "-e", "^policies:$", "-e", "^  - id: "+kindAdminID+"$", "--", "*.yaml", "*.yml")
+	if files := strings.Fields(found); err != nil || len(files) != 1 {
+		return nil, fail("%s has %d manifests declaring %s with policies, not one. The stack setup needs updating for the API's version", s.src, len(files), kindAdminID)
+	}
+	s.manifest = filepath.Join(s.src, strings.TrimSpace(found))
+	raw, err := os.ReadFile(s.manifest) //nolint:gosec // a file in the API source
+	if err != nil {
+		return nil, err
+	}
+	s.adminEmail, s.adminKind = manifestField(string(raw), "email"), manifestField(string(raw), "principalType")
+	if s.adminEmail == "" || s.adminKind == "" {
+		return nil, fail("could not read %s's email and principal type from %s. The stack setup needs updating for the API's version", kindAdminID, s.manifest)
+	}
+	s.chart, s.vals = filepath.Join(s.src, s.srcVar("HELM_UMBRELLA")), filepath.Join(s.src, s.srcVar("KIND_VALUES"))
+	if _, err := os.Stat(filepath.Join(s.chart, "Chart.yaml")); err != nil {
+		return nil, errors.New("the source's HELM_UMBRELLA and KIND_VALUES make variables don't name a chart and its kind values. The stack setup needs updating for the API's version")
+	}
+	if _, err := os.Stat(s.vals); err != nil {
+		return nil, errors.New("the source's HELM_UMBRELLA and KIND_VALUES make variables don't name a chart and its kind values. The stack setup needs updating for the API's version")
+	}
+	for _, d := range []string{filepath.Join(repo, ".live"), s.run} {
+		if err := privateDir(d); err != nil {
+			return nil, err
+		}
+	}
+	if err := os.MkdirAll(s.logs, 0o700); err != nil {
+		return nil, err
+	}
+	s.gw, s.auth, s.mock = s.url(8000), s.url(8083), s.url(8190)
+	o.good("API source at %s, cluster %s, gateway on %s", s.version, s.cluster, s.gw)
+	return s, nil
+}
+
+// manifestField is the administrator's field k in the manifest: the first
+// line after its id that sets k.
+func manifestField(manifest, k string) string {
+	_, after, ok := strings.Cut(manifest, "id: "+kindAdminID+"\n")
+	if !ok {
+		return ""
+	}
+	for _, l := range strings.Split(after, "\n") {
+		if f := strings.Fields(l); len(f) > 1 && f[0] == k+":" {
+			return f[1]
+		}
+	}
+	return ""
+}
+
+// srcVar is a variable of the API source's Makefile.
+func (s *kindStack) srcVar(name string) string {
+	cmd := exec.Command("make", "-s", "--no-print-directory", "-C", s.src, "-f", "Makefile", "-f", "-", "real-api-print") //nolint:gosec // the API source's own make
+	cmd.Stdin = strings.NewReader(fmt.Sprintf("real-api-print:\n\t@printf \"%%s\\n\" \"$(%s)\"\n", name))
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (s *kindStack) url(port int) string { return "http://localhost:" + strconv.Itoa(port+s.offset) }
+
+// logged runs a step with its output in logs/<name>.log, and on a failure
+// shows the log's end and fails with next.
+func (s *kindStack) logged(ctx context.Context, name, next string, f func(io.Writer) error) error {
+	log := filepath.Join(s.logs, name+".log")
+	s.o.note("%s: log in %s", name, strings.TrimPrefix(log, s.repo+"/"))
+	w, err := os.Create(log) //nolint:gosec // under the stack's own directory
+	if err != nil {
+		return err
+	}
+	defer func() { _ = w.Close() }()
+	started := time.Now()
+	err = f(w)
+	if err != nil {
+		fmt.Fprintln(w, err)
+	}
+	if err != nil || ctx.Err() != nil {
+		raw := []byte(readText(log))
+		lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+		fmt.Fprintln(s.o.err, strings.Join(lines[max(0, len(lines)-20):], "\n"))
+		return fail("%s failed. %s", name, next)
+	}
+	s.o.good("%s, %s", name, took(time.Since(started)))
+	return nil
+}
+
+// cmd runs name with args, its output to w.
+func cmd(w io.Writer, extraEnv []string, name string, args ...string) error {
+	c := exec.Command(name, args...) //nolint:gosec // the stack's own tools
+	c.Stdout, c.Stderr, c.Env = w, w, append(os.Environ(), extraEnv...)
+	return c.Run()
+}
+
+func (s *kindStack) make(w io.Writer, args ...string) error {
+	return cmd(w, nil, "make", append([]string{"-C", s.src}, args...)...)
+}
+
+func (s *kindStack) kubectl(args ...string) string {
+	out, err := exec.Command("kubectl", append([]string{"--context", s.ctx}, args...)...).Output() //nolint:gosec // the stack's own context
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// claim refuses a kind cluster of that name the stack setup didn't make and
+// that runs no platform API, unless REAL_API_KIND_REUSE=1, so it never
+// installs into a cluster that's another tool's. With REAL_API_FRESH=1 it
+// deletes the cluster, but only when the marker says the setup made it.
+func (s *kindStack) claim(ctx context.Context) error {
+	clusters, err := exec.Command("kind", "get", "clusters").Output()
+	if err != nil {
+		return fail("kind get clusters: %v", err)
+	}
+	if !slices.Contains(strings.Fields(string(clusters)), s.cluster) {
+		return nil
+	}
+	fresh := os.Getenv("REAL_API_FRESH") == "1"
+	if made := s.kubectl("-n", "default", "get", "configmap", kindMarker, "-o", "jsonpath={.data.made-by}"); made == "" {
+		s.reused = true
+		if fresh {
+			return fail("REAL_API_FRESH=1 deletes only a kind cluster make real-api-stack made, and %s has no %s ConfigMap in its default namespace. If nothing else needs it: kind delete cluster --name %s, then run this again. Or set REAL_API_KIND_CLUSTER to another name", s.cluster, kindMarker, s.cluster)
+		}
+		if s.kubectl("get", "deploy", "--all-namespaces", "--field-selector", "metadata.name=compute", "-o", "name") == "" && os.Getenv("REAL_API_KIND_REUSE") != "1" {
+			return fail("kind cluster %s is there already, make real-api-stack didn't make it, and it runs no platform API. Set REAL_API_KIND_CLUSTER to another name, or REAL_API_KIND_REUSE=1 to install into it anyway", s.cluster)
+		}
+		return nil
+	}
+	s.reused = s.kubectl("-n", "default", "get", "configmap", kindMarker, "-o", "jsonpath={.data.reused}") == "true"
+	if !fresh {
+		return nil
+	}
+	if s.reused {
+		return fail("REAL_API_FRESH=1 deletes only a kind cluster make real-api-stack made, and %s is one it found and installed into. If nothing else needs it: kind delete cluster --name %s, then run this again", s.cluster, s.cluster)
+	}
+	s.reused = false
+	return s.logged(ctx, "delete-cluster", "Delete it by hand: kind delete cluster --name "+s.cluster, func(w io.Writer) error {
+		return cmd(w, nil, "kind", "delete", "cluster", "--name", s.cluster)
+	})
+}
+
+func (s *kindStack) install(ctx context.Context) error {
+	s.o.step("The cluster and the API")
+	// The values the stack needs on top of the chart's kind values: the API
+	// version's images, and the sign-in callback on this stack's forwarded
+	// auth port.
+	overlay := filepath.Join(s.run, "values.yaml")
+	if err := os.WriteFile(overlay, fmt.Appendf(nil, "global:\n  imageTag: %s\nauth:\n  env:\n    AUTH_CALLBACK_URL: %s/v1/regions/global/auth/callback\n", s.version, s.auth), 0o600); err != nil {
+		return err
+	}
+	manifest, err := s.stackManifest()
+	if err != nil {
+		return err
+	}
+	if err := s.claim(ctx); err != nil {
+		return err
+	}
+	name := "KIND_CLUSTER_NAME=" + s.cluster
+	for _, st := range []struct {
+		name, next string
+		f          func(io.Writer) error
+	}{
+		{"helm-deps", "Check " + s.src + " builds its charts: make -C " + s.src + " helm-dep-build", func(w io.Writer) error { return s.make(w, "helm-dep-build") }},
+		{"cluster", "Check docker is running. To start again: REAL_API_FRESH=1 make real-api-stack", func(w io.Writer) error { return s.make(w, "kind-cluster-up", name) }},
+		{"mark", "Check kubectl reaches " + s.ctx + ", then run this again.", s.mark},
+		{"images", "The images are private: docker login ghcr.io with an account that can read the API's packages, then run this again.", func(w io.Writer) error { return s.loadImages(w, overlay) }},
+		{"upstream-images", "Check docker can pull from Docker Hub, then run this again.", func(w io.Writer) error { return s.make(w, "kind-load-upstream", name) }},
+		{"install", "Read the log, and kubectl --context " + s.ctx + " get pods -A for a pod that isn't ready.", func(w io.Writer) error {
+			return s.make(w, "kind-install", name, "MOCK_MODE=true", "KIND_SECRETS="+overlay)
+		}},
+		{"identity-provider", "Read the log, then run this again.", func(w io.Writer) error {
+			return s.make(w, "kind-multi-install-extras", "KIND_GLOBAL_CLUSTER="+s.cluster)
+		}},
+		{"provision", "Read the log, then run this again. It's safe to repeat.", func(w io.Writer) error {
+			return cmd(w, []string{"MANIFEST=" + manifest}, "make", "-C", s.src, "kind-multi-provision-mock", "KIND_GLOBAL_CLUSTER="+s.cluster)
+		}},
+	} {
+		if err := s.logged(ctx, st.name, st.next, st.f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// stackManifest writes the kind manifest with more roles for the
+// administrator: compute-admin on the organization, to issue the
+// organization's service account the walkthroughs use, and the three platform
+// roles that publish the region's catalog.
+func (s *kindStack) stackManifest() (string, error) {
+	raw, err := os.ReadFile(s.manifest)
+	if err != nil {
+		return "", err
+	}
+	before, after, ok := strings.Cut(string(raw), "\npolicies:\n")
+	if !ok {
+		return "", errors.New("the source's kind manifest has no policies block. The stack setup needs updating for the API's version")
+	}
+	var b strings.Builder
+	b.WriteString(before + "\npolicies:\n")
+	for _, r := range []string{"compute-admin:org", "cluster-admin:platform", "compute-admin:platform", "infrastructure-admin:platform"} {
+		role, scope, _ := strings.Cut(r, ":")
+		fmt.Fprintf(&b, "  - role: %s\n    principal: {type: user, id: %s}\n", role, kindAdminID)
+		if scope == "org" {
+			fmt.Fprintf(&b, "    scope: {type: org, org: %s}\n", kindOrg)
+		} else {
+			b.WriteString("    scope: {type: platform}\n")
+		}
+		fmt.Fprintf(&b, "    displayName: %s on the %s, for the real-API check\n", role, scope)
+	}
+	b.WriteString(after)
+	path := filepath.Join(s.run, "manifest.yaml")
+	return path, os.WriteFile(path, []byte(b.String()), 0o600)
+}
+
+// mark leaves the ConfigMap claim looks for, saying whether the setup made
+// the cluster or installed into one it found.
+func (s *kindStack) mark(w io.Writer) error {
+	gen := exec.Command("kubectl", "--context", s.ctx, "-n", "default", "create", "configmap", kindMarker, //nolint:gosec // the stack's own context
+		"--from-literal=made-by=make real-api-stack", "--from-literal=reused="+strconv.FormatBool(s.reused), "--dry-run=client", "-o", "yaml")
+	yaml, err := gen.Output()
+	if err != nil {
+		return err
+	}
+	apply := exec.Command("kubectl", "--context", s.ctx, "apply", "-f", "-") //nolint:gosec // the stack's own context
+	apply.Stdin, apply.Stdout, apply.Stderr = bytes.NewReader(yaml), w, w
+	return apply.Run()
+}
+
+// loadImages pulls each of the API's own images the chart deploys at this
+// version on the host, where docker is logged in, and loads it into the
+// node, which can't pull private images. An image the node already has is
+// skipped. The images are rendered from the chart, so a new service needs no
+// change here.
+func (s *kindStack) loadImages(w io.Writer, overlay string) error {
+	arch, err := exec.Command("docker", "version", "--format", "{{.Server.Arch}}").Output()
+	if err != nil {
+		return err
+	}
+	rendered, err := exec.Command("helm", "template", "real-api", s.chart, "--set", "global.namespace=real-api", "-f", s.vals, "-f", overlay).Output() //nolint:gosec // the API source's chart
+	if err != nil {
+		return fail("helm template: %v", err)
+	}
+	var images []string
+	for _, m := range regexp.MustCompile(`(?m)^ *image: *"?([^" \n]*)"?`).FindAllStringSubmatch(string(rendered), -1) {
+		if strings.HasPrefix(m[1], "ghcr.io/") && strings.HasSuffix(m[1], ":"+s.version) {
+			images = append(images, m[1])
+		}
+	}
+	if images = slices.Compact(slices.Sorted(slices.Values(images))); len(images) == 0 {
+		return fail("the chart rendered no image tagged %s", s.version)
+	}
+	for _, img := range images {
+		if exec.Command("docker", "exec", s.cluster+"-control-plane", "crictl", "inspecti", img).Run() == nil { //nolint:gosec // the stack's own node
+			fmt.Fprintln(w, "on the node already:", img)
+			continue
+		}
+		if exec.Command("docker", "image", "inspect", img).Run() != nil { //nolint:gosec // an image the chart names
+			if err := cmd(w, nil, "docker", "pull", "-q", "--platform", "linux/"+strings.TrimSpace(string(arch)), img); err != nil {
+				return fail("could not pull %s", img)
+			}
+		}
+		if err := cmd(w, nil, "kind", "load", "docker-image", img, "--name", s.cluster); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func status(u string) int {
+	c := http.Client{Timeout: 8 * time.Second, Transport: ownPool()}
+	resp, err := c.Get(u) //nolint:noctx // a probe of the forwarded port
+	if err != nil {
+		return 0
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+func (s *kindStack) forward(ctx context.Context) error {
+	s.o.step("Port-forwards")
+	if err := s.logged(ctx, "port-forward", "Read the log, then run this again.", func(w io.Writer) error {
+		return s.make(w, "kind-port-forward", "KIND_CLUSTER_NAME="+s.cluster, "KIND_PF_PORT_OFFSET="+strconv.Itoa(s.offset))
+	}); err != nil {
+		return err
+	}
+	var gw, auth int
+	for range 30 {
+		if gw, auth = status(s.gw+"/"), status(s.auth+"/healthz"); gw != 0 && gw < 500 && auth == 200 {
+			break
+		}
+		if sleep(ctx, 2*time.Second) != nil {
+			return ctx.Err()
+		}
+	}
+	if gw == 0 || gw >= 500 {
+		return fail("the gateway at %s answered %d. %s says where each forward logs", s.gw, gw, filepath.Join(s.logs, "port-forward.log"))
+	}
+	if auth != 200 {
+		return fail("auth at %s/healthz answered %d, not 200. %s says where each forward logs", s.auth, auth, filepath.Join(s.logs, "port-forward.log"))
+	}
+	s.o.good("the gateway answers on %s", s.gw)
+	return nil
+}
+
+// call sends one request to the stack, as token if it's set, and returns the
+// status and body.
+func call(token, method, u string, body any) (int, []byte, error) {
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, u, r) //nolint:noctx // a short call to the stack
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	c := http.Client{Timeout: 30 * time.Second, Transport: ownPool(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := c.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	out, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, out, err
+}
+
+// publish creates one object as the administrator, and takes one that's
+// already there: 200 answers a repeat of the same body, 409 a different one.
+func (s *kindStack) publish(what, path string, body any) error {
+	code, out, err := call(s.admin, http.MethodPost, s.gw+path, body)
+	switch {
+	case err == nil && code == 201:
+		s.o.good("published %s", what)
+	case err == nil && (code == 200 || code == 409):
+		s.o.good("%s is there already", what)
+	default:
+		fmt.Fprintln(s.o.err, string(out[:min(len(out), 600)]))
+		return fail("publishing %s answered %d (%v). Read %s for the administrator's roles, then run this again", what, code, err, filepath.Join(s.logs, "provision.log"))
+	}
+	return nil
+}
+
+func (s *kindStack) availableVersions(ct string) (int, error) {
+	code, out, err := call(s.admin, http.MethodGet, s.gw+"/v1/regions/"+s.region+"/compute/cluster-types/"+ct+"/versions?status=available", nil)
+	if err != nil || code != 200 {
+		return 0, fail("could not list the versions of %s (HTTP %d)", ct, code)
+	}
+	var list struct{ Versions []struct{ Status string } }
+	if err := json.Unmarshal(out, &list); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, v := range list.Versions {
+		if v.Status == "available" {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func clusterTypeBody(id, region string, subnets bool) map[string]any {
+	net := func(id string) map[string]any {
+		return map[string]any{"id": id, "vpc": "fabric", "type": "evpn", "evpn": map[string]any{"type": "l2vpn"}}
+	}
+	vpcs := []any{map[string]any{"id": "fabric", "backend": "nico"}}
+	schema := map[string]any{"vpcs": vpcs, "networks": []any{net("mgmt")}}
+	display, attach := "Kind cluster type", map[string]any{}
+	if subnets {
+		display = "Kind cluster type with subnets"
+		schema = map[string]any{"vpcs": vpcs, "networks": []any{net("mgmt"), net("data")}, "subnets": []any{
+			map[string]any{"id": "mgmt", "network": "mgmt", "cidr": "10.0.200.0/24"},
+			map[string]any{"id": "data", "network": "data", "prefixLength": 26, "addressPool": "/v1/regions/" + region + "/networking/address-pools/" + kindPool},
+		}}
+		attach = map[string]any{"ethernets": map[string]any{"eth0": map[string]any{"connectToNetwork": map[string]any{"name": "mgmt"}}}}
+	}
+	return map[string]any{
+		"id": id, "displayName": display, "networkSchema": schema,
+		"k8s": map[string]any{"k0sNetworkProvider": "calico", "k0sVersion": "v1.36.1+k0s.0",
+			"podCidrs": []string{"10.0.0.0/17"}, "serviceCidrs": []string{"10.96.0.0/12"},
+			"clusterTemplateName": "tmpl-v1", "clusterTemplateVersion": "v1", "services": []any{},
+			"controlPlane": map[string]any{"type": "hcp", "replicas": 3, "bootstrapConfig": map[string]any{}, "opConfig": map[string]any{}},
+			"workers":      map[string]any{"defaults": map[string]any{}}},
+		"nodePools": []any{map[string]any{"id": "worker", "role": "worker", "machineType": kindMachineType, "nodeCountDefault": 2, "networkAttachment": attach}},
+	}
+}
+
+// seed publishes what the check builds from: a machine type, an address
+// pool, a cluster type with three versions and one with subnets.
+func (s *kindStack) seed(context.Context) error {
+	s.o.step("What the check builds from")
+	var err error
+	if s.admin, err = s.adminToken(); err != nil {
+		return err
+	}
+	s.o.good("signed in as %s through the mock identity provider", s.adminEmail)
+	if err = s.where(); err != nil {
+		return err
+	}
+	s.o.good("region %s, project %s", s.region, s.project)
+	base := "/v1/regions/" + s.region
+	if err = s.publish("machine type "+kindMachineType, base+"/infrastructure/machine-types", map[string]any{
+		"name": kindMachineType, "infrastructureProvider": "nico", "selector": map[string]any{},
+		"config": map[string]any{"image": map[string]any{"infrastructureProvider": "nico", "url": "https://example.invalid/image.qcow2",
+			"checksum": strings.Repeat("0", 64)}}}); err != nil {
+		return err
+	}
+	if err = s.publish("address pool "+kindPool, base+"/networking/address-pools", map[string]any{
+		"id": kindPool, "displayName": "Tenant subnets (kind)", "routable": false, "ipVersion": "IPV4",
+		"prefixes": []string{"10.0.128.0/18"}, "minPrefixLength": 20, "maxPrefixLength": 30}); err != nil {
+		return err
+	}
+	if err = s.publish("cluster type "+kindClusterType, base+"/compute/cluster-types", clusterTypeBody(kindClusterType, s.region, false)); err != nil {
+		return err
+	}
+	// A new version carries every field of the one before, so only the
+	// description changes. In mock mode an upgrade between them runs the
+	// API's whole upgrade path but the build.
+	have, err := s.availableVersions(kindClusterType)
+	for tries := 1; err == nil && have < kindVersions; tries++ {
+		if tries > kindVersions {
+			return fail("published versions of %s, but only %d are available", kindClusterType, have)
+		}
+		code, _, cerr := call(s.admin, http.MethodPost, s.gw+base+"/compute/cluster-types/"+kindClusterType+"/versions",
+			map[string]any{"status": "available", "description": fmt.Sprintf("Version %d", have+1)})
+		if cerr != nil || (code != 200 && code != 201) {
+			return fail("publishing a version of %s answered %d, not 201", kindClusterType, code)
+		}
+		have, err = s.availableVersions(kindClusterType)
+	}
+	if err != nil {
+		return err
+	}
+	s.o.good("%s has %d available versions", kindClusterType, have)
+	return s.publish("cluster type "+kindSubnetType, base+"/compute/cluster-types", clusterTypeBody(kindSubnetType, s.region, true))
+}
+
+// where finds the first region the API says holds projects, and the
+// organization's project in it.
+func (s *kindStack) where() error {
+	code, out, err := call(s.admin, http.MethodGet, s.gw+"/v1/regions", nil)
+	var regions struct {
+		Regions []struct {
+			ID            string
+			HostsProjects bool
+		}
+	}
+	if err != nil || code != 200 || json.Unmarshal(out, &regions) != nil {
+		return fail("could not list the stack's regions (HTTP %d)", code)
+	}
+	for _, r := range regions.Regions {
+		if r.HostsProjects {
+			s.region = r.ID
+			break
+		}
+	}
+	if s.region == "" {
+		return errors.New("the stack lists no region that holds projects")
+	}
+	code, out, err = call(s.admin, http.MethodGet, s.gw+"/v1/regions/global/organizations/"+kindOrg+"/projects", nil)
+	var projects struct{ Projects []struct{ ID, Region string } }
+	if err != nil || code != 200 || json.Unmarshal(out, &projects) != nil {
+		return fail("could not list organization %s's projects (HTTP %d)", kindOrg, code)
+	}
+	for _, p := range projects.Projects {
+		if p.Region == s.region {
+			s.project = p.ID
+			break
+		}
+	}
+	if s.project == "" {
+		return fail("organization %s has no project in region %s. Read %s", kindOrg, s.region, filepath.Join(s.logs, "provision.log"))
+	}
+	return nil
+}
+
+// adminToken signs in as the manifest's administrator through the mock
+// identity provider, once a run.
+func (s *kindStack) adminToken() (string, error) {
+	var values any
+	out, err := exec.Command("helm", "--kube-context", s.ctx, "-n", s.srcVar("KIND_NAMESPACE"), "get", "values", s.srcVar("KIND_RELEASE_NAME"), "-a", "-o", "json").Output() //nolint:gosec // the stack's own release
+	if err == nil {
+		err = json.Unmarshal(out, &values)
+	}
+	client := signinClient(values, s.adminKind)
+	if client == "" {
+		return "", fail("could not read the sign-in client for %s users from the installed chart's values (%v). The stack setup needs updating for the API's version", s.adminKind, err)
+	}
+	code, body, err := call("", http.MethodPost, s.auth+"/v1/regions/global/auth/login/initiate",
+		map[string]string{"email": s.adminEmail, "redirectUri": "http://localhost:8083/auth/complete", "clientId": client})
+	switch {
+	case err == nil && code == 200:
+	case code == 429:
+		return "", fail("the sign-in for %s answered 429. Wait a minute, then run this again", s.adminEmail)
+	default:
+		return "", fail("could not start a sign-in for %s at %s (HTTP %d). Read %s: the provisioning seeds the user", s.adminEmail, s.auth, code, filepath.Join(s.logs, "provision.log"))
+	}
+	var initiated struct{ AuthorizationURL string }
+	if json.Unmarshal(body, &initiated) != nil || initiated.AuthorizationURL == "" {
+		return "", errors.New("the sign-in answer carried no authorizationUrl")
+	}
+	// The mock identity provider redirects back with the token in a Location.
+	if tok := tokenFromRedirects(regexp.MustCompile(`^https?://[^/]*`).ReplaceAllLiteralString(initiated.AuthorizationURL, s.mock)); tok != "" {
+		return tok, nil
+	}
+	return "", fail("the mock identity provider gave no token for %s. Check the forward to %s", s.adminEmail, s.mock)
+}
+
+// tokenFromRedirects follows start's redirects, five at most, and returns the
+// access_token the first Location carries in its query or fragment.
+func tokenFromRedirects(start string) string {
+	var token string
+	c := http.Client{Timeout: 20 * time.Second, Transport: ownPool(), CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		for _, part := range []string{req.URL.RawQuery, req.URL.Fragment} {
+			if q, err := url.ParseQuery(part); err == nil && q.Get("access_token") != "" {
+				token = q.Get("access_token")
+				return http.ErrUseLastResponse
+			}
+		}
+		if len(via) >= 5 {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}}
+	resp, err := c.Get(start) //nolint:noctx // one sign-in on the stack
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	return token
+}
+
+// signinClient is the sign-in client the installed chart's values name for a
+// principal type: the first principalAudiences map that has it.
+func signinClient(v any, kind string) string {
+	switch v := v.(type) {
+	case map[string]any:
+		if pa, ok := v["principalAudiences"].(map[string]any); ok {
+			if c, ok := pa[kind].(string); ok && c != "" {
+				return c
+			}
+		}
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			if c := signinClient(v[k], kind); c != "" {
+				return c
+			}
+		}
+	case []any:
+		for _, e := range v {
+			if c := signinClient(e, kind); c != "" {
+				return c
+			}
+		}
+	}
+	return ""
+}
+
+// mint is a token for a service account, or "" when the stack refuses it. A
+// credential gets ten mints a minute, so a 429 is waited out as Retry-After
+// asks, twice at most, rather than taken as a broken credential.
+func (s *kindStack) mint(id, secret string) string {
+	for try := 1; try <= 3; try++ {
+		code, out, err := call("", http.MethodPost, s.gw+"/v1/regions/global/auth/token",
+			map[string]string{"grant_type": "client_credentials", "client_id": id, "client_secret": secret})
+		var minted struct {
+			AccessToken string `json:"access_token"`
+		}
+		if err == nil && code == 200 && json.Unmarshal(out, &minted) == nil {
+			return minted.AccessToken
+		}
+		if code != 429 || try == 3 {
+			s.o.note("the token request to %s answered %d", s.gw, code)
+			return ""
+		}
+		time.Sleep(61 * time.Second)
+	}
+	return ""
+}
+
+// credentialsWork is whether both credentials mint, and the project's can
+// read the project's clusters.
+func (s *kindStack) credentialsWork(c [4]string) bool {
+	if slices.Contains(c[:], "") {
+		return false
+	}
+	tok := s.mint(c[0], c[1])
+	if tok == "" {
+		return false
+	}
+	if code, _, err := call(tok, http.MethodGet, s.gw+"/v1/regions/"+s.region+"/projects/"+s.project+"/compute/clusters", nil); err != nil || code != 200 {
+		return false
+	}
+	return s.mint(c[2], c[3]) != ""
+}
+
+// envFileCredentials are the env file's four credential values, read as
+// data, never run.
+func (s *kindStack) envFileCredentials() [4]string {
+	var c [4]string
+	raw, err := os.ReadFile(s.envFile)
+	if err != nil {
+		return c
+	}
+	names := []string{envVar("CLIENT_ID"), envVar("CLIENT_SECRET"), "REAL_API_ORG_CLIENT_ID", "REAL_API_ORG_CLIENT_SECRET"}
+	for _, l := range strings.Split(string(raw), "\n") {
+		k, v, _ := strings.Cut(strings.TrimPrefix(l, "export "), "=")
+		if i := slices.Index(names, k); i >= 0 {
+			c[i] = strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(v, "'"), "'"), `'"'"'`, "'")
+		}
+	}
+	return c
+}
+
+// serviceAccount creates the service account, or takes the one there, and
+// issues it a credential, which it returns.
+func (s *kindStack) serviceAccount(id, scope, scopeID string, roles []string) (string, string, error) {
+	base := s.gw + "/v1/regions/global/organizations/" + kindOrg + "/iam/service-accounts"
+	code, out, err := call(s.admin, http.MethodPost, base, map[string]any{"id": id, "displayName": id, "scope": scope, "scopeId": scopeID, "roles": roles})
+	if err == nil && code == 409 {
+		if code, out, err = call(s.admin, http.MethodGet, base+"/"+id, nil); err != nil || code != 200 {
+			return "", "", fail("could not read service account %s (HTTP %d)", id, code)
+		}
+	} else if err != nil || (code != 200 && code != 201) {
+		fmt.Fprintln(s.o.err, string(out[:min(len(out), 600)]))
+		return "", "", fail("creating service account %s answered %d", id, code)
+	}
+	var sa struct{ ClientID string }
+	if json.Unmarshal(out, &sa) != nil || sa.ClientID == "" {
+		return "", "", fail("service account %s has no clientId", id)
+	}
+	code, out, err = call(s.admin, http.MethodPost, base+"/"+id+"/credentials", map[string]any{})
+	var cred struct{ ClientSecret string }
+	if err != nil || (code != 200 && code != 201) {
+		return "", "", fail("issuing a credential for %s answered %d. A service account holds five at most; to start clean: REAL_API_FRESH=1 make real-api-stack", id, code)
+	}
+	if json.Unmarshal(out, &cred) != nil || cred.ClientSecret == "" {
+		return "", "", fail("the credential for %s came back with no secret", id)
+	}
+	s.o.good("service account %s, roles %s", id, strings.Join(roles, ", "))
+	return sa.ClientID, cred.ClientSecret, nil
+}
+
+func (s *kindStack) credentials(context.Context) error {
+	s.o.step("Service accounts")
+	c := s.envFileCredentials()
+	if s.credentialsWork(c) {
+		s.o.good("the credentials in %s still work", s.envFile)
+		return s.writeEnvFile(c)
+	}
+	var err error
+	if c[0], c[1], err = s.serviceAccount(kindProjectSA, "project", s.project, []string{"compute-admin", "credentials-admin"}); err != nil {
+		return err
+	}
+	if c[2], c[3], err = s.serviceAccount(kindOrgSA, "organization", kindOrg, []string{"compute-admin", "organizations-admin", "iam-viewer"}); err != nil {
+		return err
+	}
+	if !s.credentialsWork(c) {
+		return errors.New("the new credentials don't work. Run this again; if it fails the same way, start clean: REAL_API_FRESH=1 make real-api-stack")
+	}
+	return s.writeEnvFile(c)
+}
+
+// envLine is an export line that sources back to v whatever it holds: single
+// quotes, each ' in it closed, written as "'" and reopened.
+func envLine(name, v string) string {
+	return "export " + name + "='" + strings.ReplaceAll(v, "'", `'"'"'`) + "'\n"
+}
+
+// writeEnvFile writes the env file whole, every run, so a changed setting
+// never outlives the run that changed it. Only the credentials carry over. A
+// directory it makes is private; one that's already there is left as it is.
+func (s *kindStack) writeEnvFile(c [4]string) error {
+	dir := filepath.Dir(s.envFile)
+	if _, err := os.Stat(dir); err != nil {
+		if err := privateDir(dir); err != nil {
+			return err
+		}
+	}
+	var b strings.Builder
+	b.WriteString("# Written by make real-api-stack for make real-api-check. Holds secrets.\n")
+	for _, kv := range [][2]string{
+		{envVar("ENDPOINT"), s.gw}, {envVar("REGION"), s.region}, {envVar("PROJECT"), s.project},
+		{envVar("CLIENT_ID"), c[0]}, {envVar("CLIENT_SECRET"), c[1]}, {"REAL_API_ORG_CLIENT_ID", c[2]}, {"REAL_API_ORG_CLIENT_SECRET", c[3]},
+		{"REAL_API_CLUSTER_TYPE", kindClusterType}, {"REAL_API_WALKTHROUGH_GAPS", kindGapsNamed}, {"REAL_API_KUBE_CONTEXT", s.ctx},
+	} {
+		b.WriteString(envLine(kv[0], kv[1]))
+	}
+	b.WriteString("unset " + envVar("API_KEY") + "\n")
+	if err := os.WriteFile(s.envFile+".new", []byte(b.String()), 0o600); err != nil {
+		return fail("could not write %s: %v", s.envFile, err)
+	}
+	if err := os.Rename(s.envFile+".new", s.envFile); err != nil {
+		return fail("could not write %s: %v", s.envFile, err)
+	}
+	if err := os.Chmod(s.envFile, 0o600); err != nil {
+		return fail("could not make %s private: %v", s.envFile, err)
+	}
+	s.o.good("wrote %s, mode 600", s.envFile)
+	return nil
+}
+
+// make real-api-stack takes an API source whose HEAD is the tag's commit,
+// whatever other tag is on it, and refuses one past the tag. REAL_API_FRESH=1
+// deletes only a kind cluster the setup made, and the setup refuses a
+// cluster it didn't make that runs no platform API. The source's make stops
+// each run at the first install step, and the other tools are stubs.
+func TestRealAPIStackInputs(t *testing.T) {
+	repo, src := newTree(t), t.TempDir()
+	for name, body := range map[string]string{
+		"Makefile":               "HELM_UMBRELLA = chart\nKIND_VALUES ?= $(HELM_UMBRELLA)/values-kind.yaml\nkind-install:\n\t@true\nhelm-dep-build:\n\t@echo \"the test's source stops here\" >&2; exit 1\n",
+		"chart/Chart.yaml":       "name: chart\n",
+		"chart/values-kind.yaml": "{}\n",
+		"env/manifest.yaml":      "users:\n  - id: usr-kind-admin\n    email: admin@kind.test\n    principalType: operator\npolicies:\n  - role: r\n",
+	} {
+		write(t, filepath.Join(src, name), body)
+	}
+	commit := func(args ...string) {
+		gitIn(t, src, append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)...)
+	}
+	gitIn(t, src, "init", "-q")
+	gitIn(t, src, "add", "-A")
+	commit("commit", "-q", "-m", "tagged")
+	gitIn(t, src, "tag", "v1.3.0-rc.5")
+	// Another tag on the same commit, which git describe prefers.
+	commit("tag", "-a", "-m", "other", "aa-other")
+	bin, deleted := t.TempDir(), filepath.Join(t.TempDir(), "deleted")
+	for _, tool := range []string{"helm", "docker"} {
+		stub(t, bin, tool, `echo "`+tool+` must not run" >&2; exit 1`)
+	}
+	stub(t, bin, "kind", `case "$*" in
+  "get clusters") [ -z "$STUB_CLUSTER" ] || echo "$STUB_CLUSTER" ;;
+  "delete cluster --name "*) echo "$*" >> "`+deleted+`" ;;
+  *) echo "kind $* must not run" >&2; exit 1 ;;
+esac`)
+	stub(t, bin, "kubectl", `case "$*" in
+  *"jsonpath={.data.made-by}") printf '%s' "$STUB_MADE" ;;
+  *"jsonpath={.data.reused}") printf '%s' "$STUB_REUSED" ;;
+  *"get deploy"*) [ -z "$STUB_COMPUTE" ] || echo deployment.apps/compute ;;
+  *) echo "kubectl $* must not run" >&2; exit 1 ;;
+esac`)
+	setup := func(kv ...string) string {
+		t.Helper()
+		clean(t, append([]string{"PATH", bin + ":" + os.Getenv("PATH"), "REAL_API_SOURCE", src, "STUB_CLUSTER", "", "STUB_MADE", "", "STUB_REUSED", "", "STUB_COMPUTE", ""}, kv...)...)
+		_ = os.Remove(deleted)
+		var out bytes.Buffer
+		if err := buildStack(context.Background(), newOutput(&out, &out), repo); err == nil {
+			t.Fatalf("setup %v passed:\n%s", kv, out.String())
+		} else {
+			out.WriteString(err.Error())
+		}
+		return out.String()
+	}
+	reachedInstall := func(what, out string) {
+		t.Helper()
+		if !strings.Contains(out, "API source at v1.3.0-rc.5") || !strings.Contains(out, "helm-deps failed") {
+			t.Errorf("%s: didn't reach the install:\n%s", what, out)
+		}
+	}
+	reachedInstall("a source at the tag, with another tag on its commit", setup())
+	commit("commit", "-q", "--allow-empty", "-m", "later")
+	if out := setup(); !regexp.MustCompile(`is at [0-9a-f]+, not at v1\.3\.0-rc\.5`).MatchString(out) {
+		t.Errorf("a source past the tag: not refused:\n%s", out)
+	}
+	gitIn(t, src, "checkout", "-q", "v1.3.0-rc.5")
+	for _, kv := range [][]string{{"STUB_COMPUTE", "1"}, {"STUB_MADE", "x", "STUB_REUSED", "true"}} {
+		out := setup(append([]string{"STUB_CLUSTER", "k0rdent-rc5", "REAL_API_FRESH", "1"}, kv...)...)
+		if _, err := os.Stat(deleted); err == nil || !strings.Contains(out, "REAL_API_FRESH=1 deletes only a kind cluster make real-api-stack made") {
+			t.Errorf("REAL_API_FRESH=1 with a cluster it didn't make (%v): not refused:\n%s", kv, out)
+		}
+	}
+	for _, kv := range [][]string{{"STUB_MADE", "x"}, {"STUB_MADE", "x", "STUB_REUSED", "false"}} {
+		out := setup(append([]string{"STUB_CLUSTER", "k0rdent-rc5", "REAL_API_FRESH", "1"}, kv...)...)
+		reachedInstall(fmt.Sprintf("REAL_API_FRESH=1 with its own cluster (%v)", kv), out)
+		if b := []byte(readText(deleted)); string(b) != "delete cluster --name k0rdent-rc5\n" {
+			t.Errorf("REAL_API_FRESH=1 with its own cluster (%v): not deleted:\n%s", kv, out)
+		}
+	}
+	if out := setup("STUB_CLUSTER", "k0rdent-rc5"); !strings.Contains(out, "make real-api-stack didn't make it, and it runs no platform API") {
+		t.Errorf("a cluster it didn't make, running no API: not refused:\n%s", out)
+	}
+}
+
+// ownPool is a connection pool for one client, so nothing else in the
+// process can close a connection under a request of the stack setup's.
+func ownPool() *http.Transport { return &http.Transport{Proxy: http.ProxyFromEnvironment} }

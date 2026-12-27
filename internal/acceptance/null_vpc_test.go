@@ -26,17 +26,17 @@ var nullVPCOwners = []nullVPCOwner{
 	{
 		name:      "acc-nullvpc-cluster-retry",
 		ownerType: clusterType,
-		ownerPath: "/v1/regions/us-texas-1/projects/demo/compute/clusters/acc-nullvpc-cluster-retry",
+		ownerPath: "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters/acc-nullvpc-cluster-retry",
 	},
 	{
 		name:      "acc-nullvpc-group-retry",
 		ownerType: instanceGroupType,
-		ownerPath: "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/acc-nullvpc-group-retry",
+		ownerPath: "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups/acc-nullvpc-group-retry",
 	},
 }
 
 func nullVPCDestroyConfig(ownerType, name string) string {
-	const remote = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+	var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 	return slowObject(ownerType, name, deletesSlowly, `delete = "2m"`) + fmt.Sprintf(`
 data %q "owned" {
   id = %s.test.vpc
@@ -127,7 +127,7 @@ func goneVPCWarnings(t *testing.T, c *cliRun) map[string]int {
 func dropFakeVPC(t *testing.T, name string) {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodPost, endpoint+
-		"/_harness/regions/us-texas-1/projects/demo/vpcs/vpc-"+name+"/drop", nil)
+		"/_harness/regions/"+accRegion+"/projects/"+accProject+"/vpcs/vpc-"+name+"/drop", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func dropFakeVPC(t *testing.T, name string) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("dropping the VPC answered %d", resp.StatusCode)
 	}
-	vpcPath := vpcAPIPath("demo", "vpc-"+name)
+	vpcPath := vpcAPIPath(accProject, "vpc-"+name)
 	if status, _, err := readFakeStore(vpcPath); err != nil || status != http.StatusNotFound {
 		t.Fatalf("the VPC still resolves after the drop: %d %v", status, err)
 	}
@@ -150,13 +150,14 @@ func dropFakeVPC(t *testing.T, name string) {
 // removed its VPC. A plain retry must still evaluate the configuration's data
 // source and peerings, finish the owner's delete, and leave nothing.
 func TestAccADestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
+	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
 	for _, tc := range nullVPCOwners {
 		t.Run(tc.ownerType, func(t *testing.T) {
 			name, ownerPath := tc.name, tc.ownerPath
-			vpcPath := vpcAPIPath("demo", "vpc-"+name)
+			vpcPath := vpcAPIPath(accProject, "vpc-"+name)
 			liveVPC := liveVPCOwner(t, name+"-live")
 			config := nullVPCDestroyConfig(tc.ownerType, name) + nullVPCWrites(tc.ownerType, name, liveVPC)
 			c := newCLIRun(t)
@@ -224,7 +225,7 @@ func TestAccADestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralle
 
 			dropFakeVPC(t, name)
 
-			gone := fmt.Sprintf(`VPC %q in project "demo" of region "us-texas-1" is gone because its `+
+			gone := fmt.Sprintf(`VPC %q in project "`+accProject+`" of region "`+accRegion+`" is gone because its `+
 				"owner's teardown started. Applying this plan will fail for this resource if the VPC is still gone "+
 				"when the apply runs. Run `terraform destroy` to finish the teardown.", "vpc-"+name)
 			planned, ok := c.run("plan")
@@ -249,7 +250,7 @@ func TestAccADestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralle
 
 			peerings := &requestCounter{method: http.MethodPost, path: vpcPath + "/peerings"}
 			peerings.start(t)()
-			toward := &requestCounter{method: http.MethodPost, path: vpcAPIPath("demo", liveVPC) + "/peerings"}
+			toward := &requestCounter{method: http.MethodPost, path: vpcAPIPath(accProject, liveVPC) + "/peerings"}
 			toward.start(t)()
 			binding := &requestCounter{method: http.MethodPost, path: vpcPath}
 			binding.start(t)()
@@ -257,7 +258,7 @@ func TestAccADestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralle
 			if ok {
 				t.Fatalf("a plain apply on the gone VPC passed:\n%s", applied)
 			}
-			advice := fmt.Sprintf(`VPC %q doesn't exist in project "demo" of region "us-texas-1". If its `+
+			advice := fmt.Sprintf(`VPC %q doesn't exist in project "`+accProject+`" of region "`+accRegion+`". If its `+
 				"owner's teardown started, run `terraform destroy` to finish it. "+
 				"Otherwise check the VPC id in", "vpc-"+name)
 			mustSay(t, "the plain apply", applied,
@@ -284,7 +285,7 @@ func TestAccADestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralle
 			for _, path := range []string{
 				vpcPath + "/peerings/" + name + "-first",
 				vpcPath + "/peerings/" + name + "-second",
-				vpcAPIPath("demo", liveVPC) + "/peerings/" + name + "-toward",
+				vpcAPIPath(accProject, liveVPC) + "/peerings/" + name + "-toward",
 			} {
 				if status, _, err := readFakeStore(path); err != nil || status != http.StatusNotFound {
 					t.Errorf("the failed apply left %s: %d %v", path, status, err)
@@ -384,9 +385,9 @@ func assertHeldVPCPlan(t *testing.T, c *cliRun, owner nullVPCOwner, planError st
 	}
 	want := map[string]string{
 		"id":              string(mustJSON(t, "vpc-"+owner.name)),
-		"region":          `"us-texas-1"`,
-		"project":         `"demo"`,
-		"self_link":       string(mustJSON(t, vpcAPIPath("demo", "vpc-"+owner.name))),
+		"region":          `"` + accRegion + `"`,
+		"project":         `"` + accProject + `"`,
+		"self_link":       string(mustJSON(t, vpcAPIPath(accProject, "vpc-"+owner.name))),
 		"security_groups": "[]",
 		"display_name":    "null",
 		"backend":         "null",
@@ -447,6 +448,7 @@ output "default_ingress" {
 // The documented reads of a held VPC must also finish a destroy. Each case
 // applies the owner and documented read together before the interrupt.
 func TestAccADestroyRetryAfterTheOwnedVPCIsGoneDocumentedReads(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
+	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
@@ -537,6 +539,7 @@ resource %q "b" {
 // A literal VPC id can be read before or after its owner during a destroy
 // retry. The direct error and the owner-first held read must both name recovery.
 func TestAccADestroyRetryAfterLiteralVPCReadNamesRecovery(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
+	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
@@ -627,6 +630,7 @@ resource %q "shared" {
 // A failed first teardown releases the same networking values as a delete in
 // flight and finishes.
 func TestAccAFailedDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
+	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	t.Parallel()
 	for _, tc := range nullVPCOwners {
 		t.Run(tc.ownerType, func(t *testing.T) {
@@ -687,7 +691,7 @@ func TestAccAFailedDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
 // empty result on an ordinary plan.
 func TestAccAMissingVPCStillFailsAPlan(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf(`data %q "missing" {
@@ -745,6 +749,7 @@ func interruptOwnerDestroy(t *testing.T, c *cliRun, ownerPath string) {
 // The full walkthrough's destroy retry exercises its default-group lookup,
 // preconditions and outputs, not a reduced copy of their expressions.
 func TestAccAWalkthroughFullDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
+	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
@@ -763,9 +768,9 @@ func TestAccAWalkthroughFullDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
 	writeFile(t, keyPath, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICalTR9icsm8WarWXVQxwy8TRDjP7bQ/eoJdFARMvUlQ walkthrough\n")
 	writeFile(t, filepath.Join(c.dir, "terraform.tfvars"), fmt.Sprintf(`
 prefix              = %q
-region              = "us-texas-1"
-project             = "demo"
-cluster_type        = "gpu-training"
+region              = "`+accRegion+`"
+project             = "`+accProject+`"
+cluster_type        = "`+accClusterType+`"
 ssh_public_key_file = %q
 allowed_cidrs       = ["203.0.113.0/24", "198.51.100.0/25"]
 webhook_url         = "https://hooks.example.com/k0rdent"
@@ -902,6 +907,7 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 // This is a regression test for destroy without refresh, not proof of the
 // owner-side hold. It also covers state from before the hold, with vpc null.
 func TestAccADestroyReleasedVPCWithoutRefresh(t *testing.T) { //nolint:paralleltest // this drives and interrupts the CLI
+	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	for i, owner := range nullVPCOwners {
 		t.Run(owner.ownerType, func(t *testing.T) {
 			owner.name = strings.Replace(owner.name, "-retry", "-no-refresh", 1)

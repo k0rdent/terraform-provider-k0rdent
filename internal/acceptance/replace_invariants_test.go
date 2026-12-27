@@ -288,6 +288,7 @@ func planRow(config, address, what string, want []string, refusal *regexp.Regexp
 var noRefusal *regexp.Regexp
 
 func TestReplacementsFollowTheDocumentedRules(t *testing.T) {
+	fakeOnly(t, "it turns a webhook subscription off through the fake's harness")
 	t.Parallel()
 	for _, k := range invKinds() {
 		t.Run(k.typ, func(t *testing.T) {
@@ -336,7 +337,7 @@ func TestReplacementsFollowTheDocumentedRules(t *testing.T) {
 					if k.ownProject {
 						steps = stepsInProject(ownProject(t, name+"-project"), steps)
 					}
-					resource.Test(t, resource.TestCase{
+					accTest(t, resource.TestCase{
 						ProtoV6ProviderFactories: protoV6,
 						CheckDestroy:             checkGoneAt(k.pathOf(name)),
 						Steps:                    steps,
@@ -496,8 +497,9 @@ func (n notReplaced) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest
 // to read want.
 func clusterOutside(t *testing.T, name, display, want string) {
 	t.Helper()
-	if err := postFake("/v1/regions/us-texas-1/projects/demo/compute/clusters", fmt.Sprintf(
-		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"gpu-workers","nodeCount":2}]}`,
+	skipOnFakeMarker(t, "the cluster it makes out of band", display)
+	if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters", fmt.Sprintf(
+		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"`+accWorkerPool+`","nodeCount":2}]}`,
 		name, clusterTypeV2, display)); err != nil {
 		t.Fatal(err)
 	}

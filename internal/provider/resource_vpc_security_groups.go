@@ -867,12 +867,6 @@ func (l *bindingLedger) wrote(target clusterTarget, vpc string, groups []string,
 	l.byVPC[bindingKey(target, vpc)] = bindingWrite{groups: append([]string{}, groups...), token: token}
 }
 
-func (l *bindingLedger) lookup(target clusterTarget, vpc string) []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.byVPC[bindingKey(target, vpc)].groups
-}
-
 // newerThan is what another instance wrote to the VPC in this run, or nil
 // when nothing was written or the last write was own's, the token of the
 // instance asking. An empty own matches nothing, so a state from before

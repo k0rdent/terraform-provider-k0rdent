@@ -341,12 +341,12 @@ func (d *clusterDataSource) Read(ctx context.Context, req datasource.ReadRequest
 	}
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
-	resp.Diagnostics.Append(data.fill(ctx, *got.JSON200)...)
+	resp.Diagnostics.Append(data.fill(*got.JSON200)...)
 	data.K8sVersion = d.meta.boundKubernetesVersion(ctx, target.region, data.ClusterType.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func (data *clusterDataSourceModel) fill(ctx context.Context, c k0rdent.Cluster) diag.Diagnostics {
+func (data *clusterDataSourceModel) fill(c k0rdent.Cluster) diag.Diagnostics {
 	var diags diag.Diagnostics
 	data.UID = uidValue(c.Uid)
 	data.ClusterType = stringOrNull(c.ClusterType)

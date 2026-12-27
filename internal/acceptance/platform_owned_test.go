@@ -22,6 +22,7 @@ import (
 //     `terraform destroy -refresh=false` removes it from state with no write
 //  5. `terraform apply -replace` fails the plan, and state keeps the object
 func TestAccAPlatformOwnedObject(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -67,15 +68,15 @@ egress {
 		// name is a block to add.
 		edits []edit
 	}{
-		{"network", "acc-owned-obj-net", networkType, "vpc-acc-owned-obj-net-net", "networks/", "us-texas-1/demo/",
+		{"network", "acc-owned-obj-net", networkType, "vpc-acc-owned-obj-net-net", "networks/", accRegion + "/" + accProject + "/",
 			map[string]string{"display_name": `"cluster network"`, "evpn": `{ service_type = "l2vpn", vlan_id = "4002" }`},
 			"", `timeouts { update = "5m" }`, attrs},
 		// Its first apply after the import records `allocate_gateway`.
 		{"subnet", "acc-owned-obj-sub", subnetType, "vpc-acc-owned-obj-sub-net-sub",
-			"networks/vpc-acc-owned-obj-sub-net/subnets/", "us-texas-1/demo/vpc-acc-owned-obj-sub-net/",
+			"networks/vpc-acc-owned-obj-sub-net/subnets/", accRegion + "/" + accProject + "/vpc-acc-owned-obj-sub-net/",
 			map[string]string{"display_name": `"cluster subnet"`, "network": `"vpc-acc-owned-obj-sub-net"`,
 				"address_pool": `"pool-routable"`, "prefix_length": "24"}, "", "", nil},
-		{"security group", "acc-owned-obj-sg", securityGroupType, "", "security-groups/", "us-texas-1/demo/",
+		{"security group", "acc-owned-obj-sg", securityGroupType, "", "security-groups/", accRegion + "/" + accProject + "/",
 			map[string]string{"display_name": `"Default (vpc-acc-owned-obj-sg)"`}, sgRules, `timeouts { update = "5m" }`,
 			append(attrs, edit{"ingress", rule("ingress")}, edit{"egress", rule("egress")})},
 	} {
@@ -93,7 +94,7 @@ egress {
 				held["description"] = fmt.Sprintf("%q", storedDescription(t, id))
 			}
 			held["id"] = fmt.Sprintf("%q", id)
-			path := "/v1/regions/us-texas-1/projects/demo/networking/" + tc.under + id
+			path := "/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/" + tc.under + id
 			config := func(e edit, extra string) string {
 				set, blocks := maps.Clone(held), tc.blocks
 				if strings.HasPrefix(e.value, e.name) {
@@ -216,7 +217,7 @@ func defaultGroupID(t *testing.T, cluster string) string {
 	var v struct {
 		SecurityGroups []string `json:"securityGroups"`
 	}
-	readStored(t, "/v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-"+cluster, &v)
+	readStored(t, "/v1/regions/"+accRegion+"/projects/"+accProject+"/networking/vpcs/vpc-"+cluster, &v)
 	if len(v.SecurityGroups) != 1 {
 		t.Fatalf("the VPC has groups %v, want one", v.SecurityGroups)
 	}
@@ -229,7 +230,7 @@ func storedDescription(t *testing.T, id string) string {
 	var g struct {
 		Description string `json:"description"`
 	}
-	readStored(t, "/v1/regions/us-texas-1/projects/demo/networking/security-groups/"+id, &g)
+	readStored(t, "/v1/regions/"+accRegion+"/projects/"+accProject+"/networking/security-groups/"+id, &g)
 	return g.Description
 }
 
@@ -256,7 +257,7 @@ resource %q "adopted" {
 }
 `, networkType, id))
 	refusal := []string{fmt.Sprintf("Error: The network %q is owned by the platform", id),
-		"terraform import <address> us-texas-1/demo/" + id}
+		"terraform import <address> " + accRegion + "/" + accProject + "/" + id}
 	out, code := c.runCode("plan")
 	if code != 1 {
 		t.Errorf("the plan exited %d, want 1:\n%s", code, out)

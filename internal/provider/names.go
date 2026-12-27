@@ -3,10 +3,6 @@ package provider
 
 import "strings"
 
-// Provider naming lives here. Every resource type, data source type,
-// environment variable, binary and user agent derives from this constant.
-// `make name-audit` makes the unavoidable non-Go references enumerable.
-
 const (
 	// ProviderTypeName is the name Terraform users write in a
 	// `required_providers` block and the prefix on every resource and data

@@ -550,7 +550,7 @@ func (r *clusterResource) planAdoptOnly(ctx context.Context, req resource.Modify
 	if found != nil {
 		r.checkAdoptCreatePlan(ctx, *found, resp.Plan, &resp.Diagnostics)
 	}
-	planAdoptedCluster(ctx, req, resp)
+	planAdoptedCluster(req, resp)
 	return true
 }
 
@@ -1243,8 +1243,47 @@ func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0r
 	noteSent(ctx, "scale request")
 	if err := r.waitForCluster(ctx, h, "the cluster to finish scaling", h.reader("scale poll")); err != nil {
 		addClusterWaitError(&diags, "The cluster did not settle after scaling", changeKeepsRunning, err)
+		return diags
+	}
+	execution := ""
+	if scaled.JSON200 != nil {
+		execution = snapshotOfCluster(*scaled.JSON200).execution
+	}
+	if a := h.get(ctx); a.accepted() && a.cluster != nil {
+		addScaleCancelledError(&diags, execution, body, *a.cluster)
 	}
 	return diags
+}
+
+// addScaleCancelledError reports a scale that settled `active` because it was
+// cancelled. API v1.3.1 settles a scale stopped before it changed the cluster
+// `active`, with its old counts and its operation reading `cancelled`, so the
+// wait ends as if it had landed. Only someone else's cancel does that: the
+// provider never cancels a scale it waits for. Without this, the read-back's
+// old counts reach state against the plan's new ones, which Terraform reports
+// as a provider bug. The error leaves state at what the platform has, as any
+// failed change does.
+func addScaleCancelledError(diags *diag.Diagnostics, execution string, body k0rdent.ClusterScaleRequest, after k0rdent.Cluster) {
+	now := snapshotOfCluster(after)
+	if now.status != k0rdent.OperationStatusCancelled || (execution != "" && now.execution != execution) {
+		return
+	}
+	counts := map[string]int{}
+	for _, pool := range after.NodePools {
+		counts[pool.Id] = pool.NodeCount
+	}
+	var pools []string
+	for _, want := range body.NodePools {
+		pools = append(pools, fmt.Sprintf("%d node(s) in `%s`, not %d", counts[want.Id], want.Id, want.NodeCount))
+	}
+	// Local: the provider's reading of the operation it waited for.
+	diags.AddError("The scale was cancelled",
+		redactDiagnosticText(fmt.Sprintf("The platform stopped the scale (`%s`) before it changed the cluster: its "+
+			"operation reads `cancelled`, and cluster `%s` is `%s` and still has %s. Someone else cancelled it, "+
+			"with the `%s` action, the console or the API, since the provider never cancels a scale it waits "+
+			"for. Nothing else was undone. State keeps the counts the cluster has. The next plan asks for the "+
+			"scale again, and applying it scales the cluster.", now.execution, after.Id, now.state,
+			strings.Join(pools, ", "), ResourceName(clusterCancelOperationActionSuffix))))
 }
 
 func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

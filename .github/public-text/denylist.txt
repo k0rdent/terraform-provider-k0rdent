@@ -1,8 +1,8 @@
-# Text that doesn't belong in this public repository. scripts/check-public-text.sh
+# Text that doesn't belong in this public repository. internal/tools/publictext
 # reads it. One rule per line: NAME:FLAGS:REGEX
 #   NAME   the rule's id in the report
 #   FLAGS  "i" for case-insensitive, "-" for case-sensitive
-#   REGEX  a Python regular expression, matched against each line
+#   REGEX  a Go regular expression (RE2), matched against each line
 # An exception goes in allowlist.txt, never here. Lines starting with # are comments.
 # Names this file shouldn't spell out, such as people, deals, hosts and
 # private repositories, are in hashed.txt instead.

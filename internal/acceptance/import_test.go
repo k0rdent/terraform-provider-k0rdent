@@ -211,7 +211,7 @@ func (c importCase) run(t *testing.T) {
 	if c.project != "" {
 		steps = stepsInProject(ownProject(t, c.project), steps)
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             c.checkDestroy,
 		Steps:                    steps,
@@ -220,7 +220,7 @@ func (c importCase) run(t *testing.T) {
 
 // scoped is the identity of a resource addressed by region, project and id.
 func scoped(id string) map[string]string {
-	return map[string]string{"region": "us-texas-1", "project": "demo", "id": id}
+	return map[string]string{"region": accRegion, "project": accProject, "id": id}
 }
 
 // importCases is every managed resource's import case, keyed by type name.
@@ -244,7 +244,7 @@ resource %q "test" {
   display_name = "acceptance"
   node_pool = {
     "control-plane" = { node_count = 1 }
-    "gpu-workers"   = { node_count = 2 }
+    "`+accWorkerPool+`"   = { node_count = 2 }
   }
   ssh_access = [%s
   ]
@@ -252,7 +252,7 @@ resource %q "test" {
 }
 `, clusterType, name, clusterTypeRef, sshZoeWO+sshAdamWO, sshKeysWO),
 				resourceType: clusterType,
-				importID:     "us-texas-1/demo/" + name,
+				importID:     accRegion + "/" + accProject + "/" + name,
 				identity:     scoped(name),
 				checkDestroy: checkGone(clusterType, clusterPath),
 			}
@@ -272,7 +272,7 @@ resource %q "test" {
   display_name = "acceptance"
   node_pool = {
     "control-plane" = { size = 1 }
-    "gpu-workers"   = { size = 1 }
+    "`+accWorkerPool+`"   = { size = 1 }
   }
   ssh_access = [%s
   ]
@@ -280,7 +280,7 @@ resource %q "test" {
 }
 `, instanceGroupType, name, clusterTypeRef, sshZoeWO+sshAdamWO, sshKeysWO),
 				resourceType: instanceGroupType,
-				importID:     "us-texas-1/demo/" + name,
+				importID:     accRegion + "/" + accProject + "/" + name,
 				identity:     scoped(name),
 				checkDestroy: checkGone(instanceGroupType, instanceGroupPath),
 			}
@@ -293,7 +293,7 @@ resource %q "test" {
 				config: strings.Replace(evpnConfig(name, "acceptance"),
 					`vlan_id      = "auto"`, `vlan_id      = "4001"`, 1),
 				resourceType: networkType,
-				importID:     "us-texas-1/demo/" + name,
+				importID:     accRegion + "/" + accProject + "/" + name,
 				identity:     scoped(name),
 				checkDestroy: checkGone(networkType, networkPath),
 			}
@@ -305,7 +305,7 @@ resource %q "test" {
 			return importCase{
 				config:       subnetConfig(network, name),
 				resourceType: subnetType,
-				importID:     "us-texas-1/demo/" + network + "/" + name,
+				importID:     accRegion + "/" + accProject + "/" + network + "/" + name,
 				identity:     identity,
 				checkDestroy: resource.ComposeAggregateTestCheckFunc(
 					checkGone(subnetType, subnetPath),
@@ -318,20 +318,20 @@ resource %q "test" {
 			return importCase{
 				config:       securityGroupConfig(name, true),
 				resourceType: securityGroupType,
-				importID:     "us-texas-1/demo/" + name,
+				importID:     accRegion + "/" + accProject + "/" + name,
 				identity:     scoped(name),
 				checkDestroy: checkGone(securityGroupType, securityGroupPath),
 			}
 		},
 		peeringType: func() importCase {
 			const cluster, name = "acc-import-peer-owner", "to-inference"
-			const remote = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+			var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 			identity := scoped(name)
 			identity["vpc"] = "vpc-" + cluster
 			return importCase{
 				config:       peeringConfig(cluster, name, remote),
 				resourceType: peeringType,
-				importID:     "us-texas-1/demo/vpc-" + cluster + "/" + name,
+				importID:     accRegion + "/" + accProject + "/vpc-" + cluster + "/" + name,
 				identity:     identity,
 				checkDestroy: resource.ComposeAggregateTestCheckFunc(
 					checkGone(peeringType, peeringPath),
@@ -345,8 +345,8 @@ resource %q "test" {
 				project:      project,
 				config:       vpcBindingConfig(cluster, group, true),
 				resourceType: vpcBindingType,
-				importID:     "us-texas-1/" + project + "/vpc-" + cluster,
-				identity:     map[string]string{"region": "us-texas-1", "project": project, "vpc": "vpc-" + cluster},
+				importID:     accRegion + "/" + project + "/vpc-" + cluster,
+				identity:     map[string]string{"region": accRegion, "project": project, "vpc": "vpc-" + cluster},
 				verifyBy:     "vpc",
 				checkDestroy: checkGone(clusterType, clusterPath),
 			}
@@ -356,7 +356,7 @@ resource %q "test" {
 			return importCase{
 				config:       fileStoreConfig(name, "acceptance", 1024, oneConsumer),
 				resourceType: fileStoreType,
-				importID:     "us-texas-1/demo/" + name,
+				importID:     accRegion + "/" + accProject + "/" + name,
 				identity:     scoped(name),
 				verifyIgnore: []string{"timeouts"},
 				checkDestroy: checkGone(fileStoreType, fileStorePath),
@@ -420,23 +420,24 @@ func TestAccImport(t *testing.T) {
 // declared shape: an update, never a replacement, and once applied, nothing
 // left to plan.
 func TestAccImportClusterSparsePools(t *testing.T) {
+	fakeOnly(t, "it needs a cluster type with a pool beside the worker pool, as the fake's has")
 	t.Parallel()
 	const name = "acc-import-sparse"
 	config := clusterConfig(name, 2)
 	seed := strings.Replace(config, `"test"`, `"seed"`, 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
 			{Config: seed},
 			{
-				Config: adopt(config, clusterType, "us-texas-1/demo/"+name),
+				Config: adopt(config, clusterType, accRegion+"/"+accProject+"/"+name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(clusterAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(clusterAddr, "node_pool.%", "1"),
-					resource.TestCheckResourceAttr(clusterAddr, "node_pool.gpu-workers.node_count", "2"),
+					resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".node_count", "2"),
 					// The pool the configuration left out is still there.
 					resource.TestCheckResourceAttr(clusterAddr, "node_count", "3"),
 				),
@@ -455,19 +456,19 @@ func TestAccImportInstanceGroupSparsePools(t *testing.T) {
 	const name = "acc-import-sparse-hosts"
 	config := instanceGroupConfig(name, 2)
 	seed := strings.Replace(config, `"test"`, `"seed"`, 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{
 			{Config: seed},
 			{
-				Config: adopt(config, instanceGroupType, "us-texas-1/demo/"+name),
+				Config: adopt(config, instanceGroupType, accRegion+"/"+accProject+"/"+name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(instanceGroupAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.%", "1"),
-					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.gpu-workers.size", "2"),
+					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "2"),
 				),
 			},
 			{Config: config, PlanOnly: true},
@@ -488,12 +489,12 @@ resource %q "test" {
   cluster_type = %q
   node_pool = {
     "control-plane" = { node_count = 1 }
-    "gpu-workers"   = { node_count = 2 }
+    "`+accWorkerPool+`"   = { node_count = 2 }
   }
 }
 `, clusterType, name, clusterTypeRef+"/versions/22222222-2222-2222-2222-222222222222"),
 		resourceType: clusterType,
-		importID:     "us-texas-1/demo/" + name,
+		importID:     accRegion + "/" + accProject + "/" + name,
 		identity:     scoped(name),
 		checkDestroy: checkGone(clusterType, clusterPath),
 	}.run(t)
@@ -555,7 +556,7 @@ resource %q "LABEL" {
   cluster_type = %q
   node_pool = {
     "control-plane" = { node_count = 1 }
-    "gpu-workers"   = { node_count = 2 }
+    "`+accWorkerPool+`"   = { node_count = 2 }
   }
 }
 `, clusterType, clusterTypeRef)
@@ -580,7 +581,7 @@ import {
 	// fake directly, leaving the harness nothing to read.
 	gone := func(*terraform.State) error {
 		for _, id := range []string{"acc-import-each-a", "acc-import-each-b"} {
-			path := clusterPath(map[string]string{"region": "us-texas-1", "project": "demo", "id": id})
+			path := clusterPath(map[string]string{"region": accRegion, "project": accProject, "id": id})
 			status, _, err := readFake(path)
 			if err != nil {
 				return err
@@ -591,7 +592,7 @@ import {
 		}
 		return nil
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{Config: seed},
@@ -625,7 +626,7 @@ resource %q "test" {
   cluster_type = %q
   node_pool = {
     "control-plane" = { node_count = 1 }
-    "gpu-workers"   = { node_count = 2 }
+    "`+accWorkerPool+`"   = { node_count = 2 }
   }
 }
 `, clusterType, pinned),
@@ -635,7 +636,7 @@ resource %q "test" {
   cluster_type = %q
   node_pool = {
     "control-plane" = { size = 1 }
-    "gpu-workers"   = { size = 1 }
+    "`+accWorkerPool+`"   = { size = 1 }
   }
 }
 `, instanceGroupType, pinned),
@@ -651,13 +652,13 @@ resource %q "test" {
 				id += "-hosts"
 			}
 			seed := strings.Replace(config, `"test"`, `"seed"`, 1)
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				CheckDestroy:             checkGone(typ, paths[typ]),
 				Steps: []resource.TestStep{
 					{Config: seed},
 					{
-						Config:           adopt(config, typ, "us-texas-1/demo/"+id),
+						Config:           adopt(config, typ, accRegion+"/"+accProject+"/"+id),
 						ConfigPlanChecks: updates(addr, expectOnly(addr, "cluster_type")),
 						Check:            resource.TestCheckResourceAttr(addr, "cluster_type", pinned),
 					},
@@ -678,8 +679,8 @@ func TestAccImportABindingAtItsDefault(t *testing.T) {
 		project:      project,
 		config:       vpcBindingConfig(cluster, group, false),
 		resourceType: vpcBindingType,
-		importID:     "us-texas-1/" + project + "/vpc-" + cluster,
-		identity:     map[string]string{"region": "us-texas-1", "project": project, "vpc": "vpc-" + cluster},
+		importID:     accRegion + "/" + project + "/vpc-" + cluster,
+		identity:     map[string]string{"region": accRegion, "project": project, "vpc": "vpc-" + cluster},
 		verifyBy:     "vpc",
 		checkDestroy: checkGone(clusterType, clusterPath),
 	}.run(t)

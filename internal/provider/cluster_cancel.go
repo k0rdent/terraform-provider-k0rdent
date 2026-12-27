@@ -26,7 +26,8 @@ var (
 		"cancel it on a failed wait. The next plan reads where it got to. `terraform destroy` cancels " +
 		"it and removes the cluster, unless `on_destroy_busy` is `wait`, when it waits for the change " +
 		"to finish first. The `" + ResourceName(clusterCancelOperationActionSuffix) +
-		"` action cancels it and keeps the cluster, which the platform then settles `failed`."
+		"` action cancels it and keeps the cluster, which the platform then settles `failed`, or, from API " +
+		"v1.3.1, `active` with its old node counts after a scale it stopped before it changed the cluster."
 )
 
 // A wait that stopped on `failed` isn't on a running change, so the plan's

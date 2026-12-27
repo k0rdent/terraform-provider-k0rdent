@@ -190,7 +190,7 @@ func TestAccAPlanAfterAnImportStepFollowsNoImport(t *testing.T) {
 	const id = "acc-matrix-import-step"
 	file := filepath.Join(t.TempDir(), "record.jsonl")
 	config := projectConfig(id, "Import step", "the matrix recorder's import step")
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
 			provider.ProviderTypeName: recording(file, providerserver.NewProtocol6WithError(provider.New("acc")())),
 		},

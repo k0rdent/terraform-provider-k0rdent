@@ -40,7 +40,7 @@ func TestAccEphemeralKubeconfigInTheSameRun(t *testing.T) {
 resource %q "eph" {
   id           = "acc-eph"
   cluster_type = %q
-  node_pool = { "gpu-workers" = { node_count = 1 } }
+  node_pool = { "`+accWorkerPool+`" = { node_count = 1 } }
 }
 
 ephemeral %q "eph" {
@@ -68,7 +68,7 @@ ephemeral %q "eph" {
 }
 `, clusterType, clusterTypeRef, kubeconfigType, clusterType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{{
@@ -92,7 +92,7 @@ func TestAccKubeconfigMetadataForANewCluster(t *testing.T) {
 resource %q "meta" {
   id           = "acc-eph-meta"
   cluster_type = %q
-  node_pool = { "gpu-workers" = { node_count = 1 } }
+  node_pool = { "`+accWorkerPool+`" = { node_count = 1 } }
 }
 
 data %q "meta" {
@@ -100,7 +100,7 @@ data %q "meta" {
 }
 `, clusterType, clusterTypeRef, kubeconfigType, clusterType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{{
@@ -125,7 +125,7 @@ ephemeral %q "missing" {
 }
 `, kubeconfigType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config:      cfg,
@@ -145,7 +145,7 @@ resource %q "unissued" {
   id           = "acc-eph-unissued"
   cluster_type = %q
   display_name = "fake-kubeconfig-fails"
-  node_pool = { "gpu-workers" = { node_count = 1 } }
+  node_pool = { "`+accWorkerPool+`" = { node_count = 1 } }
 }
 
 ephemeral %q "unissued" {
@@ -157,7 +157,7 @@ ephemeral %q "unissued" {
 }
 `, clusterType, clusterTypeRef, kubeconfigType, clusterType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{{
@@ -180,7 +180,7 @@ func TestAccEphemeralKubeconfigDependsOnDoesNotDeferTheOpen(t *testing.T) {
 resource %q "deps" {
   id           = "acc-eph-deps"
   cluster_type = %q
-  node_pool = { "gpu-workers" = { node_count = 1 } }
+  node_pool = { "`+accWorkerPool+`" = { node_count = 1 } }
 }
 
 ephemeral %q "deps" {
@@ -189,7 +189,7 @@ ephemeral %q "deps" {
 }
 `, clusterType, clusterTypeRef, kubeconfigType, clusterType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{{

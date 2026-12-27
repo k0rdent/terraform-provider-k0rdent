@@ -630,7 +630,7 @@ func (r *securityGroupResource) read(ctx context.Context, target clusterTarget, 
 	if got == nil {
 		return securityGroupModel{}, false, diags
 	}
-	out, d := securityGroupStateFrom(ctx, *got, prior, r.meta.defaultTags())
+	out, d := securityGroupStateFrom(*got, prior, r.meta.defaultTags())
 	diags.Append(d...)
 	out.uid = uidOf(got.Uid)
 	return out, true, diags
@@ -720,7 +720,7 @@ func ruleRequest(rule ruleModel) k0rdent.SecurityGroupRule {
 	}
 }
 
-func securityGroupStateFrom(ctx context.Context, g k0rdent.SecurityGroup, prior securityGroupModel, defaults defaultTags) (securityGroupModel, diag.Diagnostics) {
+func securityGroupStateFrom(g k0rdent.SecurityGroup, prior securityGroupModel, defaults defaultTags) (securityGroupModel, diag.Diagnostics) {
 	tags, diags := tagAnswerOfRequired(g.Tags).forResource(prior.Tags)
 	md := prior.metadata().read(metadataAnswer{DisplayName: g.DisplayName, Description: g.Description, Tags: tags, Defaults: defaults})
 

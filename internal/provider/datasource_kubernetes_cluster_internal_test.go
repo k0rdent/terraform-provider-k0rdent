@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 
@@ -22,7 +21,7 @@ func decodeInto[T any](t *testing.T, body string) T {
 func filledCluster(t *testing.T, body string) clusterDataSourceModel {
 	t.Helper()
 	var data clusterDataSourceModel
-	if diags := data.fill(context.Background(), decodeInto[k0rdent.Cluster](t, body)); diags.HasError() {
+	if diags := data.fill(decodeInto[k0rdent.Cluster](t, body)); diags.HasError() {
 		t.Fatal(diags)
 	}
 	return data

@@ -7,17 +7,13 @@
 package acceptance
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -28,6 +24,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/apiaudit"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/fakeserver"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
@@ -45,6 +42,15 @@ var fakeOwnerToken string
 // project `demo` alone, for a test that has to show what such a credential
 // can read. See useProjectCredential.
 var fakeProjectCredential struct{ clientID, clientSecret string }
+
+// realEnv is the provider's settings as the run found them, before the
+// fake's replaced them, for the upgrade test against an endpoint that already
+// exists.
+var (
+	realEnvNames = []string{provider.EnvVar("ENDPOINT"), provider.EnvVar("CLIENT_ID"), provider.EnvVar("CLIENT_SECRET"),
+		provider.EnvVar("REGION"), provider.EnvVar("PROJECT"), provider.EnvVar("POLL_INTERVAL")}
+	realEnv = map[string]string{}
+)
 
 // protoV6 makes a provider for each Terraform command, as Terraform starts a
 // plugin process for each. One shared across the suite would carry one test's
@@ -69,6 +75,18 @@ func TestMain(m *testing.M) {
 		// needed. The checks that do not want one still run.
 		fmt.Println("acceptance: TF_ACC is not set, running only the checks that need no fake")
 		os.Exit(m.Run())
+	}
+	if realAPIRequested() {
+		if err := configureRealAPI(); err != nil {
+			fmt.Fprintln(os.Stderr, "acceptance:", err)
+			os.Exit(1)
+		}
+		code, err := runReal(m)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "acceptance:", err)
+			os.Exit(1)
+		}
+		os.Exit(code)
 	}
 	// The fake never recovers a failed object, so waiting out a recovery only
 	// slows the suite.
@@ -102,18 +120,7 @@ func run(m *testing.M) (int, error) {
 	}
 	defer func() { _ = os.RemoveAll(scratch) }()
 
-	// Built rather than `go run`, so the process we signal is the server itself
-	// and not a wrapper that outlives it.
-	bin := filepath.Join(scratch, "fakeapi")
-	if out, err := exec.Command("go", "build", "-o", bin, "../tools/fakeapi").CombinedOutput(); err != nil {
-		return 0, fmt.Errorf("building the fake: %w: %s", err, out)
-	}
-
-	// The fake makes this run's credentials and writes them here, 0600, inside
-	// the 0700 scratch directory. Nothing else accepts them.
-	secretsPath := filepath.Join(scratch, "fake-secrets.env")
-	fake := exec.Command(bin, "-addr", "127.0.0.1:0", "-secrets-file", secretsPath)
-	stdout, err := fake.StdoutPipe()
+	bin, err := fakeserver.Build(scratch, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -125,51 +132,36 @@ func run(m *testing.M) (int, error) {
 		return 0, fmt.Errorf("opening the fake's log: %w", logErr)
 	}
 	defer func() { _ = fakeLog.Close() }()
-	fake.Stderr = io.MultiWriter(os.Stderr, fakeLog)
-	if err = fake.Start(); err != nil {
-		return 0, fmt.Errorf("starting the fake: %w", err)
+	// The fake makes this run's credentials and writes them here, 0600, inside
+	// the 0700 scratch directory. Nothing else accepts them.
+	fake, err := fakeserver.Start(fakeserver.Options{Bin: bin, SecretsFile: filepath.Join(scratch, "fake-secrets.env"),
+		URLFile: filepath.Join(scratch, "fake-url"), Log: io.MultiWriter(os.Stderr, fakeLog), Owned: true})
+	if err != nil {
+		return 0, err
 	}
 	defer func() {
-		if kerr := fake.Process.Kill(); kerr != nil {
+		// Reaping too: Kill is what makes the wait return.
+		if kerr := fake.Kill(); kerr != nil {
 			fmt.Fprintln(os.Stderr, "acceptance: could not stop the fake:", kerr)
 		}
-		// Reaping, not checking: Kill above is what makes Wait return.
-		if _, werr := fake.Process.Wait(); werr != nil {
-			fmt.Fprintln(os.Stderr, "acceptance: reaping the fake:", werr)
-		}
 	}()
-
-	// The fake prints its URL on the first line and then logs every request. The
-	// rest has to be drained or it blocks on a full pipe and stops serving.
-	reader := bufio.NewReader(stdout)
-	line, err := reader.ReadString('\n')
-	if err != nil {
-		return 0, fmt.Errorf("reading the fake's address: %w", err)
-	}
-	endpoint = strings.TrimSpace(line)
-	go func() {
-		if _, cerr := io.Copy(io.Discard, reader); cerr != nil {
-			fmt.Fprintln(os.Stderr, "acceptance: stopped draining the fake's output:", cerr)
-		}
-	}()
-
-	if err = waitForFake(endpoint); err != nil {
-		return 0, err
-	}
-	secrets, err := readFakeSecrets(secretsPath)
-	if err != nil {
-		return 0, err
-	}
+	endpoint = fake.URL
+	secrets := fake.Secrets
 	fakeOwnerToken = secrets["FAKE_OWNER_TOKEN"]
 	fakeProjectCredential.clientID = secrets["FAKE_PROJECT_CLIENT_ID"]
 	fakeProjectCredential.clientSecret = secrets["FAKE_PROJECT_CLIENT_SECRET"]
 
+	for _, k := range realEnvNames {
+		if v, ok := os.LookupEnv(k); ok {
+			realEnv[k] = v
+		}
+	}
 	for k, v := range map[string]string{
 		provider.EnvVar("ENDPOINT"):      endpoint,
 		provider.EnvVar("CLIENT_ID"):     secrets["FAKE_CLIENT_ID"],
 		provider.EnvVar("CLIENT_SECRET"): secrets["FAKE_CLIENT_SECRET"],
-		provider.EnvVar("REGION"):        "us-texas-1",
-		provider.EnvVar("PROJECT"):       "demo",
+		provider.EnvVar("REGION"):        accRegion,
+		provider.EnvVar("PROJECT"):       accProject,
 		// Loopback is exempt from the one-second floor. At the 10s default
 		// every wait sleeps against a fake that settles in two reads.
 		provider.EnvVar("POLL_INTERVAL"): "100ms",
@@ -178,26 +170,9 @@ func run(m *testing.M) (int, error) {
 			return 0, err
 		}
 	}
-	// terraform-plugin-testing names the provider under registry.terraform.io
-	// unless told otherwise, and OpenTofu resolves the suite's configurations
-	// to its own registry, so it wouldn't find the provider the suite serves.
-	tofu, cliErr := cliIsOpenTofu()
-	if cliErr != nil {
-		return 0, cliErr
-	}
-	if tofu && os.Getenv(resource.EnvTfAccProviderHost) == "" {
-		if err := os.Setenv(resource.EnvTfAccProviderHost, openTofuRegistry); err != nil {
-			return 0, err
-		}
-	}
-	// TRACE is the level that carries request and response bodies, and the
-	// token mint's body is the credential. Captured so the run can be searched
-	// afterwards rather than trusted.
-	logPath := filepath.Join(scratch, "trace.log")
-	for k, v := range map[string]string{"TF_LOG": "trace", "TF_ACC_LOG_PATH": logPath} {
-		if err := os.Setenv(k, v); err != nil {
-			return 0, err
-		}
+	logPath, tfErr := setUpTerraform(scratch)
+	if tfErr != nil {
+		return 0, tfErr
 	}
 	code := m.Run()
 
@@ -224,6 +199,33 @@ func run(m *testing.M) (int, error) {
 		return 1, nil
 	}
 	return code, nil
+}
+
+// setUpTerraform points the CLI at the provider this suite serves and sends
+// its TRACE log to a file in scratch, whose path it returns.
+func setUpTerraform(scratch string) (string, error) {
+	// terraform-plugin-testing names the provider under registry.terraform.io
+	// unless told otherwise, and OpenTofu resolves the suite's configurations
+	// to its own registry, so it wouldn't find the provider the suite serves.
+	tofu, err := cliIsOpenTofu()
+	if err != nil {
+		return "", err
+	}
+	if tofu && os.Getenv(resource.EnvTfAccProviderHost) == "" {
+		if err := os.Setenv(resource.EnvTfAccProviderHost, openTofuRegistry); err != nil {
+			return "", err
+		}
+	}
+	// TRACE is the level that carries request and response bodies, and the
+	// token mint's body is the credential. Captured so the run can be searched
+	// afterwards rather than trusted.
+	logPath := filepath.Join(scratch, "trace.log")
+	for k, v := range map[string]string{"TF_LOG": "trace", "TF_ACC_LOG_PATH": logPath} {
+		if err := os.Setenv(k, v); err != nil {
+			return "", err
+		}
+	}
+	return logPath, nil
 }
 
 // providerSentOnlyPublicRequests reads every request in the fake's log but
@@ -287,31 +289,6 @@ func secretNeedles() []string {
 	}
 }
 
-// readFakeSecrets reads the file the fake wrote its credentials to: one
-// NAME='value' line each, values hex behind a fixed prefix, so no shell is
-// needed to read it.
-func readFakeSecrets(path string) (map[string]string, error) {
-	body, err := os.ReadFile(path) //nolint:gosec // a path this harness made
-	if err != nil {
-		return nil, fmt.Errorf("reading the fake's secrets: %w", err)
-	}
-	secrets := map[string]string{}
-	for _, line := range strings.Split(string(body), "\n") {
-		name, value, ok := strings.Cut(line, "=")
-		if !ok || strings.HasPrefix(name, "#") {
-			continue
-		}
-		secrets[name] = strings.Trim(value, "'")
-	}
-	for _, name := range []string{"FAKE_CLIENT_ID", "FAKE_CLIENT_SECRET", "FAKE_OWNER_TOKEN",
-		"FAKE_PROJECT_CLIENT_ID", "FAKE_PROJECT_CLIENT_SECRET"} {
-		if secrets[name] == "" {
-			return nil, fmt.Errorf("the fake's secrets file has no %s", name)
-		}
-	}
-	return secrets, nil
-}
-
 // errNothingSearched means every named log was absent or empty, so the gate
 // proves nothing. Whether that is a failure depends on whether anything ran,
 // which only the caller knows.
@@ -371,23 +348,6 @@ func (t harnessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
 	req.Header.Set("User-Agent", apiaudit.HarnessUserAgent)
 	return t.base.RoundTrip(req)
-}
-
-func waitForFake(endpoint string) error {
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return fmt.Errorf("the fake printed %q, which is not a URL: %w", endpoint, err)
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", u.Host, time.Second)
-		if err == nil {
-			_ = conn.Close()
-			return nil
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	return fmt.Errorf("the fake never accepted a connection on %s", u.Host)
 }
 
 // Gate S4's check has to be able to fail: a grep with no producer is not a

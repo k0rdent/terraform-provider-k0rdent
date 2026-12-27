@@ -965,7 +965,7 @@ func TestSweepRefusesWithoutConfirmation(t *testing.T) {
 	t.Setenv(provider.EnvVar("POLL_INTERVAL"), "")
 	for _, confirm := range []string{"", "localhost", "api.dev01.example.com", "api.dev02.example.com:443"} {
 		t.Setenv(sweepConfirm, confirm)
-		_, err := sweepRunFor("us-texas-1")
+		_, err := sweepRunFor(accRegion)
 		if err == nil || !strings.Contains(err.Error(), sweepConfirm) {
 			t.Errorf("with %s=%q: %v", sweepConfirm, confirm, err)
 			continue
@@ -993,7 +993,7 @@ func TestSweepRefusesAnEndpointThatWasNotSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv(sweepConfirm, prod.Host)
-	_, err = sweepRunFor("us-texas-1")
+	_, err = sweepRunFor(accRegion)
 	if err == nil || !strings.Contains(err.Error(), provider.EnvVar("ENDPOINT")) {
 		t.Errorf("a sweep with no endpoint set went ahead against %s: %v", provider.DefaultEndpoint, err)
 	}
@@ -1019,7 +1019,7 @@ func sweepConfig() string {
     source_prefix      = "0.0.0.0/0"
     destination_prefix = "0.0.0.0/0"
   }`
-	remote := "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+	remote := "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 	return fmt.Sprintf(`
 resource %[1]q "acc" {
   id              = "acc-sweep-project"
@@ -1044,14 +1044,14 @@ resource %[2]q "keep" {
 resource %[3]q "acc" {
   id               = "acc-sweep-subnet"
   network          = %[2]s.keep.id
-  address_pool     = "/v1/regions/us-texas-1/networking/address-pools/tenant"
+  address_pool     = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
   prefix_length    = 24
 }
 
 resource %[3]q "keep" {
   id               = "keep-sweep-subnet"
   network          = %[2]s.keep.id
-  address_pool     = "/v1/regions/us-texas-1/networking/address-pools/tenant"
+  address_pool     = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
   prefix_length    = 24
 }
 
@@ -1068,13 +1068,13 @@ resource %[4]q "keep" {
 resource %[5]q "acc" {
   id           = "acc-sweep-cluster"
   cluster_type = %[12]q
-  node_pool    = { "gpu-workers" = { node_count = 1 } }
+  node_pool    = { "`+accWorkerPool+`" = { node_count = 1 } }
 }
 
 resource %[5]q "keep" {
   id           = "keep-sweep-cluster"
   cluster_type = %[12]q
-  node_pool    = { "gpu-workers" = { node_count = 1 } }
+  node_pool    = { "`+accWorkerPool+`" = { node_count = 1 } }
 }
 
 resource %[6]q "acc" {
@@ -1094,13 +1094,13 @@ resource %[6]q "keep" {
 resource %[7]q "acc" {
   id           = "acc-sweep-hosts"
   cluster_type = %[12]q
-  node_pool    = { "gpu-workers" = { size = 2 } }
+  node_pool    = { "`+accWorkerPool+`" = { size = 2 } }
 }
 
 resource %[7]q "keep" {
   id           = "keep-sweep-hosts"
   cluster_type = %[12]q
-  node_pool    = { "gpu-workers" = { size = 1 } }
+  node_pool    = { "`+accWorkerPool+`" = { size = 1 } }
 }
 
 resource %[8]q "acc" {
@@ -1180,27 +1180,27 @@ func checkWebhooksSwept(*terraform.State) error {
 // whether a sweep removes them.
 var sweepPaths = map[bool][]string{
 	true: {
-		"/v1/regions/us-texas-1/projects/acc-sweep-project/networking/networks/acc-sweep-inner",
-		"/v1/regions/us-texas-1/projects/demo/networking/networks/acc-sweep-net",
-		"/v1/regions/us-texas-1/projects/demo/networking/networks/keep-sweep-net/subnets/acc-sweep-subnet",
-		"/v1/regions/us-texas-1/projects/demo/networking/security-groups/acc-sweep-sg",
-		"/v1/regions/us-texas-1/projects/demo/compute/clusters/acc-sweep-cluster",
-		"/v1/regions/us-texas-1/projects/demo/compute/instance-groups/acc-sweep-hosts",
-		"/v1/regions/us-texas-1/projects/demo/storage/file-stores/acc-sweep-store",
+		"/v1/regions/" + accRegion + "/projects/acc-sweep-project/networking/networks/acc-sweep-inner",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/networks/acc-sweep-net",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/networks/keep-sweep-net/subnets/acc-sweep-subnet",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/security-groups/acc-sweep-sg",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters/acc-sweep-cluster",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups/acc-sweep-hosts",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/storage/file-stores/acc-sweep-store",
 	},
 	false: {
 		// It still holds keep-sweep-inner, which isn't the suite's, so the
 		// sweep has to leave the project rather than orphan what's in it.
 		"/v1/regions/global/organizations/org-demo/projects/acc-sweep-project",
-		"/v1/regions/us-texas-1/projects/acc-sweep-project/networking/networks/keep-sweep-inner",
+		"/v1/regions/" + accRegion + "/projects/acc-sweep-project/networking/networks/keep-sweep-inner",
 		"/v1/regions/global/organizations/org-demo/projects/keep-sweep-project",
-		"/v1/regions/us-texas-1/projects/demo/networking/networks/keep-sweep-net/subnets/keep-sweep-subnet",
-		"/v1/regions/us-texas-1/projects/demo/compute/instance-groups/keep-sweep-hosts",
-		"/v1/regions/us-texas-1/projects/demo/networking/networks/keep-sweep-net",
-		"/v1/regions/us-texas-1/projects/demo/networking/security-groups/keep-sweep-sg",
-		"/v1/regions/us-texas-1/projects/demo/compute/clusters/keep-sweep-cluster",
-		"/v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-keep-sweep-cluster/peerings/keep-sweep-peering",
-		"/v1/regions/us-texas-1/projects/demo/storage/file-stores/keep-sweep-store",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/networks/keep-sweep-net/subnets/keep-sweep-subnet",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups/keep-sweep-hosts",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/networks/keep-sweep-net",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/security-groups/keep-sweep-sg",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters/keep-sweep-cluster",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/vpcs/vpc-keep-sweep-cluster/peerings/keep-sweep-peering",
+		"/v1/regions/" + accRegion + "/projects/" + accProject + "/storage/file-stores/keep-sweep-store",
 	},
 }
 
@@ -1222,7 +1222,7 @@ func TestAccSweepers(t *testing.T) {
 	t.Setenv(provider.EnvVar("OPERATION_TIMEOUT"), "2m")
 
 	config := sweepConfig()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(projectType, projectPath),
@@ -1244,7 +1244,7 @@ func TestAccSweepers(t *testing.T) {
 					}
 					// The one failure wanted: the project still holds a
 					// network that isn't the suite's, so it is refused.
-					err := runSweepers("us-texas-1")
+					err := runSweepers(accRegion)
 					if err == nil || !strings.Contains(err.Error(), "acc-sweep-project") ||
 						!strings.Contains(err.Error(), "keep-sweep-inner") {
 						t.Fatalf("sweeping: want the project refused for holding keep-sweep-inner, got %v", err)
@@ -1267,7 +1267,7 @@ func TestAccSweepers(t *testing.T) {
 
 // innerNetwork is a network only reachable through the generated project,
 // which the sweep has to find by looking in every acc- project.
-const innerNetwork = "/v1/regions/us-texas-1/projects/acc-sweep-project/networking/networks"
+var innerNetwork = "/v1/regions/" + accRegion + "/projects/acc-sweep-project/networking/networks"
 
 // makeInnerNetwork creates a network in the generated project and waits for
 // it to settle, as a run killed before its destroy would have left it.

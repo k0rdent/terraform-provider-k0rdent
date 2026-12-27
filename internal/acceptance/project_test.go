@@ -21,9 +21,10 @@ var (
 	projectDataAddr = "data." + projectType + ".read"
 )
 
-// The organization the fake serves. A project is created inside one and this
-// provider cannot create one, so every configuration here has to name it.
-const accOrg = "org-demo"
+// The organization the fake serves, or ACC_REAL_ORGANIZATION's in a real-API
+// run. A project is created inside one and this provider cannot create one,
+// so every configuration here has to name it.
+var accOrg = realOr(realOrganization, "org-demo")
 
 func projectConfig(id, displayName, description string) string {
 	return fmt.Sprintf(`
@@ -46,7 +47,7 @@ func TestAccProject(t *testing.T) {
 	t.Parallel()
 	const id = "acc-project"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(projectType, projectPath),
 		Steps: []resource.TestStep{
@@ -62,8 +63,8 @@ func TestAccProject(t *testing.T) {
 					resource.TestCheckResourceAttr(projectAddr, "status", "active"),
 					resource.TestCheckResourceAttrSet(projectAddr, "self_link"),
 					// The provider's region, sent on the create and read back.
-					resource.TestCheckResourceAttr(projectAddr, "region", "us-texas-1"),
-					checkProjectField(id, "region", "us-texas-1"),
+					resource.TestCheckResourceAttr(projectAddr, "region", accRegion),
+					checkProjectField(id, "region", accRegion),
 				),
 			},
 			{
@@ -100,7 +101,7 @@ func TestAccProjectImportsByItsID(t *testing.T) {
 	t.Parallel()
 	const id = "acc-project-import"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(projectType, projectPath),
 		Steps: []resource.TestStep{
@@ -129,7 +130,7 @@ resource %q "test" {
 }
 `, projectType, id, accOrg)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(projectType, projectPath),
 		Steps: []resource.TestStep{
@@ -175,7 +176,7 @@ resource %q "test" {
 }
 `, projectType, accOrg, networkType, projectType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(projectType, projectPath),
 		Steps: []resource.TestStep{
@@ -198,7 +199,7 @@ func TestAccProjectDestroyResumesATeardownAlreadyRunning(t *testing.T) {
 	const id = "acc-project-resume"
 	config := projectConfig(id, "Resume", "")
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(projectType, projectPath),
 		Steps: []resource.TestStep{
@@ -248,25 +249,26 @@ func checkProjectField(id, field, want string) resource.TestCheckFunc {
 // carries that the resource does not, so a regression that dropped it would
 // otherwise be invisible.
 func TestAccProjectDataSource(t *testing.T) {
+	fakeOnly(t, "it checks the display name and description of the project the fake seeds")
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "read" {
-  id              = "demo"
+  id              = "`+accProject+`"
   organization_id = %q
 }
 `, projectType, accOrg)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(projectDataAddr, "id", "demo"),
+					resource.TestCheckResourceAttr(projectDataAddr, "id", accProject),
 					resource.TestCheckResourceAttr(projectDataAddr, "organization_id", accOrg),
 					resource.TestCheckResourceAttr(projectDataAddr, "display_name", "Demo"),
 					resource.TestCheckResourceAttr(projectDataAddr, "status", "active"),
-					resource.TestCheckResourceAttr(projectDataAddr, "region", "us-texas-1"),
+					resource.TestCheckResourceAttr(projectDataAddr, "region", accRegion),
 					resource.TestCheckResourceAttrSet(projectDataAddr, "created_at"),
 					resource.TestCheckResourceAttrSet(projectDataAddr, "self_link"),
 					// The platform answers an unset description as "", which reads as null.
@@ -283,11 +285,11 @@ func TestAccProjectDataSourceFindsTheOrganization(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "read" {
-  id = "demo"
+  id = "`+accProject+`"
 }
 `, projectType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
@@ -316,7 +318,7 @@ data %q "read" {
 }
 `, projectType, accOrg)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
@@ -335,12 +337,12 @@ func TestAccProjectDataSourceFailsOnAnUnknownOrganization(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "read" {
-  id              = "demo"
+  id              = "`+accProject+`"
   organization_id = %q
 }
 `, projectType, "org-not-ours")
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
@@ -376,7 +378,7 @@ resource %q "test" {
 `, projectType, accOrg)},
 		{"the data source's organization", fmt.Sprintf(`
 data %q "read" {
-  id              = "demo"
+  id              = "`+accProject+`"
   organization_id = ".."
 }
 `, projectType)},
@@ -390,7 +392,7 @@ data %q "read" {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				Steps: []resource.TestStep{{
 					Config:      c.config,
@@ -427,7 +429,7 @@ func callFake(method, path string) (int, []byte, error) {
 // with the platform's 422.
 func TestAccProjectRegionThatHostsNoProjectsIsRefusedAtPlan(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf(`
@@ -438,7 +440,7 @@ resource %q "test" {
 }
 `, projectType, accOrg),
 			PlanOnly:    true,
-			ExpectError: regexp.MustCompile(`(?s)can't hold a project.*us-texas-1`),
+			ExpectError: regexp.MustCompile(`(?s)can't hold a project.*` + accRegion),
 		}},
 	})
 }
@@ -447,6 +449,7 @@ resource %q "test" {
 // imports and plans empty: the provider's region isn't planned onto it, which
 // would be a change no apply can make.
 func TestAccProjectWithNoRegionPlansEmpty(t *testing.T) {
+	fakeOnly(t, "it imports before-regions, a project the fake seeds with no region")
 	t.Parallel()
 	config := fmt.Sprintf(`
 resource %q "test" {
@@ -455,7 +458,7 @@ resource %q "test" {
   display_name    = "Before regions"
 }
 `, projectType, accOrg)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
@@ -474,7 +477,7 @@ resource %q "test" {
 				// Its region can't be set afterwards, and an update that
 				// tried would fail on every apply, so the plan refuses it.
 				Config: strings.Replace(config, `display_name    = "Before regions"`,
-					`display_name    = "Before regions"`+"\n  region          = \"us-texas-1\"", 1),
+					`display_name    = "Before regions"`+"\n  region          = \""+accRegion+"\"", 1),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile("(?s)has no region to set.*remove\\s+`region`"),
 			},
@@ -499,17 +502,17 @@ removed {
 func TestAccRegionsSayWhichHostProjects(t *testing.T) {
 	t.Parallel()
 	regions := provider.ResourceName("regions")
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
 				Config: fmt.Sprintf(`data %q "all" {}`, regions),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("data."+regions+".all", "ids.#", "1"),
-					resource.TestCheckResourceAttr("data."+regions+".all", "regions.0.id", "us-texas-1"),
+					resource.TestCheckResourceAttr("data."+regions+".all", "regions.0.id", accRegion),
 					resource.TestCheckResourceAttr("data."+regions+".all", "regions.0.hosts_projects", "true"),
 					resource.TestCheckResourceAttr("data."+regions+".all", "project_region_ids.#", "1"),
-					resource.TestCheckResourceAttr("data."+regions+".all", "project_region_ids.0", "us-texas-1"),
+					resource.TestCheckResourceAttr("data."+regions+".all", "project_region_ids.0", accRegion),
 				),
 			},
 			{

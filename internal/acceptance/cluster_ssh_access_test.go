@@ -34,7 +34,7 @@ func TestAccClusterSSHAccess(t *testing.T) {
 	const name = "acc-cluster-ssh"
 	both := clusterSSHConfig(name, sshZoe+sshAdam)
 	zoeOnly := clusterSSHConfig(name, sshZoe)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -99,8 +99,8 @@ resource %q "test" {
 	withAccess := cluster(`
   ssh_access = [` + sshAdam + `
   ]`)
-	path := clusterPath(map[string]string{"region": "us-texas-1", "project": "demo", "id": name})
-	resource.Test(t, resource.TestCase{
+	path := clusterPath(map[string]string{"region": accRegion, "project": accProject, "id": name})
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -151,7 +151,7 @@ resource %q "test" {
   display_name = "acceptance fake-teardown-fails"
 }
 `, clusterType, name, clusterTypeRef)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -194,7 +194,7 @@ resource %q "test" {
 			t.Errorf("the destroy failed:\n%s", out)
 		}
 	})
-	path := clusterPath(map[string]string{"region": "us-texas-1", "project": "demo", "id": name})
+	path := clusterPath(map[string]string{"region": accRegion, "project": accProject, "id": name})
 	if status, _, err := callFake(http.MethodDelete, path); err != nil || status != http.StatusNoContent {
 		t.Fatalf("starting the delete out of band: %d %v", status, err)
 	}

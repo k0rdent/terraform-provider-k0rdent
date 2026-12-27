@@ -212,7 +212,12 @@ var stateHistories = map[string]stateHistory{
 			"project. A project the platform reports with no region keeps the null.",
 	}}},
 	webhookSubscriptionResourceSuffix: {
-		steps:        []stateStep{versionDeclared},
+		steps: []stateStep{{
+			why: versionDeclared.why,
+			// When the platform turned it off. A state the last release
+			// wrote reads null until the next refresh fills it.
+			addedLater: map[string]string{"disabled_at": `"string"`},
+		}},
 		firstVersion: 1,
 	},
 }
@@ -220,30 +225,11 @@ var stateHistories = map[string]stateHistory{
 // version is the schema version a resource declares: one per step taken.
 func (h stateHistory) version() int64 { return int64(len(h.steps)) }
 
-// addedAt is what was added to version v's shape after a release stored it.
-func (h stateHistory) addedAt(v int64) map[string]string {
-	if v < 1 || v > h.version() {
-		return nil
-	}
-	return h.steps[v-1].addedLater
-}
-
 // FirstStateVersion is the earliest schema version any build stored the
 // resource typeName at, so the earliest a state Terraform hands back can be.
 // The conformance run upgrades a state from every version from there on.
 func FirstStateVersion(typeName string) int64 {
 	return stateHistories[strings.TrimPrefix(typeName, ResourcePrefix())].firstVersion
-}
-
-// shapeUnchangedSince reports whether no step from version v onwards rewrites
-// a stored value, so that a state at v reads unchanged at the current version.
-func (h stateHistory) shapeUnchangedSince(v int64) bool {
-	for _, step := range h.steps[v:] {
-		if step.apply != nil {
-			return false
-		}
-	}
-	return true
 }
 
 // upgraders is a resource's UpgradeState: one entry per prior version a

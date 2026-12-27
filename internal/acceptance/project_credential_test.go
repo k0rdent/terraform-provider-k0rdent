@@ -44,7 +44,7 @@ func saying(phrases ...string) *regexp.Regexp {
 }
 
 // demoInOrg is the read by id the project credential is refused.
-const demoInOrg = "/v1/regions/global/organizations/" + accOrg + "/projects/demo"
+var demoInOrg = "/v1/regions/global/organizations/" + accOrg + "/projects/" + accProject
 
 // checkProjectReadByID fails unless the provider sent want reads by id of
 // `demo` since before was taken.
@@ -65,26 +65,27 @@ func checkProjectReadByID(before *int, want int) resource.TestCheckFunc {
 // it, so the read by id the platform would refuse is never sent, and every
 // attribute is still set.
 func TestAccProjectDataSourceWithAProjectCredential(t *testing.T) { //nolint:paralleltest // useProjectCredential sets the environment
+	fakeOnly(t, countsServed)
 	useProjectCredential(t)
 	before, err := fakeServed(http.MethodGet, demoInOrg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
-				Config: fmt.Sprintf("data %q \"read\" {\n  id = \"demo\"\n}\n", projectType),
+				Config: fmt.Sprintf("data %q \"read\" {\n  id = \""+accProject+"\"\n}\n", projectType),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(projectDataAddr, "id", "demo"),
+					resource.TestCheckResourceAttr(projectDataAddr, "id", accProject),
 					resource.TestCheckResourceAttr(projectDataAddr, "organization_id", accOrg),
 					resource.TestCheckResourceAttr(projectDataAddr, "display_name", "Demo"),
 					resource.TestCheckNoResourceAttr(projectDataAddr, "description"),
 					resource.TestCheckResourceAttr(projectDataAddr, "status", "active"),
-					resource.TestCheckResourceAttr(projectDataAddr, "region", "us-texas-1"),
+					resource.TestCheckResourceAttr(projectDataAddr, "region", accRegion),
 					resource.TestCheckResourceAttr(projectDataAddr, "created_at", "2026-01-01T00:00:00Z"),
 					resource.TestCheckResourceAttr(projectDataAddr, "self_link",
-						"/v1/regions/global/organizations/"+accOrg+"/projects/demo"),
+						"/v1/regions/global/organizations/"+accOrg+"/projects/"+accProject),
 					checkProjectReadByID(&before, 0),
 				),
 			},
@@ -95,22 +96,23 @@ func TestAccProjectDataSourceWithAProjectCredential(t *testing.T) { //nolint:par
 // With `organization_id` the read by id is tried first, and its 403 falls back
 // to the project list filtered to that organization and id.
 func TestAccProjectDataSourceWithAProjectCredentialAndItsOrganization(t *testing.T) { //nolint:paralleltest // useProjectCredential sets the environment
+	fakeOnly(t, countsServed)
 	useProjectCredential(t)
 	before, err := fakeServed(http.MethodGet, demoInOrg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
-				Config: fmt.Sprintf("data %q \"read\" {\n  id              = \"demo\"\n  organization_id = %q\n}\n",
+				Config: fmt.Sprintf("data %q \"read\" {\n  id              = \""+accProject+"\"\n  organization_id = %q\n}\n",
 					projectType, accOrg),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(projectDataAddr, "organization_id", accOrg),
 					resource.TestCheckResourceAttr(projectDataAddr, "display_name", "Demo"),
 					resource.TestCheckResourceAttr(projectDataAddr, "status", "active"),
-					resource.TestCheckResourceAttr(projectDataAddr, "region", "us-texas-1"),
+					resource.TestCheckResourceAttr(projectDataAddr, "region", accRegion),
 					resource.TestCheckResourceAttr(projectDataAddr, "created_at", "2026-01-01T00:00:00Z"),
 					resource.TestCheckResourceAttrSet(projectDataAddr, "self_link"),
 					// The read by id was sent, and refused, before the list.
@@ -133,8 +135,9 @@ func TestAccProjectDataSourceWithAProjectCredentialAndItsOrganization(t *testing
 // A project the list doesn't show the credential in that organization keeps
 // the platform's 403, with what the read by id needs.
 func TestAccProjectDataSourceWithAProjectCredentialRefusesAnotherProject(t *testing.T) { //nolint:paralleltest // useProjectCredential sets the environment
+	fakeOnly(t, "it needs the fake's second, project-scoped service account")
 	useProjectCredential(t)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
@@ -155,10 +158,11 @@ func TestAccProjectDataSourceWithAProjectCredentialRefusesAnotherProject(t *test
 // The organization's read is refused with the role it needs, and the
 // organizations list it points to answers in its place.
 func TestAccOrganizationWithAProjectCredentialSaysWhatItNeeds(t *testing.T) { //nolint:paralleltest // useProjectCredential sets the environment
+	fakeOnly(t, "it needs the fake's second, project-scoped service account")
 	useProjectCredential(t)
 	organization := provider.ResourceName("organization")
 	organizations := provider.ResourceName("organizations")
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
@@ -184,7 +188,7 @@ func TestAccOrganizationWithAProjectCredentialSaysWhatItNeeds(t *testing.T) { //
 // told that may be why, not only that a role is missing.
 func TestAccOrganizationThatDoesNotExistSaysTheIDMayBeWrong(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
@@ -199,18 +203,19 @@ func TestAccOrganizationThatDoesNotExistSaysTheIDMayBeWrong(t *testing.T) {
 // Every other organization-level read a project credential can't make says
 // which role it needs.
 func TestAccOrganizationReadsWithAProjectCredentialSayWhatTheyNeed(t *testing.T) { //nolint:paralleltest // useProjectCredential sets the environment
+	fakeOnly(t, "it needs the fake's second, project-scoped service account")
 	useProjectCredential(t)
 	for _, c := range []struct {
 		suffix, body, want string
 	}{
-		{"project_quota", fmt.Sprintf("organization_id = %q\n  project_id = \"demo\"", accOrg),
+		{"project_quota", fmt.Sprintf("organization_id = %q\n  project_id = \""+accProject+"\"", accOrg),
 			"Reading quota needs organizations-viewer"},
 		{"tenant_quota", fmt.Sprintf("organization_id = %q", accOrg), "Reading quota needs organizations-viewer"},
 		{"roles", fmt.Sprintf("organization_id = %q", accOrg), "Listing roles needs iam-viewer or iam-admin"},
 		{"service_accounts", fmt.Sprintf("organization_id = %q", accOrg), "Reading service accounts needs iam-admin"},
 	} {
 		t.Run(c.suffix, func(t *testing.T) {
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				Steps: []resource.TestStep{
 					{
@@ -226,8 +231,9 @@ func TestAccOrganizationReadsWithAProjectCredentialSayWhatTheyNeed(t *testing.T)
 // A project credential's 403 creating a project names the role the create
 // needs and the one a destroy needs.
 func TestAccProjectCreateWithAProjectCredentialSaysWhatItNeeds(t *testing.T) { //nolint:paralleltest // useProjectCredential sets the environment
+	fakeOnly(t, "it needs the fake's second, project-scoped service account")
 	useProjectCredential(t)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{

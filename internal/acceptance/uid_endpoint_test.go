@@ -93,7 +93,7 @@ resource %q "test" {
   display_name = "acceptance"
   node_pool = {
     "control-plane" = { node_count = 1 }
-    "gpu-workers"   = { node_count = 2 }
+    "`+accWorkerPool+`"   = { node_count = 2 }
   }
 }
 `, clusterType, cluster, clusterTypeRef) + everyPoolInstanceGroupConfig(group, 1) + fmt.Sprintf(`
@@ -107,10 +107,10 @@ data %q "read" {
 `, clusterType, clusterAddr, instanceGroupType, instanceGroupAddr)
 	dataPath := func(pathOf func(map[string]string) string) func(map[string]string) string {
 		return func(a map[string]string) string {
-			return pathOf(map[string]string{"region": "us-texas-1", "project": "demo", "id": a["id"]})
+			return pathOf(map[string]string{"region": accRegion, "project": accProject, "id": a["id"]})
 		}
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(clusterType, clusterPath),
@@ -133,7 +133,7 @@ data %q "read" {
 				Config:            config,
 				ResourceName:      clusterAddr,
 				ImportState:       true,
-				ImportStateId:     "us-texas-1/demo/" + cluster,
+				ImportStateId:     accRegion + "/" + accProject + "/" + cluster,
 				ImportStateVerify: true,
 				ImportStateCheck: func(states []*terraform.InstanceState) error {
 					if err := importFromFake("uid", clusterPath, fakeUIDOf)(states); err != nil {
@@ -146,7 +146,7 @@ data %q "read" {
 				Config:            config,
 				ResourceName:      instanceGroupAddr,
 				ImportState:       true,
-				ImportStateId:     "us-texas-1/demo/" + group,
+				ImportStateId:     accRegion + "/" + accProject + "/" + group,
 				ImportStateVerify: true,
 				ImportStateCheck:  importFromFake("uid", instanceGroupPath, fakeUIDOf),
 			},
@@ -157,14 +157,14 @@ data %q "read" {
 				ResourceName:    clusterAddr,
 				ImportState:     true,
 				ImportStateKind: resource.ImportBlockWithID,
-				ImportStateId:   "us-texas-1/demo/" + cluster,
+				ImportStateId:   accRegion + "/" + accProject + "/" + cluster,
 			},
 			{
 				Config:          config,
 				ResourceName:    instanceGroupAddr,
 				ImportState:     true,
 				ImportStateKind: resource.ImportBlockWithID,
-				ImportStateId:   "us-texas-1/demo/" + group,
+				ImportStateId:   accRegion + "/" + accProject + "/" + group,
 			},
 		},
 	})
@@ -175,7 +175,7 @@ data %q "read" {
 func moveEndpoint(t *testing.T, cluster, action string) {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodPost,
-		endpoint+"/_harness/regions/us-texas-1/projects/demo/clusters/"+cluster+"/endpoint/"+action, nil)
+		endpoint+"/_harness/regions/"+accRegion+"/projects/"+accProject+"/clusters/"+cluster+"/endpoint/"+action, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,6 +197,7 @@ func moveEndpoint(t *testing.T, cluster, action string) {
 // while state has none, so an endpoint published during the update lands
 // without an inconsistent result.
 func TestAccAPIEndpointArrivesAfterTheCreate(t *testing.T) {
+	fakeOnly(t, "it moves a cluster's API endpoint through the fake's harness")
 	t.Parallel()
 	const name = "acc-endpoint-late"
 	config := func(label string) string {
@@ -206,15 +207,15 @@ resource %q "test" {
   cluster_type = %q
   display_name = "%s fake-endpoint-late"
   node_pool = {
-    "gpu-workers" = { node_count = 1 }
+    "`+accWorkerPool+`" = { node_count = 1 }
   }
 }
 `, clusterType, name, clusterTypeRef, label)
 	}
 	url := func(port int) string {
-		return fmt.Sprintf("https://%s.us-texas-1.k8s.example.invalid:%d", name, port)
+		return fmt.Sprintf("https://%s."+accRegion+".k8s.example.invalid:%d", name, port)
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -348,7 +349,7 @@ func TestAccAnUpdateWithoutARefreshFillsTheUID(t *testing.T) {
 				t.Fatalf("reading the state back: %v\n%s", err, shown)
 			}
 			values := after.Values.RootModule.Resources[0].Values
-			got, err := readFakeObject(kind.path(map[string]string{"region": "us-texas-1", "project": "demo", "id": kind.id}))
+			got, err := readFakeObject(kind.path(map[string]string{"region": accRegion, "project": accProject, "id": kind.id}))
 			if err != nil {
 				t.Fatal(err)
 			}

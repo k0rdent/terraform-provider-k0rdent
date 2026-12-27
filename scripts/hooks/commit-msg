@@ -5,8 +5,9 @@
 # adds below them. CI checks every commit message in a pull request too.
 set -euo pipefail
 
-scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-message="$(mktemp)"
-trap 'rm -f "$message"' EXIT
-sed '/^. -\{24\} >8 -\{24\}$/,$d' "$1" | git stripspace --strip-comments > "$message"
-"$scripts/check-public-text.sh" --text "commit message" "$message"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+sed '/^. -\{24\} >8 -\{24\}$/,$d' "$1" | git stripspace --strip-comments > "$work/message"
+go build -C "$repo" -o "$work/publictext" ./internal/tools/publictext
+"$work/publictext" --text "commit message" "$work/message"

@@ -124,7 +124,7 @@ func renamed(config string) string {
 func TestAccNetworkRenamePlansOnlyTheName(t *testing.T) {
 	t.Parallel()
 	const name = "acc-known-net"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -149,7 +149,7 @@ func TestAccSecurityGroupChangePlansOnlyWhatMoves(t *testing.T) {
 	const name = "acc-known-sg"
 	three := securityGroupConfig(name, true)
 	renamedNewPort := strings.Replace(renamed(three), `destination_port_range = "9090"`, `destination_port_range = "9091"`, 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(securityGroupType, securityGroupPath),
 		Steps: []resource.TestStep{
@@ -182,7 +182,7 @@ func TestAccSecurityGroupChangePlansOnlyWhatMoves(t *testing.T) {
 func TestAccClusterRenamePlansOnlyTheName(t *testing.T) {
 	t.Parallel()
 	const name = "acc-known-cluster"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -212,7 +212,7 @@ func TestAccClusterRenamePlansOnlyTheName(t *testing.T) {
 func TestAccInstanceGroupRenamePlansOnlyTheName(t *testing.T) {
 	t.Parallel()
 	const name = "acc-known-hosts"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{
@@ -231,7 +231,7 @@ func TestAccInstanceGroupRenamePlansOnlyTheName(t *testing.T) {
 func TestAccFileStoreRenamePlansOnlyTheNameAndRevision(t *testing.T) {
 	t.Parallel()
 	const name = "acc-known-store"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{
@@ -268,7 +268,7 @@ func TestAccSubnetTimeoutsPlanOnlyTheTimeouts(t *testing.T) {
 	withTimeouts := strings.Replace(base, `exclude_ranges   = ["10.0.0.10-10.0.0.20"]`,
 		`exclude_ranges   = ["10.0.0.10-10.0.0.20"]
   timeouts { create = "30m" }`, 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -290,10 +290,10 @@ func TestAccSubnetTimeoutsPlanOnlyTheTimeouts(t *testing.T) {
 func TestAccPeeringTimeoutsPlanOnlyTheTimeouts(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-known-peer-owner", "acc-known-peer"
-	const remote = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+	var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 	base := peeringConfig(cluster, name, remote)
 	withTimeouts := strings.Replace(base, "  depends_on   = [", "  timeouts { create = \"30m\" }\n  depends_on   = [", 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(peeringType, peeringPath),
@@ -316,7 +316,7 @@ func TestAccVPCBindingChangePlansWhatIsAttached(t *testing.T) {
 	t.Parallel()
 	const cluster, group = "acc-known-bind", "acc-known-bind-sg"
 	project := ownProject(t, "acc-known-binding")
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: stepsInProject(project, []resource.TestStep{
@@ -346,7 +346,7 @@ func TestAccVPCBindingChangePlansWhatIsAttached(t *testing.T) {
 func TestAccProjectRenamePlansOnlyTheName(t *testing.T) {
 	t.Parallel()
 	const id = "acc-known-project"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(projectType, projectPath),
 		Steps: []resource.TestStep{
@@ -370,7 +370,7 @@ func TestAccWebhookSubscriptionPlansOnlyWhatMoves(t *testing.T) {
 	cutover := strings.TrimSuffix(base, "}\n") + "  rotation_overlap = false\n}\n"
 	rotated := strings.Replace(strings.Replace(cutover, `sha256("known")`, `sha256("rotated")`, 1),
 		"secret_wo_version = 1", "secret_wo_version = 2", 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkWebhookGone,
 		Steps: []resource.TestStep{
@@ -449,7 +449,7 @@ func TestAccRenamingAPeeredClusterReplacesNoPeering(t *testing.T) {
 	byID := peeredOwnersConfig(cluster, group, "local.owners.hosts")
 	bySelfLink := peeredOwnersConfig(cluster, group, "data."+provider.ResourceName("vpc")+".hosts.self_link")
 	to := func(name string) string { return peeringType + "." + name }
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(peeringType, peeringPath),
@@ -484,7 +484,7 @@ func TestAccRenamingAPeeredClusterReplacesNoPeering(t *testing.T) {
 					plancheck.ExpectResourceAction(to("to_cluster"), plancheck.ResourceActionNoop),
 				}},
 				Check: resource.TestCheckResourceAttr(to("to_hosts"), "remote_vpc",
-					"/v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-"+group),
+					"/v1/regions/"+accRegion+"/projects/"+accProject+"/networking/vpcs/vpc-"+group),
 			},
 			{
 				// And back to the id.

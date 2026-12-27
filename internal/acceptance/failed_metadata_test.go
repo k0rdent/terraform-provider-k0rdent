@@ -39,7 +39,7 @@ resource %q "test" {
   display_name = %q
   description  = %q
   node_pool = {
-    "gpu-workers" = { size = 1 }
+    "`+accWorkerPool+`" = { size = 1 }
   }
 }
 `, instanceGroupType, name, clusterTypeRef, displayName, description)
@@ -75,9 +75,9 @@ func TestAccAMetadataChangeToAFailedNetworkOrInstanceGroup(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
-	const (
-		networks = "/v1/regions/us-texas-1/projects/demo/networking/networks/"
-		groups   = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/"
+	var (
+		networks = "/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/networks/"
+		groups   = "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups/"
 	)
 	for _, tc := range []struct {
 		name, typeName, path string
@@ -166,14 +166,14 @@ func TestAccAMetadataChangeToAnActiveNetworkOrInstanceGroup(t *testing.T) {
 	}{
 		{
 			name:   "acc-active-network-tags",
-			path:   "/v1/regions/us-texas-1/projects/demo/networking/networks/acc-active-network-tags",
+			path:   "/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/networks/acc-active-network-tags",
 			before: metadataNetwork("acc-active-network-tags", "acceptance", "ml"),
 			after:  metadataNetwork("acc-active-network-tags", "acceptance", "infra"),
 			holds:  func(got map[string]any) bool { return teamIs(got, "infra") },
 		},
 		{
 			name:   "acc-active-group-description",
-			path:   "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/acc-active-group-description",
+			path:   "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups/acc-active-group-description",
 			before: metadataGroup("acc-active-group-description", "acceptance", "before"),
 			after:  metadataGroup("acc-active-group-description", "acceptance", "after"),
 			holds:  func(got map[string]any) bool { return got["description"] == "after" },

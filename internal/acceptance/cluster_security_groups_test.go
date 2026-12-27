@@ -61,7 +61,7 @@ func TestAccClusterSecurityGroups(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cluster-groups"
 	ab := clusterGroupsConfig(name, clusterTypeRef, groupsAB)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(clusterType, clusterPath),
@@ -119,14 +119,14 @@ func TestAccClusterSecurityGroups(t *testing.T) {
 // can carry no group, and the platform's 422 reaches the user.
 func TestAccClusterSecurityGroupsNeedAnInterface(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		// The refused create leaves no cluster in state, so only the groups
 		// are checked.
 		CheckDestroy: checkGone(securityGroupType, securityGroupPath),
 		Steps: []resource.TestStep{{
 			Config: clusterGroupsConfig("acc-cluster-no-nic",
-				"/v1/regions/us-texas-1/compute/cluster-types/cpu-general", groupsAB),
+				"/v1/regions/"+accRegion+"/compute/cluster-types/cpu-general", groupsAB),
 			ExpectError: regexp.MustCompile(`no node pool has an interface`),
 		}},
 	})

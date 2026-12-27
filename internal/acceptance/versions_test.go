@@ -21,14 +21,15 @@ var (
 // worth asserting are that it comes back oldest first and that each entry carries the
 // Kubernetes version the list record does not.
 func TestAccClusterTypeVersions(t *testing.T) {
+	fakeOnly(t, "it checks the versions the fake seeds for its cluster type")
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "history" {
-  cluster_type = "gpu-training"
+  cluster_type = "`+accClusterType+`"
 }
 `, versionsType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: config,
@@ -54,7 +55,7 @@ data %q "history" {
 
 				// Version-scoped, which is the whole reason to read this.
 				resource.TestCheckResourceAttr(versionsAddr, "versions.1.self_link",
-					"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/22222222-2222-2222-2222-222222222222"),
+					"/v1/regions/"+accRegion+"/compute/cluster-types/"+accClusterType+"/versions/22222222-2222-2222-2222-222222222222"),
 				resource.TestCheckResourceAttr(versionsAddr, "versions.0.created_at", "2026-01-04T09:00:00Z"),
 			),
 		}},
@@ -62,15 +63,16 @@ data %q "history" {
 }
 
 func TestAccClusterTypeVersionsFilterByStatus(t *testing.T) {
+	fakeOnly(t, "it checks the versions the fake seeds for its cluster type")
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "history" {
-  cluster_type = "gpu-training"
+  cluster_type = "`+accClusterType+`"
   status       = "available"
 }
 `, versionsType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: config,
@@ -89,12 +91,12 @@ func TestAccClusterTypeVersionsRejectsAnUnknownStatus(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "history" {
-  cluster_type = "gpu-training"
+  cluster_type = "`+accClusterType+`"
   status       = "retired"
 }
 `, versionsType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config:      config,
@@ -110,12 +112,12 @@ func TestAccClusterTypeVersionPinned(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "pinned" {
-  cluster_type = "gpu-training"
+  cluster_type = "`+accClusterType+`"
   version_id   = "22222222-2222-2222-2222-222222222222"
 }
 `, versionType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: config,
@@ -124,7 +126,7 @@ data %q "pinned" {
 				resource.TestCheckResourceAttr(versionAddr, "status", "available"),
 				resource.TestCheckResourceAttr(versionAddr, "kubernetes_version", "v1.35.1+k0s.0"),
 				resource.TestCheckResourceAttr(versionAddr, "self_link",
-					"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/22222222-2222-2222-2222-222222222222"),
+					"/v1/regions/"+accRegion+"/compute/cluster-types/"+accClusterType+"/versions/22222222-2222-2222-2222-222222222222"),
 				// The snapshot carries the pools, which is what makes it usable
 				// for anything beyond pinning.
 				resource.TestCheckResourceAttr(versionAddr, "node_pools.#", "2"),
@@ -139,12 +141,12 @@ func TestAccClusterTypeVersionRejectsAMalformedID(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "pinned" {
-  cluster_type = "gpu-training"
+  cluster_type = "`+accClusterType+`"
   version_id   = "version-two"
 }
 `, versionType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config:      config,

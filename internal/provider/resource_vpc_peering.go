@@ -493,7 +493,7 @@ func (r *vpcPeeringResource) read(ctx context.Context, target clusterTarget, vpc
 	if got == nil {
 		return vpcPeeringModel{}, false, diags
 	}
-	out, d := vpcPeeringStateFrom(ctx, *got, vpc, prior, r.meta.defaultTags())
+	out, d := vpcPeeringStateFrom(*got, vpc, prior, r.meta.defaultTags())
 	diags.Append(d...)
 	// The platform answers with a URI. State keeps the configuration's
 	// spelling while it names the same VPC, so an id written there plans no
@@ -641,7 +641,7 @@ var vpcPeeringStates = stateKind[k0rdent.VPCPeering]{
 	},
 }
 
-func vpcPeeringStateFrom(ctx context.Context, p k0rdent.VPCPeering, vpc string, prior vpcPeeringModel, defaults defaultTags) (vpcPeeringModel, diag.Diagnostics) {
+func vpcPeeringStateFrom(p k0rdent.VPCPeering, vpc string, prior vpcPeeringModel, defaults defaultTags) (vpcPeeringModel, diag.Diagnostics) {
 	// Only the tenant's own tags. `systemTags` is a separate field and is not
 	// folded in, or every plan would propose removing what the platform wrote.
 	// The create token is the provider's, so it is taken out too.

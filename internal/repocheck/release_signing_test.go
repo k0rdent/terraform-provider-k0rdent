@@ -74,46 +74,25 @@ func validateProtectedReleaseSigning(workflows map[string]string) error {
 	if !strings.Contains(dispatch, "workflow_dispatch:") {
 		return fmt.Errorf("%s is not manually dispatched", dispatcher)
 	}
-	if !strings.Contains(dispatch, "ref: main") || !strings.Contains(dispatch, `"$GITHUB_REF" != "refs/heads/main"`) {
+	// The checks themselves are internal/tools/release/tag.go, tested in
+	// that package. Here the dispatcher has to run them, from main's code,
+	// on the tag it was given, with the major gate's input as ticked.
+	validate, ok := workflowJobBlock(dispatch, "validate-release-tag")
+	if !ok {
+		return fmt.Errorf("%s has no validate-release-tag job", dispatcher)
+	}
+	if !strings.Contains(validate, "ref: main") {
 		return fmt.Errorf("%s does not require execution from main", dispatcher)
 	}
-	if !strings.Contains(dispatch, `history="$(git rev-list --first-parent "$2")"`) ||
-		!strings.Contains(dispatch, `grep -qxF "$1" <<< "$history"`) ||
-		!strings.Contains(dispatch, `if ! on_own_history "$tag_commit" origin/main; then`) {
-		return fmt.Errorf("%s accepts a tag that isn't on main's own history", dispatcher)
-	}
-	// A tag off main is built only from its own minor's release branch, and
-	// only once that branch is protected like main and holds nothing but
-	// merged pull requests. Each piece is named, so removing one fails here.
-	releaseBranchChecks := []struct{ text, what string }{
-		{`release_branch="release-v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.x"`, "its own minor's release branch"},
-		{`on_own_history "$tag_commit" "origin/$release_branch"`, "the tag on the branch's own history"},
-		{`rules/branches/$release_branch`, "the branch's rules"},
-		{"for rule in pull_request required_signatures required_status_checks non_fast_forward deletion; do", "every rule main has, plus deletion"},
-		{".parameters.required_approving_review_count", "at least one approval"},
-		{`index("CI")`, "the CI check"},
-		{`git merge-base origin/main "origin/$release_branch"`, "a branch point on main's own history"},
-		{`on_own_history "$branch_point" origin/main`, "a branch point on main's own history"},
-		{`commits/$commit/pulls`, "a pull request behind every commit"},
-		{`merge_commit_sha == \"$commit\"`, "the pull request's own merge"},
-		{`pulls/$number/reviews`, "an approval behind every pull request"},
-		{`.user.login != \"$author\"`, "an approval from someone other than the author"},
-		{`\\(.head.sha)`, "the head the pull request merged"},
-		{`.commit_id == \"$head\"`, "an approval of that head"},
-		{`last[$1] = $2`, "each reviewer's last word"},
-	}
-	for _, check := range releaseBranchChecks {
-		if !strings.Contains(dispatch, check.text) {
-			return fmt.Errorf("%s builds from a release branch without checking %s", dispatcher, check.what)
+	for _, check := range []struct{ text, what string }{
+		{"run: go run ./internal/tools/release tag", "run the tag validation"},
+		{"RELEASE_TAG: ${{ inputs.tag }}", "validate the tag it builds"},
+		{"ALLOW_MAJOR: ${{ inputs.allow_major && '1' || '0' }}", "give the major version gate its input"},
+		{"GH_TOKEN: ${{ github.token }}", "let the validation read the branch's rules and pull requests"},
+	} {
+		if !strings.Contains(validate, check.text) {
+			return fmt.Errorf("%s doesn't %s", dispatcher, check.what)
 		}
-	}
-	// The major gate counts only releases this workflow published, so a
-	// mistaken tag, which can never be deleted, doesn't count as a release.
-	if !strings.Contains(dispatch, `check-major-release.sh "$RELEASE_TAG" "${published_tags[@]}"`) {
-		return fmt.Errorf("%s doesn't give the major version gate the published releases", dispatcher)
-	}
-	if !strings.Contains(dispatch, `select((.draft | not) and .author.login == "github-actions[bot]")`) {
-		return fmt.Errorf("%s counts a draft or a hand-made release as published", dispatcher)
 	}
 	if strings.Contains(dispatch, "push:") || workflowTagTrigger.MatchString(dispatch) {
 		return fmt.Errorf("%s must not be tag-triggered", dispatcher)
@@ -219,7 +198,7 @@ func validateSigningCheck(workflows map[string]string) (string, error) {
 	if !strings.Contains(job, "environment: release-signing") {
 		return "", fmt.Errorf("%s is not gated by the release-signing environment", signingCheckJob)
 	}
-	if !strings.Contains(job, "./scripts/check-signing-key.sh secret docs/signing-key.asc") {
+	if !strings.Contains(job, "go run ./internal/tools/release signing-key secret docs/signing-key.asc") {
 		return "", fmt.Errorf("%s doesn't check the key against docs/signing-key.asc", signingCheckJob)
 	}
 	for _, use := range actionUse.FindAllStringSubmatch(check, -1) {
@@ -414,112 +393,32 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 			want: "is not gated by the release-signing environment",
 		},
 		{
-			name: "tag accepted off main's own history",
+			name: "tag validation from any branch's code",
 			mutate: func(workflows map[string]string) {
-				workflows["release-dispatch.yml"] = strings.Replace(
-					workflows["release-dispatch.yml"],
-					`if ! on_own_history "$tag_commit" origin/main; then`,
-					`if ! git merge-base --is-ancestor "$tag_commit" origin/main; then`,
-					1,
-				)
+				workflows["release-dispatch.yml"] = strings.Replace(workflows["release-dispatch.yml"], "ref: main\n", "ref: ${{ inputs.tag }}\n", 1)
 			},
-			want: "isn't on main's own history",
+			want: "does not require execution from main",
 		},
 		{
-			name: "release branch accepted without its rules",
+			name: "tag validation that runs nothing",
 			mutate: func(workflows map[string]string) {
-				workflows["release-dispatch.yml"] = strings.Replace(
-					workflows["release-dispatch.yml"],
-					"for rule in pull_request required_signatures required_status_checks non_fast_forward deletion; do",
-					"for rule in pull_request non_fast_forward deletion; do",
-					1,
-				)
+				workflows["release-dispatch.yml"] = strings.Replace(workflows["release-dispatch.yml"], "run: go run ./internal/tools/release tag", "run: 'true'", 1)
 			},
-			want: "every rule main has",
+			want: "doesn't run the tag validation",
 		},
 		{
-			name: "release branch accepted with no approval",
+			name: "tag validation of another tag",
 			mutate: func(workflows map[string]string) {
-				workflows["release-dispatch.yml"] = strings.Replace(
-					workflows["release-dispatch.yml"],
-					".parameters.required_approving_review_count",
-					".parameters.dismiss_stale_reviews_on_push",
-					1,
-				)
+				workflows["release-dispatch.yml"] = strings.Replace(workflows["release-dispatch.yml"], "RELEASE_TAG: ${{ inputs.tag }}", "RELEASE_TAG: v0.1.0", 1)
 			},
-			want: "at least one approval",
+			want: "doesn't validate the tag it builds",
 		},
 		{
-			name: "release branch commits not traced to pull requests",
+			name: "major gate always cleared",
 			mutate: func(workflows map[string]string) {
-				workflows["release-dispatch.yml"] = strings.Replace(
-					workflows["release-dispatch.yml"],
-					`commits/$commit/pulls`,
-					`commits/$commit`,
-					1,
-				)
+				workflows["release-dispatch.yml"] = strings.Replace(workflows["release-dispatch.yml"], "ALLOW_MAJOR: ${{ inputs.allow_major && '1' || '0' }}", "ALLOW_MAJOR: '1'", 1)
 			},
-			want: "a pull request behind every commit",
-		},
-		{
-			name: "release branch pull requests not checked for approval",
-			mutate: func(workflows map[string]string) {
-				workflows["release-dispatch.yml"] = strings.Replace(
-					workflows["release-dispatch.yml"],
-					`.user.login != \"$author\"`,
-					`.user.login != \"\"`,
-					1,
-				)
-			},
-			want: "someone other than the author",
-		},
-		{
-			name: "release branch cut from anywhere",
-			mutate: func(workflows map[string]string) {
-				workflows["release-dispatch.yml"] = strings.Replace(
-					workflows["release-dispatch.yml"],
-					`git merge-base origin/main "origin/$release_branch"`,
-					`git rev-parse "origin/$release_branch"`,
-					1,
-				)
-			},
-			want: "a branch point on main's own history",
-		},
-		{
-			name: "major gate given no published releases",
-			mutate: func(workflows map[string]string) {
-				workflows["release-dispatch.yml"] = strings.Replace(
-					workflows["release-dispatch.yml"],
-					`check-major-release.sh "$RELEASE_TAG" "${published_tags[@]}"`,
-					`check-major-release.sh "$RELEASE_TAG"`,
-					1,
-				)
-			},
-			want: "doesn't give the major version gate the published releases",
-		},
-		{
-			name: "major gate counts drafts",
-			mutate: func(workflows map[string]string) {
-				workflows["release-dispatch.yml"] = strings.Replace(
-					workflows["release-dispatch.yml"],
-					`select((.draft | not) and .author.login == "github-actions[bot]")`,
-					`select(.author.login == "github-actions[bot]")`,
-					1,
-				)
-			},
-			want: "counts a draft or a hand-made release as published",
-		},
-		{
-			name: "major gate counts hand-made releases",
-			mutate: func(workflows map[string]string) {
-				workflows["release-dispatch.yml"] = strings.Replace(
-					workflows["release-dispatch.yml"],
-					`select((.draft | not) and .author.login == "github-actions[bot]")`,
-					`select(.draft | not)`,
-					1,
-				)
-			},
-			want: "counts a draft or a hand-made release as published",
+			want: "doesn't give the major version gate its input",
 		},
 		{
 			name: "signing check without protected environment",
@@ -621,7 +520,7 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 			name: "signing check against no committed key",
 			mutate: func(workflows map[string]string) {
 				workflows["release-signing-check.yml"] = strings.Replace(
-					workflows["release-signing-check.yml"], "check-signing-key.sh secret docs/signing-key.asc", "check-signing-key.sh secret /dev/null", 1)
+					workflows["release-signing-check.yml"], "signing-key secret docs/signing-key.asc", "signing-key secret /dev/null", 1)
 			},
 			want: "doesn't check the key against docs/signing-key.asc",
 		},
@@ -792,7 +691,7 @@ func validateRotationReminder(workflows map[string]string) error {
 		{"if: ${{ always() && github.ref == 'refs/heads/main' }}", "run after a failed check, on main only"},
 		{"DUE: ${{ needs.signing-key.outputs.due }}", "read what's due"},
 		{"RESULT: ${{ needs.signing-key.result }}", "read the check's result"},
-		{"./scripts/signing-key-reminder.sh", "run scripts/signing-key-reminder.sh"},
+		{"go run ./internal/tools/release signing-reminder", "run the signing reminder"},
 	} {
 		if !strings.Contains(reminder, check.text) {
 			return fmt.Errorf("signing-key-reminder doesn't %s", check.what)
@@ -815,7 +714,7 @@ func TestRotationReminderRejectsRegressions(t *testing.T) {
 		{"reminder skipped after a failed check", "if: ${{ always() && github.ref == 'refs/heads/main' }}\n    runs-on: ubuntu-latest\n    permissions:\n      issues: write", "if: ${{ github.ref == 'refs/heads/main' }}\n    runs-on: ubuntu-latest\n    permissions:\n      issues: write", "run after a failed check"},
 		{"reminder doesn't read the due keys", "DUE: ${{ needs.signing-key.outputs.due }}", "DUE: ''", "read what's due"},
 		{"reminder doesn't read the result", "RESULT: ${{ needs.signing-key.result }}", "RESULT: success", "read the check's result"},
-		{"reminder runs nothing", "./scripts/signing-key-reminder.sh", "true", "run scripts/signing-key-reminder.sh"},
+		{"reminder runs nothing", "go run ./internal/tools/release signing-reminder", "true", "run the signing reminder"},
 		{"reminder gone", "  signing-key-reminder:\n", "  other:\n", "no signing-key-reminder job"},
 	}
 	for _, tt := range tests {

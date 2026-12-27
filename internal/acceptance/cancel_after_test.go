@@ -1,17 +1,26 @@
 package acceptance
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
 
 // What a user sees after the cancel action stops a scale or an upgrade that
-// an apply had stopped waiting for, through the real CLI. The cluster is
-// `failed`, and the platform admits neither a scale nor an upgrade from there.
+// an apply had stopped waiting for, through the real CLI. After an upgrade,
+// or a scale the platform can't confirm it stopped before it changed the
+// cluster, the cluster is `failed`, and the platform admits neither a scale
+// nor an upgrade from there. API v1.3.1 settles a scale it stopped before it
+// changed the cluster `active` instead.
+
+// scaleCancelUnconfirmed has the fake settle a cancelled scale `failed`, as
+// API v1.3.1 does when it can't confirm the scale left the cluster unchanged.
+const scaleCancelUnconfirmed = "fake-scale-cancel-unconfirmed"
 
 func cancelledCluster(name, version, markers string, workers int) string {
 	return fmt.Sprintf(`
@@ -20,7 +29,7 @@ resource %q "test" {
   cluster_type = "%s/versions/%s"
   display_name = %q
   node_pool = {
-    "gpu-workers" = { node_count = %d }
+    "`+accWorkerPool+`" = { node_count = %d }
   }
   timeouts {
     update = "1s"
@@ -32,20 +41,67 @@ resource %q "test" {
 const clusterTypeV2ID = "22222222-2222-2222-2222-222222222222"
 
 // cancelAfterTimeout applies config, which has to time out, then cancels what
-// it left running with the action.
-func cancelAfterTimeout(t *testing.T, c *cliRun, name, config string) {
+// it left running with the action, and the cluster settles settled. Every
+// text on the way says where a cancel leaves a cluster, and the action's says
+// so before it cancels.
+func cancelAfterTimeout(t *testing.T, c *cliRun, name, config, settled string) {
 	t.Helper()
 	c.write(config)
-	if out, ok := c.run("apply", "-auto-approve"); ok {
+	out, ok := c.run("apply", "-auto-approve")
+	if ok {
 		t.Fatalf("the apply passed while the operation never settles:\n%s", out)
 	}
-	mustSay(t, "the action", invokeByCLI(t, name), "Cancelled operation")
-	checkFakeStateNow(t, name, "failed")
+	mustSay(t, "the timed-out apply", out, "which the platform then settles `failed`, or, from API v1.3.1, "+
+		"`active` with its old node counts after a scale it stopped before it changed the cluster")
+	mustSay(t, "the action", invokeByCLI(t, name), "Cancelled operation",
+		"is "+settled+", with nothing in flight",
+		"A cancelled create or upgrade leaves the cluster `failed`",
+		"so does a scale it can't confirm it stopped before it changed the cluster",
+		"a scale it stopped in time leaves the cluster `active` with its old node counts")
+	checkFakeStateNow(t, name, settled)
 }
 
-// A cancelled scale keeps the old node count. The next plan asks for the
-// scale again, and its apply fails, since the platform refuses a scale of a
-// `failed` cluster. Setting the count back plans clean.
+// A scale API v1.3.1 stopped before it changed the cluster leaves it `active`
+// with the old node count. The next plan asks for the scale again, and its
+// apply runs it.
+func TestAccAfterAScaleCancelledBeforeItChangedTheCluster(t *testing.T) {
+	t.Parallel()
+	// The cluster is cancelled with the action.
+	skipUnderOpenTofu(t, openTofuHasNoActions)
+	if runtime.GOOS == "windows" {
+		skipTest(t, "the CLI sequence runs on unix")
+	}
+	const name = "acc-cancelled-scale-unchanged"
+	c := newCLIRun(t)
+	c.write(cancelledCluster(name, clusterTypeV2ID, "acceptance", 1))
+	if out, ok := c.run("apply", "-auto-approve"); !ok {
+		t.Fatalf("create:\n%s", out)
+	}
+	t.Cleanup(func() {
+		if out, ok := c.run("destroy", "-auto-approve"); !ok {
+			t.Errorf("cleanup destroy failed:\n%s", out)
+		}
+	})
+	cancelAfterTimeout(t, c, name, cancelledCluster(name, clusterTypeV2ID, "acceptance "+neverSettles, 2), "active")
+
+	out, ok := c.run("plan")
+	if !ok {
+		t.Fatalf("the plan after the cancel was refused:\n%s", out)
+	}
+	mustSay(t, "the plan", out, "node_count = 1 -> 2", "0 to add, 1 to change, 0 to destroy")
+	c.write(cancelledCluster(name, clusterTypeV2ID, "acceptance", 2))
+	if out, ok = c.run("apply", "-auto-approve"); !ok {
+		t.Fatalf("the scale after the cancel failed:\n%s", out)
+	}
+	mustSay(t, "the apply", out, "0 added, 1 changed, 0 destroyed")
+	out, _ = c.run("plan")
+	mustSay(t, "the plan after the scale", out, "No changes.")
+}
+
+// A cancelled scale the platform can't confirm left the cluster unchanged
+// keeps the old node count and leaves the cluster `failed`. The next plan
+// asks for the scale again, and its apply fails, since the platform refuses a
+// scale of a `failed` cluster. Setting the count back plans clean.
 func TestAccAfterACancelledScale(t *testing.T) {
 	t.Parallel()
 	// The cluster is cancelled with the action.
@@ -64,8 +120,8 @@ func TestAccAfterACancelledScale(t *testing.T) {
 			t.Errorf("cleanup destroy failed:\n%s", out)
 		}
 	})
-	stuck := "acceptance " + neverSettles
-	cancelAfterTimeout(t, c, name, cancelledCluster(name, clusterTypeV2ID, stuck, 2))
+	stuck := "acceptance " + neverSettles + " " + scaleCancelUnconfirmed
+	cancelAfterTimeout(t, c, name, cancelledCluster(name, clusterTypeV2ID, stuck, 2), "failed")
 
 	out, ok := c.run("plan")
 	if !ok {
@@ -88,6 +144,7 @@ func TestAccAfterACancelledScale(t *testing.T) {
 // `terraform destroy`, which plans first, still removes the cluster. Naming
 // the old version again plans no change.
 func TestAccAfterACancelledUpgrade(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	// The cluster is cancelled with the action.
 	skipUnderOpenTofu(t, openTofuHasNoActions)
@@ -107,7 +164,7 @@ func TestAccAfterACancelledUpgrade(t *testing.T) {
 		}
 	})
 	newVersion := cancelledCluster(name, clusterTypeV3, held, 1)
-	cancelAfterTimeout(t, c, name, newVersion)
+	cancelAfterTimeout(t, c, name, newVersion, "failed")
 
 	refusal := []string{versionRefused, "does not retry an upgrade from `failed`",
 		"set `cluster_type` to \"" + clusterTypeRef + "/versions/" + clusterTypeV2ID + "\""}
@@ -154,7 +211,7 @@ resource %q "test" {
   display_name = %q%s
   tags         = { team = %q }
   node_pool = {
-    "gpu-workers" = { node_count = 1 }
+    "`+accWorkerPool+`" = { node_count = 1 }
   }
 }
 `, clusterType, name, clusterTypeRef, clusterTypeV2ID, displayName, description, team)
@@ -163,7 +220,7 @@ resource %q "test" {
 // checkFakeMetadata fails unless the fake holds what the apply sent.
 func checkFakeMetadata(t *testing.T, name, displayName, description, team string) {
 	t.Helper()
-	status, body, err := readFake("/v1/regions/us-texas-1/projects/demo/compute/clusters/" + name)
+	status, body, err := readFake("/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters/" + name)
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("reading %s from the fake: %d %v", name, status, err)
 	}
@@ -192,7 +249,7 @@ func TestAccAMetadataChangeToACancelledCluster(t *testing.T) {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
 	const name = "acc-cancelled-metadata"
-	stuck := "acceptance " + neverSettles
+	stuck := "acceptance " + neverSettles + " " + scaleCancelUnconfirmed
 	c := newCLIRun(t)
 	c.write(cancelledCluster(name, clusterTypeV2ID, "acceptance", 1))
 	if out, ok := c.run("apply", "-auto-approve"); !ok {
@@ -203,7 +260,7 @@ func TestAccAMetadataChangeToACancelledCluster(t *testing.T) {
 			t.Errorf("cleanup destroy failed:\n%s", out)
 		}
 	})
-	cancelAfterTimeout(t, c, name, cancelledCluster(name, clusterTypeV2ID, stuck, 2))
+	cancelAfterTimeout(t, c, name, cancelledCluster(name, clusterTypeV2ID, stuck, 2), "failed")
 
 	for _, step := range []struct{ what, displayName, description, team string }{
 		{"a tag change", stuck, "", "ml"},
@@ -261,4 +318,96 @@ func TestAccATagChangeToAnActiveCluster(t *testing.T) {
 	checkFakeStateNow(t, name, "active")
 	out, _ = c.run("plan")
 	mustSay(t, "the plan after the tag change", out, "No changes.")
+}
+
+// scaleExecution is the operation a cluster runs while it scales, "" until it
+// reads `updating` with one running.
+func scaleExecution(t *testing.T, name string) string {
+	t.Helper()
+	_, body, err := readFake(clusterAPIPath(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c struct {
+		State     string `json:"state"`
+		Operation struct {
+			ExecutionID string `json:"executionId"`
+			Status      string `json:"status"`
+		} `json:"operation"`
+	}
+	if err := json.Unmarshal(body, &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.State == "updating" && c.Operation.Status == "running" {
+		return c.Operation.ExecutionID
+	}
+	return ""
+}
+
+// Someone else cancels the scale an apply is waiting for, and API v1.3.1
+// stops it before it changed the cluster, which settles `active` with the old
+// count. The apply fails with the provider's own error saying so, state keeps
+// the count the platform has, and the next plan asks for the scale again,
+// which the next apply runs.
+func TestAccAScaleCancelledFromOutsideTheApply(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		skipTest(t, "the CLI sequence runs on unix")
+	}
+	const name = "acc-cancelled-from-outside"
+	c := newCLIRun(t)
+	c.write(cancelledCluster(name, clusterTypeV2ID, "acceptance", 1))
+	if out, ok := c.run("apply", "-auto-approve"); !ok {
+		t.Fatalf("create:\n%s", out)
+	}
+	t.Cleanup(func() {
+		if out, ok := c.run("destroy", "-auto-approve"); !ok {
+			t.Errorf("cleanup destroy failed:\n%s", out)
+		}
+	})
+	scale := strings.Replace(cancelledCluster(name, clusterTypeV2ID, "acceptance "+neverSettles, 2), `update = "1s"`, `update = "2m"`, 1)
+	c.write(scale)
+	apply := c.command("apply", "-auto-approve", "-no-color")
+	var printed bytes.Buffer
+	apply.Stdout, apply.Stderr = &printed, &printed
+	if err := apply.Start(); err != nil {
+		t.Fatal(err)
+	}
+	cancelled := false
+	for range 600 {
+		if execution := scaleExecution(t, name); execution != "" {
+			if err := postFake(clusterAPIPath(name)+"/cancel", fmt.Sprintf(`{"executionId":%q}`, execution)); err != nil {
+				t.Fatal(err)
+			}
+			cancelled = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	err := apply.Wait()
+	out := printed.String()
+	if !cancelled {
+		t.Fatalf("the scale never started:\n%s", out)
+	}
+	if err == nil {
+		t.Fatalf("the apply whose scale was cancelled passed:\n%s", out)
+	}
+	mustSay(t, "the apply", out, "The scale was cancelled", "still has 1 node(s) in `gpu-workers`",
+		"The next plan asks for the scale again")
+	if strings.Contains(out, "inconsistent result") {
+		t.Errorf("the apply left Terraform to report an inconsistent result:\n%s", out)
+	}
+	checkFakeStateNow(t, name, "active")
+
+	out, ok := c.run("plan")
+	if !ok {
+		t.Fatalf("the plan after the cancel was refused:\n%s", out)
+	}
+	mustSay(t, "the plan", out, "node_count = 1 -> 2", "0 to add, 1 to change, 0 to destroy")
+	c.write(cancelledCluster(name, clusterTypeV2ID, "acceptance", 2))
+	if out, ok = c.run("apply", "-auto-approve"); !ok {
+		t.Fatalf("the scale after the cancel failed:\n%s", out)
+	}
+	out, _ = c.run("plan")
+	mustSay(t, "the plan after the scale", out, "No changes.")
 }

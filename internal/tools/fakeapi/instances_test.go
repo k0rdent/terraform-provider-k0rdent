@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -273,5 +274,194 @@ func TestADeletedInstanceIsGone(t *testing.T) {
 		if rec.Code != want {
 			t.Errorf("reading a deleted instance with %q answered %d, want %d: %s", query, rec.Code, want, rec.Body)
 		}
+	}
+}
+
+// readGroup reads instance group g in r/p.
+func readGroup(t *testing.T, s *state) map[string]any {
+	t.Helper()
+	code, out := in(t, s.getInstanceGroup, http.MethodGet, "r", "p", map[string]string{"id": "g"}, "")
+	if code != http.StatusOK {
+		t.Fatalf("read the group: %d %v", code, out)
+	}
+	return out
+}
+
+// poolsOf is a group read's node pools by name.
+func poolsOf(t *testing.T, out map[string]any) map[string]map[string]any {
+	t.Helper()
+	pools := map[string]map[string]any{}
+	for _, p := range listOf(t, out["nodePools"]) {
+		pool := object(t, p)
+		pools[fmt.Sprint(pool["nodePool"])] = pool
+	}
+	return pools
+}
+
+// failedFiredGroup creates group g of two pools whose create fails after the
+// first pool's hosts started provisioning, and reads it until it settles,
+// returning every read.
+func failedFiredGroup(t *testing.T, s *state) []map[string]any {
+	t.Helper()
+	if code, out := in(t, s.createInstanceGroup, http.MethodPost, "r", "p", nil,
+		`{"id":"g","clusterType":"/v1/regions/r/compute/cluster-types/gpu-training","displayName":"`+createFailsFired+`",`+
+			`"nodePools":[{"nodePool":"control-plane","size":1},{"nodePool":"gpu-workers","size":2}]}`); code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	var reads []map[string]any
+	for range 6 * settleAfter {
+		out := readGroup(t, s)
+		reads = append(reads, out)
+		if out["state"] != "creating" {
+			return reads
+		}
+	}
+	t.Fatal("the group never settled")
+	return nil
+}
+
+// API v1.3.1: a create that fails after one pool's hosts started provisioning
+// gives back each pool that never did, `releasing` and then `released`, while
+// the group is still `creating`, and then reports `failed`, naming the kept
+// pool and the released ones. The kept pool holds its hosts.
+func TestAFailedCreateGivesBackThePoolsThatNeverStartedProvisioning(t *testing.T) {
+	s := newState()
+	reads := failedFiredGroup(t, s)
+	var phases []string
+	for _, out := range reads[:len(reads)-1] {
+		pools := poolsOf(t, out)
+		if phase, ok := pools["control-plane"]["reservationPhase"]; ok {
+			t.Errorf("the kept pool read phase %v", phase)
+		}
+		if phase, ok := pools["gpu-workers"]["reservationPhase"]; ok {
+			if out["statusReason"] != rollbackInFlight || out["stateMessage"] != rollbackInFlight {
+				t.Errorf("rolling back, the group says %v", out["statusReason"])
+			}
+			if len(phases) == 0 || phases[len(phases)-1] != phase {
+				phases = append(phases, fmt.Sprint(phase))
+			}
+		}
+	}
+	if fmt.Sprint(phases) != "[releasing released]" {
+		t.Errorf("the unfired pool read phases %v, want releasing then released", phases)
+	}
+	final := reads[len(reads)-1]
+	const want = "provisioning failed; node pool(s) control-plane were kept because their hosts had started " +
+		"provisioning; delete the group to remove them; node pool(s) gpu-workers were released"
+	if final["state"] != "failed" || final["statusReason"] != want || final["stateMessage"] != want {
+		t.Fatalf("settled: %v", final)
+	}
+	pools := poolsOf(t, final)
+	if pools["control-plane"]["notReadyCount"] != float64(1) || pools["gpu-workers"]["readyCount"] != nil ||
+		pools["control-plane"]["reservationPhase"] != nil || pools["gpu-workers"]["reservationPhase"] != nil {
+		t.Errorf("settled pools: %v", pools)
+	}
+}
+
+// The kept pool's host failed provisioning part-way, so its instance reads
+// `degraded`, with the API v1.3.1 stateMessage, until the group is deleted.
+func TestAHostThatFailedProvisioningPartWayReadsDegraded(t *testing.T) {
+	s := newState()
+	failedFiredGroup(t, s)
+	hosts := func(query string) []map[string]any {
+		t.Helper()
+		code, out := in(t, s.listInstances, http.MethodGet, "r", "p", nil, "")
+		if query != "" {
+			req := httptest.NewRequest(http.MethodGet, "/?"+query, nil)
+			req.SetPathValue("region", "r")
+			req.SetPathValue("project", "p")
+			rec := httptest.NewRecorder()
+			s.listInstances(rec, req)
+			code = rec.Code
+			out = nil
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if code != http.StatusOK {
+			t.Fatalf("list: %d %v", code, out)
+		}
+		var got []map[string]any
+		for _, in := range listOf(t, out["instances"]) {
+			got = append(got, object(t, in))
+		}
+		return got
+	}
+	got := hosts("")
+	if len(got) != 1 || got[0]["state"] != "degraded" || got[0]["stateMessage"] != provisionFailedPartWay {
+		t.Fatalf("the failed group's hosts read %v, want one degraded", got)
+	}
+	if code, out := in(t, s.deleteInstanceGroup, http.MethodDelete, "r", "p", map[string]string{"id": "g"}, ""); code != http.StatusNoContent {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	for range 4 * settleAfter {
+		if code, _ := in(t, s.getInstanceGroup, http.MethodGet, "r", "p", map[string]string{"id": "g"}, ""); code == http.StatusNotFound {
+			break
+		}
+	}
+	if got := hosts("showDeleted=true"); len(got) != 1 || got[0]["state"] != "deleted" {
+		t.Errorf("after the delete the hosts read %v", got)
+	}
+}
+
+// API v1.3.1 grants a group only the addresses its running members have. A
+// member being provisioned or `degraded` isn't checked and has none to give,
+// so a group of only those is refused with group_no_ready_hosts, a grant
+// stays on the old members through a scale and takes the new ones once they
+// run, and while no member gives an address the stored set is kept.
+func TestAGroupGrantTakesOnlyTheAddressesMembersHave(t *testing.T) {
+	s := newState()
+	failedFiredGroup(t, s)
+	consumer := `"consumers":[{"type":"instanceGroup","ref":"g","network":{"type":"ethernet"}}]`
+	code, out := in(t, s.createFileStore, http.MethodPost, "r", "p", nil,
+		`{"id":"fs","shareType":"general","capacityGiB":10,`+consumer+`}`)
+	if code != http.StatusUnprocessableEntity || !strings.Contains(errorMessage(out), "group_no_ready_hosts") {
+		t.Fatalf("a grant to a group of degraded hosts: %d %v", code, out)
+	}
+
+	s = newState()
+	if code, out := in(t, s.createInstanceGroup, http.MethodPost, "r", "p", nil, groupSized(2)); code != http.StatusCreated {
+		t.Fatalf("group: %d %v", code, out)
+	}
+	for range settleAfter {
+		readGroup(t, s)
+	}
+	g := s.scopes[scope{"r", "p"}].groups[at{id: "g"}]
+	if code, out := in(t, s.createFileStore, http.MethodPost, "r", "p", nil,
+		`{"id":"fs","shareType":"general","capacityGiB":10,`+consumer+`}`); code != http.StatusCreated {
+		t.Fatalf("store: %d %v", code, out)
+	}
+	grant := func() map[string]any {
+		t.Helper()
+		_, out := call(t, s.getFileStore, http.MethodGet, "fs", "")
+		return object(t, listOf(t, out["consumerStatus"])[0])
+	}
+	for range 2 * settleAfter {
+		grant()
+	}
+	if got := grant(); got["state"] != "active" || len(listOf(t, got["resolvedAddresses"])) != 2 {
+		t.Fatalf("granted: %v", got)
+	}
+	if code, out := in(t, s.scaleInstanceGroup, http.MethodPost, "r", "p", map[string]string{"id": "g"},
+		`{"nodePools":[{"nodePool":"workers","size":3}]}`); code != http.StatusOK {
+		t.Fatalf("scale: %d %v", code, out)
+	}
+	if got := grant(); got["state"] != "active" || len(listOf(t, got["resolvedAddresses"])) != 2 {
+		t.Errorf("while the new host provisions, the grant reads %v", got)
+	}
+	for range settleAfter {
+		readGroup(t, s)
+	}
+	for range 4 * settleAfter {
+		grant()
+	}
+	if got := grant(); got["state"] != "active" || len(listOf(t, got["resolvedAddresses"])) != 3 {
+		t.Errorf("once the host runs, the grant reads %v", got)
+	}
+
+	g.kept = "workers"
+	got := grant()
+	if got["state"] != "failed" || got["stateReason"] != "GROUP_NO_READY_HOSTS" || len(listOf(t, got["resolvedAddresses"])) != 3 {
+		t.Errorf("with no member addressed, the grant reads %v, want its stored three kept", got)
 	}
 }

@@ -17,10 +17,22 @@ const neverSettles = "fake-never-settles"
 // provisioner finishes a create the cancel reached too late to stop.
 const cancelLoses = "fake-cancel-loses"
 
+// scaleCancelUnconfirmed in a cluster's display name stands for a cancelled
+// scale whose outcome API v1.3.1 can't confirm was unchanged: the cluster
+// settles `failed` with reason `CANCELLED`, as every cancel did before. Without
+// it, a cancelled scale settles the v1.3.1 normal way, `active` and unchanged.
+const scaleCancelUnconfirmed = "fake-scale-cancel-unconfirmed"
+
+// scaleCancelledUnchanged is the stateMessage API v1.3.1 gives a cluster whose
+// scale was cancelled before it changed the cluster
+// (services/compute/internal/service/state.go, scaleCancelledUnchangedMessage).
+const scaleCancelledUnchanged = "Scale cancelled, nothing changed."
+
 // cancelCluster models `cancelCluster`: admitted only while `creating` or
 // `updating`, it answers 202 with the cluster still in that state and
 // `operation.status` `cancelling`. The cluster settles `failed` with reason
-// `CANCELLED` and `operation.status` `cancelled` settleAfter reads later, and
+// `CANCELLED` and `operation.status` `cancelled` settleAfter reads later, or,
+// for a scale on API v1.3.1, `active` with its counts unchanged, and
 // a delete in between is refused like any other while it is in flight. One
 // carrying cancelLoses settles as if the cancel never arrived.
 // Nothing the operation was doing lands, so an upgrade leaves the binding
@@ -50,8 +62,9 @@ func (s *state) cancelCluster(w http.ResponseWriter, r *http.Request) {
 	if c.op != nil {
 		running = c.op.executionID
 	}
-	// Retrying a cancel that already landed answers the settled cluster.
-	if c.state == "failed" && c.op != nil && c.op.status == "cancelled" && running == body.ExecutionID {
+	// Retrying a cancel that already landed answers the settled cluster,
+	// `failed`, or on v1.3.1 `active` after a scale it stopped.
+	if (c.state == "failed" || c.state == "active") && c.op != nil && c.op.status == "cancelled" && running == body.ExecutionID {
 		writeJSON(w, http.StatusOK, s.clusterBody(region, c, false))
 		return
 	}
@@ -90,6 +103,16 @@ func (c *cluster) settleCancel() bool {
 	c.reads = 0
 	if nameCarries(c.displayName, cancelLoses) {
 		c.complete()
+		return true
+	}
+	// API v1.3.1 (commit 931ef2b6f): a scale stopped before it changed the
+	// cluster settles `active` with the old counts, no stateReason, a fixed
+	// message, and an operation that reads `cancelled` with reason CANCELLED.
+	if c.targets != nil && c.upgradeTo == nil && !nameCarries(c.displayName, scaleCancelUnconfirmed) {
+		c.targets = nil
+		c.state, c.stateReason, c.stateMessage = "active", "", scaleCancelledUnchanged
+		c.finish("cancelled")
+		c.op.reason = "CANCELLED"
 		return true
 	}
 	// As v1.3.0-rc.3's failed settle does: the old count and version stay.

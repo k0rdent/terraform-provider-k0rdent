@@ -101,7 +101,7 @@ resource "k0rdent_kubernetes_cluster" "live" {
   project = local.project
 
   # The unversioned reference, unless `cluster_type_version` pins one.
-  # scripts/live.sh creates on the oldest version, then sets the newest to
+  # make live creates on the oldest version, then sets the newest to
   # upgrade in place.
   cluster_type = var.cluster_type_version == null ? data.k0rdent_cluster_type.chosen.self_link : "${data.k0rdent_cluster_type.chosen.self_link}/versions/${var.cluster_type_version}"
 
@@ -275,7 +275,7 @@ variable "project_id" {
 
 variable "cluster_name" {
   type        = string
-  description = "Cluster id. scripts/live.sh generates a unique one per run."
+  description = "Cluster id. make live generates a unique one per run."
   default     = "tf-live"
 }
 
@@ -287,7 +287,7 @@ variable "cluster_type_id" {
 
 variable "cluster_type_version" {
   type        = string
-  description = "Version id (a UUID) to pin `cluster_type` to. Null uses the unversioned reference, which binds the latest. scripts/live.sh sets it to run the upgrade step."
+  description = "Version id (a UUID) to pin `cluster_type` to. Null uses the unversioned reference, which binds the latest. make live sets it to run the upgrade step."
   default     = null
 }
 
@@ -398,7 +398,7 @@ output "scorecard" {
     )
 
     "Node pool scale" = local.worker_nodes > local.worker_floor ? format(
-      "yes. pool %s at %d nodes, up from its floor of %d; scripts/live.sh raises it again and re-plans",
+      "yes. pool %s at %d nodes, up from its floor of %d; make live raises it again and re-plans",
       local.worker_pool.id, local.worker_nodes, local.worker_floor,
       ) : format(
       "not exercised: the pool is at its floor of %d. Apply again with -var worker_nodes=%d to scale it",

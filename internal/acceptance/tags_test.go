@@ -120,9 +120,9 @@ func patchFake(path, body string) error {
 func TestAccDefaultTags(t *testing.T) {
 	t.Parallel()
 	const name = "acc-default-tags"
-	path := "/v1/regions/us-texas-1/projects/demo/networking/networks/" + name
+	path := "/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/networks/" + name
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -159,7 +159,7 @@ func TestAccDefaultTags(t *testing.T) {
 				Config:            taggedNetworkConfig(name, `{ env = "prod" }`, `{ env = "dev", team = "ml" }`),
 				ResourceName:      networkAddr,
 				ImportState:       true,
-				ImportStateId:     "us-texas-1/demo/" + name,
+				ImportStateId:     accRegion + "/" + accProject + "/" + name,
 				ImportStateVerify: true,
 			},
 			{
@@ -199,7 +199,7 @@ func TestAccDefaultTags(t *testing.T) {
 				Config:        taggedNetworkConfig(name, `{ env = "prod", owner = "pipeline" }`, `{ env = "prod", team = "ml" }`),
 				ResourceName:  networkAddr,
 				ImportState:   true,
-				ImportStateId: "us-texas-1/demo/" + name,
+				ImportStateId: accRegion + "/" + accProject + "/" + name,
 				ImportStateCheck: func(states []*terraform.InstanceState) error {
 					if len(states) != 1 {
 						return fmt.Errorf("imported %d states, want 1", len(states))
@@ -236,7 +236,7 @@ resource %q "test" {
 }
 `, networkType, name)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
@@ -264,7 +264,7 @@ resource %q "test" {
 func TestAccDefaultTagsReachEveryTaggedKind(t *testing.T) {
 	t.Parallel()
 	const cluster, network, sg, peer = "acc-dt-owner", "acc-dt-net", "acc-dt-sg", "acc-dt-peer"
-	const remote = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+	remote := "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 	config := func(defaults, peerTags string) string {
 		return withDefaultTags(defaults) +
 			clusterConfig(cluster, 1) +
@@ -289,7 +289,7 @@ resource %q "test" {
 	}
 	every := []string{clusterAddr, networkAddr, securityGroupAddr, peeringAddr}
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(peeringType, peeringPath),
@@ -366,7 +366,7 @@ func noTokenIn(addrs ...string) resource.TestCheckFunc {
 func TestAccDefaultTagsTakeOverAPeeringsTag(t *testing.T) {
 	t.Parallel()
 	const cluster, peer = "acc-dt-move-owner", "acc-dt-move"
-	const remote = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+	remote := "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 	config := func(defaults, peerTags string) string {
 		return withDefaultTags(defaults) + clusterConfig(cluster, 1) + fmt.Sprintf(`
 resource %q "test" {
@@ -379,7 +379,7 @@ resource %q "test" {
 `, peeringType, peer, cluster, remote, peerTags, clusterType)
 	}
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(peeringType, peeringPath),

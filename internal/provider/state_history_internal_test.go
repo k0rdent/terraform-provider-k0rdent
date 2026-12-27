@@ -1336,3 +1336,22 @@ func TestAStepAccountsForWhatWasAddedLater(t *testing.T) {
 		})
 	}
 }
+
+// addedAt is what was added to version v's shape after a release stored it.
+func (h stateHistory) addedAt(v int64) map[string]string {
+	if v < 1 || v > h.version() {
+		return nil
+	}
+	return h.steps[v-1].addedLater
+}
+
+// shapeUnchangedSince reports whether no step from version v onwards rewrites
+// a stored value, so that a state at v reads unchanged at the current version.
+func (h stateHistory) shapeUnchangedSince(v int64) bool {
+	for _, step := range h.steps[v:] {
+		if step.apply != nil {
+			return false
+		}
+	}
+	return true
+}

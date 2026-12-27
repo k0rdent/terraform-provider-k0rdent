@@ -25,11 +25,12 @@ var (
 // `org-empty` holds no project, so `projects` cannot report it. The list
 // does, at one row a page, and the project goes in it by the id read there.
 func TestAccOrganizationsGiveTheFirstProjectItsOrganization(t *testing.T) {
+	fakeOnly(t, "it reads the empty organization the fake seeds")
 	t.Parallel()
 	const id = "acc-first-project"
 	list, one := "data."+organizationsType+".all", "data."+organizationType+".empty"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(projectType, projectPath),
 		Steps: []resource.TestStep{{
@@ -61,7 +62,7 @@ resource %q "test" {
 // A filter on status reaches the platform: nothing in the fake is suspended.
 func TestAccOrganizationsFilterOnStatus(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf(`
@@ -79,7 +80,7 @@ data %q "suspended" {
 func TestAccAFileStoreGrantNarrowedToNoMemberIsRefused(t *testing.T) {
 	t.Parallel()
 	const group = "acc-narrowed-literal"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		// The store is refused, so only the group reaches state.
 		CheckDestroy: checkGone(instanceGroupType, instanceGroupPath),
@@ -113,7 +114,7 @@ func TestAccInstancesNarrowAFileStoreGrant(t *testing.T) {
 	list, one := "data."+instancesType+".group", "data."+instanceType+".first"
 	status := "consumer_status." + group + "."
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{{

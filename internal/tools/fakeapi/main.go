@@ -42,7 +42,7 @@
 // harness goes red. It cannot drift into silently agreeing with a stale
 // provider.
 //
-// Run it with `scripts/demo.sh`, which prints the port it chose.
+// Run it with `make demo`, which prints the port it chose.
 package main
 
 import (
@@ -56,6 +56,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"sort"
@@ -158,7 +159,17 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:0", "listen address; port 0 picks a free one")
 	secretsFile := flag.String("secrets-file", "", "write this run's credentials here, 0600; must not exist yet")
 	latency := flag.Duration("latency", 0, "hold every API request this long before answering it, as a real stack's round trip would")
+	withCaller := flag.Bool("exit-with-stdin", false, "exit when stdin closes, which it does when the process that started this one ends however it ends")
 	flag.Parse()
+	if *withCaller {
+		go func() {
+			if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+				log.Printf("fakeapi: reading stdin: %v", err)
+			}
+			log.Print("fakeapi: stdin closed, so the process that started this one is gone; exiting")
+			os.Exit(0)
+		}()
+	}
 
 	// Loopback only. This process mints tokens and serves whatever a run made.
 	host, _, hostErr := net.SplitHostPort(*addr)
@@ -500,6 +511,15 @@ type instanceGroup struct {
 	cancelled    bool // deleted while creating
 	released     bool // a delete started, so the SSH users are gone
 	teardownLost bool // a teardownFails group has already failed its one teardown
+
+	// A createFailsFired group's rollback, as API v1.3.1 runs it: rollback is
+	// 0 before it starts, then the reservationPhase its unfired pools read,
+	// `releasing` and then `released`. kept is the pool whose hosts started
+	// provisioning, which keeps them, each `degraded`, until the group is
+	// deleted. unfired are the pools given back.
+	rollback string
+	kept     string
+	unfired  []string
 }
 
 type state struct {
@@ -780,7 +800,7 @@ var catalog = []fakeClusterType{
 		// One pool, with an interface a security group can go on. The platform
 		// creates every pool on an instance group's ClusterType, and v0.1.0
 		// can't create a group from a type with a pool it doesn't name, so
-		// make upgrade-test builds full-everything from this one.
+		// the upgrade test builds full-everything from this one.
 		id:          "gpu-single",
 		displayName: "GPU single pool",
 		description: "A single worker pool that takes security groups.",
@@ -2376,6 +2396,8 @@ func advanceGroup(_ *objects, g *instanceGroup) bool {
 	case g.cancelled:
 		g.state = "failed"
 	case g.state == "creating" && nameCarries(g.displayName, createsForever):
+	case g.state == "creating" && nameCarries(g.displayName, createFailsFired):
+		g.rollBackUnfired()
 	case g.state == "creating" && nameCarries(g.displayName, createFails):
 		g.state, g.createFailed = "failed", true
 	default:
@@ -2384,6 +2406,58 @@ func advanceGroup(_ *objects, g *instanceGroup) bool {
 	}
 	return false
 }
+
+// rollBackUnfired is one settle step of a createFailsFired group's create,
+// as API v1.3.1 fails it (commits 336cbb6f6 and 3ccf7105c): provisioning failed
+// after the first pool with hosts, in name order, was fired. That pool is
+// kept, holding its hosts. Each other pool with hosts never started
+// provisioning, so it is given back, reading reservationPhase `releasing` and
+// then `released` while the group is still `creating`. Then the group reports
+// `failed`, the phases cleared, as every settle clears them
+// (instance_group_reconciler.sql, ClearInstanceGroupNodePoolProgress).
+func (g *instanceGroup) rollBackUnfired() {
+	switch g.rollback {
+	case "":
+		for _, pool := range sortedMapKeys(g.pools) {
+			switch {
+			case g.pools[pool] == 0:
+			case g.kept == "":
+				g.kept = pool
+			default:
+				g.unfired = append(g.unfired, pool)
+			}
+		}
+		g.rollback = "releasing"
+		if len(g.unfired) == 0 {
+			g.rollback = "released"
+		}
+	case "releasing":
+		g.rollback = "released"
+	default:
+		g.rollback = ""
+		g.state, g.held = "failed", map[string]int32{}
+		if g.kept != "" {
+			g.held[g.kept] = g.pools[g.kept]
+		}
+		g.provisioning = nil
+	}
+}
+
+// keptReason is the settled statusReason of a createFailsFired group, the
+// words of unfiredRollbackResult.CallerSafeReason on API v1.3.1.
+func (g *instanceGroup) keptReason() string {
+	reason := fmt.Sprintf("provisioning failed; node pool(s) %s were kept because their hosts had started "+
+		"provisioning; delete the group to remove them", g.kept)
+	if len(g.unfired) > 0 {
+		reason += fmt.Sprintf("; node pool(s) %s were released", strings.Join(g.unfired, ", "))
+	}
+	return reason
+}
+
+// rollbackInFlight is the statusReason API v1.3.1 derives for a `creating`
+// group whose pools read a rollback phase (instance_group_db_store.go,
+// rollbackInFlightReason).
+const rollbackInFlight = "provisioning failed; releasing the node pools that had not started provisioning"
 
 // groupFailsTeardown is the instance group's teardown outcome: a group named
 // teardownFails fails its first teardown and settles `failed`, with the users
@@ -2509,6 +2583,10 @@ const (
 	// create the platform can't reserve hosts for does. A cluster's operation
 	// finishes `failed` with reason RESERVATION_FAILED.
 	createFails = "fake-create-fails"
+	// An instance group's create fails after its first pool's hosts started
+	// provisioning, and gives back the pools that never did. See
+	// rollBackUnfired.
+	createFailsFired = "fake-create-fails-fired"
 	// A cluster's create settles `failed` with reason TIMEOUT, the way a run
 	// the platform watchdog stops does, and after watchdogReads more reads
 	// turns `active` on its own, as the contract says such a cluster may.
@@ -2752,6 +2830,17 @@ func (s *state) groupBody(region string, g *instanceGroup) map[string]any {
 		// desiredCount that is already the new target.
 		if held, ok := g.held[id]; ok {
 			pool["readyCount"], pool["notReadyCount"] = held, 0
+			// ASSUMPTION: a kept pool's hosts, each `degraded`, count as not
+			// ready, as readyCount counts only running hosts.
+			if id == g.kept && g.state == "failed" {
+				pool["readyCount"], pool["notReadyCount"] = 0, held
+			}
+		}
+		// ASSUMPTION: the fake gives a pool a reservationPhase only while a
+		// failed create gives it back. The contract has `acquiring` and
+		// `reserved` for every pool in flight, which no fake path reports yet.
+		if g.rollback != "" && slices.Contains(g.unfired, id) {
+			pool["reservationPhase"] = g.rollback
 		}
 		pools = append(pools, pool)
 	}
@@ -2787,6 +2876,18 @@ func (s *state) groupBody(region string, g *instanceGroup) map[string]any {
 		const message = "the operation could not be completed: not enough capacity is available"
 		body["stateMessage"], body["statusReason"] = message, message
 		body["stateReason"] = "INSUFFICIENT_CAPACITY"
+	}
+	if g.state == "creating" && g.rollback != "" && len(g.unfired) > 0 {
+		// The same one value as the settled reason
+		// (instance_group_db_store.go:1461).
+		body["stateMessage"], body["statusReason"] = rollbackInFlight, rollbackInFlight
+	}
+	if g.state == "failed" && g.kept != "" {
+		message := g.keptReason()
+		body["stateMessage"], body["statusReason"] = message, message
+		// ASSUMPTION: the provision error carries no failure code, which
+		// failure.Classify reports as INTERNAL.
+		body["stateReason"] = "INTERNAL"
 	}
 	// "Present while state is `creating`, `updating`, or `deleting`, and
 	// while state is `failed` when an execution was attempted; absent when

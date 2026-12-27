@@ -4,7 +4,8 @@ name: Check release signing
 # it against the committed docs/signing-key.asc. Run it after any change to
 # the key or its secrets, and before the first release on a new subkey. A
 # release finds out the same things, but only once its tag exists, and a tag
-# can't be deleted. scripts/check-signing-key.sh lists what it checks.
+# can't be deleted. internal/tools/release/signingkey.go lists what it
+# checks.
 on:
   workflow_dispatch:
 
@@ -36,6 +37,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      # No cache: a restored cache another job wrote could shape what runs
+      # beside the key, as in the release's signing job.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version-file: .go-release-version
+          cache: false
       - name: Sign and verify with the release key
         env:
           GPG_PRIVATE_KEY: ${{ secrets.TERRAFORM_PROVIDER_GPG_PRIVATE_KEY }}
@@ -53,7 +60,7 @@ jobs:
           # world-readable for the moment in between.
           ( umask 077; printf '%s' "$GPG_PASSPHRASE" > "$RUNNER_TEMP/gpg-passphrase" )
           GNUPGHOME="$RUNNER_TEMP/gnupg" GPG_PASSPHRASE_FILE="$RUNNER_TEMP/gpg-passphrase" \
-            ./scripts/check-signing-key.sh secret docs/signing-key.asc
+            go run ./internal/tools/release signing-key secret docs/signing-key.asc
       - name: Remove the passphrase file
         if: always()
         run: rm -f "$RUNNER_TEMP/gpg-passphrase"

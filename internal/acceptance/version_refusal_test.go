@@ -12,7 +12,7 @@ import (
 
 // The version changes a cluster can't take: an earlier version, and any
 // other version while the platform reports the cluster `failed`.
-const (
+var (
 	versionOne   = clusterTypeRef + "/versions/11111111-1111-1111-1111-111111111111"
 	versionThree = clusterTypeRef + "/versions/33333333-3333-3333-3333-333333333333"
 	// versionRefused is the plan's warning and the apply's error.
@@ -29,7 +29,7 @@ resource %q "test" {
   display_name        = %q
   storage_ceiling_gib = %d
   node_pool = {
-    "gpu-workers" = { node_count = %d }
+    "`+accWorkerPool+`" = { node_count = %d }
   }
 }
 `, clusterType, name, ref, display, ceiling, workers)
@@ -85,6 +85,7 @@ func clusterWrites(t *testing.T, path string) func(step string) {
 //  4. `terraform apply` exits 1 with the refusal and sends nothing
 //  5. the platform's cluster is as it was, and `terraform destroy` removes it
 func TestAccARefusedVersionChangeWarnsAtPlanAndFailsAtApply(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -153,7 +154,7 @@ func TestAccARefusedVersionChangeWarnsAtPlanAndFailsAtApply(t *testing.T) {
 			}
 			workers := -1
 			for _, p := range got.NodePools {
-				if p.ID == "gpu-workers" {
+				if p.ID == accWorkerPool {
 					workers = p.NodeCount
 				}
 			}

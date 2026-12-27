@@ -22,7 +22,7 @@ var (
 func TestAccNetworkAndSubnetDataSources(t *testing.T) {
 	t.Parallel()
 	const network, subnet = "acc-fabric-read", "acc-sub-read"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -81,7 +81,7 @@ data %q "vpc_default" {
 func TestAccSecurityGroupDataSourceTellsOwnedFromTenant(t *testing.T) {
 	t.Parallel()
 	const cluster, group = "acc-sg-read-owner", "acc-sg-read"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(securityGroupType, securityGroupPath),
@@ -114,8 +114,8 @@ data %q "read" {
 				resource.TestCheckResourceAttr(securityGroupDataAddr, "egress.0.destination_prefix", "0.0.0.0/0"),
 
 				resource.TestCheckResourceAttr(defaultGroupDataAddr, "owner_kind", "vpc"),
-				resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "owner_id", isUIDOf("demo", "vpc-"+cluster)),
-				resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "id", isDefaultGroupOf("demo", "vpc-"+cluster)),
+				resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "owner_id", isUIDOf(accProject, "vpc-"+cluster)),
+				resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "id", isDefaultGroupOf(accProject, "vpc-"+cluster)),
 				resource.TestMatchResourceAttr(defaultGroupDataAddr, "id", regexp.MustCompile(`^vpc-`+cluster+`-[0-9a-f]{8}-default$`)),
 				resource.TestCheckResourceAttr(defaultGroupDataAddr, "display_name", "Default (vpc-"+cluster+")"),
 				resource.TestMatchResourceAttr(defaultGroupDataAddr, "description", regexp.MustCompile(`^Platform-managed default security group for VPC vpc-`+cluster+`\. `)),
@@ -141,7 +141,7 @@ data %q "read" {
 func TestAccAVPCWithNoSubnetsReadsWithNoGroups(t *testing.T) {
 	t.Parallel()
 	const cluster = "acc-sg-read-no-subnets"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{{
@@ -165,8 +165,8 @@ output "groups" {
 func TestAccVPCPeeringDataSource(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-peer-read-owner", "acc-to-inference-read"
-	const remote = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
-	resource.Test(t, resource.TestCase{
+	var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(peeringType, peeringPath),
@@ -197,7 +197,7 @@ func TestAccSubnetsDataSourceReadsEveryPage(t *testing.T) {
 	const network = "acc-fabric-pages"
 	subnetsType := provider.ResourceName("subnets")
 	subnetsAddr := "data." + subnetsType + ".all"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(subnetType, subnetPath),
@@ -209,7 +209,7 @@ resource %q "page" {
   count         = 3
   id            = "acc-sub-page-${count.index}"
   network       = %s.test.id
-  address_pool  = "/v1/regions/us-texas-1/networking/address-pools/tenant"
+  address_pool  = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
   prefix_length = 24
 }
 

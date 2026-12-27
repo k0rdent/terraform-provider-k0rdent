@@ -16,7 +16,7 @@ import (
 
 func TestSubnetDataReadsTagsAndTheStableReason(t *testing.T) {
 	var data subnetDataSourceModel
-	diags := data.fill(context.Background(), decodeInto[k0rdent.Subnet](t, `{"id":"s","uid":"00000000-0000-4000-8000-000000000002",
+	diags := data.fill(decodeInto[k0rdent.Subnet](t, `{"id":"s","uid":"00000000-0000-4000-8000-000000000002",
 		"selfLink":"/s","network":"/n","addressPool":"/p","prefixLength":24,"state":"failed",
 		"stateReason":"INVALID_CONFIGURATION","statusReason":"free text","tags":{"team":"ml"}}`))
 	if diags.HasError() {
@@ -32,7 +32,7 @@ func TestSubnetDataReadsTagsAndTheStableReason(t *testing.T) {
 
 func TestSubnetDataLeavesAbsentTagsNull(t *testing.T) {
 	var data subnetDataSourceModel
-	if diags := data.fill(context.Background(), decodeInto[k0rdent.Subnet](t, `{"id":"s","uid":"00000000-0000-4000-8000-000000000002",
+	if diags := data.fill(decodeInto[k0rdent.Subnet](t, `{"id":"s","uid":"00000000-0000-4000-8000-000000000002",
 		"selfLink":"/s","network":"/n","addressPool":"/p","prefixLength":24}`)); diags.HasError() {
 		t.Fatal(diags)
 	}

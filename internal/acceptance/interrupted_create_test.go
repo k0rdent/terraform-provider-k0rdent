@@ -179,14 +179,14 @@ func TestAccAKilledCreateIsTakenBackByTheImportItsErrorGives(t *testing.T) {
 	mustSay(t, "the plan", out, "1 to add, 0 to change, 0 to destroy", "If this state doesn't hold it",
 		`the create fails with "already exists" and nothing is deleted. If another configuration or `+
 			"workspace manages it, choose another `id` for this one. If none does, import it",
-		"terraform import <address> us-texas-1/demo/"+name)
+		"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
 
 	out, ok = c.run("apply", "-auto-approve")
 	if ok {
 		t.Fatalf("the apply over the killed run's cluster passed:\n%s", out)
 	}
 	mustSay(t, "the apply", out, "already exists", "an apply stopped before it could save state",
-		"terraform import <address> us-texas-1/demo/"+name)
+		"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
 
 	importID := regexp.MustCompile(`terraform import <address> (\S+)`).FindStringSubmatch(
 		strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " "))
@@ -213,13 +213,14 @@ func TestAccAKilledCreateIsTakenBackByTheImportItsErrorGives(t *testing.T) {
 // carries no create token. The refusal says to untaint first, and doing that
 // lets the destroy remove it.
 func TestAccATaintedImportIsDestroyedTheWayItsRefusalSays(t *testing.T) {
+	fakeOnly(t, "it makes a cluster out of band at a version only the fake seeds")
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
 	const name = "acc-tainted-import"
 	c := newCLIRun(t)
-	if err := postFake("/v1/regions/us-texas-1/projects/demo/compute/clusters", fmt.Sprintf(
+	if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters", fmt.Sprintf(
 		`{"id":%q,"clusterType":%q,"displayName":"made elsewhere"}`, name, clusterTypeV2)); err != nil {
 		t.Fatal(err)
 	}
@@ -303,6 +304,12 @@ func cancelAndRemoveClusterFromFake(t *testing.T, path string) {
 func removeFromFake(t *testing.T, name string) {
 	t.Helper()
 	status, body, err := callFake(http.MethodDelete, clusterAPIPath(name))
+	// A real cluster refuses a delete with a 409 while it's still being
+	// created, and nothing else would remove it.
+	for deadline := time.Now().Add(3 * time.Minute); realAPI && err == nil && status == http.StatusConflict && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Second)
+		status, body, err = callFake(http.MethodDelete, clusterAPIPath(name))
+	}
 	if err != nil || (status >= 300 && status != http.StatusNotFound && status != http.StatusConflict) {
 		t.Logf("cleanup of %s: %d %s %v", name, status, body, err)
 	}
