@@ -304,17 +304,8 @@ func planTagsAllAtCreation(ctx context.Context, meta *Meta, noun string, req res
 		return
 	}
 
-	var tags, held types.Map
-	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("tags"), &tags)...)
-	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(tagsAllAttribute), &held)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(tagsAllAttribute), held)...)
-
-	want, diags := meta.defaultTags().merge(ctx, tags)
-	resp.Diagnostics.Append(diags...)
-	if want.IsUnknown() || held.IsNull() || want.Equal(held) {
+	_, want, held, ok := holdTagsAll(ctx, meta, req, resp)
+	if !ok || held.IsNull() || want.Equal(held) {
 		return
 	}
 	resp.Diagnostics.AddAttributeWarning(path.Root(tagsAllAttribute),
@@ -323,6 +314,22 @@ func planTagsAllAtCreation(ctx context.Context, meta *Meta, noun string, req res
 			"when it's created, so a change to the defaults isn't applied to one that exists. "+
 			"`terraform apply -replace` recreates it with the new tags.",
 			defaultTagsAttribute, describeTags(want), describeTags(held), noun))
+}
+
+// holdTagsAll plans `tags_all` as prior state holds it, for a kind the
+// provider's defaults don't reach. It reports the planned `tags`, what the
+// defaults would make `tags_all`, and the value held, and false when either
+// can't be told yet.
+func holdTagsAll(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) (tags, want, held types.Map, ok bool) {
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("tags"), &tags)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(tagsAllAttribute), &held)...)
+	if resp.Diagnostics.HasError() {
+		return tags, want, held, false
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(tagsAllAttribute), held)...)
+	want, diags := meta.defaultTags().merge(ctx, tags)
+	resp.Diagnostics.Append(diags...)
+	return tags, want, held, !want.IsUnknown()
 }
 
 // describeTags is a map of tags as a plan reader would write it.
@@ -437,13 +444,9 @@ func tagsAllSchemaAttribute(note string) schema.MapAttribute {
 // reservedTagKey refuses the create token's key in a map of tags. The
 // provider writes that key on every create and takes it out of every read, so
 // a value set in configuration would vanish from state on the first refresh.
-type reservedTagKey struct{}
+type reservedTagKey struct{ described }
 
-func (reservedTagKey) Description(context.Context) string {
-	return "The key `" + createTokenTag() + "` is the provider's own."
-}
-
-func (v reservedTagKey) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+var reservedTags = reservedTagKey{described("The key `" + createTokenTag() + "` is the provider's own.")}
 
 func (reservedTagKey) ValidateMap(_ context.Context, req validator.MapRequest, resp *validator.MapResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {

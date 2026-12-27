@@ -109,7 +109,7 @@ func (a *instancePowerAction) Schema(ctx context.Context, _ action.SchemaRequest
 				Required: true,
 				MarkdownDescription: "The instance whose machine to act on, as the `" +
 					ResourceName(instancesDataSourceSuffix) + "` data source reports its `id`.",
-				Validators: []validator.String{urlSafeIdentifier{}, stringvalidator.RegexMatches(instanceIDPattern,
+				Validators: []validator.String{urlSafeIdentifier, stringvalidator.RegexMatches(instanceIDPattern,
 					"must be inst- and 32 lower-case hex digits, as the instances data source reports it")},
 			},
 			"action": schema.StringAttribute{
@@ -124,12 +124,12 @@ func (a *instancePowerAction) Schema(ctx context.Context, _ action.SchemaRequest
 			"region": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Region the instance is in. Defaults to the provider's `region`.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"project": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Project the instance is in. Defaults to the provider's `project`.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 		},
 		Blocks: map[string]schema.Block{
@@ -155,16 +155,10 @@ func (a *instancePowerAction) ModifyPlan(ctx context.Context, req action.ModifyP
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	for _, v := range []types.String{data.InstanceID, data.Action, data.Region, data.Project} {
-		if v.IsUnknown() {
-			return
-		}
-	}
-	if data.InstanceID.IsNull() || data.Action.IsNull() {
+	if data.InstanceID.IsNull() || data.InstanceID.IsUnknown() || data.Action.IsNull() || data.Action.IsUnknown() {
 		return
 	}
-	var scope diag.Diagnostics
-	target, ok := resolveScope(a.meta, data.Region, data.Project, &scope)
+	target, ok := knownTarget(a.meta, data.Region, data.Project)
 	if !ok {
 		return // the invoke reports it
 	}

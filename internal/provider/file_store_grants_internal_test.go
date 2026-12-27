@@ -129,24 +129,24 @@ func TestRefusedDriftAccumulatesAcrossGroups(t *testing.T) {
 	var diags diag.Diagnostics
 
 	for _, ref := range configured {
-		refused := readRefused(ctx, private, &diags)
+		refused := readRefused(ctx, private)
 		refused.remember(report, []string{ref})
 		diags.Append(writeRefused(ctx, private, refused)...)
 	}
-	if v := judgeGrants(report, configured, readRefused(ctx, private, &diags)); len(v.resend) != 0 {
+	if v := judgeGrants(report, configured, readRefused(ctx, private)); len(v.resend) != 0 {
 		t.Errorf("still proposing %v after both were refused", v.resend)
 	}
 
-	refused := readRefused(ctx, private, &diags)
+	refused := readRefused(ctx, private)
 	refused.forget([]string{"b"})
 	diags.Append(writeRefused(ctx, private, refused)...)
-	v := judgeGrants(report, configured, readRefused(ctx, private, &diags))
+	v := judgeGrants(report, configured, readRefused(ctx, private))
 	sameRefs(t, "after b went through, resend", v.resend, "b")
 
-	refused = readRefused(ctx, private, &diags)
+	refused = readRefused(ctx, private)
 	refused.forget([]string{"a"})
 	diags.Append(writeRefused(ctx, private, refused)...)
-	if _, kept := private[refusedDriftKey]; kept {
+	if _, kept := private[refusedDriftKey.name]; kept {
 		t.Error("an empty memory was written instead of cleared")
 	}
 	if diags.HasError() {

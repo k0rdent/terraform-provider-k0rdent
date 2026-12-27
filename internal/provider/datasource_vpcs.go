@@ -74,7 +74,7 @@ func dataSourceRegionAttribute() schema.StringAttribute {
 		Optional:            true,
 		Computed:            true,
 		MarkdownDescription: "Region to read. Defaults to the provider's `region`.",
-		Validators:          []validator.String{urlSafeIdentifier{}},
+		Validators:          []validator.String{urlSafeIdentifier},
 	}
 }
 
@@ -84,7 +84,7 @@ func dataSourceProjectAttribute() schema.StringAttribute {
 		Optional:            true,
 		Computed:            true,
 		MarkdownDescription: "Project to read. Defaults to the provider's `project`.",
-		Validators:          []validator.String{urlSafeIdentifier{}},
+		Validators:          []validator.String{urlSafeIdentifier},
 	}
 }
 
@@ -255,7 +255,7 @@ func (d *vpcDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, re
 	attrs["id"] = schema.StringAttribute{
 		Required:            true,
 		MarkdownDescription: "The VPC's name.",
-		Validators:          []validator.String{urlSafeIdentifier{}},
+		Validators:          []validator.String{urlSafeIdentifier},
 	}
 	attrs["region"] = dataSourceRegionAttribute()
 	attrs["project"] = dataSourceProjectAttribute()

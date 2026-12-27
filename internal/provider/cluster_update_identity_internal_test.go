@@ -433,7 +433,7 @@ func TestResumeReadErrorIsNoFailedCreate(t *testing.T) {
 		return http.StatusOK
 	}}
 	kept := map[string]tftypes.Value{"uid": str(identityHeld), "state": str("creating"), onCreateTimeoutAttribute: str(createTimeoutKeeps)}
-	resp := p.update(t, kept, kept)
+	resp := p.update(t, kept, with(kept, map[string]tftypes.Value{"state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)}))
 	text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
 	if p.gets < 2 || !strings.Contains(text, "Could not finish waiting for the cluster's create") ||
 		!strings.Contains(text, "Plan again with the same configuration") || strings.Contains(text, "create failed") ||
@@ -478,7 +478,7 @@ func TestResumeReadbackRejectsIdentityBeforeReadiness(t *testing.T) {
 		return http.StatusOK
 	}}
 	kept := map[string]tftypes.Value{"uid": str(identityHeld), "state": str("creating"), onCreateTimeoutAttribute: str(createTimeoutKeeps)}
-	resp := p.update(t, kept, kept)
+	resp := p.update(t, kept, with(kept, map[string]tftypes.Value{"state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)}))
 	text := diagText(resp.Diagnostics)
 	if calls := p.writes(); p.gets != 3 || len(calls) != 0 || len(resp.Diagnostics.Errors()) != 1 || !strings.Contains(text, "readback returned UID") {
 		t.Errorf("after %d reads and writes %v:\n%s", p.gets, calls, text)
@@ -661,7 +661,7 @@ func TestAResumeThatReadsDeletedIsNoFailedCreate(t *testing.T) {
 		return http.StatusOK
 	}}
 	kept := map[string]tftypes.Value{"uid": str(identityHeld), "state": str("creating"), onCreateTimeoutAttribute: str(createTimeoutKeeps)}
-	resp := p.update(t, kept, kept)
+	resp := p.update(t, kept, with(kept, map[string]tftypes.Value{"state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)}))
 	text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
 	if !strings.Contains(text, "The cluster was deleted while its create was waited for") || strings.Contains(text, "create failed") ||
 		strings.Contains(text, "-replace") || len(p.writes()) != 0 {

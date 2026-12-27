@@ -13,7 +13,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -32,35 +31,21 @@ import (
 // for you and so accepts `10.0.0.5/24` silently. The platform does not: the
 // contract says host bits must be zero, and a rule written with the wrong one
 // filters something other than what it reads as.
-type cidrHostBitsZero struct{}
-
-func (cidrHostBitsZero) Description(context.Context) string {
-	return "must be a CIDR prefix with all host bits zero, such as `10.0.0.0/24`"
-}
-
-func (v cidrHostBitsZero) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
-
-func (cidrHostBitsZero) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	raw := req.ConfigValue.ValueString()
-
-	prefix, err := netip.ParsePrefix(raw)
-	if err != nil {
-		// Local: configuration validation, no request made.
-		resp.Diagnostics.AddAttributeError(req.Path, "Not a CIDR prefix",
-			fmt.Sprintf("%q is not an address and prefix length, such as `10.0.0.0/24` or `::/0`.", raw))
-		return
-	}
-	if prefix.Masked() != prefix {
-		// Local: as above.
-		resp.Diagnostics.AddAttributeError(req.Path, "CIDR prefix has host bits set",
-			fmt.Sprintf("%q sets bits below its prefix length. The platform rejects it. Write %q.",
-				raw, prefix.Masked()))
-	}
+var cidrHostBitsZero = stringCheck{
+	described: "must be a CIDR prefix with all host bits zero, such as `10.0.0.0/24`",
+	check: func(raw string) (string, string) {
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return "Not a CIDR prefix",
+				fmt.Sprintf("%q is not an address and prefix length, such as `10.0.0.0/24` or `::/0`.", raw)
+		}
+		if prefix.Masked() != prefix {
+			return "CIDR prefix has host bits set",
+				fmt.Sprintf("%q sets bits below its prefix length. The platform rejects it. Write %q.",
+					raw, prefix.Masked())
+		}
+		return "", ""
+	},
 }
 
 // portRange accepts a single port or an inclusive `low-high` range.
@@ -68,44 +53,28 @@ func (cidrHostBitsZero) ValidateString(_ context.Context, req validator.StringRe
 // A string rather than a number because the contract models it as one, and a
 // range has to be expressible. Ordering is checked here too: `443-80` parses as
 // two valid ports and matches nothing.
-type portRange struct{}
-
-func (portRange) Description(context.Context) string {
-	return "must be a port (`\"80\"`) or an inclusive range (`\"80-81\"`)"
-}
-
-func (v portRange) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
-
-func (portRange) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	raw := req.ConfigValue.ValueString()
-
-	low, high, isRange := strings.Cut(raw, "-")
-	lowPort, err := parsePort(low)
-	if err != nil {
-		// Local: configuration validation, no request made.
-		resp.Diagnostics.AddAttributeError(req.Path, "Not a port range", err.Error())
-		return
-	}
-	if !isRange {
-		return
-	}
-	highPort, err := parsePort(high)
-	if err != nil {
-		// Local: as above.
-		resp.Diagnostics.AddAttributeError(req.Path, "Not a port range", err.Error())
-		return
-	}
-	if highPort < lowPort {
-		// Local: as above.
-		resp.Diagnostics.AddAttributeError(req.Path, "Port range runs backwards",
-			fmt.Sprintf("%q ends below where it starts, so it matches no port. Write %q.",
-				raw, fmt.Sprintf("%d-%d", highPort, lowPort)))
-	}
+var portRange = stringCheck{
+	described: "must be a port (`\"80\"`) or an inclusive range (`\"80-81\"`)",
+	check: func(raw string) (string, string) {
+		low, high, isRange := strings.Cut(raw, "-")
+		lowPort, err := parsePort(low)
+		if err != nil {
+			return "Not a port range", err.Error()
+		}
+		if !isRange {
+			return "", ""
+		}
+		highPort, err := parsePort(high)
+		if err != nil {
+			return "Not a port range", err.Error()
+		}
+		if highPort < lowPort {
+			return "Port range runs backwards",
+				fmt.Sprintf("%q ends below where it starts, so it matches no port. Write %q.",
+					raw, fmt.Sprintf("%d-%d", highPort, lowPort))
+		}
+		return "", ""
+	},
 }
 
 // parsePort takes digits only. strconv.Atoi alone takes a sign, so `+80`
@@ -199,18 +168,11 @@ func planTagsAllOwned(ctx context.Context, meta *Meta, noun, attribute, owned st
 		planTagsAll(ctx, meta, req, resp)
 		return
 	}
-	var tags, prior, held types.Map
-	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("tags"), &tags)...)
+	var prior types.Map
 	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("tags"), &prior)...)
-	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(tagsAllAttribute), &held)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(tagsAllAttribute), held)...)
-	want, diags := meta.defaultTags().merge(ctx, tags)
-	resp.Diagnostics.Append(diags...)
+	tags, want, held, ok := holdTagsAll(ctx, meta, req, resp)
 	// A change to `tags` itself is refused by refusePlatformOwned instead.
-	if want.IsUnknown() || !tags.Equal(prior) || maps.Equal(stringElements(want), stringElements(held)) {
+	if !ok || !tags.Equal(prior) || maps.Equal(stringElements(want), stringElements(held)) {
 		return
 	}
 	// Local: decided from the provider block and prior state.
@@ -289,31 +251,19 @@ func platformOwner(ctx context.Context, attribute, owned string, state tfsdk.Sta
 // See validatePathSegment for the measurement behind the pattern. The short
 // version: the generated client escapes `/` and not `.`, and the request
 // builder ends in RFC 3986 reference resolution, which removes dot segments.
-type urlSafeIdentifier struct{}
-
-func (urlSafeIdentifier) Description(context.Context) string {
-	return "must be lower-case letters, digits and hyphens, starting with a letter and not " +
-		"ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL"
-}
-
-func (v urlSafeIdentifier) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
-
-func (urlSafeIdentifier) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	raw := req.ConfigValue.ValueString()
-	if pathSegment.MatchString(raw) {
-		return
-	}
-	// Local: configuration validation, no request made.
-	resp.Diagnostics.AddAttributeError(req.Path, "Not a valid identifier",
-		fmt.Sprintf("%q has to match `[a-z]([-a-z0-9]*[a-z0-9])?`: lower-case letters, digits and "+
-			"hyphens, starting with a letter. It becomes a segment of the request URL, and a "+
-			"value carrying `.`, `..`, `/`, `?` or `#` rewrites that URL instead of filling "+
-			"the segment.", raw))
+var urlSafeIdentifier = stringCheck{
+	described: "must be lower-case letters, digits and hyphens, starting with a letter and not " +
+		"ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL",
+	check: func(raw string) (string, string) {
+		if pathSegment.MatchString(raw) {
+			return "", ""
+		}
+		return "Not a valid identifier",
+			fmt.Sprintf("%q has to match `[a-z]([-a-z0-9]*[a-z0-9])?`: lower-case letters, digits and "+
+				"hyphens, starting with a letter. It becomes a segment of the request URL, and a "+
+				"value carrying `.`, `..`, `/`, `?` or `#` rewrites that URL instead of filling "+
+				"the segment.", raw)
+	},
 }
 
 // positiveDuration is the check on a timeout. The timeouts library accepts any
@@ -321,27 +271,14 @@ func (urlSafeIdentifier) ValidateString(_ context.Context, req validator.StringR
 // with the provider's default without a word, so a configuration that meant
 // "no limit" would get 30 minutes. Refused at plan time instead, with the
 // reason.
-type positiveDuration struct{}
-
-func (positiveDuration) Description(context.Context) string {
-	return "must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`"
-}
-
-func (v positiveDuration) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
-
-func (positiveDuration) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	raw := req.ConfigValue.ValueString()
-	d, err := time.ParseDuration(raw)
-	if err == nil && d > 0 {
-		return
-	}
-	// Local: configuration validation, no request made.
-	resp.Diagnostics.AddAttributeError(req.Path, "Not a usable timeout",
-		fmt.Sprintf("%q isn't a positive duration. Write one such as `45m`, `2h` or `1h30m`. Leave the "+
-			"entry out to use the provider's `operation_timeout` instead.", raw))
+var positiveDuration = stringCheck{
+	described: "must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`",
+	check: func(raw string) (string, string) {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return "", ""
+		}
+		return "Not a usable timeout",
+			fmt.Sprintf("%q isn't a positive duration. Write one such as `45m`, `2h` or `1h30m`. Leave the "+
+				"entry out to use the provider's `operation_timeout` instead.", raw)
+	},
 }

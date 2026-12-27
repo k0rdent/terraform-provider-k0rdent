@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -116,14 +115,6 @@ func regionMismatchAdvice(apiErr *k0rdent.APIError) string {
 		"or in the provider block.", project, asked, ResourceName(projectDataSourceSuffix))
 }
 
-// projectRegionMemo is each project's region as this provider process read
-// it, so a plan with many resources in one project reads the project list
-// once. A failed read isn't kept.
-type projectRegionMemo struct {
-	mu   sync.Mutex
-	seen map[string]projectRegionAnswer
-}
-
 type projectRegionAnswer struct {
 	region string
 	known  bool
@@ -134,34 +125,26 @@ type projectRegionAnswer struct {
 // show, one made before regions were required, and one whose id two
 // organizations hold in different regions: the platform decides those.
 func (m *Meta) projectRegion(ctx context.Context, project string) (string, bool) {
-	m.projectRegions.mu.Lock()
-	defer m.projectRegions.mu.Unlock()
-	if got, ok := m.projectRegions.seen[project]; ok {
-		return got.region, got.known
-	}
-	search := project
-	params := k0rdent.ListProjectsParams{Search: &search}
-	rows, err := readProjects(ctx, m, params)
-	if err != nil {
-		tflog.Debug(ctx, "could not read the project list for the project's region",
-			map[string]any{"project": project, "error": redactDiagnosticText(err.Error())})
-		return "", false
-	}
-	answer := projectRegionAnswer{}
-	for _, p := range rows {
-		if deref(p.Id) != project || deref(p.Region) == "" {
-			continue
+	answer, _ := m.projectRegions.get(project, func() (projectRegionAnswer, bool) {
+		search := project
+		rows, err := readProjects(ctx, m, k0rdent.ListProjectsParams{Search: &search})
+		if err != nil {
+			tflog.Debug(ctx, "could not read the project list for the project's region",
+				map[string]any{"project": project, "error": redactDiagnosticText(err.Error())})
+			return projectRegionAnswer{}, false
 		}
-		if answer.known && answer.region != deref(p.Region) {
-			answer = projectRegionAnswer{}
-			break
+		answer := projectRegionAnswer{}
+		for _, p := range rows {
+			if deref(p.Id) != project || deref(p.Region) == "" {
+				continue
+			}
+			if answer.known && answer.region != deref(p.Region) {
+				return projectRegionAnswer{}, true
+			}
+			answer = projectRegionAnswer{region: deref(p.Region), known: true}
 		}
-		answer = projectRegionAnswer{region: deref(p.Region), known: true}
-	}
-	if m.projectRegions.seen == nil {
-		m.projectRegions.seen = map[string]projectRegionAnswer{}
-	}
-	m.projectRegions.seen[project] = answer
+		return answer, true
+	})
 	return answer.region, answer.known
 }
 

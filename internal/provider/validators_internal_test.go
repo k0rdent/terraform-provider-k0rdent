@@ -46,7 +46,7 @@ func TestCIDRHostBitsZero(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := runStringValidator(cidrHostBitsZero{}, tt.value)
+			got := runStringValidator(cidrHostBitsZero, tt.value)
 			switch {
 			case tt.want == "" && len(got) > 0:
 				t.Fatalf("rejected a valid prefix: %v", got)
@@ -81,7 +81,7 @@ func TestPortRange(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := runStringValidator(portRange{}, tt.value)
+			got := runStringValidator(portRange, tt.value)
 			switch {
 			case tt.want == "" && len(got) > 0:
 				t.Fatalf("rejected a valid port range: %v", got)
@@ -136,7 +136,7 @@ func TestURLSafeIdentifier(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := runStringValidator(urlSafeIdentifier{}, tt.value)
+			got := runStringValidator(urlSafeIdentifier, tt.value)
 			switch {
 			case tt.want == "" && len(got) > 0:
 				t.Fatalf("rejected a valid identifier: %v", got)

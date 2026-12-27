@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -101,7 +100,7 @@ func quotaAttributes() map[string]schema.Attribute {
 			Required: true,
 			MarkdownDescription: "Organization to read. The `" +
 				ResourceName(projectsDataSourceSuffix) + "` data source reports it per project.",
-			Validators: []validator.String{urlSafeIdentifier{}},
+			Validators: []validator.String{urlSafeIdentifier},
 		},
 		"profile": schema.StringAttribute{
 			Computed: true,
@@ -195,7 +194,7 @@ func (d *projectQuotaDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 	attrs["project_id"] = schema.StringAttribute{
 		Required:            true,
 		MarkdownDescription: "Project to read, within `organization_id`.",
-		Validators:          []validator.String{urlSafeIdentifier{}},
+		Validators:          []validator.String{urlSafeIdentifier},
 	}
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "A project's quota: the organization's scope and, when the project has " +
@@ -222,11 +221,7 @@ func (d *tenantQuotaDataSource) Read(ctx context.Context, req datasource.ReadReq
 	}
 	got, err := d.meta.Client.GetTenantQuotaWithResponse(ctx, data.OrganizationID.ValueString())
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the tenant quota", httpResp, body, err)
 		return
 	}
@@ -243,11 +238,7 @@ func (d *projectQuotaDataSource) Read(ctx context.Context, req datasource.ReadRe
 	got, err := d.meta.Client.GetProjectQuotaWithResponse(ctx, data.OrganizationID.ValueString(),
 		data.ProjectID.ValueString())
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the project quota", httpResp, body, err)
 		return
 	}

@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -130,9 +129,6 @@ func TestOnlyTenantStateResourcesTakeTheOptIn(t *testing.T) {
 			}
 		}
 		if tenant {
-			if _, ok := r.(interface{ guardedTenantState() tenantState }); !ok {
-				t.Errorf("%s isn't registered through guardReplacements", suffix)
-			}
 			if _, ok := r.(resource.ResourceWithModifyPlan); !ok {
 				t.Errorf("%s has no ModifyPlan to run the guard from", suffix)
 			}
@@ -157,7 +153,7 @@ var replacedWithoutAsking = map[string]string{
 }
 
 // Every registered resource that a configuration edit can replace is either
-// guarded, through guardReplacements, or named in replacedWithoutAsking.
+// guarded, declaring `allow_replace`, or named in replacedWithoutAsking.
 // A guarded resource is a tenant-state one, so this and
 // TestOnlyTenantStateResourcesTakeTheOptIn together pin the whole list.
 func TestEveryReplaceableResourceIsGuardedOrSaysWhy(t *testing.T) {
@@ -167,7 +163,7 @@ func TestEveryReplaceableResourceIsGuardedOrSaysWhy(t *testing.T) {
 		suffix := suffixOf(r)
 		seen[suffix] = true
 		replacing := ReplacingAttributes(schemaOf(t, r))
-		_, guarded := r.(interface{ guardedTenantState() tenantState })
+		_, guarded := schemaOf(t, r).Attributes[allowReplaceAttribute]
 		why, exempt := replacedWithoutAsking[suffix]
 		switch {
 		case guarded && exempt:
@@ -177,8 +173,8 @@ func TestEveryReplaceableResourceIsGuardedOrSaysWhy(t *testing.T) {
 				t.Errorf("%s is guarded but isn't a tenant-state resource", suffix)
 			}
 		case len(replacing) > 0 && !exempt:
-			t.Errorf("%s is replaced by a change to %q and isn't guarded. Register it through "+
-				"guardReplacements, or add it to replacedWithoutAsking with the reason", suffix, replacing)
+			t.Errorf("%s is replaced by a change to %q and isn't guarded. Guard it as "+
+				"replace_guard_resource.go says, or add it to replacedWithoutAsking with the reason", suffix, replacing)
 		case exempt && len(replacing) == 0:
 			t.Errorf("%s is listed as replaced without asking, and nothing replaces it", suffix)
 		}
@@ -196,54 +192,6 @@ func suffixOf(r resource.Resource) string {
 	return strings.TrimPrefix(meta.TypeName, ResourcePrefix())
 }
 
-// frameworkInterfaces is every optional resource interface the framework
-// looks for. The framework decides what a resource can do by which of these
-// it implements, so a wrapper that dropped one would quietly drop a feature.
-var frameworkInterfaces = map[string]reflect.Type{
-	"Configure":        reflect.TypeFor[resource.ResourceWithConfigure](),
-	"ConfigValidators": reflect.TypeFor[resource.ResourceWithConfigValidators](),
-	"Identity":         reflect.TypeFor[resource.ResourceWithIdentity](),
-	"ImportState":      reflect.TypeFor[resource.ResourceWithImportState](),
-	"ModifyPlan":       reflect.TypeFor[resource.ResourceWithModifyPlan](),
-	"MoveState":        reflect.TypeFor[resource.ResourceWithMoveState](),
-	"UpgradeIdentity":  reflect.TypeFor[resource.ResourceWithUpgradeIdentity](),
-	"UpgradeState":     reflect.TypeFor[resource.ResourceWithUpgradeState](),
-	"ValidateConfig":   reflect.TypeFor[resource.ResourceWithValidateConfig](),
-}
-
-// The guard keeps every interface the resource it wraps has, and adds only
-// ModifyPlan, which it runs the refusal from, and ValidateConfig, which
-// does nothing when the resource has none.
-func TestTheGuardKeepsWhatTheResourceImplements(t *testing.T) {
-	for _, newResource := range New("test")().Resources(context.Background()) {
-		r := newResource()
-		g := guardedOf(r)
-		if g == nil {
-			continue
-		}
-		for name, iface := range frameworkInterfaces {
-			has := reflect.TypeOf(g.inner).Implements(iface)
-			wraps := reflect.TypeOf(r).Implements(iface)
-			switch {
-			case has && !wraps:
-				t.Errorf("%s implements %s and the guarded one doesn't", suffixOf(r), name)
-			case wraps && !has && name != "ModifyPlan" && name != "ValidateConfig":
-				t.Errorf("the guarded %s implements %s and the resource doesn't", suffixOf(r), name)
-			}
-		}
-	}
-}
-
-func guardedOf(r resource.Resource) *guardedResource {
-	switch g := r.(type) {
-	case *guardedResource:
-		return g
-	case guardedMovableResource:
-		return g.guardedResource
-	}
-	return nil
-}
-
 // The guard reaches top-level attributes and those inside a single nested
 // object. A replacement modifier inside a list, set or map of objects would
 // have a path per element, which it does not walk.
@@ -251,10 +199,39 @@ func TestNoReplacementTheGuardCannotReach(t *testing.T) {
 	p := New("test")()
 	for _, newResource := range p.Resources(context.Background()) {
 		r := newResource()
-		if got := UnguardableReplacements(schemaOf(t, r)); len(got) > 0 {
+		if got := unguardableReplacements(schemaOf(t, r)); len(got) > 0 {
 			t.Errorf("%T: replacement modifiers the guard cannot reach: %q", r, got)
 		}
 	}
+}
+
+// unguardableReplacements lists replacement modifiers the guard cannot reach:
+// ones inside a list, set or map of nested objects, whose paths depend on the
+// elements. None exists today, and TestNoReplacementTheGuardCannotReach keeps it
+// that way.
+func unguardableReplacements(s schema.Schema) []string {
+	var out []string
+	var walk func(attrs map[string]schema.Attribute, parent string, inCollection bool)
+	walk = func(attrs map[string]schema.Attribute, parent string, inCollection bool) {
+		for name, a := range attrs {
+			if inCollection && len(replacementModifiers(a)) > 0 {
+				out = append(out, parent+name)
+			}
+			switch n := a.(type) {
+			case schema.SingleNestedAttribute:
+				walk(n.Attributes, parent+name+".", inCollection)
+			case schema.ListNestedAttribute:
+				walk(n.NestedObject.Attributes, parent+name+".", true)
+			case schema.SetNestedAttribute:
+				walk(n.NestedObject.Attributes, parent+name+".", true)
+			case schema.MapNestedAttribute:
+				walk(n.NestedObject.Attributes, parent+name+".", true)
+			}
+		}
+	}
+	walk(s.Attributes, "", false)
+	slices.Sort(out)
+	return out
 }
 
 // planOf runs a resource's ModifyPlan from prior to planned, with planned as
@@ -357,7 +334,7 @@ func TestInPlaceChangesAreNotRefused(t *testing.T) {
 // A moved region or project is decided in ModifyPlan rather than by a schema
 // modifier, so the guard reads it from the response.
 func TestAScopeMoveIsRefused(t *testing.T) {
-	r := guardReplacements(&subnetResource{meta: &Meta{Region: "test", Project: "test"}}, subnetTenantState)
+	r := &subnetResource{meta: &Meta{Region: "test", Project: "test"}}
 	prior := map[string]tftypes.Value{"id": str("s1"), "network": str("n1"), "region": str("test"), "project": str("test")}
 	resp := planOf(t, r, prior, with(prior, map[string]tftypes.Value{"project": str("elsewhere")}))
 	if got := errorSummaries(resp.Diagnostics); len(got) != 1 || got[0] != "Changing `project` would replace this subnet" {
@@ -371,9 +348,45 @@ func TestAScopeMoveIsRefused(t *testing.T) {
 // Terraform plans a refresh before every destroy as if applying, and a
 // refusal there stops the destroy. The refusal says how to destroy anyway.
 func TestTheRefusalSaysHowToDestroyAnyway(t *testing.T) {
-	var diags diag.Diagnostics
-	refuseReplacement(&diags, path.Root("ssh_access"), types.StringNull(), types.StringValue("x"), clusterTenantState)
-	if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "terraform destroy -refresh=false") {
-		t.Errorf("the refusal doesn't say how to destroy anyway:\n%v", diags)
+	const anyway = "\n\nIf you ran `terraform destroy`: Terraform plans a refresh before every destroy as if " +
+		"applying, and this refusal stops that plan. Run `terraform destroy -refresh=false` to destroy " +
+		"from state as it is."
+	for name, refuse := range map[string]func(*diag.Diagnostics){
+		"a replacement": func(d *diag.Diagnostics) {
+			refuseReplacement(d, path.Root("ssh_access"), types.StringNull(), types.StringValue("x"), clusterTenantState)
+		},
+		"an empty binding": func(d *diag.Diagnostics) { refuseEmptyBinding(d, "v1") },
+	} {
+		var diags diag.Diagnostics
+		refuse(&diags)
+		if !diags.HasError() || !strings.HasSuffix(diags.Errors()[0].Detail(), anyway) {
+			t.Errorf("%s: the refusal doesn't end saying how to destroy anyway:\n%v", name, diags)
+		}
+	}
+}
+
+// A plan modifier on a guarded resource reads the whole plan into the
+// resource's model, `allow_replace` included, so it can decide from any of it.
+func TestAGuardedPlanReadsIntoItsModel(t *testing.T) {
+	ctx := context.Background()
+	for suffix, read := range map[string]func(tfsdk.Plan) diag.Diagnostics{
+		clusterResourceSuffix:       func(p tfsdk.Plan) diag.Diagnostics { var m clusterModel; return p.Get(ctx, &m) },
+		instanceGroupResourceSuffix: func(p tfsdk.Plan) diag.Diagnostics { var m instanceGroupModel; return p.Get(ctx, &m) },
+		fileStoreResourceSuffix:     func(p tfsdk.Plan) diag.Diagnostics { var m fileStoreModel; return p.Get(ctx, &m) },
+		subnetResourceSuffix:        func(p tfsdk.Plan) diag.Diagnostics { var m subnetModel; return p.Get(ctx, &m) },
+		networkResourceSuffix:       func(p tfsdk.Plan) diag.Diagnostics { var m networkModel; return p.Get(ctx, &m) },
+		projectResourceSuffix:       func(p tfsdk.Plan) diag.Diagnostics { var m projectModel; return p.Get(ctx, &m) },
+	} {
+		newResource, ok := tenantStateResources[suffix]
+		if !ok {
+			t.Fatalf("%s isn't a tenant-state resource", suffix)
+		}
+		raw, s := testValue(t, newResource(), map[string]tftypes.Value{allowReplaceAttribute: yes})
+		if d := read(tfsdk.Plan{Raw: raw, Schema: s.Schema}); d.HasError() {
+			t.Errorf("%s: %v", suffix, d)
+		}
+	}
+	if len(tenantStateResources) != 6 {
+		t.Errorf("%d tenant-state resources, and this reads 6", len(tenantStateResources))
 	}
 }

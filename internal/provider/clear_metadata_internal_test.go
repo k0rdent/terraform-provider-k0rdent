@@ -79,8 +79,8 @@ func TestClusterResumeLeavesUnconfiguredMetadataNull(t *testing.T) {
 			if resp.Diagnostics.HasError() {
 				t.Fatal(resp.Diagnostics)
 			}
-			attrs, err := attributesOf(resp.Plan.Raw)
-			if err != nil {
+			var attrs map[string]tftypes.Value
+			if err := resp.Plan.Raw.As(&attrs); err != nil {
 				t.Fatal(err)
 			}
 			if attrs["state"].IsKnown() {

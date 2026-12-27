@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -11,7 +10,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-const createRecordKey = "cluster_create"
+var createRecordKey = privateKey[createRecord]{"cluster_create", "the cluster create"}
 
 // A completion distinguishes a settled failure from a pending execution.
 // Private state keeps the tag's digest, never the configured token.
@@ -27,24 +26,17 @@ func loadCreateRecord(ctx context.Context, private privateState, held string) cr
 	if held == "" {
 		return createRecord{}
 	}
-	raw, ds := private.GetKey(ctx, createRecordKey)
-	var record createRecord
-	if ds.HasError() || json.Unmarshal(raw, &record) != nil || record.UID != held {
-		return createRecord{UID: held}
+	if record, ok := createRecordKey.get(ctx, private); ok && record.UID == held {
+		return record
 	}
-	return record
+	return createRecord{UID: held}
 }
 
 func (r createRecord) save(ctx context.Context, private privateWriter) diag.Diagnostics {
-	var raw []byte
 	if r.UID != "" && (r.Execution != "" || r.TokenSent || r.TagDigest != "") {
-		var err error
-		raw, err = json.Marshal(r)
-		if err != nil {
-			return diag.Diagnostics{diag.NewErrorDiagnostic("Could not record the cluster create", err.Error())}
-		}
+		return createRecordKey.set(ctx, private, r)
 	}
-	return private.SetKey(ctx, createRecordKey, raw)
+	return createRecordKey.clear(ctx, private)
 }
 
 func (r createRecord) pending() bool {

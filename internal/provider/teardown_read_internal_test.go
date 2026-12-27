@@ -90,8 +90,7 @@ func refreshThenPlan(t *testing.T, body map[string]any, applied, configured map[
 		}
 	}))
 	defer server.Close()
-	r := guardedModifier(t, &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)},
-		instanceGroupTenantState)
+	r := &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
 
 	raw, s := testValue(t, r, applied)
 	prior := tfsdk.State{Raw: raw, Schema: s.Schema}

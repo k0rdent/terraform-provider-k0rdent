@@ -42,30 +42,21 @@ var (
 // idValidators are the checks on an id the contract names: an identifier, as
 // urlSafeIdentifier says, and at most 63 characters.
 func idValidators() []validator.String {
-	return []validator.String{urlSafeIdentifier{}, stringvalidator.LengthAtMost(idMaxLength)}
+	return []validator.String{urlSafeIdentifier, stringvalidator.LengthAtMost(idMaxLength)}
 }
 
 // versionID refuses a ClusterType version id that isn't a UUID, the
 // contract's `format: uuid`, with the error Read gave before this check moved
 // to the plan.
-type versionID struct{}
-
-func (versionID) Description(context.Context) string {
-	return "must be a ClusterType version id, which is a UUID"
-}
-
-func (v versionID) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
-
-func (versionID) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || uuidPattern.MatchString(req.ConfigValue.ValueString()) {
-		return
-	}
-	// Local: configuration validation, no request made.
-	resp.Diagnostics.AddAttributeError(req.Path, "Not a version id",
-		fmt.Sprintf("%q is not a UUID. Version ids come from `%s`.",
-			req.ConfigValue.ValueString(), ResourceName(clusterTypeVersionsDataSourceSuffix)))
+var versionIDCheck = stringCheck{
+	described: "must be a ClusterType version id, which is a UUID",
+	check: func(raw string) (string, string) {
+		if uuidPattern.MatchString(raw) {
+			return "", ""
+		}
+		return "Not a version id", fmt.Sprintf("%q is not a UUID. Version ids come from `%s`.",
+			raw, ResourceName(clusterTypeVersionsDataSourceSuffix))
+	},
 }
 
 // clusterTypeVersionRef refuses a ClusterType reference whose version part
@@ -76,51 +67,39 @@ func (versionID) ValidateString(_ context.Context, req validator.StringRequest, 
 // it is, but an upgrade sends the version on its own, as the contract's
 // `clusterTypeVersionId`, which is a UUID. A version that isn't one would be
 // taken at create and refused at the first upgrade, so it is refused here.
-type clusterTypeVersionRef struct{}
-
-func (clusterTypeVersionRef) Description(context.Context) string {
-	return "must be a ClusterType reference whose version, when it names one, is a UUID"
-}
-
-func (v clusterTypeVersionRef) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
-
-func (clusterTypeVersionRef) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	ref := req.ConfigValue.ValueString()
-	// A reference whose form the platform refuses is the form validator's to
-	// report, on both resources, so a `/versions/` with nothing after it says
-	// that once instead of twice.
-	if p, parseable := clusterTypeSentPath(ref); parseable {
-		if _, ok := clusterTypeURIRegion(p); !ok {
-			return
+var clusterTypeVersionRef = stringCheck{
+	described: "must be a ClusterType reference whose version, when it names one, is a UUID",
+	check: func(ref string) (string, string) {
+		// A reference whose form the platform refuses is the form validator's to
+		// report, on both resources, so a `/versions/` with nothing after it says
+		// that once instead of twice.
+		if p, parseable := clusterTypeSentPath(ref); parseable {
+			if _, ok := clusterTypeURIRegion(p); !ok {
+				return "", ""
+			}
 		}
-	}
-	// Read from the value as written, not as refPath tidies it, so that a
-	// version with anything around it, or a `versions` with none after it, is
-	// refused rather than quietly read as no version at all.
-	const typesSegment = "/cluster-types/"
-	at := strings.LastIndex(ref, typesSegment)
-	if at < 0 {
-		return
-	}
-	_, after, _ := strings.Cut(ref[at+len(typesSegment):], "/")
-	versionsWord := strings.Trim(versionsSegment, "/")
-	if after != versionsWord && !strings.HasPrefix(after, versionsWord+"/") {
-		return
-	}
-	version := strings.TrimPrefix(strings.TrimPrefix(after, versionsWord), "/")
-	if uuidPattern.MatchString(version) {
-		return
-	}
-	// Local: configuration validation, no request made.
-	resp.Diagnostics.AddAttributeError(req.Path, "Not a ClusterType version",
-		fmt.Sprintf("%q names the version %q, which isn't a UUID. A version is named by the "+
-			"`version_id` the cluster type versions data source reports, as "+
-			"`.../cluster-types/<id>/versions/<version_id>`.", ref, version))
+		// Read from the value as written, not as refPath tidies it, so that a
+		// version with anything around it, or a `versions` with none after it, is
+		// refused rather than quietly read as no version at all.
+		const typesSegment = "/cluster-types/"
+		at := strings.LastIndex(ref, typesSegment)
+		if at < 0 {
+			return "", ""
+		}
+		_, after, _ := strings.Cut(ref[at+len(typesSegment):], "/")
+		versionsWord := strings.Trim(versionsSegment, "/")
+		if after != versionsWord && !strings.HasPrefix(after, versionsWord+"/") {
+			return "", ""
+		}
+		version := strings.TrimPrefix(strings.TrimPrefix(after, versionsWord), "/")
+		if uuidPattern.MatchString(version) {
+			return "", ""
+		}
+		return "Not a ClusterType version",
+			fmt.Sprintf("%q names the version %q, which isn't a UUID. A version is named by the "+
+				"`version_id` the cluster type versions data source reports, as "+
+				"`.../cluster-types/<id>/versions/<version_id>`.", ref, version)
+	},
 }
 
 // The framework's composed validators describe themselves in a grammar nobody

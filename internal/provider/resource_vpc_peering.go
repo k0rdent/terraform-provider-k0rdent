@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net/http"
 	"strings"
 
@@ -160,7 +159,7 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 					"with the `" + ResourceName(vpcsDataSourceSuffix) + "` data source: a VPC is " +
 					"created with a cluster or instance group, never on its own.",
 				PlanModifiers: replaceString,
-				Validators:    []validator.String{urlSafeIdentifier{}},
+				Validators:    []validator.String{urlSafeIdentifier},
 			},
 			"remote_vpc": schema.StringAttribute{
 				Required: true,
@@ -182,7 +181,7 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(remoteVPCRequiresReplace,
 					"Replaces the peering unless the new value names the same VPC.",
 					"Replaces the peering unless the new value names the same VPC.")},
-				Validators: []validator.String{remoteVPCReference{}},
+				Validators: []validator.String{remoteVPCReference},
 			},
 			"display_name": schema.StringAttribute{
 				Optional:            true,
@@ -199,7 +198,7 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 				ElementType:         types.StringType,
 				MarkdownDescription: "User-defined labels, settable only at creation.",
 				PlanModifiers:       []planmodifier.Map{replaceTagsIfTheyChange(r.defaults)},
-				Validators:          []validator.Map{reservedTagKey{}},
+				Validators:          []validator.Map{reservedTags},
 			},
 			tagsAllAttribute: tagsAllSchemaAttribute(" The API sets a peering's tags only at creation, " +
 				"so a change to the provider's `" + defaultTagsAttribute + "` reaches a new peering and leaves " +
@@ -413,30 +412,7 @@ func (r *vpcPeeringResource) counterpart(ctx context.Context, target clusterTarg
 }
 
 func (r *vpcPeeringResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
-	var prior vpcPeeringModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, prior.Region, prior.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-
-	state, found, diags := r.read(ctx, target, prior.VPC.ValueString(), prior.ID.ValueString(), prior)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		resp.State.RemoveResource(ctx)
-		return
-	}
-	if !refreshedOwnObject(ctx, req.Private, resp, "VPC peering", prior.ID.ValueString(), state.uid) {
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	r.ops().Read(ctx, req, resp)
 }
 
 // Update makes no request: the API has none. A new `timeouts` block reaches
@@ -454,73 +430,46 @@ func (r *vpcPeeringResource) Update(ctx context.Context, req resource.UpdateRequ
 	if !ok {
 		return
 	}
-	id, vpc := state.ID.ValueString(), state.VPC.ValueString()
-	if (resumable[vpcPeeringModel]{
-		kind: "VPC peering", resourceName: ResourceName(vpcPeeringResourceSuffix),
-		timeout: plan.Timeouts.Create, fallback: vpcPeeringStates.timeout(r.meta.Wait),
-		wait: func(ctx context.Context) error { return r.waitForSettled(ctx, target, vpc, id) },
-		read: func(ctx context.Context) (vpcPeeringModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, vpc, id, plan)
-		},
-	}).resume(ctx, req, resp) {
+	o, what := r.ops(), "this side of the peering to be applied"
+	if o.resume(ctx, target, plan, state, what, req, resp) {
 		return
 	}
 	if state.State.ValueString() == creatingState {
 		// Imported mid-create with a value to record: wait as a resume would.
-		if err := r.waitForSettled(ctx, target, vpc, id); err != nil {
+		if err := o.wait(ctx, target, state, what); err != nil {
 			addWaitError(&resp.Diagnostics, "The VPC peering did not finish provisioning", err)
 			return
 		}
 	}
-	next, found, diags, err := settledRead(ctx, plan.State, vpcPeeringStates.settle,
-		func(ctx context.Context) (vpcPeeringModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, vpc, id, plan)
-		},
-		func(m vpcPeeringModel) types.String { return m.State },
-		func(ctx context.Context) error { return r.waitForSettled(ctx, target, vpc, id) })
-	resp.Diagnostics.Append(diags...)
-	if err != nil {
-		addWaitError(&resp.Diagnostics, "The VPC peering did not settle", err)
-	}
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		// Local: the provider's conclusion from two calls, as in createFinish.
-		resp.Diagnostics.AddError(
-			"The VPC peering disappeared during the update",
-			fmt.Sprintf("Reading %q after the change answered 404.", id),
-		)
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+	o.readBack(ctx, target, plan, state, what, "The VPC peering did not settle", resp)
 }
 
 func (r *vpcPeeringResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	var state vpcPeeringModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-	ctx, cancel := withTimeout(ctx, state.Timeouts.Delete, vpcPeeringStates.timeout(r.meta.Wait), &resp.Diagnostics)
-	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	vpc, id := state.VPC.ValueString(), state.ID.ValueString()
-
-	send := func(ctx context.Context) (*http.Response, []byte, error) {
-		deleted, err := r.meta.Client.DeleteVPCPeeringWithResponse(ctx, target.region, target.project, vpc, id)
-		if err != nil {
-			return nil, nil, err
+	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at vpcPeeringModel) func(context.Context) (*http.Response, []byte, error) {
+		return func(ctx context.Context) (*http.Response, []byte, error) {
+			deleted, err := r.meta.Client.DeleteVPCPeeringWithResponse(ctx, t.region, t.project, at.VPC.ValueString(), at.ID.ValueString())
+			if err != nil {
+				return nil, nil, err
+			}
+			return deleted.HTTPResponse, deleted.Body, nil
 		}
-		return deleted.HTTPResponse, deleted.Body, nil
+	})
+}
+
+func (r *vpcPeeringResource) ops() scopedOps[vpcPeeringModel, k0rdent.VPCPeering] {
+	return scopedOps[vpcPeeringModel, k0rdent.VPCPeering]{
+		meta: r.meta, states: vpcPeeringStates,
+		reader: func(t clusterTarget, at vpcPeeringModel) stateRead[k0rdent.VPCPeering] {
+			return r.reader(t, at.VPC.ValueString(), at.ID.ValueString())
+		},
+		read: func(ctx context.Context, t clusterTarget, at, prior vpcPeeringModel) (vpcPeeringModel, bool, diag.Diagnostics) {
+			return r.read(ctx, t, at.VPC.ValueString(), at.ID.ValueString(), prior)
+		},
 	}
-	vpcPeeringStates.destroy(ctx, r.meta.Wait, send, r.reader(target, vpc, id), &resp.Diagnostics)
+}
+
+func (m vpcPeeringModel) scoped() scopedFields {
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
 // ImportState takes the VPC too: a peering's id is unique within the project
@@ -540,22 +489,11 @@ func (r *vpcPeeringResource) IdentitySchema(_ context.Context, _ resource.Identi
 }
 
 func (r *vpcPeeringResource) read(ctx context.Context, target clusterTarget, vpc, id string, prior vpcPeeringModel) (vpcPeeringModel, bool, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
-	got, err := r.meta.Client.GetVPCPeeringWithResponse(ctx, target.region, target.project, vpc, id)
-	if err != nil {
-		addAPIError(&diags, "read the VPC peering", nil, nil, err)
+	got, diags := readObject(ctx, "VPC peering", r.reader(target, vpc, id))
+	if got == nil {
 		return vpcPeeringModel{}, false, diags
 	}
-	if isNotFound(got.HTTPResponse, got.Body) {
-		return vpcPeeringModel{}, false, diags
-	}
-	if got.JSON200 == nil {
-		addAPIError(&diags, "read the VPC peering", got.HTTPResponse, got.Body, nil)
-		return vpcPeeringModel{}, false, diags
-	}
-
-	out, d := vpcPeeringStateFrom(ctx, *got.JSON200, vpc, prior, r.meta.defaultTags())
+	out, d := vpcPeeringStateFrom(ctx, *got, vpc, prior, r.meta.defaultTags())
 	diags.Append(d...)
 	// The platform answers with a URI. State keeps the configuration's
 	// spelling while it names the same VPC, so an id written there plans no
@@ -564,7 +502,7 @@ func (r *vpcPeeringResource) read(ctx context.Context, target clusterTarget, vpc
 		sameRemoteVPC(target, prior.RemoteVPC.ValueString(), out.RemoteVPC.ValueString()) {
 		out.RemoteVPC = prior.RemoteVPC
 	}
-	out.uid = uidOf(got.JSON200.Uid)
+	out.uid = uidOf(got.Uid)
 	return out, true, diags
 }
 
@@ -596,15 +534,25 @@ func remoteVPCURI(target clusterTarget, remote string) string {
 	return vpcRoute.path(map[string]string{"region": target.region, "project": target.project, "id": remote})
 }
 
+// remoteVPCTarget is the scope and id of the VPC `remote_vpc` names, read
+// against the peering's own scope.
+func remoteVPCTarget(local clusterTarget, remote string) (clusterTarget, string, bool) {
+	p, ok := vpcRoute.params(remoteVPCURI(local, remote))
+	if !ok {
+		return clusterTarget{}, "", false
+	}
+	return clusterTarget{region: p["region"], project: p["project"]}, p["id"], true
+}
+
 // sameRemoteVPC reports whether two spellings of `remote_vpc` name one VPC,
 // such as an id and that VPC's self_link.
 func sameRemoteVPC(target clusterTarget, a, b string) bool {
 	if a == b {
 		return true
 	}
-	pa, okA := vpcRoute.params(remoteVPCURI(target, a))
-	pb, okB := vpcRoute.params(remoteVPCURI(target, b))
-	return okA && okB && maps.Equal(pa, pb)
+	ta, ia, okA := remoteVPCTarget(target, a)
+	tb, ib, okB := remoteVPCTarget(target, b)
+	return okA && okB && ta == tb && ia == ib
 }
 
 // remoteVPCRequiresReplace replaces the peering when `remote_vpc` names
@@ -629,22 +577,15 @@ func remoteVPCRequiresReplace(ctx context.Context, req planmodifier.StringReques
 
 // remoteVPCReference checks a `remote_vpc` that is an id, since that becomes
 // a path segment. A URI is the platform's to check.
-type remoteVPCReference struct{}
-
-func (remoteVPCReference) Description(context.Context) string {
-	return "an id must be lower-case letters, digits and hyphens, starting with a letter and not " +
-		"ending with a hyphen. A self_link is sent as written"
-}
-
-func (v remoteVPCReference) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
-
-func (remoteVPCReference) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || strings.Contains(req.ConfigValue.ValueString(), "/") {
-		return
-	}
-	urlSafeIdentifier{}.ValidateString(ctx, req, resp)
+var remoteVPCReference = stringCheck{
+	described: "an id must be lower-case letters, digits and hyphens, starting with a letter and not " +
+		"ending with a hyphen. A self_link is sent as written",
+	check: func(raw string) (string, string) {
+		if strings.Contains(raw, "/") {
+			return "", ""
+		}
+		return urlSafeIdentifier.check(raw)
+	},
 }
 
 func (r *vpcPeeringResource) waitForSettled(ctx context.Context, target clusterTarget, vpc, id string) error {

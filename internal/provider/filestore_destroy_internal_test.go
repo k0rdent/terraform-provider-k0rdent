@@ -21,8 +21,7 @@ import (
 // surely, so it warns the same way, once. A change made in place deletes
 // nothing, so it doesn't.
 func TestFileStoreReplacementWarnsAboutEnforcedConsumers(t *testing.T) {
-	r := guardedModifier(t, &fileStoreResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)},
-		fileStoreTenantState)
+	r := &fileStoreResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}
 	var s resource.SchemaResponse
 	r.Schema(context.Background(), resource.SchemaRequest{}, &s)
 	statusType, ok := s.Schema.Attributes["consumer_status"].GetType().TerraformType(context.Background()).(tftypes.Map)

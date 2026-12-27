@@ -173,7 +173,7 @@ func TestAdoptOnlyPlan(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-			guard := guardedModifier(t, r, clusterTenantState)
+			guard := r
 			attrs := existingCluster(map[string]tftypes.Value{adoptOnlyAttribute: tftypes.NewValue(tftypes.Bool, true), onCreateTimeoutAttribute: str(createTimeoutKeeps)})
 			if !tc.noToken {
 				attrs[createTokenAttribute] = str("wanted")

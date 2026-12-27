@@ -204,7 +204,7 @@ func (d *webhookSubscriptionDataSource) Schema(_ context.Context, _ datasource.S
 	attrs["id"] = schema.StringAttribute{
 		Required:            true,
 		MarkdownDescription: "The subscription's id, which must be a lower-case UUID.",
-		Validators:          []validator.String{subscriptionID{}},
+		Validators:          []validator.String{subscriptionID},
 	}
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "One webhook subscription, read rather than managed, with the delivery " +
@@ -341,19 +341,13 @@ func webhookSubscriptionViewTypes() map[string]attr.Type {
 // subscriptionID is a subscription id as the platform writes one: a
 // lower-case UUID. It becomes a request path segment, and any other spelling
 // of the same UUID would read back as a different id.
-type subscriptionID struct{}
-
-func (subscriptionID) Description(context.Context) string { return "must be a lower-case UUID" }
-
-func (v subscriptionID) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
-
-func (subscriptionID) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	if !canonicalUUID.MatchString(req.ConfigValue.ValueString()) {
-		resp.Diagnostics.AddAttributeError(req.Path, "Not a subscription id",
-			fmt.Sprintf("%q isn't a lower-case UUID, which is how the platform names a subscription.",
-				req.ConfigValue.ValueString()))
-	}
+var subscriptionID = stringCheck{
+	described: "must be a lower-case UUID",
+	check: func(raw string) (string, string) {
+		if canonicalUUID.MatchString(raw) {
+			return "", ""
+		}
+		return "Not a subscription id",
+			fmt.Sprintf("%q isn't a lower-case UUID, which is how the platform names a subscription.", raw)
+	},
 }

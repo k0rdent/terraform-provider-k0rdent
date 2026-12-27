@@ -238,7 +238,7 @@ func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"network": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "Id of the network to read.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"tags":               tagsFilterAttribute("subnets"),
 			"display_name_regex": displayNameRegexAttribute("subnets"),

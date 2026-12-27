@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
-	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -28,36 +27,21 @@ import (
 // still fails at create, with INSUFFICIENT_CAPACITY and the guidance in
 // error_guidance.go. Nothing here guesses at it.
 
-// addressPoolMemo is each pool as this provider process read it, so a plan
-// with many subnets on one pool reads it once. A failed read isn't kept.
-type addressPoolMemo struct {
-	mu   sync.Mutex
-	seen map[string]k0rdent.AddressPool
-}
-
 // addressPool reads a pool, once per process, for the plan-time check and for
 // a subnet's read. It's false when the read failed or answered no pool.
 func (m *Meta) addressPool(ctx context.Context, region, id string) (k0rdent.AddressPool, bool) {
-	key := region + "/" + id
-	m.addressPools.mu.Lock()
-	defer m.addressPools.mu.Unlock()
-	if got, ok := m.addressPools.seen[key]; ok {
-		return got, true
-	}
-	got, err := m.Client.GetAddressPoolWithResponse(ctx, region, id)
-	if err != nil || got.JSON200 == nil {
-		fields := map[string]any{"region": region, "pool": id}
-		if err != nil {
-			fields["error"] = redactDiagnosticText(err.Error())
+	return m.addressPools.get(region+"/"+id, func() (k0rdent.AddressPool, bool) {
+		got, err := m.Client.GetAddressPoolWithResponse(ctx, region, id)
+		if err != nil || got.JSON200 == nil {
+			fields := map[string]any{"region": region, "pool": id}
+			if err != nil {
+				fields["error"] = redactDiagnosticText(err.Error())
+			}
+			tflog.Debug(ctx, "could not read the subnet's address pool", fields)
+			return k0rdent.AddressPool{}, false
 		}
-		tflog.Debug(ctx, "could not read the subnet's address pool", fields)
-		return k0rdent.AddressPool{}, false
-	}
-	if m.addressPools.seen == nil {
-		m.addressPools.seen = map[string]k0rdent.AddressPool{}
-	}
-	m.addressPools.seen[key] = *got.JSON200
-	return *got.JSON200, true
+		return *got.JSON200, true
+	})
 }
 
 // checkSubnetFitsPool refuses a subnet create whose prefix_length its pool

@@ -131,7 +131,7 @@ func (d *webhookDeliveriesDataSource) Schema(_ context.Context, _ datasource.Sch
 			"subscription_id": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "The subscription's id, as the `id` of the resource or either data source reports it.",
-				Validators:          []validator.String{subscriptionID{}},
+				Validators:          []validator.String{subscriptionID},
 			},
 			"limit": schema.Int64Attribute{
 				Optional: true,

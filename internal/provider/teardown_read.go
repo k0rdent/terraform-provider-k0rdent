@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -71,30 +70,21 @@ func heldThroughTeardown[V attr.Value](released, blank bool, read, prior V) (val
 	return read, false
 }
 
-// releasedKey is the private state key a read sets when it held a value the
-// platform answered blank, and clears otherwise.
-const releasedKey = "released_inputs"
+// releasedKey is set while the last read held a value the platform answered
+// blank.
+var releasedKey = privateKey[bool]{"released_inputs", "the released inputs"}
 
-// recordReleased writes whether this read held a released value. A response
-// with no private state, as a unit test may build one, records nothing.
 func recordReleased(ctx context.Context, private privateWriter, held bool) diag.Diagnostics {
-	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
-		return nil
-	}
-	var raw []byte
 	if held {
-		raw = []byte("true")
+		return releasedKey.set(ctx, private, true)
 	}
-	return private.SetKey(ctx, releasedKey, raw)
+	return releasedKey.clear(ctx, private)
 }
 
 // wasReleased reports whether the last read held a released value.
 func wasReleased(ctx context.Context, private privateState) bool {
-	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
-		return false
-	}
-	raw, diags := private.GetKey(ctx, releasedKey)
-	return !diags.HasError() && string(raw) == "true"
+	held, _ := releasedKey.get(ctx, private)
+	return held
 }
 
 // vpcTeardownMemo records the VPC a released owner stopped reporting in this
@@ -154,17 +144,14 @@ func warnHeldVPCWrite(ctx context.Context, meta *Meta, req resource.ModifyPlanRe
 	if meta == nil || resp.Plan.Raw.IsNull() || resp.Plan.Raw.Equal(req.State.Raw) {
 		return
 	}
-	var target clusterTarget
-	for name, into := range map[string]*string{"region": &target.region, "project": &target.project} {
-		var v types.String
-		if resp.Plan.GetAttribute(ctx, path.Root(name), &v).HasError() {
-			return
-		}
-		value, ok := known(v)
-		if !ok {
-			return
-		}
-		*into = value
+	var region, project types.String
+	if resp.Plan.GetAttribute(ctx, path.Root("region"), &region).HasError() ||
+		resp.Plan.GetAttribute(ctx, path.Root("project"), &project).HasError() {
+		return
+	}
+	target, ok := knownTarget(meta, region, project)
+	if !ok {
+		return
 	}
 	for _, attribute := range attributes {
 		var v types.String
@@ -177,11 +164,9 @@ func warnHeldVPCWrite(ctx context.Context, meta *Meta, req resource.ModifyPlanRe
 		}
 		at := target
 		if attribute == "remote_vpc" {
-			p, ok := vpcRoute.params(remoteVPCURI(target, id))
-			if !ok {
+			if at, id, ok = remoteVPCTarget(target, id); !ok {
 				continue
 			}
-			at, id = clusterTarget{region: p["region"], project: p["project"]}, p["id"]
 		}
 		if !meta.vpcTeardown.held(at, id) {
 			continue
@@ -222,11 +207,9 @@ func addMissingVPCError(diags *diag.Diagnostics, what apiCall, target clusterTar
 	resp *http.Response, body []byte, local, remote string) bool {
 	remoteAt := target
 	if remote != "" {
-		p, ok := vpcRoute.params(remoteVPCURI(target, remote))
-		if !ok {
-			remote = ""
-		} else {
-			remoteAt, remote = clusterTarget{region: p["region"], project: p["project"]}, p["id"]
+		var ok bool
+		if remoteAt, remote, ok = remoteVPCTarget(target, remote); !ok {
+			remoteAt, remote = target, ""
 		}
 	}
 	id, attribute := missingVPCIn(resp, body, local, remote)

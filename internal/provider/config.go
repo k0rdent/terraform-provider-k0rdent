@@ -565,15 +565,15 @@ type Meta struct {
 
 	// regionList is the region list this run read, for the project region
 	// checks. See regions.go.
-	regionList regionListMemo
+	regionList memo[struct{}, []k0rdent.Region]
 
 	// projectRegions is each project's region as this run read it. See
 	// region_mismatch.go.
-	projectRegions projectRegionMemo
+	projectRegions memo[string, projectRegionAnswer]
 
 	// addressPools is each address pool as this run read it, for the plan-time
 	// subnet check. See subnet_pool_check.go.
-	addressPools addressPoolMemo
+	addressPools memo[string, k0rdent.AddressPool]
 
 	// relays lets the kubeconfig ephemeral's Close find its relay.
 	relays relayRegistry

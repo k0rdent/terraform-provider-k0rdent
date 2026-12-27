@@ -41,7 +41,7 @@ var (
 const instanceGroupResourceSuffix = "instance_group"
 
 func newInstanceGroupResource() resource.Resource {
-	return guardReplacements(&instanceGroupResource{}, instanceGroupTenantState)
+	return &instanceGroupResource{}
 }
 
 type instanceGroupResource struct {
@@ -67,6 +67,7 @@ type instanceGroupModel struct {
 	SelfLink      types.String   `tfsdk:"self_link"`
 	VPC           types.String   `tfsdk:"vpc"`
 	Timeouts      timeouts.Value `tfsdk:"timeouts"`
+	AllowReplace  types.Bool     `tfsdk:"allow_replace"`
 
 	// uid is the platform's uid for the instance group read, which own_object.go
 	// keeps in private state. UID is the same value as an attribute.
@@ -146,7 +147,7 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 					knownGap("A tenant can't read the hardware or the image behind a ClusterType's machine types, "+
 						"so choosing a ClusterType for its hardware means writing one an operator named."),
 				PlanModifiers: []planmodifier.String{clusterTypeRefReplacement()},
-				Validators:    []validator.String{clusterTypeRefForm{}},
+				Validators:    []validator.String{clusterTypeRefForm},
 			},
 			"cluster_type_resolved": schema.StringAttribute{
 				Computed: true,
@@ -229,7 +230,7 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 					"platform already reports no users. The platform returns the users sorted " +
 					"by username, so the order they are written in here makes no difference.",
 				Validators: []validator.Set{setvalidator.SizeAtMost(k0rdent.InstanceGroupCreateRequestSshAccessMaxItems)},
-				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown(), refsByUsername{}, setplanmodifier.RequiresReplaceIf(sshAccessRequiresReplace,
+				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown(), keepRefsByUsername, setplanmodifier.RequiresReplaceIf(sshAccessRequiresReplace,
 					"replaced when it changes, unless the platform already reports none and none is configured",
 					"replaced when it changes, unless the platform already reports none and none is configured")},
 				NestedObject: sshUserNestedObject(),
@@ -254,6 +255,7 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			},
 		},
 	}
+	declareReplacementGuard(&resp.Schema, instanceGroupTenantState)
 }
 
 // instanceGroupPoolsRequireReplace decides between a scale and a replacement.
@@ -310,6 +312,7 @@ func (r *instanceGroupResource) Configure(_ context.Context, req resource.Config
 }
 
 func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer guardPlan(ctx, r, instanceGroupTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
@@ -328,7 +331,7 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	// waits for it, though nothing in the configuration moved.
 	planResume(ctx, req, resp)
 	replaceOnChangedKeys(ctx, req, resp)
-	if resp.Plan.Raw.Equal(req.State.Raw) {
+	if sameButOptIn(resp.Plan.Raw, req.State.Raw) {
 		return
 	}
 	planSettledState(ctx, instanceGroupStates.settle, req, resp)
@@ -429,6 +432,7 @@ func (r *instanceGroupResource) platformPools(ctx context.Context, target cluste
 }
 
 func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan instanceGroupModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -559,34 +563,12 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 }
 
 func (r *instanceGroupResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	defer recordOptIn(ctx, req.State, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
-	var prior instanceGroupModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	if resp.Diagnostics.HasError() {
+	prior, state, kept := r.ops().refresh(ctx, req, resp)
+	if !kept {
 		return
 	}
-	target, ok := resolveScope(r.meta, prior.Region, prior.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-
-	state, found, diags := r.read(ctx, target, prior.ID.ValueString(), prior)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if found && prior.ClusterType.IsNull() {
-		// An import: see importedClusterTypeRef.
-		state.ClusterType = importedClusterTypeRef(ctx, r.meta, target.region, state.ClusterType)
-	}
-	if !found {
-		resp.State.RemoveResource(ctx)
-		return
-	}
-	if !refreshedOwnObject(ctx, req.Private, resp, "instance group", prior.ID.ValueString(), state.uid) {
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	resp.Diagnostics.Append(recordReleased(ctx, resp.Private, state.SSHAccessHeld)...)
 	resp.Diagnostics.Append(holdKeysInState(ctx, resp.Private, state.SSHAccess)...)
 	resp.Diagnostics.Append(holdPlatformFingerprints(ctx, r.meta, resp.Private, state.SSHAccess, prior.SSHAccess.IsNull())...)
@@ -594,6 +576,10 @@ func (r *instanceGroupResource) Read(ctx context.Context, req resource.ReadReque
 
 func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
+	defer recordUpdatedOptIn(ctx, req, resp)
+	if onlyOptIn(req) {
+		return
+	}
 	if refuseUncheckedKeys(ctx, req.Private, &resp.Diagnostics) {
 		return
 	}
@@ -608,16 +594,8 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 	id := state.ID.ValueString()
-	if (resumable[instanceGroupModel]{
-		kind: "instance group", resourceName: ResourceName(instanceGroupResourceSuffix),
-		timeout: plan.Timeouts.Create, fallback: instanceGroupStates.timeout(r.meta.Wait),
-		wait: func(ctx context.Context) error {
-			return r.waitForSettled(ctx, target, id, "the instance group to finish provisioning")
-		},
-		read: func(ctx context.Context) (instanceGroupModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, id, plan)
-		},
-	}).resume(ctx, req, resp) {
+	o := r.ops()
+	if o.resume(ctx, target, plan, state, "the instance group to finish provisioning", req, resp) {
 		return
 	}
 	ctx, cancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
@@ -639,11 +617,7 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 				Description: md.Description,
 			})
 		if err != nil || (updated.JSON200 == nil && updated.JSON202 == nil) {
-			var respBody []byte
-			var httpResp *http.Response
-			if updated != nil {
-				respBody, httpResp = updated.Body, updated.HTTPResponse
-			}
+			httpResp, respBody := updated.HTTPResult()
 			addAPIError(&resp.Diagnostics, "update the instance group", httpResp, respBody, err)
 			return
 		}
@@ -671,30 +645,7 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 		}
 	}
 
-	next, found, diags, err := settledRead(ctx, plan.State, instanceGroupStates.settle,
-		func(ctx context.Context) (instanceGroupModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, id, plan)
-		},
-		func(m instanceGroupModel) types.String { return m.State },
-		func(ctx context.Context) error {
-			return r.waitForSettled(ctx, target, id, "the instance group to settle")
-		})
-	resp.Diagnostics.Append(diags...)
-	if err != nil {
-		addWaitError(&resp.Diagnostics, "The instance group did not settle after the change", err)
-	}
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		// Local: the provider's conclusion from two calls, as in createFinish.
-		resp.Diagnostics.AddError(
-			"The instance group disappeared during the update",
-			fmt.Sprintf("Reading %q after the change answered 404.", id),
-		)
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+	o.readBack(ctx, target, plan, state, "the instance group to settle", "The instance group did not settle after the change", resp)
 }
 
 // scaleUp grows the pools whose size increased and reports whether it sent a
@@ -1017,30 +968,31 @@ func (r *instanceGroupResource) warnDivergedPools(ctx context.Context, req resou
 }
 
 func (r *instanceGroupResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	var state instanceGroupModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-	ctx, cancel := withTimeout(ctx, state.Timeouts.Delete, instanceGroupStates.timeout(r.meta.Wait), &resp.Diagnostics)
-	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	id := state.ID.ValueString()
-
-	send := func(ctx context.Context) (*http.Response, []byte, error) {
-		deleted, err := r.meta.Client.DeleteInstanceGroupWithResponse(ctx, target.region, target.project, id)
-		if err != nil {
-			return nil, nil, err
+	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at instanceGroupModel) func(context.Context) (*http.Response, []byte, error) {
+		return func(ctx context.Context) (*http.Response, []byte, error) {
+			deleted, err := r.meta.Client.DeleteInstanceGroupWithResponse(ctx, t.region, t.project, at.ID.ValueString())
+			if err != nil {
+				return nil, nil, err
+			}
+			return deleted.HTTPResponse, deleted.Body, nil
 		}
-		return deleted.HTTPResponse, deleted.Body, nil
+	})
+}
+
+func (r *instanceGroupResource) ops() scopedOps[instanceGroupModel, k0rdent.InstanceGroup] {
+	return scopedOps[instanceGroupModel, k0rdent.InstanceGroup]{
+		meta: r.meta, states: instanceGroupStates,
+		reader: func(t clusterTarget, at instanceGroupModel) stateRead[k0rdent.InstanceGroup] {
+			return r.reader(t, at.ID.ValueString())
+		},
+		read: func(ctx context.Context, t clusterTarget, at, prior instanceGroupModel) (instanceGroupModel, bool, diag.Diagnostics) {
+			return r.read(ctx, t, at.ID.ValueString(), prior)
+		},
 	}
-	instanceGroupStates.destroy(ctx, r.meta.Wait, send, r.reader(target, id), &resp.Diagnostics)
+}
+
+func (m instanceGroupModel) scoped() scopedFields {
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
 func (r *instanceGroupResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -1056,33 +1008,26 @@ func (r *instanceGroupResource) IdentitySchema(_ context.Context, _ resource.Ide
 }
 
 func (r *instanceGroupResource) read(ctx context.Context, target clusterTarget, id string, prior instanceGroupModel) (instanceGroupModel, bool, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
-	got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
-	if err != nil {
-		addAPIError(&diags, "read the instance group", nil, nil, err)
+	got, diags := readObject(ctx, "instance group", r.reader(target, id))
+	if got == nil {
 		return instanceGroupModel{}, false, diags
 	}
-	if isNotFound(got.HTTPResponse, got.Body) {
-		return instanceGroupModel{}, false, diags
-	}
-	if got.JSON200 == nil {
-		addAPIError(&diags, "read the instance group", got.HTTPResponse, got.Body, nil)
-		return instanceGroupModel{}, false, diags
-	}
-
-	out, d := instanceGroupStateFrom(ctx, *got.JSON200, prior)
+	out, d := instanceGroupStateFrom(ctx, *got, prior)
 	diags.Append(d...)
 	out.VPC = types.StringNull()
-	if got.JSON200.Uid != nil {
-		uid := got.JSON200.Uid.String()
+	if got.Uid != nil {
+		uid := got.Uid.String()
 		out.VPC, d = ownedVPC(ctx, r.meta, target, k0rdent.ListVPCsParams{InstanceGroupId: &uid})
 		diags.Append(d...)
 	}
 	if !diags.HasError() {
-		out.VPC = holdVPCThroughTeardown(r.meta, target, instanceGroupStates.releasedInputs(*got.JSON200), out.VPC, prior.VPC)
+		out.VPC = holdVPCThroughTeardown(r.meta, target, instanceGroupStates.releasedInputs(*got), out.VPC, prior.VPC)
 	}
-	out.uid = uidOf(got.JSON200.Uid)
+	if !diags.HasError() && prior.ClusterType.IsNull() {
+		// An import: see importedClusterTypeRef.
+		out.ClusterType = importedClusterTypeRef(ctx, r.meta, target.region, out.ClusterType)
+	}
+	out.uid = uidOf(got.Uid)
 	return out, true, diags
 }
 

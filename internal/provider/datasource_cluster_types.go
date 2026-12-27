@@ -69,7 +69,7 @@ func (d *clusterTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 				Optional: true,
 				MarkdownDescription: "Region to read. Defaults to the provider's `region`. " +
 					"Region ids come from `" + regionsOperation + "`.",
-				Validators: []validator.String{urlSafeIdentifier{}},
+				Validators: []validator.String{urlSafeIdentifier},
 			},
 			"include_deprecated": schema.BoolAttribute{
 				Optional: true,
@@ -262,12 +262,12 @@ func (d *clusterTypeDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"id": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "The ClusterType's id, its slug in the region's catalog.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"region": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Region to read. Defaults to the provider's `region`.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-readable name, for display only."},
 			"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read, when one was set."},
@@ -362,11 +362,7 @@ func (d *clusterTypeDataSource) Read(ctx context.Context, req datasource.ReadReq
 
 	got, err := d.meta.Client.GetClusterTypeWithResponse(ctx, region, data.ID.ValueString(), includeUnavailable)
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the cluster type", httpResp, body, err)
 		return
 	}

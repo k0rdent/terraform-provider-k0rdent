@@ -160,7 +160,7 @@ func tagsFilterAttribute(noun string) schema.MapAttribute {
 		ElementType: types.StringType,
 		MarkdownDescription: "Return only the " + noun + " carrying every one of these tags with " +
 			"exactly this value. Tags beyond these don't matter. " + filteredInProvider,
-		Validators: []validator.Map{noNullTagValue{}},
+		Validators: []validator.Map{noNullTagValue{"every tag value must be set: a null value matches nothing"}},
 	}
 }
 
@@ -173,7 +173,7 @@ func displayNameRegexAttribute(noun string) schema.StringAttribute {
 			"regular expression, in the RE2 syntax Terraform's own `regex` function takes. The " +
 			"match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One " +
 			"with no `display_name` never matches. " + filteredInProvider,
-		Validators: []validator.String{validRegex{}},
+		Validators: []validator.String{validRegex},
 	}
 }
 
@@ -198,13 +198,7 @@ func stateFilterAttribute(noun, attr string, values []string, sentToPlatform boo
 // the framework's own conversion error with no word on what to change. An
 // unknown value passes, as every validator here lets one through, and is
 // caught at read the same way.
-type noNullTagValue struct{}
-
-func (noNullTagValue) Description(context.Context) string {
-	return "every tag value must be set: a null value matches nothing"
-}
-
-func (v noNullTagValue) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+type noNullTagValue struct{ described }
 
 func (noNullTagValue) ValidateMap(_ context.Context, req validator.MapRequest, resp *validator.MapResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
@@ -225,23 +219,14 @@ func (noNullTagValue) ValidateMap(_ context.Context, req validator.MapRequest, r
 // is what Terraform's `regex` function uses too, so a pattern that works in
 // one works in the other. Perl-only syntax such as lookahead is refused by
 // both.
-type validRegex struct{}
-
-func (validRegex) Description(context.Context) string {
-	return "must be a regular expression in RE2 syntax"
-}
-
-func (v validRegex) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
-
-func (validRegex) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	if _, err := regexp.Compile(req.ConfigValue.ValueString()); err != nil {
-		// Local: configuration validation, no request made.
-		resp.Diagnostics.AddAttributeError(req.Path, "Not a regular expression",
-			fmt.Sprintf("%q isn't a regular expression RE2 accepts: %v. RE2 is the syntax "+
-				"Terraform's own `regex` function takes, and it has no lookaround or backreferences.",
-				req.ConfigValue.ValueString(), err))
-	}
+var validRegex = stringCheck{
+	described: "must be a regular expression in RE2 syntax",
+	check: func(raw string) (string, string) {
+		if _, err := regexp.Compile(raw); err != nil {
+			return "Not a regular expression",
+				fmt.Sprintf("%q isn't a regular expression RE2 accepts: %v. RE2 is the syntax "+
+					"Terraform's own `regex` function takes, and it has no lookaround or backreferences.", raw, err)
+		}
+		return "", ""
+	},
 }

@@ -43,7 +43,7 @@ var (
 const fileStoreResourceSuffix = "file_store"
 
 func newFileStoreResource() resource.Resource {
-	return guardReplacements(&fileStoreResource{}, fileStoreTenantState)
+	return &fileStoreResource{}
 }
 
 type fileStoreResource struct {
@@ -70,6 +70,7 @@ type fileStoreModel struct {
 	Etag            types.String   `tfsdk:"etag"`
 	SelfLink        types.String   `tfsdk:"self_link"`
 	Timeouts        timeouts.Value `tfsdk:"timeouts"`
+	AllowReplace    types.Bool     `tfsdk:"allow_replace"`
 
 	// uid is the platform's uid for the file store read, which own_object.go
 	// keeps in private state. Not an attribute.
@@ -394,8 +395,12 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 
 			// Keyed by `ref` like `consumers`, of which it is a superset.
 			"consumer_status": schema.MapNestedAttribute{
-				Computed:      true,
-				PlanModifiers: []planmodifier.Map{keptGrantStatus{settledBy: fileStoreStates.settle}},
+				Computed: true,
+				PlanModifiers: []planmodifier.Map{keptGrantStatus{
+					described: "Keeps its value through an update that leaves `consumers` and `capacity_gib` as they are, " +
+						"while every grant is an active one to an address.",
+					settledBy: fileStoreStates.settle,
+				}},
 				MarkdownDescription: "Observed state of each grant, keyed by `ref`, as last read. A **superset** of " +
 					"`consumers`: an entry being revoked appears here as `deleting` after it has " +
 					"left `consumers`.\n\n" +
@@ -507,6 +512,7 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			},
 		},
 	}
+	declareReplacementGuard(&resp.Schema, fileStoreTenantState)
 }
 
 // ValidateConfig catches the consumer rules the platform answers 422 to.
@@ -644,6 +650,7 @@ func (r *fileStoreResource) Configure(_ context.Context, req resource.ConfigureR
 }
 
 func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer guardPlan(ctx, r, fileStoreTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
@@ -684,8 +691,7 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		// A replacement deletes this store too.
 		warnOnDestroyingABoundStore(ctx, state, &resp.Diagnostics)
 	}
-	if !replacing && !plan.CapacityGiB.IsUnknown() && !state.CapacityGiB.IsNull() &&
-		plan.CapacityGiB.ValueInt64() < state.CapacityGiB.ValueInt64() {
+	if !replacing && lowered(state.CapacityGiB, plan.CapacityGiB) {
 		// Local: compared against prior state, no request made. The upstream
 		// 409 CONFLICT_IMMUTABLE this replaces would have carried a code and a
 		// request id; the point is that it is never sent.
@@ -702,7 +708,7 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	}
 
 	verdicts := judgeGrants(grantReportOf(ctx, state.ConsumerStatus, &resp.Diagnostics),
-		configuredRefs(plan.Consumers), readRefused(ctx, req.Private, &resp.Diagnostics))
+		configuredRefs(plan.Consumers), readRefused(ctx, req.Private))
 	resp.Diagnostics.Append(verdicts.planDiagnostics(replacing)...)
 	if len(verdicts.ungrantable) > 0 {
 		// An update, so that the apply refuses it. An unknown
@@ -713,7 +719,7 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	}
 	drifted := verdicts.resend
 
-	if len(drifted) == 0 && req.Plan.Raw.Equal(req.State.Raw) {
+	if len(drifted) == 0 && sameButOptIn(req.Plan.Raw, req.State.Raw) {
 		return
 	}
 	// The update waits for the store to settle, so one that starts settled
@@ -739,6 +745,7 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 }
 
 func (r *fileStoreResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan fileStoreModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -821,30 +828,8 @@ func (r *fileStoreResource) Create(ctx context.Context, req resource.CreateReque
 }
 
 func (r *fileStoreResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
-	var prior fileStoreModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, prior.Region, prior.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-
-	state, found, diags := r.read(ctx, target, prior.ID.ValueString(), prior)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		resp.State.RemoveResource(ctx)
-		return
-	}
-	if !refreshedOwnObject(ctx, req.Private, resp, "file store", prior.ID.ValueString(), state.uid) {
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	defer recordOptIn(ctx, req.State, &resp.State, &resp.Diagnostics)
+	r.ops().Read(ctx, req, resp)
 }
 
 // Update covers the four updatable fields. `share_type` and `id` carry
@@ -854,6 +839,10 @@ func (r *fileStoreResource) Read(ctx context.Context, req resource.ReadRequest, 
 // needs to provoke on purpose.
 func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
+	defer recordUpdatedOptIn(ctx, req, resp)
+	if onlyOptIn(req) {
+		return
+	}
 	var plan, state fileStoreModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -865,16 +854,7 @@ func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 	id := state.ID.ValueString()
-	if (resumable[fileStoreModel]{
-		kind: "file store", resourceName: ResourceName(fileStoreResourceSuffix),
-		timeout: plan.Timeouts.Create, fallback: fileStoreStates.timeout(r.meta.Wait),
-		wait: func(ctx context.Context) error {
-			return r.waitForSettled(ctx, target, id, "the file store to finish provisioning")
-		},
-		read: func(ctx context.Context) (fileStoreModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, id, plan)
-		},
-	}).resume(ctx, req, resp) {
+	if r.ops().resume(ctx, target, plan, state, "the file store to finish provisioning", req, resp) {
 		return
 	}
 	ctx, cancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
@@ -915,7 +895,7 @@ func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.recordUpdate(ctx, target, id, plan, applied, resp)
+	r.recordUpdate(ctx, target, plan, state, applied, resp)
 }
 
 // updateRequest is the PATCH body for an update.
@@ -949,36 +929,33 @@ func updateRequest(ctx context.Context, plan, state fileStoreModel, md metadataF
 // recordUpdate waits out what the update applied and writes the store as it
 // then stands. applied is false when the platform took nothing, so there is
 // nothing to wait for and only the read is left.
-func (r *fileStoreResource) recordUpdate(ctx context.Context, target clusterTarget, id string, plan fileStoreModel, applied bool, resp *resource.UpdateResponse) {
+func (r *fileStoreResource) recordUpdate(ctx context.Context, target clusterTarget, plan, state fileStoreModel, applied bool, resp *resource.UpdateResponse) {
+	o, what := r.ops(), "the file store to settle"
 	if applied {
-		if err := r.waitForSettled(ctx, target, id, "the file store to settle"); err != nil {
+		if err := o.wait(ctx, target, state, what); err != nil {
 			addWaitError(&resp.Diagnostics, "The file store did not settle after the change", err)
 			return
 		}
 	}
-	next, found, diags, err := settledRead(ctx, plan.State, fileStoreStates.settle,
-		func(ctx context.Context) (fileStoreModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, id, plan)
+	if next, ok := o.readBack(ctx, target, plan, state, what, "The file store did not settle after the change", resp); ok {
+		warnOnConsumerFailures(ctx, next, &resp.Diagnostics)
+	}
+}
+
+func (r *fileStoreResource) ops() scopedOps[fileStoreModel, k0rdent.FileStore] {
+	return scopedOps[fileStoreModel, k0rdent.FileStore]{
+		meta: r.meta, states: fileStoreStates,
+		reader: func(t clusterTarget, at fileStoreModel) stateRead[k0rdent.FileStore] {
+			return r.reader(t, at.ID.ValueString())
 		},
-		func(m fileStoreModel) types.String { return m.State },
-		func(ctx context.Context) error { return r.waitForSettled(ctx, target, id, "the file store to settle") })
-	resp.Diagnostics.Append(diags...)
-	if err != nil {
-		addWaitError(&resp.Diagnostics, "The file store did not settle after the change", err)
+		read: func(ctx context.Context, t clusterTarget, at, prior fileStoreModel) (fileStoreModel, bool, diag.Diagnostics) {
+			return r.read(ctx, t, at.ID.ValueString(), prior)
+		},
 	}
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		// Local: the provider's conclusion from two calls, as in createFinish.
-		resp.Diagnostics.AddError(
-			"The file store disappeared during the update",
-			fmt.Sprintf("Reading %q after the change answered 404.", id),
-		)
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
-	warnOnConsumerFailures(ctx, next, &resp.Diagnostics)
+}
+
+func (m fileStoreModel) scoped() scopedFields {
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
 // grantChange is what an update does with `consumers`.
@@ -999,7 +976,7 @@ type grantChange struct {
 func planGrantChange(ctx context.Context, plan, state fileStoreModel, private privateState, diags *diag.Diagnostics) (grantChange, bool) {
 	g := grantChange{
 		report:     grantReportOf(ctx, state.ConsumerStatus, diags),
-		refusals:   readRefused(ctx, private, diags),
+		refusals:   readRefused(ctx, private),
 		changed:    !plan.Consumers.Equal(state.Consumers),
 		configured: configuredRefs(plan.Consumers),
 	}
@@ -1191,11 +1168,7 @@ func updateAccepted(updated *k0rdent.UpdateFileStoreResponse, err error, diags *
 	if err == nil && updated.JSON200 != nil {
 		return true
 	}
-	var respBody []byte
-	var httpResp *http.Response
-	if updated != nil {
-		respBody, httpResp = updated.Body, updated.HTTPResponse
-	}
+	httpResp, respBody := updated.HTTPResult()
 	addAPIError(diags, "update the file store", httpResp, respBody, err)
 	addConcurrentEditHint(httpResp, respBody, diags)
 	return false
@@ -1553,24 +1526,13 @@ func (r *fileStoreResource) IdentitySchema(_ context.Context, _ resource.Identit
 }
 
 func (r *fileStoreResource) read(ctx context.Context, target clusterTarget, id string, prior fileStoreModel) (fileStoreModel, bool, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
-	got, err := r.meta.Client.GetFileStoreWithResponse(ctx, target.region, target.project, id)
-	if err != nil {
-		addAPIError(&diags, "read the file store", nil, nil, err)
+	got, diags := readObject(ctx, "file store", r.reader(target, id))
+	if got == nil {
 		return fileStoreModel{}, false, diags
 	}
-	if isNotFound(got.HTTPResponse, got.Body) {
-		return fileStoreModel{}, false, diags
-	}
-	if got.JSON200 == nil {
-		addAPIError(&diags, "read the file store", got.HTTPResponse, got.Body, nil)
-		return fileStoreModel{}, false, diags
-	}
-
-	out, d := fileStoreStateFrom(ctx, *got.JSON200, prior)
+	out, d := fileStoreStateFrom(ctx, *got, prior)
 	diags.Append(d...)
-	out.uid = uidOf(got.JSON200.Uid)
+	out.uid = uidOf(got.Uid)
 	return out, true, diags
 }
 

@@ -98,14 +98,14 @@ func (d *projectDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"id": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "Project id. This is the value the provider block's `project` takes.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"organization_id": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				MarkdownDescription: "The organization the project is in. Looked up from `id` when " +
 					"left out, in the one list request that reads the project.",
-				Validators: []validator.String{urlSafeIdentifier{}},
+				Validators: []validator.String{urlSafeIdentifier},
 			},
 			"region": schema.StringAttribute{
 				Computed: true,
@@ -212,11 +212,7 @@ func (d *projectDataSource) readInOrg(ctx context.Context, org, id string, diags
 	if err == nil && got.JSON200 != nil {
 		return *got.JSON200, true
 	}
-	var body []byte
-	var httpResp *http.Response
-	if got != nil {
-		body, httpResp = got.Body, got.HTTPResponse
-	}
+	httpResp, body := got.HTTPResult()
 	if err == nil && httpResp != nil && httpResp.StatusCode == http.StatusForbidden {
 		row, found, listErr := listedProject(ctx, d.meta, org, id)
 		if found {

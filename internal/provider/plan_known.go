@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"maps"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -100,7 +101,7 @@ func (k keepUnless) MarkdownDescription(ctx context.Context) string { return k.D
 
 // keeps decides for every kind of attribute.
 func (k keepUnless) keeps(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, config, planned, prior attr.Value, diags *diag.Diagnostics) bool {
-	if state.Raw.IsNull() || plan.Raw.IsNull() || !planned.IsUnknown() || config.IsUnknown() {
+	if !recomputed(plan, state, config, planned) {
 		return false
 	}
 	if k.nullOnly && !prior.IsNull() {
@@ -110,6 +111,12 @@ func (k keepUnless) keeps(ctx context.Context, plan tfsdk.Plan, state tfsdk.Stat
 		return false
 	}
 	return !inputsChanged(ctx, plan, state, k.inputs, diags)
+}
+
+// recomputed is an update that plans the value unknown while its configuration
+// is known, the one case these modifiers plan.
+func recomputed(plan tfsdk.Plan, state tfsdk.State, config, planned attr.Value) bool {
+	return !state.Raw.IsNull() && !plan.Raw.IsNull() && planned.IsUnknown() && !config.IsUnknown()
 }
 
 // settledBefore reports whether prior state's `state` is one the table
@@ -172,7 +179,7 @@ func (t stateTable) settles(state string) bool {
 // is left unknown. A create, a destroy and a plan with no change are left
 // alone.
 func planSettledState(ctx context.Context, table stateTable, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || resp.Plan.Raw.Equal(req.State.Raw) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || sameButOptIn(resp.Plan.Raw, req.State.Raw) {
 		return
 	}
 	var prior types.String
@@ -215,16 +222,10 @@ func settledRead[M any](ctx context.Context, planned types.String, table stateTa
 // the ingress list's length plus the egress list's on the same read, so a
 // change to the rules plans the new count. A group the platform reported no
 // count for stays unknown when its rules change.
-type ruleCount struct{}
-
-func (ruleCount) Description(context.Context) string {
-	return "Planned as the number of `ingress` and `egress` rules."
-}
-
-func (r ruleCount) MarkdownDescription(ctx context.Context) string { return r.Description(ctx) }
+type ruleCount struct{ described }
 
 func (ruleCount) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || !req.PlanValue.IsUnknown() || req.ConfigValue.IsUnknown() {
+	if !recomputed(req.Plan, req.State, req.ConfigValue, req.PlanValue) {
 		return
 	}
 	lists := []string{"ingress", "egress"}
@@ -252,16 +253,10 @@ func (ruleCount) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Requ
 // and Terraform holds that to the plan, so for a list with entries `attached`
 // is the list itself. An empty list is the VPC's default group, which only a
 // read can name, so that's kept only when the list was empty already.
-type attachedGroups struct{}
-
-func (attachedGroups) Description(context.Context) string {
-	return "Planned as `security_groups` when that names any group."
-}
-
-func (a attachedGroups) MarkdownDescription(ctx context.Context) string { return a.Description(ctx) }
+type attachedGroups struct{ described }
 
 func (attachedGroups) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || !req.PlanValue.IsUnknown() || req.ConfigValue.IsUnknown() {
+	if !recomputed(req.Plan, req.State, req.ConfigValue, req.PlanValue) {
 		return
 	}
 	if !inputsChanged(ctx, req.Plan, req.State, []string{"security_groups"}, &resp.Diagnostics) {
@@ -287,17 +282,13 @@ func (attachedGroups) PlanModifyList(ctx context.Context, req planmodifier.ListR
 // single address, and nothing else: a group's grant moves with the group's
 // membership, an entry that isn't `active` is one the platform is still
 // working on, and a store still being made has grants still to report.
-type keptGrantStatus struct{ settledBy stateTable }
-
-func (keptGrantStatus) Description(context.Context) string {
-	return "Keeps its value through an update that leaves `consumers` and `capacity_gib` as they are, " +
-		"while every grant is an active one to an address."
+type keptGrantStatus struct {
+	described
+	settledBy stateTable
 }
 
-func (g keptGrantStatus) MarkdownDescription(ctx context.Context) string { return g.Description(ctx) }
-
 func (g keptGrantStatus) PlanModifyMap(ctx context.Context, req planmodifier.MapRequest, resp *planmodifier.MapResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || !req.PlanValue.IsUnknown() || req.ConfigValue.IsUnknown() {
+	if !recomputed(req.Plan, req.State, req.ConfigValue, req.PlanValue) {
 		return
 	}
 	if !settledBefore(ctx, g.settledBy, req.State, &resp.Diagnostics) ||
@@ -345,7 +336,7 @@ func activeAddressGrant(status, consumer attr.Value) bool {
 // `ssh_access` makes the framework mark them, which planned an update on every
 // run for a group left `failed`.
 func planNoChangeOverUnreadAttributes(req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.Config.Raw.IsNull() || resp.Plan.Raw.Equal(req.State.Raw) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.Config.Raw.IsNull() || sameButOptIn(resp.Plan.Raw, req.State.Raw) {
 		return
 	}
 	var planned, prior, configured map[string]tftypes.Value
@@ -353,12 +344,16 @@ func planNoChangeOverUnreadAttributes(req resource.ModifyPlanRequest, resp *reso
 		return
 	}
 	for name, v := range planned {
-		if v.Equal(prior[name]) {
+		if name == allowReplaceAttribute || v.Equal(prior[name]) {
 			continue
 		}
 		if v.IsKnown() || !configured[name].IsNull() {
 			return
 		}
 	}
-	resp.Plan.Raw = req.State.Raw.Copy()
+	kept := maps.Clone(prior)
+	if optIn, guarded := planned[allowReplaceAttribute]; guarded {
+		kept[allowReplaceAttribute] = optIn
+	}
+	resp.Plan.Raw = tftypes.NewValue(req.State.Raw.Type(), kept)
 }

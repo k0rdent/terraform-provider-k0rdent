@@ -576,8 +576,7 @@ func TestOnlyATimeoutSaysTheOperationKeepsRunning(t *testing.T) {
 // its replacement when replace is set.
 func planDestroyOf(t *testing.T, prior string, replace bool) resource.ModifyPlanResponse {
 	t.Helper()
-	r := guardedModifier(t, &clusterResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)},
-		clusterTenantState)
+	r := &clusterResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}
 	stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, prior))
 	st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
 	planRaw := tftypes.NewValue(stateRaw.Type(), nil)

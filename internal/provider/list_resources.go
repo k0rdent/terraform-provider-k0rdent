@@ -354,7 +354,7 @@ func listRegionAttribute() listschema.StringAttribute {
 	return listschema.StringAttribute{
 		Optional:            true,
 		MarkdownDescription: "Region to search. Defaults to the provider's `region`.",
-		Validators:          []validator.String{urlSafeIdentifier{}},
+		Validators:          []validator.String{urlSafeIdentifier},
 	}
 }
 
@@ -362,7 +362,7 @@ func listProjectAttribute() listschema.StringAttribute {
 	return listschema.StringAttribute{
 		Optional:            true,
 		MarkdownDescription: "Project to search. Defaults to the provider's `project`.",
-		Validators:          []validator.String{urlSafeIdentifier{}},
+		Validators:          []validator.String{urlSafeIdentifier},
 	}
 }
 

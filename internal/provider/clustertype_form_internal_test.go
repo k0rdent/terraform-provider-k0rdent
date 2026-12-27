@@ -64,7 +64,7 @@ func TestClusterTypeRefFormRefusesWhatTheCreateRefuses(t *testing.T) {
 		{"no value", types.StringNull(), ""},
 	}
 	for _, tc := range tests {
-		got := runStringValidator(clusterTypeRefForm{}, tc.value)
+		got := runStringValidator(clusterTypeRefForm, tc.value)
 		switch tc.want {
 		case "":
 			if len(got) != 0 {
@@ -75,7 +75,7 @@ func TestClusterTypeRefFormRefusesWhatTheCreateRefuses(t *testing.T) {
 				t.Errorf("%s: got %v, want [%s]", tc.name, got, tc.want)
 			}
 			// The way out is named: the data source whose self_link has the form.
-			body := runStringValidatorDetail(clusterTypeRefForm{}, tc.value)
+			body := runStringValidatorDetail(clusterTypeRefForm, tc.value)
 			if !strings.Contains(body, "self_link") || !strings.Contains(body, "/v1/regions/") {
 				t.Errorf("%s: the error doesn't name the way out: %s", tc.name, body)
 			}
@@ -92,8 +92,8 @@ func TestASloppyVersionsSegmentIsReportedOnce(t *testing.T) {
 		"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/",
 		"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/1/2",
 	} {
-		got := runStringValidator(clusterTypeRefForm{}, types.StringValue(value))
-		got = append(got, runStringValidator(clusterTypeVersionRef{}, types.StringValue(value))...)
+		got := runStringValidator(clusterTypeRefForm, types.StringValue(value))
+		got = append(got, runStringValidator(clusterTypeVersionRef, types.StringValue(value))...)
 		if len(got) != 1 || got[0] != "Not a ClusterType reference" {
 			t.Errorf("%q was reported %v, want the form refusal alone", value, got)
 		}
@@ -174,7 +174,7 @@ func TestBothClusterTypeAttributesCarryTheFormCheck(t *testing.T) {
 		}
 		found := false
 		for _, v := range attr.Validators {
-			if _, is := v.(clusterTypeRefForm); is {
+			if v.Description(context.Background()) == clusterTypeRefForm.Description(context.Background()) {
 				found = true
 			}
 		}

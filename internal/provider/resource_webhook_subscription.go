@@ -153,7 +153,7 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 					"from the platform's egress addresses, which your platform operator publishes. " +
 					"There's no update for it, so a change replaces the subscription, under a new id.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:    []validator.String{webhookURL{}},
+				Validators:    []validator.String{webhookURL},
 			},
 			"event_types": schema.SetAttribute{
 				Optional:    true,
@@ -166,7 +166,7 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 					knownGap("The event catalog that lists them is provider personnel only, so a tenant "+
 						"can't read the names and a configuration writes them as literals."),
 				PlanModifiers: []planmodifier.Set{setplanmodifier.RequiresReplace()},
-				Validators:    []validator.Set{everyEventIsUnset{}, eventTypesInCatalogForm{}},
+				Validators:    []validator.Set{everyEventIsUnset{"must name at least one event type, or be left out to receive every event"}, eventTypesInCatalogForm{"warns about an event type outside the catalog's form"}},
 			},
 			"secret_wo": schema.StringAttribute{
 				Optional:  true,
@@ -715,51 +715,36 @@ var canonicalUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 
 // webhookURL is the contract's "absolute http(s) endpoint", checked at plan
 // time rather than met as a 422.
-type webhookURL struct{}
-
-func (webhookURL) Description(context.Context) string {
-	return "must be an absolute http or https URL with a host"
-}
-
-func (v webhookURL) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
-
-func (webhookURL) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	raw := req.ConfigValue.ValueString()
-	u, err := url.Parse(raw)
-	switch {
-	case err != nil:
-		resp.Diagnostics.AddAttributeError(req.Path, "Not a URL",
-			fmt.Sprintf("%q doesn't parse as a URL: %v.", raw, err))
-	case !u.IsAbs() || u.Host == "":
-		resp.Diagnostics.AddAttributeError(req.Path, "Not an absolute URL",
-			fmt.Sprintf("%q has to be an absolute URL, scheme and host included, such as "+
-				"https://hooks.example.com/k0rdent. The platform POSTs to it from outside this configuration.", raw))
-	case u.Scheme != "http" && u.Scheme != "https":
-		resp.Diagnostics.AddAttributeError(req.Path, "Not an http or https URL",
-			fmt.Sprintf("%q uses %q, and the platform only delivers over http or https.", raw, u.Scheme))
-	case u.User != nil:
-		// The URL is stored in state as written, so a password in it would
-		// sit there in the clear. The signature is how a receiver knows a
-		// delivery is genuine, and it needs nothing in the URL.
-		resp.Diagnostics.AddAttributeError(req.Path, "A URL with credentials in it",
-			"The URL carries a user name or password, and it's stored in state as written. Take them "+
-				"out: a receiver knows a delivery is genuine from its signature, under `secret_wo`.")
-	}
+var webhookURL = stringCheck{
+	described: "must be an absolute http or https URL with a host",
+	check: func(raw string) (string, string) {
+		u, err := url.Parse(raw)
+		switch {
+		case err != nil:
+			return "Not a URL", fmt.Sprintf("%q doesn't parse as a URL: %v.", raw, err)
+		case !u.IsAbs() || u.Host == "":
+			return "Not an absolute URL",
+				fmt.Sprintf("%q has to be an absolute URL, scheme and host included, such as "+
+					"https://hooks.example.com/k0rdent. The platform POSTs to it from outside this configuration.", raw)
+		case u.Scheme != "http" && u.Scheme != "https":
+			return "Not an http or https URL",
+				fmt.Sprintf("%q uses %q, and the platform only delivers over http or https.", raw, u.Scheme)
+		case u.User != nil:
+			// The URL is stored in state as written, so a password in it would
+			// sit there in the clear. The signature is how a receiver knows a
+			// delivery is genuine, and it needs nothing in the URL.
+			return "A URL with credentials in it",
+				"The URL carries a user name or password, and it's stored in state as written. Take them " +
+					"out: a receiver knows a delivery is genuine from its signature, under `secret_wo`."
+		}
+		return "", ""
+	},
 }
 
 // everyEventIsUnset refuses an empty filter. The platform reads it as every
 // event, the same as no filter, and reads either back as an empty list, so
 // only leaving the attribute out plans clean after the apply.
-type everyEventIsUnset struct{}
-
-func (everyEventIsUnset) Description(context.Context) string {
-	return "must name at least one event type, or be left out to receive every event"
-}
-
-func (v everyEventIsUnset) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+type everyEventIsUnset struct{ described }
 
 func (everyEventIsUnset) ValidateSet(_ context.Context, req validator.SetRequest, resp *validator.SetResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || len(req.ConfigValue.Elements()) > 0 {
@@ -777,15 +762,7 @@ func (everyEventIsUnset) ValidateSet(_ context.Context, req validator.SetRequest
 // can't match a delivered event while the catalog holds every event type to
 // that form, which is what the warning says.
 // ASSUMPTION: the platform accepts a filter outside the form.
-type eventTypesInCatalogForm struct{}
-
-func (eventTypesInCatalogForm) Description(context.Context) string {
-	return "warns about an event type outside the catalog's form"
-}
-
-func (v eventTypesInCatalogForm) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
+type eventTypesInCatalogForm struct{ described }
 
 func (eventTypesInCatalogForm) ValidateSet(ctx context.Context, req validator.SetRequest, resp *validator.SetResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {

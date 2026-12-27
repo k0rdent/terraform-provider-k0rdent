@@ -73,17 +73,17 @@ func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.Sch
 			"cluster_id": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "Id of the cluster whose kubeconfigs to read.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"region": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Region the cluster is in. Defaults to the provider's `region`.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"project": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Project the cluster is in. Defaults to the provider's `project`.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			// Optional+Computed with no drift to lose: a data source is read every plan
 			// and manages nothing. Omitted, it names whichever kubeconfig was chosen.
@@ -92,7 +92,7 @@ func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.Sch
 				Computed: true,
 				MarkdownDescription: "Which kubeconfig. Omit it to take the first `active` one the " +
 					"platform lists.",
-				Validators: []validator.String{urlSafeIdentifier{}},
+				Validators: []validator.String{urlSafeIdentifier},
 			},
 			"issued_for": schema.StringAttribute{
 				Computed: true,

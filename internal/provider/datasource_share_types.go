@@ -223,7 +223,7 @@ func (d *shareTypeDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 	attrs["id"] = schema.StringAttribute{
 		Required:            true,
 		MarkdownDescription: "The class id, for example `general` or `high-speed`.",
-		Validators:          []validator.String{urlSafeIdentifier{}},
+		Validators:          []validator.String{urlSafeIdentifier},
 	}
 	attrs["region"] = dataSourceRegionAttribute()
 

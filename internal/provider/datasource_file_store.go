@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -102,7 +101,7 @@ func (d *fileStoreDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 			"id": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "File store name.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"region":  dataSourceRegionAttribute(),
 			"project": dataSourceProjectAttribute(),
@@ -203,11 +202,7 @@ func (d *fileStoreDataSource) Read(ctx context.Context, req datasource.ReadReque
 
 	got, err := d.meta.Client.GetFileStoreWithResponse(ctx, target.region, target.project, data.ID.ValueString())
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the file store", httpResp, body, err)
 		return
 	}

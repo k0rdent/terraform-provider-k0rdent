@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -38,35 +37,24 @@ func regionIDValidators() []validator.String {
 	}
 }
 
-// regionListMemo is the region list this provider process read, shared by
-// every project planned in it. Regions are operator-declared topology that
-// doesn't move inside one plan. A failed read isn't kept, so the next caller
-// asks again.
-type regionListMemo struct {
-	mu   sync.Mutex
-	rows []k0rdent.Region
-	held bool
-}
-
-// regions reads the region list once per process.
+// regions reads the region list once per process. Regions are operator-declared
+// topology that doesn't move inside one plan.
 func (m *Meta) regions(ctx context.Context) ([]k0rdent.Region, error) {
-	m.regionList.mu.Lock()
-	defer m.regionList.mu.Unlock()
-	if m.regionList.held {
-		return m.regionList.rows, nil
-	}
-	got, err := m.Client.ListRegionsWithResponse(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if got.JSON200 == nil {
-		if err := k0rdent.CheckResponse(got.HTTPResponse, got.Body); err != nil {
-			return nil, err
+	var err error
+	rows, _ := m.regionList.get(struct{}{}, func() ([]k0rdent.Region, bool) {
+		var got *k0rdent.ListRegionsResponse
+		if got, err = m.Client.ListRegionsWithResponse(ctx); err != nil {
+			return nil, false
 		}
-		return nil, answeredWithout(got.HTTPResponse, "region list")
-	}
-	m.regionList.rows, m.regionList.held = got.JSON200.Regions, true
-	return m.regionList.rows, nil
+		if got.JSON200 == nil {
+			if err = k0rdent.CheckResponse(got.HTTPResponse, got.Body); err == nil {
+				err = answeredWithout(got.HTTPResponse, "region list")
+			}
+			return nil, false
+		}
+		return got.JSON200.Regions, true
+	})
+	return rows, err
 }
 
 // projectRegionIDs is every region in rows that can hold a project, sorted.

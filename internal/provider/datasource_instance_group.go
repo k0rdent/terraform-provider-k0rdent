@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -79,7 +78,7 @@ func (d *instanceGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"id": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "Instance group name.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"uid":     uidDataSourceAttribute("instance group"),
 			"region":  dataSourceRegionAttribute(),
@@ -198,11 +197,7 @@ func (d *instanceGroupDataSource) Read(ctx context.Context, req datasource.ReadR
 
 	got, err := d.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, data.ID.ValueString(), nil)
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the instance group", httpResp, body, err)
 		return
 	}

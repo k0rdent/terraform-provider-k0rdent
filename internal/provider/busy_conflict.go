@@ -58,136 +58,24 @@ import (
 // one did.
 //
 // Every operation whose 409 the contract describes in those terms is decided
-// in busyConflictDecisions, and TestEveryUnsettled409IsDecided reads the
-// generated operation table to keep it that way.
+// in the test's busyConflictDecisions, and TestEveryUnsettled409IsDecided
+// reads the generated operation table to keep it that way.
 
-// busyConflictDecisions is the decision on every POST and PATCH whose 409 the
-// contract says can mean something isn't settled, keyed by operation id.
-var busyConflictDecisions = map[string]busyConflictDecision{
-	"createVPCPeering": {
-		says: "when a VPC you can already read is not settled `active`: the local VPC, or a " +
-			"`remoteVpc` in your OWN project.",
-		waits: true,
-	},
-	"setVPCSecurityGroups": {
-		says: "a second change is refused rather than layered on a render that is running, so wait " +
-			"for the VPC to settle and retry",
-		waits: true,
-	},
-	"createSubnet": {
-		says:  "the referenced AddressPool is not active",
-		waits: true,
-	},
-	"updateSecurityGroup": {
-		says: "the group is not in a state that accepts updates, because it is " +
-			"`creating`, `updating` or `deleting`. Poll until it settles to `active` or `failed`, then retry.",
-		waits: true,
-	},
-	"scaleCluster": {
-		says: "Scale is admitted only from the settled `active` state",
-		elsewhere: "the cluster resource sends its scale inside a wait that resends a 409 with no " +
-			"reason, CONFLICT_STATE or CONFLICT_VERSION while the cluster reads `active` (scaleMayRetry)",
-	},
-	"scaleInstanceGroup": {
-		says: "scale is admitted only from the settled `active` state",
-		elsewhere: "the instance group resource resends a 409 with no reason, CONFLICT_IN_USE or " +
-			"CONFLICT_STATE while the group reads `active`, `creating` or `updating` (scaleOnce)",
-	},
-	"upgradeCluster": {
-		says: "Upgrade is admitted only from the settled `active` state",
-		elsewhere: "the cluster resource waits for the cluster to settle before each upgrade step, and a " +
-			"step refused while another run's operation has the cluster `creating` or `updating` waits for " +
-			"it to finish and plans the step again (afterRefusedUpgrade). The same 409 without a reason " +
-			"also answers a `failed` cluster, which no wait clears, so it reads the cluster rather than " +
-			"going through busyRetry",
-	},
-	"createSecurityGroup": {
-		says: "A group that is still tearing down (`state: deleting`) has not released its `id` and " +
-			"produces the same conflict; retry once it is gone.",
-		reasons: []string{"CONFLICT_DUPLICATE"},
-		waits:   true,
-	},
-	"createCluster": {
-		says: "Retrying without freeing capacity, asking for `admissible` or less, or raising the binding " +
-			"limit returns the same result.",
-		refused: "neither cause clears by waiting: a quota refusal needs capacity freed or a limit raised, " +
-			"and the contract says a project being deleted leaves `deleting` only for a terminal state. " +
-			"API v1.4 adds CONFLICT_STATE for an address pool that isn't `active` or a security group " +
-			"being deleted, which conflictStateGuidance explains, and CONFLICT_VERSION for a lost race, " +
-			"which the converging create sends again (retryOn)",
-	},
-	"createInstanceGroup": {
-		says: "Retrying without freeing capacity, asking for `admissible` or less, or raising the binding " +
-			"limit returns the same result.",
-		refused: "neither cause clears by waiting: a duplicate id is a name in use, which the converging " +
-			"create reads back, and a quota refusal needs capacity freed or a limit raised. API v1.4 adds " +
-			"CONFLICT_STATE for an address pool that isn't `active`, which conflictStateGuidance explains, " +
-			"and CONFLICT_VERSION for a lost race, which the converging create sends again (retryOn)",
-	},
-	"cancelCluster": {
-		says: "Re-read the cluster and retry against its current operation.",
-		elsewhere: "cluster_cancel.go reads the cluster after any refused cancel. A settled cluster has " +
-			"nothing left to cancel, which is the opposite of busy, and an operation id that moved on is " +
-			"cancelled once more by its new id",
-	},
-	"updateFileStore": {
-		says: "the store is not in a state that accepts updates, because it is `creating`, `deleting` or " +
-			"`failed`, a previous capacity change is still settling its quota accounting, or the reconcile " +
-			"sweep is charging the store's quota; retry shortly.",
-		// From API v1.4 the quota causes answer CONFLICT_STATE, except quota
-		// accounting that moved during the update, which answers
-		// CONFLICT_VERSION like a concurrent edit and so isn't sent again.
-		reasons: []string{conflictInUse, conflictState},
-		waits:   true,
-	},
-	"updateCluster": {
-		says: "A `storage` raise on a cluster that is not `ACTIVE` answers this `409` without a reason; one " +
-			"whose quota accounting is still settling or whose ceiling changed concurrently answers the same " +
-			"and can be retried shortly.",
-		elsewhere: "the cluster resource sends a storage raise as a PATCH of its own after the security groups " +
-			"settle, and resends it after the cluster settles when it meets a 409 with no reason, " +
-			"CONFLICT_STATE or CONFLICT_VERSION, at most maxStorageRaises times (raiseStorage)",
-	},
-	"createFileStore": {
-		says: "`details[].reason` is `CONFLICT_DUPLICATE` when a store with the supplied `id` already exists " +
-			"in the project",
-		refused: "no cause clears by waiting: the converging create reads a duplicate id back, capacity and " +
-			"quota refusals need capacity freed or a limit raised, and a project being deleted only ends",
-	},
-	"updateNetwork": {
-		says:    "is managed by the cluster lifecycle, so it cannot be modified via the tenant API.",
-		refused: "a network a cluster provisioned stays read-only, which no wait changes",
-	},
-	"updateInstanceGroup": {
-		says: "If the group is not in a settled state (it is `creating`, `updating` or `deleting`), poll " +
-			"until it settles to `active`/`failed` and retry.",
-		refused: "that cause answers a `securityGroups` change, and the instance group resource's update " +
-			"sends only `displayName` and `description`. The causes it can meet, an immutable field or " +
-			"a concurrent writer, don't clear by waiting",
-	},
-	"executeInstancePowerAction": {
-		says: "a power action was already accepted against that server within the guard interval",
-		refused: "the guard interval passing is the wait, and what clears it is another power action " +
-			"being accepted, which a second send would be. A power action twice isn't the same as once, " +
-			"so the power action reports the wait and leaves the resend to whoever invoked it",
-	},
-}
-
-// busyConflictDecision is one operation's entry in busyConflictDecisions.
-// Exactly one of waits, elsewhere and refused is set.
-type busyConflictDecision struct {
-	// says is the contract's own words for the unsettled cause, quoted from
-	// the operation's 409 description with its line breaks folded to spaces.
-	says string
-	// waits says the 409 is waited out here, through a busyRetry.
-	waits bool
-	// reasons are the reasons a waited-out refusal can carry, CONFLICT_IN_USE
-	// when empty.
-	reasons []string
-	// elsewhere names the code that already waits it out, and how.
-	elsewhere string
-	// refused says why a 409 the contract calls unsettled isn't waited out.
-	refused string
+// busyReasons are the writes whose unsettled 409 is waited out, each with the
+// reasons such a refusal can carry. The decision on every other write the
+// contract says can be refused that way, and the contract's words each
+// decision stands on, are busyConflictDecisions in the test, which checks
+// this against them.
+var busyReasons = map[string][]string{
+	"createVPCPeering":     {conflictInUse},
+	"setVPCSecurityGroups": {conflictInUse},
+	"createSubnet":         {conflictInUse},
+	"updateSecurityGroup":  {conflictInUse},
+	"createSecurityGroup":  {"CONFLICT_DUPLICATE"},
+	// From API v1.4 the quota causes answer CONFLICT_STATE, except quota
+	// accounting that moved during the update, which answers
+	// CONFLICT_VERSION like a concurrent edit and so isn't sent again.
+	"updateFileStore": {conflictInUse, conflictState},
 }
 
 // dependency is a resource a write is refused against while it is mid-change.
@@ -240,16 +128,12 @@ type busyRetry struct {
 	refusals int
 }
 
-// newBusyRetry is the busyRetry for one write. operation has to be one that
-// busyConflictDecisions says waits, or this is a programming error.
+// newBusyRetry is the busyRetry for one write. operation has to be one in
+// busyReasons, or this is a programming error.
 func newBusyRetry(operation string, cfg waitConfig, deps ...dependency) *busyRetry {
-	d, ok := busyConflictDecisions[operation]
-	if !ok || !d.waits {
+	reasons, ok := busyReasons[operation]
+	if !ok {
 		panic(fmt.Sprintf("%s is not decided as waiting out an unsettled 409", operation))
-	}
-	reasons := d.reasons
-	if len(reasons) == 0 {
-		reasons = []string{conflictInUse}
 	}
 	return &busyRetry{
 		operation:  operation,
