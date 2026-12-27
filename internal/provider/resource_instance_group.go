@@ -29,6 +29,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
 const instanceGroupKind = "instance group"
@@ -51,7 +52,7 @@ func newInstanceGroupResource() resource.Resource {
 
 type instanceGroupResource struct {
 	meta *Meta
-	scopedResource[instanceGroupModel, k0rdent.InstanceGroup]
+	scopedResource[instanceGroupModel, instancegroup.Group]
 }
 
 type instanceGroupModel struct {
@@ -403,18 +404,15 @@ func replacedOtherwise(plan, state instanceGroupModel) bool {
 }
 
 func (r *instanceGroupResource) platformPools(ctx context.Context, target clusterTarget, id string) (map[string]int64, error) {
-	got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
+	got, err := r.meta.instanceGroupScope().Client.GetInstanceGroup(ctx, target.region, target.project, id, nil)
 	if err != nil {
 		return nil, err
 	}
-	if got.JSON200 == nil || got.JSON200.NodePools == nil {
-		return nil, fmt.Errorf("getInstanceGroup answered %s with no node pools", got.Status())
+	sizes := got.Value.DesiredPoolSizes()
+	if sizes == nil {
+		return nil, errors.New("getInstanceGroup answered 200 OK with no node pools")
 	}
-	out := map[string]int64{}
-	for _, p := range *got.JSON200.NodePools {
-		out[p.NodePool] = int64(p.DesiredCount)
-	}
-	return out, nil
+	return sizes, nil
 }
 
 func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -461,29 +459,30 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 	md, diags := plan.metadata().create(ctx)
 	resp.Diagnostics.Append(diags...)
 	body.DisplayName, body.Description = md.DisplayName, md.Description
-	sizes := checkedGroupPoolSizes(pools, &resp.Diagnostics)
+	targets := groupPoolTargets(pools, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	for _, pool := range sizes {
-		entry := zeroElem(body.NodePools)
-		entry.NodePool = pool.id
-		entry.Size = &pool.size
-		body.NodePools = append(body.NodePools, entry)
-	}
+	body.NodePools = targets.CreatePools()
 
 	create := convergingCreate{
 		key: key, kind: instanceGroupKind, what: "create the instance group",
 		resourceName: ResourceName(instanceGroupResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
-			response, err := r.meta.Client.CreateInstanceGroupWithResponse(ctx, target.region, target.project, body)
-			return createAnswerFrom(response, err, func(created *k0rdent.InstanceGroup) (string, string) {
-				return created.Id, uidOf(created.Uid)
-			})
+			result, sendErr := r.meta.instanceGroupScope().Client.CreateInstanceGroup(ctx, target.region, target.project, body)
+			created, response, raw, err := sdkResult(result, sendErr)
+			if created == nil && statusOf(response) == http.StatusCreated {
+				return createAnswer{err: sendErr}
+			}
+			answer := createAnswer{resp: response, body: raw, err: err}
+			if created != nil {
+				answer.id, answer.uid = created.Id, uidOf(created.Uid)
+			}
+			return answer
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
-			return lookupCreate(ctx, r.reader(target, id), func(found *k0rdent.InstanceGroup) (string, string) {
+			return lookupCreate(ctx, r.reader(target, id), func(found *instancegroup.Group) (string, string) {
 				return "", uidOf(found.Uid)
 			})
 		},
@@ -492,7 +491,7 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 		retryOn:   []string{conflictVersion},
 		retryWait: r.meta.Wait,
 	}
-	var last *k0rdent.InstanceGroup
+	var last *instancegroup.Group
 	createFinish[instanceGroupModel]{
 		operation: "createInstanceGroup", target: target,
 		reportWait: func(diags *diag.Diagnostics, summary string, err error) {
@@ -500,7 +499,7 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 		},
 		wait: func(ctx context.Context, id string) error {
 			return instanceGroupStates.awaitSettled(ctx, r.meta.Wait, "the instance group to finish provisioning",
-				func(ctx context.Context) (*k0rdent.InstanceGroup, *http.Response, []byte, error) {
+				func(ctx context.Context) (*instancegroup.Group, *http.Response, []byte, error) {
 					body, resp, raw, err := r.reader(target, id)(ctx)
 					last = cmp.Or(body, last)
 					return body, resp, raw, err
@@ -548,20 +547,20 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 	id := state.ID.ValueString()
 	leftFailed := false
 	if update.changed {
-		updated, err := r.meta.Client.UpdateInstanceGroupWithResponse(ctx, target.region, target.project, id,
+		result, sendErr := r.meta.instanceGroupScope().Client.UpdateInstanceGroup(ctx, target.region, target.project, id,
 			k0rdent.InstanceGroupUpdateRequest{
 				DisplayName: update.metadata.DisplayName,
 				Description: update.metadata.Description,
 			})
-		if err != nil || (updated.JSON200 == nil && updated.JSON202 == nil) {
-			httpResp, respBody := updated.HTTPResult()
-			addAPIError(&resp.Diagnostics, "update the instance group", httpResp, respBody, err)
+		updated, response, raw, err := sdkResult(result, sendErr)
+		if updated == nil {
+			addAPIError(&resp.Diagnostics, "update the instance group", response, raw, err)
 			return
 		}
 		// The PATCH leaves a failed group failed. One that failed since the plan is still waited on.
 		leftFailed = state.State.ValueString() == string(k0rdent.InstanceGroupStateFailed) &&
-			updated.JSON200 != nil && updated.JSON200.State != nil &&
-			*updated.JSON200.State == k0rdent.InstanceGroupStateFailed
+			statusOf(response) == http.StatusOK && updated.State != nil &&
+			*updated.State == k0rdent.InstanceGroupStateFailed
 	}
 
 	scaled, diags := r.scaleUp(ctx, target, id, plan, state)
@@ -590,9 +589,9 @@ func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarge
 	if len(added) > 0 {
 		held, err := r.platformPools(ctx, target, id)
 		if err != nil {
-			diags.AddError("Could not read the instance group's pools",
-				redactDiagnosticText(fmt.Sprintf("`node_pool` names pools that state doesn't hold, and reading %q to size them "+
-					"failed, so nothing was scaled. Run `terraform apply` again. The error: %s", id, err)))
+			addAdvisedError(&diags, "Could not read the instance group's pools",
+				fmt.Sprintf("`node_pool` names pools that state doesn't hold, and reading %q to size them "+
+					"failed, so nothing was scaled. Run `terraform apply` again.", id), err)
 			return false, diags
 		}
 		for _, poolID := range added {
@@ -615,47 +614,27 @@ func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarge
 	}
 
 	grown, _ := retainedPoolChanges(want, have)
-	sizes := checkedGroupPoolSizes(grown, &diags)
-	if diags.HasError() || len(sizes) == 0 {
+	targets := groupPoolTargets(grown, &diags)
+	if diags.HasError() || targets.Len() == 0 {
 		return false, diags
 	}
-	var body k0rdent.InstanceGroupScaleRequest
-	pools := derefOrNil(body.NodePools)
-	for _, pool := range sizes {
-		entry := zeroElem(pools)
-		entry.NodePool = pool.id
-		entry.Size = pool.size
-		pools = append(pools, entry)
-	}
-	body.NodePools = &pools
-	return true, r.scaleOnce(ctx, target, id, state.UID.ValueString(), body)
+	return true, r.scaleOnce(ctx, target, id, state.UID.ValueString(), targets.ScaleUpRequest())
 }
 
-type instanceGroupPoolSize struct {
-	id   string
-	size int32
-}
-
-func checkedGroupPoolSizes(counts map[string]int64, diags *diag.Diagnostics) []instanceGroupPoolSize {
-	sizes := make([]instanceGroupPoolSize, 0, len(counts))
-	for _, id := range sortedKeys(counts) {
-		size := counts[id]
-		if size < 0 || size > math.MaxInt32 {
-			diags.AddAttributeError(path.Root(nameNodePool).AtMapKey(id).AtName("size"),
-				"Instance group pool size is out of range",
-				fmt.Sprintf("Pool %q requests %d hosts. Use a size from 0 to %d.", id, size, math.MaxInt32))
-			return nil
-		}
-		sizes = append(sizes, instanceGroupPoolSize{id: id, size: int32(size)})
+func groupPoolTargets(counts map[string]int64, diags *diag.Diagnostics) instancegroup.PoolTargets {
+	targets, invalid := instancegroup.NewPoolTargets(counts)
+	if invalid != nil {
+		diags.AddAttributeError(path.Root(nameNodePool).AtMapKey(invalid.Pool).AtName("size"),
+			"Instance group pool size is out of range", invalid.Error())
 	}
-	return sizes
+	return targets
 }
 
 // A lifecycle 409 is waited out. A 503 is tolerated only for the provisional window, since some never clear.
 func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTarget, id, uid string, body k0rdent.InstanceGroupScaleRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 
-	var scaled *k0rdent.ScaleInstanceGroupResponse
+	var admitted bool
 	blocked, attempt := "", 0
 	err := awaitAdmitted(ctx, r.meta.Wait, "the instance group to admit the scale",
 		func(ctx context.Context) (*http.Response, []byte, error) {
@@ -663,12 +642,12 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 			if err := r.confirmScaleResend(ctx, target, id, uid, attempt); err != nil {
 				return nil, nil, sendRefused{err}
 			}
-			var err error
-			scaled, err = r.meta.Client.ScaleInstanceGroupWithResponse(ctx, target.region, target.project, id, body)
-			return rawWriteResult(scaled, err)
+			result, sendErr := r.meta.instanceGroupScope().Client.ScaleInstanceGroup(ctx, target.region, target.project, id, body)
+			admitted = result.Decoded()
+			return sdkHTTPResult(result.Answer, sendErr)
 		},
 		func(ctx context.Context, resp *http.Response, raw []byte) (bool, *k0rdent.APIError, error) {
-			if scaled.JSON200 != nil {
+			if admitted {
 				return true, nil, nil
 			}
 			var refusal *k0rdent.APIError
@@ -776,14 +755,14 @@ func (r *instanceGroupResource) confirmedGroupScale(ctx context.Context, target 
 	if uid != "" && uidOf(group.Uid) != uid {
 		return false
 	}
-	pools := make(map[string]k0rdent.NodePool, len(*group.NodePools))
-	for _, pool := range *group.NodePools {
+	pools := make(map[string]instancegroup.NodePool, len(group.NodePools))
+	for _, pool := range group.NodePools {
 		pools[pool.NodePool] = pool
 	}
 	for _, want := range requested {
 		pool, ok := pools[want.NodePool]
-		if !ok || pool.DesiredCount != want.Size || pool.ReadyCount == nil || pool.NotReadyCount == nil ||
-			int64(*pool.ReadyCount)+int64(*pool.NotReadyCount) != int64(want.Size) {
+		held, reported := pool.HeldCount()
+		if !ok || !reported || pool.DesiredCount != int64(want.Size) || held != int64(want.Size) {
 			return false
 		}
 	}
@@ -898,52 +877,39 @@ func (r *instanceGroupResource) warnDivergedPools(ctx context.Context, req resou
 		return
 	}
 	// Advisory only: the apply reports a failed read or a refused scale itself.
-	got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, state.ID.ValueString(), nil)
-	if err != nil || got.JSON200 == nil || got.JSON200.NodePools == nil {
-		answer, raw := got.HTTPResult()
+	got, answer, raw, err := r.reader(target, state.ID.ValueString())(ctx)
+	if err != nil || got == nil || got.NodePools == nil {
 		tflog.Debug(ctx, "could not read the instance group's pools before planning a scale",
 			withRequestID(map[string]any{nameInstanceGroup: state.ID.ValueString()}, answer, raw))
 		return
 	}
-	// In flight, desiredCount is already the new target while hosts arrive.
-	if got.JSON200.State == nil || *got.JSON200.State != k0rdent.InstanceGroupStateActive {
-		return
-	}
-	warnDivergedGroupPools(got.JSON200, grown, &resp.Diagnostics)
-}
-
-func warnDivergedGroupPools(group *k0rdent.InstanceGroup, grown map[string]int64, diags *diag.Diagnostics) {
-	for _, p := range *group.NodePools {
-		if _, growing := grown[p.NodePool]; !growing || p.ReadyCount == nil || p.NotReadyCount == nil {
+	for _, pool := range got.PoolSizeMismatches() {
+		if _, growing := grown[pool.Pool]; !growing {
 			continue
 		}
-		held := *p.ReadyCount + *p.NotReadyCount
-		if held == p.DesiredCount {
-			continue
-		}
-		diags.AddAttributeWarning(path.Root(nameNodePool).AtMapKey(p.NodePool),
-			fmt.Sprintf("Pool %q cannot be scaled until its desired size is corrected", p.NodePool),
+		resp.Diagnostics.AddAttributeWarning(path.Root(nameNodePool).AtMapKey(pool.Pool),
+			fmt.Sprintf("Pool %q cannot be scaled until its desired size is corrected", pool.Pool),
 			fmt.Sprintf("The platform says this pool asks for %d hosts and holds %d, usually after a scale "+
 				"that could not find hosts. It refuses to scale a pool in that state (POOL_COUNT_MISMATCH), "+
 				"so this apply will fail at the scale.\n\nThe correction is a scale naming %d, which records "+
 				"what the pool holds and provisions nothing. This provider does not send it, because a size "+
 				"below the one in state plans a replacement. Send it outside Terraform, run "+
-				"`terraform apply -refresh-only`, then plan again.", p.DesiredCount, held, held))
+				"`terraform apply -refresh-only`, then plan again.", pool.Desired, pool.Held, pool.Held))
 	}
 }
 
 func (r *instanceGroupResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at instanceGroupModel) func(context.Context) (*http.Response, []byte, error) {
 		return func(ctx context.Context) (*http.Response, []byte, error) {
-			return rawWriteResult(r.meta.Client.DeleteInstanceGroupWithResponse(ctx, t.region, t.project, at.ID.ValueString()))
+			return sdkHTTPResult(r.meta.instanceGroupScope().Client.DeleteInstanceGroup(ctx, t.region, t.project, at.ID.ValueString()))
 		}
 	})
 }
 
-func (r *instanceGroupResource) ops() scopedOps[instanceGroupModel, k0rdent.InstanceGroup] {
-	return scopedOps[instanceGroupModel, k0rdent.InstanceGroup]{
+func (r *instanceGroupResource) ops() scopedOps[instanceGroupModel, instancegroup.Group] {
+	return scopedOps[instanceGroupModel, instancegroup.Group]{
 		meta: r.meta, states: instanceGroupStates,
-		reader: func(t clusterTarget, at instanceGroupModel) stateRead[k0rdent.InstanceGroup] {
+		reader: func(t clusterTarget, at instanceGroupModel) stateRead[instancegroup.Group] {
 			return r.reader(t, at.ID.ValueString())
 		},
 		read: func(ctx context.Context, t clusterTarget, at, prior instanceGroupModel) (instanceGroupModel, bool, diag.Diagnostics) {
@@ -972,16 +938,14 @@ func (r *instanceGroupResource) readVPC(ctx context.Context, target clusterTarge
 	if got == nil {
 		return instanceGroupModel{}, false, diags
 	}
-	out, d := instanceGroupStateFrom(ctx, *got, prior)
+	out, d := instanceGroupState(ctx, *got, prior)
 	diags.Append(d...)
 	out.VPC = types.StringNull()
-	if got.Uid != nil {
-		uid := got.Uid.String()
-		params := k0rdent.ListVPCsParams{InstanceGroupId: &uid}
-		if waitVPC && stateString(got.State) == string(k0rdent.InstanceGroupStateActive) {
-			out.VPC, d = r.vpcAfterCreate(ctx, target, *got, params)
+	if uid := out.UID.ValueString(); uid != "" {
+		if waitVPC && got.State != nil && *got.State == k0rdent.InstanceGroupStateActive {
+			out.VPC, d = r.vpcAfterCreate(ctx, target, *got, uid)
 		} else {
-			out.VPC, d = ownedVPC(ctx, r.meta, target, params)
+			out.VPC, d = ownedVPC(ctx, r.meta, target, k0rdent.VPCOwnerKindInstanceGroup, uid)
 		}
 		diags.Append(d...)
 	}
@@ -991,12 +955,12 @@ func (r *instanceGroupResource) readVPC(ctx context.Context, target clusterTarge
 	if !diags.HasError() && prior.ClusterType.IsNull() {
 		out.ClusterType = importedClusterTypeRef(ctx, r.meta, target.region, out.ClusterType)
 	}
-	out.uid = uidOf(got.Uid)
+	out.uid = out.UID.ValueString()
 	return out, true, diags
 }
 
-func (r *instanceGroupResource) vpcAfterCreate(ctx context.Context, target clusterTarget, group k0rdent.InstanceGroup, params k0rdent.ListVPCsParams) (types.String, diag.Diagnostics) {
-	out, diags := ownedVPC(ctx, r.meta, target, params)
+func (r *instanceGroupResource) vpcAfterCreate(ctx context.Context, target clusterTarget, group instancegroup.Group, uid string) (types.String, diag.Diagnostics) {
+	out, diags := ownedVPC(ctx, r.meta, target, k0rdent.VPCOwnerKindInstanceGroup, uid)
 	if diags.HasError() || !out.IsNull() || r.meta.Wait.OwnedVPCWindow <= 0 {
 		return out, diags
 	}
@@ -1006,12 +970,12 @@ func (r *instanceGroupResource) vpcAfterCreate(ctx context.Context, target clust
 	if !expected {
 		return out, diags
 	}
-	out, d = ownedVPCAfterCreate(ctx, r.meta, target, instanceGroupKind, group.Id, params)
+	out, d = ownedVPCAfterCreate(ctx, r.meta, target, instanceGroupKind, group.Id, k0rdent.VPCOwnerKindInstanceGroup, uid)
 	diags.Append(d...)
 	return out, diags
 }
 
-func (r *instanceGroupResource) typeDeclaresVPCs(ctx context.Context, region string, group k0rdent.InstanceGroup) (bool, diag.Diagnostics) {
+func (r *instanceGroupResource) typeDeclaresVPCs(ctx context.Context, region string, group instancegroup.Group) (bool, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	warn := func(failed diag.Diagnostics) (bool, diag.Diagnostics) {
 		detail := fmt.Sprintf("The instance group %q settled, but its bound ClusterType version couldn't be read, "+
@@ -1029,42 +993,42 @@ func (r *instanceGroupResource) typeDeclaresVPCs(ctx context.Context, region str
 	if typeID == "" || err != nil {
 		return warn(diags)
 	}
-	got, err := r.meta.Client.GetClusterTypeVersionWithResponse(ctx, region, typeID, id)
-	if err != nil || got.JSON200 == nil {
+	got, err := r.meta.clusterTypeScope().Client.GetClusterTypeVersion(ctx, region, typeID, id)
+	if err != nil {
 		var failed diag.Diagnostics
-		httpResp, body := got.HTTPResult()
-		addAPIError(&failed, "read the instance group's version of the cluster type", httpResp, body, err)
+		addWaitError(&failed, "Could not read the instance group's version of the cluster type", err)
 		return warn(failed)
 	}
-	return len(got.JSON200.NetworkSchema.Vpcs) > 0, diags
+	return len(got.NetworkSchema.Vpcs) > 0, diags
 }
 
-func instanceGroupStateFrom(ctx context.Context, g k0rdent.InstanceGroup, prior instanceGroupModel) (instanceGroupModel, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
-	md := prior.metadata().read(metadataAnswer{DisplayName: g.DisplayName, Description: g.Description})
-	out := instanceGroupModel{
-
+func instanceGroupSummary(g instancegroup.Group) instanceGroupModel {
+	return instanceGroupModel{
 		ID:                  types.StringValue(g.Id),
-		Region:              prior.Region,
-		Timeouts:            prior.Timeouts,
-		Project:             prior.Project,
-		DisplayName:         md.DisplayName,
-		Description:         md.Description,
 		SelfLink:            stringOrNull(g.SelfLink),
 		UID:                 uidValue(g.Uid),
 		ClusterTypeResolved: types.StringValue(g.ClusterType),
-		State:               types.StringNull(),
-		SSHPublicKeysWO:     types.MapNull(types.ListType{ElemType: types.StringType}),
+		State:               enumOrNull(g.State),
 	}
-	if g.State != nil {
-		out.State = types.StringValue(string(*g.State))
-	}
+}
+
+func instanceGroupStateFrom(ctx context.Context, g k0rdent.InstanceGroup, prior instanceGroupModel) (instanceGroupModel, diag.Diagnostics) {
+	return instanceGroupState(ctx, instancegroup.FromWire(g), prior)
+}
+
+func instanceGroupState(ctx context.Context, g instancegroup.Group, prior instanceGroupModel) (instanceGroupModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+
+	md := prior.metadata().read(metadataAnswer{DisplayName: g.DisplayName, Description: g.Description})
+	out := instanceGroupSummary(g)
+	out.Region, out.Project, out.Timeouts = prior.Region, prior.Project, prior.Timeouts
+	out.DisplayName, out.Description = md.DisplayName, md.Description
+	out.SSHPublicKeysWO = types.MapNull(types.ListType{ElemType: types.StringType})
 	sshAccess, d := sshAccessState(ctx, g.SshAccess, prior.SSHAccess)
 	diags.Append(d...)
 	out.SSHAccess, out.SSHAccessHeld = heldThroughTeardown(releasedInputs(instanceGroupStates, g),
 		g.SshAccess == nil || len(*g.SshAccess) == 0, sshAccess, prior.SSHAccess)
-	if out.SSHAccessHeld && g.State != nil && *g.State == k0rdent.InstanceGroupStateFailed {
+	if out.SSHAccessHeld && out.State.ValueString() == string(k0rdent.InstanceGroupStateFailed) {
 		diags.AddWarning(
 			"The platform reports no SSH users on this failed instance group",
 			fmt.Sprintf("%q is `failed` and the platform answers no SSH users for it, which is what a "+
@@ -1073,38 +1037,33 @@ func instanceGroupStateFrom(ctx context.Context, g k0rdent.InstanceGroup, prior 
 				"those users is gone: SSH access is set when a host is provisioned and isn't removed "+
 				"from a running one, so its hosts may still take their keys. To revoke them, destroy "+
 				"the group or replace it with `terraform apply -replace`. Removing `ssh_access` from "+
-				"the configuration only records that state has none, and changes nothing on the hosts.", g.Id),
+				"the configuration only records that state has none, and changes nothing on the hosts.", out.ID.ValueString()),
 		)
 	}
 
-	configured := prior.ClusterType.ValueString()
-	switch {
-	case configured == "":
-		out.ClusterType = types.StringValue(g.ClusterType)
-	case clusterTypeRefEquivalent(configured, g.ClusterType) != refMismatch:
+	out.ClusterType = out.ClusterTypeResolved
+	if configured := prior.ClusterType.ValueString(); configured != "" &&
+		clusterTypeRefEquivalent(configured, out.ClusterTypeResolved.ValueString()) != refMismatch {
 		out.ClusterType = prior.ClusterType
-	default:
-		out.ClusterType = types.StringValue(g.ClusterType)
 	}
 
-	if g.NodePools == nil && !prior.NodePool.IsNull() && !prior.NodePool.IsUnknown() {
+	sizes := g.DesiredPoolSizes()
+	keepKnown := !prior.NodePool.IsNull() && !prior.NodePool.IsUnknown()
+	if sizes == nil && keepKnown {
 		out.NodePool = prior.NodePool
 		diags.AddWarning(
 			"The platform did not report the node pools",
 			fmt.Sprintf("`getInstanceGroup` returned %q with no `nodePools`. The known pools "+
-				"are kept in state.", g.Id),
+				"are kept in state.", out.ID.ValueString()),
 		)
 		return out, diags
 	}
 	// The platform creates every pool on the ClusterType, so only the pools state holds are kept. An import takes all.
 	known := prior.NodePool.Elements()
-	narrow := !prior.NodePool.IsNull() && !prior.NodePool.IsUnknown()
 	pools := map[string]instanceGroupPoolModel{}
-	if g.NodePools != nil {
-		for _, p := range *g.NodePools {
-			if _, ok := known[p.NodePool]; ok || !narrow {
-				pools[p.NodePool] = instanceGroupPoolModel{Size: types.Int64Value(int64(p.DesiredCount))}
-			}
+	for name, size := range sizes {
+		if _, ok := known[name]; ok || !keepKnown {
+			pools[name] = instanceGroupPoolModel{Size: types.Int64Value(size)}
 		}
 	}
 
@@ -1119,32 +1078,32 @@ func (r *instanceGroupResource) waitForSettled(ctx context.Context, target clust
 	return instanceGroupStates.awaitSettled(ctx, r.meta.Wait, what, r.reader(target, id))
 }
 
-func (r *instanceGroupResource) reader(target clusterTarget, id string) stateRead[k0rdent.InstanceGroup] {
-	return func(ctx context.Context) (*k0rdent.InstanceGroup, *http.Response, []byte, error) {
-		return readJSON200(r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil))
+func (r *instanceGroupResource) reader(target clusterTarget, id string) stateRead[instancegroup.Group] {
+	return func(ctx context.Context) (*instancegroup.Group, *http.Response, []byte, error) {
+		return sdkResult(r.meta.instanceGroupScope().Client.GetInstanceGroup(ctx, target.region, target.project, id, nil))
 	}
 }
 
-var instanceGroupStates = stateKind[k0rdent.InstanceGroup]{
+var instanceGroupStates = stateKind[instancegroup.Group]{
 	name:     instanceGroupKind,
 	resource: instanceGroupResourceSuffix,
-	uid:      func(g k0rdent.InstanceGroup) string { return uidOf(g.Uid) },
+	uid:      func(g instancegroup.Group) string { return uidOf(g.Uid) },
 	long:     true,
 	deleting: string(k0rdent.InstanceGroupStateDeleting),
 	// A delete of a creating group cancels the create, so only an updating one is waited out.
 	busy: []string{string(k0rdent.InstanceGroupStateUpdating)},
 	released: []string{string(k0rdent.InstanceGroupStateDeleting), string(k0rdent.InstanceGroupStateFailed),
 		string(k0rdent.InstanceGroupStateDeleted)},
-	state: func(g k0rdent.InstanceGroup) (string, bool) {
+	state: func(g instancegroup.Group) (string, bool) {
 		if g.State == nil {
 			return "", false
 		}
 		return string(*g.State), true
 	},
-	detail: func(g k0rdent.InstanceGroup) string {
+	detail: func(g instancegroup.Group) string {
 		return stateDetail(g.StateMessage, reasonString(g.StateReason))
 	},
-	reason: func(g k0rdent.InstanceGroup) string { return reasonString(g.StateReason) },
+	reason: func(g instancegroup.Group) string { return reasonString(g.StateReason) },
 	settle: stateTable{
 		missing: stateRule{verdict: settled},
 		states: map[string]stateRule{
@@ -1190,11 +1149,11 @@ func instanceGroupPoolsFrom(ctx context.Context, m types.Map, diags *diag.Diagno
 
 func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, diags *diag.Diagnostics) {
 	found, ok := readPlanned(ctx, r.meta, plan, instanceGroupKind, instanceGroupResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
-		got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
-		if err != nil || got.JSON200 == nil {
+		got, _, _, err := r.reader(target, id)(ctx)
+		if err != nil || got == nil {
 			return "", false, err
 		}
-		return stateString(got.JSON200.State), true, nil
+		return stateString(got.State), true, nil
 	})
 	if ok {
 		found.warnReplacing(diags)

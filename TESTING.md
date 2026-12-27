@@ -21,7 +21,7 @@ The target name identifies the test environment and the operation. The existing
 | `make test-fake-lifecycle` | Loopback fake API | Resource lifecycles and the testing matrix agree | 10.9 to 16.2 per CLI in CI | No platform credential | Every PR on all five CLIs |
 | `make test-fake-plan-quality` | Loopback fake API | No refresh-only changes and unknown values stay inside the budget | 1.4 to 1.6 per CLI in CI | No platform credential | Every PR |
 | `make test-fake-walkthrough`, `make test-fake-walkthrough-api`, `make test-fake-configuration` | Loopback fake API | Terraform and API examples, authentication and error paths work | 1.7 for the combined CI job | No platform credential | Every PR |
-| `make public-text-check`, `make comment-ratchet` | Local and CI | Public text and comment counts meet the repository's rules | 0.6 for public text in CI | No platform credential | Every PR |
+| `make public-text-check`, `make comment-ratchet` | Local and CI | Checks public text and SDK Godoc coverage. Reports provider and SDK comment counts as information. | 0.6 for public text in CI | No platform credential | Every PR |
 | [SonarQube](#sonarqube) | CI | Open findings match the reviewed list and duplicated lines stay at or below 0.1% | 4.1 in CI | No platform credential | Every PR |
 | CodeQL | Standalone GitHub workflow on the public repository | CodeQL analyzes the Go source and reports code scanning findings | Varies | No platform credential | Every PR and main push, and weekly |
 | `make demo`, `make test-fake-drift` | Loopback fake API | The examples work and applied resources stay drift-free | Varies by CLI | No platform credential | Nightly |
@@ -583,7 +583,7 @@ planned change fails the run.
   `internal/acceptance/perpetual_diff_test.go` names the attribute allowed
   to move.
 - Objects with `fake-churns` in their id change on every read, in the fields
-  the platform moves. `internal/tools/fakeapi/churn.go` has the rules.
+  the platform moves. `internal/k0rdent/fake/churn.go` has the rules.
 - `TestPerpetualDiffCoversEveryResource` fails when a resource has no case.
 
 ### `make plan-quality` and the unknown budget

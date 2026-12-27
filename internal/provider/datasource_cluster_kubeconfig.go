@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -14,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/kubeconfig"
 )
 
 var (
@@ -130,19 +130,16 @@ func (d *clusterKubeconfigDataSource) Read(ctx context.Context, req datasource.R
 		return
 	}
 
-	data.ID = stringOrNull(chosen.Id)
+	data.ID = stringOrNull(chosen.ID)
 	data.IssuedFor = stringOrNull(chosen.IssuedFor)
-	data.Status = types.StringNull()
-	if chosen.Status != nil {
-		data.Status = types.StringValue(string(*chosen.Status))
-	}
+	data.Status = enumOrNull(chosen.Status)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func listKubeconfigs(ctx context.Context, meta *Meta, target clusterTarget, clusterID string) ([]k0rdent.Kubeconfig, diag.Diagnostics) {
+func listKubeconfigs(ctx context.Context, meta *Meta, target clusterTarget, clusterID string) (kubeconfig.MetadataList, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	var items []k0rdent.Kubeconfig
+	var items kubeconfig.MetadataList
 	cfg := meta.Wait
 	cfg.Raise = "`operation_timeout` in the provider block"
 	err := waitFor(ctx, cfg, fmt.Sprintf("the kubeconfig of cluster %q", clusterID), func(ctx context.Context) (bool, error) {
@@ -185,76 +182,58 @@ func downloadKubeconfig(ctx context.Context, meta *Meta, target clusterTarget, c
 }
 
 func fetchKubeconfig(ctx context.Context, meta *Meta, target clusterTarget, clusterID string) (string, bool, error) {
-	// The raw operation avoids the generated parser rejecting the YAML credential.
-	rsp, err := meta.Client.GetClusterKubeconfig(ctx, target.region, target.project, clusterID)
-	if err != nil {
-		return "", false, unlessDeadline(ctx, fmt.Errorf("the request did not complete: %w", err))
+	body, err := meta.kubeconfigScope().Client.GetClusterKubeconfig(ctx, target.region, target.project, clusterID)
+	if err == nil {
+		return string(body), true, nil
 	}
-	defer func() { _ = rsp.Body.Close() }()
-
-	body, err := io.ReadAll(rsp.Body)
-	if err != nil {
-		return "", false, unlessDeadline(ctx, fmt.Errorf("the response could not be read: %w", err))
+	failure, ok := errors.AsType[*k0rdent.APIError](err)
+	if !ok || failure.Operation != getClusterKubeconfigOperation || ctx.Err() != nil {
+		return "", false, unlessDeadline(ctx, err)
 	}
 	switch {
-	case rsp.StatusCode == http.StatusOK:
-		if len(body) == 0 {
-			return "", false, kubeconfigFailure{
-				summary: "The kubeconfig download was empty",
-				detail:  fmt.Sprintf("The platform answered 200 for the kubeconfig of cluster %q with no body.", clusterID),
-			}
-		}
-		return string(body), true, nil
-	case rsp.StatusCode/100 == 2:
-		// This body can carry a credential the diagnostic redactor does not know.
-		return "", false, kubeconfigFailure{
-			summary: "Could not download the kubeconfig",
-			detail: fmt.Sprintf("The platform answered %s for the kubeconfig of cluster %q. The body of "+
-				"this operation is the credential, so it is not quoted here.", rsp.Status, clusterID),
-		}
-	case isNotFound(rsp, body):
+	case failure.IsServiceNotFound():
 		return "", false, nil
-	case rsp.StatusCode == http.StatusNotFound:
+	case failure.StatusCode == http.StatusNotFound:
 		return "", false, kubeconfigFailure{
 			summary: "The platform has no route for the kubeconfig read",
 			detail: "This landscape doesn't serve the kubeconfig read this provider uses, and " +
 				"waiting won't change that.",
-			api: apiErrorOf(rsp, body),
+			api: failure,
 		}
-	case rsp.StatusCode == http.StatusServiceUnavailable:
+	case failure.StatusCode == http.StatusServiceUnavailable:
 		// A 503 can be permanent for this caller, so it does not extend the issuance wait.
 		return "", false, kubeconfigFailure{
 			summary: "The platform could not mint a token for the kubeconfig",
 			detail: "The platform answers this while it cannot mint tokens, and also for a caller it " +
 				"will not mint for, such as one with no membership in the cluster's organization. " +
 				"The two look the same, so this is reported rather than waited on.",
-			api: apiErrorOf(rsp, body),
+			api: failure,
 		}
 	default:
-		return "", false, responseError(rsp, body)
+		return "", false, err
 	}
 }
 
 func kubeconfigIsComing(ctx context.Context, meta *Meta, target clusterTarget, clusterID string, waitForProvisioning bool) error {
-	got, err := meta.Client.GetClusterWithResponse(ctx, target.region, target.project, clusterID, nil)
+	got, response, raw, err := sdkResult(meta.clusterScope().Client.GetCluster(ctx, target.region, target.project, clusterID, nil))
 	if err != nil {
 		return unlessDeadline(ctx, fmt.Errorf("the request did not complete: %w", err))
 	}
-	if isNotFound(got.HTTPResponse, got.Body) {
+	if isNotFound(response, raw) {
 		return kubeconfigFailure{
 			summary: "The cluster does not exist",
 			detail: fmt.Sprintf("cluster %q does not exist in project %q of region %q, so it has no kubeconfig.",
 				clusterID, target.project, target.region),
-			api: apiErrorOf(got.HTTPResponse, got.Body),
+			api: apiErrorOf(response, raw),
 		}
 	}
-	if got.JSON200 == nil {
-		return responseError(got.HTTPResponse, got.Body)
+	if got == nil {
+		return responseError(response, raw)
 	}
-	if got.JSON200.State == nil {
+	if got.State == nil {
 		return fmt.Errorf("the platform returned cluster %q with no state, which the contract requires", clusterID)
 	}
-	state := *got.JSON200.State
+	state := *got.State
 	notYet := kubeconfigFailure{
 		summary: "The cluster has no kubeconfig yet",
 		detail: fmt.Sprintf("Cluster %q is %s. The platform issues a kubeconfig once a cluster is active. "+
@@ -271,7 +250,7 @@ func kubeconfigIsComing(ctx context.Context, meta *Meta, target clusterTarget, c
 		return notYet
 	case kubeconfigNotWhileFailed:
 		failed := fmt.Errorf("the platform reports cluster %q as failed%s, and issues a kubeconfig only "+
-			"to an active cluster", clusterID, stateDetail(got.JSON200.StateMessage, reasonString(got.JSON200.StateReason)))
+			"to an active cluster", clusterID, stateDetail(got.StateMessage, reasonString(got.StateReason)))
 		if waitForProvisioning {
 			return provisionalFailure{err: failed}
 		}
@@ -301,27 +280,25 @@ func notIssued(ctx context.Context, meta *Meta, target clusterTarget, clusterID 
 	if err != nil {
 		return failure
 	}
-	for _, k := range listed {
-		if k.Status != nil && *k.Status == k0rdent.KubeconfigStatusFailed && k.FailureReason != nil && *k.FailureReason != "" {
-			failure.detail += fmt.Sprintf(" The last issue failed: %s.", *k.FailureReason)
-			break
-		}
+	if reason := listed.FirstFailureReason(); reason != "" {
+		failure.detail += fmt.Sprintf(" The last issue failed: %s.", reason)
 	}
 	return failure
 }
 
-func readKubeconfigList(ctx context.Context, meta *Meta, target clusterTarget, clusterID string) ([]k0rdent.Kubeconfig, error) {
-	return byToken(catalog, "kubeconfigs", func(token *string, size *int) (page[k0rdent.Kubeconfig], error) {
-		listed, err := meta.Client.ListKubeconfigsWithResponse(ctx, target.region, target.project, clusterID, //nolint:staticcheck // The canonical read returns only the body. This operation also reports metadata.
-			&k0rdent.ListKubeconfigsParams{PageToken: token, PageSize: size})
-		if err != nil {
-			return page[k0rdent.Kubeconfig]{}, fmt.Errorf("the request did not complete: %w", err)
-		}
-		if listed.JSON200 == nil {
-			return page[k0rdent.Kubeconfig]{}, responseError(listed.HTTPResponse, listed.Body)
-		}
-		return page[k0rdent.Kubeconfig]{items: listed.JSON200.Kubeconfigs, next: listed.JSON200.NextPageToken}, nil
+type kubeconfigScope struct{ Client kubeconfig.Reader }
+
+func (m *Meta) kubeconfigScope() kubeconfigScope {
+	return kubeconfigScope{Client: kubeconfig.Reader{Wire: m.Client.ClientInterface}}
+}
+
+func readKubeconfigList(ctx context.Context, meta *Meta, target clusterTarget, clusterID string) (kubeconfig.MetadataList, error) {
+	scope := meta.kubeconfigScope()
+	read := kubeconfig.PageReader(func(ctx context.Context, query *k0rdent.ListKubeconfigsParams) (kubeconfig.Page, error) {
+		return scope.Client.ListKubeconfigs(ctx, target.region, target.project, clusterID, query, false)
 	})
+	all, err := read.ReadCatalog(ctx, catalog.size, catalog.maxPages)
+	return all, catalogLimitError(err, kubeconfig.ErrPageLimit, "kubeconfigs", catalog.maxPages)
 }
 
 // The wait owns the deadline diagnostic, so it discards a request error from that deadline.
@@ -352,42 +329,28 @@ func addKubeconfigError(diags *diag.Diagnostics, summary string, err error) {
 	diags.AddError(f.summary, redactDiagnosticText(detail))
 }
 
-func pickKubeconfig(items []k0rdent.Kubeconfig, want types.String, clusterID string) (k0rdent.Kubeconfig, diag.Diagnostics) {
+func pickKubeconfig(items kubeconfig.MetadataList, want types.String, clusterID string) (kubeconfig.Selection, diag.Diagnostics) {
 	var diags diag.Diagnostics
-
-	if len(items) == 0 {
+	id := want.ValueString()
+	chosen := items.Select(id)
+	switch chosen.Outcome {
+	case kubeconfig.NoKubeconfigs:
 		diags.AddError(
 			"The cluster has no kubeconfig",
 			fmt.Sprintf("The platform lists no kubeconfig for %q. One is created when the "+
 				"cluster becomes active, so a cluster still provisioning has none yet.", clusterID),
 		)
-		return k0rdent.Kubeconfig{}, diags
-	}
-
-	if !want.IsNull() && !want.IsUnknown() && want.ValueString() != "" {
-		id := want.ValueString()
-		for _, k := range items {
-			if k.Id != nil && *k.Id == id {
-				return k, diags
-			}
-		}
+	case kubeconfig.RequestedIDMissing:
 		diags.AddError(
 			"No such kubeconfig on the cluster",
 			fmt.Sprintf("Cluster %q lists %d kubeconfig(s), none with id %q.", clusterID, len(items), id),
 		)
-		return k0rdent.Kubeconfig{}, diags
+	case kubeconfig.FirstListedKubeconfig:
+		diags.AddWarning(
+			"No active kubeconfig on the cluster",
+			fmt.Sprintf("Cluster %q lists %d kubeconfig(s) and none is `active`. Reporting the first. "+
+				"The data source of this name reports each one's `status`.", clusterID, len(items)),
+		)
 	}
-
-	for _, k := range items {
-		if k.Status != nil && *k.Status == k0rdent.KubeconfigStatusActive {
-			return k, diags
-		}
-	}
-
-	diags.AddWarning(
-		"No active kubeconfig on the cluster",
-		fmt.Sprintf("Cluster %q lists %d kubeconfig(s) and none is `active`. Reporting the first. "+
-			"The data source of this name reports each one's `status`.", clusterID, len(items)),
-	)
-	return items[0], diags
+	return chosen, diags
 }

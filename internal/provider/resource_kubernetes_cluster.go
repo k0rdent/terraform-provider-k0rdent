@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -27,6 +28,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 var (
@@ -470,8 +472,8 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 		resourceName: ResourceName(clusterResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
-			response, err := r.meta.Client.CreateClusterWithResponse(ctx, target.region, target.project, body)
-			return observed.recordCreateAnswer(key.id, response, err, timeoutID)
+			result, err := r.meta.clusterScope().Client.CreateCluster(ctx, target.region, target.project, body)
+			return observed.recordCreateAnswer(key.id, result, err, timeoutID)
 		},
 		lookup:       clusterCreateLookup(heldCluster{client: r.meta.Client, target: target}, &observed),
 		timeoutID:    timeoutID,
@@ -783,15 +785,17 @@ func (u *clusterUpdate) writeSecurityGroups(ctx context.Context) bool {
 }
 
 // patch sends one cluster PATCH. The answer is a decoded 200 cluster or a decoded 202 queued workflow.
-func (u *clusterUpdate) patch(ctx context.Context, what apiCall, sent string, body k0rdent.ClusterUpdateRequest) (*k0rdent.Cluster, bool) {
-	updated, err := u.r.meta.Client.UpdateClusterWithResponse(ctx, u.h.target.region, u.h.target.project, u.h.id, body)
-	if err != nil || (updated.JSON200 == nil && updated.JSON202 == nil) {
-		httpResp, respBody := updated.HTTPResult()
+func (u *clusterUpdate) patch(ctx context.Context, what apiCall, sent string, body k0rdent.ClusterUpdateRequest) (*cluster.Observation, bool) {
+	updated, httpResp, respBody, err := sdkResult(u.r.meta.clusterScope().Client.UpdateCluster(ctx, u.h.target.region, u.h.target.project, u.h.id, body))
+	if updated == nil {
 		addAPIError(&u.resp.Diagnostics, what, httpResp, respBody, err)
 		return nil, false
 	}
 	noteSent(ctx, sent)
-	return updated.JSON200, true
+	if statusOf(httpResp) == http.StatusAccepted {
+		return nil, true
+	}
+	return updated, true
 }
 
 func (u *clusterUpdate) writeStorage(ctx context.Context) bool {

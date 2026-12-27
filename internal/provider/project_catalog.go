@@ -2,11 +2,34 @@ package provider
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/project"
 )
+
+type projectScope struct {
+	Client project.Client
+}
+
+func (m *Meta) projectScope() projectScope {
+	return projectScope{Client: project.FromClient(m.Client.ClientInterface, behavior.RetryPolicy{})}
+}
+
+func (m *Meta) readProject(ctx context.Context, org, id string) (*k0rdent.Project, *http.Response, []byte, error) {
+	return projectResult(m.projectScope().Client.GetProjectInOrg(ctx, org, id))
+}
+
+func projectResult(receipt project.Receipt, err error) (*k0rdent.Project, *http.Response, []byte, error) {
+	resp, raw, err := sdkHTTPResult(receipt.Answer, err)
+	if err != nil || resp == nil || resp.StatusCode != http.StatusOK {
+		return nil, resp, raw, err
+	}
+	return &receipt.Project, resp, raw, nil
+}
 
 func listProjects(ctx context.Context, meta *Meta, params k0rdent.ListProjectsParams, diags *diag.Diagnostics) ([]k0rdent.Project, bool) {
 	return listByOffset(diags, "projects", projectKey, projectPages(ctx, meta, params))
@@ -21,9 +44,7 @@ func projectKey(p k0rdent.Project) string { return deref(p.OrganizationId) + "/"
 func projectPages(ctx context.Context, meta *Meta, params k0rdent.ListProjectsParams) func(offset, limit int32) (page[k0rdent.Project], error) {
 	return func(offset, limit int32) (page[k0rdent.Project], error) {
 		params.Offset, params.Limit = &offset, &limit
-		got, err := meta.Client.ListProjectsWithResponse(ctx, &params)
-		return listPageFromResponse(got, err, func(payload *k0rdent.ProjectPage) page[k0rdent.Project] {
-			return page[k0rdent.Project]{items: rowsOf(payload.Projects), total: payload.TotalCount}
-		})
+		got, err := meta.projectScope().Client.ListProjects(ctx, &params)
+		return page[k0rdent.Project]{items: rowsOf(got.Projects), total: got.TotalCount}, err
 	}
 }

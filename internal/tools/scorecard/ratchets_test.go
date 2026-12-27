@@ -69,8 +69,6 @@ func TestIncompleteSonarReceiptCannotSupplyCurrentValues(t *testing.T) {
 func TestLightweightRatchetsUseExistingChecks(t *testing.T) {
 	t.Parallel()
 	tree := fstest.MapFS{
-		commentDensityCap:                       {Data: []byte("1000\t200\n")},
-		commentFileCap:                          {Data: []byte("first.go\t4\nsecond.go\t5\n")},
 		apiRecord:                               {Data: []byte(`{"managed_resources":["a","b","c"],"steps":{"real-walkthrough/network-destroy inventory":"PASS"}}`)},
 		apiRequired:                             {Data: []byte("a\nb\n")},
 		"internal/tools/providerlines/check.go": {},
@@ -78,7 +76,15 @@ func TestLightweightRatchetsUseExistingChecks(t *testing.T) {
 	run := func(name string, args ...string) (string, error) {
 		switch strings.Join(append([]string{name}, args...), " ") {
 		case "go run ./internal/tools/commentratchet -density-baseline ci/comment-density.tsv":
-			return "Go comments: 201 over 1010 code lines, 19.900990 per 100\n", errors.New("count exceeds ceiling")
+			return "Go comments: 201 over 1010 code lines, 19.900990 per 100\n" +
+				"Provider comment reference: 200 over 1000 code lines\n" +
+				"warning: provider comment count exceeds its recorded reference (info only)\n", nil
+		case "go run ./internal/tools/commentratchet -baseline ci/comment-lines.tsv":
+			return "Provider per-file comments: 12 lines, recorded 9 across 2 files\n" +
+				"warning: first.go has 7 comment lines, recorded 4 (info only)\n", nil
+		case "go run ./internal/tools/commentratchet -sdk-baseline ci/comment-density.tsv":
+			return "SDK non-doc comments: 30 lines, recorded 25\n" +
+				"warning: SDK non-doc comment count exceeds its recorded reference (info only)\n", nil
 		case "make --no-print-directory weighted-crud-check":
 			return "Peer rank: 1 of 6\n| Weighted CRUD lines | 41.25 | 40 |\n| Weighted CRUD lines per resource | 12 | 13 |\n", errors.New("count exceeds ceiling")
 		case "make --no-print-directory real-api-record-check":
@@ -88,14 +94,21 @@ func TestLightweightRatchetsUseExistingChecks(t *testing.T) {
 			return "", nil
 		}
 	}
-	comments, commentErr := commentRatchets(tree, run)
+	comments := commentRatchets(run)
 	weighted, weightedErr := weightedRatchets(tree, run)
 	api, apiErr := realAPIRatchets(tree, run)
-	if commentErr == nil || weightedErr == nil || apiErr == nil {
-		t.Fatalf("checker failures were lost: %v %v %v", commentErr, weightedErr, apiErr)
+	if weightedErr == nil || apiErr == nil {
+		t.Fatalf("checker failures were lost: %v %v", weightedErr, apiErr)
 	}
-	if comments[0].current != "19.900990 per 100 (201 comments)" || comments[0].limit != "20.000000 per 100 (200 comments)" {
-		t.Errorf("comment current and limit: %v", comments)
+	for i, want := range []struct{ current, recorded string }{
+		{"19.900990 per 100 (201 comments)", "200 comments over 1000 code lines"},
+		{"12 lines across 2 files", "9 recorded lines"},
+		{"30 lines", "25 recorded lines"},
+	} {
+		if got := comments[i]; got.current != want.current || got.limit != want.recorded ||
+			!strings.Contains(got.evidence, "info only") || !strings.Contains(got.evidence, "warning: over recorded reference") {
+			t.Errorf("comment row %d yielded %v, want %v and an informational warning", i, got, want)
+		}
 	}
 	if weighted[0].current != "41.25" || weighted[0].limit != "40" {
 		t.Errorf("weighted CRUD current and limit: %v", weighted)
@@ -138,5 +151,40 @@ func TestFailedRepositoryRatchetShowsTheMeasuredValue(t *testing.T) {
 	}
 	if rows[2].current != "1" || rows[3].current != "16" || !strings.HasPrefix(rows[2].evidence, "PASS") {
 		t.Fatalf("passing checks yielded %v", rows)
+	}
+}
+
+func TestMalformedCommentReferenceDoesNotFailScorecard(t *testing.T) {
+	t.Parallel()
+	tree := fstest.MapFS{
+		sonarCap:    {Data: []byte(`{}`)},
+		planBudget:  {Data: []byte(`{}`)},
+		apiRecord:   {Data: []byte(`{"managed_resources":["a"]}`)},
+		apiRequired: {Data: []byte("a\n")},
+		"internal/repocheck/script_lines_test.go": {Data: []byte("package repocheck\nconst maxBuildAndTestShellLines = 48\n")},
+		"internal/repocheck/file_cycle_test.go":   {Data: []byte("package repocheck\nconst maxProviderFileCycle = 1\n")},
+		"ci/cognitive-complexity.tsv":             {Data: []byte("code\t16\ntests\t74\n")},
+	}
+	tests := repoTests{passed: map[string]bool{buildScriptTest: true, fileCycleTest: true, cognitiveTest: true}}
+	run := func(name string, args ...string) (string, error) {
+		if name == "go" && slices.Contains(args, "./internal/tools/commentratchet") {
+			return "comment-ratchet: malformed comment TSV", errors.New("exit status 1")
+		}
+		if name == "make" && slices.Contains(args, "real-api-record-check") {
+			return "", nil
+		}
+		t.Fatalf("unexpected checker %s %v", name, args)
+		return "", nil
+	}
+	rows, err := collectRatchets(tree, "", run, tests)
+	if err != nil {
+		t.Fatalf("comment reporting failed scorecard checks: %v", err)
+	}
+	for _, name := range []string{"Go comment density and total", "Go per-file comments", "SDK non-doc comments"} {
+		idx := slices.IndexFunc(rows, func(row ratchetRow) bool { return row.measure == name })
+		if idx < 0 || rows[idx].current != unavailable ||
+			!strings.Contains(rows[idx].evidence, "info only") || !strings.Contains(rows[idx].evidence, "measurement unavailable") {
+			t.Errorf("missing unavailable informational row for %s: %v", name, rows)
+		}
 	}
 }

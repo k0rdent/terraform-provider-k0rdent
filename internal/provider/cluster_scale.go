@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 const emptyPoolScaleSummary = "Cannot scale a cluster pool up from zero"
@@ -64,24 +65,8 @@ func emptyPoolScaleAdvice(pool string) string {
 	return fmt.Sprintf("The platform can't scale pool %q up from zero yet. Set a positive node count at create, or recreate the pool with a positive count.", pool)
 }
 
-// The API refuses a request that mixes increases with decreases.
-func poolChanges(want, have map[string]int) (up, down k0rdent.ClusterScaleRequest) {
-	for _, poolID := range sortedKeys(want) {
-		wanted := want[poolID]
-		current, known := have[poolID]
-		if known && current == wanted {
-			continue
-		}
-		entry := zeroElem(up.NodePools)
-		entry.Id = poolID
-		entry.NodeCount = wanted
-		if known && wanted < current {
-			down.NodePools = append(down.NodePools, entry)
-		} else {
-			up.NodePools = append(up.NodePools, entry)
-		}
-	}
-	return up, down
+func poolChanges(want, have map[string]int) (k0rdent.ClusterScaleRequest, k0rdent.ClusterScaleRequest) {
+	return cluster.WireScaleRequests(want, have)
 }
 
 func (r *clusterResource) scaleEach(ctx context.Context, h heldCluster, requests ...k0rdent.ClusterScaleRequest) diag.Diagnostics {
@@ -101,20 +86,20 @@ func (r *clusterResource) scaleEach(ctx context.Context, h heldCluster, requests
 func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0rdent.ClusterScaleRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 
-	var scaled *k0rdent.ScaleClusterResponse
 	var alreadyMet bool
+	var scaled *cluster.Observation
 	err := awaitAdmitted(ctx, r.meta.Wait, "the cluster to admit the scale",
 		func(ctx context.Context) (*http.Response, []byte, error) {
-			var err error
-			scaled, err = r.meta.Client.ScaleClusterWithResponse(ctx, h.target.region, h.target.project, h.id, body)
-			return rawWriteResult(scaled, err)
+			got, resp, raw, err := sdkResult(r.meta.clusterScope().Client.ScaleCluster(ctx, h.target.region, h.target.project, h.id, body))
+			scaled = got
+			return resp, raw, err
 		},
 		func(ctx context.Context, resp *http.Response, raw []byte) (bool, *k0rdent.APIError, error) {
 			if resp != nil && resp.StatusCode == http.StatusUnprocessableEntity && confirmedClusterScale(h.get(ctx), body) {
 				alreadyMet = true
 				return true, nil, nil
 			}
-			return judgeClusterWrite(scaled.JSON200 != nil, resp, raw, func(refusal *k0rdent.APIError) bool {
+			return judgeClusterWrite(scaled != nil, resp, raw, func(refusal *k0rdent.APIError) bool {
 				return scaleMayRetry(refusal, func() (k0rdent.ClusterState, bool) {
 					a := h.get(ctx)
 					return a.snapshot().state, a.accepted()
@@ -132,12 +117,8 @@ func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0r
 		addClusterWaitError(&diags, "The cluster did not settle after scaling", changeKeepsRunning, err)
 		return diags
 	}
-	execution := ""
-	if scaled.JSON200 != nil {
-		execution = snapshotOfCluster(*scaled.JSON200).execution
-	}
 	if a := h.get(ctx); !alreadyMet && a.accepted() && a.cluster != nil {
-		addScaleOutcomeError(&diags, execution, body, *a.cluster)
+		addObservedScaleOutcomeError(&diags, executionOf(scaled), body, *a.cluster)
 	}
 	return diags
 }
@@ -151,19 +132,19 @@ func confirmedClusterScale(a clusterAnswer, body k0rdent.ClusterScaleRequest) bo
 	default:
 		return false
 	}
-	pools := make(map[string]k0rdent.ClusterNodePool, len(a.cluster.NodePools))
+	pools := make(map[string]cluster.Pool, len(a.cluster.NodePools))
 	for _, pool := range a.cluster.NodePools {
 		pools[pool.Id] = pool
 	}
 	for _, want := range body.NodePools {
-		if !poolHolds(pools, want.Id, want.NodeCount) {
+		if !poolHolds(pools, want.Id, int64(want.NodeCount)) {
 			return false
 		}
 	}
 	return true
 }
 
-func poolHolds(pools map[string]k0rdent.ClusterNodePool, id string, size int) bool {
+func poolHolds(pools map[string]cluster.Pool, id string, size int64) bool {
 	pool, ok := pools[id]
 	if !ok || pool.NodeCount != size || (pool.TargetNodeCount != nil && *pool.TargetNodeCount != size) {
 		return false
@@ -187,6 +168,10 @@ func judgeClusterWrite(taken bool, resp *http.Response, raw []byte, mayRetry fun
 }
 
 func addScaleOutcomeError(diags *diag.Diagnostics, execution string, body k0rdent.ClusterScaleRequest, after k0rdent.Cluster) {
+	addObservedScaleOutcomeError(diags, execution, body, cluster.FromWire(after))
+}
+
+func addObservedScaleOutcomeError(diags *diag.Diagnostics, execution string, body k0rdent.ClusterScaleRequest, after cluster.Observation) {
 	now := snapshotOfCluster(after)
 	if execution != "" && now.execution != execution {
 		return
@@ -201,10 +186,7 @@ func addScaleOutcomeError(diags *diag.Diagnostics, execution string, body k0rden
 	default:
 		return
 	}
-	counts := map[string]int{}
-	for _, pool := range after.NodePools {
-		counts[pool.Id] = pool.NodeCount
-	}
+	counts := after.SettledSizes().ByID
 	var pools []string
 	for _, want := range body.NodePools {
 		pools = append(pools, fmt.Sprintf("%d node(s) in `%s` (requested %d)", counts[want.Id], want.Id, want.NodeCount))

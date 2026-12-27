@@ -2,8 +2,6 @@ package provider
 
 import (
 	"context"
-	"slices"
-	"sort"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -11,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instance"
 )
 
 var (
@@ -23,6 +22,14 @@ const instancePageSize = 200
 func newInstancesDataSource() datasource.DataSource { return &instancesDataSource{} }
 
 type instancesDataSource struct{ meta *Meta }
+
+type instanceScope struct {
+	Client instance.Operations
+}
+
+func (m *Meta) instanceScope() instanceScope {
+	return instanceScope{Client: instance.Operations{Wire: m.Client.ClientInterface}}
+}
 
 type instancesModel struct {
 	Region        types.String         `tfsdk:"region"`
@@ -148,27 +155,21 @@ func instanceAttributes() map[string]schema.Attribute {
 	}
 }
 
-func instanceEntryOf(in k0rdent.Instance) instanceEntryModel {
+func instanceEntryOf(in instance.Observation) instanceEntryModel {
 	e := instanceEntryModel{
 		ID:                stringOrNull(in.Id),
-		UID:               types.StringNull(),
+		UID:               uidValue(in.Uid),
 		InstanceGroup:     stringOrNull(in.InstanceGroupId),
 		NodePool:          stringOrNull(in.NodePool),
 		ServerSlug:        stringOrNull(in.ServerSlug),
 		Hostname:          stringOrNull(in.Hostname),
 		State:             enumOrNull(in.State),
 		StateMessage:      stringOrNull(in.StateMessage),
-		Health:            types.StringNull(),
+		Health:            enumOrNull(in.HealthState()),
 		PowerActionError:  stringOrNull(in.LastPowerActionError),
 		CreatedAt:         timeOrNull(in.CreatedAt),
 		SelfLink:          stringOrNull(in.SelfLink),
 		NetworkInterfaces: []instanceInterfaceModel{},
-	}
-	if in.Uid != nil {
-		e.UID = types.StringValue(in.Uid.String())
-	}
-	if in.Health != nil {
-		e.Health = enumOrNull(in.Health.State)
 	}
 	for _, nic := range rowsOf(in.NetworkConfiguration) {
 		ips := []types.String{}
@@ -255,42 +256,27 @@ func (d *instancesDataSource) Read(ctx context.Context, req datasource.ReadReque
 		return
 	}
 
-	params := k0rdent.ListInstancesParams{
-		InstanceGroupId: optionalString(data.InstanceGroup),
-		NodePool:        optionalString(data.NodePool),
-	}
-	state := data.State.ValueString()
-	if state != "" {
-		params.InStates = &[]k0rdent.ListInstancesParamsInStates{k0rdent.ListInstancesParamsInStates(state)}
+	pager := cappedPager(instancePageSize)
+	filter := instance.CatalogFilter{
+		InstanceGroup: optionalString(data.InstanceGroup),
+		NodePool:      optionalString(data.NodePool),
+		State:         data.State.ValueString(),
 	}
 
-	instances, ok := listByTokenAt(&resp.Diagnostics, cappedPager(instancePageSize), "instances",
-		func(token *string, size *int) (page[k0rdent.Instance], error) {
-			params.PageToken, params.PageSize = token, size
-			got, err := d.meta.Client.ListInstancesWithResponse(ctx, target.region, target.project, &params)
-			return listPageFromResponse(got, err, func(payload *k0rdent.InstancePage) page[k0rdent.Instance] {
-				return page[k0rdent.Instance]{items: payload.Instances, next: payload.NextPageToken}
-			})
+	scope := d.meta.instanceScope()
+	rows := filter.Items(ctx, pager.size, pager.maxPages,
+		func(ctx context.Context, query *k0rdent.ListInstancesParams) (instance.Page, error) {
+			return scope.Client.ListInstances(ctx, target.region, target.project, query)
 		})
-	if !ok {
+	entries, err := instance.CollectByID(rows, instanceEntryOf, func(row instanceEntryModel) string { return row.ID.ValueString() })
+	if err != nil {
+		addListError(&resp.Diagnostics, "instances", catalogLimitError(err, instance.ErrPageLimit, "instances", pager.maxPages))
 		return
 	}
 
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
-	if state != "" {
-		instances = slices.DeleteFunc(instances, func(in k0rdent.Instance) bool {
-			return stateString(in.State) != state
-		})
-	}
-	data.Instances = make([]instanceEntryModel, len(instances))
-	for i, in := range instances {
-		data.Instances[i] = instanceEntryOf(in)
-	}
-
-	sort.SliceStable(data.Instances, func(i, j int) bool {
-		return data.Instances[i].ID.ValueString() < data.Instances[j].ID.ValueString()
-	})
+	data.Instances = entries
 
 	list, diags := listedIDs(ctx, data.Instances, func(in instanceEntryModel) types.String { return in.ID })
 	resp.Diagnostics.Append(diags...)

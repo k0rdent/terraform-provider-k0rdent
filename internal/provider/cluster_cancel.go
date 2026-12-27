@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
 
 const opDeleteCluster = "delete the cluster"
@@ -93,7 +94,7 @@ type clusterDelete struct {
 
 	asked, waits int
 	cancelled    bool
-	refused      *k0rdent.DeleteClusterResponse
+	refused      behavior.Response
 	another      string
 	gone         bool
 }
@@ -158,36 +159,34 @@ func (d *clusterDelete) ask(ctx context.Context) bool {
 			return next == deleteNextWait
 		}
 	}
-	addAPIError(d.diags, opDeleteCluster, d.refused.HTTPResponse, d.refused.Body, nil)
+	addAPIError(d.diags, opDeleteCluster, d.refused.HTTP, d.refused.Body, nil)
 	return false
 }
 
 func (d *clusterDelete) send(ctx context.Context) deleteNext {
-	deleted, err := d.r.meta.Client.DeleteClusterWithResponse(ctx, d.h.target.region, d.h.target.project, d.h.id)
-	if next, decided := d.confirmUnanswered(ctx, deleted, err); decided {
+	answer, sendErr := d.r.meta.clusterScope().Client.DeleteCluster(ctx, d.h.target.region, d.h.target.project, d.h.id)
+	resp, raw, err := sdkHTTPResult(answer, sendErr)
+	status := statusOf(resp)
+	if next, decided := d.confirmUnanswered(ctx, resp, raw, err); decided {
 		return next
 	}
 	switch {
 	case err != nil:
 		addAPIError(d.diags, opDeleteCluster, nil, nil, err)
 		return deleteNextStop
-	case isNotFound(deleted.HTTPResponse, deleted.Body):
+	case isNotFound(resp, raw):
 		return deleteNextStop
-	case deleted.HTTPResponse != nil && deleted.HTTPResponse.StatusCode < 300:
+	case status/100 == 2:
 		return deleteNextWait
-	case deleted.HTTPResponse == nil || deleted.HTTPResponse.StatusCode != http.StatusConflict:
-		addAPIError(d.diags, opDeleteCluster, deleted.HTTPResponse, deleted.Body, nil)
+	case status != http.StatusConflict:
+		addAPIError(d.diags, opDeleteCluster, resp, raw, nil)
 		return deleteNextStop
 	}
-	d.refused = deleted
+	d.refused = answer
 	return d.afterConflict(ctx)
 }
 
-func (d *clusterDelete) confirmUnanswered(ctx context.Context, deleted *k0rdent.DeleteClusterResponse, err error) (deleteNext, bool) {
-	var answer *http.Response
-	if deleted != nil {
-		answer = deleted.HTTPResponse
-	}
+func (d *clusterDelete) confirmUnanswered(ctx context.Context, answer *http.Response, raw []byte, err error) (deleteNext, bool) {
 	if d.h.uid == "" || !unanswered(answer, err) || ctx.Err() != nil {
 		return deleteNextStop, false
 	}
@@ -209,7 +208,7 @@ func (d *clusterDelete) confirmUnanswered(ctx context.Context, deleted *k0rdent.
 		addAdvisedError(d.diags, "Could not delete the cluster", fmt.Sprintf("The platform didn't say whether it "+
 			"took the delete, %d times, and the cluster still reads `%s` under the UID this state holds. "+
 			"Nothing more was sent. Run `terraform destroy` again: it reads the cluster first, and waits "+
-			"for a delete already under way.", maxDeleteAsks, current.state), deleteAnswer(answer, deleted, err))
+			"for a delete already under way.", maxDeleteAsks, current.state), deleteAnswer(answer, raw, err))
 		return deleteNextStop, true
 	}
 	return deleteNextStop, false
@@ -230,7 +229,7 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	case deleteAsksAgain:
 		d.asked++
 	case deleteGivesUp:
-		addAPIError(d.diags, opDeleteCluster, d.refused.HTTPResponse, d.refused.Body, nil)
+		addAPIError(d.diags, opDeleteCluster, d.refused.HTTP, d.refused.Body, nil)
 		return deleteNextStop
 	case deleteCancelsFirst:
 		if !d.r.cancelOperation(ctx, d.h.target, d.h.id, d.read, current, d.diags) {
@@ -250,11 +249,11 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	return deleteNextAsk
 }
 
-func deleteAnswer(resp *http.Response, deleted *k0rdent.DeleteClusterResponse, err error) error {
-	if err != nil || deleted == nil {
+func deleteAnswer(resp *http.Response, raw []byte, err error) error {
+	if err != nil {
 		return err
 	}
-	return k0rdent.CheckResponse(resp, deleted.Body)
+	return k0rdent.CheckResponse(resp, raw)
 }
 
 const maxDeleteAsks = 3
@@ -318,18 +317,16 @@ func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTar
 				fmt.Errorf("the cluster is %s and reports no operation.executionId", now.state))
 			return false
 		}
-		got, err := r.meta.Client.CancelClusterWithResponse(ctx, target.region, target.project, id,
-			k0rdent.CancelClusterJSONRequestBody{ExecutionId: now.execution})
-		if err != nil {
-			addAPIError(diags, "cancel the cluster's in-flight operation", nil, nil, err)
-			return false
-		}
+		reply, _, cause := cancelCluster(ctx, r.meta.Client, target, id, now.execution)
 		var moved clusterNow
-		switch classifyClusterCancel(got) {
+		switch reply {
 		case clusterCancelAccepted:
 			tflog.Info(ctx, "the platform accepted the cancel of the cluster's in-flight operation", fields)
 			return r.awaitDestroyCancel(ctx, read, now, diags)
 		case clusterCancelGone:
+			return false
+		case clusterCancelUnanswered:
+			addAPIError(diags, "cancel the cluster's in-flight operation", nil, nil, cause)
 			return false
 		case clusterCancelConflict:
 			again, readErr := read(ctx)
@@ -350,7 +347,7 @@ func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTar
 			now = moved
 			continue
 		}
-		addAdvisedError(diags, "Could not cancel the cluster's in-flight operation", destroyCancelAdvice(now, moved), clusterCancelError(got))
+		addAdvisedError(diags, "Could not cancel the cluster's in-flight operation", destroyCancelAdvice(now, moved), cause)
 		return false
 	}
 }

@@ -3,30 +3,45 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/addresspool"
 )
+
+type addressPoolScope struct{ Client addresspool.Operations }
+
+func (m *Meta) addressPoolScope() addressPoolScope {
+	return addressPoolScope{Client: addresspool.Operations{Wire: m.Client.ClientInterface}}
+}
+
+func addressPoolReader(meta *Meta, region, id string) stateRead[k0rdent.AddressPool] {
+	return func(ctx context.Context) (*k0rdent.AddressPool, *http.Response, []byte, error) {
+		pool, answer, err := meta.addressPoolScope().Client.GetAddressPool(ctx, region, id)
+		resp, body, err := sdkHTTPResult(answer, err)
+		return pool, resp, body, err
+	}
+}
 
 func addressPool(ctx context.Context, m *Meta, region, id string) (k0rdent.AddressPool, bool) {
 	return m.addressPools.get(region+"/"+id, func() (k0rdent.AddressPool, bool) {
-		got, err := m.Client.GetAddressPoolWithResponse(ctx, region, id)
-		if err != nil || got.JSON200 == nil {
-			fields := map[string]any{nameRegion: region, "pool": id}
-			if err != nil {
-				fields[nameError] = redactDiagnosticText(err.Error())
-			}
-			tflog.Debug(ctx, "could not read the subnet's address pool", fields)
+		got, _, err := m.addressPoolScope().Client.GetAddressPool(ctx, region, id)
+		if err != nil {
+			tflog.Debug(ctx, "could not read the subnet's address pool", map[string]any{
+				nameRegion: region, "pool": id, nameError: redactDiagnosticText(err.Error()),
+			})
 			return k0rdent.AddressPool{}, false
 		}
-		return *got.JSON200, true
+		return *got, true
 	})
 }
 
@@ -44,19 +59,17 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	if pool.IsUnknown() || pool.IsNull() || length.IsUnknown() || length.IsNull() {
 		return
 	}
-	if !req.State.Raw.IsNull() {
-		var priorPool types.String
-		var priorLength types.Int64
-		if req.State.GetAttribute(ctx, path.Root(nameAddressPool), &priorPool).HasError() ||
-			req.State.GetAttribute(ctx, path.Root(namePrefixLength), &priorLength).HasError() {
-			return
-		}
-		if priorPool.Equal(pool) && priorLength.Equal(length) {
-			return
-		}
+	if !subnetAllocationChanged(ctx, req.State, pool, length) {
+		return
 	}
 	poolRegion, id, ok := addressPoolRef(pool.ValueString(), region)
 	if !ok {
+		return
+	}
+	if subnetRegion := region.ValueString(); subnetRegion != "" && poolRegion != subnetRegion {
+		resp.Diagnostics.AddAttributeError(path.Root(nameAddressPool), "The address pool is in another region",
+			fmt.Sprintf("The address pool is in %q and the subnet's network is in %q. Choose a pool in the network's region.",
+				poolRegion, subnetRegion))
 		return
 	}
 	got, ok := addressPool(ctx, meta, poolRegion, id)
@@ -66,13 +79,26 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	resp.Diagnostics.Append(subnetPoolProblems(id, got, length.ValueInt64())...)
 }
 
+func subnetAllocationChanged(ctx context.Context, state tfsdk.State, pool types.String, length types.Int64) bool {
+	if state.Raw.IsNull() {
+		return true
+	}
+	var priorPool types.String
+	var priorLength types.Int64
+	if state.GetAttribute(ctx, path.Root(nameAddressPool), &priorPool).HasError() ||
+		state.GetAttribute(ctx, path.Root(namePrefixLength), &priorLength).HasError() {
+		return false
+	}
+	return !priorPool.Equal(pool) || !priorLength.Equal(length)
+}
+
 func addressPoolRef(ref string, region types.String) (string, string, bool) {
-	if p, ok := addressPoolRoute.params(ref); ok {
+	if p, ok := addresspool.ParseReference(ref); ok {
 		// A URI's segments arrive unescaped, and both go into a request path.
-		if !pathSegment.MatchString(p[nameRegion]) || !pathSegment.MatchString(p["id"]) {
+		if !pathSegment.MatchString(p.Region) || !pathSegment.MatchString(p.ID) {
 			return "", "", false
 		}
-		return p[nameRegion], p["id"], true
+		return p.Region, p.ID, true
 	}
 	if pathSegment.MatchString(ref) && !region.IsUnknown() && region.ValueString() != "" {
 		return region.ValueString(), ref, true
@@ -136,5 +162,3 @@ func poolRangeAdvice(minLen, maxLen *int32) string {
 		return fmt.Sprintf("to %d or less", *maxLen)
 	}
 }
-
-var addressPoolRoute = routeOf("getAddressPool")

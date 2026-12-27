@@ -103,20 +103,18 @@ func (d *regionsDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		return
 	}
 
-	got, err := d.meta.Client.ListRegionsWithResponse(ctx)
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(&resp.Diagnostics, "list the regions", httpResp, body, err)
+	page, err := d.meta.readRegions(ctx)
+	if err != nil {
+		addTypedAPIError(&resp.Diagnostics, "list the regions", err)
 		return
 	}
 
 	includeGlobal := !data.IncludeGlobal.IsNull() && data.IncludeGlobal.ValueBool()
 
-	regions := got.JSON200.Regions
+	regions := page.Regions
 	sort.SliceStable(regions, func(i, j int) bool { return regions[i].Id < regions[j].Id })
 
 	data.Regions = []regionEntryModel{}
-	ids := []string{}
 	for _, r := range regions {
 		if r.Id == globalRegion && !includeGlobal && !r.HostsProjects {
 			continue
@@ -126,16 +124,11 @@ func (d *regionsDataSource) Read(ctx context.Context, req datasource.ReadRequest
 			Type:          types.StringValue(string(r.Type)),
 			HostsProjects: types.BoolValue(r.HostsProjects),
 		})
-		ids = append(ids, r.Id)
 	}
 
-	list, diags := types.ListValueFrom(ctx, types.StringType, ids)
+	list, diags := listedIDs(ctx, data.Regions, func(r regionEntryModel) types.String { return r.ID })
 	resp.Diagnostics.Append(diags...)
-	hosting := projectRegionIDs(regions)
-	if hosting == nil {
-		hosting = []string{}
-	}
-	projectIDs, diags := types.ListValueFrom(ctx, types.StringType, hosting)
+	projectIDs, diags := types.ListValueFrom(ctx, types.StringType, page.ProjectRegionIDs())
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return

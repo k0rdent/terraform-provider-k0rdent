@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 func (r *clusterResource) projectAnswer(ctx context.Context, target clusterTarget, a clusterAnswer, prior clusterModel, phase string, action apiCall, waitVPC bool) (clusterModel, bool, diag.Diagnostics) {
@@ -26,37 +27,36 @@ func (r *clusterResource) projectAnswer(ctx context.Context, target clusterTarge
 	return got, true, diags
 }
 
-func (r *clusterResource) model(ctx context.Context, target clusterTarget, c k0rdent.Cluster, prior clusterModel, waitVPC bool) (clusterModel, diag.Diagnostics) {
-	out, diags := clusterStateFrom(ctx, c, prior, r.meta.defaultTags())
+func (r *clusterResource) model(ctx context.Context, target clusterTarget, c cluster.Observation, prior clusterModel, waitVPC bool) (clusterModel, diag.Diagnostics) {
+	out, diags := clusterObservationStateFrom(ctx, c, prior, r.meta.defaultTags())
 	if resolved := out.ClusterTypeResolved.ValueString(); resolved != "" &&
 		prior.ClusterTypeResolved.ValueString() == resolved && !prior.KubernetesVersion.IsUnknown() && !prior.KubernetesVersion.IsNull() {
 		out.KubernetesVersion = prior.KubernetesVersion
 	} else {
 		out.KubernetesVersion = boundKubernetesVersion(ctx, r.meta, target.region, resolved, &diags)
 	}
-	out.failed.Reason, out.failed.Detail = reasonString(c.StateReason), clusterStates.detail(c)
+	out.failed.Reason, out.failed.Detail = reasonString(c.StateReason), clusterReadStates.detail(c)
 	out.VPC = types.StringNull()
-	if c.Uid != nil {
-		uid := c.Uid.String()
+	if uid := out.UID.ValueString(); uid != "" {
 		out.uid = uid
 		var d diag.Diagnostics
-		if waitVPC && stateString(c.State) == string(k0rdent.ClusterStateActive) {
-			out.VPC, d = ownedVPCAfterCreate(ctx, r.meta, target, nameCluster, c.Id, k0rdent.ListVPCsParams{ClusterId: &uid})
+		if waitVPC && cluster.LifecycleState(c) == k0rdent.ClusterStateActive {
+			out.VPC, d = ownedVPCAfterCreate(ctx, r.meta, target, nameCluster, c.Id, k0rdent.VPCOwnerKindCluster, uid)
 		} else {
-			out.VPC, d = ownedVPC(ctx, r.meta, target, k0rdent.ListVPCsParams{ClusterId: &uid})
+			out.VPC, d = ownedVPC(ctx, r.meta, target, k0rdent.VPCOwnerKindCluster, uid)
 		}
 		diags.Append(d...)
 	}
 	if !diags.HasError() {
-		out.VPC = holdVPCThroughTeardown(r.meta, target, releasedInputs(clusterStates, c), out.VPC, prior.VPC)
+		out.VPC = holdVPCThroughTeardown(r.meta, target, releasedInputs(clusterReadStates, c), out.VPC, prior.VPC)
 	}
 	return out, diags
 }
 
-func ownedVPCAfterCreate(ctx context.Context, meta *Meta, target clusterTarget, ownerKind, ownerID string, params k0rdent.ListVPCsParams) (types.String, diag.Diagnostics) {
+func ownedVPCAfterCreate(ctx context.Context, meta *Meta, target clusterTarget, ownerKind, ownerID string, kind k0rdent.VPCOwnerKind, uid string) (types.String, diag.Diagnostics) {
 	window := meta.Wait.OwnedVPCWindow
 	if window <= 0 {
-		return ownedVPC(ctx, meta, target, params)
+		return ownedVPC(ctx, meta, target, kind, uid)
 	}
 	window = min(window, DefaultOwnedVPCWindow)
 	ctx, cancel := context.WithTimeout(ctx, window)
@@ -72,7 +72,7 @@ func ownedVPCAfterCreate(ctx context.Context, meta *Meta, target clusterTarget, 
 	var out types.String
 	for {
 		var d diag.Diagnostics
-		out, d = ownedVPC(ctx, meta, target, params)
+		out, d = ownedVPC(ctx, meta, target, kind, uid)
 		if ctx.Err() == nil {
 			diags.Append(d...)
 			if d.HasError() || !out.IsNull() {
@@ -95,6 +95,10 @@ func ownedVPCAfterCreate(ctx context.Context, meta *Meta, target clusterTarget, 
 }
 
 func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel, defaults defaultTags) (clusterModel, diag.Diagnostics) {
+	return clusterObservationStateFrom(ctx, cluster.FromWire(c), prior, defaults)
+}
+
+func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, prior clusterModel, defaults defaultTags) (clusterModel, diag.Diagnostics) {
 	tags, diags := tagAnswerOfRequired(c.Tags).forResource(prior.Tags)
 	md := prior.metadata().read(metadataAnswer{DisplayName: c.DisplayName, Description: c.Description, Tags: tags, Defaults: defaults})
 
@@ -117,9 +121,8 @@ func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel
 		TagsAll:         md.TagsAll,
 		SelfLink:        stringOrNull(c.SelfLink),
 		UID:             uidValue(c.Uid),
-		APIEndpoint:     apiEndpointOf(c),
+		APIEndpoint:     apiEndpointOf(c.ControlPlane),
 		State:           enumOrNull(c.State),
-		NodeCount:       types.Int64Null(),
 
 		createToken: createTokenOf(presentMap(c.Tags)),
 	}
@@ -135,7 +138,7 @@ func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel
 			"The cluster did not report a cluster type",
 			fmt.Sprintf("`getCluster` returned no `clusterType` for %q. The configured value is kept "+
 				"in state. The contract marks the field required and also describes it as omitted "+
-				"for clusters that predate the ClusterType binding, so this may be either.", c.Id),
+				"for clusters that predate the ClusterType binding, so this may be either.", out.ID.ValueString()),
 		)
 	case clusterTypeRefEquivalent(configured, returned) != refMismatch:
 		out.ClusterType = prior.ClusterType
@@ -143,33 +146,24 @@ func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel
 		out.ClusterType = types.StringValue(returned)
 	}
 
-	settled := map[string]int64{}
-	total := int64(0)
-	for _, p := range c.NodePools {
-		settled[p.Id] = int64(p.NodeCount)
-		total += int64(p.NodeCount)
-	}
-	if c.NodeCount != nil {
-		out.NodeCount = types.Int64Value(int64(*c.NodeCount))
-	} else {
-		out.NodeCount = types.Int64Value(total)
-	}
+	settled := c.SettledSizes()
+	out.NodeCount = types.Int64Value(settled.Total)
 
-	keep := settled
+	keep := settled.ByID
 	if !prior.NodePool.IsNull() && !prior.NodePool.IsUnknown() {
-		known, d := clusterPoolsFromModel(ctx, prior.NodePool)
+		known, d := clusterPoolSizes(ctx, prior.NodePool)
 		diags.Append(d...)
 		keep = map[string]int64{}
 		for id := range known {
-			if count, ok := settled[id]; ok {
+			if count, ok := settled.ByID[id]; ok {
 				keep[id] = count
 			} else {
-				keep[id] = int64(known[id])
+				keep[id] = known[id]
 				diags.AddWarning(
 					"A configured node pool is not on the cluster",
 					fmt.Sprintf("`node_pool[%q]` is in the configuration for %q but the platform "+
 						"reports no pool with that id. Pool ids come from the bound ClusterType "+
-						"version.", id, c.Id),
+						"version.", id, out.ID.ValueString()),
 				)
 			}
 		}
@@ -186,7 +180,7 @@ func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel
 	sg, d := types.ListValueFrom(ctx, types.StringType, append([]string{}, c.SecurityGroups...))
 	diags.Append(d...)
 	out.SecurityGroups = sg
-	out.StorageCeilingGiB = storageCeilingFrom(c)
+	out.StorageCeilingGiB = storageCeilingFrom(c.Storage)
 
 	return out, diags
 }

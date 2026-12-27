@@ -831,6 +831,41 @@ func TestInstanceGroupDeleteStopsOnAnUnknownState(t *testing.T) {
 	}
 }
 
+func TestInstanceGroupScaleEscapesPlatformPoolErrors(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		if err := json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+			"code": 400, "message": "pool read failed \x1b[31mred", "requestId": "req-escape",
+		}}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	r := &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	pools := func(sizes map[string]int64) types.Map {
+		m := map[string]instanceGroupPoolModel{}
+		for id, size := range sizes {
+			m[id] = instanceGroupPoolModel{Size: types.Int64Value(size)}
+		}
+		v, diags := types.MapValueFrom(t.Context(), instanceGroupPoolObjectType(), m)
+		if diags.HasError() {
+			t.Fatalf("pools: %s", diagText(diags))
+		}
+		return v
+	}
+	plan := instanceGroupModel{NodePool: pools(map[string]int64{"workers": 2, "cpu-workers": 1})}
+	state := instanceGroupModel{NodePool: pools(map[string]int64{"workers": 2})}
+	scaled, diags := r.scaleUp(t.Context(), clusterTarget{region: "test", project: "test"}, "g1", plan, state)
+	if scaled || !diags.HasError() {
+		t.Fatalf("scaled = %v, diagnostics = %v", scaled, diags)
+	}
+	assertNoControlRunes(t, diags)
+	if text := diagText(diags); !strings.Contains(text, `\x1b[31mred`) {
+		t.Fatalf("escaped platform message is missing: %q", text)
+	}
+}
+
 // When the plan couldn't read the group, the apply sizes an added pool. An id
 // the group doesn't have is refused there as the plan refuses it, not sent as
 // a scale the platform answers with a 422.

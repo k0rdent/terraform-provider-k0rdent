@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 func clusterUpdateSettings(plan, state clusterModel) clusterModel {
@@ -46,7 +47,7 @@ const (
 
 type clusterAnswer struct {
 	kind      clusterReadKind
-	cluster   *k0rdent.Cluster
+	cluster   *cluster.Observation
 	uid, held string
 	response  *http.Response
 	raw       []byte
@@ -54,11 +55,12 @@ type clusterAnswer struct {
 }
 
 func (h heldCluster) get(ctx context.Context) clusterAnswer {
-	got, err := h.client.GetClusterWithResponse(ctx, h.target.region, h.target.project, h.id, nil)
+	reader := cluster.Client{Wire: h.client.ClientInterface}
+	got, response, raw, err := sdkResult(reader.GetCluster(ctx, h.target.region, h.target.project, h.id, nil))
 	if err != nil {
 		return clusterAnswer{transport: err}
 	}
-	a := clusterAnswer{cluster: got.JSON200, held: h.uid, response: got.HTTPResponse, raw: got.Body}
+	a := clusterAnswer{cluster: got, held: h.uid, response: response, raw: raw}
 	switch {
 	case isNotFound(a.response, a.raw):
 		a.kind = clusterGone
@@ -84,13 +86,13 @@ func (a clusterAnswer) identityError(ctx context.Context, phase string) error {
 	return &clusterIdentityError{phase: phase, answered: a.uid, held: a.held, written: writtenSoFar(ctx)}
 }
 
-func (h heldCluster) reader(phase string) stateRead[k0rdent.Cluster] {
-	return func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
+func (h heldCluster) reader(phase string) stateRead[cluster.Observation] {
+	return func(ctx context.Context) (*cluster.Observation, *http.Response, []byte, error) {
 		return h.get(ctx).pollResult(ctx, phase)
 	}
 }
 
-func (a clusterAnswer) pollResult(ctx context.Context, phase string) (*k0rdent.Cluster, *http.Response, []byte, error) {
+func (a clusterAnswer) pollResult(ctx context.Context, phase string) (*cluster.Observation, *http.Response, []byte, error) {
 	if a.kind == clusterAnother || a.kind == clusterNoUID {
 		return nil, a.response, a.raw, a.identityError(ctx, phase)
 	}

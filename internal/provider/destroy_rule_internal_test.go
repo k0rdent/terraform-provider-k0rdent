@@ -60,8 +60,8 @@ const (
 	frameworkAction   = "github.com/hashicorp/terraform-plugin-framework/action"
 )
 
-// destructiveClientCall is every generated client function that sends a
-// DELETE or a cancel, or builds the request for one.
+// destructiveClientCall matches generated and typed client functions that
+// send a delete or cancel, or build the request for one.
 var destructiveClientCall = regexp.MustCompile(`^(New)?(Delete|CancelCluster)\w*$`)
 
 // cancelClientCall is the part of destructiveClientCall that cancels rather
@@ -334,18 +334,19 @@ func (scan *destroyRuleScan) visitIdentifier(owner types.Object, n *ast.Ident, i
 	if obj == nil || obj.Pkg() == nil {
 		return
 	}
+	path := obj.Pkg().Path()
 	switch {
 	case obj.Pkg() == scan.source.pkg && (isFunc(obj) || obj.Parent() == scan.source.pkg.Scope()):
 		scan.graph.add(obj, owner)
-	case obj.Pkg().Path() == clientPackage && isFunc(obj) && destructiveClientCall.MatchString(obj.Name()):
+	case (path == clientPackage || strings.HasPrefix(path, clientPackage+"/")) && isFunc(obj) && destructiveClientCall.MatchString(obj.Name()):
 		allowed := []string{"Delete"}
 		if cancelClientCall.MatchString(obj.Name()) {
 			allowed = append(allowed, "Invoke")
 		}
 		scan.sites = append(scan.sites, destroySite{"a delete or cancel", owner, n.Pos(), allowed})
-	case obj.Pkg().Path() == "net/http" && obj.Name() == "MethodDelete" && !inCase:
+	case path == "net/http" && obj.Name() == "MethodDelete" && !inCase:
 		scan.sites = append(scan.sites, destroySite{"a delete or cancel", owner, n.Pos(), []string{"Delete"}})
-	case obj.Pkg().Path() == frameworkState && obj.Name() == "RemoveResource":
+	case path == frameworkState && obj.Name() == "RemoveResource":
 		scan.sites = append(scan.sites, destroySite{"a removal from state", owner, n.Pos(), []string{"Read"}})
 	}
 	if entryPoint(obj) == "Delete" {

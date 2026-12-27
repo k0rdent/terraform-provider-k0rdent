@@ -86,13 +86,13 @@ func (r *clusterResource) raiseStorage(ctx context.Context, h heldCluster, ceili
 	var diags diag.Diagnostics
 	body := k0rdent.ClusterUpdateRequest{Storage: storageRequest(ceiling)}
 	for attempt := 1; ; attempt++ {
-		got, err := r.meta.Client.UpdateClusterWithResponse(ctx, h.target.region, h.target.project, h.id, body)
+		got, resp, raw, err := sdkResult(r.meta.clusterScope().Client.UpdateCluster(ctx, h.target.region, h.target.project, h.id, body))
 		if err != nil {
 			addAPIError(&diags, "raise the cluster's storage ceiling", nil, nil, err)
 			return diags
 		}
-		taken, unsettled, refusal := judgeClusterWrite(got.JSON200 != nil || got.JSON202 != nil, got.HTTPResponse, got.Body,
-			func(*k0rdent.APIError) bool { return unsettledRaise(got.HTTPResponse, got.Body) })
+		taken, unsettled, refusal := judgeClusterWrite(got != nil, resp, raw,
+			func(*k0rdent.APIError) bool { return unsettledRaise(resp, raw) })
 		switch {
 		case taken:
 			noteSent(ctx, "storage raise")
@@ -110,7 +110,7 @@ func (r *clusterResource) raiseStorage(ctx context.Context, h heldCluster, ceili
 		tflog.Info(ctx, "the platform refused the storage ceiling raise while the cluster was settling, so "+
 			"it's sent again once the cluster settles", withRequestID(map[string]any{
 			nameCluster: h.id, nameAttempt: attempt,
-		}, got.HTTPResponse, got.Body))
+		}, resp, raw))
 		if err := wait(ctx); err != nil {
 			addClusterWaitError(&diags, "The cluster did not settle for its storage ceiling raise", changeKeepsRunning, err)
 			return diags
@@ -126,9 +126,9 @@ func unsettledRaise(resp *http.Response, body []byte) bool {
 	return errors.As(k0rdent.CheckResponse(resp, body), &refusal) && onlyReasons(refusal, conflictState, conflictVersion)
 }
 
-func storageCeilingFrom(c k0rdent.Cluster) types.Int64 {
-	if c.Storage == nil {
+func storageCeilingFrom(storage *k0rdent.ClusterStorage) types.Int64 {
+	if storage == nil {
 		return types.Int64Null()
 	}
-	return types.Int64Value(c.Storage.CeilingGiB)
+	return types.Int64Value(storage.CeilingGiB)
 }

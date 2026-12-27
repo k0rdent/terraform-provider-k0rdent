@@ -25,15 +25,8 @@ func newProjectDataSource() datasource.DataSource { return &projectDataSource{} 
 type projectDataSource struct{ meta *Meta }
 
 type projectDataSourceModel struct {
-	ID             types.String `tfsdk:"id"`
-	OrganizationID types.String `tfsdk:"organization_id"`
-	Region         types.String `tfsdk:"region"`
-
-	DisplayName types.String `tfsdk:"display_name"`
-	Description types.String `tfsdk:"description"`
-	Status      types.String `tfsdk:"status"`
-	CreatedAt   types.String `tfsdk:"created_at"`
-	SelfLink    types.String `tfsdk:"self_link"`
+	projectEntryModel
+	CreatedAt types.String `tfsdk:"created_at"`
 }
 
 func (d *projectDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -122,7 +115,6 @@ func (d *projectDataSource) Read(ctx context.Context, req datasource.ReadRequest
 			return
 		}
 		p = row
-		data.OrganizationID = types.StringValue(stateString(row.OrganizationId))
 	} else {
 		row, ok := d.readInOrg(ctx, data.OrganizationID.ValueString(), data.ID.ValueString(), &resp.Diagnostics)
 		if !ok {
@@ -131,19 +123,12 @@ func (d *projectDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		p = row
 	}
 
-	data.DisplayName = textOrNull(p.DisplayName)
-	data.Description = textOrNull(p.Description)
-	data.SelfLink = stringOrNull(p.SelfLink)
-
-	if p.OrganizationId != nil {
-		data.OrganizationID = types.StringValue(*p.OrganizationId)
+	entry := projectEntryFrom(p, tenantMetadata{})
+	entry.ID = data.ID
+	if entry.OrganizationID.IsNull() {
+		entry.OrganizationID = data.OrganizationID
 	}
-
-	data.Status = types.StringNull()
-	if p.Status != nil {
-		data.Status = types.StringValue(string(*p.Status))
-	}
-	data.Region = stringOrNull(p.Region)
+	data.projectEntryModel = entry
 
 	data.CreatedAt = types.StringNull()
 	if p.CreatedAt != nil {
@@ -154,11 +139,10 @@ func (d *projectDataSource) Read(ctx context.Context, req datasource.ReadRequest
 }
 
 func (d *projectDataSource) readInOrg(ctx context.Context, org, id string, diags *diag.Diagnostics) (k0rdent.Project, bool) {
-	got, err := d.meta.Client.GetProjectInOrgWithResponse(ctx, org, id)
-	if err == nil && got.JSON200 != nil {
-		return *got.JSON200, true
+	got, httpResp, body, err := d.meta.readProject(ctx, org, id)
+	if got != nil {
+		return *got, true
 	}
-	httpResp, body := got.HTTPResult()
 	if err == nil && httpResp != nil && httpResp.StatusCode == http.StatusForbidden {
 		row, found, listErr := listedProject(ctx, d.meta, org, id)
 		if found {

@@ -132,6 +132,7 @@ func TestAForbiddenCallSaysWhichRoleItNeeds(t *testing.T) {
 			"scoped to a project can't have either"}},
 		{"deleteProjectInOrg", []string{"Deleting a project needs organizations-admin", "not organizations-member",
 			"scoped to a project"}},
+		{"getClusterKubeconfig", []string{"may no longer read the kubeconfig", "compute role"}},
 	}
 	// Each next step is one or two sentences, except these.
 	sentences := map[string]int{"createProjectInOrg": 3}
@@ -148,7 +149,10 @@ func TestAForbiddenCallSaysWhichRoleItNeeds(t *testing.T) {
 	for _, tt := range tests {
 		tested[tt.operation] = true
 		t.Run(tt.operation, func(t *testing.T) {
-			wants := append(tt.want, "same 403 for an organization id that doesn't exist")
+			wants := tt.want
+			if tt.operation != getClusterKubeconfigOperation {
+				wants = append(wants, "same 403 for an organization id that doesn't exist")
+			}
 			checkForbiddenRoleGuidance(t, forbidden, tt.operation, wants, sentences[tt.operation])
 		})
 	}

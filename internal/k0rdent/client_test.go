@@ -2,18 +2,33 @@ package k0rdent
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
+
+func TestRedactDiagnosticStaticTokenRegistration(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	const token = "static-sdk-token-0123456789abcdef"
+	if _, err := New("https://example.test", WithBearerToken(token)); err != nil {
+		t.Fatal(err)
+	}
+	if got := RedactDiagnosticText("echo " + token); got != "echo [REDACTED]" {
+		t.Fatalf("static token was not registered: %q", got)
+	}
+}
 
 // elsewhere is the host a redirect points at. It records what reached it, so a
 // test can say the secret or the token never did.
@@ -169,6 +184,138 @@ func TestNew_SurvivesTheSharedPoolClosing(t *testing.T) {
 		t.Errorf("the client dialled again after the shared pool closed its idle connections, " +
 			"so its connection was in that pool")
 	}
+}
+
+func TestCredentialDownloadDoesNotReplayOnAReusedConnection(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"clusterTypes":[]}`)
+		case 2:
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = conn.Close()
+		default:
+			w.Header().Set("Content-Type", "application/yaml")
+			_, _ = io.WriteString(w, "apiVersion: v1\nkind: Config\n")
+		}
+	}))
+	defer server.Close()
+	client, err := New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := client.ClientInterface.(*Client)
+	response, err := wire.ListClusterTypes(t.Context(), "us-texas-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	_ = response.Body.Close()
+	response, err = wire.GetClusterKubeconfig(t.Context(), "us-texas-1", "demo", "example")
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	if err == nil || calls.Load() != 2 {
+		t.Fatalf("dropped credential download made %d requests and returned %v, want one failed request", calls.Load(), err)
+	}
+}
+
+func TestNew_DefaultTransportCanNegotiateHybridKeyExchange(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"clusterTypes":[]}`)
+	}))
+	server.TLS = &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	client, err := New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustLoopbackTLS(t, client, server)
+	read(t, client)
+}
+
+func TestNew_DefaultTransportCanReachATLS12HTTPSProxy(t *testing.T) {
+	const endpoint = "https://api.example.test"
+
+	var connect atomic.Uint32
+	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect && r.Host == "api.example.test:443" {
+			connect.Store(uint32(r.TLS.Version))
+		}
+		// Stop at CONNECT. The fixture never forwards traffic.
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	proxy.TLS = &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}
+	proxy.StartTLS()
+	t.Cleanup(proxy.Close)
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name        string
+		floor       uint16
+		wantConnect uint32
+	}{
+		{name: "default transport", wantConnect: tls.VersionTLS12},
+		{name: "TLS 1.3 floor", floor: tls.VersionTLS13},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			connect.Store(0)
+			client, err := New(endpoint)
+			if err != nil {
+				t.Fatal(err)
+			}
+			transport := trustLoopbackTLS(t, client, proxy)
+			transport.Proxy = http.ProxyURL(proxyURL)
+			if test.floor != 0 {
+				transport.TLSClientConfig.MinVersion = test.floor
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			_, err = client.ListClusterTypesWithResponse(ctx, "us-texas-1", nil)
+			if version := connect.Load(); err == nil || version != test.wantConnect {
+				t.Fatalf("CONNECT used TLS version %#x, error %v, want version %#x and a failed request",
+					version, err, test.wantConnect)
+			}
+		})
+	}
+}
+
+func trustLoopbackTLS(t *testing.T, client *ClientWithResponses, server *httptest.Server) *http.Transport {
+	t.Helper()
+	wire := client.ClientInterface.(*Client)
+	httpClient := wire.Client.(*http.Client)
+	redirects := httpClient.Transport.(*redirectTransport)
+	transport, ok := redirects.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("default transport = %T, want *http.Transport", redirects.base)
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+
+	// Trust the loopback server while keeping the transport's other TLS settings.
+	config := transport.TLSClientConfig.Clone()
+	if config == nil {
+		config = &tls.Config{}
+	}
+	config.RootCAs = x509.NewCertPool()
+	config.RootCAs.AddCert(server.Certificate())
+	transport.TLSClientConfig = config
+	return transport
 }
 
 // The User-Agent goes on the mint as well as the API call, so a server-side
@@ -380,17 +527,21 @@ func redirectingAPI(t *testing.T, status int, to string, tls bool) *httptest.Ser
 	return srv
 }
 
-// A 302 on a GET is followed by default, and the follow-up comes back through
-// the auth transport, which would stamp the token on it for the other host.
-func TestNew_APICallRefusesA302ToAnotherHost(t *testing.T) {
-	target := &elsewhere{}
-	to := target.server(t)
-	origin := redirectingAPI(t, http.StatusFound, to.URL, false)
-
-	if _, err := testClient(t, origin).ListClusterTypesWithResponse(context.Background(), "us-texas-1", nil); err == nil {
-		t.Fatal("the call succeeded, want the refused redirect as its error")
+func TestNew_APICallRefusesRedirectsToAnotherHost(t *testing.T) {
+	for _, status := range []int{
+		http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect,
+	} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			target := &elsewhere{}
+			to := target.server(t)
+			origin := redirectingAPI(t, status, to.URL, false)
+			if _, err := testClient(t, origin).ListClusterTypesWithResponse(t.Context(), "us-texas-1", nil); err == nil {
+				t.Fatal("the call succeeded, want the refused redirect as its error")
+			}
+			target.assertUntouched(t)
+		})
 	}
-	target.assertUntouched(t)
 }
 
 // An https endpoint redirecting to http would put the token on the wire in

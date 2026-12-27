@@ -78,6 +78,36 @@ func TestRewriteComparisonCatchesAFunctionMovedIntoTests(t *testing.T) {
 	}
 }
 
+func TestRewriteComparisonCatchesAFunctionMovedIntoSDK(t *testing.T) {
+	t.Parallel()
+	const pages = "internal/provider/pages.go"
+	const helper = "func firstOfEach(items []string) []string { return items[:0:0] }\n"
+	baseline := fstest.MapFS{
+		pages: {Data: []byte("package provider\n" + helper)},
+		"internal/provider/resource_widgets.go": {
+			Data: []byte("package provider\nfunc Create() { firstOfEach(nil) }\n"),
+		},
+		"docs/resources/widgets.md": {Data: []byte("widgets")},
+	}
+	candidate := fstest.MapFS{
+		"internal/provider/resource_widgets.go": {Data: []byte("package provider\nfunc Create() {}\n")},
+		"internal/k0rdent/behavior/offset.go": {
+			Data: []byte("package behavior\n" + helper),
+		},
+		"docs/resources/widgets.md": baseline["docs/resources/widgets.md"],
+	}
+	var out bytes.Buffer
+	err := checkRewrite(&out, baseline, candidate)
+	if err == nil || !strings.Contains(err.Error(), "moved to uncounted Go files") {
+		t.Fatalf("wanted an SDK move failure, got %v\n%s", err, out.String())
+	}
+	for _, want := range []string{"pages.go:firstOfEach", "offset.go:firstOfEach", `"movedCRUD": [`, `"apiClient": 2`} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("SDK move report omits %q:\n%s", want, out.String())
+		}
+	}
+}
+
 func TestRewriteComparisonReportsInPlaceReclassification(t *testing.T) {
 	t.Parallel()
 	const resource = "internal/provider/resource_widgets.go"

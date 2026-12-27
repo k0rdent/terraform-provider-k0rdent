@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/webhook"
 )
 
 var (
@@ -35,52 +36,27 @@ func newWebhookSubscriptionsDataSource() datasource.DataSource {
 type webhookSubscriptionDataSource struct{ meta *Meta }
 type webhookSubscriptionsDataSource struct{ meta *Meta }
 
-func findWebhookSubscription(ctx context.Context, meta *Meta, id string) (k0rdent.WebhookSubscription, bool, diag.Diagnostics) {
-	rows, diags := webhookListOf(meta).list(ctx, meta)
-	if diags.HasError() {
-		return k0rdent.WebhookSubscription{}, false, diags
-	}
-	for _, row := range rows {
-		if row.Id.String() == id {
-			return row, true, diags
-		}
-	}
-	return k0rdent.WebhookSubscription{}, false, diags
-}
-
 type webhookSubscriptionView struct {
-	ID                      types.String `tfsdk:"id"`
-	URL                     types.String `tfsdk:"url"`
-	EventTypes              types.Set    `tfsdk:"event_types"`
-	SecretVersion           types.Int64  `tfsdk:"secret_version"`
-	IsActive                types.Bool   `tfsdk:"is_active"`
-	CreatedAt               types.String `tfsdk:"created_at"`
-	RotatedAt               types.String `tfsdk:"rotated_at"`
-	PreviousSecretExpiresAt types.String `tfsdk:"previous_secret_expires_at"`
-	LastSuccessAt           types.String `tfsdk:"last_success_at"`
-	ConsecutiveFailures     types.Int64  `tfsdk:"consecutive_failures"`
-	FailingSince            types.String `tfsdk:"failing_since"`
-	DisabledAt              types.String `tfsdk:"disabled_at"`
+	webhookSubscriptionFields
+
+	ID                  types.String `tfsdk:"id"`
+	LastSuccessAt       types.String `tfsdk:"last_success_at"`
+	ConsecutiveFailures types.Int64  `tfsdk:"consecutive_failures"`
+	FailingSince        types.String `tfsdk:"failing_since"`
 }
 
 func webhookSubscriptionViewFrom(ctx context.Context, row k0rdent.WebhookSubscription) (webhookSubscriptionView, diag.Diagnostics) {
-	events, diags := stringSetOrNull(ctx, row.EventTypes)
-	if row.EventTypes != nil && len(*row.EventTypes) == 0 {
-		events = types.SetNull(types.StringType)
-	}
+	return observedWebhookSubscriptionView(ctx, webhook.FromWire(row))
+}
+
+func observedWebhookSubscriptionView(ctx context.Context, row webhook.Subscription) (webhookSubscriptionView, diag.Diagnostics) {
+	fields, diags := webhookSubscriptionFieldsFrom(ctx, row)
 	return webhookSubscriptionView{
-		ID:                      types.StringValue(row.Id.String()),
-		URL:                     stringOrNull(row.Url),
-		EventTypes:              events,
-		SecretVersion:           int64OrNull(row.SecretVersion),
-		IsActive:                boolOrNull(row.IsActive),
-		CreatedAt:               timeOrNull(row.CreatedAt),
-		RotatedAt:               timeOrNull(row.RotatedAt),
-		PreviousSecretExpiresAt: timeOrNull(row.PreviousSecretExpiresAt),
-		LastSuccessAt:           timeOrNull(row.LastSuccessAt),
-		ConsecutiveFailures:     int64OrNull(row.ConsecutiveFailures),
-		FailingSince:            timeOrNull(row.FailingSince),
-		DisabledAt:              timeOrNull(row.DisabledAt),
+		webhookSubscriptionFields: fields,
+		ID:                        types.StringValue(row.ID()),
+		LastSuccessAt:             timeOrNull(row.LastSuccessAt),
+		ConsecutiveFailures:       int64OrNull(row.ConsecutiveFailures),
+		FailingSince:              timeOrNull(row.FailingSince),
 	}, diags
 }
 
@@ -195,7 +171,7 @@ func (d *webhookSubscriptionDataSource) Read(ctx context.Context, req datasource
 			fmt.Sprintf("The subscriptions this credential's organization has don't include %q.", id))
 		return
 	}
-	view, diags := webhookSubscriptionViewFrom(ctx, row)
+	view, diags := observedWebhookSubscriptionView(ctx, row)
 	resp.Diagnostics.Append(diags...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &view)...)
 }
@@ -251,7 +227,7 @@ func (d *webhookSubscriptionsDataSource) Read(ctx context.Context, req datasourc
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	slices.SortFunc(rows, func(a, b k0rdent.WebhookSubscription) int { return strings.Compare(a.Id.String(), b.Id.String()) })
+	slices.SortFunc(rows, func(a, b webhook.Subscription) int { return strings.Compare(a.ID(), b.ID()) })
 
 	views := []webhookSubscriptionView{}
 	for _, row := range rows {
@@ -261,7 +237,7 @@ func (d *webhookSubscriptionsDataSource) Read(ctx context.Context, req datasourc
 		if !data.IsActive.IsNull() && (row.IsActive == nil || *row.IsActive != data.IsActive.ValueBool()) {
 			continue
 		}
-		view, d := webhookSubscriptionViewFrom(ctx, row)
+		view, d := observedWebhookSubscriptionView(ctx, row)
 		resp.Diagnostics.Append(d...)
 		views = append(views, view)
 	}

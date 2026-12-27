@@ -6,13 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 	"unicode"
 
+	"github.com/hashicorp/terraform-plugin-framework/action"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -157,9 +165,9 @@ func TestAFailedClusterStateMessageOnAKubeconfigIsEscaped(t *testing.T) {
 // Escaping runs after redaction, so a secret is still found and replaced, and
 // a credential that itself carries a control character is not split by it.
 func TestEscapingKeepsRedaction(t *testing.T) {
-	t.Setenv(EnvVar(envClientSecret), "s3cr\x1bt")
-	got := redactDiagnosticText("echoed s3cr\x1bt and Bearer abc.def\x07")
-	if strings.Contains(got, "s3cr") || strings.Contains(got, "abc.def") {
+	t.Setenv(EnvVar(envClientSecret), "s3cret\x1btail")
+	got := redactDiagnosticText("echoed s3cret\x1btail and Bearer abcdefghijklmnop\x07")
+	if strings.Contains(got, "s3cret") || strings.Contains(got, "abcdefghijklmnop") {
 		t.Errorf("a credential survived: %q", got)
 	}
 	want := `echoed [REDACTED] and Bearer [REDACTED]\a`
@@ -277,4 +285,582 @@ func TestAListResultNameStaysOneEscapedLine(t *testing.T) {
 			t.Errorf("displayName(%v, %q) = %q", deref(c.display), c.id, got)
 		}
 	}
+}
+
+func diagnosticProtocolWrapper(s tfprotov6.ProviderServer) tfprotov6.ProviderServer {
+	return WrapProtocolServer(s)
+}
+
+func freshProviderDiagnosticSecrets(t *testing.T) {
+	t.Helper()
+	k0rdent.ResetDiagnosticSecrets()
+	t.Cleanup(k0rdent.ResetDiagnosticSecrets)
+}
+
+func TestProtocolBoundaryOverridesEveryDiagnosticRPC(t *testing.T) {
+	frameworkServer := providerserver.NewProtocol6(New("test")())()
+	server := diagnosticProtocolWrapper(frameworkServer)
+	if _, ok := server.(*redactingProtocolServer); !ok {
+		t.Fatalf("the protocol factory installed %T, want the diagnostic boundary", server)
+	}
+	interfaces := []reflect.Type{
+		reflect.TypeFor[tfprotov6.ProviderServer](),
+		reflect.TypeFor[tfprotov6.ListResourceServer](),
+		reflect.TypeFor[tfprotov6.ActionServer](),
+		reflect.TypeFor[tfprotov6.StateStoreServer](),
+	}
+	rpcs := map[string]reflect.Method{}
+	for _, iface := range interfaces {
+		if !reflect.TypeOf(frameworkServer).Implements(iface) {
+			t.Errorf("the framework server no longer implements %s", iface)
+		}
+		if !reflect.TypeOf(server).Implements(iface) {
+			t.Errorf("the diagnostic boundary drops %s", iface)
+		}
+		for i := range iface.NumMethod() {
+			rpc := iface.Method(i)
+			rpcs[rpc.Name] = rpc
+		}
+	}
+
+	const secret = "protocol-boundary-secret-0123456789"
+	freshProviderDiagnosticSecrets(t)
+	k0rdent.RegisterDiagnosticSecret(secret)
+	server = diagnosticProtocolWrapper(&diagnosticProtocolDelegate{secret: secret})
+	wrapped := reflect.ValueOf(server)
+	names := make([]string, 0, len(rpcs))
+	for name := range rpcs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		rpc := rpcs[name]
+		method := wrapped.MethodByName(name)
+		if !method.IsValid() {
+			t.Errorf("%s is promoted from the delegate instead of overridden", name)
+			continue
+		}
+		request := reflect.New(rpc.Type.In(1).Elem())
+		out := method.Call([]reflect.Value{reflect.ValueOf(context.Background()), request})
+		if !out[1].IsNil() {
+			t.Errorf("%s returned an RPC error: %v", name, out[1].Interface())
+			continue
+		}
+		assertProtocolResponseRedacted(t, name, out[0].Interface(), secret)
+	}
+}
+
+func assertProtocolResponseRedacted(t *testing.T, name string, response any, secret string) {
+	t.Helper()
+	switch resp := response.(type) {
+	case *tfprotov6.ListResourceServerStream:
+		assertProtocolListRedacted(t, name, resp, secret)
+	case *tfprotov6.InvokeActionServerStream:
+		assertProtocolActionRedacted(t, name, resp, secret)
+	case *tfprotov6.ReadStateBytesStream:
+		assertProtocolStateChunksRedacted(t, name, resp, secret)
+	default:
+		value := reflect.ValueOf(response).Elem()
+		field := value.FieldByName("Diagnostics")
+		if field.IsValid() {
+			diagnostics, ok := field.Interface().([]*tfprotov6.Diagnostic)
+			if !ok {
+				t.Errorf("%s diagnostics have type %s", name, field.Type())
+				return
+			}
+			assertProtocolDiagnosticsRedacted(t, name, diagnostics, secret)
+		}
+	}
+}
+
+func assertProtocolListRedacted(t *testing.T, name string, stream *tfprotov6.ListResourceServerStream, secret string) {
+	t.Helper()
+	for result := range stream.Results {
+		assertProtocolDiagnosticsRedacted(t, name, result.Diagnostics, secret)
+	}
+}
+
+func assertProtocolActionRedacted(t *testing.T, name string, stream *tfprotov6.InvokeActionServerStream, secret string) {
+	t.Helper()
+	for event := range stream.Events {
+		switch event := event.Type.(type) {
+		case tfprotov6.ProgressInvokeActionEventType:
+			if strings.Contains(event.Message, secret) || !strings.Contains(event.Message, "[REDACTED]") {
+				t.Errorf("%s progress message = %q", name, event.Message)
+			}
+		case tfprotov6.CompletedInvokeActionEventType:
+			assertProtocolDiagnosticsRedacted(t, name, event.Diagnostics, secret)
+		}
+	}
+}
+
+func assertProtocolStateChunksRedacted(t *testing.T, name string, stream *tfprotov6.ReadStateBytesStream, secret string) {
+	t.Helper()
+	for chunk := range stream.Chunks {
+		assertProtocolDiagnosticsRedacted(t, name, chunk.Diagnostics, secret)
+	}
+}
+
+func assertProtocolDiagnosticsRedacted(t *testing.T, name string, diagnostics []*tfprotov6.Diagnostic, secret string) {
+	t.Helper()
+	if len(diagnostics) == 0 {
+		t.Errorf("%s returned no diagnostic", name)
+	}
+	for _, diagnostic := range diagnostics {
+		for _, text := range []string{diagnostic.Summary, diagnostic.Detail} {
+			if strings.Contains(text, secret) || !strings.Contains(text, "[REDACTED]") {
+				t.Errorf("%s diagnostic = %q", name, text)
+			}
+		}
+	}
+}
+
+type diagnosticProtocolDelegate struct {
+	tfprotov6.ProviderServer
+	secret string
+}
+
+func (d *diagnosticProtocolDelegate) diagnostics() []*tfprotov6.Diagnostic {
+	return []*tfprotov6.Diagnostic{{Summary: "delegate " + d.secret, Detail: "detail " + d.secret}}
+}
+
+func (d *diagnosticProtocolDelegate) GetMetadata(context.Context, *tfprotov6.GetMetadataRequest) (*tfprotov6.GetMetadataResponse, error) {
+	return &tfprotov6.GetMetadataResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) GetProviderSchema(context.Context, *tfprotov6.GetProviderSchemaRequest) (*tfprotov6.GetProviderSchemaResponse, error) {
+	return &tfprotov6.GetProviderSchemaResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) GetResourceIdentitySchemas(context.Context, *tfprotov6.GetResourceIdentitySchemasRequest) (*tfprotov6.GetResourceIdentitySchemasResponse, error) {
+	return &tfprotov6.GetResourceIdentitySchemasResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ValidateProviderConfig(context.Context, *tfprotov6.ValidateProviderConfigRequest) (*tfprotov6.ValidateProviderConfigResponse, error) {
+	return &tfprotov6.ValidateProviderConfigResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ConfigureProvider(context.Context, *tfprotov6.ConfigureProviderRequest) (*tfprotov6.ConfigureProviderResponse, error) {
+	return &tfprotov6.ConfigureProviderResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) StopProvider(context.Context, *tfprotov6.StopProviderRequest) (*tfprotov6.StopProviderResponse, error) {
+	return &tfprotov6.StopProviderResponse{}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ValidateResourceConfig(context.Context, *tfprotov6.ValidateResourceConfigRequest) (*tfprotov6.ValidateResourceConfigResponse, error) {
+	return &tfprotov6.ValidateResourceConfigResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) UpgradeResourceState(context.Context, *tfprotov6.UpgradeResourceStateRequest) (*tfprotov6.UpgradeResourceStateResponse, error) {
+	return &tfprotov6.UpgradeResourceStateResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ReadResource(context.Context, *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
+	return &tfprotov6.ReadResourceResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) PlanResourceChange(context.Context, *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
+	return &tfprotov6.PlanResourceChangeResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ApplyResourceChange(context.Context, *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
+	return &tfprotov6.ApplyResourceChangeResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ImportResourceState(context.Context, *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
+	return &tfprotov6.ImportResourceStateResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) MoveResourceState(context.Context, *tfprotov6.MoveResourceStateRequest) (*tfprotov6.MoveResourceStateResponse, error) {
+	return &tfprotov6.MoveResourceStateResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) UpgradeResourceIdentity(context.Context, *tfprotov6.UpgradeResourceIdentityRequest) (*tfprotov6.UpgradeResourceIdentityResponse, error) {
+	return &tfprotov6.UpgradeResourceIdentityResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) GenerateResourceConfig(context.Context, *tfprotov6.GenerateResourceConfigRequest) (*tfprotov6.GenerateResourceConfigResponse, error) {
+	return &tfprotov6.GenerateResourceConfigResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ValidateDataResourceConfig(context.Context, *tfprotov6.ValidateDataResourceConfigRequest) (*tfprotov6.ValidateDataResourceConfigResponse, error) {
+	return &tfprotov6.ValidateDataResourceConfigResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ReadDataSource(context.Context, *tfprotov6.ReadDataSourceRequest) (*tfprotov6.ReadDataSourceResponse, error) {
+	return &tfprotov6.ReadDataSourceResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) CallFunction(context.Context, *tfprotov6.CallFunctionRequest) (*tfprotov6.CallFunctionResponse, error) {
+	return &tfprotov6.CallFunctionResponse{}, nil
+}
+
+func (d *diagnosticProtocolDelegate) GetFunctions(context.Context, *tfprotov6.GetFunctionsRequest) (*tfprotov6.GetFunctionsResponse, error) {
+	return &tfprotov6.GetFunctionsResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ValidateEphemeralResourceConfig(context.Context, *tfprotov6.ValidateEphemeralResourceConfigRequest) (*tfprotov6.ValidateEphemeralResourceConfigResponse, error) {
+	return &tfprotov6.ValidateEphemeralResourceConfigResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) OpenEphemeralResource(context.Context, *tfprotov6.OpenEphemeralResourceRequest) (*tfprotov6.OpenEphemeralResourceResponse, error) {
+	return &tfprotov6.OpenEphemeralResourceResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) RenewEphemeralResource(context.Context, *tfprotov6.RenewEphemeralResourceRequest) (*tfprotov6.RenewEphemeralResourceResponse, error) {
+	return &tfprotov6.RenewEphemeralResourceResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) CloseEphemeralResource(context.Context, *tfprotov6.CloseEphemeralResourceRequest) (*tfprotov6.CloseEphemeralResourceResponse, error) {
+	return &tfprotov6.CloseEphemeralResourceResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ValidateListResourceConfig(context.Context, *tfprotov6.ValidateListResourceConfigRequest) (*tfprotov6.ValidateListResourceConfigResponse, error) {
+	return &tfprotov6.ValidateListResourceConfigResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ListResource(context.Context, *tfprotov6.ListResourceRequest) (*tfprotov6.ListResourceServerStream, error) {
+	return &tfprotov6.ListResourceServerStream{Results: slices.Values([]tfprotov6.ListResourceResult{{Diagnostics: d.diagnostics()}})}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ValidateActionConfig(context.Context, *tfprotov6.ValidateActionConfigRequest) (*tfprotov6.ValidateActionConfigResponse, error) {
+	return &tfprotov6.ValidateActionConfigResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) PlanAction(context.Context, *tfprotov6.PlanActionRequest) (*tfprotov6.PlanActionResponse, error) {
+	return &tfprotov6.PlanActionResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) InvokeAction(context.Context, *tfprotov6.InvokeActionRequest) (*tfprotov6.InvokeActionServerStream, error) {
+	events := []tfprotov6.InvokeActionEvent{
+		{Type: tfprotov6.ProgressInvokeActionEventType{Message: "progress " + d.secret}},
+		{Type: tfprotov6.CompletedInvokeActionEventType{Diagnostics: d.diagnostics()}},
+	}
+	return &tfprotov6.InvokeActionServerStream{Events: slices.Values(events)}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ValidateStateStoreConfig(context.Context, *tfprotov6.ValidateStateStoreConfigRequest) (*tfprotov6.ValidateStateStoreConfigResponse, error) {
+	return &tfprotov6.ValidateStateStoreConfigResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ConfigureStateStore(context.Context, *tfprotov6.ConfigureStateStoreRequest) (*tfprotov6.ConfigureStateStoreResponse, error) {
+	return &tfprotov6.ConfigureStateStoreResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) ReadStateBytes(context.Context, *tfprotov6.ReadStateBytesRequest) (*tfprotov6.ReadStateBytesStream, error) {
+	chunks := []tfprotov6.ReadStateByteChunk{{Diagnostics: d.diagnostics()}}
+	return &tfprotov6.ReadStateBytesStream{Chunks: slices.Values(chunks)}, nil
+}
+
+func (d *diagnosticProtocolDelegate) WriteStateBytes(context.Context, *tfprotov6.WriteStateBytesStream) (*tfprotov6.WriteStateBytesResponse, error) {
+	return &tfprotov6.WriteStateBytesResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) GetStates(context.Context, *tfprotov6.GetStatesRequest) (*tfprotov6.GetStatesResponse, error) {
+	return &tfprotov6.GetStatesResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) DeleteState(context.Context, *tfprotov6.DeleteStateRequest) (*tfprotov6.DeleteStateResponse, error) {
+	return &tfprotov6.DeleteStateResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) LockState(context.Context, *tfprotov6.LockStateRequest) (*tfprotov6.LockStateResponse, error) {
+	return &tfprotov6.LockStateResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func (d *diagnosticProtocolDelegate) UnlockState(context.Context, *tfprotov6.UnlockStateRequest) (*tfprotov6.UnlockStateResponse, error) {
+	return &tfprotov6.UnlockStateResponse{Diagnostics: d.diagnostics()}, nil
+}
+
+func TestProtocolBoundaryEscapesAndRedactsAKeptClusterFailure(t *testing.T) {
+	freshProviderDiagnosticSecrets(t)
+	const bearer = "cluster-bearer-0123456789"
+	platform := hardwarePlatform(t, "cluster")
+	platform.accessToken = "diagnostic-cluster-access-token"
+	platform.createState = "failed"
+	platform.body["stateMessage"] = "boom\x1b[2J\rFAKE Bearer " + bearer
+	run := diagnosticProtocolRun(t, platform, map[string]tftypes.Value{
+		createTokenAttribute:     str("durable-token"),
+		onCreateTimeoutAttribute: str(createTimeoutKeeps),
+	}, saEnv(nil))
+	null := tftypes.NewValue(run.obj, nil)
+	got := run.apply(context.Background(), null, run.plan(null, nil))
+	text := protocolDiagnosticText(got.diags)
+	if text == "" {
+		t.Fatal("the failed create returned no diagnostic")
+	}
+	if strings.Contains(text, bearer) {
+		t.Errorf("the diagnostic prints a bearer: %q", text)
+	}
+	if strings.ContainsRune(text, '\x1b') || strings.ContainsRune(text, '\r') {
+		t.Errorf("the diagnostic prints a raw escape or carriage return: %q", text)
+	}
+	if !strings.Contains(text, "Bearer [REDACTED]") {
+		t.Errorf("the diagnostic does not show redaction: %q", text)
+	}
+}
+
+func TestProtocolBoundaryKeepsClusterIDEqualToCreateToken(t *testing.T) {
+	freshProviderDiagnosticSecrets(t)
+	const id = "lc-kill-token"
+	platform := hardwarePlatform(t, "cluster")
+	platform.id = id
+	run := diagnosticProtocolRun(t, platform, map[string]tftypes.Value{
+		"id":                     str(id),
+		adoptOnlyAttribute:       tftypes.NewValue(tftypes.Bool, true),
+		createTokenAttribute:     str(id),
+		onCreateTimeoutAttribute: str(createTimeoutKeeps),
+	}, saEnv(nil))
+	null := tftypes.NewValue(run.obj, nil)
+	// The adopt plan reads the absent cluster and refuses it before apply.
+	_, errs := run.tryPlan(null, nil)
+	text := strings.Join(errs, "\n")
+	if !strings.Contains(text, `No cluster "`+id+`"`) || strings.Contains(text, `No cluster "[REDACTED]"`) {
+		t.Fatalf("the adopt diagnostic hides the cluster id: %q", text)
+	}
+}
+
+func TestProtocolBoundaryRedactsWebhookSecretVariants(t *testing.T) {
+	for _, tc := range webhookProtocolSecretCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			freshProviderDiagnosticSecrets(t)
+			assertProtocolSecretRedacted(t, applyWebhookProtocolSecretCase(t, tc), tc.secret)
+		})
+	}
+}
+
+type webhookProtocolSecretCase struct {
+	name, path, echo, secret string
+}
+
+func webhookProtocolSecretCases() []webhookProtocolSecretCase {
+	var cases []webhookProtocolSecretCase
+	for _, variant := range []string{"carriage", "zero-width", "bom"} {
+		for _, path := range []string{"mismatchWebhookIdentity", "acceptWebhookUnreadably"} {
+			for _, echo := range []string{"raw", "trimmed"} {
+				body := fmt.Sprintf("webhook-%s-%s-%s-0123456789abcdef", path, echo, variant)
+				secret := body
+				switch variant {
+				case "carriage":
+					secret += "\r"
+				case "zero-width":
+					secret = body[:16] + "\u200b" + body[16:]
+				case "bom":
+					secret = "\ufeff" + body
+				}
+				cases = append(cases, webhookProtocolSecretCase{
+					name: fmt.Sprintf("%s/%s/%s", path, echo, variant), path: path, echo: echo, secret: secret,
+				})
+			}
+		}
+	}
+	return cases
+}
+
+func applyWebhookProtocolSecretCase(t *testing.T, tc webhookProtocolSecretCase) []*tfprotov6.Diagnostic {
+	t.Helper()
+	echoed := tc.secret
+	if tc.echo == "trimmed" {
+		echoed = withoutDiagnosticControlOrFormat(tc.secret)
+	}
+	requestID := "secret " + echoed + " rejected"
+	handler := mismatchWebhookIdentity(requestID)
+	if tc.path == "acceptWebhookUnreadably" {
+		handler = acceptWebhookUnreadably(t, requestID)
+	}
+	accessToken := "minted-" + strings.NewReplacer("/", "-").Replace(tc.name)
+	server := diagnosticWebhookServer(t, handler, accessToken)
+	run := newDiagnosticProtocolRun(t, server.URL, webhookSubscriptionResourceSuffix, map[string]tftypes.Value{
+		"url": str("https://hooks.example.test/x"), "secret_wo": str(tc.secret),
+		"secret_wo_version": num(2), "rotation_overlap": tftypes.NewValue(tftypes.Bool, true),
+	}, saEnv(nil))
+	if tc.path == "mismatchWebhookIdentity" {
+		return applyDiagnosticWebhookRotation(t, run)
+	}
+	null := tftypes.NewValue(run.obj, nil)
+	return run.apply(context.Background(), null, run.plan(null, nil)).diags
+}
+
+func diagnosticWebhookServer(t *testing.T, handler http.HandlerFunc, accessToken string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/auth/token") {
+			writeJSON(w, map[string]any{
+				"access_token": accessToken, "token_type": "Bearer", "expires_in": 900,
+			})
+			return
+		}
+		handler(w, r)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestProtocolBoundaryRedactsCredentialVariants(t *testing.T) {
+	for _, tc := range []struct {
+		name, secret string
+		env          func(string) map[string]string
+	}{
+		{name: "client secret", secret: "client-secret-0123456789abcdef\r", env: func(secret string) map[string]string {
+			return saEnv(map[string]string{EnvVar(envClientSecret): secret})
+		}},
+		{name: "API key", secret: "api-key-abcdefghijklmnop\r", env: func(secret string) map[string]string {
+			return map[string]string{EnvVar(envAPIKey): secret}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			freshProviderDiagnosticSecrets(t)
+			secret := tc.secret
+			platform := hardwarePlatform(t, "cluster")
+			platform.accessToken = "minted-" + strings.TrimSpace(secret)
+			platform.createState = "failed"
+			platform.body["stateMessage"] = "echoed " + strings.TrimSpace(secret)
+			run := diagnosticProtocolRun(t, platform, map[string]tftypes.Value{
+				createTokenAttribute:     str("durable-token"),
+				onCreateTimeoutAttribute: str(createTimeoutKeeps),
+			}, tc.env(secret))
+			null := tftypes.NewValue(run.obj, nil)
+			got := run.apply(context.Background(), null, run.plan(null, nil))
+			assertProtocolSecretRedacted(t, got.diags, secret)
+		})
+	}
+}
+
+func TestEnvironmentClientIDStaysVisibleInDiagnostic(t *testing.T) {
+	freshProviderDiagnosticSecrets(t)
+	const clientID = "public-client-id-0123456789"
+	_, diags := resolveSettings(blockValues{}, envMap(saEnv(map[string]string{EnvVar(envClientID): clientID})))
+	if diags.HasError() {
+		t.Fatalf("resolving settings: %v", diags.Errors())
+	}
+	text := "credentials for " + clientID + " rejected"
+	if got := k0rdent.RedactDiagnosticText(text); got != text {
+		t.Fatalf("public client ID diagnostic = %q, want %q", got, text)
+	}
+}
+
+func diagnosticProtocolRun(t *testing.T, platform *slowPlatform, set map[string]tftypes.Value, env map[string]string) *protocolRun {
+	t.Helper()
+	kind := pendingKinds()["cluster"]
+	values := kind.plan(t, kind.build(&Meta{}))
+	for name, value := range set {
+		values[name] = value
+	}
+	return newDiagnosticProtocolRun(t, platform.serve().URL, clusterResourceSuffix, values, env)
+}
+
+func newDiagnosticProtocolRun(t *testing.T, endpoint, suffix string, set map[string]tftypes.Value, env map[string]string) *protocolRun {
+	t.Helper()
+	p := &aiProvider{version: "test", lookupEnv: envMap(env)}
+	var timeouts map[string]string
+	if suffix == clusterResourceSuffix {
+		timeouts = map[string]string{"create": "5s", "update": "5s"}
+	}
+	return newProtocolRunWithProviderWrapper(t, endpoint, suffix, set, timeouts, p, diagnosticProtocolWrapper)
+}
+
+func TestActionProgressRedactsRegisteredSecrets(t *testing.T) {
+	for _, tc := range []struct {
+		name, secret string
+		say          func(func(action.InvokeProgressEvent), string)
+	}{
+		{name: "cancel operation", secret: "cancel-progress-0123456789abcdef", say: func(send func(action.InvokeProgressEvent), secret string) {
+			(cancelRun{send: send}).say(context.Background(), "token %s", secret)
+		}},
+		{name: "instance power", secret: "power-progress-abcdefghijklmnop", say: func(send func(action.InvokeProgressEvent), secret string) {
+			(powerRun{send: send}).say(context.Background(), "token %s", secret)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			freshProviderDiagnosticSecrets(t)
+			k0rdent.RegisterDiagnosticSecret(tc.secret)
+			var got action.InvokeProgressEvent
+			tc.say(func(event action.InvokeProgressEvent) { got = event }, tc.secret)
+			if got.Message != "token [REDACTED]" {
+				t.Fatalf("progress message = %q, want registry redaction", got.Message)
+			}
+		})
+	}
+}
+
+func applyDiagnosticWebhookRotation(t *testing.T, run *protocolRun) []*tfprotov6.Diagnostic {
+	t.Helper()
+	values := protocolNullValues(run.obj)
+	values["id"] = str(testSubscriptionID)
+	values["url"] = str("https://hooks.example.test/x")
+	values["secret_wo_version"] = num(1)
+	values["rotation_overlap"] = tftypes.NewValue(tftypes.Bool, true)
+	values["secret_version"] = num(1)
+	values["is_active"] = tftypes.NewValue(tftypes.Bool, true)
+	values["created_at"] = str("2026-10-10T00:00:00Z")
+	prior := tftypes.NewValue(run.obj, values)
+	return run.apply(context.Background(), prior, run.plan(prior, nil)).diags
+}
+
+func protocolNullValues(object tftypes.Object) map[string]tftypes.Value {
+	values := make(map[string]tftypes.Value, len(object.AttributeTypes))
+	for name, typ := range object.AttributeTypes {
+		values[name] = tftypes.NewValue(typ, nil)
+	}
+	return values
+}
+
+func protocolDiagnosticText(diags []*tfprotov6.Diagnostic) string {
+	var text strings.Builder
+	for _, diagnostic := range diags {
+		text.WriteString(diagnostic.Summary)
+		text.WriteString("\n")
+		text.WriteString(diagnostic.Detail)
+		text.WriteString("\n")
+	}
+	return text.String()
+}
+
+func assertProtocolSecretRedacted(t *testing.T, diags []*tfprotov6.Diagnostic, secret string) {
+	t.Helper()
+	text := protocolDiagnosticText(diags)
+	if text == "" {
+		t.Fatal("the RPC returned no diagnostic")
+	}
+	for _, form := range diagnosticSecretForms(secret) {
+		if strings.Contains(text, form) {
+			t.Errorf("the diagnostic prints secret form %q: %q", form, text)
+		}
+	}
+	if !strings.Contains(text, "[REDACTED]") {
+		t.Errorf("the diagnostic does not show redaction: %q", text)
+	}
+}
+
+func diagnosticSecretForms(secret string) []string {
+	forms := []string{secret, strings.TrimSpace(secret), withoutDiagnosticControlOrFormat(secret),
+		replaceDiagnosticControlOrFormat(secret), escapeControl(secret)}
+	seen := map[string]bool{}
+	out := forms[:0]
+	for _, form := range forms {
+		if form != "" && !seen[form] {
+			seen[form] = true
+			out = append(out, form)
+		}
+	}
+	return out
+}
+
+func withoutDiagnosticControlOrFormat(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Cc, unicode.Cf) {
+			return -1
+		}
+		return r
+	}, text)
+}
+
+func replaceDiagnosticControlOrFormat(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Cc, unicode.Cf) {
+			return ' '
+		}
+		return r
+	}, text)
 }

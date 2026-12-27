@@ -4,10 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/iam"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/peering"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/securitygroup"
+	vpcapi "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/vpc"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/vpcref"
 )
 
 const (
@@ -17,54 +28,83 @@ const (
 	noSuchServiceAccount = "No such service account"
 )
 
-func listSubnets(ctx context.Context, meta *Meta, target clusterTarget, network string, diags *diag.Diagnostics) ([]k0rdent.Subnet, bool) {
-	return listByOffset(diags, "subnets", func(s k0rdent.Subnet) string { return deref(s.Id) },
-		func(offset, limit int32) (page[k0rdent.Subnet], error) {
-			got, err := meta.Client.ListSubnetsWithResponse(ctx, target.region, target.project, network,
+func listSubnets(ctx context.Context, meta *Meta, target clusterTarget, networkID string, diags *diag.Diagnostics) ([]network.Subnet, bool) {
+	return listByOffset(diags, "subnets", func(s network.Subnet) string { return deref(s.Id) },
+		func(offset, limit int32) (page[network.Subnet], error) {
+			got, err := meta.networkScope().Client.ListSubnets(ctx, target.region, target.project, networkID,
 				&k0rdent.ListSubnetsParams{Offset: &offset, Limit: &limit})
-			if err != nil {
-				return page[k0rdent.Subnet]{}, err
+			if response, body := got.HTTPResult(); err == nil && isNotFound(response, body) {
+				return page[network.Subnet]{}, refusePage(noSuchNetwork,
+					fmt.Sprintf("No network named %q in project %q of region %q.", networkID, target.project, target.region))
 			}
-			if isNotFound(got.HTTPResponse, got.Body) {
-				return page[k0rdent.Subnet]{}, refusePage(noSuchNetwork,
-					fmt.Sprintf("No network named %q in project %q of region %q.", network, target.project, target.region))
-			}
-			if got.JSON200 == nil {
-				return page[k0rdent.Subnet]{}, unreadPage(got.HTTPResponse, got.Body)
-			}
-			return page[k0rdent.Subnet]{items: got.JSON200.Subnets, total: got.JSON200.TotalCount}, nil
-		})
-}
-
-func listSecurityGroups(ctx context.Context, meta *Meta, target clusterTarget, params k0rdent.ListSecurityGroupsParams, diags *diag.Diagnostics) ([]k0rdent.SecurityGroup, bool) {
-	return listByOffset(diags, "security groups", func(g k0rdent.SecurityGroup) string { return g.Id },
-		func(offset, limit int32) (page[k0rdent.SecurityGroup], error) {
-			params.Offset, params.Limit = &offset, &limit
-			got, err := meta.Client.ListSecurityGroupsWithResponse(ctx, target.region, target.project, &params)
-			return listPageFromResponse(got, err, func(payload *k0rdent.SecurityGroupPage) page[k0rdent.SecurityGroup] {
-				return page[k0rdent.SecurityGroup]{items: payload.SecurityGroups, total: payload.TotalCount}
+			return listPageFromResponse(got, err, func(payload *network.SubnetPage) page[network.Subnet] {
+				return page[network.Subnet]{items: payload.Subnets, total: payload.TotalCount}
 			})
 		})
 }
 
-func listVPCs(ctx context.Context, meta *Meta, target clusterTarget, params k0rdent.ListVPCsParams, diags *diag.Diagnostics) ([]k0rdent.VPC, bool) {
-	return listByOffset(diags, "VPCs", func(v k0rdent.VPC) string { return v.Id }, func(offset, limit int32) (page[k0rdent.VPC], error) {
-		params.Offset, params.Limit = &offset, &limit
-		got, err := meta.Client.ListVPCsWithResponse(ctx, target.region, target.project, &params)
-		return listPageFromResponse(got, err, func(payload *k0rdent.VPCPage) page[k0rdent.VPC] {
-			return page[k0rdent.VPC]{items: payload.Vpcs, total: payload.TotalCount}
-		})
+func securityGroupReader(meta *Meta, target clusterTarget, id string) stateRead[securitygroup.Group] {
+	return func(ctx context.Context) (*securitygroup.Group, *http.Response, []byte, error) {
+		return readJSON200(meta.networkScope().Client.GetSecurityGroup(ctx, target.region, target.project, id))
+	}
+}
+
+func listSecurityGroups(ctx context.Context, meta *Meta, target clusterTarget, params k0rdent.ListSecurityGroupsParams, diags *diag.Diagnostics) ([]securitygroup.Group, bool) {
+	read := securitygroup.CatalogReader(func(ctx context.Context, params *k0rdent.ListSecurityGroupsParams) (securitygroup.Page, error) {
+		return meta.networkScope().Client.ListSecurityGroups(ctx, target.region, target.project, params)
+	})
+	p := cappedPager(OffsetPageLimit)
+	rows, stable, err := read.All(ctx, params, p.size, p.maxPages, 1+offsetRereads)
+	return reportOffsetCatalog(diags, "security groups", rows, stable, err)
+}
+
+type vpcScope struct{ Client vpcapi.Operations }
+
+func (m *Meta) vpcScope() vpcScope {
+	return vpcScope{Client: vpcapi.Operations{BindingClient: vpcapi.BindingClient{Wire: m.Client.ClientInterface}}}
+}
+
+func vpcReader(meta *Meta, target clusterTarget, id string) stateRead[k0rdent.VPC] {
+	return sdkHTTPReader(func(ctx context.Context) (*k0rdent.VPC, behavior.Response, error) {
+		return meta.vpcScope().Client.GetVPC(ctx, target.region, target.project, id, vpcapi.ReadOptions{RequireGroups: true})
 	})
 }
 
+func vpcCatalogLimits() vpcapi.CatalogLimits {
+	p := cappedPager(OffsetPageLimit)
+	return vpcapi.CatalogLimits{PageSize: p.size, MaxPages: p.maxPages, Attempts: 1 + offsetRereads}
+}
+
+func vpcCatalog(meta *Meta, target clusterTarget) vpcapi.CatalogReader {
+	return func(ctx context.Context, params *k0rdent.ListVPCsParams) (k0rdent.VPCPage, error) {
+		return meta.vpcScope().Client.ListVPCs(ctx, target.region, target.project, params, false)
+	}
+}
+
+func listVPCs(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.VPC, bool) {
+	rows, stable, err := vpcCatalog(meta, target).All(ctx, vpcCatalogLimits())
+	return reportOffsetCatalog(diags, "VPCs", rows, stable, err)
+}
+
+func listVPCBindings(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]vpcapi.BindingEntry, bool) {
+	rows, stable, err := vpcCatalog(meta, target).BindingEntries(ctx, vpcCatalogLimits())
+	return reportOffsetCatalog(diags, "VPCs", rows, stable, err)
+}
+
 func listAddressPools(ctx context.Context, meta *Meta, region string, diags *diag.Diagnostics) ([]k0rdent.AddressPool, bool) {
+	scope := meta.addressPoolScope()
 	return listByOffset(diags, "address pools", func(p k0rdent.AddressPool) string { return deref(p.Id) },
 		func(offset, limit int32) (page[k0rdent.AddressPool], error) {
-			got, err := meta.Client.ListAddressPoolsWithResponse(ctx, region, &k0rdent.ListAddressPoolsParams{Offset: &offset, Limit: &limit})
-			return listPageFromResponse(got, err, func(payload *k0rdent.AddressPoolPage) page[k0rdent.AddressPool] {
-				return page[k0rdent.AddressPool]{items: payload.AddressPools, total: payload.TotalCount}
-			})
+			params := &k0rdent.ListAddressPoolsParams{Offset: &offset, Limit: &limit}
+			got, err := scope.Client.ListAddressPools(ctx, region, params)
+			return page[k0rdent.AddressPool]{items: got.AddressPools, total: got.TotalCount}, err
 		})
+}
+
+type peeringScope struct{ Client peering.Operations }
+
+func (m *Meta) peeringScope() peeringScope {
+	return peeringScope{Client: peering.FromClient(m.Client.ClientInterface, behavior.RetryPolicy{})}
 }
 
 func listVPCPeerings(ctx context.Context, meta *Meta, target clusterTarget, vpc string, diags *diag.Diagnostics) ([]k0rdent.VPCPeering, bool) {
@@ -83,81 +123,106 @@ func listVPCPeerings(ctx context.Context, meta *Meta, target clusterTarget, vpc 
 }
 
 func readVPCPeerings(ctx context.Context, meta *Meta, target clusterTarget, vpc string) ([]k0rdent.VPCPeering, error) {
-	return byToken(catalog, "VPC peerings", func(token *string, size *int) (page[k0rdent.VPCPeering], error) {
-		got, err := meta.Client.ListVPCPeeringsWithResponse(ctx, target.region, target.project, vpc,
-			&k0rdent.ListVPCPeeringsParams{PageToken: token, PageSize: size})
-		return listPageFromResponse(got, err, func(payload *k0rdent.VPCPeeringPage) page[k0rdent.VPCPeering] {
-			return page[k0rdent.VPCPeering]{items: payload.Peerings, next: payload.NextPageToken}
+	local := vpcref.Reference{Region: target.region, Project: target.project, ID: vpc}
+	rows, answer, err := meta.peeringScope().Client.ListVPCPeerings(ctx, local, catalog.size, catalog.maxPages)
+	if err == nil {
+		return rows, nil
+	}
+	if errors.Is(err, peering.ErrPageLimit) {
+		return nil, errListDidNotEnd{noun: "VPC peerings", maxPages: catalog.maxPages}
+	}
+	resp, body, err := sdkHTTPResult(answer, err)
+	if resp != nil {
+		return nil, unreadPage(resp, body)
+	}
+	return nil, err
+}
+
+type clusterScope struct{ Client cluster.Client }
+
+func (m *Meta) clusterScope() clusterScope {
+	return clusterScope{Client: cluster.Client{Wire: m.Client.ClientInterface}}
+}
+
+func listClusters(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]cluster.Observation, bool) {
+	scope := meta.clusterScope()
+	return listByToken(diags, "clusters", func(token *string, size *int) (page[cluster.Observation], error) {
+		got, resp, body, err := sdkResult(scope.Client.ListClusters(ctx, target.region, target.project,
+			&k0rdent.ListClustersParams{PageToken: token, PageSize: size}))
+		return decodePage(got, resp, body, err, func(payload *cluster.Page) page[cluster.Observation] {
+			return page[cluster.Observation]{items: payload.Clusters, next: payload.NextPageToken}
 		})
 	})
 }
 
-func listClusters(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.Cluster, bool) {
-	return listByToken(diags, "clusters", func(token *string, size *int) (page[k0rdent.Cluster], error) {
-		got, err := meta.Client.ListClustersWithResponse(ctx, target.region, target.project,
-			&k0rdent.ListClustersParams{PageToken: token, PageSize: size})
-		return listPageFromResponse(got, err, func(payload *k0rdent.ClusterPage) page[k0rdent.Cluster] {
-			return page[k0rdent.Cluster]{items: payload.Clusters, next: payload.NextPageToken}
-		})
-	})
-}
-
-func listInstanceGroups(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.InstanceGroup, bool) {
-	return listByToken(diags, "instance groups", func(token *string, size *int) (page[k0rdent.InstanceGroup], error) {
-		got, err := meta.Client.ListInstanceGroupsWithResponse(ctx, target.region, target.project,
+func listInstanceGroups(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]instancegroup.Group, bool) {
+	scope := meta.instanceGroupScope()
+	return listByToken(diags, "instance groups", func(token *string, size *int) (page[instancegroup.Group], error) {
+		got, err := scope.Client.ListInstanceGroups(ctx, target.region, target.project,
 			&k0rdent.ListInstanceGroupsParams{PageToken: token, PageSize: size})
-		return listPageFromResponse(got, err, func(payload *k0rdent.InstanceGroupPage) page[k0rdent.InstanceGroup] {
-			return page[k0rdent.InstanceGroup]{items: payload.InstanceGroups, next: payload.NextPageToken}
-		})
+		return page[instancegroup.Group]{items: got.InstanceGroups, next: got.NextPageToken}, err
 	})
 }
 
-func listFileStores(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.FileStore, bool) {
-	return listByToken(diags, "file stores", func(token *string, size *int) (page[k0rdent.FileStore], error) {
-		got, err := meta.Client.ListFileStoresWithResponse(ctx, target.region, target.project,
-			&k0rdent.ListFileStoresParams{PageToken: token, PageSize: size})
-		return listPageFromResponse(got, err, func(payload *k0rdent.FileStorePage) page[k0rdent.FileStore] {
-			return page[k0rdent.FileStore]{items: rowsOf(payload.FileStores), next: payload.NextPageToken}
-		})
-	})
+type instanceGroupScope struct{ Client instancegroup.Client }
+
+func (m *Meta) instanceGroupScope() instanceGroupScope {
+	return instanceGroupScope{Client: instancegroup.Client{Wire: m.Client.ClientInterface}}
 }
 
-func listServiceAccounts(ctx context.Context, meta *Meta, org string, params k0rdent.ListServiceAccountsParams, diags *diag.Diagnostics) ([]k0rdent.ServiceAccount, bool) {
-	return listByOffset(diags, "service accounts", func(sa k0rdent.ServiceAccount) string { return sa.Id },
-		func(offset, limit int32) (page[k0rdent.ServiceAccount], error) {
+type fileStoreScope struct{ Client filestore.Client }
+
+func (m *Meta) fileStoreScope() fileStoreScope {
+	return fileStoreScope{Client: filestore.Client{Wire: m.Client.ClientInterface}}
+}
+
+func listFileStores(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]filestore.FileStore, bool) {
+	scope := meta.fileStoreScope()
+	pager := catalog
+	rows := filestore.Items(ctx, &k0rdent.ListFileStoresParams{PageSize: &pager.size}, pager.maxPages,
+		func(ctx context.Context, query *k0rdent.ListFileStoresParams) (filestore.Page, error) {
+			return scope.Client.ListFileStores(ctx, target.region, target.project, query)
+		})
+	items, err := behavior.CollectItems(rows)
+	if err != nil {
+		addListError(diags, "file stores", catalogLimitError(err, filestore.ErrPageLimit, "file stores", pager.maxPages))
+		return nil, false
+	}
+	return items, true
+}
+
+type iamScope struct{ Client iam.Catalog }
+
+func (m *Meta) iamScope() iamScope {
+	return iamScope{Client: iam.Catalog{Wire: m.Client.ClientInterface}}
+}
+
+func listServiceAccounts(ctx context.Context, meta *Meta, org string, params k0rdent.ListServiceAccountsParams, diags *diag.Diagnostics) ([]iam.ServiceAccount, bool) {
+	scope := meta.iamScope()
+	return listByOffset(diags, "service accounts", func(sa iam.ServiceAccount) string { return sa.Id },
+		func(offset, limit int32) (page[iam.ServiceAccount], error) {
 			params.Offset, params.Limit = &offset, &limit
-			got, err := meta.Client.ListServiceAccountsWithResponse(ctx, org, &params)
-			if err != nil {
-				return page[k0rdent.ServiceAccount]{}, err
-			}
-			if isNotFound(got.HTTPResponse, got.Body) {
-				return page[k0rdent.ServiceAccount]{}, refusePage(noSuchScope,
+			got, err := scope.Client.ListServiceAccounts(ctx, org, &params)
+			if errors.Is(err, k0rdent.ErrNotFound) {
+				return page[iam.ServiceAccount]{}, refusePage(noSuchScope,
 					fmt.Sprintf("No %s %q in organization %q to list service accounts at.", params.Scope, params.ScopeId, org))
 			}
-			if got.JSON200 == nil {
-				return page[k0rdent.ServiceAccount]{}, unreadPage(got.HTTPResponse, got.Body)
-			}
-			return page[k0rdent.ServiceAccount]{items: got.JSON200.ServiceAccounts, total: got.JSON200.TotalCount}, nil
+			return page[iam.ServiceAccount]{items: got.ServiceAccounts, total: got.TotalCount}, err
 		})
 }
 
 func listServiceAccountCredentials(ctx context.Context, meta *Meta, org, account string, diags *diag.Diagnostics) ([]k0rdent.ServiceAccountCredential, bool) {
 	var params k0rdent.ListServiceAccountCredentialsParams
+	scope := meta.iamScope()
 	return listByOffset(diags, "credentials", func(c k0rdent.ServiceAccountCredential) string { return deref(c.Id) },
 		func(offset, limit int32) (page[k0rdent.ServiceAccountCredential], error) {
 			params.Offset, params.Limit = &offset, &limit
-			got, err := meta.Client.ListServiceAccountCredentialsWithResponse(ctx, org, account, &params)
-			if err != nil {
-				return page[k0rdent.ServiceAccountCredential]{}, err
-			}
-			if isNotFound(got.HTTPResponse, got.Body) {
+			got, err := scope.Client.ListServiceAccountCredentials(ctx, org, account, &params)
+			if errors.Is(err, k0rdent.ErrNotFound) {
 				return page[k0rdent.ServiceAccountCredential]{}, refusePage(noSuchServiceAccount,
 					fmt.Sprintf("No service account %q in organization %q.", account, org))
 			}
-			if got.JSON200 == nil {
-				return page[k0rdent.ServiceAccountCredential]{}, unreadPage(got.HTTPResponse, got.Body)
-			}
-			return page[k0rdent.ServiceAccountCredential]{items: got.JSON200.Credentials, total: got.JSON200.TotalCount}, nil
+			return page[k0rdent.ServiceAccountCredential]{items: got.Credentials, total: got.TotalCount}, err
 		})
 }
 

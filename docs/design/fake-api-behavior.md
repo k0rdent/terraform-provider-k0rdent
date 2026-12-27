@@ -1,6 +1,6 @@
 # Fake API behavior
 
-This covers the platform behavior the fake API in `internal/tools/fakeapi` copies on purpose, and the guesses it makes where nothing recorded the real answer. Read it before changing an answer the fake gives: many of these look like bugs or inconsistencies, and making them tidy would let a provider that gets the platform wrong pass the acceptance suite.
+This covers the platform behavior the fake API in `internal/k0rdent/fake` copies on purpose, and the guesses it makes where nothing recorded the real answer. Read it before changing an answer the fake gives: many of these look like bugs or inconsistencies, and making them tidy would let a provider that gets the platform wrong pass the acceptance suite.
 
 ## Parents and not found
 
@@ -51,6 +51,7 @@ This covers the platform behavior the fake API in `internal/tools/fakeapi` copie
 ## Clusters
 
 - A write's answer is narrower than a read. It reports the transient state and never `nextAvailableClusterTypeVersion`. `operation.progress` and `operation.stages` are "present only on get-by-id with `includeStages=true`".
+- The standalone fake's delayed create fixtures emit the legacy runtime event stage so Terraform's timeout diagnostics still exercise it.
 - `securityGroups` is always present, `[]` when there are none. `tags` and `systemTags` are required, "{} when there are none". `clusterTypeName` is on every answer, writes included. `sshAccess` is never on a cluster, only on `listClusterSshAccess`.
 - While a scale is in flight a pool carries `targetNodeCount` beside the old `nodeCount`, and the key goes once the pool settles. A scale is checked against the bound version's pool bounds.
 - An operation's note becomes the cluster's `stateMessage` and the operation's `message` on the first read that sees it in flight. The answer to the write that started it carries neither, and a kind stack writes no message in flight. An operation that failed or was cancelled carries the cluster's `stateReason` and `stateMessage`, and a succeeded one carries neither. A cluster never settles `failed` from `active` under one execution, so `finish` panics on it.
@@ -58,7 +59,7 @@ This covers the platform behavior the fake API in `internal/tools/fakeapi` copie
 - `controlPlane.hosted` is absent while `creating` and never published partially. `controlPlane.endpoint` is derived from it and has no CA certificate. It can appear only after the cluster is `active`, which `fake-endpoint-late` copies until the harness publishes it (`clusterEndpointHarness`).
 - Metadata can change in any state but `deleting`. An absent PATCH field is left alone and an empty string clears it. `securityGroups` on its own is accepted on an `active` or `failed` cluster until a delete is accepted, answers 202, and leaves the cluster `updating`. `[]` detaches everything, so it needs no interface for a group to go on. A cluster type marked `noGroupInterface` has none, and naming a group for it is a 422.
 - An unchanged `storage.ceilingGiB` isn't a raise, so any state takes it.
-- There's no kubeconfig create. The platform issues one after the cluster turns `active`, so the fake holds it back a few reads. Until then the list is empty and the read is the 404 the contract calls transient. The body is `application/yaml`.
+- There's no kubeconfig create. The platform issues one after the cluster turns `active`, so the fake holds it back a few reads. Until then the list is empty and the read is the 404 the contract calls transient. Metadata uses a stable `kc-` identifier and UUID, and its self link points to the cluster's kubeconfig download. The YAML download uses `application/octet-stream`, `Content-Disposition: attachment` and `Cache-Control: no-store`.
 
 ## Paging
 
@@ -72,9 +73,9 @@ The lists don't page alike, and that's deliberate. Each declaration in `pager.go
 - Wherever `pageSize` is checked (`sizeChecked`), zero asks for the default. An explicitly empty `pageSize` on the instance group list returns 422.
 - The instance list caps `pageSize` and `limit` at 200, and a larger one is a 422, not a clamp.
 - The kubeconfig list's `total` counts every page.
-- The cluster and instance group lists leave the collection out when it's empty. A provider must read omitted, null and `[]` the same.
-- Cluster type versions, regions and attachments don't page. Inventing a `nextPageToken` there would teach a provider to page something that never does.
-- Webhook deliveries take `limit` from 1 to 200, 50 by default, and anything else is a 400, as is a repeated parameter or an undecodable cursor. An empty `cursor=` reads as absent.
+- The cursor paths for clusters and instance groups leave the collection out when it's empty. A provider must read omitted, null and `[]` the same.
+- Cluster type versions return the whole history on a bare request and use offset paging when requested. Regions and attachments return the whole list. None of these routes issues a `nextPageToken`.
+- Webhook deliveries take `limit` from 1 to 200, 50 by default. A malformed query string, a repeated parameter, an invalid subscription UUID, an out-of-range limit or an undecodable cursor returns 400. An empty `cursor=` reads as absent.
 - Lists answer in id order unless noted, so plans stay quiet.
 
 ## Churn
@@ -120,6 +121,7 @@ Loopback isn't private: any local account or browser page can reach 127.0.0.1, i
 
 - The token mint is anonymous, and a request carrying a bearer header is refused.
 - There are two client secrets for one client id, so the suite can rotate mid-run.
+- Fake service-account secrets have a fixed prefix that the acceptance log checks use to detect a leak.
 - The project-scoped credential is refused what API v1.3.0-rc.3 refused one: every route under `/organizations/{orgId}` and another project's routes are a bare 403, and the flat lists show only its project and organization.
 - `/_harness/requests` counts a request before serving it. The request log reaches its file through a pipe, so it can lag behind an apply.
 

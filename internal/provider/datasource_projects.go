@@ -40,6 +40,18 @@ type projectEntryModel struct {
 	SelfLink       types.String `tfsdk:"self_link"`
 }
 
+func projectEntryFrom(p k0rdent.Project, prior tenantMetadata) projectEntryModel {
+	return projectEntryModel{
+		ID:             stringOrNull(p.Id),
+		DisplayName:    answeredString(p.DisplayName, prior.DisplayName),
+		Description:    answeredString(p.Description, prior.Description),
+		Status:         enumOrNull(p.Status),
+		OrganizationID: stringOrNull(p.OrganizationId),
+		Region:         stringOrNull(p.Region),
+		SelfLink:       stringOrNull(p.SelfLink),
+	}
+}
+
 func (d *projectsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
 	resp.TypeName = ResourceName(projectsDataSourceSuffix)
 }
@@ -140,15 +152,7 @@ func (d *projectsDataSource) Read(ctx context.Context, req datasource.ReadReques
 	})
 	data.Projects = make([]projectEntryModel, 0, len(projects))
 	for _, p := range projects {
-		data.Projects = append(data.Projects, projectEntryModel{
-			ID:             stringOrNull(p.Id),
-			DisplayName:    textOrNull(p.DisplayName),
-			Description:    textOrNull(p.Description),
-			Status:         enumOrNull(p.Status),
-			OrganizationID: stringOrNull(p.OrganizationId),
-			Region:         stringOrNull(p.Region),
-			SelfLink:       stringOrNull(p.SelfLink),
-		})
+		data.Projects = append(data.Projects, projectEntryFrom(p, tenantMetadata{}))
 	}
 
 	slices.SortStableFunc(data.Projects, func(a, b projectEntryModel) int {

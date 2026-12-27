@@ -10,6 +10,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/lifecycle"
 )
 
 var (
@@ -296,21 +298,24 @@ func (d *clusterDataSource) Read(ctx context.Context, req datasource.ReadRequest
 	}
 
 	includeStages := true
-	got, err := d.meta.Client.GetClusterWithResponse(ctx, target.region, target.project, data.ID.ValueString(),
-		&k0rdent.GetClusterParams{IncludeStages: &includeStages})
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
+	got, httpResp, body, err := sdkResult(d.meta.clusterScope().Client.GetCluster(ctx, target.region, target.project, data.ID.ValueString(),
+		&k0rdent.GetClusterParams{IncludeStages: &includeStages}))
+	if got == nil {
 		addAPIError(&resp.Diagnostics, "read the cluster", httpResp, body, err)
 		return
 	}
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
-	resp.Diagnostics.Append(data.fill(*got.JSON200)...)
+	resp.Diagnostics.Append(data.fillObserved(*got)...)
 	data.K8sVersion = boundKubernetesVersion(ctx, d.meta, target.region, data.ClusterType.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 func (data *clusterDataSourceModel) fill(c k0rdent.Cluster) diag.Diagnostics {
+	return data.fillObserved(cluster.FromWire(c))
+}
+
+func (data *clusterDataSourceModel) fillObserved(c cluster.Observation) diag.Diagnostics {
 	var diags diag.Diagnostics
 	data.UID = uidValue(c.Uid)
 	data.ClusterType = stringOrNull(c.ClusterType)
@@ -338,7 +343,7 @@ func (data *clusterDataSourceModel) fill(c k0rdent.Cluster) diag.Diagnostics {
 		data.HealthReason = stringOrNull(c.Health.Reason)
 	}
 
-	data.APIEndpoint = apiEndpointOf(c)
+	data.APIEndpoint = apiEndpointOf(c.ControlPlane)
 	data.ControlPlaneState, data.ControlPlaneMessage = types.StringNull(), types.StringNull()
 	data.ControlPlaneVersion = types.StringNull()
 	data.ControlPlaneDesired, data.ControlPlaneReadyCount = types.Int64Null(), types.Int64Null()
@@ -358,7 +363,7 @@ func (data *clusterDataSourceModel) fill(c k0rdent.Cluster) diag.Diagnostics {
 	for _, p := range c.NodePools {
 		data.NodePools[p.Id] = clusterDataSourcePoolModel{
 			DisplayName:     stringOrNull(p.DisplayName),
-			NodeCount:       types.Int64Value(int64(p.NodeCount)),
+			NodeCount:       types.Int64Value(p.NodeCount),
 			TargetNodeCount: int64OrNull(p.TargetNodeCount),
 		}
 	}
@@ -377,14 +382,14 @@ func apiEndpointDescription() string {
 		"resource carries it."
 }
 
-func apiEndpointOf(c k0rdent.Cluster) types.String {
-	if c.ControlPlane == nil || c.ControlPlane.Endpoint == nil {
+func apiEndpointOf(controlPlane *k0rdent.ClusterControlPlane) types.String {
+	if controlPlane == nil || controlPlane.Endpoint == nil {
 		return types.StringNull()
 	}
-	return stringOrNull(c.ControlPlane.Endpoint.Url)
+	return stringOrNull(controlPlane.Endpoint.Url)
 }
 
-func operationFrom(op *k0rdent.Operation) *clusterOperationModel {
+func operationFrom(op *lifecycle.Operation) *clusterOperationModel {
 	if op == nil {
 		return nil
 	}

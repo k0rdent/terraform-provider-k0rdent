@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -18,6 +17,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
 )
 
 const (
@@ -45,37 +46,19 @@ func keepFailed(waits bool) string {
 		"stays `failed`."
 }
 
-type upgradeVersion struct {
-	k0rdent.ClusterTypeVersion
-	firstNumber int32
-}
-
-type upgradeVersions map[string]upgradeVersion
+type upgradeVersions struct{ cluster.VersionIndex }
 
 func indexUpgradeVersions(versions []k0rdent.ClusterTypeVersion) upgradeVersions {
-	index := make(upgradeVersions, len(versions))
-	for _, version := range versions {
-		if version.VersionId == nil || version.Version == nil {
-			continue
-		}
-		id := version.VersionId.String()
-		entry := index[id]
-		if entry.Version == nil {
-			entry.firstNumber = *version.Version
-		}
-		entry.ClusterTypeVersion = version
-		index[id] = entry
-	}
-	return index
+	return upgradeVersions{cluster.VersionHistory(versions).ByID()}
 }
 
 func (byID upgradeVersions) path(boundID, targetID string) ([]k0rdent.ClusterTypeVersion, string) {
-	bound, ok := byID[boundID]
+	bound, ok := byID.Get(boundID)
 	if !ok {
 		return nil, fmt.Sprintf("State has the cluster bound to version id %q, which its "+
 			"ClusterType does not list, so there is no telling whether %q is later.", boundID, targetID)
 	}
-	target, ok := byID[targetID]
+	target, ok := byID.Get(targetID)
 	if !ok {
 		return nil, fmt.Sprintf("`cluster_type` names version id %q, which is not a version of this "+
 			"cluster's ClusterType. A cluster moves only between versions of the ClusterType it was "+
@@ -96,14 +79,7 @@ func (byID upgradeVersions) path(boundID, targetID string) ([]k0rdent.ClusterTyp
 			to, target.Status)
 	}
 
-	var steps []k0rdent.ClusterTypeVersion
-	for _, v := range byID {
-		if n := *v.Version; n > from && n <= to && v.Status == k0rdent.ClusterTypeVersionStatusAvailable {
-			steps = append(steps, v.ClusterTypeVersion)
-		}
-	}
-	sort.Slice(steps, func(i, j int) bool { return *steps[i].Version < *steps[j].Version })
-	return steps, ""
+	return byID.AvailableSteps(from, to), ""
 }
 
 type versionBounds struct {
@@ -111,10 +87,10 @@ type versionBounds struct {
 	pools  map[string]k0rdent.ClusterTypeNodePool
 }
 
-func upgradeBounds(number int32, nodes []k0rdent.ClusterTypeNodePool) versionBounds {
+func upgradeBounds(number int32, nodes []template.ClusterTypeNodePool) versionBounds {
 	pools := make(map[string]k0rdent.ClusterTypeNodePool, len(nodes))
 	for _, node := range nodes {
-		pools[node.Id] = node
+		pools[node.Id] = k0rdent.ClusterTypeNodePool{NodeCountMin: node.NodeCountMin, NodeCountMax: node.NodeCountMax}
 	}
 	return versionBounds{number: number, pools: pools}
 }
@@ -149,7 +125,7 @@ type upgradeRoute struct {
 func (r *clusterResource) route(ctx context.Context, region, bound, want string, diags *diag.Diagnostics) (upgradeRoute, string, bool) {
 	typeID, boundID := refTypeAndVersion(bound)
 	_, wantID := refTypeAndVersion(want)
-	versions, ok := listVersions(ctx, r.meta, region, typeID, diags)
+	versions, ok := listVersions(ctx, r.meta, region, typeID, nil, diags)
 	if !ok {
 		return upgradeRoute{}, "", false
 	}
@@ -158,18 +134,18 @@ func (r *clusterResource) route(ctx context.Context, region, bound, want string,
 	if len(steps) == 0 {
 		return upgradeRoute{}, refusal, true
 	}
-	from := index[boundID]
-	held, found := readVersion(ctx, r.meta, region, typeID, *from.VersionId, diags)
+	from, _ := index.Get(boundID)
+	held, found := readHistoryVersion(ctx, r.meta, region, typeID, from, diags)
 	if !found {
 		return upgradeRoute{}, "", false
 	}
-	out := upgradeRoute{steps: steps, bounds: []versionBounds{upgradeBounds(from.firstNumber, held.NodePools)}}
+	out := upgradeRoute{steps: steps, bounds: []versionBounds{upgradeBounds(*from.Version, held.NodePools)}}
 	for _, step := range steps {
-		v, found := readVersion(ctx, r.meta, region, typeID, *step.VersionId, diags)
+		v, found := readHistoryVersion(ctx, r.meta, region, typeID, step, diags)
 		if !found {
 			return upgradeRoute{}, "", false
 		}
-		number := index[step.VersionId.String()].firstNumber
+		number := *step.Version
 		if v.K8s == nil {
 			return upgradeRoute{}, fmt.Sprintf("Version %d is the next available version on the way and has "+
 				"no Kubernetes configuration, so the platform cannot upgrade a Kubernetes cluster into it. "+
@@ -361,11 +337,16 @@ func nodeCountsOf(ctx context.Context, a clusterAnswer, diags *diag.Diagnostics)
 		diags.AddError("Could not confirm the cluster's identity", a.identityError(ctx, "node count read").Error())
 		return nil, false
 	}
-	out := map[string]int{}
-	for _, p := range a.cluster.NodePools {
-		out[p.Id] = p.NodeCount
+	observed := a.cluster.SettledSizes().ByID
+	counts := make(map[string]int, len(observed))
+	for id, total := range observed {
+		count, ok := clusterPoolSizeForWrite(id, total, diags)
+		if !ok {
+			return nil, false
+		}
+		counts[id] = count
 	}
-	return out, true
+	return counts, true
 }
 
 func bindingMoves(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, diags *diag.Diagnostics) bool {
@@ -584,20 +565,22 @@ func upgradeWaitError(diags *diag.Diagnostics, waitErr error, from, to int32, fa
 }
 
 func (r *clusterResource) upgradeStep(ctx context.Context, h heldCluster, typeID string, from int32, next k0rdent.ClusterTypeVersion, busy *upgradeBusy, diags *diag.Diagnostics) (accepted, again bool, waitErr error) {
-	up, err := r.meta.Client.UpgradeClusterWithResponse(ctx, h.target.region, h.target.project, h.id,
+	result, sendErr := r.meta.clusterScope().Client.UpgradeCluster(ctx, h.target.region, h.target.project, h.id,
 		k0rdent.UpgradeClusterRequest{ClusterTypeVersionId: next.VersionId})
+	answer := sdkAnswer(result.Answer, sendErr)
+	resp, raw, err := answer.result()
 	if err != nil {
 		addAPIError(diags, opUpgradeCluster, nil, nil, err)
 		return false, false, nil
 	}
-	if up.JSON200 == nil {
-		again, state, busyErr := r.afterRefusedUpgrade(ctx, h, up, busy)
+	if !result.Decoded() {
+		again, state, busyErr := r.afterRefusedUpgrade(ctx, h, result.Answer, busy)
 		switch {
 		case again:
 			return false, true, nil
 		case busyErr != nil:
 			var refused diag.Diagnostics
-			addAPIError(&refused, opUpgradeCluster, up.HTTPResponse, up.Body, nil)
+			addAPIError(&refused, opUpgradeCluster, resp, raw, nil)
 			advice := fmt.Sprintf("The platform refused the upgrade to version %d because the cluster was "+
 				"`%s`, busy with another operation, so this apply waited for it to finish, and the update "+
 				"timeout ran out first. This step changed nothing: the cluster is at version %d, which state "+
@@ -609,7 +592,7 @@ func (r *clusterResource) upgradeStep(ctx context.Context, h heldCluster, typeID
 			}
 			return false, false, nil
 		}
-		r.upgradeRefused(ctx, h, typeID, from, next, up, diags)
+		r.upgradeRefused(ctx, h, typeID, from, next, answer, diags)
 		return false, false, nil
 	}
 	noteSent(ctx, "upgrade request")
@@ -621,12 +604,13 @@ type upgradeBusy struct {
 	resentSettled bool
 }
 
-func (r *clusterResource) afterRefusedUpgrade(ctx context.Context, h heldCluster, up *k0rdent.UpgradeClusterResponse, busy *upgradeBusy) (again bool, state k0rdent.ClusterState, err error) {
-	if up.HTTPResponse == nil || up.HTTPResponse.StatusCode != http.StatusConflict {
+func (r *clusterResource) afterRefusedUpgrade(ctx context.Context, h heldCluster, up k0rdent.HTTPResulter, busy *upgradeBusy) (again bool, state k0rdent.ClusterState, err error) {
+	resp, raw := up.HTTPResult()
+	if statusOf(resp) != http.StatusConflict {
 		return false, "", nil
 	}
 	var refusal *k0rdent.APIError
-	if errors.As(k0rdent.CheckResponse(up.HTTPResponse, up.Body), &refusal) && refusal.Reason == "PROJECT_REGION_MISMATCH" {
+	if errors.As(k0rdent.CheckResponse(resp, raw), &refusal) && refusal.Reason == "PROJECT_REGION_MISMATCH" {
 		return false, "", nil
 	}
 	read := h.nowReader(func(_ context.Context, a clusterAnswer) (clusterNow, error) {
@@ -657,14 +641,14 @@ func (r *clusterResource) afterRefusedUpgrade(ctx context.Context, h heldCluster
 	if active {
 		busy.resentSettled = true
 		tflog.Info(ctx, "the platform refused the upgrade step, and the cluster already reads active, "+
-			"so it's sent once more", withRequestID(map[string]any{nameCluster: h.id}, up.HTTPResponse, up.Body))
+			"so it's sent once more", withRequestID(map[string]any{nameCluster: h.id}, resp, raw))
 		return true, "", nil
 	}
 	busy.waits++
 	tflog.Info(ctx, "the platform refused the upgrade step while the cluster runs another operation, "+
 		"so it's planned again once that finishes", withRequestID(map[string]any{
 		nameCluster: h.id, nameState: string(now.state), nameExecution: now.execution, "waits": busy.waits,
-	}, up.HTTPResponse, up.Body))
+	}, resp, raw))
 	after, err := waitForClusterOperation(ctx, r.meta.Wait, "the cluster's other operation to finish", read, nil)
 	if err != nil {
 		return false, now.state, err
@@ -683,11 +667,12 @@ func (b upgradeBusy) pauseBeforeRetry(ctx context.Context, cfg waitConfig, settl
 	return sleepOrCancel(ctx, fullJitter(backoffCeiling(cfg, attempt, time.Minute)))
 }
 
-func (r *clusterResource) upgradeRefused(ctx context.Context, h heldCluster, typeID string, from int32, next k0rdent.ClusterTypeVersion, up *k0rdent.UpgradeClusterResponse, diags *diag.Diagnostics) {
-	checked := k0rdent.CheckResponse(up.HTTPResponse, up.Body)
+func (r *clusterResource) upgradeRefused(ctx context.Context, h heldCluster, typeID string, from int32, next k0rdent.ClusterTypeVersion, answer sdkHTTPAnswer, diags *diag.Diagnostics) {
+	resp, raw := answer.response, answer.body
+	checked := k0rdent.CheckResponse(resp, raw)
 	var apiErr *k0rdent.APIError
 	if !errors.As(checked, &apiErr) {
-		addAPIError(diags, opUpgradeCluster, up.HTTPResponse, up.Body, nil)
+		addAPIError(diags, opUpgradeCluster, resp, raw, nil)
 		return
 	}
 	to := *next.Version
@@ -725,13 +710,13 @@ func (r *clusterResource) upgradeRefused(ctx context.Context, h heldCluster, typ
 				"records version %d, the version the cluster is bound to. Apply again once the cluster "+
 				"reads `active`.", from), checked)
 	default:
-		addAPIError(diags, opUpgradeCluster, up.HTTPResponse, up.Body, nil)
+		addAPIError(diags, opUpgradeCluster, resp, raw, nil)
 	}
 }
 
 func (r *clusterResource) outsideBounds(ctx context.Context, h heldCluster, typeID string, to int32, next k0rdent.ClusterTypeVersion) (pool string, count int, allows string, ok bool) {
 	var ignored diag.Diagnostics
-	version, found := readVersion(ctx, r.meta, h.target.region, typeID, *next.VersionId, &ignored)
+	version, found := readHistoryVersion(ctx, r.meta, h.target.region, typeID, next, &ignored)
 	if !found {
 		return "", 0, "", false
 	}

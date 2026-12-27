@@ -8,7 +8,13 @@ A create or update can span platform transitions, throttling, refused writes, lo
 
 ## Decision
 
-Keep waits, settle polling, retry policy, 404 interpretation and conflict recovery in provider resource code. Keep the client request-scoped and free of package-level mutation. Retry only a response whose contract and resource state show another attempt can help. Bound every wait by the operation's timeout.
+Keep Terraform lifecycle decisions in provider resource code. These include settle polling, write retry policy, 404 interpretation and conflict recovery. The provider retries only when the operation's contract and resource state show that another attempt can help. Bound lifecycle waits by the operation's timeout.
+
+### D4. Client retries
+
+The SDK may retry GET and HEAD on transport errors or HTTP 429, 502, 503 and 504. Its bounded backoff honors Retry-After and stops when the request context ends. The SDK never retries writes. The provider continues to own the retry policy for each write. When the provider adopts the SDK, each read should have a single retry layer.
+
+Credential download is the exception to ordinary read retries. It never uses a pooled connection, so `net/http` can't replay it after a reused connection fails before response headers. Owned HTTP pools route only this operation through a cloned HTTP/1.1 transport with keep-alives disabled and the same TLS and proxy settings. A custom `RoundTripper` without an HTTP pool receives the request with `Close` set and must not replay it.
 
 ## Transport deferrals
 
@@ -26,6 +32,6 @@ Transport-wide 409 retries, treating every 404 as gone, client-owned lifecycle l
 
 ## Consequences
 
-Each resource carries its own retry and wait decisions, and tests cover throttling, busy objects, lost responses and interrupted waits. The client stays free of retry loops.
+Each resource carries its own retry and wait decisions, and tests cover throttling, busy objects, lost responses and interrupted waits.
 
 Governed code: [config.go](../../internal/provider/config.go), [busy_conflict.go](../../internal/provider/busy_conflict.go), [settle.go](../../internal/provider/settle.go), [wait.go](../../internal/provider/wait.go) and [retry.go](../../internal/provider/retry.go).

@@ -507,6 +507,17 @@ func TestARetrySafe503IsBounded(t *testing.T) {
 	}
 }
 
+func TestCredentialDownloadIsNotRetryable(t *testing.T) {
+	methods := []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete}
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		for _, method := range methods {
+			if _, got := retryable(method, "getClusterKubeconfig", status); got {
+				t.Errorf("%d on %s was retryable for a credential download", status, method)
+			}
+		}
+	}
+}
+
 // Which 503s are waited out: any on a method that can be sent twice, and on a
 // POST or PATCH only the operations the contract calls safe to resend.
 func TestWhich503sAreRetried(t *testing.T) {
@@ -515,7 +526,6 @@ func TestWhich503sAreRetried(t *testing.T) {
 		want      bool
 	}{
 		{"createVPCPeering", true},
-		{"getClusterKubeconfig", true},
 		{"deleteCluster", true},
 		// v1.3.0-dev.4: the project or quota check couldn't be made, and nothing was written.
 		{"createFileStore", true},
@@ -788,6 +798,74 @@ func TestADroppedConnectionIsRetriedOnlyWhereResendingIsSafe(t *testing.T) {
 	if calls() != 1 {
 		t.Errorf("POST: %d calls, want 1", calls())
 	}
+}
+
+func TestCredentialDownloadIsNotRetriedAfterADrop(t *testing.T) {
+	srv, calls := dropFirst(t, 1)
+	rt, sleeps := fastTransport(t)
+	_, err := sendAs(context.Background(), t, rt, srv.URL,
+		func(ctx context.Context, client *k0rdent.Client) (*http.Response, error) {
+			return client.GetClusterKubeconfig(ctx, "us-texas-1", "demo", "example")
+		})
+	if err == nil || calls() != 1 || len(sleeps.waits) != 0 {
+		t.Errorf("dropped credential download made %d calls with waits %v and error %v", calls(), sleeps.waits, err)
+	}
+}
+
+func TestOwnedCredentialDownloadDoesNotReplayOnAReusedConnection(t *testing.T) {
+	var calls atomic.Int32
+	server := ownedCredentialDownloadServer(t, &calls)
+	meta, err := newMeta(Settings{Endpoint: server.URL,
+		Credential: CredentialSource{Kind: APIKeyCredential, APIKey: "synthetic-key"}}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := meta.Client.GetClusterKubeconfig(t.Context(), "us-texas-1", "demo", "example")
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	if err == nil || calls.Load() != 2 {
+		t.Fatalf("provider credential download made %d requests and returned %v, want one failed request", calls.Load(), err)
+	}
+}
+
+func ownedCredentialDownloadServer(t *testing.T, calls *atomic.Int32) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			writeCredentialTestResponse(t, w, "application/json", `{"access_token":"synthetic-bearer","token_type":"Bearer","expires_in":900}`)
+		case 2:
+			dropCredentialTestConnection(t, w)
+		default:
+			writeCredentialTestResponse(t, w, "application/yaml", "apiVersion: v1\nkind: Config\n")
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func writeCredentialTestResponse(t *testing.T, w http.ResponseWriter, contentType, body string) {
+	t.Helper()
+	w.Header().Set("Content-Type", contentType)
+	if _, err := io.WriteString(w, body); err != nil {
+		t.Errorf("write credential test response: %v", err)
+	}
+}
+
+func dropCredentialTestConnection(t *testing.T, w http.ResponseWriter) {
+	t.Helper()
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		t.Error("credential test server can't hijack its connection")
+		return
+	}
+	conn, _, err := hijacker.Hijack()
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	_ = conn.Close()
 }
 
 // An address nothing listens on is a wrong endpoint, not a blip, and a run

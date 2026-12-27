@@ -33,7 +33,9 @@ type cancelAPI struct {
 	// settleOnCancel is the state the cluster has reached on its own by the
 	// time a refused cancel arrives.
 	settleOnCancel string
-	calls          []string
+	// deleteStatus, when set, is the success status returned by delete.
+	deleteStatus int
+	calls        []string
 
 	// execution is the id of the operation in flight, as a read of the
 	// cluster names it in `operation.executionId`. Empty reads as "e1".
@@ -171,7 +173,11 @@ func (a *cancelAPI) handler(t *testing.T) http.Handler {
 			writeTestError(t, w, http.StatusNotFound, "not found")
 		case "active", "failed":
 			a.state = "deleting"
-			w.WriteHeader(http.StatusNoContent)
+			status := a.deleteStatus
+			if status == 0 {
+				status = http.StatusNoContent
+			}
+			w.WriteHeader(status)
 		default:
 			a.refuse(w, http.StatusConflict, "cluster is "+a.state+"; cancel it first (POST .../cancel)")
 		}
@@ -401,6 +407,26 @@ func TestDestroyWaitsOutADeleteAlreadyRunning(t *testing.T) {
 	}
 	if len(resp.Diagnostics.Warnings()) != 0 {
 		t.Errorf("warned about a cancel that never happened: %v", resp.Diagnostics)
+	}
+}
+
+// Any success answer means the platform took the delete. The destroy waits
+// for the cluster to disappear just as it does for the contract's 204.
+func TestDestroyWaitsAfterAnySuccessfulDeleteAnswer(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusCreated, http.StatusAccepted, http.StatusNoContent, 299} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			api := &cancelAPI{state: "active", deleteStatus: status}
+			resp := api.destroy(t)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("destroy after delete answered %d: %v", status, resp.Diagnostics.Errors())
+			}
+			if got := api.callList(); got != "delete" {
+				t.Errorf("calls = %q, want one delete", got)
+			}
+			if api.state != "" {
+				t.Errorf("the cluster is still %s, so the delete was not waited out", api.state)
+			}
+		})
 	}
 }
 

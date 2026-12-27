@@ -10,57 +10,69 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
-var clusterStates = stateKind[k0rdent.Cluster]{
-	name:     nameCluster,
-	resource: clusterResourceSuffix,
-	long:     true,
-	released: []string{string(k0rdent.ClusterStateDeleting), string(k0rdent.ClusterStateFailed),
-		string(k0rdent.ClusterStateDeleted)},
-	state: func(c k0rdent.Cluster) (string, bool) {
-		if c.State == nil {
-			return "", false
-		}
-		return string(*c.State), true
-	},
-	detail: func(c k0rdent.Cluster) string {
-		return stateDetail(c.StateMessage, reasonString(c.StateReason))
-	},
-	reason: func(c k0rdent.Cluster) string { return reasonString(c.StateReason) },
-	final: func(c k0rdent.Cluster) bool {
-		return !failedRead{Reason: reasonString(c.StateReason)}.waits()
-	},
-	failedSince: func(c k0rdent.Cluster) time.Time {
-		if now := snapshotOfCluster(c); now.status == k0rdent.OperationStatusFailed {
-			return now.completed
-		}
-		return time.Time{}
-	},
-	settle: stateTable{
-		// The contract requires state. Without it there's nothing to wait on.
-		missing: stateRule{verdict: settled},
-		states: map[string]stateRule{
-			string(k0rdent.ClusterStateActive):   {verdict: settled},
-			string(k0rdent.ClusterStateCreating): {verdict: keepWaiting},
-			string(k0rdent.ClusterStateUpdating): {verdict: keepWaiting},
-			string(k0rdent.ClusterStateDeleting): {verdict: keepWaiting},
-			string(k0rdent.ClusterStateFailed):   {verdict: failsProvisionally, detail: true},
-			string(k0rdent.ClusterStateDeleted):  {verdict: failsTerminally},
+var clusterStates = clusterStateKind(cluster.FromWire)
+
+var clusterReadStates = clusterStateKind(func(c cluster.Observation) cluster.Observation {
+	return c
+})
+
+func clusterStateKind[T any](observe func(T) cluster.Observation) stateKind[T] {
+	return stateKind[T]{
+		name:     nameCluster,
+		resource: clusterResourceSuffix,
+		long:     true,
+		released: []string{string(k0rdent.ClusterStateDeleting), string(k0rdent.ClusterStateFailed),
+			string(k0rdent.ClusterStateDeleted)},
+		state: func(c T) (string, bool) {
+			state := observe(c).State
+			if state == nil {
+				return "", false
+			}
+			return string(*state), true
 		},
-	},
-	delete: stateTable{
-		missing: stateRule{verdict: keepWaiting},
-		states: map[string]stateRule{
-			string(k0rdent.ClusterStateDeleting): {verdict: keepWaiting},
-			// The contract ends a delete on the 404 that follows this "short-lived tombstone".
-			string(k0rdent.ClusterStateDeleted):  {verdict: keepWaiting},
-			string(k0rdent.ClusterStateFailed):   {verdict: failsTerminally, detail: true},
-			string(k0rdent.ClusterStateActive):   {verdict: failsTerminally, says: afterDelete},
-			string(k0rdent.ClusterStateCreating): {verdict: failsTerminally, says: afterDelete},
-			string(k0rdent.ClusterStateUpdating): {verdict: failsTerminally, says: afterDelete},
+		detail: func(c T) string {
+			view := observe(c)
+			return stateDetail(view.StateMessage, reasonString(view.StateReason))
 		},
-	},
+		reason: func(c T) string { return reasonString(observe(c).StateReason) },
+		final: func(c T) bool {
+			return !failedRead{Reason: reasonString(observe(c).StateReason)}.waits()
+		},
+		failedSince: func(c T) time.Time {
+			op := observe(c).Operation
+			if op != nil && op.Status != nil && *op.Status == k0rdent.OperationStatusFailed && op.CompletedAt != nil {
+				return *op.CompletedAt
+			}
+			return time.Time{}
+		},
+		settle: stateTable{
+			// The contract requires state. Without it there's nothing to wait on.
+			missing: stateRule{verdict: settled},
+			states: map[string]stateRule{
+				string(k0rdent.ClusterStateActive):   {verdict: settled},
+				string(k0rdent.ClusterStateCreating): {verdict: keepWaiting},
+				string(k0rdent.ClusterStateUpdating): {verdict: keepWaiting},
+				string(k0rdent.ClusterStateDeleting): {verdict: keepWaiting},
+				string(k0rdent.ClusterStateFailed):   {verdict: failsProvisionally, detail: true},
+				string(k0rdent.ClusterStateDeleted):  {verdict: failsTerminally},
+			},
+		},
+		delete: stateTable{
+			missing: stateRule{verdict: keepWaiting},
+			states: map[string]stateRule{
+				string(k0rdent.ClusterStateDeleting): {verdict: keepWaiting},
+				// The contract ends a delete on the 404 that follows this "short-lived tombstone".
+				string(k0rdent.ClusterStateDeleted):  {verdict: keepWaiting},
+				string(k0rdent.ClusterStateFailed):   {verdict: failsTerminally, detail: true},
+				string(k0rdent.ClusterStateActive):   {verdict: failsTerminally, says: afterDelete},
+				string(k0rdent.ClusterStateCreating): {verdict: failsTerminally, says: afterDelete},
+				string(k0rdent.ClusterStateUpdating): {verdict: failsTerminally, says: afterDelete},
+			},
+		},
+	}
 }
 
 type refChange int
@@ -168,26 +180,26 @@ const (
 	clusterCancelAccepted
 	clusterCancelGone
 	clusterCancelConflict
+	clusterCancelUnanswered
 )
 
-func classifyClusterCancel(got *k0rdent.CancelClusterResponse) clusterCancelReply {
+func cancelCluster(ctx context.Context, client *k0rdent.ClientWithResponses, target clusterTarget, id, execution string) (clusterCancelReply, *http.Response, error) {
+	scope := clusterScope{Client: cluster.Client{Wire: client.ClientInterface}}
+	result, sendErr := scope.Client.CancelCluster(ctx, target.region, target.project, id, k0rdent.CancelClusterRequest{ExecutionId: execution})
+	resp, raw, err := sdkHTTPResult(result.Answer, sendErr)
 	switch {
-	case got.JSON200 != nil, got.JSON202 != nil:
-		return clusterCancelAccepted
-	case isNotFound(got.HTTPResponse, got.Body):
-		return clusterCancelGone
-	case got.HTTPResponse != nil && got.HTTPResponse.StatusCode == http.StatusConflict:
-		return clusterCancelConflict
-	default:
-		return clusterCancelRefused
+	case err != nil:
+		return clusterCancelUnanswered, resp, err
+	case result.Decoded():
+		return clusterCancelAccepted, resp, nil
+	case statusOf(resp)/100 == 2:
+		return clusterCancelUnanswered, resp, sendErr
+	case isNotFound(resp, raw):
+		return clusterCancelGone, resp, nil
+	case statusOf(resp) == http.StatusConflict:
+		return clusterCancelConflict, resp, k0rdent.CheckResponse(resp, raw)
 	}
-}
-
-func clusterCancelError(got *k0rdent.CancelClusterResponse) error {
-	if err := k0rdent.CheckResponse(got.HTTPResponse, got.Body); err != nil {
-		return err
-	}
-	return answeredWithout(got.HTTPResponse, nameCluster)
+	return clusterCancelRefused, resp, k0rdent.CheckResponse(resp, raw)
 }
 
 func waitForClusterOperation(ctx context.Context, cfg waitConfig, what string, read clusterNowRead, observe func(clusterNow)) (clusterNow, error) {

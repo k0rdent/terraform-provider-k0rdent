@@ -2,8 +2,11 @@ package k0rdent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -11,21 +14,50 @@ import (
 	"time"
 )
 
-// Option configures [New].
+// Option configures the client built by New. An option can reject its argument
+// and stop construction.
 type Option func(*options) error
 
 type options struct {
 	cred       Credential
+	bearer     string
+	httpClient *http.Client
 	transport  http.RoundTripper
 	skew       time.Duration
-	timeout    time.Duration
+	timeout    *time.Duration
 	userAgent  string
 	clientOpts []ClientOption
 }
 
-// WithCredential sets the credential the client mints access tokens with.
-// Without it, [New] returns an unauthenticated client and the caller supplies
-// its own Authorization header.
+// WithBearerToken uses a fixed bearer token instead of a credential. The token
+// must be printable ASCII without spaces, and it cannot be combined with
+// WithCredential.
+func WithBearerToken(token string) Option {
+	return func(o *options) error {
+		if !validBearerToken(token) {
+			return errors.New("k0rdent: bearer token must contain printable ASCII without spaces")
+		}
+		o.bearer = token
+		RegisterDiagnosticSecret(token)
+		return nil
+	}
+}
+
+// WithBaseHTTPClient starts from a copy of a caller's HTTP client, keeping its
+// transport and settings. A nil client is an error.
+func WithBaseHTTPClient(client *http.Client) Option {
+	return func(o *options) error {
+		if client == nil {
+			return errors.New("k0rdent: WithBaseHTTPClient given a nil *http.Client")
+		}
+		config := *client
+		o.httpClient = &config
+		return nil
+	}
+}
+
+// WithCredential mints an access token through the credential and reuses it until
+// shortly before it expires. A nil Credential is an error.
 func WithCredential(c Credential) Option {
 	return func(o *options) error {
 		if c == nil {
@@ -36,9 +68,7 @@ func WithCredential(c Credential) Option {
 	}
 }
 
-// WithTransport sets the round tripper underneath the bearer-token transport.
-// Use it for a proxy, custom TLS, or a test server. Defaults to a clone of
-// [http.DefaultTransport], a connection pool this client holds alone.
+// WithTransport sets the round tripper beneath authentication. The default is a separate connection pool.
 func WithTransport(rt http.RoundTripper) Option {
 	return func(o *options) error {
 		if rt == nil {
@@ -49,9 +79,8 @@ func WithTransport(rt http.RoundTripper) Option {
 	}
 }
 
-// WithRefreshSkew sets how long before expiry a cached token is replaced.
-// Defaults to [DefaultRefreshSkew]. It is capped at half of each token's
-// lifetime.
+// WithRefreshSkew sets how long before expiry a cached token is replaced. A
+// negative duration is an error.
 func WithRefreshSkew(d time.Duration) Option {
 	return func(o *options) error {
 		if d < 0 {
@@ -62,22 +91,18 @@ func WithRefreshSkew(d time.Duration) Option {
 	}
 }
 
-// WithTimeout sets the per-request timeout on the underlying [http.Client].
-// Zero, the default, means no client-side timeout: callers pass a context, and
-// a cluster create runs far longer than any timeout worth hard-coding.
+// WithTimeout sets the HTTP client timeout. Zero leaves the timeout to the caller context.
 func WithTimeout(d time.Duration) Option {
 	return func(o *options) error {
 		if d < 0 {
 			return fmt.Errorf("k0rdent: WithTimeout given a negative duration %s", d)
 		}
-		o.timeout = d
+		o.timeout = &d
 		return nil
 	}
 }
 
-// WithUserAgent sets the User-Agent header on every request a generated method
-// sends, the token mint included. It is applied as a request editor, so a
-// request sent straight through the client's doer goes without it.
+// WithUserAgent adds a request editor to generated calls, including the token mint.
 func WithUserAgent(ua string) Option {
 	return func(o *options) error {
 		if ua == "" {
@@ -88,11 +113,8 @@ func WithUserAgent(ua string) Option {
 	}
 }
 
-// WithClientOption passes a generated [ClientOption] through to the generated
-// constructor, for the request editors and base-URL handling it already
-// provides. [New] refuses [WithHTTPClient] here, or any option that replaces
-// or wraps the doer: it would replace the client that carries the credential.
-// Use [WithTransport] and [WithTimeout] instead.
+// WithClientOption appends generated client options. One that replaces the HTTP
+// client or the server URL is rejected when the client is built.
 func WithClientOption(opts ...ClientOption) Option {
 	return func(o *options) error {
 		o.clientOpts = append(o.clientOpts, opts...)
@@ -100,49 +122,33 @@ func WithClientOption(opts ...ClientOption) Option {
 	}
 }
 
-// New returns a generated client for endpoint, wired to mint and attach bearer
-// tokens.
-//
-// It returns the generated [ClientWithResponses] rather than a wrapper. There
-// is nothing useful to wrap: the generated methods are the API, and every
-// wrapper method would be a place for a hand-written struct to appear. What
-// this constructor adds is the wiring the generated code cannot do for
-// itself -- a transport that holds the credential, and one token shared across
-// concurrent calls.
-//
-// endpoint is the API base URL, e.g. https://api.k0rdent.ai. It must be
-// https, or http to a loopback address, because the mint sends the client
-// secret. Region and project are path parameters on the generated methods,
-// not client configuration.
-//
-// Check for failures with [CheckResponse]:
-//
-//	c, err := k0rdent.New(endpoint,
-//	        k0rdent.WithCredential(k0rdent.NewServiceAccountCredential(id, secret, nil)))
-//	if err != nil {
-//	        return err
-//	}
-//	r, err := c.ListClusterTypesWithResponse(ctx, region, nil)
-//	if err != nil {
-//	        return err
-//	}
-//	if err := k0rdent.CheckResponse(r.HTTPResponse, r.Body); err != nil {
-//	        return err
-//	}
+// New builds a client for the endpoint, leaving any timeout on the HTTP client
+// itself. Use NewForSDK when the SDK's attempt budget must share that timeout.
 func New(endpoint string, opts ...Option) (*ClientWithResponses, error) {
+	return newClient(endpoint, nil, opts...)
+}
+
+// NewForSDK returns the client and timeout so the SDK can give authentication and I/O one attempt budget.
+func NewForSDK(endpoint string, opts ...Option) (*ClientWithResponses, time.Duration, error) {
+	var timeout time.Duration
+	client, err := newClient(endpoint, &timeout, opts...)
+	return client, timeout, err
+}
+
+func newClient(endpoint string, sdkTimeout *time.Duration, opts ...Option) (*ClientWithResponses, error) {
 	if endpoint == "" {
 		return nil, errors.New("k0rdent: endpoint is required")
 	}
 	o := options{skew: DefaultRefreshSkew}
 	for _, opt := range opts {
+		if opt == nil {
+			return nil, errors.New("k0rdent: client option is nil")
+		}
 		if err := opt(&o); err != nil {
 			return nil, err
 		}
 	}
 
-	if o.transport == nil {
-		o.transport = ownPool()
-	}
 	if o.userAgent != "" {
 		o.clientOpts = append(o.clientOpts, WithRequestEditorFn(func(_ context.Context, req *http.Request) error {
 			req.Header.Set("User-Agent", o.userAgent)
@@ -150,31 +156,21 @@ func New(endpoint string, opts ...Option) (*ClientWithResponses, error) {
 		}))
 	}
 
-	httpClient := &http.Client{Timeout: o.timeout, Transport: o.transport, CheckRedirect: refuseRedirect}
+	httpClient := buildHTTPClient(o)
+	if sdkTimeout != nil {
+		*sdkTimeout, httpClient.Timeout = httpClient.Timeout, 0
+	}
 	origin, err := checkClientOptions(endpoint, httpClient, o.clientOpts)
 	if err != nil {
 		return nil, err
 	}
 
-	if o.cred != nil {
-		// The mint runs on its own client, off the authenticating
-		// transport. The token endpoint is anonymous, and routing the
-		// mint through the transport that needs the token would recurse.
-		var minter *ClientWithResponses
-		minter, err = NewClientWithResponses(endpoint,
-			append([]ClientOption{WithHTTPClient(&http.Client{
-				Timeout:       o.timeout,
-				Transport:     o.transport,
-				CheckRedirect: refuseRedirect,
-			})}, o.clientOpts...)...)
-		if err != nil {
-			return nil, fmt.Errorf("k0rdent: build token client: %w", err)
-		}
-		httpClient.Transport = &authTransport{
-			base:   o.transport,
-			origin: origin,
-			cache:  newTokenCache(o.cred, o.skew, mintWith(minter)),
-		}
+	token, err := o.tokenSource(endpoint, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	if token != nil {
+		httpClient.Transport = &authTransport{base: httpClient.Transport, origin: origin, token: token}
 	}
 
 	client, err := NewClientWithResponses(endpoint,
@@ -185,21 +181,53 @@ func New(endpoint string, opts ...Option) (*ClientWithResponses, error) {
 	return client, nil
 }
 
-// checkClientOptions runs the caller's generated options against a scratch
-// client that holds New's own doer, to see what they would change before New
-// relies on it, and checks the endpoint requests will actually go to, after
-// any WithBaseURL.
-//
-// An option that replaces the doer is refused rather than overridden. The
-// generated constructor applies options in order, so a caller's doer replaces
-// the one New built, and with it the auth transport and the redirect refusal:
-// every request goes out with no token and nothing says why. Applying New's
-// own doer last instead would drop the caller's just as quietly. Wrapping the
-// doer is not supported either. A wrapper is a replacement here, and is
-// refused the same way.
+func (o options) tokenSource(endpoint string, client *http.Client) (func(context.Context) (string, error), error) {
+	if o.bearer != "" {
+		if o.cred != nil {
+			return nil, errors.New("k0rdent: choose either WithBearerToken or WithCredential")
+		}
+		return func(context.Context) (string, error) { return o.bearer, nil }, nil
+	}
+	if o.cred == nil {
+		return nil, nil
+	}
+
+	// Copy the client before adding authentication so the mint stays anonymous.
+	minterClient := *client
+	minter, err := NewClientWithResponses(endpoint,
+		append([]ClientOption{WithHTTPClient(&minterClient)}, o.clientOpts...)...)
+	if err != nil {
+		return nil, fmt.Errorf("k0rdent: build token client: %w", err)
+	}
+	return newTokenCache(o.cred, o.skew, mintWith(minter)).get, nil
+}
+
+func buildHTTPClient(o options) *http.Client {
+	client := o.httpClient
+	if client == nil {
+		client = &http.Client{Transport: o.transport}
+	}
+	if o.transport != nil {
+		client.Transport = o.transport
+	}
+	if client.Transport == nil {
+		client.Transport = ownPool()
+	}
+	if o.timeout != nil {
+		client.Timeout = *o.timeout
+	}
+	client.Transport = &redirectTransport{base: client.Transport, credential: NewCredentialTransport(client.Transport)}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client
+}
+
+// A generated option can replace the authenticated doer or change the destination. Verify both on a scratch client.
 func checkClientOptions(endpoint string, own HttpRequestDoer, opts []ClientOption) (*url.URL, error) {
 	scratch := Client{Server: endpoint, Client: own}
 	for _, opt := range opts {
+		if opt == nil {
+			return nil, errors.New("k0rdent: generated client option is nil")
+		}
 		if err := opt(&scratch); err != nil {
 			return nil, fmt.Errorf("k0rdent: client option: %w", err)
 		}
@@ -212,10 +240,7 @@ func checkClientOptions(endpoint string, own HttpRequestDoer, opts []ClientOptio
 	return checkEndpoint(scratch.Server)
 }
 
-// checkEndpoint takes an absolute https URL, or http to a loopback address and
-// nowhere else, and returns it parsed. The mint sends the client secret in its
-// body, and every call after it a bearer token, so a cleartext endpoint puts
-// both on the wire. The local fake needs http, and it is always loopback.
+// Allow plain HTTP only for the loopback fake, since mint requests carry credentials.
 func checkEndpoint(endpoint string) (*url.URL, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil {
@@ -234,10 +259,7 @@ func checkEndpoint(endpoint string) (*url.URL, error) {
 	return u, nil
 }
 
-// isLoopback reports whether a host is this machine. localhost is named
-// because net.ParseIP does not resolve it, and a DNS lookup here would be slow
-// and spoofable. Host names are case-insensitive and may carry the trailing dot
-// of a fully qualified name, so LOCALHOST and localhost. count too.
+// Recognize localhost without consulting DNS, including its case and trailing-dot variants.
 func isLoopback(host string) bool {
 	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
@@ -246,19 +268,17 @@ func isLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// ownPool returns a connection pool for one client: a clone of
-// http.DefaultTransport, so proxy, dial, TLS and keep-alive settings are Go's
-// defaults, but nothing else in the process holds it.
-//
-// Sending through http.DefaultTransport itself would let any other user of it
-// break this client's requests. Its CloseIdleConnections races a request that
-// has just picked up an idle connection, which then fails with "http:
-// CloseIdleConnections called", and net/http does not replay a POST after
-// that. httptest.Server.Close calls it on every Close.
-//
-// If something in the process replaced the default with a RoundTripper that
-// cannot be cloned, that replacement was deliberate (tracing, a proxy), so it
-// is used as it is.
+type requestMethodKey struct{}
+
+type requestMethodTracker struct{ method string }
+
+// TrackRequestMethod records the method that reaches the owned HTTP transport.
+func TrackRequestMethod(ctx context.Context) (context.Context, func() string) {
+	tracker := new(requestMethodTracker)
+	return context.WithValue(ctx, requestMethodKey{}, tracker), func() string { return tracker.method }
+}
+
+// A separate pool protects requests from another client closing idle connections. Keep custom round trippers.
 func ownPool() http.RoundTripper {
 	if t, ok := http.DefaultTransport.(*http.Transport); ok {
 		pool := t.Clone()
@@ -278,43 +298,78 @@ func ownPool() http.RoundTripper {
 	return http.DefaultTransport
 }
 
-// refuseRedirect is CheckRedirect for both of New's http.Clients. A 307 or 308
-// replays the method and the body, and the mint's body is the client secret,
-// so following one hands the secret to whatever host the Location names. Go
-// drops Authorization on a cross-host redirect, but the follow-up goes back
-// through authTransport, which stamps the bearer token on it again.
-//
-// It returns an error rather than [http.ErrUseLastResponse]. Handing back the
-// 3xx would leave the generated response with every JSON field nil and a
-// status that a caller checking only for 404 or 200 can read past. An error
-// from the call itself cannot be missed.
-func refuseRedirect(req *http.Request, via []*http.Request) error {
-	from, resp := via[len(via)-1], req.Response
-	var id string
-	if v := RequestIDFromHeader(resp.Header); v != "" {
-		id = fmt.Sprintf(" (requestId %q)", v)
+const mintTokenOperation = "mintToken"
+
+// mintWith retains HTTP metadata without exposing a failed success response's credentials.
+func mintWith(c *ClientWithResponses) func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
+	return func(ctx context.Context, body MintTokenJSONBody) (*MintTokenResult, error) {
+		resp, err := c.MintToken(ctx, body)
+		if err != nil {
+			return nil, mintIOError(ctx, err)
+		}
+		defer resp.Body.Close()
+		responseBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, errors.Join(mintResponseError(resp, nil), mintIOError(ctx, err))
+		}
+		return DecodeMintResponse(resp, responseBody)
 	}
-	// %q, not %s: the status line is server-controlled text on its way to
-	// a log or a terminal, and quoting escapes any control sequences in it.
-	return fmt.Errorf("k0rdent: refusing to follow %q%s from %s %s to %q: "+
-		"a redirect replays the request, credential included. "+
-		"Point the endpoint at the address the API is served on",
-		resp.Status, id, from.Method, from.URL.Path, req.URL.String())
 }
 
-// mintWith adapts the generated MintToken operation to what tokenCache needs.
-func mintWith(c *ClientWithResponses) func(context.Context, MintTokenJSONBody) (*TokenResponse, error) {
-	return func(ctx context.Context, body MintTokenJSONBody) (*TokenResponse, error) {
-		resp, err := c.MintTokenWithResponse(ctx, body)
-		if err != nil {
-			return nil, err
-		}
-		if err := CheckResponse(resp.HTTPResponse, resp.Body); err != nil {
-			return nil, err
-		}
-		if resp.JSON200 == nil {
-			return nil, fmt.Errorf("%s returned no token body", resp.Status())
-		}
-		return resp.JSON200, nil
+// DecodeMintResponse validates a token answer without retaining its credential-bearing body.
+func DecodeMintResponse(resp *http.Response, body []byte) (*MintTokenResult, error) {
+	if resp.StatusCode != http.StatusOK || !IsJSONMediaType(resp.Header.Get("Content-Type")) {
+		return nil, mintResponseError(resp, body)
 	}
+	var token *MintTokenResult
+	if err := json.Unmarshal(body, &token); err != nil || token == nil {
+		if err == nil {
+			err = errors.New("token endpoint returned null")
+		}
+		return nil, mintResponseErrorWithCause(resp, err)
+	}
+	if err := token.CheckAccessToken(); err != nil {
+		return nil, mintResponseErrorWithCause(resp, err)
+	}
+	return token, nil
+}
+
+func mintResponseError(resp *http.Response, body []byte) *APIError {
+	return NewAPIErrorForOperation(resp, body, mintTokenOperation)
+}
+
+func mintResponseErrorWithCause(resp *http.Response, cause error) error {
+	cause = safeMintResponseCause(cause)
+	failure := mintResponseError(resp, nil)
+	failure.Message = cause.Error()
+	return errors.Join(failure, cause)
+}
+
+func safeMintResponseCause(cause error) error {
+	var typeError *json.UnmarshalTypeError
+	if errors.As(cause, &typeError) {
+		return fmt.Errorf("json: cannot unmarshal into Go struct field %s of type %s", typeError.Field, typeError.Type)
+	}
+	var syntaxError *json.SyntaxError
+	if errors.As(cause, &syntaxError) {
+		if cause.Error() == "unexpected end of JSON input" {
+			return fmt.Errorf("unexpected end of JSON input at byte offset %d", syntaxError.Offset)
+		}
+		return fmt.Errorf("invalid JSON at byte offset %d", syntaxError.Offset)
+	}
+	return cause
+}
+
+func mintIOError(ctx context.Context, err error) error {
+	if errors.Is(context.Cause(ctx), ErrAttemptTimeout) && errors.Is(err, context.DeadlineExceeded) {
+		return ErrAttemptTimeout
+	}
+	return err
+}
+
+// IsJSONMediaType reports whether a Content-Type is application/json or a
+// structured suffix such as application/problem+json.
+func IsJSONMediaType(value string) bool {
+	mediaType, _, err := mime.ParseMediaType(value)
+	return err == nil && (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"))
 }

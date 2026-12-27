@@ -190,7 +190,7 @@ func (d *vpcsDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		return
 	}
 
-	vpcs, ok := listVPCs(ctx, d.meta, target, k0rdent.ListVPCsParams{}, &resp.Diagnostics)
+	vpcs, ok := listVPCs(ctx, d.meta, target, &resp.Diagnostics)
 	if !ok {
 		return
 	}
@@ -203,7 +203,6 @@ func (d *vpcsDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
 	data.VPCs = []vpcEntryModel{}
-	ids := []string{}
 	sort.SliceStable(vpcs, func(i, j int) bool { return vpcs[i].Id < vpcs[j].Id })
 	for _, v := range vpcs {
 		if !filter.keeps(filterSubject{displayName: v.DisplayName, state: stateString(v.State)}) {
@@ -215,10 +214,9 @@ func (d *vpcsDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 			return
 		}
 		data.VPCs = append(data.VPCs, entry)
-		ids = append(ids, v.Id)
 	}
 
-	list, diags := types.ListValueFrom(ctx, types.StringType, ids)
+	list, diags := listedIDs(ctx, data.VPCs, func(v vpcEntryModel) types.String { return v.ID })
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -228,14 +226,11 @@ func (d *vpcsDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func ownedVPC(ctx context.Context, meta *Meta, target clusterTarget, params k0rdent.ListVPCsParams) (types.String, diag.Diagnostics) {
+func ownedVPC(ctx context.Context, meta *Meta, target clusterTarget, kind k0rdent.VPCOwnerKind, owner string) (types.String, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	vpcs, ok := listVPCs(ctx, meta, target, params, &diags)
-	if !ok || len(vpcs) == 0 {
-		return types.StringNull(), diags
-	}
-	sort.Slice(vpcs, func(i, j int) bool { return vpcs[i].Id < vpcs[j].Id })
-	return types.StringValue(vpcs[0].Id), diags
+	id, stable, err := vpcCatalog(meta, target).FirstOwnedVPC(ctx, kind, owner, vpcCatalogLimits())
+	id, _ = reportOffsetCatalog(&diags, "VPCs", id, stable, err)
+	return types.StringPointerValue(id), diags
 }
 
 func (d *vpcDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -286,12 +281,8 @@ func (d *vpcDataSource) Read(ctx context.Context, req datasource.ReadRequest, re
 	}
 	id := data.ID.ValueString()
 
-	got, err := d.meta.Client.GetVPCWithResponse(ctx, target.region, target.project, id)
-	if err != nil {
-		addAPIError(&resp.Diagnostics, "read the VPC", nil, nil, err)
-		return
-	}
-	if isNotFound(got.HTTPResponse, got.Body) {
+	got, response, body, err := vpcReader(d.meta, target, id)(ctx)
+	if isNotFound(response, body) {
 		if vpcTeardownOf(d.meta).held(target, id) {
 			data.Region = types.StringValue(target.region)
 			data.Project = types.StringValue(target.project)
@@ -323,12 +314,12 @@ func (d *vpcDataSource) Read(ctx context.Context, req datasource.ReadRequest, re
 		)
 		return
 	}
-	if got.JSON200 == nil {
-		addAPIError(&resp.Diagnostics, "read the VPC", got.HTTPResponse, got.Body, nil)
+	if got == nil {
+		addAPIError(&resp.Diagnostics, "read the VPC", response, body, err)
 		return
 	}
 
-	entry, diags := vpcEntryFrom(ctx, *got.JSON200)
+	entry, diags := vpcEntryFrom(ctx, *got)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -343,25 +334,15 @@ func (d *vpcDataSource) Read(ctx context.Context, req datasource.ReadRequest, re
 func vpcEntryFrom(ctx context.Context, v k0rdent.VPC) (vpcEntryModel, diag.Diagnostics) {
 	groups, diags := types.ListValueFrom(ctx, types.StringType, v.SecurityGroups)
 
-	out := vpcEntryModel{
+	return vpcEntryModel{
 		ID:             types.StringValue(v.Id),
 		DisplayName:    stringOrNull(v.DisplayName),
 		Backend:        stringOrNull(v.Backend),
-		OwnerKind:      types.StringNull(),
-		OwnerID:        types.StringNull(),
+		OwnerKind:      enumOrNull(v.OwnerKind),
+		OwnerID:        uidValue(v.OwnerId),
 		SecurityGroups: groups,
-		State:          types.StringNull(),
+		State:          enumOrNull(v.State),
 		SelfLink:       stringOrNull(v.SelfLink),
 		UFOName:        stringOrNull(v.UfoCrName),
-	}
-	if v.OwnerKind != nil {
-		out.OwnerKind = types.StringValue(string(*v.OwnerKind))
-	}
-	if v.OwnerId != nil {
-		out.OwnerID = types.StringValue(v.OwnerId.String())
-	}
-	if v.State != nil {
-		out.State = types.StringValue(string(*v.State))
-	}
-	return out, diags
+	}, diags
 }

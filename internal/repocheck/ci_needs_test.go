@@ -61,3 +61,42 @@ func TestCIConcurrencySeparatesNonPullRequestRuns(t *testing.T) {
 		t.Errorf("concurrency.cancel-in-progress is %q, want %q", doc.Concurrency.CancelInProgress, cancel)
 	}
 }
+
+// A public repository checks the signature of every commit on every event.
+// Only a private copy skips the step, since its work reaches the public
+// repository as new signed squash commits.
+func TestCISignatureStepRunsInEveryPublicEvent(t *testing.T) {
+	t.Parallel()
+	workflow, err := os.ReadFile(filepath.Join(repoRoot(t), ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string `yaml:"name"`
+				If   string `yaml:"if"`
+				Run  string `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(workflow, &doc); err != nil {
+		t.Fatalf("parse ci.yml: %v", err)
+	}
+	const want = `${{ !github.event.repository.private }}`
+	found := 0
+	for name, job := range doc.Jobs {
+		for _, step := range job.Steps {
+			if step.Run != `go run ./internal/tools/release signatures "$RANGE"` {
+				continue
+			}
+			found++
+			if step.If != want {
+				t.Errorf("job %s step %q runs when %q, want %q so a public repository checks every event", name, step.Name, step.If, want)
+			}
+		}
+	}
+	if found != 1 {
+		t.Fatalf("ci.yml has %d signature steps, want 1", found)
+	}
+}

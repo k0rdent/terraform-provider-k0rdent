@@ -338,7 +338,7 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 	if err != nil {
 		return nil, err
 	}
-	retry := newRateLimitTransport(loggingTransport{base: NewPlatformTransport()})
+	retry := newRateLimitTransport(loggingTransport{base: k0rdent.NewCredentialTransport(NewPlatformTransport())})
 	retry.stampWith(client)
 	mismatch.next = retry
 	meta := &Meta{

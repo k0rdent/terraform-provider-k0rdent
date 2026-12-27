@@ -3,6 +3,7 @@ package k0rdent
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -10,41 +11,22 @@ import (
 	"time"
 )
 
-// DefaultRefreshSkew is how long before expiry a cached token is replaced.
-//
-// Access tokens are minted with a fixed 900-second lifetime and machine grants
-// issue no refresh token, so the only way to get a new one is to present the
-// long-lived secret again. Sixty seconds of headroom covers request latency and
-// modest clock skew between this process and the token issuer. Widen it with
-// [WithRefreshSkew] if a landscape turns out to be further off than that.
-//
-// The skew never exceeds half a token's lifetime. An operator can shorten the
-// lifetime, and a 30-second token with 60 seconds of skew would be stale the
-// moment it was cached, so every request would mint.
+// DefaultRefreshSkew is how long before expiry a cached access token is replaced.
 const DefaultRefreshSkew = 60 * time.Second
 
-// Credential mints access tokens. It returns the request body for
-// `POST /v1/regions/global/auth/token`, built from a generated grant type --
-// there is no hand-written grant struct in this package (ADR D1).
-//
-// Build one with [NewServiceAccountCredential] or [NewAPIKeyCredential]. A
-// service account is the right choice for a provider: an API key carries the
-// intersection of its own roles and its creating user's current roles, so it
-// stops working when that person is off-boarded.
+// Credential supplies the grant body for a token mint. Grant runs once per mint
+// so an implementation can read a rotated credential.
 type Credential interface {
-	// Grant returns a fresh mint body. It is called once per mint, not once
-	// per client, so an implementation may read rotating material.
+	// Grant is called for each mint so implementations can read rotating credentials.
 	Grant() (MintTokenJSONBody, error)
 }
 
 type credentialFunc func() (MintTokenJSONBody, error)
 
+// Grant returns the grant body produced by the wrapped function.
 func (f credentialFunc) Grant() (MintTokenJSONBody, error) { return f() }
 
-// NewServiceAccountCredential returns a Credential for the
-// `client_credentials` grant. narrowing is optional and may only reduce the
-// credential's own scope and roles; pass nil for the credential's full
-// privileges.
+// NewServiceAccountCredential builds a client-credentials grant. A nil narrowing keeps the account's scope and roles.
 func NewServiceAccountCredential(clientID, clientSecret string, narrowing *ScopeNarrowing) Credential {
 	return credentialFunc(func() (MintTokenJSONBody, error) {
 		var body MintTokenJSONBody
@@ -58,12 +40,8 @@ func NewServiceAccountCredential(clientID, clientSecret string, narrowing *Scope
 	})
 }
 
-// NewAPIKeyCredential returns a Credential for the `api_key` grant.
-//
-// Prefer [NewServiceAccountCredential]. Beyond inheriting a human's roles, this
-// grant has an undocumented precondition: the owning user must have completed
-// an interactive OIDC login at least once, or the mint returns 401 with nothing
-// in the response to say why.
+// NewAPIKeyCredential builds an API key grant. A nil narrowing keeps the key's
+// scope and roles.
 func NewAPIKeyCredential(apiKey string, narrowing *ScopeNarrowing) Credential {
 	return credentialFunc(func() (MintTokenJSONBody, error) {
 		var body MintTokenJSONBody
@@ -76,31 +54,13 @@ func NewAPIKeyCredential(apiKey string, narrowing *ScopeNarrowing) Credential {
 	})
 }
 
-// tokenCache holds one access token and hands it to every caller, minting at
-// most once per expiry window however many goroutines ask at once.
-//
-// That sharing is the whole point. The auth service allows 10 mints per 60
-// seconds per credential -- each one costs an argon2id verification -- and
-// Terraform's default parallelism is also 10. A transport that minted per
-// request, or per resource, would spend its entire budget on the first apply
-// and start collecting 429s.
-//
-// ADR D4 says the client holds no package-level state, and this does not: a
-// cache belongs to the client that [New] created, so two clients with two
-// credentials keep two tokens and a test holds nothing that outlives it. D4's
-// target is shared mutable state reachable from anywhere, which is what makes
-// concurrent provider runs interfere; per-client state is just the credential
-// the caller handed over, kept where they handed it.
 type tokenCache struct {
-	mint  func(ctx context.Context, body MintTokenJSONBody) (*TokenResponse, error)
+	mint  func(ctx context.Context, body MintTokenJSONBody) (*MintTokenResult, error)
 	cred  Credential
 	skew  time.Duration
 	clock func() time.Time
 
-	// gate serialises minting. A channel rather than a sync.Mutex so a
-	// caller waiting behind someone else's mint still honours its context:
-	// a cancelled Terraform run should stop waiting, not block until an
-	// unrelated HTTP call returns.
+	// The mint gate is a channel so callers can stop waiting when their context ends.
 	gate chan struct{}
 
 	mu          sync.RWMutex
@@ -108,7 +68,7 @@ type tokenCache struct {
 	refreshAt   time.Time
 }
 
-func newTokenCache(cred Credential, skew time.Duration, mint func(context.Context, MintTokenJSONBody) (*TokenResponse, error)) *tokenCache {
+func newTokenCache(cred Credential, skew time.Duration, mint func(context.Context, MintTokenJSONBody) (*MintTokenResult, error)) *tokenCache {
 	return &tokenCache{
 		mint:  mint,
 		cred:  cred,
@@ -118,7 +78,6 @@ func newTokenCache(cred Credential, skew time.Duration, mint func(context.Contex
 	}
 }
 
-// token returns a cached access token, minting one if none is usable.
 func (c *tokenCache) get(ctx context.Context) (string, error) {
 	if tok, ok := c.cached(); ok {
 		return tok, nil
@@ -130,6 +89,9 @@ func (c *tokenCache) get(ctx context.Context) (string, error) {
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
 	// Someone else may have minted while this call waited for the gate.
 	if tok, ok := c.cached(); ok {
@@ -137,6 +99,9 @@ func (c *tokenCache) get(ctx context.Context) (string, error) {
 	}
 
 	body, err := c.cred.Grant()
+	if cause := ctx.Err(); cause != nil {
+		return "", cause
+	}
 	if err != nil {
 		return "", fmt.Errorf("%w: build token grant: %w", ErrTokenMint, err)
 	}
@@ -144,18 +109,10 @@ func (c *tokenCache) get(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrTokenMint, err)
 	}
-	if resp.AccessToken == "" {
-		return "", fmt.Errorf("%w: token endpoint returned no access_token", ErrTokenMint)
+	if err = resp.CheckAccessToken(); err != nil {
+		return "", err
 	}
-
-	// Read expires_in rather than assuming 900: it is stamped on the
-	// identity-provider client at registration and an operator can change it.
-	// The contract requires it and calls it the lifetime in seconds, so zero
-	// or less is either a dead token or a missing field decoded as 0.
-	if resp.ExpiresIn <= 0 {
-		return "", fmt.Errorf("%w: token endpoint returned expires_in %d, want a positive lifetime in seconds",
-			ErrTokenMint, resp.ExpiresIn)
-	}
+	RegisterDiagnosticSecret(resp.AccessToken)
 	lifetime := time.Duration(resp.ExpiresIn) * time.Second
 	skew := min(c.skew, lifetime/2)
 
@@ -165,6 +122,56 @@ func (c *tokenCache) get(ctx context.Context) (string, error) {
 	c.mu.Unlock()
 
 	return resp.AccessToken, nil
+}
+
+type tokenResponseFields TokenResponse
+
+// MintTokenResult is a decoded token answer. It carries the generated response
+// fields plus the lifetime in seconds.
+type MintTokenResult struct {
+	tokenResponseFields
+
+	// ExpiresIn is the lifetime in seconds.
+	ExpiresIn int64 `json:"expires_in"`
+}
+
+// CheckAccessToken rejects an answer without a usable bearer token or without a
+// positive lifetime, reporting ErrTokenMint. A nil receiver fails the same way as
+// an empty answer.
+func (r *MintTokenResult) CheckAccessToken() error {
+	if r == nil {
+		return checkAccessToken("", "", 0)
+	}
+	return checkAccessToken(r.AccessToken, r.TokenType, r.ExpiresIn)
+}
+
+// CheckAccessToken applies the same checks to a generated token response, whose
+// lifetime is a 32-bit field. A nil receiver fails the same way as an empty answer.
+func (r *TokenResponse) CheckAccessToken() error {
+	if r == nil {
+		return checkAccessToken("", "", 0)
+	}
+	return checkAccessToken(r.AccessToken, r.TokenType, int64(r.ExpiresIn))
+}
+
+func checkAccessToken(token string, tokenType TokenResponseTokenType, lifetime int64) error {
+	if token == "" {
+		return fmt.Errorf("%w: token endpoint returned no access_token", ErrTokenMint)
+	}
+	if !validBearerToken(token) {
+		return fmt.Errorf("%w: token endpoint returned an invalid access_token", ErrTokenMint)
+	}
+	if lifetime <= 0 {
+		return fmt.Errorf("%w: token endpoint returned expires_in %d, want a positive lifetime in seconds",
+			ErrTokenMint, lifetime)
+	}
+	if lifetime > math.MaxInt64/int64(time.Second) {
+		return fmt.Errorf("%w: token endpoint returned an expires_in above the supported duration", ErrTokenMint)
+	}
+	if !strings.EqualFold(string(tokenType), string(TokenResponseTokenTypeBearer)) {
+		return fmt.Errorf("%w: token endpoint returned an unsupported token_type", ErrTokenMint)
+	}
+	return nil
 }
 
 func (c *tokenCache) cached() (string, bool) {
@@ -179,46 +186,158 @@ func (c *tokenCache) cached() (string, bool) {
 	return c.accessToken, true
 }
 
-// authTransport attaches a bearer token to every request for the endpoint.
-//
-// It does one thing beyond that: it mints before the token expires. It does not
-// replay a request after a 401, and that is deliberate rather than an omission.
-// Credential deletion and service-account disable revoke outstanding tokens
-// immediately, so a mid-apply 401 usually means revoked, not expired --
-// replaying burns the mint budget and cannot recover. Proactive refresh already
-// covers expiry, which is the case a long apply actually hits. And D4 forbids
-// retrying, for a sharper reason here: replaying a create after a 401 risks a
-// second cluster if the request had in fact been accepted.
-//
-// The token goes only to the endpoint's scheme and host. Go strips a
-// caller-set Authorization header when a redirect crosses hosts, but this one
-// is added per hop, inside the transport, so that rule never applies here. A
-// request anywhere else goes out without it.
+// authTransport adds a bearer only for the configured origin and never retries a 401.
 type authTransport struct {
 	base   http.RoundTripper
 	origin *url.URL
-	cache  *tokenCache
+	token  func(context.Context) (string, error)
 }
 
+// RoundTrip adds the bearer token for the configured origin. The mint request and
+// any request that already carries an Authorization header pass through untouched.
+// A mint failure closes the request body and returns before sending.
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Never overwrite an Authorization header the caller set, and never add
-	// one to the mint itself -- the token endpoint is anonymous, and the
-	// mint runs on its own unauthenticated client anyway.
-	if req.Header.Get("Authorization") != "" || !t.ownsHost(req.URL) {
+	ctx := req.Context()
+	// Preserve caller authorization and leave the mint unauthenticated.
+	operation, _ := OperationIDFromContext(ctx)
+	if operation == mintTokenOperation || req.Header.Get("Authorization") != "" || !t.ownsHost(req.URL) {
 		return t.base.RoundTrip(req)
 	}
 
-	tok, err := t.cache.get(req.Context())
+	tok, err := t.token(ctx)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, err
 	}
 
 	// RoundTrip must not modify its argument.
-	clone := req.Clone(req.Context())
+	clone := req.Clone(ctx)
 	clone.Header.Set("Authorization", "Bearer "+tok)
 	return t.base.RoundTrip(clone)
 }
 
 func (t *authTransport) ownsHost(u *url.URL) bool {
 	return u.Scheme == t.origin.Scheme && strings.EqualFold(u.Host, t.origin.Host)
+}
+
+const getClusterKubeconfigOperation = "getClusterKubeconfig"
+
+// NewCredentialTransport prevents the standard library from replaying a credential download.
+// Custom transports receive a request that closes its connection and must not replay it themselves.
+func NewCredentialTransport(base http.RoundTripper) http.RoundTripper {
+	transport := &credentialTransport{base: base}
+	if pool, ok := base.(*http.Transport); ok {
+		transport.credential = pool.Clone()
+		transport.credential.DisableKeepAlives = true
+		transport.credential.ForceAttemptHTTP2 = false
+		transport.credential.Protocols = new(http.Protocols)
+		transport.credential.Protocols.SetHTTP1(true)
+	}
+	return transport
+}
+
+type credentialTransport struct {
+	base       http.RoundTripper
+	credential *http.Transport
+}
+
+// RoundTrip sends a kubeconfig download over a connection pool that cannot be
+// reused, so the credential is not replayed on a shared connection. Other
+// operations use the base transport.
+func (t *credentialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	operation, _ := OperationIDFromContext(req.Context())
+	if operation != getClusterKubeconfigOperation {
+		return t.base.RoundTrip(req)
+	}
+	if t.credential != nil {
+		return t.credential.RoundTrip(req)
+	}
+	clone := req.Clone(req.Context())
+	clone.Close = true
+	return t.base.RoundTrip(clone)
+}
+
+// CloseIdleConnections closes idle connections in the base pool and, when one
+// exists, in the credential pool.
+func (t *credentialTransport) CloseIdleConnections() {
+	if pool, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		pool.CloseIdleConnections()
+	}
+	if t.credential != nil {
+		t.credential.CloseIdleConnections()
+	}
+}
+
+// redirectTransport refuses redirects before the HTTP client can expose Location or replay a credential body.
+type redirectTransport struct {
+	base       http.RoundTripper
+	credential http.RoundTripper
+}
+
+// RoundTrip records the method that reached the transport and turns a redirect
+// carrying a Location into a refusal error instead of following it, because
+// following would replay the request and its credential.
+func (t *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if tracker, ok := req.Context().Value(requestMethodKey{}).(*requestMethodTracker); ok {
+		tracker.method = req.Method
+	}
+	base := t.base
+	if operation, _ := OperationIDFromContext(req.Context()); operation == getClusterKubeconfigOperation && t.credential != nil {
+		base = t.credential
+	}
+	resp, err := base.RoundTrip(req)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		if location := resp.Header.Get("Location"); location != "" {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, refusedRedirect(req, resp, location)
+		}
+	}
+	return resp, nil
+}
+
+// CloseIdleConnections closes idle connections on the credential transport when
+// one is set, otherwise on the base transport.
+func (t *redirectTransport) CloseIdleConnections() {
+	if t.credential != nil {
+		if pool, ok := t.credential.(interface{ CloseIdleConnections() }); ok {
+			pool.CloseIdleConnections()
+		}
+		return
+	}
+	if pool, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		pool.CloseIdleConnections()
+	}
+}
+
+func refusedRedirect(req *http.Request, resp *http.Response, location string) error {
+	failure := NewAPIError(resp, nil)
+	failure.Operation, _ = OperationIDFromContext(req.Context())
+	failure.Header = failure.Header.Clone()
+	failure.Header.Del("Location")
+	destination := "an invalid destination"
+	if target, err := req.URL.Parse(location); err == nil && target.Host != "" {
+		origin := url.URL{Scheme: target.Scheme, Host: target.Host}
+		destination = fmt.Sprintf("%q", origin.String())
+	}
+	failure.cause = fmt.Errorf("k0rdent: refusing to follow %q from %s %s to %s: "+
+		"a redirect replays the request, credential included. "+
+		"Point the endpoint at the address the API is served on",
+		resp.Status, req.Method, req.URL.EscapedPath(), destination)
+	return failure
+}
+
+func validBearerToken(token string) bool {
+	return token != "" && !strings.ContainsFunc(token, func(r rune) bool { return r <= ' ' || r > '~' })
 }

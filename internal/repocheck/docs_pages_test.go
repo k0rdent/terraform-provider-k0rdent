@@ -137,3 +137,41 @@ func TestTheRepositorysClientIsDocumented(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestSDKReadmeQuickStart(t *testing.T) {
+	t.Parallel()
+	root, err := os.OpenRoot(filepath.Join(repoRoot(t), "internal", "k0rdent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	readme, err := root.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, quickStart, _ := strings.Cut(string(readme), "\n## Quick start\n")
+	quickStart, _, _ = strings.Cut(quickStart, "\n## ")
+	_, link, _ := strings.Cut(quickStart, "[runnable example](")
+	path, _, found := strings.Cut(link, ")")
+	if !found {
+		t.Fatal("the SDK README quick start must link to its runnable example")
+	}
+	source, err := root.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the SDK README's runnable example at %q: %v", path, err)
+	}
+	const declaration = "func Example_quickStart() {"
+	_, body, found := strings.Cut(string(source), "\n"+declaration)
+	if !found {
+		t.Fatalf("%s has no Example_quickStart", path)
+	}
+	body, _, found = strings.Cut(body, "\n}\n")
+	if !found {
+		t.Fatalf("%s has an incomplete Example_quickStart", path)
+	}
+	_, snippet, _ := strings.Cut(quickStart, "\n```go\n")
+	snippet, _, found = strings.Cut(snippet, "\n```")
+	if !found || snippet != declaration+body+"\n}" {
+		t.Fatalf("the SDK README quick-start snippet differs from %s", path)
+	}
+}

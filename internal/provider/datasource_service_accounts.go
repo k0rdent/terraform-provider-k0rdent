@@ -16,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/iam"
 )
 
 var (
@@ -79,7 +80,7 @@ func validateServiceAccountScope(scope, scopeID types.String, diags *diag.Diagno
 	}
 }
 
-func serviceAccountsIn(ctx context.Context, meta *Meta, org string, scope, scopeID types.String, diags *diag.Diagnostics) ([]k0rdent.ServiceAccount, bool) {
+func serviceAccountsIn(ctx context.Context, meta *Meta, org string, scope, scopeID types.String, diags *diag.Diagnostics) ([]iam.ServiceAccount, bool) {
 	scopeName, explicit := known(scope)
 	scopeParent := org
 	if id, given := known(scopeID); explicit && given {
@@ -111,9 +112,9 @@ func serviceAccountsIn(ctx context.Context, meta *Meta, org string, scope, scope
 	if !ok {
 		return nil, false
 	}
-	out = firstOfEach(out, func(sa k0rdent.ServiceAccount) string { return sa.Id })
-	out = slices.DeleteFunc(out, func(sa k0rdent.ServiceAccount) bool { return sa.Id == "" })
-	slices.SortFunc(out, func(a, b k0rdent.ServiceAccount) int { return strings.Compare(a.Id, b.Id) })
+	out = firstOfEach(out, func(sa iam.ServiceAccount) string { return sa.Id })
+	out = slices.DeleteFunc(out, func(sa iam.ServiceAccount) bool { return sa.Id == "" })
+	slices.SortFunc(out, func(a, b iam.ServiceAccount) int { return strings.Compare(a.Id, b.Id) })
 	return out, true
 }
 
@@ -155,7 +156,7 @@ type serviceAccountView struct {
 	SelfLink              types.String `tfsdk:"self_link"`
 }
 
-func serviceAccountViewFrom(ctx context.Context, sa k0rdent.ServiceAccount) (serviceAccountView, diag.Diagnostics) {
+func serviceAccountViewFrom(ctx context.Context, sa iam.ServiceAccount) (serviceAccountView, diag.Diagnostics) {
 	roles, diags := types.SetValueFrom(ctx, types.StringType, rowsOf(sa.Roles))
 	return serviceAccountView{
 		ID:                    types.StringValue(sa.Id),
@@ -257,7 +258,7 @@ func (d *serviceAccountsDataSource) Read(ctx context.Context, req datasource.Rea
 	if !ok {
 		return
 	}
-	accounts = slices.DeleteFunc(accounts, func(sa k0rdent.ServiceAccount) bool {
+	accounts = slices.DeleteFunc(accounts, func(sa iam.ServiceAccount) bool {
 		return !filter.keeps(filterSubject{displayName: &sa.DisplayName, state: stateString(sa.Status)})
 	})
 	views := make([]serviceAccountView, len(accounts))

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -16,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/vpcref"
 )
 
 func regionAttribute() schema.StringAttribute {
@@ -258,19 +258,11 @@ func checkRegionMatchesProject(ctx context.Context, meta *Meta, region, project 
 			"so set `region` to %q here, or in the provider block.", project, home, region, home)))
 }
 
-var vpcRoute = routeOf("getVPC")
-
 func remoteVPCURI(target clusterTarget, remote string) string {
-	if strings.Contains(remote, "/") {
-		return remote
-	}
-	return vpcRoute.path(map[string]string{nameRegion: target.region, nameProject: target.project, "id": remote})
+	return vpcref.ReferenceURI(target.region, target.project, remote)
 }
 
 func remoteVPCTarget(local clusterTarget, remote string) (clusterTarget, string, bool) {
-	p, ok := vpcRoute.params(remoteVPCURI(local, remote))
-	if !ok {
-		return clusterTarget{}, "", false
-	}
-	return clusterTarget{region: p[nameRegion], project: p[nameProject]}, p["id"], true
+	ref, ok := vpcref.ResolveReference(local.region, local.project, remote)
+	return clusterTarget{region: ref.Region, project: ref.Project}, ref.ID, ok
 }

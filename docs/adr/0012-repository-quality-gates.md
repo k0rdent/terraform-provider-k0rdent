@@ -4,11 +4,11 @@ Status: Accepted
 
 ## Context
 
-Documentation examples, schema descriptions, request boundaries, release notes, generated docs, test matrix records and comment volume drift when their rules live only in review.
+Documentation examples, schema descriptions, request boundaries, release notes, generated docs and test matrix records drift when their rules live only in review.
 
 ## Decision
 
-Write the repository and release gates in Go, as tests that parse the provider's registry, its documentation and its workflows. Check examples against schemas, request restrictions against the lint configuration and changelog entries against release changes. Check in the unknown value budget in `ci/unknown-budget.json`, the accepted fake API drift in `ci/fake-drift-accepted.json` and the comment-line ceilings for existing files in `ci/comment-lines.tsv`. Record functions deadcode may find unreachable, with their reasons, in `ci/deadcode-kept.tsv`. The local cognitive complexity check holds the count of functions above 15 in `ci/cognitive-complexity.tsv`.
+Write the repository and release gates in Go, as tests that parse the provider's registry, its documentation and its workflows. Check examples against schemas, request restrictions against the lint configuration and changelog entries against release changes. Check in the unknown value budget in `ci/unknown-budget.json` and accepted fake API drift in `ci/fake-drift-accepted.json`. Record functions deadcode may find unreachable, with their reasons, in `ci/deadcode-kept.tsv`. The local cognitive complexity check holds the count of functions above 15 in `ci/cognitive-complexity.tsv`.
 
 The SonarQube job runs the pinned scanner with the comprehensive Go profile on a fresh private CI service. Store the reviewed findings in `ci/sonar-issues.tsv` so each run has the review decisions. The check matches each finding by rule, file and enclosing function. It fails on an unlisted finding or a row that doesn't match a finding. The scorecard reports complexity and code smell measures for reference. Duplicated lines must stay at or below 0.1% across the Go source the scan covers. See [SonarQube in the testing guide](../../TESTING.md#sonarqube) for how to update the list.
 
@@ -34,15 +34,16 @@ Rules kept only by review convention, and tests that restate the implementation 
 
 ## Consequences
 
-A gate change needs a test that shows the gate fails on what it refuses. A new compatibility rule should gain an executable gate where practical. A ratchet only moves down. `make comment-ratchet` holds the repository-wide comment count and the ratio of comment-only lines to nonblank code lines using the recorded pair in `ci/comment-density.tsv`. The peer measure includes documentation and directives in handwritten non-test Go. It excludes generated files, fixtures, vendor code, and hidden work directories. The baseline stores code lines followed by comment lines so the gate can compare exact ratios. Mixed lines and the contents of raw
-strings count as code. Blank physical lines are excluded.
+A gate change needs a test that shows it fails on what it refuses. Add an executable check for new compatibility rules where practical. The cognitive complexity ratchet in `ci/cognitive-complexity.tsv` only moves down.
 
-The per-file check in the same target holds the ceilings in `ci/comment-lines.tsv`. It exempts declaration docs, package docs, and directives, so files can document new exported names. The check lowers a listed ceiling when the count drops, carries it to a
-renamed path, and drops rows for removed files. It never adds an unlisted
-file. A temporary Git index lets Git detect renames against the merge base
-even before a change is staged. CI requires the updated list. To check a
-different list or reference, use `go run ./internal/tools/commentratchet`
-with `-baseline FILE` or `-base REF`. Its `-write` flag is for establishing a
-first baseline and accepts current counts, including growth.
+`make comment-ratchet` reports provider comment density, provider per-file counts and the SDK non-doc comment count. Exceeding a recorded count or density prints an informational warning. CI shows the results in the step summary. The report leaves the references in `ci/comment-density.tsv` and `ci/comment-lines.tsv` as supplied. Contributors can update those files as needed. Invalid input and parse errors fail the command.
+
+The density report compares comment-only lines and nonblank code lines against the `provider` row in `ci/comment-density.tsv`. It counts documentation and directives in handwritten non-test Go outside `internal/k0rdent`, excluding generated files, fixtures, vendor code, and hidden work directories. Mixed lines and raw-string contents count as code. Blank lines are excluded.
+
+The per-file report compares files listed in `ci/comment-lines.tsv`, including files renamed from a listed path. It excludes `internal/k0rdent`, declaration docs, package docs, and directives. Set `COMMENT_BASE` to compare renames against a different ref. To generate a per-file reference, run `go run ./internal/tools/commentratchet -write`.
+
+The `-sdk-baseline` report compares the SDK non-doc count with the `sdk` row in `ci/comment-density.tsv`. It scans all Go under `internal/k0rdent`, including tests and generated files. It excludes package docs and top-level declaration docs, including grouped type, variable, and constant declarations. Field docs, interface method docs, local declaration docs, inline comments, loose comments, and directives count.
+
+The `-sdk-godoc` check still requires 100% coverage of exported functions, methods, types, variables, and constants in handwritten non-test Go under `internal/k0rdent`. `make nolint-check` still requires a reason for every suppression.
 
 Governed code: [repocheck](../../internal/repocheck/), [testmatrix](../../internal/testmatrix/), [commentratchet](../../internal/tools/commentratchet/), [request_rule_internal_test.go](../../internal/provider/request_rule_internal_test.go) and [examples_internal_test.go](../../internal/provider/examples_internal_test.go).
