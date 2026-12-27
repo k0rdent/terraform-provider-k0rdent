@@ -56,6 +56,12 @@
   },
   {
     "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
+    "field": "response $.nodePools[].labels.workload",
+    "side": "fake",
+    "reason": "Fixture data: gpu-chain v3 has distinct defaults. TestAccCluster_UpgradeKeepsNodePoolLabelsAndTaints verifies a cluster created on v2 retains the original pool metadata after upgrade."
+  },
+  {
+    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
     "field": "response $.nodePools[].displayName",
     "side": "fake",
     "reason": "Fixture data: optional, and the kind type's pool has none. Read at datasource_cluster_type_versions.go:439 through stringOrNull; the real leg of drift-proof.sh read it absent and passed. No named test reads it absent."

@@ -3,8 +3,10 @@ package fake
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,6 +85,44 @@ func TestFakeServesOnlyItsOwnHost(t *testing.T) {
 		if rec := serve(h, mintRequest(host, clientGrant(t, secrets.ClientSecret))); rec.Code != http.StatusForbidden {
 			t.Errorf("Host %q: mint answered %d, want 403", host, rec.Code)
 		}
+	}
+}
+
+func TestTransportUsesURLHostWhenRequestHostIsEmpty(t *testing.T) {
+	transport, err := New(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint, err := url.Parse(transport.Endpoint() + "/v1/regions/global/auth/token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, secret := transport.ServiceAccount()
+	for _, test := range []struct {
+		name string
+		host string
+		want int
+	}{
+		{name: "absent host", want: http.StatusOK},
+		{name: "foreign host", host: "example.invalid", want: http.StatusForbidden},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := &http.Request{
+				Method: http.MethodPost,
+				URL:    endpoint,
+				Host:   test.host,
+				Header: http.Header{"Content-Type": {"application/json"}},
+				Body:   io.NopCloser(strings.NewReader(clientGrant(t, secret))),
+			}
+			resp, err := transport.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != test.want || req.Host != test.host {
+				t.Errorf("RoundTrip returned %d and left Host %q, want %d and %q", resp.StatusCode, req.Host, test.want, test.host)
+			}
+		})
 	}
 }
 

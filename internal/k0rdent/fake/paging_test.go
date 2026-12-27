@@ -114,15 +114,15 @@ func offsetLists(s *state) map[string]struct {
 		"VPCs":            {s.listVPCs, "vpcs", 5, false},
 		"security groups": {s.listSecurityGroups, "securityGroups", 5, true},
 		"address pools":   {s.listAddressPools, "addressPools", len(addressPools), true},
-		"cluster types":   {s.listClusterTypes, "clusterTypes", listedByDefault(), false},
+		"cluster types":   {s.listClusterTypes, "clusterTypes", listedByDefault(s), false},
 	}
 }
 
 // listedByDefault counts the cluster types a list that doesn't ask for the
 // hidden ones answers with.
-func listedByDefault() int {
+func listedByDefault(s *state) int {
 	n := 0
-	for _, ct := range catalog {
+	for _, ct := range s.catalog {
 		if ct.status == "available" {
 			n++
 		}
@@ -240,13 +240,13 @@ func TestTheOffsetListsKeepTheCursorForABareRequest(t *testing.T) {
 // A cluster type with no `available` version is listed only beside
 // `includeDeprecated=true`, and counted only there.
 func TestTheClusterTypeListHidesATypeWithNoAvailableVersion(t *testing.T) {
-	if listedByDefault() == len(catalog) {
+	s := newState()
+	if listedByDefault(s) == len(s.catalog) {
 		t.Fatal("every cluster type in the catalog is available, so nothing is hidden")
 	}
-	s := newState()
 	for query, want := range map[string]int{
-		"offset=0": listedByDefault(), "offset=0&includeDeprecated=false": listedByDefault(),
-		"offset=0&includeDeprecated=true": len(catalog),
+		"offset=0": listedByDefault(s), "offset=0&includeDeprecated=false": listedByDefault(s),
+		"offset=0&includeDeprecated=true": len(s.catalog),
 	} {
 		code, got, body := getOffsetPage(t, s.listClusterTypes, "clusterTypes", query)
 		if code != http.StatusOK || got.rows != want || got.totalCount == nil || *got.totalCount != want {

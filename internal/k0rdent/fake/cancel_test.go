@@ -563,12 +563,18 @@ func checkCancelledClusterSettles(t *testing.T, s *state) {
 
 func checkOperationTimestamps(t *testing.T, before time.Time, op map[string]any) {
 	t.Helper()
-	startedAt, _ := op["startedAt"].(string) //nolint:errcheck // a missing one fails the parse
+	startedAt, ok := op["startedAt"].(string)
+	if !ok {
+		t.Fatalf("startedAt = %v, want a timestamp string", op["startedAt"])
+	}
 	started, err := time.Parse(time.RFC3339Nano, startedAt)
 	if err != nil || started.Before(before) {
 		t.Errorf("startedAt %v (%v) isn't a real start after %s", op["startedAt"], err, before)
 	}
-	completedAt, _ := op["completedAt"].(string) //nolint:errcheck // a missing one fails the parse
+	completedAt, ok := op["completedAt"].(string)
+	if !ok {
+		t.Fatalf("completedAt = %v, want a timestamp string", op["completedAt"])
+	}
 	completed, err := time.Parse(time.RFC3339Nano, completedAt)
 	if err != nil || !completed.After(started) {
 		t.Errorf("completedAt %v (%v) doesn't follow startedAt %s", op["completedAt"], err, started)

@@ -1,6 +1,7 @@
 package fakeserver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,24 +19,46 @@ import (
 	"github.com/hashicorp/go-retryablehttp"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/apiaudit"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
-const pkg = "github.com/k0rdent/terraform-provider-k0rdent/internal/tools/fakeapi"
+const (
+	pkg            = "github.com/k0rdent/terraform-provider-k0rdent/internal/tools/fakeapi"
+	startupTimeout = 60 * time.Second
+	logTailSize    = 4096
+)
+
+type Binary struct{ path string }
 
 // See docs/design/acceptance-api-fixtures.md before changing how the child is launched.
-func Build(dir string, env []string) (string, error) {
+func Build(dir string, env []string) (Binary, error) {
 	bin := filepath.Join(dir, "fakeapi")
-	cmd := exec.Command("go", "build", "-o", bin, pkg)
-	cmd.Env = env
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("building the fake: %w: %s", err, out)
+	args, err := (execpath.GoBuild{Output: bin, Package: pkg}).Args()
+	if err != nil {
+		return Binary{}, fmt.Errorf("building the fake: %w", err)
 	}
-	return bin, nil
+	// #nosec G204 -- GoBuild.Args validates the fake API package and makes the output path absolute. Pin makes the selected Go path absolute and checks it is a regular file.
+	cmd := exec.CommandContext(context.Background(), "go", args...)
+	if pinErr := execpath.Pin(cmd); pinErr != nil {
+		return Binary{}, fmt.Errorf("building the fake: %w", pinErr)
+	}
+	cmd.Env = env
+	if out, buildErr := cmd.CombinedOutput(); buildErr != nil {
+		return Binary{}, fmt.Errorf("building the fake: %w: %s", buildErr, out)
+	}
+	path, err := filepath.Abs(bin)
+	if err != nil {
+		return Binary{}, err
+	}
+	if err := execpath.CheckBuilt(path); err != nil {
+		return Binary{}, err
+	}
+	return Binary{path: path}, nil
 }
 
 type Options struct {
-	Bin              string
+	Bin              Binary
 	SecretsFile      string
 	URLFile          string
 	Log              io.Writer
@@ -48,6 +71,8 @@ type Fake struct {
 	URL     string
 	Secrets map[string]string
 	cmd     *exec.Cmd
+	done    chan struct{}
+	waitErr error
 	stdin   io.WriteCloser // held open while this process lives, for Owned
 }
 
@@ -63,12 +88,20 @@ func (o Options) args() []string {
 }
 
 func Start(o Options) (*Fake, error) {
-	if err := os.Remove(o.SecretsFile); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	return start(o, startupTimeout, probeTCP)
+}
+
+func start(o Options, limit time.Duration, probe func(context.Context, string) bool) (*Fake, error) {
+	if err := execpath.CheckBuilt(o.Bin.path); err != nil {
+		return nil, fmt.Errorf("starting the fake: %w", err)
 	}
-	args := o.args()
-	cmd := exec.Command(o.Bin, args...) //nolint:gosec // the binary Build made
-	cmd.Stderr = o.Log
+	if removeErr := os.Remove(o.SecretsFile); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		return nil, removeErr
+	}
+	// #nosec G204 -- Build returns the fake API Binary and CheckBuilt checks its absolute path and mode. Options.args fixes the loopback address and passes the secrets path as a flag value.
+	cmd := exec.CommandContext(context.Background(), o.Bin.path, o.args()...)
+	tail := o.startupLog(cmd)
+	cmd.WaitDelay = time.Second
 	if o.Detach {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
@@ -78,7 +111,7 @@ func Start(o Options) (*Fake, error) {
 	}
 	defer func() { _ = urls.Close() }()
 	cmd.Stdout = urls
-	fake := &Fake{cmd: cmd}
+	fake := &Fake{cmd: cmd, done: make(chan struct{})}
 	if o.Owned {
 		if fake.stdin, err = cmd.StdinPipe(); err != nil {
 			return nil, err
@@ -87,64 +120,137 @@ func Start(o Options) (*Fake, error) {
 	if err = cmd.Start(); err != nil {
 		return nil, fmt.Errorf("starting the fake: %w", err)
 	}
-	fail := func(err error) (*Fake, error) {
-		if kerr := fake.Kill(); kerr != nil {
-			err = fmt.Errorf("%w, and stopping it failed: %w", err, kerr)
-		}
-		return nil, err
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
-	testwait.Until(ctx, 50*time.Millisecond, func() bool {
+	// Wait once so startup and Kill see the same exit after stderr has drained.
+	go func() {
+		fake.waitErr = cmd.Wait()
+		close(fake.done)
+		cancel()
+	}()
+	return fake.awaitStartup(ctx, o, limit, probe, tail)
+}
+
+func (f *Fake) awaitStartup(ctx context.Context, o Options, limit time.Duration, probe func(context.Context, string) bool, tail func() string) (*Fake, error) {
+	if !testwait.Until(ctx, 50*time.Millisecond, func() bool {
 		raw, readErr := os.ReadFile(o.URLFile)
 		if readErr != nil || !strings.HasSuffix(string(raw), "\n") {
 			return false
 		}
-		fake.URL = strings.TrimSpace(string(raw))
-		return true
-	})
-	if fake.URL == "" {
-		return fail(errors.New("the fake never printed its URL"))
+		f.URL = strings.TrimSpace(string(raw))
+		return f.URL != ""
+	}) {
+		return f.startupFailure(tail, fmt.Errorf("waited %s for the fake to print its URL and it was still running", limit))
 	}
 	secrets, err := ReadSecrets(o.SecretsFile)
 	if err != nil {
-		return fail(err)
+		return f.startupFailure(tail, err)
 	}
-	fake.Secrets = secrets
+	f.Secrets = secrets
 	// See docs/design/acceptance-api-fixtures.md before replacing this probe with an HTTP check.
-	u, err := url.Parse(fake.URL)
+	u, err := url.Parse(f.URL)
 	if err != nil {
-		return fail(fmt.Errorf("the fake printed %q, which is not a URL: %w", fake.URL, err))
+		return f.startupFailure(tail, fmt.Errorf("the fake printed %q, which is not a URL: %w", f.URL, err))
 	}
+	if !probe(ctx, u.Host) {
+		return f.startupFailure(tail, fmt.Errorf("waited %s for the fake to accept a connection on %s and it was still running", limit, u.Host))
+	}
+	return f, nil
+}
+
+func (f *Fake) startupFailure(tail func() string, err error) (*Fake, error) {
+	select {
+	case <-f.done:
+		detail := strings.TrimSpace(tail())
+		if detail != "" {
+			detail = ": " + detail
+		}
+		return nil, fmt.Errorf("the fake exited during startup with %s%s", f.cmd.ProcessState, detail)
+	default:
+	}
+	if kerr := f.Kill(); kerr != nil {
+		err = fmt.Errorf("%w, and stopping it failed: %w", err, kerr)
+	}
+	return nil, err
+}
+
+func probeTCP(ctx context.Context, host string) bool {
 	dialer := net.Dialer{Timeout: time.Second}
-	if testwait.Until(ctx, 50*time.Millisecond, func() bool {
-		conn, err := dialer.DialContext(ctx, "tcp", u.Host)
+	return testwait.Until(ctx, 50*time.Millisecond, func() bool {
+		conn, err := dialer.DialContext(ctx, "tcp", host)
 		if err != nil {
 			return false
 		}
 		_ = conn.Close()
 		return true
-	}) {
-		return fake, nil
-	}
-	return fail(fmt.Errorf("the fake never accepted a connection on %s", u.Host))
+	})
 }
 
 func (f *Fake) Kill() error {
 	if err := f.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return err
 	}
-	_, err := f.cmd.Process.Wait()
-	return err
+	<-f.done
+	var exit *exec.ExitError
+	if errors.As(f.waitErr, &exit) {
+		return nil
+	}
+	return f.waitErr
 }
 
-func (f *Fake) Release() error { return f.cmd.Process.Release() }
+type logTail struct {
+	buf bytes.Buffer
+}
+
+func (l *logTail) Write(p []byte) (int, error) {
+	n := len(p)
+	p = p[max(0, n-logTailSize):]
+	l.buf.Next(max(0, l.buf.Len()+len(p)-logTailSize))
+	_, _ = l.buf.Write(p)
+	return n, nil
+}
+
+func (o Options) startupLog(cmd *exec.Cmd) func() string {
+	// The detached demo keeps writing to its file after the launcher exits.
+	if file, ok := o.Log.(*os.File); ok && o.Detach {
+		cmd.Stderr = file
+		return func() string { return fileTail(file) }
+	}
+	var tail logTail
+	cmd.Stderr = &tail
+	if o.Log != nil {
+		cmd.Stderr = io.MultiWriter(&tail, o.Log)
+	}
+	return tail.buf.String
+}
+
+func fileTail(file *os.File) string {
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	reader, err := os.Open(file.Name())
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = reader.Close() }()
+	var buf [logTailSize]byte
+	n, err := reader.ReadAt(buf[:], max(0, info.Size()-logTailSize))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return ""
+	}
+	return string(buf[:n])
+}
 
 var secretNames = []string{"FAKE_CLIENT_ID", "FAKE_CLIENT_SECRET", "FAKE_OWNER_TOKEN", "FAKE_PROJECT_CLIENT_ID", "FAKE_PROJECT_CLIENT_SECRET"}
 
 func ReadSecrets(path string) (map[string]string, error) {
-	body, err := os.ReadFile(path) //nolint:gosec // a path the caller made
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, fmt.Errorf("opening the fake's secrets directory: %w", err)
+	}
+	defer root.Close()
+	body, err := root.ReadFile(filepath.Base(path))
 	if err != nil {
 		return nil, fmt.Errorf("reading the fake's secrets: %w", err)
 	}

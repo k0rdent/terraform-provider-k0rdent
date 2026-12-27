@@ -34,7 +34,16 @@ func (s *state) upgradeCluster(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if msg := outOfBounds(c.ct, target, c.pools); msg != "" {
+	if msg := c.upgradeSchedulingError(target); msg != "" {
+		metadataError(w, msg)
+		return
+	}
+	if c.replacementIncomplete {
+		apiError(w, http.StatusConflict, "CONFLICT_STATE", "the control-plane replacement is incomplete")
+		return
+	}
+
+	if msg := outOfBounds(c.ct, target, c.pools, c.standalone); msg != "" {
 		apiError(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", msg)
 		return
 	}
@@ -43,6 +52,21 @@ func (s *state) upgradeCluster(w http.ResponseWriter, r *http.Request) {
 	c.beginUpdate("upgrading the cluster", "preparing-version", "applying-config", "rolling-control-plane", "rolling-workers")
 	c.op.done = 1
 	writeJSON(w, http.StatusOK, s.clusterBody(region, c, false))
+}
+
+// upgradeSchedulingError returns a refusal message if a template change would
+// reapply a reserved scheduling key. It returns an empty string otherwise.
+func (c *cluster) upgradeSchedulingError(target fakeVersion) string {
+	if c.version.clusterTemplateName == target.clusterTemplateName &&
+		c.version.clusterTemplateVersion == target.clusterTemplateVersion {
+		return ""
+	}
+	for _, id := range sortedMapKeys(c.poolMetadata) {
+		if key := machineReservedSchedulingKey(c.poolMetadata[id]); key != "" {
+			return fmt.Sprintf("node pool %q keeps key %q reserved on its machines", id, key)
+		}
+	}
+	return ""
 }
 
 func upgradeTarget(w http.ResponseWriter, c *cluster, requested *string) (fakeVersion, bool) {
@@ -102,6 +126,10 @@ func settleUpgrade(c *cluster) {
 		if _, held := c.pools[p.id]; held || !p.at(target.version) {
 			continue
 		}
+		if c.poolMetadata == nil {
+			c.poolMetadata = make(map[string]fakePoolMetadata)
+		}
+		c.poolMetadata[p.id] = poolMetadataAt(p, target)
 		c.pools[p.id] = 0
 		if p.def != nil {
 			c.pools[p.id] = int(*p.def)
@@ -148,7 +176,7 @@ func nextAvailable(ct fakeClusterType, current int32) (fakeVersion, bool) {
 	return fakeVersion{}, false
 }
 
-func outOfBounds(ct fakeClusterType, v fakeVersion, counts map[string]int) string {
+func outOfBounds(ct fakeClusterType, v fakeVersion, counts map[string]int, allowControlPlaneBelowMin bool) string {
 	for _, p := range ct.pools {
 		count, ok := counts[p.id]
 		if !ok {
@@ -160,6 +188,9 @@ func outOfBounds(ct fakeClusterType, v fakeVersion, counts map[string]int) strin
 		}
 		if m, moved := v.poolMax[p.id]; moved {
 			hi = &m
+		}
+		if allowControlPlaneBelowMin && p.role == controlPlane {
+			lo = nil
 		}
 		if (lo != nil && count < int(*lo)) || (hi != nil && count > int(*hi)) {
 			return fmt.Sprintf("clusterType %q version %d: node pool %q count %d is outside [%s, %s]",

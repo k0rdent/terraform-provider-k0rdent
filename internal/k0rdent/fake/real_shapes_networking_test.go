@@ -57,8 +57,8 @@ func TestASubnetAnswersItsIPVersionOnceAllocated(t *testing.T) {
 	for range settleAfter + 2 {
 		_, active = in(t, s.getSubnet, http.MethodGet, "r", "p", path, "")
 	}
-	if active["state"] != "active" || active["ipVersion"] != "ipv4" || active["cidr"] == nil || active["uid"] != created["uid"] {
-		t.Errorf("active: %v, want ipv4 beside the CIDR and the create's uid", active)
+	if active["state"] != "active" || active["ipVersion"] != "IPV4" || active["cidr"] == nil || active["uid"] != created["uid"] {
+		t.Errorf("active: %v, want IPV4 beside the CIDR and the create's uid", active)
 	}
 }
 

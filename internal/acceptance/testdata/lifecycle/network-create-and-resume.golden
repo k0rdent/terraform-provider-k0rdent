@@ -32,7 +32,7 @@ state:
     nvlink = null
     project = "demo"
     region = "us-texas-1"
-    self_link = "/v1/networking/networks/lc-network-create-and-resume-fresh"
+    self_link = "/v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume-fresh"
     state = "active"
     tags.team = "ml"
     tags_all.team = "ml"
@@ -214,7 +214,7 @@ state:
     nvlink = null
     project = "demo"
     region = "us-texas-1"
-    self_link = "/v1/networking/networks/lc-network-create-and-resume"
+    self_link = "/v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume"
     state = "creating"
     tags.team = "ml"
     tags_all.team = "ml"
@@ -255,7 +255,7 @@ state:
     nvlink = null
     project = "demo"
     region = "us-texas-1"
-    self_link = "/v1/networking/networks/lc-network-create-and-resume"
+    self_link = "/v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume"
     state = "creating"
     tags.team = "ml"
     tags_all.team = "ml"
@@ -292,7 +292,7 @@ state:
     nvlink = null
     project = "demo"
     region = "us-texas-1"
-    self_link = "/v1/networking/networks/lc-network-create-and-resume"
+    self_link = "/v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume"
     state = "active"
     tags.team = "ml"
     tags_all.team = "ml"
@@ -330,7 +330,7 @@ state:
     nvlink = null
     project = "demo"
     region = "us-texas-1"
-    self_link = "/v1/networking/networks/lc-network-create-and-resume"
+    self_link = "/v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume"
     state = "active"
     tags.team = "ml"
     tags_all.team = "ml"

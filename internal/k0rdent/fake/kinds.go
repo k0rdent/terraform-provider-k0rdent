@@ -29,7 +29,8 @@ var (
 		rows:    func(o *objects) table[*cluster] { return o.clusters },
 		advance: (*objects).advance,
 		gone: func(o *objects, c *cluster) {
-			o.dropOwner("cluster", c.id)
+			o.dropOwner("cluster", c.id, c.uid)
+			o.release(c.instances(o))
 		},
 		duplicate: alreadyExists("cluster", ""),
 	}
@@ -44,12 +45,14 @@ var (
 		rows:          func(o *objects) table[*instanceGroup] { return o.groups },
 		advance:       advanceGroup,
 		gone: func(o *objects, g *instanceGroup) {
-			o.dropOwner("instance_group", g.id)
-			o.release(g)
+			o.dropOwner("instance_group", g.id, g.uid)
+			o.release(o.instancesOf(g))
 		},
 		duplicate: alreadyExists("instance group", ""),
 	}
+)
 
+var (
 	networkKind = &kind[*fakeNetwork]{
 		name:               "network",
 		idPrefix:           "network",
@@ -444,12 +447,12 @@ func (p *fakeProject) life() (*string, *int, *string) {
 	return &p.status, &p.readsSinceDelete, nil
 }
 
-func serveObject[T row](s *state, w http.ResponseWriter, r *http.Request, k *kind[T], render func(*objects, T) map[string]any) {
+func serveObject[T row, Body any](s *state, w http.ResponseWriter, r *http.Request, k *kind[T], render func(*objects, T) Body) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o := s.in(r)
 	if item, ok := k.read(w, r, o); ok {
-		writeJSON(w, http.StatusOK, render(o, item))
+		writeBody(w, http.StatusOK, render(o, item))
 	}
 }
 
@@ -468,8 +471,4 @@ func serveObjects[T row](s *state, w http.ResponseWriter, r *http.Request, k *ki
 		}
 	}
 	page.serve(w, r, body)
-}
-
-func scopeIndependentJSON[T row](render func(T) map[string]any) func(*objects, T) map[string]any {
-	return func(_ *objects, item T) map[string]any { return render(item) }
 }

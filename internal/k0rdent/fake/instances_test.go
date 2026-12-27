@@ -653,8 +653,22 @@ func TestInstancesPageByOffset(t *testing.T) {
 			*out.Offset != offset || *out.Limit != 3 || out.Next != "" {
 			t.Fatalf("offset %d: %d %+v, want a page at %d of limit 3, totalCount 4 and no token", offset, code, out, offset)
 		}
+		wantLength := 3
+		if offset == 3 {
+			wantLength = 1
+		}
+		if len(out.Instances) != wantLength {
+			t.Errorf("offset %d page length=%d, want %d", offset, len(out.Instances), wantLength)
+		}
+		page := map[string]bool{}
 		for _, in := range out.Instances {
-			seen[in.ID] = true
+			if page[in.ID] {
+				t.Errorf("instance %s occurs twice on offset page %d", in.ID, offset)
+			}
+			if seen[in.ID] {
+				t.Errorf("instance %s occurs on both pages", in.ID)
+			}
+			page[in.ID], seen[in.ID] = true, true
 		}
 	}
 	if len(seen) != 4 {
@@ -790,6 +804,47 @@ func TestAGroupPoolIsNeverShrunkOrResizedInPlace(t *testing.T) {
 			}
 			if workers == nil || workers["desiredCount"] != float64(2) || workers["readyCount"] != float64(2) {
 				t.Errorf("after the refused scale: pool %v, want workers desiredCount=2 and readyCount=2", workers)
+			}
+		})
+	}
+}
+
+func TestClusterInstancesAfterIDReuse(t *testing.T) {
+	s := newState()
+	o := s.in(httptest.NewRequest(http.MethodGet, "/", nil))
+	groupHolding(s, "training", map[string]int32{"workers": 1})
+	create := func() *cluster {
+		c := &cluster{id: "training", uid: o.newUID("cluster", "training"), state: "active", pools: map[string]int{"workers": 2, "system": 1}}
+		clusterKind.put(o, "", c.id, c)
+		return c
+	}
+	old := create()
+	clusterKind.drop(o, at{id: old.id}, old)
+	current := create()
+	for _, tc := range []struct {
+		name, query string
+		owner       *cluster
+		count       int
+	}{
+		{"old live", "clusterUuid=" + old.uid, old, 0},
+		{"old deleted", "clusterUuid=" + old.uid + "&inStates=deleted", old, 2},
+		{"replacement", "clusterUuid=" + current.uid + "&showDeleted=true", current, 2},
+		{"different owners", "clusterUuid=" + current.uid + "&instanceGroupId=training", current, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			s.listInstances(rec, httptest.NewRequest(http.MethodGet, "/?limit=10&nodePool=workers&"+tc.query, nil))
+			var page struct {
+				Instances []struct{ ClusterID, ClusterUUID, NodePool, NodePoolUUID, InstanceGroupID string }
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || rec.Code != http.StatusOK || len(page.Instances) != tc.count {
+				t.Fatalf("expected %d hosts, got %d %s, %v", tc.count, rec.Code, rec.Body, err)
+			}
+			for _, row := range page.Instances {
+				wantPool := uidFor(o.scope, "cluster-node-pool", tc.owner.uid+"/workers")
+				if row.ClusterID != "training" || row.ClusterUUID != tc.owner.uid || row.InstanceGroupID != "" || row.NodePool != "workers" || row.NodePoolUUID != wantPool {
+					t.Errorf("wrong owner or pool: %+v", row)
+				}
 			}
 		})
 	}

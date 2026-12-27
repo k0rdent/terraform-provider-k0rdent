@@ -17,50 +17,83 @@ import (
 )
 
 type fakeInstance struct {
+	reservation   string
 	id, uid       string
-	group         *instanceGroup
+	owner         instanceOwner
 	pool          string
 	poolUID       string
-	member        int // 1-based, across the group's pools in name order
+	member        int // 1-based, across the owner's pools in name order
+	slot          int // allocation order within the pool
 	mac, guid     string
 	ethernet, ibA string
-	deleted       bool // the record of an instance whose group was deleted
+	deleted       bool // the record of an instance whose owner was deleted
 	degraded      bool
 	powerError    string
 }
 
-func (o *objects) instancesOf(g *instanceGroup) []fakeInstance {
-	pools := make([]string, 0, len(g.held))
-	for p := range g.held {
-		pools = append(pools, p)
-	}
-	sort.Strings(pools)
+type instanceOwner struct {
+	id, uid     string
+	cluster     bool
+	displayName *string
+	kept        string
+	poolSlots   map[string]poolAllocation
+}
 
-	octet := len(g.id)%200 + 10
+func (c *cluster) instanceOwner() instanceOwner {
+	return instanceOwner{id: c.id, uid: c.uid, cluster: true, displayName: c.displayName, poolSlots: c.poolSlots}
+}
+
+func (g *instanceGroup) instanceOwner() instanceOwner {
+	return instanceOwner{id: g.id, uid: g.uid, displayName: g.displayName, kept: g.kept}
+}
+
+func (owner instanceOwner) slug() string {
+	if owner.cluster {
+		return "cluster-" + owner.id
+	}
+	return owner.id
+}
+
+func (owner instanceOwner) poolUID(where scope, pool string) string {
+	kind := "instance-group-node-pool"
+	if owner.cluster {
+		kind = "cluster-node-pool"
+	}
+	return uidFor(where, kind, owner.uid+"/"+pool)
+}
+
+func (o *objects) instancesOf(g *instanceGroup) []fakeInstance {
+	return instancesFor(o, g.instanceOwner(), g.held)
+}
+
+func instancesFor[N int | int32](o *objects, owner instanceOwner, pools map[string]N) []fakeInstance {
+	octet := len(owner.id)%200 + 10
 	var out []fakeInstance
 	member := 0
-	for _, pool := range pools {
-		poolUID := g.poolUID(o.scope, pool)
-		for i := range int(g.held[pool]) {
+	for _, pool := range sortedMapKeys(pools) {
+		poolUID := owner.poolUID(o.scope, pool)
+		for i := range int(pools[pool]) {
 			member++
-			uid := uidFor(o.scope, "instance", fmt.Sprintf("%s/%s/%d", g.uid, pool, i))
-			hostUID := uidFor(o.scope, "instance", fmt.Sprintf("%s/%s/%d", g.id, pool, i))
+			slot := poolSlot(owner.poolSlots[pool], i)
+			uid := uidFor(o.scope, "instance", fmt.Sprintf("%s/%s/%d", owner.uid, pool, slot))
+			hostUID := uidFor(o.scope, "instance", fmt.Sprintf("%s/%s/%d", owner.slug(), pool, slot))
 			tail := hostUID[len(hostUID)-12:]
 			out = append(out, fakeInstance{
 				id:       "inst-" + strings.ReplaceAll(uid, "-", ""),
 				uid:      uid,
-				group:    g,
+				owner:    owner,
 				pool:     pool,
 				poolUID:  poolUID,
 				member:   member,
+				slot:     slot,
 				mac:      "02:" + tail[2:4] + ":" + tail[4:6] + ":" + tail[6:8] + ":" + tail[8:10] + ":" + tail[10:12],
 				guid:     "0x0002c903" + tail[4:12],
 				ethernet: fmt.Sprintf("10.80.%d.%d", octet, member),
 				ibA:      fmt.Sprintf("10.81.%d.%d", octet, member),
-				degraded: pool == g.kept,
+				degraded: pool == owner.kept,
 			})
 			last := &out[len(out)-1]
-			if _, sent := o.power[last.id]; sent && g.displayName != nil && strings.Contains(*g.displayName, powerFails) {
+			if _, sent := o.power[last.id]; sent && owner.displayName != nil && strings.Contains(*owner.displayName, powerFails) {
 				last.powerError = powerFailure
 			}
 		}
@@ -68,8 +101,20 @@ func (o *objects) instancesOf(g *instanceGroup) []fakeInstance {
 	return out
 }
 
-func (o *objects) release(g *instanceGroup) {
-	for _, in := range o.instancesOf(g) {
+type poolAllocation struct {
+	survivors []int
+	next      int // first slot that has never been allocated
+}
+
+func poolSlot(allocation poolAllocation, index int) int {
+	if index < len(allocation.survivors) {
+		return allocation.survivors[index]
+	}
+	return allocation.next + index - len(allocation.survivors)
+}
+
+func (o *objects) release(instances []fakeInstance) {
+	for _, in := range instances {
 		delete(o.power, in.id)
 		in.powerError = ""
 		in.deleted, in.degraded = true, false
@@ -81,6 +126,9 @@ func (o *objects) allInstances(deleted ...bool) []fakeInstance {
 	var out []fakeInstance
 	for _, g := range instanceGroupKind.under(o, "") {
 		out = append(out, o.instancesOf(g)...)
+	}
+	for _, c := range clusterKind.under(o, "") {
+		out = append(out, c.instances(o)...)
 	}
 	if len(deleted) > 0 && deleted[0] {
 		out = append(out, o.released...)
@@ -104,23 +152,29 @@ func (in fakeInstance) state() string {
 }
 
 func (in fakeInstance) serverSlug() string {
-	return fmt.Sprintf("srv-%s-%s-%d", in.group.id, in.pool, in.member)
+	return fmt.Sprintf("srv-%s-%s-%d", in.owner.slug(), in.pool, in.member)
 }
 
 func (in fakeInstance) body(region, project string) map[string]any {
 	slug := in.serverSlug()
 	out := map[string]any{
-		"id":                in.id,
-		"uid":               in.uid,
-		"instanceGroupId":   in.group.id,
-		"instanceGroupUuid": in.group.uid,
-		"nodePool":          in.pool,
-		"nodePoolUuid":      in.poolUID,
-		"serverSlug":        slug,
-		"state":             in.state(),
-		"createdAt":         fixedTime,
-		"selfLink":          projectPath(region, project) + "/compute/instances/" + in.id,
-		"inventory":         map[string]any{},
+		"id":           in.id,
+		"uid":          in.uid,
+		"nodePool":     in.pool,
+		"nodePoolUuid": in.poolUID,
+		"serverSlug":   slug,
+		"state":        in.state(),
+		"createdAt":    fixedTime,
+		"selfLink":     projectPath(region, project) + "/compute/instances/" + in.id,
+		"inventory":    map[string]any{},
+	}
+	if in.reservation != "" {
+		out["reservationUuid"] = in.reservation
+	}
+	if in.owner.cluster {
+		out["clusterId"], out["clusterUuid"] = in.owner.id, in.owner.uid
+	} else {
+		out["instanceGroupId"], out["instanceGroupUuid"] = in.owner.id, in.owner.uid
 	}
 	if in.deleted {
 		out["deletedAt"] = fixedTime
@@ -158,16 +212,13 @@ func (s *state) listInstances(w http.ResponseWriter, r *http.Request) {
 		invalidInstanceQuery(w, problem)
 		return
 	}
-	if q.Get("clusterId") != "" || q.Has("clusterUuid") || q.Has("reservationUuid") {
-		instanceList.serve(w, r, nil)
-		return
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o := s.in(r)
 
 	filter := instanceListFilter{
+		reservation: strings.ToLower(q.Get("reservationUuid")),
+		cluster:     q.Get("clusterId"), clusterUID: strings.ToLower(q.Get("clusterUuid")),
 		group: q.Get("instanceGroupId"), groupUID: strings.ToLower(q.Get("instanceGroupUuid")),
 		pool: q.Get("nodePool"), poolUID: strings.ToLower(q.Get("nodePoolUuid")),
 		states: q["inStates"], ids: q["instanceId"], serverSlugs: q["serverSlug"],
@@ -182,16 +233,24 @@ func (s *state) listInstances(w http.ResponseWriter, r *http.Request) {
 }
 
 type instanceListFilter struct {
+	reservation                    string
 	group, groupUID, pool, poolUID string
+	cluster, clusterUID            string
 	states, ids, serverSlugs       []string
 }
 
 func (f instanceListFilter) matches(in fakeInstance) bool {
-	return (f.group == "" || in.group.id == f.group) &&
-		(f.groupUID == "" || in.group.uid == f.groupUID) &&
+	return (f.reservation == "" || f.reservation == in.reservation) && f.matchesOwner(in.owner) &&
 		(f.pool == "" || in.pool == f.pool) && (f.poolUID == "" || in.poolUID == f.poolUID) &&
 		matchesInstanceValue(f.states, in.state()) && matchesInstanceValue(f.ids, in.id) &&
 		(len(f.serverSlugs) == 0 || slices.Contains(f.serverSlugs, in.serverSlug()))
+}
+
+func (f instanceListFilter) matchesOwner(owner instanceOwner) bool {
+	if owner.cluster {
+		return f.group == "" && f.groupUID == "" && (f.cluster == "" || f.cluster == owner.id) && (f.clusterUID == "" || f.clusterUID == owner.uid)
+	}
+	return f.cluster == "" && f.clusterUID == "" && (f.group == "" || f.group == owner.id) && (f.groupUID == "" || f.groupUID == owner.uid)
 }
 
 func matchesInstanceValue(values []string, value string) bool {
@@ -249,18 +308,25 @@ func (s *state) getInstance(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, in := range s.in(r).allInstances(true) {
-		if in.id != id {
-			continue
-		}
-		if in.deleted && !showDeleted {
-			instanceGone(w, id)
-			return
-		}
-		writeJSON(w, http.StatusOK, in.body(region, project))
+	in, ok := s.in(r).findInstance(w, id)
+	if !ok {
 		return
 	}
+	if in.deleted && !showDeleted {
+		instanceGone(w, id)
+		return
+	}
+	writeJSON(w, http.StatusOK, in.body(region, project))
+}
+
+func (o *objects) findInstance(w http.ResponseWriter, id string) (fakeInstance, bool) {
+	for _, in := range o.allInstances(true) {
+		if in.id == id {
+			return in, true
+		}
+	}
 	apiError(w, http.StatusNotFound, "NOT_FOUND", "not found: instance \""+id+"\"")
+	return fakeInstance{}, false
 }
 
 func instanceGone(w http.ResponseWriter, id string) {
@@ -312,22 +378,15 @@ func (s *state) executeInstancePowerAction(w http.ResponseWriter, r *http.Reques
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o := s.in(r)
-	var found *fakeInstance
-	for _, in := range o.allInstances(true) {
-		if in.id == id {
-			found = &in
-			break
-		}
-	}
-	if found == nil {
-		apiError(w, http.StatusNotFound, "NOT_FOUND", "not found: instance \""+id+"\"")
+	found, ok := o.findInstance(w, id)
+	if !ok {
 		return
 	}
 	if found.deleted {
 		instanceGone(w, id)
 		return
 	}
-	if found.group.displayName != nil && strings.Contains(*found.group.displayName, powerUnsupported) {
+	if found.owner.displayName != nil && strings.Contains(*found.owner.displayName, powerUnsupported) {
 		errorEnvelope(w, http.StatusConflict, "", "this instance's server has no power control",
 			[]any{map[string]any{"reason": "POWER_ACTION_UNSUPPORTED"}})
 		return

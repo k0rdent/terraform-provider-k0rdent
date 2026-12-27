@@ -1,6 +1,8 @@
 package fake
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"net/http"
 	"regexp"
 	"slices"
@@ -177,8 +179,12 @@ func (p *fakeProject) updated() time.Time {
 	return p.updatedAt
 }
 
-func generatedProjectID() string {
-	return "proj-" + randomHexString(4)
+func generatedProjectID() (string, error) {
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "proj-" + hex.EncodeToString(b), nil
 }
 
 // The caller holds s.mu.
@@ -224,7 +230,11 @@ func (s *state) createProjectInOrg(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusNotFound, "NOT_FOUND", "not found: organization \""+org+"\"")
 		return
 	}
-	id := generatedProjectID()
+	id, err := generatedProjectID()
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, "INTERNAL", "could not generate a project id: "+err.Error())
+		return
+	}
 	if body.ID != nil && *body.ID != "" {
 		id = *body.ID
 		if !projectIDPattern.MatchString(id) || len(id) > 63 {
@@ -300,6 +310,7 @@ func (s *state) updateProjectInOrg(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *state) deleteProjectInOrg(w http.ResponseWriter, r *http.Request) {
+	const projectConflictPrefix = "conflict: project \""
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -309,19 +320,30 @@ func (s *state) deleteProjectInOrg(w http.ResponseWriter, r *http.Request) {
 	}
 	p.readsSinceDelete = 0
 	if p.status == "deleting" {
-		recordedConflict(w, "conflict: project \""+p.id+"\" is already being deleted", "")
+		recordedConflict(w, projectConflictPrefix+p.id+"\" is already being deleted", "")
 		return
 	}
-	// Only clusters hold a delete up. The contract keeps other children addressable.
-	held := 0
+	if p.displayName == "fake-file-store-count-unavailable" {
+		apiError(w, http.StatusServiceUnavailable, "UNAVAILABLE",
+			"cannot confirm project \""+p.id+"\" holds no file stores")
+		return
+	}
+	// The project retains registered file stores until their teardown completes.
+	held, stores := 0, 0
 	for sc, o := range s.scopes {
 		if sc.project != p.id {
 			continue
 		}
-		held += len(clusterKind.under(o, ""))
+		held += len(o.clusters)
+		stores += len(o.fileStores) + o.unconfirmedFileStores()
+	}
+	if stores > 0 {
+		apiError(w, http.StatusConflict, "CONFLICT", projectConflictPrefix+p.id+"\" still has "+
+			strconv.Itoa(stores)+" file store(s); delete them before deleting the project")
+		return
 	}
 	if held > 0 {
-		apiError(w, http.StatusConflict, "CONFLICT", "conflict: project \""+p.id+"\" still has "+
+		apiError(w, http.StatusConflict, "CONFLICT", projectConflictPrefix+p.id+"\" still has "+
 			strconv.Itoa(held)+" cluster(s); delete them before deleting the project")
 		return
 	}

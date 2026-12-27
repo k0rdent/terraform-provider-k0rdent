@@ -1,10 +1,16 @@
 package fake
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 // What the platform releases as it moves a resource to `deleting`: an
@@ -26,6 +32,45 @@ func activeGroup(t *testing.T, s *state, displayName string) {
 		}
 	}
 	t.Fatal("the group never settled")
+}
+
+func TestNoVPCGroupDeletePreservesClusterVPC(t *testing.T) {
+	s := newState()
+	clusterNamed(t, s, "mine")
+	o := s.scopes[scope{"r", "p"}]
+	o.groups[at{id: "mine"}] = &instanceGroup{id: "mine", uid: uidFor(o.scope, "instance_group", "mine"), state: "active",
+		pools: map[string]int32{"workers": 1}, held: map[string]int32{"workers": 1}}
+	vpc := o.vpcs[at{id: "vpc-mine"}]
+	if vpc == nil || vpc.ownerKind != "cluster" {
+		t.Fatalf("cluster VPC = %v, want a cluster-owned VPC", vpc)
+	}
+	originalUID, defaultGroup := vpc.uid, vpc.defaultGroup
+	if _, ok := o.networks[at{id: "vpc-mine-net"}]; !ok {
+		t.Fatal("the cluster VPC has no network, so this test cannot prove it survives")
+	}
+
+	if code, out := in(t, s.deleteInstanceGroup, http.MethodDelete, "r", "p", map[string]string{"id": "mine"}, ""); code != http.StatusNoContent {
+		t.Fatalf("delete group: %d %v", code, out)
+	}
+	deleted := false
+	for range 10 {
+		if code, _ := in(t, s.getInstanceGroup, http.MethodGet, "r", "p", map[string]string{"id": "mine"}, ""); code == http.StatusNotFound {
+			deleted = true
+			break
+		}
+	}
+	if !deleted {
+		t.Fatal("the no-VPC group did not finish deleting")
+	}
+	if got := o.vpcs[at{id: "vpc-mine"}]; got == nil || got.uid != originalUID {
+		t.Errorf("cluster VPC after group deletion = %v, want original UID %s", got, originalUID)
+	}
+	if _, ok := o.networks[at{id: "vpc-mine-net"}]; !ok {
+		t.Error("deleting the no-VPC group removed the cluster VPC's network")
+	}
+	if _, ok := o.groupsSec[at{id: defaultGroup}]; !ok {
+		t.Errorf("deleting the no-VPC group removed the cluster VPC's default group %s", defaultGroup)
+	}
 }
 
 func TestADeletingGroupReadsItsSSHAccessBlank(t *testing.T) {
@@ -272,4 +317,88 @@ func TestASubnetMarkedToCreateSlowlyRefusesADeleteUntilItSettles(t *testing.T) {
 	if code, out := in(t, s.deleteSubnet, http.MethodDelete, "r", "p", withID(path, "s"), ""); code != http.StatusNoContent {
 		t.Errorf("a delete once active answered %d %v, want 204", code, out)
 	}
+}
+
+const fakeProcessMode = "FAKEAPI_TEST_PROCESS_MODE"
+
+func TestFakeProcess(_ *testing.T) {
+	switch os.Getenv(fakeProcessMode) {
+	case "stdin":
+		os.Args = []string{"fakeapi", "-exit-with-stdin", "-secrets-file", os.Getenv("FAKEAPI_TEST_SECRETS")}
+	case "help":
+		os.Args = []string{"fakeapi", "-h"}
+	default:
+		return
+	}
+	RunCommand()
+}
+
+func TestStdinClosureDoesNotClaimParentDeath(t *testing.T) {
+	out := runFakeProcess(t, "stdin")
+	if !strings.Contains(out, "fakeapi: stdin closed") {
+		t.Errorf("log = %q, want the observed stdin closure", out)
+	}
+	if strings.Contains(out, "process that started this one is gone") {
+		t.Errorf("log claimed the still-running test process was gone: %q", out)
+	}
+}
+
+func TestReviewStdinReadError(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	out := runFakeProcessWithInput(t, "stdin", dir)
+	reportedReadError := strings.Contains(out, "fakeapi: reading stdin:")
+	reportedClosure := strings.Contains(out, "fakeapi: stdin closed")
+	if !reportedReadError || reportedClosure {
+		t.Errorf("reported read error=%v, reported closure=%v; want only the read error: %s", reportedReadError, reportedClosure, out)
+	}
+}
+
+func TestExitWithStdinHelpDescribesLauncherConvention(t *testing.T) {
+	out := runFakeProcess(t, "help")
+	if !strings.Contains(out, "launcher pipe convention") {
+		t.Errorf("help = %q, want the launcher pipe convention", out)
+	}
+	if strings.Contains(out, "which it does when the process that started this one ends") {
+		t.Errorf("help claims stdin EOF proves parent death: %q", out)
+	}
+}
+
+func runFakeProcess(t *testing.T, mode string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestFakeProcess$")
+	cmd.Env = append(os.Environ(), fakeProcessMode+"="+mode, "FAKEAPI_TEST_SECRETS="+t.TempDir()+"/secrets.txt")
+	cmd.Stdin = strings.NewReader("")
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("helper in %s mode: %v\n%s", mode, err, &out)
+	}
+	return out.String()
+}
+
+func runFakeProcessWithInput(t *testing.T, mode string, stdin io.Reader) string {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(executable, "-test.run=^TestFakeProcess$")
+	cmd.Env = append(os.Environ(), fakeProcessMode+"="+mode, "FAKEAPI_TEST_SECRETS="+t.TempDir()+"/secrets.txt")
+	cmd.Stdin = stdin
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("helper with directory stdin: %v\n%s", err, &out)
+	}
+	return out.String()
 }

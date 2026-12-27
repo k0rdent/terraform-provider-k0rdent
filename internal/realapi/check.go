@@ -524,7 +524,7 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	common := map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", "TF_VAR_ssh_public_key": strings.TrimSpace(string(pub))}
 
 	o.step("Fake drift: the lifecycle against the fake")
-	fake, err := start(ctx, t.fake, filepath.Join(work, "fake.log"), "-kind-storage-exports", "-secrets-file", filepath.Join(work, "fake-secrets.env"))
+	fake, err := start(ctx, t.fake, filepath.Join(work, "fake.log"), "-kind-storage-exports", "-kind-catalog", "-secrets-file", filepath.Join(work, "fake-secrets.env"))
 	if err != nil {
 		return err
 	}

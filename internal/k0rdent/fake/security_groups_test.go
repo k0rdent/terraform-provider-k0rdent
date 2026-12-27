@@ -170,3 +170,62 @@ func TestVPCNamesAvoidCollisions(t *testing.T) {
 		}
 	})
 }
+
+func TestEffectiveGroupsChecksOwnerKind(t *testing.T) {
+	s := newState()
+	clusterNamed(t, s, "mine")
+	req := httptest.NewRequest(http.MethodGet, "/?objectKind=instance_group&objectId=mine", nil)
+	req.SetPathValue("region", "r")
+	req.SetPathValue("project", "p")
+	rec := httptest.NewRecorder()
+	s.listSecurityGroupsEffective(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("instance_group mine with only a cluster named mine answered %d, want 404: %s", rec.Code, rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), "vpc-mine") {
+		t.Errorf("the wrong owner kind returned the cluster's VPC: %s", rec.Body)
+	}
+}
+
+func TestReviewClusterDeletePreservesGroupVPC(t *testing.T) {
+	s := newState()
+	clusterNamed(t, s, "mine")
+	o := s.scopes[scope{"r", "p"}]
+	group := &instanceGroup{id: "mine", uid: uidFor(o.scope, "instance_group", "mine"), state: "active"}
+	o.groups[at{id: "mine"}] = group
+	o.vpcForOwner("instance_group", group.id, group.uid)
+
+	clusterKind.gone(o, o.clusters[at{id: "mine"}])
+	survived := false
+	for _, vpc := range o.vpcs {
+		if vpc.ownerKind == "instance_group" && vpc.ownerUID == group.uid {
+			survived = true
+		}
+	}
+	if !survived {
+		t.Error("group VPC survived cluster teardown=false")
+	}
+}
+
+func TestReviewEffectiveGroupsObjectUID(t *testing.T) {
+	s := newState()
+	clusterNamed(t, s, "mine")
+	o := s.scopes[scope{"r", "p"}]
+	cluster := o.clusters[at{id: "mine"}]
+	req := httptest.NewRequest(http.MethodGet, "/?objectKind=cluster&objectId=mine", nil)
+	req.SetPathValue("region", "r")
+	req.SetPathValue("project", "p")
+	rec := httptest.NewRecorder()
+	s.listSecurityGroupsEffective(rec, req)
+	var out struct {
+		Object struct {
+			UID string `json:"uid"`
+		} `json:"object"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Object.UID != cluster.uid {
+		t.Errorf("object UID = %q, want resolved cluster UID %q", out.Object.UID, cluster.uid)
+	}
+}

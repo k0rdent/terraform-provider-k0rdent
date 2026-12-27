@@ -71,6 +71,23 @@ func upgrade(t *testing.T, s *state, version string) (int, map[string]any) {
 	return call(t, s.upgradeCluster, http.MethodPost, "c", body)
 }
 
+func TestUpgradeIgnoresTheRefusedScaleMarker(t *testing.T) {
+	s := newState()
+	body := `{"id":"c","clusterType":"` + inferenceRef + `/versions/` + inferenceV2 +
+		`","displayName":"` + scaleRefusedUnchanged + `"}`
+	if code, out := call(t, s.createCluster, http.MethodPost, "", body); code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	settleNow(t, s)
+	if code, out := upgrade(t, s, inferenceV4); code != http.StatusOK {
+		t.Fatalf("upgrade: %d %v", code, out)
+	}
+	got := settleNow(t, s)
+	if got["state"] != "active" || got["clusterType"] != inferenceRef+"/versions/"+inferenceV4 || got["stateReason"] != nil {
+		t.Errorf("the upgrade did not settle at the new version without a refusal: %v", got)
+	}
+}
+
 func TestUpgradeStepsToTheNextAvailableVersionSkippingADraft(t *testing.T) {
 	s := newState()
 	createAt(t, s, inferenceV2, 2)

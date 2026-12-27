@@ -17,7 +17,7 @@ func TestClusterTypeReadReportsTheVersionACreateBinds(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("getClusterType: %d %v", code, head)
 	}
-	resolved, _, _, ok := resolveClusterTypeRef("r", clusterTypePath("r", "gpu-training"))
+	resolved, _, _, ok := s.resolveClusterTypeRef("r", clusterTypePath("r", "gpu-training"))
 	if !ok {
 		t.Fatal("the head reference didn't resolve")
 	}
@@ -96,7 +96,8 @@ func TestClusterTypeReadOfATypeWithNoAvailableVersion(t *testing.T) {
 // fields, and the read derives them from the history. They have to agree, or
 // the two data sources would disagree about the same type.
 func TestClusterTypeListAndReadReportTheSameVersion(t *testing.T) {
-	for _, ct := range catalog {
+	s := newState()
+	for _, ct := range s.catalog {
 		v, ok := reportedVersion(ct, true)
 		if !ok {
 			t.Errorf("%s: the read reports no version", ct.id)
@@ -111,11 +112,12 @@ func TestClusterTypeListAndReadReportTheSameVersion(t *testing.T) {
 // A ClusterType with no `available` version has nothing for a create to bind,
 // in either form.
 func TestATypeWithNoAvailableVersionBindsNothing(t *testing.T) {
+	s := newState()
 	for _, ref := range []string{
 		clusterTypePath("r", "gpu-preview"),
 		clusterTypePath("r", "gpu-preview") + "/versions/ffffffff-0000-4000-8000-000000000001",
 	} {
-		if resolved, _, _, ok := resolveClusterTypeRef("r", ref); ok {
+		if resolved, _, _, ok := s.resolveClusterTypeRef("r", ref); ok {
 			t.Errorf("%s bound %s", ref, resolved)
 		}
 	}
