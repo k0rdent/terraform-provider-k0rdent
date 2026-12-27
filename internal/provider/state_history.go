@@ -175,14 +175,14 @@ var stateHistories = map[string]stateHistory{
 			// the uid and the API endpoint read null until the next refresh
 			// fills them.
 			addedLater: map[string]string{
-				"on_failed":                      `"string"`,
-				"on_create_timeout":              `"string"`,
-				"create_token":                   `"string"`,
+				"on_failed":                      stateTypeString,
+				"on_create_timeout":              stateTypeString,
+				"create_token":                   stateTypeString,
 				"adopt_only":                     `"bool"`,
-				"ssh_public_keys_wo":             `["map",["list","string"]]`,
+				nameSSHPublicKeysWO:              `["map",["list","string"]]`,
 				"ssh_access.ssh_public_key_refs": `["list","string"]`,
-				"uid":                            `"string"`,
-				"api_endpoint":                   `"string"`,
+				"uid":                            stateTypeString,
+				nameAPIEndpoint:                  stateTypeString,
 			},
 		}},
 		formerNames: []formerName{preReleaseName(clusterResourceSuffix)},
@@ -193,9 +193,9 @@ var stateHistories = map[string]stateHistory{
 			// The keys are never stored. The references and the uid read
 			// null until the next refresh fills them.
 			addedLater: map[string]string{
-				"ssh_public_keys_wo":             `["map",["list","string"]]`,
+				nameSSHPublicKeysWO:              `["map",["list","string"]]`,
 				"ssh_access.ssh_public_key_refs": `["list","string"]`,
-				"uid":                            `"string"`,
+				"uid":                            stateTypeString,
 			},
 		}},
 		formerNames: []formerName{preReleaseName(instanceGroupResourceSuffix)},
@@ -216,7 +216,7 @@ var stateHistories = map[string]stateHistory{
 			why: versionDeclared.why,
 			// When the platform turned it off. A state the last release
 			// wrote reads null until the next refresh fills it.
-			addedLater: map[string]string{"disabled_at": `"string"`},
+			addedLater: map[string]string{nameDisabledAt: stateTypeString},
 		}},
 		firstVersion: 1,
 	},

@@ -110,7 +110,7 @@ func (a *instancePowerAction) Schema(ctx context.Context, _ action.SchemaRequest
 				Validators: []validator.String{urlSafeIdentifier, stringvalidator.RegexMatches(instanceIDPattern,
 					"must be inst- and 32 lower-case hex digits, as the instances data source reports it")},
 			},
-			"action": schema.StringAttribute{
+			nameAction: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "What to do to the machine: " +
 					enumProse(powerActions) + ". The graceful ones ask " +
@@ -119,19 +119,19 @@ func (a *instancePowerAction) Schema(ctx context.Context, _ action.SchemaRequest
 			},
 			// An instance can be in another scope than the provider's, so the
 			// action has to reach it there, as the instance data source does.
-			"region": schema.StringAttribute{
+			nameRegion: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Region the instance is in. Defaults to the provider's `region`.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"project": schema.StringAttribute{
+			nameProject: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Project the instance is in. Defaults to the provider's `project`.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
 		},
 		Blocks: map[string]schema.Block{
-			"timeouts": timeouts.Block(ctx),
+			nameTimeouts: timeouts.Block(ctx),
 		},
 	}
 	documentActionSchema(&resp.Schema)

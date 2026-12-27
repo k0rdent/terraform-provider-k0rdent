@@ -53,12 +53,12 @@ var credentialWords = []string{"auth", "authn", "authz", "authorization", "authe
 // where a credential is kept.
 var describingWords = []string{
 	"id", "ids", "name", "names", "ref", "refs", "reference", "domain", "policy",
-	"type", "kind", "version", "ttl", "expiry", "expiration", "at", "count", "length",
+	"type", "kind", nameVersion, "ttl", "expiry", "expiration", "at", "count", "length",
 }
 
 // Anywhere in a name, these make it a number about credentials, not one:
 // `max_tokens`, `tokens_per_second`.
-var countingWords = []string{"max", "min", "num", "count", "limit", "per", "quota"}
+var countingWords = []string{"max", "min", "num", "count", nameLimit, "per", "quota"}
 
 // LooksLikeCredential reports whether an attribute's name says it holds a
 // credential: a credential word in the name, unless the name also ends in a word
@@ -292,7 +292,7 @@ func SchemaCredentialFindings(ctx context.Context) (findings []string, surfaces 
 			a.Metadata(ctx, action.MetadataRequest{ProviderTypeName: ProviderTypeName}, &md)
 			var s action.SchemaResponse
 			a.Schema(ctx, action.SchemaRequest{}, &s)
-			add("action", md.TypeName, PersistedSurface, s.Schema)
+			add(nameAction, md.TypeName, PersistedSurface, s.Schema)
 		}
 	}
 	return findings, surfaces

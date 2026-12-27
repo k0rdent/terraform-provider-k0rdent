@@ -92,8 +92,8 @@ func (d *networksDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 			"A cluster-provisioned network carries a `cluster_id` and cannot be written through " +
 			"the tenant API. This is the only way a configuration can see one.",
 		Attributes: map[string]schema.Attribute{
-			"region":  dataSourceRegionAttribute(),
-			"project": dataSourceProjectAttribute(),
+			nameRegion:  dataSourceRegionAttribute(),
+			nameProject: dataSourceProjectAttribute(),
 			"only_tenant_owned": schema.BoolAttribute{
 				Optional: true,
 				MarkdownDescription: "Return only the networks with no `cluster_id`, which are the " +
@@ -101,8 +101,8 @@ func (d *networksDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 					"the provider: the list operation takes no filter.",
 			},
 			"tags":               tagsFilterAttribute("networks"),
-			"display_name_regex": displayNameRegexAttribute("networks"),
-			"state":              stateFilterAttribute("networks", "state", networkStatesFilter, false),
+			nameDisplayNameRegex: displayNameRegexAttribute("networks"),
+			nameState:            stateFilterAttribute("networks", nameState, networkStatesFilter, false),
 			// See ADR 0006.
 			"networks": schema.ListNestedAttribute{
 				Computed: true,
@@ -111,18 +111,18 @@ func (d *networksDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 					"so reach an element with `for_each` rather than `networks[0]`.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"id":           schema.StringAttribute{Computed: true, MarkdownDescription: "The network's name."},
-						"type":         schema.StringAttribute{Computed: true, MarkdownDescription: "`evpn`, `infiniband` or `nvlink`."},
-						"display_name": readDisplayNameAttribute(),
-						"tags":         listedTagsAttribute(),
-						"state":        readStateAttribute(),
-						"vpc":          schema.StringAttribute{Computed: true, MarkdownDescription: "The fabric VPC this network attaches to, on a cluster-provisioned network."},
-						"cluster_id": schema.StringAttribute{
+						"id":            schema.StringAttribute{Computed: true, MarkdownDescription: "The network's name."},
+						"type":          schema.StringAttribute{Computed: true, MarkdownDescription: "`evpn`, `infiniband` or `nvlink`."},
+						nameDisplayName: readDisplayNameAttribute(),
+						"tags":          listedTagsAttribute(),
+						nameState:       readStateAttribute(),
+						"vpc":           schema.StringAttribute{Computed: true, MarkdownDescription: "The fabric VPC this network attaches to, on a cluster-provisioned network."},
+						nameClusterID: schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "UID of the cluster that provisioned it. Null on a " +
 								"network a tenant created, set on one the cluster lifecycle owns.",
 						},
-						"self_link": readSelfLinkAttribute(),
+						nameSelfLink: readSelfLinkAttribute(),
 					},
 				},
 			},
@@ -230,16 +230,16 @@ func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"This is how a configuration learns the CIDR a cluster was given, which is the value " +
 			"a firewall rule or a peering has to be written against.",
 		Attributes: map[string]schema.Attribute{
-			"region":  dataSourceRegionAttribute(),
-			"project": dataSourceProjectAttribute(),
-			"network": schema.StringAttribute{
+			nameRegion:  dataSourceRegionAttribute(),
+			nameProject: dataSourceProjectAttribute(),
+			nameNetwork: schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "Id of the network to read.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"tags":               tagsFilterAttribute("subnets"),
-			"display_name_regex": displayNameRegexAttribute("subnets"),
-			"state":              stateFilterAttribute("subnets", "state", subnetStatesFilter, false),
+			nameDisplayNameRegex: displayNameRegexAttribute("subnets"),
+			nameState:            stateFilterAttribute("subnets", nameState, subnetStatesFilter, false),
 			// See ADR 0006.
 			"subnets": schema.ListNestedAttribute{
 				Computed: true,
@@ -248,21 +248,21 @@ func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 					"so reach an element with `for_each` rather than `subnets[0]`.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"id":            schema.StringAttribute{Computed: true, MarkdownDescription: "The subnet's name."},
-						"display_name":  readDisplayNameAttribute(),
-						"tags":          listedTagsAttribute(),
-						"cidr":          schema.StringAttribute{Computed: true, MarkdownDescription: "The allocated block. Empty until the subnet is `active`."},
-						"gateway":       schema.StringAttribute{Computed: true, MarkdownDescription: "Resolved gateway address, where one was allocated."},
-						"prefix_length": schema.Int64Attribute{Computed: true, MarkdownDescription: "Allocation prefix length."},
-						"address_pool": schema.StringAttribute{
+						"id":             schema.StringAttribute{Computed: true, MarkdownDescription: "The subnet's name."},
+						nameDisplayName:  readDisplayNameAttribute(),
+						"tags":           listedTagsAttribute(),
+						"cidr":           schema.StringAttribute{Computed: true, MarkdownDescription: "The allocated block. Empty until the subnet is `active`."},
+						nameGateway:      schema.StringAttribute{Computed: true, MarkdownDescription: "Resolved gateway address, where one was allocated."},
+						namePrefixLength: schema.Int64Attribute{Computed: true, MarkdownDescription: "Allocation prefix length."},
+						nameAddressPool: schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "The pool the CIDR came from. Null on a " +
 								"cluster-provisioned subnet, whose CIDR came from the cluster " +
 								"lifecycle rather than a pool the tenant named.",
 						},
-						"state":      readStateAttribute(),
-						"cluster_id": schema.StringAttribute{Computed: true, MarkdownDescription: "UID of the cluster that provisioned it, if any."},
-						"self_link":  readSelfLinkAttribute(),
+						nameState:     readStateAttribute(),
+						nameClusterID: schema.StringAttribute{Computed: true, MarkdownDescription: "UID of the cluster that provisioned it, if any."},
+						nameSelfLink:  readSelfLinkAttribute(),
 					},
 				},
 			},

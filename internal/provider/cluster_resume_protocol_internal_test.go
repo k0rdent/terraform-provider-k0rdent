@@ -1,0 +1,445 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+)
+
+// keptPlatform is the platform for a protocol run of one cluster. Each read
+// of the cluster takes the next answer in reads, which rewrites the cluster's
+// body, and the last answer repeats once they run out. Every other read is an
+// empty list, and writes are recorded and answered with the cluster as the
+// latest read left it.
+type keptPlatform struct {
+	mu     sync.Mutex
+	reads  []func(body map[string]any)
+	gets   int
+	writes []string
+}
+
+func keptPlatformBody() map[string]any {
+	return map[string]any{
+		"id": "c1", "clusterType": "/v1/regions/test/compute/cluster-types/test",
+		"nodePools": []any{map[string]any{"id": "workers", "nodeCount": 1}}, "nodeCount": 1,
+		"securityGroups": []any{}, "displayName": "old", "selfLink": identityPath, "uid": identityHeld,
+		"state": "active", "createdAt": "2026-09-22T00:00:00Z", "updatedAt": "2026-09-22T00:00:00Z",
+		"health": map[string]string{"state": "unknown"},
+	}
+}
+
+func (p *keptPlatform) body() map[string]any {
+	body := keptPlatformBody()
+	if n := min(p.gets, len(p.reads)); n > 0 {
+		p.reads[n-1](body)
+	}
+	return body
+}
+
+func (p *keptPlatform) server(t *testing.T) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/auth/token"):
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"access_token": "t", "token_type": "Bearer", "expires_in": 900})
+		case r.Method == http.MethodGet && r.URL.Path == identityPath:
+			p.gets++
+			writeTestJSON(t, w, http.StatusOK, p.body())
+		case r.Method == http.MethodGet:
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"items": []any{}, "events": []any{}})
+		default:
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			p.writes = append(p.writes, r.Method+" "+r.URL.Path+" "+string(raw))
+			writeTestJSON(t, w, http.StatusOK, p.body())
+		}
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (p *keptPlatform) sent() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.writes...)
+}
+
+// keptRun is one apply of a cluster made under `on_create_timeout = "keep"`,
+// driven as Terraform drives it: a refresh of the recorded state, the plan
+// ModifyPlan makes from it, and that plan's apply.
+type keptRun struct {
+	// state is the cluster's lifecycle state as last recorded, before the
+	// refresh, and "" none.
+	state string
+	// record is the create record private state holds.
+	record createRecord
+	// base is set in the configuration the state was made under, and change
+	// in the one planned now.
+	base, change map[string]tftypes.Value
+	// limits is the timeouts block, 5s each when nil.
+	limits map[string]string
+}
+
+type keptResult struct {
+	plan    protoPlan
+	applied applied
+	record  createRecord
+}
+
+func (k keptRun) run(t *testing.T, p *keptPlatform) keptResult {
+	t.Helper()
+	url := p.server(t).URL
+	base := map[string]tftypes.Value{"id": str("c1"), "cluster_type": str("/v1/regions/test/compute/cluster-types/test"),
+		"display_name": str("old"), "node_pool": workersValue(1), onCreateTimeoutAttribute: str(createTimeoutKeeps)}
+	limits := k.limits
+	if limits == nil {
+		limits = map[string]string{"create": "5s", "update": "5s", "delete": "5s"}
+	}
+	made := newProtocolRun(t, url, clusterResourceSuffix, with(base, k.base), limits)
+	run := newProtocolRun(t, url, clusterResourceSuffix, with(with(base, k.base), k.change), limits)
+
+	var prior map[string]tftypes.Value
+	if err := made.config.As(&prior); err != nil {
+		t.Fatal(err)
+	}
+	state := tftypes.NewValue(tftypes.String, nil)
+	if k.state != "" {
+		state = str(k.state)
+	}
+	prior = with(prior, map[string]tftypes.Value{"region": str("test"), "project": str("test"),
+		"uid": str(identityHeld), "state": state})
+	saved, err := json.Marshal(k.record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string][]byte{"uid": []byte(`"` + identityHeld + `"`), "cluster_create": saved})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refreshed, refreshedPrivate := run.read(tftypes.NewValue(run.obj, prior), raw)
+	plan := run.plan(refreshed, refreshedPrivate)
+	if len(plan.replace) != 0 {
+		t.Fatalf("the plan replaces the cluster: %v", plan.replace)
+	}
+	got := run.apply(context.Background(), refreshed, plan)
+	var after map[string][]byte
+	var record createRecord
+	if err := json.Unmarshal(got.private, &after); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(after["cluster_create"], &record); err != nil {
+		t.Fatal(err)
+	}
+	return keptResult{plan: plan, applied: got, record: record}
+}
+
+// protoDiagText is a protocol response's diagnostics, one per line.
+func protoDiagText(diags []*tfprotov6.Diagnostic) string {
+	var b strings.Builder
+	for _, d := range diags {
+		b.WriteString(d.Severity.String() + ": " + d.Summary + ": " + d.Detail + "\n")
+	}
+	return b.String()
+}
+
+// protoStateOf is a cluster value's lifecycle state, and "" none.
+func protoStateOf(t *testing.T, v tftypes.Value) string {
+	t.Helper()
+	var attrs map[string]tftypes.Value
+	var state *string
+	if err := v.As(&attrs); err != nil {
+		t.Fatal(err)
+	}
+	if err := attrs["state"].As(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state == nil {
+		return ""
+	}
+	return *state
+}
+
+// A kept cluster whose own create is pending, with a plan that resumes it and
+// writes the configured create token tag. The update's first read finds it
+// `deleting` under another name, so there's nothing to wait for yet, and the
+// confirm read finds it `failed` under its own create with the planned name
+// back. That failure is the create's: the apply records it in the create
+// record, warns once, and writes nothing to a cluster whose create failed.
+func TestAFailedCreateFoundAtTheConfirmIsRecordedAndNothingIsWritten(t *testing.T) {
+	t.Parallel()
+	p := &keptPlatform{reads: []func(map[string]any){
+		// The refresh: still creating under its own create.
+		func(body map[string]any) {
+			body["state"] = creatingState
+			body["operation"] = map[string]any{"executionId": pendingExecution, "status": "running"}
+		},
+		// The update's first read.
+		func(body map[string]any) {
+			body["state"], body["displayName"] = "deleting", "new"
+		},
+		failedUnderItsCreate,
+	}}
+	got := keptRun{
+		state:  creatingState,
+		record: createRecord{UID: identityHeld, Execution: pendingExecution, TokenSent: true},
+		base:   map[string]tftypes.Value{createTokenAttribute: str("tok-a")},
+	}.run(t, p)
+
+	text := protoDiagText(got.applied.diags)
+	if writes := p.sent(); len(writes) != 0 {
+		t.Errorf("writes %v, want none to a cluster whose create failed", writes)
+	}
+	if len(diagnosticErrors(got.applied.diags)) != 0 || strings.Count(text, failedCreateSummary) != 1 {
+		t.Errorf("want the one create-failure warning, diagnostics:\n%s", text)
+	}
+	if !got.record.failed() || !got.record.CompletedAt.Equal(pendingCompleted) {
+		t.Errorf("create record %+v, want the failure recorded", got.record)
+	}
+	if s := protoStateOf(t, got.applied.state); s != failedState {
+		t.Errorf("recorded state %q, want failed", s)
+	}
+}
+
+// noLifecycleState answers a read of the cluster with no lifecycle state.
+func noLifecycleState(body map[string]any) { delete(body, "state") }
+
+func creatingUnderItsCreate(body map[string]any) {
+	body["state"] = creatingState
+	body["operation"] = map[string]any{"executionId": pendingExecution, "status": "running"}
+}
+
+// A kept cluster recorded with no lifecycle state, which reads with none
+// until the update waits for it, is waited for under the create's timeout and
+// recorded `active`. Nothing is written.
+func TestAKeptClusterWithNoStateIsWaitedForUntilActive(t *testing.T) {
+	t.Parallel()
+	p := &keptPlatform{reads: []func(map[string]any){noLifecycleState, noLifecycleState, func(map[string]any) {}}}
+	got := keptRun{record: createRecord{UID: identityHeld, Execution: pendingExecution}}.run(t, p)
+	text := protoDiagText(got.applied.diags)
+	if len(got.applied.diags) != 0 || len(p.sent()) != 0 {
+		t.Fatalf("writes %v, diagnostics:\n%s", p.sent(), text)
+	}
+	if s := protoStateOf(t, got.applied.state); s != "active" {
+		t.Errorf("recorded state %q, want active", s)
+	}
+}
+
+// A resumed create whose wait ends but whose readback has no lifecycle state
+// isn't recorded ready: the apply fails, nothing is written, and state keeps
+// the cluster as the update's first read found it.
+func TestAResumedReadbackWithNoStateIsNotReady(t *testing.T) {
+	t.Parallel()
+	p := &keptPlatform{reads: []func(map[string]any){
+		creatingUnderItsCreate, creatingUnderItsCreate, func(map[string]any) {}, noLifecycleState,
+	}}
+	got := keptRun{state: creatingState, record: createRecord{UID: identityHeld, Execution: pendingExecution}}.run(t, p)
+	text := protoDiagText(got.applied.diags)
+	if errs := diagnosticErrors(got.applied.diags); len(errs) != 1 ||
+		!strings.Contains(text, "Could not confirm the resumed cluster is ready: The cluster read returned no lifecycle state. Nothing was written. Plan again to retry readiness.") {
+		t.Fatalf("want the one readiness error, diagnostics:\n%s", text)
+	}
+	if len(p.sent()) != 0 {
+		t.Errorf("writes %v, want none", p.sent())
+	}
+	if s := protoStateOf(t, got.applied.state); s != creatingState {
+		t.Errorf("recorded state %q, want creating", s)
+	}
+}
+
+// A resumed create whose wait reads another cluster at the held address stops
+// on the identity error, not as a create that couldn't be waited for, and
+// writes nothing.
+func TestAResumedWaitThatReadsAnotherClusterStopsOnItsIdentity(t *testing.T) {
+	t.Parallel()
+	p := &keptPlatform{reads: []func(map[string]any){
+		creatingUnderItsCreate, creatingUnderItsCreate, func(body map[string]any) { body["uid"] = identityOther },
+	}}
+	got := keptRun{state: creatingState, record: createRecord{UID: identityHeld, Execution: pendingExecution}}.run(t, p)
+	text := protoDiagText(got.applied.diags)
+	if errs := diagnosticErrors(got.applied.diags); len(errs) != 1 ||
+		!strings.Contains(text, "Could not confirm the cluster's identity: Nothing was written. Plan again.") {
+		t.Fatalf("want the one identity error, diagnostics:\n%s", text)
+	}
+	if len(p.sent()) != 0 {
+		t.Errorf("writes %v, want none", p.sent())
+	}
+}
+
+// failedUnder answers a read of the cluster in state, under the pending
+// create's own execution, failed and completed at completed.
+func failedUnder(state, completed string) func(map[string]any) {
+	return func(body map[string]any) {
+		body["state"] = state
+		body["operation"] = map[string]any{"executionId": pendingExecution, "status": "failed", "completedAt": completed}
+	}
+}
+
+// A cluster whose own pending create was last read `failed` is waited on, and
+// the wait reads it `active` before it reads `failed` again. That `failed`
+// isn't the create's failure, since the create got the cluster to `active`:
+// the apply fails with the cluster still failed, the create record stays
+// pending, and nothing is written.
+func TestAFailureAfterTheWaitSawActiveIsNotTheCreates(t *testing.T) {
+	t.Parallel()
+	const past, future = "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z"
+	p := &keptPlatform{reads: []func(map[string]any){
+		failedUnder(failedState, past),   // the refresh
+		failedUnder(failedState, future), // the update's first read, inside the failure window
+		failedUnder("active", past),
+		failedUnder(failedState, past),
+	}}
+	got := keptRun{state: failedState, record: createRecord{UID: identityHeld, Execution: pendingExecution},
+		change: map[string]tftypes.Value{"cluster_type": str("/v1/regions/test/compute/cluster-types/test/")}}.run(t, p)
+	text := protoDiagText(got.applied.diags)
+	if errs := diagnosticErrors(got.applied.diags); len(errs) != 1 || !strings.Contains(text, "The cluster is still failed: ") ||
+		strings.Contains(text, failedCreateSummary) {
+		t.Fatalf("want the one still-failed error and no create failure, diagnostics:\n%s", text)
+	}
+	if !got.record.pending() {
+		t.Errorf("create record %+v, want it still pending", got.record)
+	}
+	if len(p.sent()) != 0 {
+		t.Errorf("writes %v, want none", p.sent())
+	}
+}
+
+// A kept cluster under `on_failed = "keep"`, whose create's failure is
+// already recorded and which the update reads `failed`, isn't waited on: the
+// configuration keeps a failed cluster as it is. The apply records it
+// `failed`, says nothing and writes nothing.
+func TestOnFailedKeepStopsAResumeWaitingOutAFailedCluster(t *testing.T) {
+	t.Parallel()
+	p := &keptPlatform{reads: []func(map[string]any){
+		creatingUnderItsCreate, // the refresh
+		func(body map[string]any) { body["state"] = failedState },
+		func(body map[string]any) {
+			body["state"] = failedState
+			body["operation"] = map[string]any{"executionId": "other-9", "status": "failed", "completedAt": "2026-01-01T00:00:00Z"}
+		},
+	}}
+	got := keptRun{state: creatingState,
+		record: createRecord{UID: identityHeld, Execution: pendingExecution, CompletedAt: pendingCompleted},
+		base:   map[string]tftypes.Value{onFailedAttribute: str(failedKept)},
+		change: map[string]tftypes.Value{"cluster_type": str("/v1/regions/test/compute/cluster-types/test/")}}.run(t, p)
+	if len(got.applied.diags) != 0 || p.gets != 3 || len(p.sent()) != 0 {
+		t.Fatalf("%d reads, want 3, writes %v, diagnostics:\n%s", p.gets, p.sent(), protoDiagText(got.applied.diags))
+	}
+	if s := protoStateOf(t, got.applied.state); s != failedState {
+		t.Errorf("recorded state %q, want failed", s)
+	}
+}
+
+// A kept cluster the update first reads `active` under another name, and its
+// confirm read then finds with no lifecycle state, isn't waited for: only a
+// cluster with no state when the resume began waits for one to appear. The
+// apply records no state and writes nothing.
+func TestAConfirmReadWithNoStateDoesNotStartAWait(t *testing.T) {
+	t.Parallel()
+	p := &keptPlatform{reads: []func(map[string]any){
+		creatingUnderItsCreate, // the refresh
+		func(body map[string]any) { body["displayName"] = "new" },
+		noLifecycleState,
+		func(map[string]any) {},
+	}}
+	got := keptRun{state: creatingState, record: createRecord{UID: identityHeld, Execution: pendingExecution}}.run(t, p)
+	if len(got.applied.diags) != 0 || p.gets != 3 || len(p.sent()) != 0 {
+		t.Fatalf("%d reads, want 3, writes %v, diagnostics:\n%s", p.gets, p.sent(), protoDiagText(got.applied.diags))
+	}
+	if s := protoStateOf(t, got.applied.state); s != "" {
+		t.Errorf("recorded state %q, want none", s)
+	}
+}
+
+// failedUnderAnother answers a read of the cluster in state, under another
+// execution than the pending create's, failed long ago.
+func failedUnderAnother(state string) func(map[string]any) {
+	return func(body map[string]any) {
+		body["state"] = state
+		body["operation"] = map[string]any{"executionId": "other-9", "status": "failed", "completedAt": "2026-01-01T00:00:00Z"}
+	}
+}
+
+// A resume proves and records the cluster's own create failed, then the
+// confirm read finds the cluster `creating` again and the resume waits once
+// more. When that wait finds the same failure, it's no longer a pending
+// create's: it isn't recorded a second time, and the apply fails on it.
+func TestARecordedCreateFailureIsNotRecordedAgain(t *testing.T) {
+	t.Parallel()
+	p := &keptPlatform{reads: []func(map[string]any){
+		failedUnderAnother(failedState), // the refresh
+		failedUnderAnother(failedState), // the plan's read for the respelled cluster_type
+		failedUnderItsCreate,
+		failedUnderAnother(creatingState), // the confirm
+		failedUnderItsCreate,
+	}}
+	got := keptRun{state: failedState, record: createRecord{UID: identityHeld, Execution: pendingExecution},
+		change: map[string]tftypes.Value{"cluster_type": str("/v1/regions/test/compute/cluster-types/test/")}}.run(t, p)
+	text := protoDiagText(got.applied.diags)
+	if errs := diagnosticErrors(got.applied.diags); len(errs) != 1 || !strings.Contains(text, "The cluster's create failed: ") ||
+		strings.Count(text, failedCreateSummary) != 1 {
+		t.Fatalf("want the create failure recorded once, then the create-failed error, diagnostics:\n%s", text)
+	}
+	if !got.record.failed() || !got.record.CompletedAt.Equal(pendingCompleted) {
+		t.Errorf("create record %+v, want the failure recorded", got.record)
+	}
+	if len(p.sent()) != 0 {
+		t.Errorf("writes %v, want none", p.sent())
+	}
+}
+
+// A resumed create waits under the create's timeout, not the update's: with
+// `create` at 1s and `update` at 3s, a cluster that stays `creating` stops the
+// wait after 1s, and the apply says the cluster is still being created.
+func TestAResumeWaitsUnderTheCreateTimeoutNotTheUpdates(t *testing.T) {
+	t.Parallel()
+	p := &keptPlatform{reads: []func(map[string]any){creatingUnderItsCreate}}
+	got := keptRun{state: creatingState, record: createRecord{UID: identityHeld, Execution: pendingExecution},
+		limits: map[string]string{"create": "1s", "update": "3s", "delete": "5s"}}.run(t, p)
+	text := protoDiagText(got.applied.diags)
+	if errs := diagnosticErrors(got.applied.diags); len(errs) != 1 ||
+		!strings.Contains(text, "The cluster is still being created: ") {
+		t.Fatalf("want the one still-being-created error, diagnostics:\n%s", text)
+	}
+	if !strings.Contains(text, "waited 1s for the cluster to finish creating") {
+		t.Errorf("the resume didn't stop at the create's 1s timeout (an update's 3s would say \"waited 3s\"), diagnostics:\n%s", text)
+	}
+	if len(p.sent()) != 0 {
+		t.Errorf("writes %v, want none", p.sent())
+	}
+}
+
+// A kept cluster with no confirmed state, whose plan only resumes it, ends the
+// update once the resume records it `active`: the readback is the last read,
+// so a later one that finds the cluster `updating` is never made or recorded.
+func TestAResumeOfAPlanThatOnlyResumesEndsTheUpdate(t *testing.T) {
+	t.Parallel()
+	active := func(map[string]any) {}
+	p := &keptPlatform{reads: []func(map[string]any){
+		noLifecycleState, // the refresh
+		noLifecycleState, // the update's first read
+		active,           // the wait
+		active,           // the readback
+		func(body map[string]any) { body["state"] = "updating" },
+	}}
+	got := keptRun{record: createRecord{UID: identityHeld, Execution: pendingExecution}}.run(t, p)
+	text := protoDiagText(got.applied.diags)
+	if len(got.applied.diags) != 0 || len(p.sent()) != 0 {
+		t.Fatalf("writes %v, diagnostics:\n%s", p.sent(), text)
+	}
+	if s := protoStateOf(t, got.applied.state); p.gets != 4 || s != "active" {
+		t.Errorf("%d reads and recorded state %q, want 4 and active: the update went on past the resume's readback", p.gets, s)
+	}
+}

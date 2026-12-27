@@ -257,7 +257,7 @@ type quotaRefusal struct {
 func quotaRefusals(apiErr *k0rdent.APIError) []quotaRefusal {
 	var out []quotaRefusal
 	for _, d := range apiErr.Details {
-		if d["reason"] != "QUOTA_EXCEEDED" || d["metadata"] == nil {
+		if d[nameReason] != "QUOTA_EXCEEDED" || d["metadata"] == nil {
 			continue
 		}
 		raw, err := json.Marshal(d["metadata"])

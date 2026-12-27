@@ -52,12 +52,12 @@ type serviceAccountCredentialsDataSource struct{ meta *Meta }
 // form shares them, to search the accounts they find when it isn't named one.
 func serviceAccountScopeAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
-		"organization_id": schema.StringAttribute{
+		nameOrganizationID: schema.StringAttribute{
 			Required:            true,
 			MarkdownDescription: "Organization to search. The service account operations are all inside one.",
 			Validators:          idValidators(),
 		},
-		"scope": schema.StringAttribute{
+		nameScope: schema.StringAttribute{
 			Optional: true,
 			MarkdownDescription: "Search only the accounts at this level: " +
 				enumProse(k0rdent.ListServiceAccountsParamsScopeValues()) + ". Left out, the organization's own accounts and those of every project in it " +
@@ -65,7 +65,7 @@ func serviceAccountScopeAttributes() map[string]schema.Attribute {
 				"contract has no operation that lists folders.",
 			Validators: []validator.String{oneOfEnum(k0rdent.ListServiceAccountsParamsScopeValues())},
 		},
-		"scope_id": schema.StringAttribute{
+		nameScopeID: schema.StringAttribute{
 			Optional: true,
 			MarkdownDescription: "What `scope` names: a folder id for `folder`, a project id for " +
 				"`project`. For `organization` it's the organization's id, and that's the default." +
@@ -83,10 +83,10 @@ func validateServiceAccountScope(scope, scopeID types.String, diags *diag.Diagno
 	}
 	switch {
 	case scope.IsNull() && !scopeID.IsNull():
-		diags.AddAttributeError(path.Root("scope_id"), "`scope_id` needs a `scope`",
+		diags.AddAttributeError(path.Root(nameScopeID), "`scope_id` needs a `scope`",
 			"Name the level `scope_id` is at: `organization`, `folder` or `project`.")
 	case !scope.IsNull() && scope.ValueString() != string(k0rdent.ListServiceAccountsParamsScopeOrganization) && scopeID.IsNull():
-		diags.AddAttributeError(path.Root("scope_id"), "This scope needs a `scope_id`",
+		diags.AddAttributeError(path.Root(nameScopeID), "This scope needs a `scope_id`",
 			fmt.Sprintf("A `%s` scope names the %s to search in `scope_id`.", scope.ValueString(), scope.ValueString()))
 	}
 }
@@ -193,22 +193,22 @@ func serviceAccountViewAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"id": schema.StringAttribute{Computed: true,
 			MarkdownDescription: "The service account's id, which `" + ResourceName(serviceAccountDataSourceSuffix) + "` reads one by."},
-		"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name the account is shown under."},
-		"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "What the account is for, if anyone said."},
-		"scope": schema.StringAttribute{Computed: true,
+		nameDisplayName: schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name the account is shown under."},
+		nameDescription: schema.StringAttribute{Computed: true, MarkdownDescription: "What the account is for, if anyone said."},
+		nameScope: schema.StringAttribute{Computed: true,
 			MarkdownDescription: "The level its roles apply at: `organization`, `folder` or `project`."},
-		"scope_id": schema.StringAttribute{Computed: true, MarkdownDescription: "The organization, folder or project `scope` names."},
-		"roles": schema.SetAttribute{Computed: true, ElementType: types.StringType,
+		nameScopeID: schema.StringAttribute{Computed: true, MarkdownDescription: "The organization, folder or project `scope` names."},
+		nameRoles: schema.SetAttribute{Computed: true, ElementType: types.StringType,
 			MarkdownDescription: "Role slugs bound to the account at its scope."},
-		"status": schema.StringAttribute{Computed: true,
+		nameStatus: schema.StringAttribute{Computed: true,
 			MarkdownDescription: "`active`, or `disabled`, in which case no credential of it mints a token."},
 		"client_id": schema.StringAttribute{Computed: true, MarkdownDescription: "The OAuth2 client id the account authenticates with."},
 		"active_credential_count": schema.Int64Attribute{Computed: true,
 			MarkdownDescription: "Credentials that haven't expired, of the five an account can hold."},
-		"created_by": schema.StringAttribute{Computed: true, MarkdownDescription: "The user id of the administrator who created it."},
-		"created_at": schema.StringAttribute{Computed: true, MarkdownDescription: "When it was created, as RFC 3339."},
-		"updated_at": schema.StringAttribute{Computed: true, MarkdownDescription: "When it last changed, as RFC 3339."},
-		"self_link":  schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this service account."},
+		nameCreatedBy: schema.StringAttribute{Computed: true, MarkdownDescription: descCreatedBy},
+		nameCreatedAt: schema.StringAttribute{Computed: true, MarkdownDescription: descCreatedAt},
+		"updated_at":  schema.StringAttribute{Computed: true, MarkdownDescription: "When it last changed, as RFC 3339."},
+		nameSelfLink:  schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this service account."},
 	}
 }
 
@@ -227,8 +227,8 @@ func (d *serviceAccountsDataSource) Metadata(_ context.Context, _ datasource.Met
 
 func (d *serviceAccountsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	attrs := serviceAccountScopeAttributes()
-	attrs["status"] = stateFilterAttribute("accounts", "status", enumStrings(k0rdent.ServiceAccountStatusValues()...), false)
-	attrs["display_name_regex"] = displayNameRegexAttribute("accounts")
+	attrs[nameStatus] = stateFilterAttribute("accounts", nameStatus, enumStrings(k0rdent.ServiceAccountStatusValues()...), false)
+	attrs[nameDisplayNameRegex] = displayNameRegexAttribute("accounts")
 	attrs["service_accounts"] = schema.ListNestedAttribute{
 		Computed:            true,
 		MarkdownDescription: "The accounts, in id order.",
@@ -333,16 +333,16 @@ func serviceAccountCredentialViewAttributes() map[string]schema.Attribute {
 		"id": schema.StringAttribute{Computed: true,
 			MarkdownDescription: "The credential's id, which the platform assigns. It names the credential in the platform's audit log."},
 		"service_account_id": schema.StringAttribute{Computed: true, MarkdownDescription: "The service account it belongs to."},
-		"status": schema.StringAttribute{Computed: true,
+		nameStatus: schema.StringAttribute{Computed: true,
 			MarkdownDescription: "`active` or `expired`. The platform marks a credential `expired` a little after " +
 				"`expires_at` passes, so read `expires_at` for the exact moment it stops working."},
-		"created_by": schema.StringAttribute{Computed: true, MarkdownDescription: "The user id of the administrator who created it."},
-		"created_at": schema.StringAttribute{Computed: true, MarkdownDescription: "When it was created, as RFC 3339."},
-		"expires_at": schema.StringAttribute{Computed: true, MarkdownDescription: "When it stops authenticating, as RFC 3339."},
+		nameCreatedBy: schema.StringAttribute{Computed: true, MarkdownDescription: descCreatedBy},
+		nameCreatedAt: schema.StringAttribute{Computed: true, MarkdownDescription: descCreatedAt},
+		"expires_at":  schema.StringAttribute{Computed: true, MarkdownDescription: "When it stops authenticating, as RFC 3339."},
 		"last_used_at": schema.StringAttribute{Computed: true,
 			MarkdownDescription: "When it last minted a token, as RFC 3339. Null if it never has."},
 		"last_used_ip": schema.StringAttribute{Computed: true, MarkdownDescription: "The address it was last used from."},
-		"self_link":    schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this credential."},
+		nameSelfLink:   schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this credential."},
 	}
 }
 
@@ -367,11 +367,11 @@ func (d *serviceAccountCredentialsDataSource) Schema(_ context.Context, _ dataso
 			"every account `scope` and `scope_id` find are.",
 		Validators: idValidators(),
 	}
-	status := stateFilterAttribute("credentials", "status", enumStrings(k0rdent.ServiceAccountCredentialStatusValues()...), false)
+	status := stateFilterAttribute("credentials", nameStatus, enumStrings(k0rdent.ServiceAccountCredentialStatusValues()...), false)
 	status.MarkdownDescription = "Return only the credentials whose `status` is this value. Left out, " +
 		"every credential but the `expired` ones: expiry is final, and they authenticate nothing. " +
 		filteredInProvider
-	attrs["status"] = status
+	attrs[nameStatus] = status
 	// Not `credentials`: the credential gate reads that name as a secret, and
 	// none is here.
 	attrs["issued"] = schema.ListNestedAttribute{
@@ -405,7 +405,7 @@ func (d *serviceAccountCredentialsDataSource) ValidateConfig(ctx context.Context
 	validateServiceAccountScope(data.Scope, data.ScopeID, &resp.Diagnostics)
 	// Unknown under `terraform validate`, and it may still turn out null.
 	if !data.ServiceAccountID.IsNull() && !data.ServiceAccountID.IsUnknown() && !data.Scope.IsNull() && !data.Scope.IsUnknown() {
-		resp.Diagnostics.AddAttributeError(path.Root("scope"), "`scope` and `service_account_id` don't go together",
+		resp.Diagnostics.AddAttributeError(path.Root(nameScope), "`scope` and `service_account_id` don't go together",
 			"`service_account_id` names the one account to search, and `scope` narrows a search of "+
 				"every account. Set one of them.")
 	}

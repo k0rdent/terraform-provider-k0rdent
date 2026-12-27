@@ -26,7 +26,11 @@ import (
 // at plan and an error at apply. A version change is an update in place, so
 // refusing it at apply deletes nothing, and a refusal at plan would stop
 // `terraform destroy` too, which refreshes with a normal plan first.
-const versionRefusal = "Cannot move the cluster to a different version of its ClusterType"
+const (
+	versionRefusal   = "Cannot move the cluster to a different version of its ClusterType"
+	opReadCluster    = "read the cluster"
+	opUpgradeCluster = "upgrade the cluster"
+)
 
 // refusedAtApply ends the plan's warning. Naming the bound version matters:
 // after a failed step it isn't the one the configuration had before the edit,
@@ -249,7 +253,7 @@ func earliestStep(pool string, c, n int, route []versionBounds) (int, bool) {
 func (r *clusterResource) planVersionChange(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	var configured types.String
 	var prior clusterModel
-	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("cluster_type"), &configured)...)
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(nameClusterType), &configured)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 	if resp.Diagnostics.HasError() || configured.IsNull() {
 		return
@@ -258,7 +262,7 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 		// It may name another version, so the binding cannot be promised,
 		// and nor can the Kubernetes version it carries.
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("cluster_type_resolved"), types.StringUnknown())...)
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("kubernetes_version"), types.StringUnknown())...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameKubernetesVersion), types.StringUnknown())...)
 		return
 	}
 	want, bound := configured.ValueString(), boundRef(prior)
@@ -267,9 +271,9 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 		return
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("cluster_type_resolved"), types.StringUnknown())...)
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("kubernetes_version"), types.StringUnknown())...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameKubernetesVersion), types.StringUnknown())...)
 
-	attr := path.Root("cluster_type")
+	attr := path.Root(nameClusterType)
 	if change == refRefused {
 		var onFailed types.String
 		resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onFailedAttribute), &onFailed)...)
@@ -308,7 +312,7 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 	// after apply". A step that fails ends the apply in an error, which
 	// Terraform doesn't hold to the plan.
 	if rt.kubernetes != "" {
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("kubernetes_version"), types.StringValue(rt.kubernetes))...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameKubernetesVersion), types.StringValue(rt.kubernetes))...)
 	}
 	numbers := make([]string, len(rt.steps))
 	for i, s := range rt.steps {
@@ -330,7 +334,7 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 // any of it runs. A plan whose counts are not known yet is left to the apply.
 func (r *clusterResource) planPools(ctx context.Context, target clusterTarget, prior clusterModel, req resource.ModifyPlanRequest, rt upgradeRoute, diags *diag.Diagnostics) (string, bool) {
 	var planned types.Map
-	diags.Append(req.Plan.GetAttribute(ctx, path.Root("node_pool"), &planned)...)
+	diags.Append(req.Plan.GetAttribute(ctx, path.Root(nameNodePool), &planned)...)
 	if diags.HasError() || planned.IsUnknown() || anyPoolCountUnknown(planned) {
 		return "", !diags.HasError()
 	}
@@ -351,7 +355,7 @@ func anyPoolCountUnknown(pools types.Map) bool {
 		if !ok || obj.IsUnknown() {
 			return true
 		}
-		if count, ok := obj.Attributes()["node_count"].(types.Int64); ok && count.IsUnknown() {
+		if count, ok := obj.Attributes()[nameNodeCount].(types.Int64); ok && count.IsUnknown() {
 			return true
 		}
 	}
@@ -367,7 +371,7 @@ func (r *clusterResource) settledCounts(ctx context.Context, h heldCluster, diag
 func nodeCountsOf(ctx context.Context, a clusterAnswer, diags *diag.Diagnostics) (map[string]int, bool) {
 	switch a.kind {
 	case clusterGone, clusterUnreadable:
-		addAPIError(diags, "read the cluster", a.response, a.raw, a.transport)
+		addAPIError(diags, opReadCluster, a.response, a.raw, a.transport)
 		return nil, false
 	case clusterAnother, clusterNoUID:
 		diags.AddError("Could not confirm the cluster's identity", a.identityError(ctx, "node count read").Error())
@@ -388,7 +392,7 @@ func nodeCountsOf(ctx context.Context, a clusterAnswer, diags *diag.Diagnostics)
 func bindingMoves(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, diags *diag.Diagnostics) bool {
 	var configured types.String
 	var prior clusterModel
-	diags.Append(plan.GetAttribute(ctx, path.Root("cluster_type"), &configured)...)
+	diags.Append(plan.GetAttribute(ctx, path.Root(nameClusterType), &configured)...)
 	diags.Append(state.Get(ctx, &prior)...)
 	if diags.HasError() || configured.IsUnknown() {
 		return true
@@ -449,7 +453,8 @@ func (r *clusterResource) upgrade(ctx context.Context, h heldCluster, plan clust
 		if !ok {
 			return diags
 		}
-		took, again := r.takeStep(ctx, h, typeID, plan, st, rt, at, have, wantPools, busy, &diags)
+		step := upgradeStepPlan{typeID: typeID, route: rt, at: at, have: have, wantPools: wantPools}
+		took, again := r.takeStep(ctx, h, plan, st, step, busy, &diags)
 		if !took {
 			return diags
 		}
@@ -467,7 +472,7 @@ func (r *clusterResource) upgrade(ctx context.Context, h heldCluster, plan clust
 // whatever stops the upgrade leaves state at the version reached. It returns the
 // reference the cluster is bound to and its node counts.
 func (r *clusterResource) recordPass(ctx context.Context, h heldCluster, plan clusterModel, st *tfsdk.State, diags *diag.Diagnostics) (string, map[string]int, bool) {
-	reached, found, d := r.projectAnswer(ctx, h.target, h.get(ctx), recordedOver(ctx, plan, st), "upgrade readback", "read the cluster")
+	reached, found, d := r.projectAnswer(ctx, h.target, h.get(ctx), recordedOver(ctx, plan, st), "upgrade readback", opReadCluster)
 	diags.Append(d...)
 	if diags.HasError() {
 		return "", nil, false
@@ -515,7 +520,7 @@ func (r *clusterResource) replan(ctx context.Context, target clusterTarget, want
 	}
 	if refusal != "" {
 		// Local: the plan-time check, made again against the platform as it is now.
-		diags.AddAttributeError(path.Root("cluster_type"), versionRefusal, redactDiagnosticText(refusal))
+		diags.AddAttributeError(path.Root(nameClusterType), versionRefusal, redactDiagnosticText(refusal))
 		return upgradeRoute{}, nil, false
 	}
 	return rt, at, true
@@ -548,27 +553,35 @@ func (r *clusterResource) refuseVersionChange(ctx context.Context, target cluste
 	}
 	// Local: the plan's warning, refused now that the change would be sent.
 	waits := change == refRefused && waitsOnFailed(plan.OnFailed, lastFailed(ctx, private))
-	diags.AddAttributeError(path.Root("cluster_type"), versionRefusal, redactDiagnosticText(refusal+sentNothing(bound, waits)))
+	diags.AddAttributeError(path.Root(nameClusterType), versionRefusal, redactDiagnosticText(refusal+sentNothing(bound, waits)))
 	return true
+}
+
+// upgradeStepPlan is the route's first step and the pool counts that decide
+// which changes are due before it.
+type upgradeStepPlan struct {
+	typeID              string
+	route               upgradeRoute
+	at, have, wantPools map[string]int
 }
 
 // takeStep makes the node pool changes due before the route's first step, then
 // takes that step and waits it out. It returns false when the upgrade stops here.
-func (r *clusterResource) takeStep(ctx context.Context, h heldCluster, typeID string, plan clusterModel, st *tfsdk.State, rt upgradeRoute, at, have, wantPools map[string]int, busy *upgradeBusy, diags *diag.Diagnostics) (took, again bool) {
+func (r *clusterResource) takeStep(ctx context.Context, h heldCluster, plan clusterModel, st *tfsdk.State, step upgradeStepPlan, busy *upgradeBusy, diags *diag.Diagnostics) (took, again bool) {
 	now := map[string]int{}
-	for pool, k := range at {
+	for pool, k := range step.at {
 		if k == 0 {
-			now[pool] = wantPools[pool]
+			now[pool] = step.wantPools[pool]
 		}
 	}
-	up, down := poolChanges(now, have)
+	up, down := poolChanges(now, step.have)
 	if diags.Append(r.scaleEach(ctx, h, up, down)...); diags.HasError() {
 		r.recordReached(ctx, h, plan, st)
 		return false, false
 	}
 
-	from, to := rt.bounds[0].number, *rt.steps[0].Version
-	accepted, again, waitErr := r.upgradeStep(ctx, h, typeID, from, rt.steps[0], busy, diags)
+	from, to := step.route.bounds[0].number, *step.route.steps[0].Version
+	accepted, again, waitErr := r.upgradeStep(ctx, h, step.typeID, from, step.route.steps[0], busy, diags)
 	if again {
 		return true, true
 	}
@@ -588,7 +601,7 @@ func (r *clusterResource) takeStep(ctx context.Context, h heldCluster, typeID st
 func (r *clusterResource) recordReached(ctx context.Context, h heldCluster, plan clusterModel, st *tfsdk.State) bool {
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
-	reached, found, d := r.projectAnswer(readCtx, h.target, h.get(readCtx), recordedOver(ctx, plan, st), "upgrade readback", "read the cluster")
+	reached, found, d := r.projectAnswer(readCtx, h.target, h.get(readCtx), recordedOver(ctx, plan, st), "upgrade readback", opReadCluster)
 	if !found || d.HasError() || st.Set(ctx, &reached).HasError() {
 		return false
 	}
@@ -632,7 +645,7 @@ func (r *clusterResource) upgradeStep(ctx context.Context, h heldCluster, typeID
 	up, err := r.meta.Client.UpgradeClusterWithResponse(ctx, h.target.region, h.target.project, h.id,
 		k0rdent.UpgradeClusterRequest{ClusterTypeVersionId: next.VersionId})
 	if err != nil {
-		addAPIError(diags, "upgrade the cluster", nil, nil, err)
+		addAPIError(diags, opUpgradeCluster, nil, nil, err)
 		return false, false, nil
 	}
 	if up.JSON200 == nil {
@@ -644,7 +657,7 @@ func (r *clusterResource) upgradeStep(ctx context.Context, h heldCluster, typeID
 			// The platform's refusal, then what the wait made of it, as
 			// busyRetry.report words a busy write whose wait ended.
 			var refused diag.Diagnostics
-			addAPIError(&refused, "upgrade the cluster", up.HTTPResponse, up.Body, nil)
+			addAPIError(&refused, opUpgradeCluster, up.HTTPResponse, up.Body, nil)
 			advice := fmt.Sprintf("The platform refused the upgrade to version %d because the cluster was "+
 				"`%s`, busy with another operation, so this apply waited for it to finish, and the update "+
 				"timeout ran out first. This step changed nothing: the cluster is at version %d, which state "+
@@ -699,7 +712,7 @@ func (r *clusterResource) afterRefusedUpgrade(ctx context.Context, h heldCluster
 	now, readErr := read(ctx)
 	if readErr != nil {
 		tflog.Debug(ctx, "could not read the cluster after a refused upgrade step, so the refusal stands",
-			map[string]any{"cluster": h.id, "error": redactDiagnosticText(readErr.Error())})
+			map[string]any{nameCluster: h.id, nameError: redactDiagnosticText(readErr.Error())})
 		return false, "", nil //nolint:nilerr // the refusal is what's reported, as busyDependency does
 	}
 	if !now.found {
@@ -718,7 +731,7 @@ func (r *clusterResource) afterRefusedUpgrade(ctx context.Context, h heldCluster
 		}
 		busy.resentSettled = true
 		tflog.Info(ctx, "the platform refused the upgrade step, and the cluster already reads active, "+
-			"so it's sent once more", withRequestID(map[string]any{"cluster": h.id}, up.HTTPResponse, up.Body))
+			"so it's sent once more", withRequestID(map[string]any{nameCluster: h.id}, up.HTTPResponse, up.Body))
 		return true, "", nil
 	case cancellable(now.state):
 		if busy.waits > 0 {
@@ -729,7 +742,7 @@ func (r *clusterResource) afterRefusedUpgrade(ctx context.Context, h heldCluster
 		busy.waits++
 		tflog.Info(ctx, "the platform refused the upgrade step while the cluster runs another operation, "+
 			"so it's planned again once that finishes", withRequestID(map[string]any{
-			"cluster": h.id, "state": string(now.state), "execution": now.execution, "waits": busy.waits,
+			nameCluster: h.id, nameState: string(now.state), nameExecution: now.execution, "waits": busy.waits,
 		}, up.HTTPResponse, up.Body))
 		unconfirmed := false
 		err := waitFor(ctx, r.meta.Wait, "the cluster's other operation to finish", func(ctx context.Context) (bool, error) {
@@ -760,7 +773,7 @@ func (r *clusterResource) upgradeRefused(ctx context.Context, h heldCluster, typ
 	checked := k0rdent.CheckResponse(up.HTTPResponse, up.Body)
 	var apiErr *k0rdent.APIError
 	if !errors.As(checked, &apiErr) {
-		addAPIError(diags, "upgrade the cluster", up.HTTPResponse, up.Body, nil)
+		addAPIError(diags, opUpgradeCluster, up.HTTPResponse, up.Body, nil)
 		return
 	}
 	to := *next.Version
@@ -800,7 +813,7 @@ func (r *clusterResource) upgradeRefused(ctx context.Context, h heldCluster, typ
 				"records version %d, the version the cluster is bound to. Apply again once the cluster "+
 				"reads `active`.", from), checked)
 	default:
-		addAPIError(diags, "upgrade the cluster", up.HTTPResponse, up.Body, nil)
+		addAPIError(diags, opUpgradeCluster, up.HTTPResponse, up.Body, nil)
 	}
 }
 

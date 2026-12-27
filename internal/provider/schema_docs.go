@@ -23,7 +23,8 @@ const (
 	canForceReplacementMarker = "**Can force replacement**"
 
 	// RequiresReplaceIf uses its own description. RequiresReplace uses this one.
-	requiresReplaceDescription = "If the value of this attribute changes, Terraform will destroy and recreate the resource."
+	requiresReplaceDescription    = "If the value of this attribute changes, Terraform will destroy and recreate the resource."
+	descOperationTimeoutSetSuffix = "` sets it."
 )
 
 // ModifyPlan handles replacement of top-level region and project (scope.go).
@@ -37,9 +38,9 @@ const (
 
 func scopeOf(attrs reflect.Value, path string, resource bool) scopeRole {
 	switch {
-	case !resource || (path != "region" && path != "project"):
+	case !resource || (path != nameRegion && path != nameProject):
 		return notScope
-	case path == "region" && attrs.MapIndex(reflect.ValueOf("project")).IsValid():
+	case path == nameRegion && attrs.MapIndex(reflect.ValueOf(nameProject)).IsValid():
 		return regionInProject
 	default:
 		return scopeReplaces
@@ -158,7 +159,7 @@ type factWriter struct {
 
 func documentResourceSchema(s *schema.Schema) {
 	_, guarded := s.Attributes[allowReplaceAttribute]
-	factWriter{kind: "resource", guarded: guarded}.document(s.Attributes, s.Blocks)
+	factWriter{kind: nameResource, guarded: guarded}.document(s.Attributes, s.Blocks)
 }
 
 func documentDataSourceSchema(s *dschema.Schema) {
@@ -174,7 +175,7 @@ func documentEphemeralSchema(s *eschema.Schema) {
 }
 
 func documentActionSchema(s *aschema.Schema) {
-	factWriter{kind: "action"}.document(s.Attributes, s.Blocks)
+	factWriter{kind: nameAction}.document(s.Attributes, s.Blocks)
 }
 
 func (w factWriter) document(attributes, blocks any) {
@@ -184,7 +185,7 @@ func (w factWriter) document(attributes, blocks any) {
 	}
 	ctx := context.Background()
 	walkSchema(attrs, "", func(path string, v reflect.Value) reflect.Value {
-		return withFacts(v, w.facts(ctx, v, scopeOf(attrs, path, w.kind == "resource")))
+		return withFacts(v, w.facts(ctx, v, scopeOf(attrs, path, w.kind == nameResource)))
 	})
 	walkSchema(blks, "", func(_ string, v reflect.Value) reflect.Value {
 		return withFacts(v, w.facts(ctx, v, notScope))
@@ -313,19 +314,19 @@ func withFacts(v reflect.Value, facts []string) reflect.Value {
 }
 
 var timeoutOperations = map[string]string{
-	"create": "Bounds the whole create, including the wait until the platform reports it ready.",
-	"read":   "Bounds the whole read.",
-	"update": "Bounds the whole update, including the wait until the platform settles.",
-	"delete": "Bounds the whole destroy, including the wait until the platform reports it gone.",
-	"open":   "Bounds opening it, including the wait while the cluster is creating or updating.",
-	"invoke": "Bounds the whole invocation, including any wait until the platform settles.",
+	nameCreate: "Bounds the whole create, including the wait until the platform reports it ready.",
+	"read":     "Bounds the whole read.",
+	"update":   "Bounds the whole update, including the wait until the platform settles.",
+	nameDelete: "Bounds the whole destroy, including the wait until the platform reports it gone.",
+	"open":     "Bounds opening it, including the wait while the cluster is creating or updating.",
+	"invoke":   "Bounds the whole invocation, including any wait until the platform settles.",
 }
 
 func timeoutBlock(blocks reflect.Value) reflect.Value {
 	if !blocks.IsValid() {
 		return reflect.Value{}
 	}
-	return concrete(blocks.MapIndex(reflect.ValueOf("timeouts")))
+	return concrete(blocks.MapIndex(reflect.ValueOf(nameTimeouts)))
 }
 
 func describeTimeouts(blocks reflect.Value) {
@@ -349,8 +350,8 @@ func describeTimeouts(blocks reflect.Value) {
 	out.Set(block)
 	out.FieldByName("MarkdownDescription").SetString("How long each operation may take before it fails. " + which +
 		" to the provider's `operation_timeout`, which is `" + shortDuration(DefaultOperationTimeout) +
-		"` unless the provider block or `" + EnvVar(envOperationTimeout) + "` sets it.")
-	blocks.SetMapIndex(reflect.ValueOf("timeouts"), out)
+		"` unless the provider block or `" + EnvVar(envOperationTimeout) + descOperationTimeoutSetSuffix)
+	blocks.SetMapIndex(reflect.ValueOf(nameTimeouts), out)
 }
 
 func describeTimeout(name string, attrs, key, attr reflect.Value) bool {
@@ -360,7 +361,7 @@ func describeTimeout(name string, attrs, key, attr reflect.Value) bool {
 	long := field.String() == longTimeoutMarker
 	sentence := "Left out, it defaults to the provider's `operation_timeout`, which is `" +
 		shortDuration(DefaultOperationTimeout) + "` unless the provider block or `" +
-		EnvVar(envOperationTimeout) + "` sets it."
+		EnvVar(envOperationTimeout) + descOperationTimeoutSetSuffix
 	if long {
 		sentence = longTimeoutDefaultSentence()
 	}
@@ -374,7 +375,7 @@ func describeTimeout(name string, attrs, key, attr reflect.Value) bool {
 func longTimeoutDefaultSentence() string {
 	return "Left out, it defaults to `" + shortDuration(DefaultLongOperationTimeout) +
 		"`, or to the provider's `operation_timeout` once the provider block or `" +
-		EnvVar(envOperationTimeout) + "` sets it."
+		EnvVar(envOperationTimeout) + descOperationTimeoutSetSuffix
 }
 
 const longTimeoutMarker = "default: long"
@@ -385,7 +386,7 @@ func hardwareTimeouts(ctx context.Context) schema.Block {
 	if !ok {
 		panic("timeouts.Block is no longer a SingleNestedBlock")
 	}
-	for _, op := range []string{"create", "delete"} {
+	for _, op := range []string{nameCreate, nameDelete} {
 		a, ok := block.Attributes[op].(schema.StringAttribute)
 		if !ok {
 			panic("the " + op + " timeout is no longer a StringAttribute")

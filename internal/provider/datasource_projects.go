@@ -48,13 +48,13 @@ func (d *projectsDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 		MarkdownDescription: "Every project the token can reach.\n\n" +
 			"The provider's `project` takes a project's `id`. This is where to find it.",
 		Attributes: map[string]schema.Attribute{
-			"organization_id": schema.StringAttribute{
+			nameOrganizationID: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Only return projects in this organization.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"display_name_regex": displayNameRegexAttribute("projects"),
-			"status":             stateFilterAttribute("projects", "status", projectStatusesFilter, true),
+			nameDisplayNameRegex: displayNameRegexAttribute("projects"),
+			nameStatus:           stateFilterAttribute("projects", nameStatus, projectStatusesFilter, true),
 			// See ADR 0006.
 			"projects": schema.ListNestedAttribute{
 				Computed: true,
@@ -68,28 +68,28 @@ func (d *projectsDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 							Computed:            true,
 							MarkdownDescription: "The id that goes in the provider's `project`.",
 						},
-						"display_name": schema.StringAttribute{
+						nameDisplayName: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "Human-readable name. Null when the project has none.",
 						},
-						"description": schema.StringAttribute{
+						nameDescription: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "Free-form text describing it, for people to read. Null when the project has none.",
 						},
-						"status": schema.StringAttribute{
+						nameStatus: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "`active`, `suspended`, `disabled` or `deleting`.",
 						},
-						"organization_id": schema.StringAttribute{
+						nameOrganizationID: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "The organization this project belongs to.",
 						},
-						"region": schema.StringAttribute{
+						nameRegion: schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "The region the project is locked to, which every regional " +
 								"resource in it has to use. Null for a project made before regions were required.",
 						},
-						"self_link": schema.StringAttribute{
+						nameSelfLink: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "Server-defined URL for this project.",
 						},
@@ -150,13 +150,10 @@ func (d *projectsDataSource) Read(ctx context.Context, req datasource.ReadReques
 			ID:             stringOrNull(p.Id),
 			DisplayName:    textOrNull(p.DisplayName),
 			Description:    textOrNull(p.Description),
-			Status:         types.StringNull(),
+			Status:         enumOrNull(p.Status),
 			OrganizationID: stringOrNull(p.OrganizationId),
 			Region:         stringOrNull(p.Region),
 			SelfLink:       stringOrNull(p.SelfLink),
-		}
-		if p.Status != nil {
-			entry.Status = types.StringValue(string(*p.Status))
 		}
 		data.Projects = append(data.Projects, entry)
 	}
@@ -170,14 +167,7 @@ func (d *projectsDataSource) Read(ctx context.Context, req datasource.ReadReques
 		return a.OrganizationID.ValueString() < b.OrganizationID.ValueString()
 	})
 
-	ids := make([]string, 0, len(data.Projects))
-	for _, p := range data.Projects {
-		if !p.ID.IsNull() {
-			ids = append(ids, p.ID.ValueString())
-		}
-	}
-
-	list, diags := types.ListValueFrom(ctx, types.StringType, ids)
+	list, diags := listedIDs(ctx, data.Projects, func(row projectEntryModel) types.String { return row.ID })
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return

@@ -151,13 +151,13 @@ func webhookSubscriptionViewAttributes() map[string]schema.Attribute {
 			MarkdownDescription: "The platform's count of signing secrets, which every delivery carries as " +
 				"`X-K0r-Signature-Version`.",
 		},
-		"is_active": schema.BoolAttribute{
+		nameIsActive: schema.BoolAttribute{
 			Computed: true,
 			MarkdownDescription: "Whether the platform delivers events to the subscription's `url`. It reads " +
 				"`false` once the platform has turned the subscription off because deliveries there kept failing, which can't be " +
 				"undone: only deleting it and creating it again gets deliveries going.",
 		},
-		"created_at": schema.StringAttribute{
+		nameCreatedAt: schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "When the subscription was created, as RFC 3339.",
 		},
@@ -185,7 +185,7 @@ func webhookSubscriptionViewAttributes() map[string]schema.Attribute {
 				"`consecutive_failures` is 0. Read the two together to tell a blip from an endpoint " +
 				"that's been down for days.",
 		},
-		"disabled_at": schema.StringAttribute{
+		nameDisabledAt: schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: webhookDisabledAtDescription,
 		},
@@ -283,7 +283,7 @@ func (d *webhookSubscriptionsDataSource) Schema(_ context.Context, _ datasource.
 			},
 			// A subscription's state is this one flag, so this is its state
 			// filter, under the name the subscription itself uses.
-			"is_active": schema.BoolAttribute{
+			nameIsActive: schema.BoolAttribute{
 				Optional: true,
 				MarkdownDescription: "Only the subscriptions whose `is_active` is this value: `false` " +
 					"finds the endpoints the platform has stopped delivering to. " + filteredInProvider,

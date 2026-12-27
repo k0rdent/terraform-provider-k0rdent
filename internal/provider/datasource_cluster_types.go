@@ -64,7 +64,7 @@ func (d *clusterTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			"It needs a region but no project: the catalog is region-wide and scoped only by the " +
 			"token.",
 		Attributes: map[string]schema.Attribute{
-			"region": schema.StringAttribute{
+			nameRegion: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Region to read. Defaults to the provider's `region`. " +
 					"Region ids come from `" + regionsOperation + "`.",
@@ -76,9 +76,9 @@ func (d *clusterTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 					"ones, and on a platform that lists each type at its latest `available` version, " +
 					"every one with no `available` version.",
 			},
-			"display_name_regex": displayNameRegexAttribute("ClusterTypes"),
-			"status": func() schema.StringAttribute {
-				a := stateFilterAttribute("ClusterTypes", "status", clusterTypeStatusesFilter, false)
+			nameDisplayNameRegex: displayNameRegexAttribute("ClusterTypes"),
+			nameStatus: func() schema.StringAttribute {
+				a := stateFilterAttribute("ClusterTypes", nameStatus, clusterTypeStatusesFilter, false)
 				a.MarkdownDescription += " `draft` and `deprecated` ask the platform for the types it hides " +
 					"by default too, so neither needs `include_deprecated` beside it. " +
 					"`include_deprecated = false` beside `deprecated` is refused at plan, since the pair can " +
@@ -95,25 +95,25 @@ func (d *clusterTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 					Attributes: map[string]schema.Attribute{
 						"id": schema.StringAttribute{
 							Computed:            true,
-							MarkdownDescription: "The ClusterType's id, its slug in the region's catalog.",
+							MarkdownDescription: descClusterTypeID,
 						},
-						"display_name": schema.StringAttribute{
+						nameDisplayName: schema.StringAttribute{
 							Computed:            true,
-							MarkdownDescription: "Human-readable name, for display only.",
+							MarkdownDescription: descDisplayName,
 						},
-						"description": schema.StringAttribute{
+						nameDescription: schema.StringAttribute{
 							Computed:            true,
-							MarkdownDescription: "Free-form text describing it, for people to read, when one was set.",
+							MarkdownDescription: descOptionalFreeForm,
 						},
-						"status": schema.StringAttribute{
+						nameStatus: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "Lifecycle status of the latest version: `available`, `draft` or `deprecated`.",
 						},
-						"version": schema.Int64Attribute{
+						nameVersion: schema.Int64Attribute{
 							Computed:            true,
-							MarkdownDescription: "Sequential version number, for display.",
+							MarkdownDescription: descSequentialVersion,
 						},
-						"self_link": schema.StringAttribute{
+						nameSelfLink: schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "Reference to this ClusterType, suitable for a cluster's " +
 								"`cluster_type`. Head-scoped, so it binds whatever the current version is.",
@@ -258,35 +258,35 @@ func (d *clusterTypeDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "The ClusterType's id, its slug in the region's catalog.",
+				MarkdownDescription: descClusterTypeID,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"region": schema.StringAttribute{
+			nameRegion: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Region to read. Defaults to the provider's `region`.",
+				MarkdownDescription: descRegionRead,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-readable name, for display only."},
-			"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read, when one was set."},
-			"status": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{Computed: true, MarkdownDescription: descDisplayName},
+			nameDescription: schema.StringAttribute{Computed: true, MarkdownDescription: descOptionalFreeForm},
+			nameStatus: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Lifecycle status of the version read: `available`, or `draft` or " +
 					"`deprecated` for a ClusterType with no `available` version, which a cluster " +
 					"can't be created from.",
 			},
-			"version": schema.Int64Attribute{
+			nameVersion: schema.Int64Attribute{
 				Computed: true,
 				MarkdownDescription: "Sequential number of the version read, for display: the latest " +
 					"`available` version, or the latest version when none is `available`.",
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Reference to this ClusterType, for a cluster's `cluster_type`. " +
 					"Head-scoped: a cluster created from it binds the latest `available` version " +
 					"at create time. While the ClusterType has no `available` version, a create " +
 					"from it is refused.",
 			},
-			"kubernetes_version": schema.StringAttribute{
+			nameKubernetesVersion: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The k0s version of the version read, as `vX.Y.Z` or " +
 					"`vX.Y.Z+k0s.N`, which a cluster created from `self_link` is provisioned with. " +
@@ -295,7 +295,7 @@ func (d *clusterTypeDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 					"the version this type gives you.",
 			},
 			// See ADR 0006.
-			"node_pools": schema.ListNestedAttribute{
+			nameNodePools: schema.ListNestedAttribute{
 				Computed:            true,
 				MarkdownDescription: "Node pools defined at the version read. Sorted by `id`.",
 				NestedObject:        schema.NestedAttributeObject{Attributes: clusterTypePoolAttributes()},
@@ -314,7 +314,7 @@ func clusterTypePoolAttributes() map[string]schema.Attribute {
 			MarkdownDescription: "Pool slug. This is the key a cluster's or instance group's " +
 				"`node_pool` map uses.",
 		},
-		"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Optional display name."},
+		nameDisplayName: schema.StringAttribute{Computed: true, MarkdownDescription: "Optional display name."},
 		"role": schema.StringAttribute{
 			Computed: true,
 			MarkdownDescription: "`control-plane` or `worker`. Control-plane pools can't be " +

@@ -124,16 +124,16 @@ func (d *clusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 				MarkdownDescription: "The cluster's name, which is its id.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"uid":     uidDataSourceAttribute("cluster"),
-			"region":  dataSourceRegionAttribute(),
-			"project": dataSourceProjectAttribute(),
-			"cluster_type": schema.StringAttribute{
+			"uid":       uidDataSourceAttribute(nameCluster),
+			nameRegion:  dataSourceRegionAttribute(),
+			nameProject: dataSourceProjectAttribute(),
+			nameClusterType: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The ClusterType version this cluster is bound to, as the platform " +
 					"reports it. Normally the pinned `/versions/{id}` form even where an unversioned " +
 					"reference was supplied at creation.",
 			},
-			"kubernetes_version": schema.StringAttribute{
+			nameKubernetesVersion: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The Kubernetes version the bound ClusterType version carries, " +
 					"such as `v1.35.1+k0s.0`, read from that version's `k8s.k0sVersion`. It's the " +
@@ -145,23 +145,23 @@ func (d *clusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 				Computed:            true,
 				MarkdownDescription: "Display name of the bound ClusterType version, as of binding.",
 			},
-			"display_name": readDisplayNameAttribute(),
-			"description":  readDescriptionAttribute(),
-			"tags":         readTagsAttribute(),
-			"self_link": schema.StringAttribute{
+			nameDisplayName: readDisplayNameAttribute(),
+			nameDescription: readDescriptionAttribute(),
+			"tags":          readTagsAttribute(),
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this cluster.",
 			},
-			"state": schema.StringAttribute{
+			nameState: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Lifecycle state. `active` is settled and usable.",
 			},
-			"state_message": schema.StringAttribute{
+			nameStateMessage: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The platform's own explanation of the current state. Null when " +
 					"there is nothing to explain.",
 			},
-			"state_reason": schema.StringAttribute{
+			nameStateReason: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Machine-readable cause of a `failed` state, such as " +
 					"`INSUFFICIENT_CAPACITY`. Stable enough to branch on, unlike `state_message`. Null " +
@@ -176,7 +176,7 @@ func (d *clusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 				Computed:            true,
 				MarkdownDescription: "Why the health is what it is. Null when healthy.",
 			},
-			"api_endpoint": schema.StringAttribute{
+			nameAPIEndpoint: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: apiEndpointDescription(),
 			},
@@ -222,23 +222,23 @@ func (d *clusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 					"Null when no upgrade is in flight. On success `cluster_type` moves to it; on " +
 					"failure this is cleared and `cluster_type` stays where it was.",
 			},
-			"operation": schema.SingleNestedAttribute{
+			nameOperation: schema.SingleNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The cluster's current or last lifecycle operation: a create, a " +
 					"scale, an upgrade or a delete. This is where an upgrade's phase and start time " +
 					"are read. Null on a cluster that has never run one.",
 				Attributes: map[string]schema.Attribute{
-					"execution_id": schema.StringAttribute{
+					nameExecutionID: schema.StringAttribute{
 						Computed:            true,
 						MarkdownDescription: "Identifier of the operation, stable for its lifetime. Quote it when asking the platform team what happened.",
 					},
-					"status": schema.StringAttribute{
+					nameStatus: schema.StringAttribute{
 						Computed: true,
 						MarkdownDescription: "`running`, `succeeded`, `failed` or `cancelled`. Not final: " +
 							"a cluster the platform force-failed can still converge and move this back to " +
 							"`succeeded`.",
 					},
-					"reason": schema.StringAttribute{
+					nameReason: schema.StringAttribute{
 						Computed:            true,
 						MarkdownDescription: "Machine-readable cause, such as `TIMEOUT`. Stable enough to branch on. Null when none is recorded.",
 					},
@@ -270,22 +270,22 @@ func (d *clusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 					},
 				},
 			},
-			"node_count": schema.Int64Attribute{
+			nameNodeCount: schema.Int64Attribute{
 				Computed:            true,
 				MarkdownDescription: "Total nodes across every pool the cluster has.",
 			},
-			"node_pools": schema.MapNestedAttribute{
+			nameNodePools: schema.MapNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "Every pool the platform created, including the ones a " +
 					"configuration did not name, keyed by pool slug: the same key a cluster's " +
 					"`node_pool` map uses.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"display_name": schema.StringAttribute{
+						nameDisplayName: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "Display name, resolved from the ClusterType's pool.",
 						},
-						"node_count": schema.Int64Attribute{
+						nameNodeCount: schema.Int64Attribute{
 							Computed:            true,
 							MarkdownDescription: "Settled number of nodes in the pool.",
 						},
@@ -297,7 +297,7 @@ func (d *clusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 					},
 				},
 			},
-			"security_groups": schema.ListAttribute{
+			nameSecurityGroups: schema.ListAttribute{
 				Computed:    true,
 				ElementType: types.StringType,
 				MarkdownDescription: "Security groups applied to the cluster's instances. Order is " +

@@ -114,11 +114,11 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			"and `DELETE` against one answers `409`.\n\n" +
 			"Requires `region` and `project` on the provider.",
 		Blocks: map[string]schema.Block{
-			"timeouts": timeouts.Block(ctx, timeouts.Opts{Create: true, Delete: true}),
+			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{Create: true, Delete: true}),
 		},
 		Attributes: map[string]schema.Attribute{
-			"region":  regionAttribute(),
-			"project": projectAttribute(),
+			nameRegion:  regionAttribute(),
+			nameProject: projectAttribute(),
 			// Optional+Computed: the provider generates a name when one is
 			// omitted, and the name is immutable.
 			"id": schema.StringAttribute{
@@ -133,20 +133,20 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 				},
 				Validators: idValidators(),
 			},
-			"network": schema.StringAttribute{
+			nameNetwork: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Id of the parent `" + ResourceName(networkResourceSuffix) +
 					"`. A subnet cannot move between networks.",
 				PlanModifiers: replaceString,
 				Validators:    []validator.String{urlSafeIdentifier},
 			},
-			"address_pool": schema.StringAttribute{
+			nameAddressPool: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "URI of the regional AddressPool the CIDR is allocated from. " +
 					"Must resolve in the network's region.",
 				PlanModifiers: replaceString,
 			},
-			"prefix_length": schema.Int64Attribute{
+			namePrefixLength: schema.Int64Attribute{
 				Required: true,
 				MarkdownDescription: "Prefix length to allocate, within the pool's " +
 					"`[minPrefixLength, maxPrefixLength]`. `/31` is the RFC 3021 point-to-point " +
@@ -187,7 +187,7 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			// Optional+Computed: the response carries the ranges the platform
 			// applied, which need not be the ones requested, so a configured
 			// value stands and an omitted one takes what came back and keeps it.
-			"exclude_ranges": schema.ListAttribute{
+			nameExcludeRanges: schema.ListAttribute{
 				Optional:    true,
 				Computed:    true,
 				ElementType: types.StringType,
@@ -200,14 +200,14 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 					"Replaces the subnet when the excluded addresses change.",
 					"Replaces the subnet when the excluded addresses change.")},
 			},
-			"display_name": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Human-friendly name. The API has no update for a subnet, so even this can't change in place.",
 				PlanModifiers:       replaceString,
 			},
-			"description": schema.StringAttribute{
+			nameDescription: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Free-form text describing it, for people to read.",
+				MarkdownDescription: descFreeForm,
 				PlanModifiers:       replaceString,
 			},
 
@@ -220,27 +220,27 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 					"platform from the AddressPool and empty until the subnet is `active`.",
 				PlanModifiers: []planmodifier.String{keepUnlessChanged().onceSettled(subnetStates.settle)},
 			},
-			"gateway": schema.StringAttribute{
+			nameGateway: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The resolved gateway address, when `allocate_gateway` was set " +
 					"and the pool is routable. Null otherwise.",
 				PlanModifiers: []planmodifier.String{keepUnlessChanged().onceSettled(subnetStates.settle)},
 			},
-			"ip_version": schema.StringAttribute{
+			nameIPVersion: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "IP family of the allocated CIDR. IPv4 only, today.",
 				PlanModifiers:       []planmodifier.String{keepUnlessChanged().onceSettled(subnetStates.settle)},
 			},
-			"state": schema.StringAttribute{
+			nameState: schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Lifecycle state as last read from the platform.",
+				MarkdownDescription: descLifecycleState,
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this subnet.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"cluster_id": schema.StringAttribute{
+			nameClusterID: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "UID of the cluster that provisioned this subnet. Present only " +
 					"on subnets the cluster lifecycle owns, which cannot be written through this " +
@@ -259,11 +259,11 @@ func (r *subnetResource) Configure(_ context.Context, req resource.ConfigureRequ
 func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	defer guardPlan(ctx, r, subnetTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
-	refusePlatformOwned(ctx, "cluster_id", "", nil, req, resp) // its update sends nothing
-	refuseOwnedCreate(ctx, r.meta, ownedKind{"subnet", ResourceName(subnetResourceSuffix), "cluster_id"},
+	refusePlatformOwned(ctx, nameClusterID, "", nil, req, resp) // its update sends nothing
+	refuseOwnedCreate(ctx, r.meta, ownedKind{nameSubnet, ResourceName(subnetResourceSuffix), nameClusterID},
 		func(ctx context.Context, target clusterTarget, id string) (string, string, bool) {
 			var network types.String
-			if resp.Plan.GetAttribute(ctx, path.Root("network"), &network).HasError() || network.IsUnknown() {
+			if resp.Plan.GetAttribute(ctx, path.Root(nameNetwork), &network).HasError() || network.IsUnknown() {
 				return "", "", false
 			}
 			got, err := r.meta.Client.GetSubnetWithResponse(ctx, target.region, target.project, network.ValueString(), id)
@@ -309,7 +309,7 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 
 	key, err := newCreateKey(plan.ID, true)
 	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, "subnet", err)
+		addCreateKeyError(&resp.Diagnostics, nameSubnet, err)
 		return
 	}
 	network := plan.Network.ValueString()
@@ -328,7 +328,7 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 	body.DisplayName, body.Description = md.DisplayName, md.Description
 
 	create := convergingCreate{
-		key: key, kind: "subnet", what: "create the subnet",
+		key: key, kind: nameSubnet, what: "create the subnet",
 		resourceName: ResourceName(subnetResourceSuffix),
 		importID:     nestedScopedImportID(target, network),
 		send: func(ctx context.Context) createAnswer {
@@ -355,7 +355,7 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 	}
 	created, found := createFinish[subnetModel]{
 		operation: "createSubnet", target: target,
-		parentAttr: "network", parentID: network,
+		parentAttr: nameNetwork, parentID: network,
 		wait: func(ctx context.Context, id string) error {
 			return r.waitForSettled(ctx, target, network, id)
 		},
@@ -497,7 +497,7 @@ func (r *subnetResource) Delete(ctx context.Context, req resource.DeleteRequest,
 
 func (r *subnetResource) ops() scopedOps[subnetModel, k0rdent.Subnet] {
 	return scopedOps[subnetModel, k0rdent.Subnet]{
-		meta: r.meta, states: subnetStates, ownedBy: "cluster_id",
+		meta: r.meta, states: subnetStates, ownedBy: nameClusterID,
 		reader: func(t clusterTarget, at subnetModel) stateRead[k0rdent.Subnet] {
 			return r.reader(t, at.Network.ValueString(), at.ID.ValueString())
 		},
@@ -517,18 +517,18 @@ func (r *subnetResource) ImportState(ctx context.Context, req resource.ImportSta
 	importScoped(ctx, r.meta, importForm{
 		resource: ResourceName(subnetResourceSuffix),
 		key:      "id",
-		parent:   "network",
+		parent:   nameNetwork,
 		example:  "training-fabric/pods",
 	}, req, resp)
 }
 
 // IdentitySchema is what an import block's `identity` takes.
 func (r *subnetResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = scopedIdentitySchema("id", "network")
+	resp.IdentitySchema = scopedIdentitySchema("id", nameNetwork)
 }
 
 func (r *subnetResource) read(ctx context.Context, target clusterTarget, network, id string, prior subnetModel) (subnetModel, bool, diag.Diagnostics) {
-	got, diags := readObject(ctx, "subnet", r.reader(target, network, id))
+	got, diags := readObject(ctx, nameSubnet, r.reader(target, network, id))
 	if got == nil {
 		return subnetModel{}, false, diags
 	}
@@ -577,7 +577,7 @@ func (r *subnetResource) reader(target clusterTarget, network, id string) stateR
 // A subnet declares no `updating`, so that value arriving here is a newer API
 // and stops the wait rather than being assumed transient.
 var subnetStates = stateKind[k0rdent.Subnet]{
-	name:     "subnet",
+	name:     nameSubnet,
 	resource: subnetResourceSuffix,
 	// "the subnet is not in a deletable state (e.g. still `creating` or
 	// already `deleting`)."
@@ -678,7 +678,7 @@ func (r *subnetResource) dependencies(pool string) []dependency {
 	if !ok {
 		return nil
 	}
-	region, id := p["region"], p["id"]
+	region, id := p[nameRegion], p["id"]
 	read := func(ctx context.Context) (*k0rdent.AddressPool, *http.Response, []byte, error) {
 		got, err := r.meta.Client.GetAddressPoolWithResponse(ctx, region, id)
 		if err != nil {

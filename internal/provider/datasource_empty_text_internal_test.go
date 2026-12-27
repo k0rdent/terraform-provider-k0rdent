@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -123,6 +124,34 @@ func TestAProjectWithNoNameOrDescriptionReadsNullInTheList(t *testing.T) {
 	if named.DisplayName.ValueString() != "Named" ||
 		named.Description.ValueString() != "Default project for the kind real-auth e2e path" {
 		t.Errorf("a named project reads %s and %s", named.DisplayName, named.Description)
+	}
+}
+
+func TestProjectIDsFollowTheSortedProjectRows(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestJSON(t, w, http.StatusOK, map[string]any{"totalCount": 4, "projects": []map[string]string{
+			{"id": "z", "organizationId": "north"},
+			{"id": "a", "organizationId": "south"},
+			{"organizationId": "legacy"},
+			{"id": "a", "organizationId": "north"},
+		}})
+	}))
+	defer server.Close()
+	resp := readTestDataSource(t, &projectsDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}, nil)
+	var got projectsModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
+	if resp.Diagnostics.HasError() || len(got.Projects) != 4 {
+		t.Fatalf("read: %v, %d project rows, want 4", resp.Diagnostics.Errors(), len(got.Projects))
+	}
+	if got.Projects[1].OrganizationID.ValueString() != "north" || got.Projects[2].OrganizationID.ValueString() != "south" {
+		t.Errorf("project rows with the same ID are out of organization order: %v", got.Projects)
+	}
+	var ids []string
+	diags := got.IDs.ElementsAs(context.Background(), &ids, false)
+	if diags.HasError() || !slices.Equal(ids, []string{"a", "a", "z"}) {
+		t.Errorf("project IDs = %v, want [a a z], diagnostics %v", ids, diags)
 	}
 }
 

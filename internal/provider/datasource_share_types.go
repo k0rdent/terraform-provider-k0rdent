@@ -66,7 +66,7 @@ func shareTypeEntryAttributes() map[string]schema.Attribute {
 				"after a vendor, product or array. Stable: an id is not reused for a different " +
 				"capability.",
 		},
-		"display_name": schema.StringAttribute{
+		nameDisplayName: schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "Human-friendly name, suitable for a picker.",
 		},
@@ -84,12 +84,12 @@ func shareTypeEntryAttributes() map[string]schema.Attribute {
 			MarkdownDescription: "The largest `capacity_gib` one store can be given from this class. " +
 				"Null when the class sets no ceiling of its own.",
 		},
-		"state": schema.StringAttribute{
+		nameState: schema.StringAttribute{
 			Computed: true,
 			MarkdownDescription: "The class's lifecycle state. Only an `active` class can be " +
 				"provisioned from.",
 		},
-		"self_link": schema.StringAttribute{
+		nameSelfLink: schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "Platform-defined reference to this class.",
 		},
@@ -109,9 +109,9 @@ func (d *shareTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			"than hard-coding an id that may not exist in the region it is applied to.\n\n" +
 			"Region-scoped, not project-scoped: a class serves every project in its region.",
 		Attributes: map[string]schema.Attribute{
-			"region":             dataSourceRegionAttribute(),
-			"display_name_regex": displayNameRegexAttribute("classes"),
-			"state":              stateFilterAttribute("classes", "state", shareTypeStatesFilter, false),
+			nameRegion:           dataSourceRegionAttribute(),
+			nameDisplayNameRegex: displayNameRegexAttribute("classes"),
+			nameState:            stateFilterAttribute("classes", nameState, shareTypeStatesFilter, false),
 			// A List because a catalog has to be indexable and a Set is not.
 			"share_types": schema.ListNestedAttribute{
 				Computed: true,
@@ -225,7 +225,7 @@ func (d *shareTypeDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 		MarkdownDescription: "The class id, for example `general` or `high-speed`.",
 		Validators:          []validator.String{urlSafeIdentifier},
 	}
-	attrs["region"] = dataSourceRegionAttribute()
+	attrs[nameRegion] = dataSourceRegionAttribute()
 
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "One storage capability class, by id.\n\n" +

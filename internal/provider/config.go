@@ -345,7 +345,7 @@ func validateEndpoint(endpoint string) diag.Diagnostics {
 		invalid("The endpoint is not a URL.")
 		return diags
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if u.Scheme != "http" && u.Scheme != schemeHTTPS {
 		invalid("The endpoint must be an absolute http:// or https:// URL.")
 		return diags
 	}
@@ -456,13 +456,13 @@ func validatePathSegment(what, value string) diag.Diagnostics {
 // whether it is a region on a given installation is the platform's to say. A project
 // placed in it is checked against the region list at plan time (checkProjectRegion).
 func validateRegion(region string) diag.Diagnostics {
-	return validatePathSegment("region", region)
+	return validatePathSegment(nameRegion, region)
 }
 
 // validateProject checks the project is a usable URL segment. A generated project id
 // starts `proj-`, so that prefix is an ordinary id.
 func validateProject(project string) diag.Diagnostics {
-	return validatePathSegment("project", project)
+	return validatePathSegment(nameProject, project)
 }
 
 // resolveCredential picks the machine grant from the environment.

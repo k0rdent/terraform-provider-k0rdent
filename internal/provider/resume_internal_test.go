@@ -45,8 +45,8 @@ type slowPlatform struct {
 	conflictOnCreate bool
 	// answer, when set, rewrites each answer's body before it's sent.
 	answer func(r *http.Request, body map[string]any)
-	// refuseReads answers a read of the object 403 once refuseRead sets it.
-	refuseReads bool
+	// readFailure answers a read of the object with this status once set.
+	readFailure int
 }
 
 func (p *slowPlatform) settle() { p.set("active") }
@@ -58,10 +58,13 @@ func (p *slowPlatform) set(state string) {
 	p.state = state
 }
 
-func (p *slowPlatform) refuseRead() {
+func (p *slowPlatform) refuseRead(status ...int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.refuseReads = true
+	p.readFailure = http.StatusForbidden
+	if len(status) != 0 {
+		p.readFailure = status[0]
+	}
 }
 
 func (p *slowPlatform) serve() *httptest.Server {
@@ -97,7 +100,10 @@ func (p *slowPlatform) serve() *httptest.Server {
 		case r.Method == http.MethodDelete && ours && p.state != "":
 			p.state = "deleting"
 		}
-		state, refused := p.state, p.refuseReads && r.Method == http.MethodGet
+		state, readFailure := p.state, 0
+		if r.Method == http.MethodGet {
+			readFailure = p.readFailure
+		}
 		p.mu.Unlock()
 
 		if interrupt != nil && r.Method == http.MethodGet {
@@ -125,8 +131,8 @@ func (p *slowPlatform) serve() *httptest.Server {
 			}
 		case r.Method == http.MethodDelete && state != "":
 			w.WriteHeader(http.StatusNoContent)
-		case ours && refused:
-			writeTestError(p.t, w, http.StatusForbidden, "fixture: no access")
+		case ours && readFailure != 0:
+			writeTestError(p.t, w, readFailure, "fixture: read failed")
 		case ours && state != "":
 			writeJSON(w, body)
 		case ours, r.Method != http.MethodGet:
@@ -478,7 +484,7 @@ func TestACreateThatStopsWaitingResumesAfterAnUntaint(t *testing.T) {
 			}
 			t.Run(kind+" whose wait "+mode, func(t *testing.T) {
 				platform := hardwarePlatform(t, kind)
-				run := hardwareRun(t, kind, platform, nil, map[string]string{"create": "200ms"})
+				run := hardwareRun(t, kind, platform, nil, map[string]string{"create": "200ms", "update": "200ms"})
 				null := tftypes.NewValue(run.obj, nil)
 
 				create := run.plan(null, nil)
@@ -580,7 +586,7 @@ func TestAnInterruptedCreateIsKeptWithAnOptIn(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			platform := hardwarePlatform(t, "cluster")
-			run := hardwareRun(t, "cluster", platform, tc.set, map[string]string{"create": "200ms"})
+			run := hardwareRun(t, "cluster", platform, tc.set, map[string]string{"create": "200ms", "update": "200ms"})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			null := tftypes.NewValue(run.obj, nil)
@@ -849,7 +855,7 @@ func TestNoTextSaysADestroyShowsTheReplacingWarning(t *testing.T) {
 // and the object stays `creating` in state for the run after.
 func TestAResumedCreateThatStopsAgainKeepsItsPlace(t *testing.T) {
 	platform := hardwarePlatform(t, "cluster")
-	run := hardwareRun(t, "cluster", platform, nil, map[string]string{"create": "100ms"})
+	run := hardwareRun(t, "cluster", platform, nil, map[string]string{"create": "100ms", "update": "100ms"})
 
 	null := tftypes.NewValue(run.obj, nil)
 	first := run.apply(context.Background(), null, run.plan(null, nil))
@@ -878,7 +884,7 @@ func TestAResumedClusterWaitSaysWhatItWaitedFor(t *testing.T) {
 	} {
 		t.Run(tc.last, func(t *testing.T) {
 			platform := hardwarePlatform(t, "cluster")
-			run := hardwareRun(t, "cluster", platform, nil, map[string]string{"create": "100ms"})
+			run := hardwareRun(t, "cluster", platform, nil, map[string]string{"create": "100ms", "update": "100ms"})
 
 			null := tftypes.NewValue(run.obj, nil)
 			first := run.apply(context.Background(), null, run.plan(null, nil))
@@ -989,7 +995,7 @@ func resumableRun(t *testing.T, kind string) (*slowPlatform, *protocolRun) {
 		t.Fatal(err)
 	}
 	platform := &slowPlatform{t: t, id: id, body: body}
-	return platform, newProtocolRun(t, platform.serve().URL, resumableKinds[kind], set, map[string]string{"create": "100ms"})
+	return platform, newProtocolRun(t, platform.serve().URL, resumableKinds[kind], set, map[string]string{"create": "100ms", "update": "100ms"})
 }
 
 // What holds for the hardware holds for every kind that waits on a create:

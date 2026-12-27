@@ -60,7 +60,7 @@ func (d *organizationsDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"holds no project yet, which `" + ResourceName(projectsDataSourceSuffix) + "` cannot " +
 			"report.",
 		Attributes: map[string]schema.Attribute{
-			"status": schema.StringAttribute{
+			nameStatus: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Only return organizations in this lifecycle status: " +
 					enumProse(k0rdent.ListOrganizationsParamsStatusValues()) + ". Filtered by the platform.",
@@ -68,7 +68,7 @@ func (d *organizationsDataSource) Schema(_ context.Context, _ datasource.SchemaR
 				// refuses it with 422, since a tombstone is never in a live read.
 				Validators: []validator.String{oneOfEnum(k0rdent.ListOrganizationsParamsStatusValues())},
 			},
-			"display_name_regex": displayNameRegexAttribute("organizations"),
+			nameDisplayNameRegex: displayNameRegexAttribute("organizations"),
 			// A List because a catalog has to be indexable and a Set is not.
 			// The contract sorts by `id` descending by default, and Read sorts
 			// ascending before state is written so the order is the provider's.
@@ -84,13 +84,13 @@ func (d *organizationsDataSource) Schema(_ context.Context, _ datasource.SchemaR
 							MarkdownDescription: "The id that goes in `" + ResourceName(projectResourceSuffix) +
 								"`'s `organization_id`.",
 						},
-						"display_name": schema.StringAttribute{
+						nameDisplayName: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "Human-readable name. Null for an organization created before the platform required one.",
 						},
 						// The list blanks it, with labels, contact and counts, for a caller
 						// whose role there doesn't grant org.settings.read.
-						"description": schema.StringAttribute{
+						nameDescription: schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "Free-form text describing it, for people to read. Null when " +
 								"the credential holds no role on the organization that reads its settings, " +
@@ -99,12 +99,12 @@ func (d *organizationsDataSource) Schema(_ context.Context, _ datasource.SchemaR
 								"and link. Also null for an organization created before the platform " +
 								"required a description.",
 						},
-						"status": schema.StringAttribute{
+						nameStatus: schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "Lifecycle status. `active` is the one a project can be " +
 								"created in.",
 						},
-						"self_link": schema.StringAttribute{
+						nameSelfLink: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "Server-defined URL for this organization.",
 						},
@@ -185,14 +185,7 @@ func (d *organizationsDataSource) Read(ctx context.Context, req datasource.ReadR
 		return data.Organizations[i].ID.ValueString() < data.Organizations[j].ID.ValueString()
 	})
 
-	ids := make([]string, 0, len(data.Organizations))
-	for _, o := range data.Organizations {
-		if !o.ID.IsNull() {
-			ids = append(ids, o.ID.ValueString())
-		}
-	}
-
-	list, diags := types.ListValueFrom(ctx, types.StringType, ids)
+	list, diags := listedIDs(ctx, data.Organizations, func(row organizationEntryModel) types.String { return row.ID })
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return

@@ -132,14 +132,14 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 		Blocks: map[string]schema.Block{
 			// Create, update and delete each wait. Read does not. Create
 			// and delete provision and free hosts, and default longer.
-			"timeouts": hardwareTimeouts(ctx),
+			nameTimeouts: hardwareTimeouts(ctx),
 		},
 		Attributes: map[string]schema.Attribute{
-			"region":  regionAttribute(),
-			"project": projectAttribute(),
-			"id":      hardwareIDAttribute("Instance group"),
-			"uid":     uidAttribute(instanceGroupKind),
-			"cluster_type": schema.StringAttribute{
+			nameRegion:  regionAttribute(),
+			nameProject: projectAttribute(),
+			"id":        hardwareIDAttribute("Instance group"),
+			"uid":       uidAttribute(instanceGroupKind),
+			nameClusterType: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Reference to the ClusterType version whose node pools describe the hardware " +
 					"to provision. The `/versions/{id}` segment is optional. " +
@@ -157,17 +157,17 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 					"`cluster_type` while naming the same version.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"display_name": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Human-friendly name. One of only two mutable fields on this resource.",
 			},
-			"description": schema.StringAttribute{
+			nameDescription: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Free-form description. The other mutable field.",
 			},
 			// Optional+Computed. See the same attribute on the cluster: an
 			// unnamed pool is created by the platform and not drift-checked.
-			"node_pool": schema.MapNestedAttribute{
+			nameNodePool: schema.MapNestedAttribute{
 				Optional: true,
 				Computed: true,
 				MarkdownDescription: "Host counts per pool, keyed by the ClusterType node pool's id.\n\n" +
@@ -216,7 +216,7 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 					),
 				},
 			},
-			"ssh_access": schema.SetNestedAttribute{
+			nameSSHAccess: schema.SetNestedAttribute{
 				Optional: true,
 				Computed: true,
 				MarkdownDescription: "Linux users written onto every host in the group when it is provisioned, " +
@@ -236,12 +236,12 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 					"replaced when it changes, unless the platform already reports none and none is configured")},
 				NestedObject: sshUserNestedObject(),
 			},
-			"ssh_public_keys_wo": sshPublicKeysWOAttribute(),
-			"state": schema.StringAttribute{
+			nameSSHPublicKeysWO: sshPublicKeysWOAttribute(),
+			nameState: schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Lifecycle state as last read from the platform.",
+				MarkdownDescription: descLifecycleState,
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this instance group.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -350,8 +350,8 @@ func (r *instanceGroupResource) planAddedPools(ctx context.Context, req resource
 		return
 	}
 	var planned, prior types.Map
-	if resp.Plan.GetAttribute(ctx, path.Root("node_pool"), &planned).HasError() ||
-		req.State.GetAttribute(ctx, path.Root("node_pool"), &prior).HasError() ||
+	if resp.Plan.GetAttribute(ctx, path.Root(nameNodePool), &planned).HasError() ||
+		req.State.GetAttribute(ctx, path.Root(nameNodePool), &prior).HasError() ||
 		planned.IsNull() || planned.IsUnknown() {
 		return
 	}
@@ -376,7 +376,7 @@ func (r *instanceGroupResource) planAddedPools(ctx context.Context, req resource
 	held, err := r.platformPools(ctx, target, state.ID.ValueString())
 	if err != nil {
 		tflog.Debug(ctx, "could not read the instance group's pools to plan an added pool",
-			map[string]any{"instance_group": state.ID.ValueString(), "error": redactDiagnosticText(err.Error())})
+			map[string]any{nameInstanceGroup: state.ID.ValueString(), nameError: redactDiagnosticText(err.Error())})
 		return
 	}
 	for _, id := range added {
@@ -386,14 +386,14 @@ func (r *instanceGroupResource) planAddedPools(ctx context.Context, req resource
 			continue
 		}
 		if size, known := poolSize(planned.Elements()[id]); known && size < current {
-			resp.RequiresReplace = append(resp.RequiresReplace, path.Root("node_pool"))
+			resp.RequiresReplace = append(resp.RequiresReplace, path.Root(nameNodePool))
 			return
 		}
 	}
 }
 
 func addNoPoolError(diags *diag.Diagnostics, group, pool string, held map[string]int64) {
-	diags.AddAttributeError(path.Root("node_pool").AtMapKey(pool),
+	diags.AddAttributeError(path.Root(nameNodePool).AtMapKey(pool),
 		fmt.Sprintf("Instance group %q has no pool %q", group, pool),
 		fmt.Sprintf("The platform reports the pools %s on this group, so it has nothing to scale "+
 			"under this id. Pool ids come from the bound ClusterType version. Fix the id in "+
@@ -685,7 +685,7 @@ func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarge
 				return false, diags
 			}
 			if want[poolID] < current {
-				diags.AddAttributeError(path.Root("node_pool").AtMapKey(poolID),
+				diags.AddAttributeError(path.Root(nameNodePool).AtMapKey(poolID),
 					fmt.Sprintf("Pool %q holds more hosts than configured", poolID),
 					fmt.Sprintf("The platform says pool %q asks for %d hosts, and `node_pool` names %d. "+
 						"There is no in-place shrink, and the plan couldn't read the group to plan a "+
@@ -791,10 +791,10 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 
 func logScaleRetry(ctx context.Context, id string, attempt int, refusal *k0rdent.APIError) {
 	tflog.Info(ctx, "the platform has not admitted the instance group scale yet, retrying", map[string]any{
-		"instance_group": id,
-		"attempt":        attempt,
-		"status":         refusal.StatusCode,
-		"request_id":     refusal.RequestID,
+		nameInstanceGroup: id,
+		nameAttempt:       attempt,
+		nameStatus:        refusal.StatusCode,
+		"request_id":      refusal.RequestID,
 	})
 }
 
@@ -896,8 +896,8 @@ func (r *instanceGroupResource) warnDivergedPools(ctx context.Context, req resou
 		return
 	}
 	var planned, prior types.Map
-	if req.Plan.GetAttribute(ctx, path.Root("node_pool"), &planned).HasError() ||
-		req.State.GetAttribute(ctx, path.Root("node_pool"), &prior).HasError() {
+	if req.Plan.GetAttribute(ctx, path.Root(nameNodePool), &planned).HasError() ||
+		req.State.GetAttribute(ctx, path.Root(nameNodePool), &prior).HasError() {
 		return
 	}
 	want, d1 := instanceGroupPoolsFrom(ctx, planned)
@@ -937,7 +937,7 @@ func (r *instanceGroupResource) warnDivergedPools(ctx context.Context, req resou
 	// Advisory only: the apply reports a failed read or a refused scale itself.
 	got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, state.ID.ValueString(), nil)
 	if err != nil || got.JSON200 == nil || got.JSON200.NodePools == nil {
-		fields := map[string]any{"instance_group": state.ID.ValueString()}
+		fields := map[string]any{nameInstanceGroup: state.ID.ValueString()}
 		if got != nil {
 			fields = withRequestID(fields, got.HTTPResponse, got.Body)
 		}
@@ -956,7 +956,7 @@ func (r *instanceGroupResource) warnDivergedPools(ctx context.Context, req resou
 		if held == p.DesiredCount {
 			continue
 		}
-		resp.Diagnostics.AddAttributeWarning(path.Root("node_pool").AtMapKey(p.NodePool),
+		resp.Diagnostics.AddAttributeWarning(path.Root(nameNodePool).AtMapKey(p.NodePool),
 			fmt.Sprintf("Pool %q cannot be scaled until its desired size is corrected", p.NodePool),
 			fmt.Sprintf("The platform says this pool asks for %d hosts and holds %d, usually after a scale "+
 				"that could not find hosts. It refuses to scale a pool in that state (POOL_COUNT_MISMATCH), "+

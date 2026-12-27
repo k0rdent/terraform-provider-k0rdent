@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -20,7 +19,7 @@ import (
 
 // clusterStates is what a cluster's waits make of each state it reports.
 var clusterStates = stateKind[k0rdent.Cluster]{
-	name:     "cluster",
+	name:     nameCluster,
 	resource: clusterResourceSuffix,
 	long:     true,
 	// DeleteCluster soft-deletes the SSH users as it moves the cluster to
@@ -122,28 +121,33 @@ func classifyRefChange(configured, bound string, state k0rdent.ClusterState) (re
 // clusterTypeVersionGuard is clusterTypeRefReplacement for a cluster: another
 // version of the same ClusterType is never a replacement, since that would destroy
 // the cluster to change its version. Whether it is an upgrade or a refusal needs the
-// version list, so the resource's ModifyPlan decides.
+// version list, so the resource's ModifyPlan decides, and nothing here asks it.
 func clusterTypeVersionGuard() planmodifier.String {
 	const desc = "replaced only when the new reference names a different ClusterType, and " +
 		"another version of the same one is upgraded in place or refused"
 	return stringplanmodifier.RequiresReplaceIf(func(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
-		if isAdoptOnly(ctx, req.Config) {
+		if isAdoptOnly(ctx, req.Config) || req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 			return
 		}
-		clusterTypeRefRequiresReplace(ctx, req, resp)
-		if resp.RequiresReplace {
-			// The binding the platform reported, as planVersionChange and the apply
-			// compare with, so the three agree on another version.
-			bound := req.StateValue.ValueString()
-			var resolved types.String
-			req.State.GetAttribute(ctx, path.Root("cluster_type_resolved"), &resolved)
-			if r := resolved.ValueString(); r != "" {
-				bound = r
-			}
-			change, _ := classifyRefChange(req.ConfigValue.ValueString(), bound, "")
-			resp.RequiresReplace = change == refReplace
-		}
+		resp.RequiresReplace = destructiveTypeChange(req.ConfigValue, req.StateValue, storedResolvedRef(ctx, req.State))
 	}, desc, desc)
+}
+
+// destructiveTypeChange says whether requested names another ClusterType than
+// the cluster's binding, the resolved reference or else the stored one, so that
+// only a new cluster can have it. The same ClusterType at another version is
+// not: the plan upgrades it in place or refuses it.
+func destructiveTypeChange(requested, stored, resolved types.String) bool {
+	if !refNamesAnotherBinding(requested, stored, resolved) {
+		return false
+	}
+	// The binding the platform reported, as planVersionChange and the apply
+	// compare with, so the three agree on another version.
+	bound := stored.ValueString()
+	if r := resolved.ValueString(); r != "" {
+		bound = r
+	}
+	return !sameClusterType(requested.ValueString(), bound)
 }
 
 // upgradeRefusal says why a cluster in state cannot start an upgrade, or "" when
@@ -243,7 +247,7 @@ func settledAfterCancel(state k0rdent.ClusterState) (verdict, error) {
 	case k0rdent.ClusterStateCreating, k0rdent.ClusterStateUpdating:
 		return keepWaiting, nil
 	default:
-		return unrecognised, unknownStateError("cluster", string(state))
+		return unrecognised, unknownStateError(nameCluster, string(state))
 	}
 }
 

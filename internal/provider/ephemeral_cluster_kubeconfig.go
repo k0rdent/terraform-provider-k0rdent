@@ -13,6 +13,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
+const msgKubeconfigRelayStartFailed = "Could not start the kubeconfig relay"
+
 var (
 	_ ephemeral.EphemeralResource              = (*clusterKubeconfigEphemeral)(nil)
 	_ ephemeral.EphemeralResourceWithConfigure = (*clusterKubeconfigEphemeral)(nil)
@@ -131,24 +133,24 @@ func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.Sch
 			"It can't be imported, because there's nothing to import into: an ephemeral resource " +
 			"keeps no state. Open it again in each run instead.",
 		Blocks: map[string]schema.Block{
-			"timeouts": timeouts.Block(ctx),
+			nameTimeouts: timeouts.Block(ctx),
 		},
 		Attributes: map[string]schema.Attribute{
-			"cluster_id": schema.StringAttribute{
+			nameClusterID: schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "The cluster to fetch a kubeconfig for.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			// A cluster can be created outside the provider's scope, so the
 			// credential has to be reachable there too.
-			"region": schema.StringAttribute{
+			nameRegion: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Region the cluster is in. Defaults to the provider's `region`.",
+				MarkdownDescription: descClusterRegion,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"project": schema.StringAttribute{
+			nameProject: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Project the cluster is in. Defaults to the provider's `project`.",
+				MarkdownDescription: descClusterProject,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"relay": schema.BoolAttribute{
@@ -309,7 +311,7 @@ func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, data *cluste
 
 	relay, err := startKubeconfigRelay(ctx, conn, fetch, fetchTimeout)
 	if err != nil {
-		resp.Diagnostics.AddError("Could not start the kubeconfig relay",
+		resp.Diagnostics.AddError(msgKubeconfigRelayStartFailed,
 			fmt.Sprintf("The relay for cluster %q didn't start: %s. Set `relay = false` to connect "+
 				"directly.", clusterID, redactDiagnosticText(err.Error())))
 		return ""
@@ -317,14 +319,14 @@ func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, data *cluste
 	raw, err := relayKubeconfig(currentKubeconfigNames(data.Raw.ValueString()), relay.host, relay.caPEM, relay.secret)
 	if err != nil {
 		relay.close()
-		resp.Diagnostics.AddError("Could not start the kubeconfig relay",
+		resp.Diagnostics.AddError(msgKubeconfigRelayStartFailed,
 			"The kubeconfig for the relay could not be written: "+err.Error())
 		return ""
 	}
 	id, err := relaysOf(meta).add(relay)
 	if err != nil {
 		relay.close()
-		resp.Diagnostics.AddError("Could not start the kubeconfig relay", err.Error())
+		resp.Diagnostics.AddError(msgKubeconfigRelayStartFailed, err.Error())
 		return ""
 	}
 	resp.Diagnostics.Append(resp.Private.SetKey(ctx, relayPrivateKey, []byte(strconv.Quote(id)))...)

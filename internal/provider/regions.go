@@ -100,7 +100,7 @@ func checkProjectRegion(ctx context.Context, meta *Meta, region string, diags *d
 	rows, err := meta.regions(ctx)
 	if err != nil {
 		tflog.Debug(ctx, "could not read the region list, so the project's region is left to the create",
-			map[string]any{"region": region, "error": redactDiagnosticText(err.Error())})
+			map[string]any{nameRegion: region, nameError: redactDiagnosticText(err.Error())})
 		return
 	}
 	for _, r := range rows {
@@ -119,7 +119,7 @@ func checkProjectRegion(ctx context.Context, meta *Meta, region string, diags *d
 		}
 	}
 	// Local: decided from the region list, which the platform answered.
-	diags.AddAttributeError(path.Root("region"), "This region can't hold a project",
+	diags.AddAttributeError(path.Root(nameRegion), "This region can't hold a project",
 		redactDiagnosticText(fmt.Sprintf("The platform creates a project only in a region whose `hostsProjects` "+
 			"is true, and %q %s. %s", region, why, whereProjectsGo(ctx, meta))))
 }

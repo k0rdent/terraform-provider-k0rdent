@@ -127,14 +127,14 @@ func (r *clusterResource) raiseStorage(ctx context.Context, h heldCluster, ceili
 			}
 			refusal := k0rdent.CheckResponse(got.HTTPResponse, got.Body)
 			if refusal == nil {
-				refusal = answeredWithout(got.HTTPResponse, "cluster")
+				refusal = answeredWithout(got.HTTPResponse, nameCluster)
 			}
 			addAdvisedError(&diags, "Could not raise the cluster's storage ceiling", advice, refusal)
 			return diags
 		}
 		tflog.Info(ctx, "the platform refused the storage ceiling raise while the cluster was settling, so "+
 			"it's sent again once the cluster settles", withRequestID(map[string]any{
-			"cluster": h.id, "attempt": attempt,
+			nameCluster: h.id, nameAttempt: attempt,
 		}, got.HTTPResponse, got.Body))
 		if err := r.waitForCluster(ctx, h, "the cluster to settle before raising its storage ceiling", h.reader("storage poll")); err != nil {
 			addClusterWaitError(&diags, "The cluster did not settle for its storage ceiling raise", changeKeepsRunning, err)

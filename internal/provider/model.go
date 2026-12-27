@@ -214,6 +214,17 @@ func stringListOrNull(ctx context.Context, p *[]string) (types.List, diag.Diagno
 	return types.ListValueFrom(ctx, types.StringType, *p)
 }
 
+// listedIDs preserves row order and omits null IDs.
+func listedIDs[M any](ctx context.Context, rows []M, id func(M) types.String) (types.List, diag.Diagnostics) {
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if value := id(row); !value.IsNull() {
+			ids = append(ids, value.ValueString())
+		}
+	}
+	return types.ListValueFrom(ctx, types.StringType, ids)
+}
+
 func stringMapOrNull(ctx context.Context, p *map[string]string) (types.Map, diag.Diagnostics) {
 	if p == nil {
 		return types.MapNull(types.StringType), nil
@@ -428,11 +439,11 @@ type sshUserModel struct {
 
 func sshUserObjectType() types.ObjectType {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
-		"username":            types.StringType,
-		"ssh_public_keys":     types.ListType{ElemType: types.StringType},
-		"ssh_public_key_refs": types.ListType{ElemType: types.StringType},
-		"sudo":                types.StringType,
-		"display_name":        types.StringType,
+		nameUsername:         types.StringType,
+		nameSSHPublicKeys:    types.ListType{ElemType: types.StringType},
+		nameSSHPublicKeyRefs: types.ListType{ElemType: types.StringType},
+		"sudo":               types.StringType,
+		nameDisplayName:      types.StringType,
 	}}
 }
 

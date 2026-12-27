@@ -18,6 +18,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
+const opDeleteCluster = "delete the cluster"
+
 // Nothing is undone on a failed wait, so the operation keeps running. Only a
 // destroy and the cancel action cancel it. A create whose wait stops is
 // resume.go's to report.
@@ -54,7 +56,7 @@ func addClusterWaitError(diags *diag.Diagnostics, summary, advice string, err er
 func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, record createRecord, diags *diag.Diagnostics) {
 	var prior, id, onBusy, onCreate types.String
 	// Not worth failing a plan over: a state that can't be read warns nobody.
-	if st.GetAttribute(ctx, path.Root("state"), &prior).HasError() ||
+	if st.GetAttribute(ctx, path.Root(nameState), &prior).HasError() ||
 		st.GetAttribute(ctx, path.Root("id"), &id).HasError() ||
 		st.GetAttribute(ctx, path.Root(onDestroyBusyAttribute), &onBusy).HasError() ||
 		st.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreate).HasError() {
@@ -90,135 +92,207 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, record createRecord,
 // delete is asked at most maxDeleteAsks times, but one that follows a wait for
 // an operation doesn't count, since another run can start an operation in the gap.
 func (r *clusterResource) startDelete(ctx context.Context, h heldCluster, onBusy string, keep bool, mark createRecord, diags *diag.Diagnostics) bool {
-	var refused *k0rdent.DeleteClusterResponse
-	cancelled := false
-	waits := 0
-	another := ""
-	gone := false
-	read := h.nowReader(func(_ context.Context, a clusterAnswer) (clusterNow, error) {
-		if a.kind == clusterGone {
-			gone = true
-			return clusterNow{}, nil
-		}
-		now := a.snapshot()
-		if mark.failed() && (a.kind != clusterSame || !mark.matchesOperation(now)) {
-			return clusterNow{}, errors.New("the cluster changed since the plan. Plan again before deleting it")
-		}
-		switch a.kind {
-		case clusterAnother:
-			another = a.uid
-			return clusterNow{another: another}, nil
-		case clusterNoUID:
-			return clusterNow{}, errors.New("the cluster read returned no UID, so the recorded UID can't be confirmed. Plan again before deleting it")
-		}
-		return now, nil
-	})
-	defer func() {
-		if another != "" {
-			addAnotherObjectAtDestroy(diags, "cluster", h.id, h.uid, another)
-		}
-	}()
-	ctx = h.withResendConfirm(ctx, read, "the cluster under the id isn't the one this state holds")
-	// A destroy that stopped waiting left the cluster `deleting`, and another
-	// DELETE is answered 409, so that delete is waited out. Without a held UID a
-	// failed read is left to the DELETE, but with one the read is what tells this
-	// cluster from another made under the id.
-	now, err := read(ctx)
-	if err != nil && h.uid != "" {
-		addWaitError(diags, "Could not read the cluster before deleting it", err)
-		return false
+	d := &clusterDelete{r: r, h: h, onBusy: onBusy, keep: keep, mark: mark, diags: diags}
+	d.read = h.nowReader(d.observe)
+	defer d.reportAnother()
+	ctx = h.withResendConfirm(ctx, d.read, "the cluster under the id isn't the one this state holds")
+	if next := d.preread(ctx); next != deleteNextAsk {
+		return next == deleteNextWait
 	}
-	if err == nil {
-		switch {
-		case !now.found:
-			return false
-		case now.state == k0rdent.ClusterStateDeleting:
-			tflog.Info(ctx, "the cluster is already being deleted, so that delete is waited out rather than sent again",
-				map[string]any{"cluster": h.id})
-			return true
-		}
-	}
-	for asked := 0; asked < maxDeleteAsks; {
-		if another != "" || gone {
-			return false
-		}
-		deleted, err := r.meta.Client.DeleteClusterWithResponse(ctx, h.target.region, h.target.project, h.id)
-		var answer *http.Response
-		if deleted != nil {
-			answer = deleted.HTTPResponse
-		}
-		if h.uid != "" && unanswered(answer, err) && ctx.Err() == nil {
-			// The transport doesn't resend this (confirmBeforeResend), so a read of
-			// the held UID says what it did: settled under it means nothing landed
-			// and the DELETE goes again, and one that did land is answered 409.
-			current, readErr := read(ctx)
-			// Only a 504 or a drop is sent again here: the transport already
-			// resent a 429 or a 503 as far as it would.
-			settled := (current.state == k0rdent.ClusterStateActive || current.state == k0rdent.ClusterStateFailed) &&
-				gatewayOrDrop(answer, err)
-			switch {
-			case readErr != nil:
-			case !current.found || current.state == k0rdent.ClusterStateDeleting:
-				return current.found
-			case settled && asked+1 < maxDeleteAsks:
-				asked++
-				continue
-			case settled:
-				addAdvisedError(diags, "Could not delete the cluster", fmt.Sprintf("The platform didn't say whether it "+
-					"took the delete, %d times, and the cluster still reads `%s` under the UID this state holds. "+
-					"Nothing more was sent. Run `terraform destroy` again: it reads the cluster first, and waits "+
-					"for a delete already under way.", maxDeleteAsks, current.state), deleteAnswer(answer, deleted, err))
-				return false
-			}
-		}
-		switch {
-		case err != nil:
-			addAPIError(diags, "delete the cluster", nil, nil, err)
-			return false
-		case isNotFound(deleted.HTTPResponse, deleted.Body):
-			return false
-		case deleted.HTTPResponse != nil && deleted.HTTPResponse.StatusCode < 300:
-			return true
-		case deleted.HTTPResponse == nil || deleted.HTTPResponse.StatusCode != http.StatusConflict:
-			addAPIError(diags, "delete the cluster", deleted.HTTPResponse, deleted.Body, nil)
-			return false
-		}
-		refused = deleted
+	return d.ask(ctx)
+}
 
-		current, err := read(ctx)
-		if err != nil {
-			addWaitError(diags, "Could not read the cluster after the platform refused to delete it", err)
+// clusterDelete is one destroy's delete. It owns the reads, the bounded asks,
+// the waits that don't count against them and whether an operation was
+// already cancelled, so none of that outlives the Delete call.
+type clusterDelete struct {
+	r      *clusterResource
+	h      heldCluster
+	onBusy string
+	keep   bool
+	mark   createRecord
+	diags  *diag.Diagnostics
+	read   clusterNowRead
+
+	asked, waits int
+	cancelled    bool
+	refused      *k0rdent.DeleteClusterResponse
+	// another is the UID of a cluster read under the id that isn't this one,
+	// and gone a read that found none. Either ends the destroy.
+	another string
+	gone    bool
+}
+
+// deleteNext is what one step of a destroy leaves it to do.
+type deleteNext uint8
+
+const (
+	// deleteNextStop has nothing to wait for, deleted or refused.
+	deleteNextStop deleteNext = iota
+	// deleteNextWait has a delete under way to wait out.
+	deleteNextWait
+	// deleteNextAsk sends deleteCluster (again).
+	deleteNextAsk
+)
+
+func (d *clusterDelete) observe(_ context.Context, a clusterAnswer) (clusterNow, error) {
+	if a.kind == clusterGone {
+		d.gone = true
+		return clusterNow{}, nil
+	}
+	now := a.snapshot()
+	if d.mark.failed() && (a.kind != clusterSame || !d.mark.matchesOperation(now)) {
+		return clusterNow{}, errors.New("the cluster changed since the plan. Plan again before deleting it")
+	}
+	switch a.kind {
+	case clusterAnother:
+		d.another = a.uid
+		return clusterNow{another: d.another}, nil
+	case clusterNoUID:
+		return clusterNow{}, errors.New("the cluster read returned no UID, so the recorded UID can't be confirmed. Plan again before deleting it")
+	}
+	return now, nil
+}
+
+func (d *clusterDelete) reportAnother() {
+	if d.another != "" {
+		addAnotherObjectAtDestroy(d.diags, nameCluster, d.h.id, d.h.uid, d.another)
+	}
+}
+
+// preread reads the cluster before any DELETE. A destroy that stopped waiting
+// left the cluster `deleting`, and another DELETE is answered 409, so that
+// delete is waited out. Without a held UID a failed read is left to the
+// DELETE, but with one the read is what tells this cluster from another made
+// under the id.
+func (d *clusterDelete) preread(ctx context.Context) deleteNext {
+	now, err := d.read(ctx)
+	switch {
+	case err != nil && d.h.uid != "":
+		addWaitError(d.diags, "Could not read the cluster before deleting it", err)
+		return deleteNextStop
+	case err != nil:
+		return deleteNextAsk
+	case !now.found:
+		return deleteNextStop
+	case now.state == k0rdent.ClusterStateDeleting:
+		tflog.Info(ctx, "the cluster is already being deleted, so that delete is waited out rather than sent again",
+			map[string]any{nameCluster: d.h.id})
+		return deleteNextWait
+	}
+	return deleteNextAsk
+}
+
+// ask sends deleteCluster until the platform takes it, refuses it for good or
+// the cluster under the id stops being this one.
+func (d *clusterDelete) ask(ctx context.Context) bool {
+	for d.asked < maxDeleteAsks {
+		if d.another != "" || d.gone {
 			return false
 		}
-		if !current.found {
-			return false
-		}
-		switch afterRefusedDelete(current.state, cancelled, onBusy) {
-		case deleteWaits:
-			return true
-		case deleteAsksAgain:
-			asked++
-		case deleteGivesUp:
-			addAPIError(diags, "delete the cluster", refused.HTTPResponse, refused.Body, nil)
-			return false
-		case deleteCancelsFirst:
-			if !r.cancelOperation(ctx, h.target, h.id, read, current, diags) {
-				return false
-			}
-			cancelled = true
-			asked++
-		case deleteAwaitsOperation:
-			if !r.awaitOperation(ctx, h.id, read, current, waits, keep, diags) {
-				return false
-			}
-			waits++
-		default:
-			addWaitError(diags, "Could not delete the cluster", unknownStateError("cluster", string(current.state)))
-			return false
+		if next := d.send(ctx); next != deleteNextAsk {
+			return next == deleteNextWait
 		}
 	}
-	addAPIError(diags, "delete the cluster", refused.HTTPResponse, refused.Body, nil)
+	addAPIError(d.diags, opDeleteCluster, d.refused.HTTPResponse, d.refused.Body, nil)
 	return false
+}
+
+func (d *clusterDelete) send(ctx context.Context) deleteNext {
+	deleted, err := d.r.meta.Client.DeleteClusterWithResponse(ctx, d.h.target.region, d.h.target.project, d.h.id)
+	if next, decided := d.confirmUnanswered(ctx, deleted, err); decided {
+		return next
+	}
+	switch {
+	case err != nil:
+		addAPIError(d.diags, opDeleteCluster, nil, nil, err)
+		return deleteNextStop
+	case isNotFound(deleted.HTTPResponse, deleted.Body):
+		return deleteNextStop
+	case deleted.HTTPResponse != nil && deleted.HTTPResponse.StatusCode < 300:
+		return deleteNextWait
+	case deleted.HTTPResponse == nil || deleted.HTTPResponse.StatusCode != http.StatusConflict:
+		addAPIError(d.diags, opDeleteCluster, deleted.HTTPResponse, deleted.Body, nil)
+		return deleteNextStop
+	}
+	d.refused = deleted
+	return d.afterConflict(ctx)
+}
+
+// confirmUnanswered reads the held UID after a DELETE the platform didn't
+// answer. The transport doesn't resend this (confirmBeforeResend), so the read
+// says what it did: settled under it means nothing landed and the DELETE goes
+// again, and one that did land is answered 409. It reports false when the
+// answer is left to the ordinary handling.
+func (d *clusterDelete) confirmUnanswered(ctx context.Context, deleted *k0rdent.DeleteClusterResponse, err error) (deleteNext, bool) {
+	var answer *http.Response
+	if deleted != nil {
+		answer = deleted.HTTPResponse
+	}
+	if d.h.uid == "" || !unanswered(answer, err) || ctx.Err() != nil {
+		return deleteNextStop, false
+	}
+	current, readErr := d.read(ctx)
+	// Only a 504 or a drop is sent again here: the transport already
+	// resent a 429 or a 503 as far as it would.
+	settled := (current.state == k0rdent.ClusterStateActive || current.state == k0rdent.ClusterStateFailed) &&
+		gatewayOrDrop(answer, err)
+	switch {
+	case readErr != nil:
+		return deleteNextStop, false
+	case !current.found:
+		return deleteNextStop, true
+	case current.state == k0rdent.ClusterStateDeleting:
+		return deleteNextWait, true
+	case settled && d.asked+1 < maxDeleteAsks:
+		d.asked++
+		return deleteNextAsk, true
+	case settled:
+		addAdvisedError(d.diags, "Could not delete the cluster", fmt.Sprintf("The platform didn't say whether it "+
+			"took the delete, %d times, and the cluster still reads `%s` under the UID this state holds. "+
+			"Nothing more was sent. Run `terraform destroy` again: it reads the cluster first, and waits "+
+			"for a delete already under way.", maxDeleteAsks, current.state), deleteAnswer(answer, deleted, err))
+		return deleteNextStop, true
+	}
+	return deleteNextStop, false
+}
+
+// afterConflict reads the cluster again once the platform refused the delete
+// with a 409, and cancels or waits out a running operation as
+// `on_destroy_busy` says.
+func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
+	current, err := d.read(ctx)
+	if err != nil {
+		addWaitError(d.diags, "Could not read the cluster after the platform refused to delete it", err)
+		return deleteNextStop
+	}
+	if !current.found {
+		return deleteNextStop
+	}
+	switch afterRefusedDelete(current.state, d.cancelled, d.onBusy) {
+	case deleteWaits:
+		return deleteNextWait
+	case deleteAsksAgain:
+		d.asked++
+	case deleteGivesUp:
+		addAPIError(d.diags, opDeleteCluster, d.refused.HTTPResponse, d.refused.Body, nil)
+		return deleteNextStop
+	case deleteCancelsFirst:
+		if !d.r.cancelOperation(ctx, d.h.target, d.h.id, d.read, current, d.diags) {
+			return deleteNextStop
+		}
+		d.cancelled = true
+		d.asked++
+	case deleteAwaitsOperation:
+		if !d.r.awaitOperation(ctx, d.h.id, d.read, current, d.waits, d.keep, d.diags) {
+			return deleteNextStop
+		}
+		d.waits++
+	default:
+		addWaitError(d.diags, "Could not delete the cluster", unknownStateError(nameCluster, string(current.state)))
+		return deleteNextStop
+	}
+	return deleteNextAsk
 }
 
 // gatewayOrDrop is an answer that doesn't say whether the platform acted: a
@@ -256,7 +330,7 @@ func (r *clusterResource) awaitOperation(ctx context.Context, id string, read fu
 		}
 	}
 	tflog.Info(ctx, "waiting for the cluster's in-flight operation to finish so that it can be deleted",
-		map[string]any{"cluster": id, "state": string(now.state), "execution": now.execution, "waited": waited})
+		map[string]any{nameCluster: id, nameState: string(now.state), nameExecution: now.execution, "waited": waited})
 	err := waitFor(ctx, r.meta.Wait, "the cluster's operation to finish", func(ctx context.Context) (bool, error) {
 		after, readErr := read(ctx)
 		if readErr != nil || !after.found {
@@ -278,7 +352,7 @@ func (r *clusterResource) awaitOperation(ctx context.Context, id string, read fu
 // destroy cancels the one now running, once.
 func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTarget, id string, read func(context.Context) (clusterNow, error), now clusterNow, diags *diag.Diagnostics) bool {
 	from := now.state
-	fields := map[string]any{"cluster": id, "state": string(from), "execution": now.execution}
+	fields := map[string]any{nameCluster: id, nameState: string(from), nameExecution: now.execution}
 	tflog.Info(ctx, "cancelling the cluster's in-flight operation so that it can be deleted", fields)
 
 	refusedOnce := false
@@ -326,7 +400,7 @@ func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTar
 			if readErr == nil && again.execution != "" && again.execution != now.execution {
 				if !refusedOnce {
 					tflog.Info(ctx, "the cluster began another operation before the cancel, cancelling that one",
-						map[string]any{"cluster": id, "was": now.execution, "now": again.execution})
+						map[string]any{nameCluster: id, "was": now.execution, "now": again.execution})
 					refusedOnce = true
 					now = again
 					from = again.state
@@ -341,7 +415,7 @@ func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTar
 		}
 		refusal := k0rdent.CheckResponse(got.HTTPResponse, got.Body)
 		if refusal == nil {
-			refusal = answeredWithout(got.HTTPResponse, "cluster")
+			refusal = answeredWithout(got.HTTPResponse, nameCluster)
 		}
 		addAdvisedError(diags, "Could not cancel the cluster's in-flight operation", advice, refusal)
 		return false

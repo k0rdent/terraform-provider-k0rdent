@@ -33,9 +33,9 @@ func addressPool(ctx context.Context, m *Meta, region, id string) (k0rdent.Addre
 	return m.addressPools.get(region+"/"+id, func() (k0rdent.AddressPool, bool) {
 		got, err := m.Client.GetAddressPoolWithResponse(ctx, region, id)
 		if err != nil || got.JSON200 == nil {
-			fields := map[string]any{"region": region, "pool": id}
+			fields := map[string]any{nameRegion: region, "pool": id}
 			if err != nil {
-				fields["error"] = redactDiagnosticText(err.Error())
+				fields[nameError] = redactDiagnosticText(err.Error())
 			}
 			tflog.Debug(ctx, "could not read the subnet's address pool", fields)
 			return k0rdent.AddressPool{}, false
@@ -55,9 +55,9 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	}
 	var pool, region types.String
 	var length types.Int64
-	if resp.Plan.GetAttribute(ctx, path.Root("address_pool"), &pool).HasError() ||
-		resp.Plan.GetAttribute(ctx, path.Root("prefix_length"), &length).HasError() ||
-		resp.Plan.GetAttribute(ctx, path.Root("region"), &region).HasError() {
+	if resp.Plan.GetAttribute(ctx, path.Root(nameAddressPool), &pool).HasError() ||
+		resp.Plan.GetAttribute(ctx, path.Root(namePrefixLength), &length).HasError() ||
+		resp.Plan.GetAttribute(ctx, path.Root(nameRegion), &region).HasError() {
 		return
 	}
 	if pool.IsUnknown() || pool.IsNull() || length.IsUnknown() || length.IsNull() {
@@ -66,8 +66,8 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	if !req.State.Raw.IsNull() {
 		var priorPool types.String
 		var priorLength types.Int64
-		if req.State.GetAttribute(ctx, path.Root("address_pool"), &priorPool).HasError() ||
-			req.State.GetAttribute(ctx, path.Root("prefix_length"), &priorLength).HasError() {
+		if req.State.GetAttribute(ctx, path.Root(nameAddressPool), &priorPool).HasError() ||
+			req.State.GetAttribute(ctx, path.Root(namePrefixLength), &priorLength).HasError() {
 			return
 		}
 		if priorPool.Equal(pool) && priorLength.Equal(length) {
@@ -91,10 +91,10 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 // be one plain path segment, since a URI's segments arrive unescaped.
 func addressPoolRef(ref string, region types.String) (string, string, bool) {
 	if p, ok := addressPoolRoute.params(ref); ok {
-		if !pathSegment.MatchString(p["region"]) || !pathSegment.MatchString(p["id"]) {
+		if !pathSegment.MatchString(p[nameRegion]) || !pathSegment.MatchString(p["id"]) {
 			return "", "", false
 		}
-		return p["region"], p["id"], true
+		return p[nameRegion], p["id"], true
 	}
 	if pathSegment.MatchString(ref) && !region.IsUnknown() && region.ValueString() != "" {
 		return region.ValueString(), ref, true
@@ -107,7 +107,7 @@ func addressPoolRef(ref string, region types.String) (string, string, bool) {
 // out isn't checked.
 func subnetPoolProblems(id string, pool k0rdent.AddressPool, length int64) diag.Diagnostics {
 	var diags diag.Diagnostics
-	at := path.Root("prefix_length")
+	at := path.Root(namePrefixLength)
 	minLen, maxLen := pool.MinPrefixLength, pool.MaxPrefixLength
 	if (minLen != nil && length < int64(*minLen)) || (maxLen != nil && length > int64(*maxLen)) {
 		diags.AddAttributeError(at, "The subnet's prefix_length is outside its address pool's range",

@@ -18,7 +18,7 @@ var (
 	_ datasource.DataSourceWithConfigure = (*rolesDataSource)(nil)
 )
 
-const rolesDataSourceSuffix = "roles"
+const rolesDataSourceSuffix = nameRoles
 
 func newRolesDataSource() datasource.DataSource { return &rolesDataSource{} }
 
@@ -59,20 +59,20 @@ func (d *rolesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 			"them, are role `id`s such as `compute-admin`. This is where to read what each one is. A role " +
 			"can be bound only at the tiers its `scopes` list.",
 		Attributes: map[string]schema.Attribute{
-			"organization_id": schema.StringAttribute{
+			nameOrganizationID: schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "The organization whose roles to list.",
 				Validators:          idValidators(),
 			},
-			"scope": schema.StringAttribute{
+			nameScope: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Only return roles that can be bound at this tier: " +
 					enumProse(k0rdent.RoleScopesValues()) + ". Filtered by the provider, after the whole list is read.",
 				Validators: []validator.String{oneOfEnum(k0rdent.RoleScopesValues())},
 			},
-			"display_name_regex": displayNameRegexAttribute("roles"),
+			nameDisplayNameRegex: displayNameRegexAttribute(nameRoles),
 			// A List because a catalog has to be indexable and a Set is not.
-			"roles": schema.ListNestedAttribute{
+			nameRoles: schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The roles, sorted by `id`. Address them with `for_each` rather " +
 					"than an index: a new role shifts every index after it.",
@@ -82,15 +82,15 @@ func (d *rolesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 							Computed:            true,
 							MarkdownDescription: "The id a service account's `roles` list.",
 						},
-						"display_name": schema.StringAttribute{
+						nameDisplayName: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "Human-readable name the role is shown under.",
 						},
-						"description": schema.StringAttribute{
+						nameDescription: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "What the role is for, if the platform says.",
 						},
-						"scopes": schema.ListAttribute{
+						nameScopes: schema.ListAttribute{
 							Computed:            true,
 							ElementType:         types.StringType,
 							MarkdownDescription: "The tiers the role can be bound at: `platform`, `org`, `project`.",
@@ -130,7 +130,7 @@ func (d *rolesDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		return
 	}
 	var params k0rdent.ListRolesParams
-	roles, ok := listByOffset(&resp.Diagnostics, "roles", func(r k0rdent.Role) string { return r.Id },
+	roles, ok := listByOffset(&resp.Diagnostics, nameRoles, func(r k0rdent.Role) string { return r.Id },
 		func(offset, limit int32) (page[k0rdent.Role], error) {
 			params.Offset, params.Limit = &offset, &limit
 			got, err := d.meta.Client.ListRolesWithResponse(ctx, org, &params)

@@ -61,10 +61,10 @@ type fileStoreDataConsumerModel struct {
 
 func fileStoreDataConsumerType() attr.Type {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
-		"state":              types.StringType,
-		"state_reason":       types.StringType,
-		"state_message":      types.StringType,
-		"resolved_addresses": types.SetType{ElemType: types.StringType},
+		nameState:             types.StringType,
+		nameStateReason:       types.StringType,
+		nameStateMessage:      types.StringType,
+		nameResolvedAddresses: types.SetType{ElemType: types.StringType},
 	}}
 }
 
@@ -74,14 +74,14 @@ func (d *fileStoreDataSource) Metadata(_ context.Context, _ datasource.MetadataR
 
 func (d *fileStoreDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	exportAttrs := map[string]schema.Attribute{
-		"path":     schema.StringAttribute{Computed: true, MarkdownDescription: "Export path on the server."},
-		"server":   schema.StringAttribute{Computed: true, MarkdownDescription: "Address of the storage server."},
-		"protocol": schema.StringAttribute{Computed: true, MarkdownDescription: "Protocol the export is served over."},
-		"options":  schema.StringAttribute{Computed: true, MarkdownDescription: "Mount options the platform recommends."},
+		"path":       schema.StringAttribute{Computed: true, MarkdownDescription: descExportPath},
+		nameServer:   schema.StringAttribute{Computed: true, MarkdownDescription: descStorageServer},
+		nameProtocol: schema.StringAttribute{Computed: true, MarkdownDescription: descExportProtocol},
+		nameOptions:  schema.StringAttribute{Computed: true, MarkdownDescription: descMountOptions},
 	}
 	listedExportAttrs := map[string]schema.Attribute{
-		"preferred": schema.BoolAttribute{Computed: true, MarkdownDescription: "Whether this is the location to prefer."},
-		"admin_only": schema.BoolAttribute{
+		namePreferred: schema.BoolAttribute{Computed: true, MarkdownDescription: "Whether this is the location to prefer."},
+		nameAdminOnly: schema.BoolAttribute{
 			Computed:            true,
 			MarkdownDescription: "Whether this location is meant for the operator rather than for tenant hosts.",
 		},
@@ -103,33 +103,33 @@ func (d *fileStoreDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 				MarkdownDescription: "File store name.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"region":  dataSourceRegionAttribute(),
-			"project": dataSourceProjectAttribute(),
+			nameRegion:  dataSourceRegionAttribute(),
+			nameProject: dataSourceProjectAttribute(),
 			"share_type": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "The share type this store was provisioned from.",
 			},
-			"display_name": readDisplayNameAttribute(),
-			"description":  readDescriptionAttribute(),
-			"self_link": schema.StringAttribute{
+			nameDisplayName: readDisplayNameAttribute(),
+			nameDescription: readDescriptionAttribute(),
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this store.",
 			},
-			"capacity_gib": schema.Int64Attribute{
+			nameCapacityGiB: schema.Int64Attribute{
 				Computed: true,
 				MarkdownDescription: "Declared capacity, in binary gibibytes. It is what the store is " +
 					"accounted at rather than a hard quota: the storage behind this API does not " +
 					"enforce it, so a store can consume beyond it.",
 			},
-			"state": schema.StringAttribute{
+			nameState: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Lifecycle state. `active` is settled and mountable.",
 			},
-			"state_reason": schema.StringAttribute{
+			nameStateReason: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Machine-readable cause of the current state, when the platform gives one.",
 			},
-			"state_message": schema.StringAttribute{
+			nameStateMessage: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "The platform's own explanation of the current state. Read it, do not branch on it.",
 			},
@@ -159,19 +159,19 @@ func (d *fileStoreDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 					"the machines it was written against, so it is not necessarily an outage.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"state": schema.StringAttribute{
+						nameState: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "`creating`, `active`, `deleting` or `failed`.",
 						},
-						"state_reason": schema.StringAttribute{
+						nameStateReason: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "Machine-readable cause, upper-cased. Stable enough to branch on.",
 						},
-						"state_message": schema.StringAttribute{
+						nameStateMessage: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "Why this consumer is in this state. Read it, do not branch on it.",
 						},
-						"resolved_addresses": schema.SetAttribute{
+						nameResolvedAddresses: schema.SetAttribute{
 							Computed:    true,
 							ElementType: types.StringType,
 							MarkdownDescription: "The addresses this consumer resolved to, which is " +

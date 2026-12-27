@@ -125,10 +125,10 @@ func setImportedScope(ctx context.Context, meta *Meta, region, project string, s
 		}
 	}
 	if region != "" {
-		diags.Append(state.SetAttribute(ctx, path.Root("region"), region)...)
+		diags.Append(state.SetAttribute(ctx, path.Root(nameRegion), region)...)
 	}
 	if project != "" {
-		diags.Append(state.SetAttribute(ctx, path.Root("project"), project)...)
+		diags.Append(state.SetAttribute(ctx, path.Root(nameProject), project)...)
 	}
 }
 
@@ -136,8 +136,8 @@ func setImportedScope(ctx context.Context, meta *Meta, region, project string, s
 // wait. A failed wait leaves a tainted row, and without the scope the next
 // refresh reads the provider's project and drops a resource that still exists.
 func setCreatedScope(ctx context.Context, target clusterTarget, state *tfsdk.State, diags *diag.Diagnostics) {
-	diags.Append(state.SetAttribute(ctx, path.Root("region"), target.region)...)
-	diags.Append(state.SetAttribute(ctx, path.Root("project"), target.project)...)
+	diags.Append(state.SetAttribute(ctx, path.Root(nameRegion), target.region)...)
+	diags.Append(state.SetAttribute(ctx, path.Root(nameProject), target.project)...)
 }
 
 // warnScopeMoves fires when a plan moves a resource only because its
@@ -163,8 +163,8 @@ func modifyScopePlan(ctx context.Context, meta *Meta, req resource.ModifyPlanReq
 		name  string
 		deflt string
 	}{
-		{"region", meta.Region},
-		{"project", meta.Project},
+		{nameRegion, meta.Region},
+		{nameProject, meta.Project},
 	} {
 		p := path.Root(attr.name)
 
@@ -199,8 +199,8 @@ func modifyScopePlan(ctx context.Context, meta *Meta, req resource.ModifyPlanReq
 	// when the project list says where the project is. See region_mismatch.go.
 	if req.State.Raw.IsNull() || len(resp.RequiresReplace) > 0 {
 		var region, project types.String
-		if resp.Plan.GetAttribute(ctx, path.Root("region"), &region).HasError() ||
-			resp.Plan.GetAttribute(ctx, path.Root("project"), &project).HasError() {
+		if resp.Plan.GetAttribute(ctx, path.Root(nameRegion), &region).HasError() ||
+			resp.Plan.GetAttribute(ctx, path.Root(nameProject), &project).HasError() {
 			return
 		}
 		if !region.IsUnknown() && !project.IsUnknown() {
@@ -289,7 +289,7 @@ func (m *Meta) projectRegion(ctx context.Context, project string) (string, bool)
 		rows, err := readProjects(ctx, m, k0rdent.ListProjectsParams{Search: &search})
 		if err != nil {
 			tflog.Debug(ctx, "could not read the project list for the project's region",
-				map[string]any{"project": project, "error": redactDiagnosticText(err.Error())})
+				map[string]any{nameProject: project, nameError: redactDiagnosticText(err.Error())})
 			return projectRegionAnswer{}, false
 		}
 		answer := projectRegionAnswer{}
@@ -320,7 +320,7 @@ func checkRegionMatchesProject(ctx context.Context, meta *Meta, region, project 
 		return
 	}
 	// Local: decided from the project list, which the platform answered.
-	diags.AddAttributeError(path.Root("region"), "This resource's region isn't its project's",
+	diags.AddAttributeError(path.Root(nameRegion), "This resource's region isn't its project's",
 		redactDiagnosticText(fmt.Sprintf("Project %q is in region %q, and this resource would be created in "+
 			"%q. A project is locked to one region, and the platform refuses every request for it in another, "+
 			"so set `region` to %q here, or in the provider block.", project, home, region, home)))
@@ -339,7 +339,7 @@ func remoteVPCURI(target clusterTarget, remote string) string {
 	if strings.Contains(remote, "/") {
 		return remote
 	}
-	return vpcRoute.path(map[string]string{"region": target.region, "project": target.project, "id": remote})
+	return vpcRoute.path(map[string]string{nameRegion: target.region, nameProject: target.project, "id": remote})
 }
 
 // remoteVPCTarget is the scope and id of the VPC `remote_vpc` names, read
@@ -349,5 +349,5 @@ func remoteVPCTarget(local clusterTarget, remote string) (clusterTarget, string,
 	if !ok {
 		return clusterTarget{}, "", false
 	}
-	return clusterTarget{region: p["region"], project: p["project"]}, p["id"], true
+	return clusterTarget{region: p[nameRegion], project: p[nameProject]}, p["id"], true
 }

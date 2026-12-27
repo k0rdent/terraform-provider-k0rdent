@@ -134,11 +134,11 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 			"Requires `region` and `project` on the provider.",
 		Blocks: map[string]schema.Block{
 			// No Update: the API has no operation for one.
-			"timeouts": timeouts.Block(ctx, timeouts.Opts{Create: true, Delete: true}),
+			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{Create: true, Delete: true}),
 		},
 		Attributes: map[string]schema.Attribute{
-			"region":  regionAttribute(),
-			"project": projectAttribute(),
+			nameRegion:  regionAttribute(),
+			nameProject: projectAttribute(),
 			// Optional+Computed: the provider generates a name when one is
 			// omitted, and the name is immutable.
 			"id": schema.StringAttribute{
@@ -161,7 +161,7 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 				PlanModifiers: replaceString,
 				Validators:    []validator.String{urlSafeIdentifier},
 			},
-			"remote_vpc": schema.StringAttribute{
+			nameRemoteVPC: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "The counterpart VPC: its id, for one in this peering's own " +
 					"region and project, or its `self_link`, for one anywhere else.\n\n" +
@@ -183,14 +183,14 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 					"Replaces the peering unless the new value names the same VPC.")},
 				Validators: []validator.String{remoteVPCReference},
 			},
-			"display_name": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Human-friendly name. The API has no update for a peering, so even this can't change in place.",
 				PlanModifiers:       replaceString,
 			},
-			"description": schema.StringAttribute{
+			nameDescription: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Free-form text describing it, for people to read.",
+				MarkdownDescription: descFreeForm,
 				PlanModifiers:       replaceString,
 			},
 			"tags": schema.MapAttribute{
@@ -210,13 +210,13 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 					"Always in this resource's own project.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"state": schema.StringAttribute{
+			nameState: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Lifecycle state **of this side only**. `active` means this " +
 					"declaration is applied on the fabric. It says nothing about whether the " +
 					"counterpart has been declared or whether traffic flows.",
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this peering.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -232,7 +232,7 @@ func (r *vpcPeeringResource) Configure(_ context.Context, req resource.Configure
 
 func (r *vpcPeeringResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	modifyScopePlan(ctx, r.meta, req, resp)
-	warnHeldVPCWrite(ctx, r.meta, req, resp, "vpc", "remote_vpc")
+	warnHeldVPCWrite(ctx, r.meta, req, resp, "vpc", nameRemoteVPC)
 	planTagsAllAtCreation(ctx, r.meta, vpcPeeringKind, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
@@ -311,13 +311,13 @@ func (r *vpcPeeringResource) Create(ctx context.Context, req resource.CreateRequ
 				return createTokenOf(got.JSON200.Tags), uidOf(got.JSON200.Uid)
 			})
 		},
-		busy: newBusyRetry("createVPCPeering", r.meta.Wait, r.dependencies(target, vpc, remote)...),
+		busy: newBusyRetry(operationCreateVPCPeering, r.meta.Wait, r.dependencies(target, vpc, remote)...),
 		refused: func(diags *diag.Diagnostics, resp *http.Response, body []byte) bool {
 			return addMissingVPCError(diags, "create the VPC peering", target, resp, body, vpc, remote)
 		},
 	}
 	created, ok := createFinish[vpcPeeringModel]{
-		operation: "createVPCPeering", target: target,
+		operation: operationCreateVPCPeering, target: target,
 		parentAttr: "vpc", parentID: vpc,
 		waitSummary: "This side of the VPC peering did not become active",
 		wait: func(ctx context.Context, id string) error {
@@ -371,9 +371,9 @@ func (r *vpcPeeringResource) counterpart(ctx context.Context, target clusterTarg
 		unchecked(fmt.Sprintf("%q isn't a VPC's self_link, so its peerings couldn't be listed", remote))
 		return diags
 	}
-	if p["region"] != target.region || p["project"] != target.project {
+	if p[nameRegion] != target.region || p[nameProject] != target.project {
 		unchecked(fmt.Sprintf("That VPC is in project %q of region %q, outside the region and project "+
-			"this peering is in, which is all the provider reads, so its peerings weren't listed", p["project"], p["region"]))
+			"this peering is in, which is all the provider reads, so its peerings weren't listed", p[nameProject], p[nameRegion]))
 		return diags
 	}
 	listed, err := readVPCPeerings(ctx, r.meta, target, p["id"])
@@ -389,7 +389,7 @@ func (r *vpcPeeringResource) counterpart(ctx context.Context, target clusterTarg
 	var pending *k0rdent.VPCPeering
 	for i, peer := range listed {
 		back, ok := vpcRoute.params(deref(peer.RemoteVpc))
-		if !ok || back["region"] != target.region || back["project"] != target.project || back["id"] != vpc {
+		if !ok || back[nameRegion] != target.region || back[nameProject] != target.project || back["id"] != vpc {
 			continue
 		}
 		if stateString(peer.State) == string(k0rdent.VPCPeeringStateActive) {
@@ -512,7 +512,7 @@ func (r *vpcPeeringResource) read(ctx context.Context, target clusterTarget, vpc
 // it isn't read, and this token may not be able to read it anyway.
 func (r *vpcPeeringResource) dependencies(target clusterTarget, vpc, remote string) []dependency {
 	deps := []dependency{vpcDependency(r.meta, target, vpc)}
-	if p, ok := vpcRoute.params(remote); ok && p["region"] == target.region && p["project"] == target.project && p["id"] != vpc {
+	if p, ok := vpcRoute.params(remote); ok && p[nameRegion] == target.region && p[nameProject] == target.project && p["id"] != vpc {
 		deps = append(deps, vpcDependency(r.meta, target, p["id"]))
 	}
 	return deps
@@ -540,8 +540,8 @@ func remoteVPCRequiresReplace(ctx context.Context, req planmodifier.StringReques
 		return
 	}
 	var region, project types.String
-	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("region"), &region)...)
-	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("project"), &project)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(nameRegion), &region)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(nameProject), &project)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}

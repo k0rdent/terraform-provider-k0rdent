@@ -131,13 +131,13 @@ func (d *webhookDeliveriesDataSource) Schema(_ context.Context, _ datasource.Sch
 				MarkdownDescription: "The subscription's id, as the `id` of the resource or either data source reports it.",
 				Validators:          []validator.String{subscriptionID},
 			},
-			"limit": schema.Int64Attribute{
+			nameLimit: schema.Int64Attribute{
 				Optional: true,
 				MarkdownDescription: fmt.Sprintf("How many of the newest deliveries to read, across as many "+
 					"pages as that takes. %d when unset, the platform's own default page.", webhookDeliveriesDefault),
 				Validators: []validator.Int64{int64validator.Between(1, webhookDeliveriesMax)},
 			},
-			"status": schema.StringAttribute{
+			nameStatus: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Return only the deliveries whose `status` is this value. Filtered in " +
 					"the provider, among the newest `limit` deliveries: the list operation takes no such filter.",
@@ -151,7 +151,7 @@ func (d *webhookDeliveriesDataSource) Schema(_ context.Context, _ datasource.Sch
 						Computed:            true,
 						MarkdownDescription: "The delivery's id, a UUID.",
 					},
-					"status": schema.StringAttribute{
+					nameStatus: schema.StringAttribute{
 						Computed: true,
 						MarkdownDescription: "One of " + enumProse(k0rdent.WebhookDeliveryStatusValues()) + ". " +
 							"`failed` covers a delivery still being retried and one dead-lettered: " +
@@ -174,7 +174,7 @@ func (d *webhookDeliveriesDataSource) Schema(_ context.Context, _ datasource.Sch
 							"connection failure is reported in the network's own words, which can name the " +
 							"endpoint's URL, as `url` on the subscription does, or a URL the endpoint redirected to.",
 					},
-					"created_at": schema.StringAttribute{
+					nameCreatedAt: schema.StringAttribute{
 						Computed:            true,
 						MarkdownDescription: "When the delivery was queued, as RFC 3339.",
 					},

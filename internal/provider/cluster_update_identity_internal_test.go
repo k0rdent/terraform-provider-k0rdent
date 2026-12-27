@@ -129,7 +129,7 @@ func TestHeldClusterPolicies(t *testing.T) {
 			}
 			if !accepted {
 				attempts = 0
-				_, v := r.clusterCreateReadback(ctx, h, clusterModel{}, createFacts{})
+				_, v := r.clusterCreateReadback(ctx, h, clusterModel{}, createEvidence(createRecord{}), createReadbackIntent{})
 				text := diagText(v.diagnostics)
 				if v.project || !v.diagnostics.HasError() || strings.Contains(text, "identity") != rejected ||
 					strings.Contains(text, "reading it answered 404") != (tc.kind == clusterGone) ||

@@ -98,28 +98,28 @@ func (d *projectDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 				MarkdownDescription: "Project id. This is the value the provider block's `project` takes.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"organization_id": schema.StringAttribute{
+			nameOrganizationID: schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				MarkdownDescription: "The organization the project is in. Looked up from `id` when " +
 					"left out, in the one list request that reads the project.",
 				Validators: []validator.String{urlSafeIdentifier},
 			},
-			"region": schema.StringAttribute{
+			nameRegion: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The region the project is locked to. Every regional resource in " +
 					"the project has to be in it, so it's the value their `region`, or the provider's, " +
 					"takes. Null for a project made before regions were required.",
 			},
-			"display_name": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Human-friendly name. Null when the project has none.",
 			},
-			"description": schema.StringAttribute{
+			nameDescription: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Free-form text describing it, for people to read. Null when the project has none.",
 			},
-			"status": schema.StringAttribute{
+			nameStatus: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Lifecycle status. `active` is usable. `suspended` and `disabled` " +
 					"are steady states the platform can hold a project in. `deleting` means a " +
@@ -127,13 +127,13 @@ func (d *projectDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 					"configuration that is about to build inside it should check for it rather " +
 					"than discover it as a 409 part way through an apply.",
 			},
-			"created_at": schema.StringAttribute{
+			nameCreatedAt: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "When the project was created, as RFC 3339. The resource does not " +
 					"carry this and does not need to: it is read every run here and compared " +
 					"against nothing.",
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this project.",
 			},

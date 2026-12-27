@@ -57,7 +57,7 @@ func uidString(u *openapi_types.UUID) string {
 // every VPC and that "there is no tenant create/PATCH/DELETE for a VPC", so a
 // VPC is owned whether or not ownerKind is set.
 var projectCollections = []projectCollection{
-	collection("cluster", listClusters, func(c k0rdent.Cluster) projectRow {
+	collection(nameCluster, listClusters, func(c k0rdent.Cluster) projectRow {
 		return projectRow{id: c.Id, state: stateString(c.State), uid: uidString(c.Uid)}
 	}),
 	collection("instance group", listInstanceGroups, func(g k0rdent.InstanceGroup) projectRow {
@@ -69,13 +69,13 @@ var projectCollections = []projectCollection{
 		return projectRow{id: v.Id, state: stateString(v.State), uid: uidString(v.Uid), owned: true,
 			owner: uidString(v.OwnerId), ownerKind: strings.ReplaceAll(stateString(v.OwnerKind), "_", " ")}
 	}),
-	collection("network", listNetworks, func(n k0rdent.Network) projectRow {
+	collection(nameNetwork, listNetworks, func(n k0rdent.Network) projectRow {
 		v, err := networkViewOf(n)
 		if err != nil {
 			return projectRow{id: "(unreadable)"}
 		}
 		owner := deref(v.clusterID)
-		return projectRow{id: v.id, state: v.state, uid: v.uid, owned: owner != "", owner: owner, ownerKind: "cluster"}
+		return projectRow{id: v.id, state: v.state, uid: v.uid, owned: owner != "", owner: owner, ownerKind: nameCluster}
 	}),
 	collection("security group", func(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.SecurityGroup, bool) {
 		return listSecurityGroups(ctx, meta, target, k0rdent.ListSecurityGroupsParams{}, diags)
@@ -144,7 +144,7 @@ func projectHolds(ctx context.Context, meta *Meta, region, project string) proje
 	for _, r := range all {
 		line := fmt.Sprintf("%s `%s`", r.kind, r.id)
 		switch {
-		case r.state == "deleting", r.owned && (owners[r.owner] || unread[r.ownerKind]):
+		case r.state == stateDeleting, r.owned && (owners[r.owner] || unread[r.ownerKind]):
 		case r.owned && r.ownerKind != "":
 			h.leftover = append(h.leftover, projectLeftover{r.kind, r.id, line + ", made for a " + r.ownerKind})
 		case r.owned:
@@ -340,7 +340,7 @@ func stillLeft(ctx context.Context, meta *Meta, target clusterTarget, left []pro
 		}
 		live[c.kind] = map[string]bool{}
 		for _, r := range rows {
-			live[c.kind][r.id] = r.state != "deleting"
+			live[c.kind][r.id] = r.state != stateDeleting
 		}
 	}
 	return slices.DeleteFunc(left, func(l projectLeftover) bool {

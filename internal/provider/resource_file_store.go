@@ -117,10 +117,10 @@ func fileStoreConsumerType() attr.Type {
 		"type":         types.StringType,
 		"access_level": types.StringType,
 		"mount_path":   types.StringType,
-		"network": types.ObjectType{AttrTypes: map[string]attr.Type{
-			"type":        types.StringType,
-			"mac_address": types.StringType,
-			"guid":        types.StringType,
+		nameNetwork: types.ObjectType{AttrTypes: map[string]attr.Type{
+			"type":         types.StringType,
+			nameMACAddress: types.StringType,
+			"guid":         types.StringType,
 		}},
 	}}
 }
@@ -146,7 +146,7 @@ func consumersOf(ctx context.Context, m types.Map, diags *diag.Diagnostics) []ke
 	out := make([]keyedConsumer, 0, len(refs))
 	for _, ref := range refs {
 		obj, ok := elems[ref].(types.Object)
-		if !ok || obj.IsNull() || obj.IsUnknown() || obj.Attributes()["network"].IsUnknown() {
+		if !ok || obj.IsNull() || obj.IsUnknown() || obj.Attributes()[nameNetwork].IsUnknown() {
 			continue
 		}
 		c := keyedConsumer{ref: ref}
@@ -158,29 +158,29 @@ func consumersOf(ctx context.Context, m types.Map, diags *diag.Diagnostics) []ke
 
 func fileStoreConsumerStatusType() attr.Type {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
-		"state":              types.StringType,
-		"state_reason":       types.StringType,
-		"resolved_addresses": types.SetType{ElemType: types.StringType},
+		nameState:             types.StringType,
+		nameStateReason:       types.StringType,
+		nameResolvedAddresses: types.SetType{ElemType: types.StringType},
 	}}
 }
 
 func preferredExportType() types.ObjectType {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
-		"path":     types.StringType,
-		"server":   types.StringType,
-		"protocol": types.StringType,
-		"options":  types.StringType,
+		"path":       types.StringType,
+		nameServer:   types.StringType,
+		nameProtocol: types.StringType,
+		nameOptions:  types.StringType,
 	}}
 }
 
 func fileStoreExportLocationType() attr.Type {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
-		"path":       types.StringType,
-		"server":     types.StringType,
-		"protocol":   types.StringType,
-		"options":    types.StringType,
-		"preferred":  types.BoolType,
-		"admin_only": types.BoolType,
+		"path":        types.StringType,
+		nameServer:    types.StringType,
+		nameProtocol:  types.StringType,
+		nameOptions:   types.StringType,
+		namePreferred: types.BoolType,
+		nameAdminOnly: types.BoolType,
 	}}
 }
 
@@ -233,13 +233,13 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			"grants them again. See the note on `consumers`.\n\n" +
 			"Requires `region` and `project` on the provider.",
 		Blocks: map[string]schema.Block{
-			"timeouts": timeouts.Block(ctx, timeouts.Opts{
+			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{
 				Create: true, Update: true, Delete: true,
 			}),
 		},
 		Attributes: map[string]schema.Attribute{
-			"region":  regionAttribute(),
-			"project": projectAttribute(),
+			nameRegion:  regionAttribute(),
+			nameProject: projectAttribute(),
 			// Optional+Computed, same as every other named object here. The id is
 			// the only retry guard the contract offers, with no idempotency key
 			// header, so the provider names every create: see create_converge.go.
@@ -266,7 +266,7 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:    idValidators(),
 			},
-			"capacity_gib": schema.Int64Attribute{
+			nameCapacityGiB: schema.Int64Attribute{
 				Required: true,
 				MarkdownDescription: "Declared capacity in binary gibibytes. **Expand-only**: " +
 					"raising it grows the store, and lowering it is refused at plan time because " +
@@ -277,13 +277,13 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 				Validators: []validator.Int64{int64validator.Between(
 					k0rdent.FileStoreCreateRequestCapacityGiBMinimum, k0rdent.FileStoreCreateRequestCapacityGiBMaximum)},
 			},
-			"display_name": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Human-friendly name. Free text, not unique, not used for lookup.",
 			},
-			"description": schema.StringAttribute{
+			nameDescription: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Free-form text describing it, for people to read.",
+				MarkdownDescription: descFreeForm,
 			},
 
 			// A map keyed by `ref`, the identity the platform enforces as unique
@@ -362,7 +362,7 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 									"empty segment and no control character, such as /mnt/data"),
 							},
 						},
-						"network": schema.SingleNestedAttribute{
+						nameNetwork: schema.SingleNestedAttribute{
 							Optional: true,
 							MarkdownDescription: "Which of a resolved member's interfaces supplies " +
 								"the address to grant. Required on an `instanceGroup` entry and " +
@@ -376,7 +376,7 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 									MarkdownDescription: enumProse(k0rdent.ConsumerNetworkTypeValues()) + ".",
 									Validators:          []validator.String{oneOfEnum(k0rdent.ConsumerNetworkTypeValues())},
 								},
-								"mac_address": schema.StringAttribute{
+								nameMACAddress: schema.StringAttribute{
 									Optional: true,
 									MarkdownDescription: "Narrows the selection to one Ethernet " +
 										"interface. Only valid with `type = \"ethernet\"`. Read it from " +
@@ -422,11 +422,11 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 					"`state == \"failed\" && state_reason != \"GROUP_MEMBERSHIP_DRIFTED\"`.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"state": schema.StringAttribute{
+						nameState: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "`creating`, `active`, `deleting` or `failed`.",
 						},
-						"state_reason": schema.StringAttribute{
+						nameStateReason: schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "Machine-readable cause, upper-cased. Stable " +
 								"enough to branch on.",
@@ -436,7 +436,7 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 						// no order, and two entries that resolve to the same
 						// address report it under both, so membership is the
 						// only thing an index could have meant.
-						"resolved_addresses": schema.SetAttribute{
+						nameResolvedAddresses: schema.SetAttribute{
 							Computed:    true,
 							ElementType: types.StringType,
 							MarkdownDescription: "The addresses this entry actually authored. For " +
@@ -456,18 +456,18 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			"export_locations": schema.ListNestedAttribute{
 				Computed: true,
 				PlanModifiers: []planmodifier.List{
-					keepUnlessChanged("consumers", "capacity_gib").onceSettled(fileStoreStates.settle),
+					keepUnlessChanged("consumers", nameCapacityGiB).onceSettled(fileStoreStates.settle),
 				},
 				MarkdownDescription: "Where the store can be mounted from, sorted by `server` and " +
 					"then `path`. To mount, use `preferred_export_location`.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"path":      schema.StringAttribute{Computed: true, MarkdownDescription: "Export path on the server."},
-						"server":    schema.StringAttribute{Computed: true, MarkdownDescription: "Address of the storage server."},
-						"protocol":  schema.StringAttribute{Computed: true, MarkdownDescription: "Protocol the export is served over."},
-						"options":   schema.StringAttribute{Computed: true, MarkdownDescription: "Mount options the platform recommends."},
-						"preferred": schema.BoolAttribute{Computed: true, MarkdownDescription: "Whether this is the location to prefer."},
-						"admin_only": schema.BoolAttribute{
+						"path":        schema.StringAttribute{Computed: true, MarkdownDescription: descExportPath},
+						nameServer:    schema.StringAttribute{Computed: true, MarkdownDescription: descStorageServer},
+						nameProtocol:  schema.StringAttribute{Computed: true, MarkdownDescription: descExportProtocol},
+						nameOptions:   schema.StringAttribute{Computed: true, MarkdownDescription: descMountOptions},
+						namePreferred: schema.BoolAttribute{Computed: true, MarkdownDescription: "Whether this is the location to prefer."},
+						nameAdminOnly: schema.BoolAttribute{
 							Computed: true,
 							MarkdownDescription: "Whether this location is meant for the operator " +
 								"rather than for tenant hosts.",
@@ -479,16 +479,16 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			"preferred_export_location": schema.SingleNestedAttribute{
 				Computed: true,
 				PlanModifiers: []planmodifier.Object{
-					keepUnlessChanged("consumers", "capacity_gib").onceSettled(fileStoreStates.settle),
+					keepUnlessChanged("consumers", nameCapacityGiB).onceSettled(fileStoreStates.settle),
 				},
 				MarkdownDescription: "The location a tenant host should mount: the one the platform " +
 					"marks preferred and not operator-only. Null until the store is active. The " +
 					"mount source is `<server>:<path>`.",
 				Attributes: map[string]schema.Attribute{
-					"path":     schema.StringAttribute{Computed: true, MarkdownDescription: "Export path on the server."},
-					"server":   schema.StringAttribute{Computed: true, MarkdownDescription: "Address of the storage server."},
-					"protocol": schema.StringAttribute{Computed: true, MarkdownDescription: "Protocol the export is served over."},
-					"options":  schema.StringAttribute{Computed: true, MarkdownDescription: "Mount options the platform recommends."},
+					"path":       schema.StringAttribute{Computed: true, MarkdownDescription: descExportPath},
+					nameServer:   schema.StringAttribute{Computed: true, MarkdownDescription: descStorageServer},
+					nameProtocol: schema.StringAttribute{Computed: true, MarkdownDescription: descExportProtocol},
+					nameOptions:  schema.StringAttribute{Computed: true, MarkdownDescription: descMountOptions},
 				},
 			},
 
@@ -498,9 +498,9 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			// turns a refresh into a diff. The detail is not lost: it rides in
 			// the diagnostic when a wait fails, which is where someone is
 			// actually looking when it matters.
-			"state": schema.StringAttribute{
+			nameState: schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Lifecycle state as last read from the platform.",
+				MarkdownDescription: descLifecycleState,
 			},
 			// Any write moves it. An update that writes nothing, such as a new
 			// `timeouts` block, keeps prior state whole, this included.
@@ -510,10 +510,10 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 					"that a concurrent edit is refused rather than clobbered. A destroy does not " +
 					"send it.",
 				PlanModifiers: []planmodifier.String{
-					keepUnlessChanged("display_name", "description", "capacity_gib", "consumers"),
+					keepUnlessChanged(nameDisplayName, nameDescription, nameCapacityGiB, "consumers"),
 				},
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this store.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -703,7 +703,7 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		// Local: compared against prior state, no request made. The upstream
 		// 409 CONFLICT_IMMUTABLE this replaces would have carried a code and a
 		// request id; the point is that it is never sent.
-		resp.Diagnostics.AddAttributeError(path.Root("capacity_gib"),
+		resp.Diagnostics.AddAttributeError(path.Root(nameCapacityGiB),
 			"A file store cannot be shrunk",
 			fmt.Sprintf("`capacity_gib` goes from %d to %d. Capacity is expand-only: shrinking a "+
 				"filesystem that already holds data is not a safe online operation, so the "+
@@ -1151,7 +1151,7 @@ func etagAfterWait(ctx context.Context, fresh *k0rdent.FileStore, prior fileStor
 	if !now.DisplayName.Equal(prior.DisplayName) || !now.Description.Equal(prior.Description) ||
 		!now.CapacityGiB.Equal(prior.CapacityGiB) || !now.Consumers.Equal(prior.Consumers) {
 		tflog.Info(ctx, "the file store changed while the update waited for it, so the update keeps the "+
-			"etag state holds and the platform can refuse it as a concurrent edit", map[string]any{"store": fresh.Id})
+			"etag state holds and the platform can refuse it as a concurrent edit", map[string]any{nameStore: fresh.Id})
 		return sent
 	}
 	return fresh.Etag
@@ -1293,7 +1293,7 @@ func warnOnUnlistedConsumers(ctx context.Context, state fileStoreModel, fs k0rde
 		return
 	}
 	sort.Strings(unlisted)
-	tflog.Info(ctx, "detaching consumers state did not list", map[string]any{"store": state.ID.ValueString()})
+	tflog.Info(ctx, "detaching consumers state did not list", map[string]any{nameStore: state.ID.ValueString()})
 	// Local: the comparison is the provider's. The refs are the platform's
 	// words, so they're escaped.
 	diags.AddWarning("Detaching consumers this configuration did not list", redactDiagnosticText(fmt.Sprintf(
@@ -1322,7 +1322,7 @@ func recordDetach(ctx context.Context, fs k0rdent.FileStore, prior fileStoreMode
 	for _, e := range d.Errors() {
 		reasons = append(reasons, e.Summary()+": "+e.Detail())
 	}
-	tflog.Warn(ctx, "could not record the file store's detach in state", map[string]any{"store": fs.Id})
+	tflog.Warn(ctx, "could not record the file store's detach in state", map[string]any{nameStore: fs.Id})
 	// Local: the provider failed to write its own state. The id is the
 	// platform's word, so it's escaped.
 	diags.AddWarning("Could not record the detach in state", redactDiagnosticText(fmt.Sprintf(
@@ -1821,7 +1821,7 @@ func fileStoreStateFrom(ctx context.Context, fs k0rdent.FileStore, prior fileSto
 	for _, l := range locations {
 		if l.Preferred.ValueBool() && !l.AdminOnly.ValueBool() {
 			preferred, d := types.ObjectValue(preferredExportType().AttrTypes, map[string]attr.Value{
-				"path": l.Path, "server": l.Server, "protocol": l.Protocol, "options": l.Options,
+				"path": l.Path, nameServer: l.Server, nameProtocol: l.Protocol, nameOptions: l.Options,
 			})
 			diags.Append(d...)
 			out.PreferredExport = preferred

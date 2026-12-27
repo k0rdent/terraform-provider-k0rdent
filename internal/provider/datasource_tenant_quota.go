@@ -64,12 +64,12 @@ type quotaScopeModel struct {
 
 func quotaScopeType() attr.Type {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
-		"scope":      types.StringType,
-		"target_id":  types.StringType,
-		"limit":      types.Int64Type,
-		"used":       types.Int64Type,
-		"headroom":   types.Int64Type,
-		"over_limit": types.BoolType,
+		nameScope:     types.StringType,
+		"target_id":   types.StringType,
+		nameLimit:     types.Int64Type,
+		"used":        types.Int64Type,
+		nameHeadroom:  types.Int64Type,
+		nameOverLimit: types.BoolType,
 	}}
 }
 
@@ -77,10 +77,10 @@ func quotaDimensionType() attr.Type {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
 		"unit":          types.StringType,
 		"enforced":      types.BoolType,
-		"over_limit":    types.BoolType,
-		"headroom":      types.Int64Type,
+		nameOverLimit:   types.BoolType,
+		nameHeadroom:    types.Int64Type,
 		"binding_scope": types.StringType,
-		"scopes":        types.ListType{ElemType: quotaScopeType()},
+		nameScopes:      types.ListType{ElemType: quotaScopeType()},
 	}}
 }
 
@@ -96,7 +96,7 @@ func (d *projectQuotaDataSource) Metadata(_ context.Context, _ datasource.Metada
 // quota profiles and assignments are operator-facing.
 func quotaAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
-		"organization_id": schema.StringAttribute{
+		nameOrganizationID: schema.StringAttribute{
 			Required: true,
 			MarkdownDescription: "Organization to read. The `" +
 				ResourceName(projectsDataSourceSuffix) + "` data source reports it per project.",
@@ -124,11 +124,11 @@ func quotaAttributes() map[string]schema.Attribute {
 							"false the limits are recorded but nothing refuses past them, and `used` and " +
 							"`headroom` are null at every scope: unmeasured is not zero.",
 					},
-					"over_limit": schema.BoolAttribute{
+					nameOverLimit: schema.BoolAttribute{
 						Computed:            true,
 						MarkdownDescription: "Whether usage exceeds at least one scope's limit.",
 					},
-					"headroom": schema.Int64Attribute{
+					nameHeadroom: schema.Int64Attribute{
 						Computed: true,
 						MarkdownDescription: "How much more fits: the smallest headroom across the scopes " +
 							"that cap this dimension. Null when no scope caps it or it is not enforced. " +
@@ -139,14 +139,14 @@ func quotaAttributes() map[string]schema.Attribute {
 						MarkdownDescription: "The scope `headroom` came from, `tenant` or `project`. Null " +
 							"exactly when `headroom` is.",
 					},
-					"scopes": schema.ListNestedAttribute{
+					nameScopes: schema.ListNestedAttribute{
 						Computed: true,
 						MarkdownDescription: "The scopes that apply, broadest first, in the platform's " +
 							"order: the organization (`tenant`) always, then the project when it has an " +
 							"assignment of its own.",
 						NestedObject: schema.NestedAttributeObject{
 							Attributes: map[string]schema.Attribute{
-								"scope": schema.StringAttribute{
+								nameScope: schema.StringAttribute{
 									Computed:            true,
 									MarkdownDescription: "`tenant` for the organization, `project` for a project.",
 								},
@@ -154,7 +154,7 @@ func quotaAttributes() map[string]schema.Attribute {
 									Computed:            true,
 									MarkdownDescription: "The organization or project the scope belongs to.",
 								},
-								"limit": schema.Int64Attribute{
+								nameLimit: schema.Int64Attribute{
 									Computed:            true,
 									MarkdownDescription: "The scope's cap. Null when the scope does not cap this dimension.",
 								},
@@ -162,11 +162,11 @@ func quotaAttributes() map[string]schema.Attribute {
 									Computed:            true,
 									MarkdownDescription: "Usage recorded at this scope, summed across regions. Null when the dimension is not enforced.",
 								},
-								"headroom": schema.Int64Attribute{
+								nameHeadroom: schema.Int64Attribute{
 									Computed:            true,
 									MarkdownDescription: "Remaining under this scope's limit. Null when there is no limit or the dimension is not enforced.",
 								},
-								"over_limit": schema.BoolAttribute{
+								nameOverLimit: schema.BoolAttribute{
 									Computed:            true,
 									MarkdownDescription: "Whether usage exceeds this scope's limit, which happens when a limit is lowered below current usage.",
 								},

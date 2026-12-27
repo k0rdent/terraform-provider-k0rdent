@@ -67,14 +67,14 @@ var (
 	fileStoreTenantState = tenantState{noun: "file store",
 		loses: "A file store holds tenant data, and a replacement deletes the store and the data " +
 			"on it before an empty one is created."}
-	subnetTenantState = tenantState{noun: "subnet",
+	subnetTenantState = tenantState{noun: nameSubnet,
 		loses: "A subnet holds the address allocation the workloads on it use. The API has no " +
 			"update for a subnet, so any change deletes it and allocates a new one from the " +
 			"pool, which can get a different CIDR and gateway."}
-	networkTenantState = tenantState{noun: "network",
+	networkTenantState = tenantState{noun: nameNetwork,
 		loses: "A network carries the subnets and interfaces tenant workloads attach to, and a " +
 			"replacement deletes it and allocates a new fabric segment."}
-	projectTenantState = tenantState{noun: "project",
+	projectTenantState = tenantState{noun: nameProject,
 		loses: "A project contains the tenant's clusters, networks, subnets and API keys. A " +
 			"replacement deletes it and creates another. What the old one held stays under its id " +
 			"and still counts against quota, so a new id leaves it behind and the same id gets it " +
@@ -121,7 +121,7 @@ func replacementParagraph(s schema.Schema, what tenantState) string {
 	var always, sometimes, conditions []string
 	for _, name := range ReplacingAttributes(s) {
 		when, conditional := "", false
-		if name != "region" && name != "project" {
+		if name != nameRegion && name != nameProject {
 			var mode replacementMode
 			when, mode = replacementCondition(context.Background(), reflect.ValueOf(attributeAt(s, name)))
 			conditional = mode == replacesSometimes
@@ -149,7 +149,7 @@ func replacementParagraph(s schema.Schema, what tenantState) string {
 			orList(sometimes), object, strings.Join(conditions, " "))
 	}
 	// modifyScopePlan refuses a region the project isn't in, opt-in or not.
-	if _, inProject := s.Attributes["project"]; inProject && slices.Contains(always, "region") {
+	if _, inProject := s.Attributes[nameProject]; inProject && slices.Contains(always, nameRegion) {
 		out += " A project is locked to one region, so a plan that changes `region` fails unless `project` " +
 			"changes with it, to a project in that region."
 		if what.loses != "" {
@@ -194,7 +194,7 @@ func attributeAt(s schema.Schema, name string) schema.Attribute {
 // Sorted.
 func ReplacingAttributes(s schema.Schema) []string {
 	var out []string
-	for _, scope := range []string{"region", "project"} {
+	for _, scope := range []string{nameRegion, nameProject} {
 		if _, ok := s.Attributes[scope]; ok {
 			out = append(out, scope)
 		}
@@ -406,96 +406,90 @@ func values[V any](in probeInput, p path.Path, config, plan, state *V) bool {
 
 // replaces runs an attribute's replacement modifiers against its final planned
 // value, each into a throwaway response, and reports whether one still asks for a
-// replacement. One case per modifier kind, because the framework's modifier
-// interfaces differ only in their names.
+// replacement.
 func (in probeInput) replaces(a schema.Attribute, p path.Path) (from, to attr.Value, replaces bool) {
-	mods := replacementModifiers(a)
-	if len(mods) == 0 {
-		return nil, nil, false
-	}
-	r := in.req
-	for _, m := range mods {
-		switch m := m.(type) {
-		case planmodifier.String:
-			var c, pl, st types.String
-			if values(in, p, &c, &pl, &st) {
-				out := planmodifier.StringResponse{PlanValue: pl}
-				m.PlanModifyString(in.ctx, planmodifier.StringRequest{Path: p, PathExpression: p.Expression(),
-					Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
-					Private: r.Private}, &out)
-				if out.RequiresReplace {
-					return st, pl, true
-				}
-			}
-		case planmodifier.Int64:
-			var c, pl, st types.Int64
-			if values(in, p, &c, &pl, &st) {
-				out := planmodifier.Int64Response{PlanValue: pl}
-				m.PlanModifyInt64(in.ctx, planmodifier.Int64Request{Path: p, PathExpression: p.Expression(),
-					Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
-					Private: r.Private}, &out)
-				if out.RequiresReplace {
-					return st, pl, true
-				}
-			}
-		case planmodifier.Bool:
-			var c, pl, st types.Bool
-			if values(in, p, &c, &pl, &st) {
-				out := planmodifier.BoolResponse{PlanValue: pl}
-				m.PlanModifyBool(in.ctx, planmodifier.BoolRequest{Path: p, PathExpression: p.Expression(),
-					Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
-					Private: r.Private}, &out)
-				if out.RequiresReplace {
-					return st, pl, true
-				}
-			}
-		case planmodifier.List:
-			var c, pl, st types.List
-			if values(in, p, &c, &pl, &st) {
-				out := planmodifier.ListResponse{PlanValue: pl}
-				m.PlanModifyList(in.ctx, planmodifier.ListRequest{Path: p, PathExpression: p.Expression(),
-					Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
-					Private: r.Private}, &out)
-				if out.RequiresReplace {
-					return st, pl, true
-				}
-			}
-		case planmodifier.Set:
-			var c, pl, st types.Set
-			if values(in, p, &c, &pl, &st) {
-				out := planmodifier.SetResponse{PlanValue: pl}
-				m.PlanModifySet(in.ctx, planmodifier.SetRequest{Path: p, PathExpression: p.Expression(),
-					Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
-					Private: r.Private}, &out)
-				if out.RequiresReplace {
-					return st, pl, true
-				}
-			}
-		case planmodifier.Map:
-			var c, pl, st types.Map
-			if values(in, p, &c, &pl, &st) {
-				out := planmodifier.MapResponse{PlanValue: pl}
-				m.PlanModifyMap(in.ctx, planmodifier.MapRequest{Path: p, PathExpression: p.Expression(),
-					Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
-					Private: r.Private}, &out)
-				if out.RequiresReplace {
-					return st, pl, true
-				}
-			}
-		case planmodifier.Object:
-			var c, pl, st types.Object
-			if values(in, p, &c, &pl, &st) {
-				out := planmodifier.ObjectResponse{PlanValue: pl}
-				m.PlanModifyObject(in.ctx, planmodifier.ObjectRequest{Path: p, PathExpression: p.Expression(),
-					Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
-					Private: r.Private}, &out)
-				if out.RequiresReplace {
-					return st, pl, true
-				}
-			}
+	for _, m := range replacementModifiers(a) {
+		if from, to, replaces = in.probe(m, p); replaces {
+			return from, to, true
 		}
 	}
 	return nil, nil, false
+}
+
+// probe runs one replacement modifier. One case per modifier kind, because the
+// framework's modifier interfaces differ only in their names.
+func (in probeInput) probe(m any, p path.Path) (from, to attr.Value, replaces bool) {
+	r := in.req
+	switch m := m.(type) {
+	case planmodifier.String:
+		return probeWith(in, p, func(c, pl, st types.String) bool {
+			out := planmodifier.StringResponse{PlanValue: pl}
+			m.PlanModifyString(in.ctx, planmodifier.StringRequest{Path: p, PathExpression: p.Expression(),
+				Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
+				Private: r.Private}, &out)
+			return out.RequiresReplace
+		})
+	case planmodifier.Int64:
+		return probeWith(in, p, func(c, pl, st types.Int64) bool {
+			out := planmodifier.Int64Response{PlanValue: pl}
+			m.PlanModifyInt64(in.ctx, planmodifier.Int64Request{Path: p, PathExpression: p.Expression(),
+				Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
+				Private: r.Private}, &out)
+			return out.RequiresReplace
+		})
+	case planmodifier.Bool:
+		return probeWith(in, p, func(c, pl, st types.Bool) bool {
+			out := planmodifier.BoolResponse{PlanValue: pl}
+			m.PlanModifyBool(in.ctx, planmodifier.BoolRequest{Path: p, PathExpression: p.Expression(),
+				Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
+				Private: r.Private}, &out)
+			return out.RequiresReplace
+		})
+	case planmodifier.List:
+		return probeWith(in, p, func(c, pl, st types.List) bool {
+			out := planmodifier.ListResponse{PlanValue: pl}
+			m.PlanModifyList(in.ctx, planmodifier.ListRequest{Path: p, PathExpression: p.Expression(),
+				Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
+				Private: r.Private}, &out)
+			return out.RequiresReplace
+		})
+	case planmodifier.Set:
+		return probeWith(in, p, func(c, pl, st types.Set) bool {
+			out := planmodifier.SetResponse{PlanValue: pl}
+			m.PlanModifySet(in.ctx, planmodifier.SetRequest{Path: p, PathExpression: p.Expression(),
+				Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
+				Private: r.Private}, &out)
+			return out.RequiresReplace
+		})
+	case planmodifier.Map:
+		return probeWith(in, p, func(c, pl, st types.Map) bool {
+			out := planmodifier.MapResponse{PlanValue: pl}
+			m.PlanModifyMap(in.ctx, planmodifier.MapRequest{Path: p, PathExpression: p.Expression(),
+				Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
+				Private: r.Private}, &out)
+			return out.RequiresReplace
+		})
+	case planmodifier.Object:
+		return probeWith(in, p, func(c, pl, st types.Object) bool {
+			out := planmodifier.ObjectResponse{PlanValue: pl}
+			m.PlanModifyObject(in.ctx, planmodifier.ObjectRequest{Path: p, PathExpression: p.Expression(),
+				Config: r.Config, ConfigValue: c, Plan: in.plan, PlanValue: pl, State: r.State, StateValue: st,
+				Private: r.Private}, &out)
+			return out.RequiresReplace
+		})
+	}
+	return nil, nil, false
+}
+
+// probeWith reads the attribute's config, plan and state values as V and
+// answers the prior and planned values when run asks for a replacement. A value
+// that can't be read as V asks for none.
+func probeWith[V attr.Value](in probeInput, p path.Path, run func(config, plan, state V) bool) (from, to attr.Value, replaces bool) {
+	var c, pl, st V
+	if !values(in, p, &c, &pl, &st) || !run(c, pl, st) {
+		return nil, nil, false
+	}
+	return st, pl, true
 }
 
 // onlyReferencesUnknown reports whether two `ssh_access` values differ only

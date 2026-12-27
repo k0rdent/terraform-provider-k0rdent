@@ -31,11 +31,11 @@ import (
 // the same as the bare string form.
 func scopedIdentitySchema(key, parent string) identityschema.Schema {
 	attrs := map[string]identityschema.Attribute{
-		"region": identityschema.StringAttribute{
+		nameRegion: identityschema.StringAttribute{
 			OptionalForImport: true,
 			Description:       "Region the resource lives in. Defaults to the provider's `region` on import.",
 		},
-		"project": identityschema.StringAttribute{
+		nameProject: identityschema.StringAttribute{
 			OptionalForImport: true,
 			Description:       "Project the resource lives in. Defaults to the provider's `project` on import.",
 		},
@@ -119,9 +119,9 @@ func providerScope(meta *Meta, name string) types.String {
 		return types.StringNull()
 	}
 	switch {
-	case name == "region" && meta.Region != "":
+	case name == nameRegion && meta.Region != "":
 		return types.StringValue(meta.Region)
-	case name == "project" && meta.Project != "":
+	case name == nameProject && meta.Project != "":
 		return types.StringValue(meta.Project)
 	}
 	return types.StringNull()
@@ -179,7 +179,7 @@ func (f importForm) parseIdentity(ctx context.Context, identity *tfsdk.ResourceI
 		diags.Append(identity.GetAttribute(ctx, path.Root(name), &v)...)
 		return v.ValueString()
 	}
-	region, project = read("region"), read("project")
+	region, project = read(nameRegion), read(nameProject)
 	for _, name := range []string{f.parent, f.key} {
 		if name == "" {
 			continue

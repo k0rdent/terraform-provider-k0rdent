@@ -57,26 +57,26 @@ func (d *organizationDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 				MarkdownDescription: "The organization's id.",
 				Validators:          idValidators(),
 			},
-			"display_name": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Human-friendly name. Null for an organization created before the platform required one.",
 			},
-			"description": schema.StringAttribute{
+			nameDescription: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Free-form text describing it, for people to read. Null for an " +
 					"organization created before the platform required a description.",
 			},
-			"status": schema.StringAttribute{
+			nameStatus: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Lifecycle status. `active` is usable. `suspended` and `disabled` " +
 					"are states the platform holds an organization in, `provisioning` and `failed` " +
 					"belong to its creation, and `deleting` means a teardown has been accepted.",
 			},
-			"created_at": schema.StringAttribute{
+			nameCreatedAt: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "When the organization was created, as RFC 3339.",
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this organization.",
 			},

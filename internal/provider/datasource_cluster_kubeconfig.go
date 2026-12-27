@@ -68,19 +68,19 @@ func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.Sch
 			"cluster's create has applied. A `depends_on` on the cluster does the same for a cluster " +
 			"named some other way.",
 		Attributes: map[string]schema.Attribute{
-			"cluster_id": schema.StringAttribute{
+			nameClusterID: schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "Id of the cluster whose kubeconfigs to read.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"region": schema.StringAttribute{
+			nameRegion: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Region the cluster is in. Defaults to the provider's `region`.",
+				MarkdownDescription: descClusterRegion,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"project": schema.StringAttribute{
+			nameProject: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Project the cluster is in. Defaults to the provider's `project`.",
+				MarkdownDescription: descClusterProject,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			// Optional+Computed with no drift to lose: a data source is read every plan
@@ -97,7 +97,7 @@ func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.Sch
 				MarkdownDescription: "Who the stored kubeconfig record names. The record grants nothing " +
 					"itself: the token in a kubeconfig is minted for whoever reads it.",
 			},
-			"status": schema.StringAttribute{
+			nameStatus: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Lifecycle status: `active` is usable, `failed` is terminal. " +
 					"The platform's list excludes `pending`, `revoking` and `revoked`.",
@@ -315,7 +315,7 @@ func kubeconfigIsComing(ctx context.Context, meta *Meta, target clusterTarget, c
 			detail:  fmt.Sprintf("Cluster %q is %s, so the platform will not issue it a kubeconfig.", clusterID, state),
 		}
 	default:
-		return unknownStateError("cluster", string(state))
+		return unknownStateError(nameCluster, string(state))
 	}
 }
 

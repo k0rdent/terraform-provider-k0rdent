@@ -65,33 +65,33 @@ func (d *serviceAccountDataSource) Schema(_ context.Context, _ datasource.Schema
 				MarkdownDescription: "Service account id.",
 				Validators:          idValidators(),
 			},
-			"organization_id": schema.StringAttribute{
+			nameOrganizationID: schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "The organization the service account is in.",
 				Validators:          idValidators(),
 			},
-			"display_name": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Human-friendly name the account is shown under.",
 			},
-			"description": schema.StringAttribute{
+			nameDescription: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "What the account is for, if anyone said.",
 			},
-			"scope": schema.StringAttribute{
+			nameScope: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "The level its roles apply at: `organization`, `folder` or `project`.",
 			},
-			"scope_id": schema.StringAttribute{
+			nameScopeID: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "The organization, folder or project `scope` names.",
 			},
-			"roles": schema.SetAttribute{
+			nameRoles: schema.SetAttribute{
 				Computed:            true,
 				ElementType:         types.StringType,
 				MarkdownDescription: "Role slugs bound to the account at its scope.",
 			},
-			"status": schema.StringAttribute{
+			nameStatus: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "`active`, or `disabled`, in which case no credential of it mints a " +
 					"token and its outstanding tokens were revoked when it was disabled.",
@@ -105,19 +105,19 @@ func (d *serviceAccountDataSource) Schema(_ context.Context, _ datasource.Schema
 				MarkdownDescription: "Credentials that haven't expired, of the five an account can hold. " +
 					"It drops on its own as credentials lapse.",
 			},
-			"created_by": schema.StringAttribute{
+			nameCreatedBy: schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "The user id of the administrator who created it.",
+				MarkdownDescription: descCreatedBy,
 			},
-			"created_at": schema.StringAttribute{
+			nameCreatedAt: schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "When it was created, as RFC 3339.",
+				MarkdownDescription: descCreatedAt,
 			},
 			"updated_at": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "When it last changed, as RFC 3339.",
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this service account.",
 			},

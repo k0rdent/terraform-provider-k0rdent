@@ -78,35 +78,35 @@ func (d *instanceGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 				MarkdownDescription: "Instance group name.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"uid":     uidDataSourceAttribute("instance group"),
-			"region":  dataSourceRegionAttribute(),
-			"project": dataSourceProjectAttribute(),
-			"cluster_type": schema.StringAttribute{
+			"uid":       uidDataSourceAttribute("instance group"),
+			nameRegion:  dataSourceRegionAttribute(),
+			nameProject: dataSourceProjectAttribute(),
+			nameClusterType: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The bound ClusterType version, whose pools describe the hardware " +
 					"this group is provisioned from.",
 			},
-			"display_name": readDisplayNameAttribute(),
-			"description":  readDescriptionAttribute(),
-			"self_link": schema.StringAttribute{
+			nameDisplayName: readDisplayNameAttribute(),
+			nameDescription: readDescriptionAttribute(),
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this instance group.",
 			},
-			"state": schema.StringAttribute{
+			nameState: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Lifecycle state. `active` is settled.",
 			},
-			"state_message": schema.StringAttribute{
+			nameStateMessage: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "The platform's own explanation of the current state.",
 			},
-			"state_reason": schema.StringAttribute{
+			nameStateReason: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Machine-readable cause of the last recorded failure, such as " +
 					"`INSUFFICIENT_CAPACITY`. Stable enough to branch on. Also set on a group that " +
 					"settled back to `active` after a failed scale. Null when no failure is recorded.",
 			},
-			"execution_id": schema.StringAttribute{
+			nameExecutionID: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The workflow execution behind an operation in progress, or behind " +
 					"a recent failure. This is the handle to quote when asking the platform team what " +
@@ -118,7 +118,7 @@ func (d *instanceGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 					"3339. A value that stops advancing while the group is in flight is a stalled " +
 					"reservation. Null until the platform has recorded any progress.",
 			},
-			"node_pools": schema.MapNestedAttribute{
+			nameNodePools: schema.MapNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "Per-pool status as the platform reports it, keyed by the ClusterType " +
 					"pool name. `ready_count + not_ready_count` is the hosts a pool actually holds, so " +
@@ -152,22 +152,22 @@ func (d *instanceGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 					},
 				},
 			},
-			"ssh_access": schema.SetNestedAttribute{
+			nameSSHAccess: schema.SetNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "Linux users written onto every host in the group when it was created, " +
 					"each with the public keys allowed to log in as that user. Null when the group was " +
 					"created without any, or when the platform does not return them.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"username":            schema.StringAttribute{Computed: true, MarkdownDescription: sshUsernameDescription},
-						"ssh_public_keys":     schema.ListAttribute{Computed: true, ElementType: types.StringType, MarkdownDescription: sshPublicKeysDescription},
-						"ssh_public_key_refs": schema.ListAttribute{Computed: true, ElementType: types.StringType, MarkdownDescription: sshCredentialsDescription},
-						"sudo":                schema.StringAttribute{Computed: true, MarkdownDescription: sshSudoDescription},
-						"display_name":        schema.StringAttribute{Computed: true, MarkdownDescription: sshDisplayNameDescription},
+						nameUsername:         schema.StringAttribute{Computed: true, MarkdownDescription: sshUsernameDescription},
+						nameSSHPublicKeys:    schema.ListAttribute{Computed: true, ElementType: types.StringType, MarkdownDescription: sshPublicKeysDescription},
+						nameSSHPublicKeyRefs: schema.ListAttribute{Computed: true, ElementType: types.StringType, MarkdownDescription: sshCredentialsDescription},
+						"sudo":               schema.StringAttribute{Computed: true, MarkdownDescription: sshSudoDescription},
+						nameDisplayName:      schema.StringAttribute{Computed: true, MarkdownDescription: sshDisplayNameDescription},
 					},
 				},
 			},
-			"security_groups": schema.ListAttribute{
+			nameSecurityGroups: schema.ListAttribute{
 				Computed:    true,
 				ElementType: types.StringType,
 				MarkdownDescription: "Security groups applied to the group's instances. Order is " +

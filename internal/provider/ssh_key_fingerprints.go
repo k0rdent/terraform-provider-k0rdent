@@ -104,7 +104,7 @@ func readFingerprints(ctx context.Context, meta *Meta, refs []string) (fps []str
 		if !ok {
 			return nil, false, fmt.Sprintf("the reference %q isn't one the provider can read", ref)
 		}
-		got, err := meta.Client.GetProjectCredentialWithResponse(ctx, p["region"], p["project"], p["id"])
+		got, err := meta.Client.GetProjectCredentialWithResponse(ctx, p[nameRegion], p[nameProject], p["id"])
 		switch {
 		case err != nil:
 			return nil, false, fmt.Sprintf("reading %s failed: %v", ref, err)
@@ -237,7 +237,7 @@ func planUncheckedKeys(ctx context.Context, resp *resource.ModifyPlanResponse, u
 			"change is made. A destroy isn't affected.")
 	var planned types.Set
 	var all []sshUserModel
-	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("ssh_access"), &planned)...)
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(nameSSHAccess), &planned)...)
 	if resp.Diagnostics.HasError() || planned.IsNull() || planned.IsUnknown() {
 		return
 	}
@@ -252,7 +252,7 @@ func planUncheckedKeys(ctx context.Context, resp *resource.ModifyPlanResponse, u
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("ssh_access"), marked)...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameSSHAccess), marked)...)
 	resp.Diagnostics.Append(sshKeysBlockedKey.set(ctx, resp.Private, text)...)
 }
 
