@@ -22,7 +22,7 @@ import (
 func TestAPlanTimeReadLogsNoEchoedSecret(t *testing.T) {
 	const secret = "dummy-secret-123"
 	t.Setenv(EnvVar(envClientSecret), secret)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		if _, err := w.Write([]byte(`{"error":{"code":400,"message":"invalid client_secret ` + secret + `"}}`)); err != nil {

@@ -1,0 +1,141 @@
+# row: delayed or ambiguous failure
+
+== config keep with altered failure evidence
+# alter failed reads: completedAt
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-create-fails","id":"lc-failure-without-completion","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion/runtime/events?after=lc-failure-without-completion%3A5&limit=500 -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion/runtime/events?limit=500&level=warn&level=error -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The platform failed the cluster create
+    | the platform reports the cluster as failed: reason RESERVATION_FAILED; no hosts could be reserved for the node pools, and stayed that way for 2s
+    |
+    | The platform's runtime event log records no warning or error for this operation.
+    |
+    | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
+    |
+    | State records the cluster untainted. Nothing was deleted. The next normal apply can wait for it again if it still reads `failed`. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-failure-without-completion"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-failure-without-completion","project":"demo","region":"us-texas-1"}
+
+== terraform plan -out=next.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion -> 200
+output:
+  resource_drift k0rdent_kubernetes_cluster.test update
+  planned_change k0rdent_kubernetes_cluster.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] Cluster "lc-failure-without-completion" is failed
+    | The platform reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. Its last change didn't finish. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits up to 2s for it to recover. If it doesn't, the apply fails and nothing is deleted. The provider plans no replacement without proof that this cluster's own create failed. Plan and apply the same configuration to wait again, or run `terraform destroy`. To keep the cluster as it is, and plan no change for it, set `on_failed = "keep"`.
+plan:
+  k0rdent_kubernetes_cluster.test [update]  replace=null
+    unknown: state storage_ceiling_gib
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-failure-without-completion"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-failure-without-completion","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion -> 200
+  (repeated)
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-completion/runtime/events?after=lc-failure-without-completion%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

@@ -1,0 +1,143 @@
+# row: keep timeout, interrupt with token, hard kill
+
+== config slow, keep, create 2s
+
+== terraform apply -auto-approve
+exit 1
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-creates-slowly","id":"lc-keep-timeout","nodePools":[{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout/runtime/events?after=lc-keep-timeout%3A5&limit=500 -> 200
+  (repeated)
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The cluster is still being created
+    | The create timeout expired with the cluster `creating`. State records it untainted, and nothing was cancelled or deleted. The next `terraform plan` proposes an in-place update whose apply waits for this same cluster, or a refresh reads it settled and plans nothing. If this run must produce a ready cluster, fail it with a `state == "active"` postcondition on `k0rdent_kubernetes_cluster`.
+  error [] Resource postcondition failed
+    | The cluster is not active.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-keep-timeout"
+    kubernetes_version = null
+    node_count = null
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "creating"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = "2s"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-keep-timeout","project":"demo","region":"us-texas-1"}
+
+== terraform plan -out=wait.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout/ssh-access -> 200
+output:
+  resource_drift k0rdent_kubernetes_cluster.test update
+  planned_change k0rdent_kubernetes_cluster.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+plan:
+  k0rdent_kubernetes_cluster.test [update]  replace=null
+    unknown: api_endpoint state storage_ceiling_gib
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-keep-timeout"
+    kubernetes_version = null
+    node_count = null
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "creating"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = "2s"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-keep-timeout","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 409
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 200
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout/cancel -> 202 {"executionId":"<execution-1>"}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 200
+  (repeated)
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-keep-timeout/runtime/events?after=lc-keep-timeout%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] Destroying lc-keep-timeout will cancel the operation it is running
+    | The cluster was `creating` at the last refresh. The platform deletes a cluster only once it is `active` or `failed`, so the destroy cancels the running operation first and then deletes the cluster. Whatever that operation was doing will not finish, and a cancelled upgrade leaves the cluster `failed`, which the platform does not upgrade again. If the destroy then fails, running it again deletes the `failed` cluster.
+    |
+    | To let the operation finish, wait until the cluster reads `active` and plan again, or set `on_destroy_busy = "wait"` and apply it before destroying. That apply sends nothing and doesn't wait.
+  warning [] Cancelled the cluster's in-flight operation to destroy it
+    | The cluster was `creating`, and the platform deletes a cluster only once nothing is running on it, so the provider asked it to cancel that operation (`<execution-1>`) before deleting the cluster. The operation reads `cancelled`: whatever it was doing did not finish.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

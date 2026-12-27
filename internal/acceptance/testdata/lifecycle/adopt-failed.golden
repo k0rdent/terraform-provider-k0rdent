@@ -1,0 +1,86 @@
+# row: adopt absent, failed, creating, changed after plan
+
+== config adopt a failed cluster with a different display name
+
+== terraform plan -out=adopt.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-failed -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-failed/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-failed -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test["lc-adopt-failed"] update
+  Plan: 1 to import, 0 to add, 1 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test["lc-adopt-failed"]] Adopt-only keeps the platform value for display_name
+    | This run keeps the platform value for `display_name`. Set `adopt_only = false` to apply a change to the cluster.
+  warning [k0rdent_kubernetes_cluster.test["lc-adopt-failed"]] Adopt-only keeps the platform value for node_pool
+    | This run keeps the platform value for `node_pool`. Set `adopt_only = false` to apply a change to the cluster.
+plan:
+  k0rdent_kubernetes_cluster.test["lc-adopt-failed"] [update]  replace=null
+    unknown:
+state:
+  (no state)
+
+== terraform apply adopt.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-failed -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test["lc-adopt-failed"] update
+  warning [k0rdent_kubernetes_cluster.test["lc-adopt-failed"]] Adopt-only keeps the platform value for display_name
+    | This run keeps the platform value for `display_name`. Set `adopt_only = false` to apply a change to the cluster.
+  warning [k0rdent_kubernetes_cluster.test["lc-adopt-failed"]] Adopt-only keeps the platform value for node_pool
+    | This run keeps the platform value for `node_pool`. Set `adopt_only = false` to apply a change to the cluster.
+  Apply complete! Resources: 1 imported, 0 added, 1 changed, 0 destroyed.
+state:
+  data.k0rdent_kubernetes_clusters.recovery[0] status=""
+    clusters[0].id = "lc-adopt-failed"
+    clusters[0].project = "demo"
+    clusters[0].region = "us-texas-1"
+    clusters[0].state = "failed"
+    clusters[0].uid = "<uid-2>"
+    id = "lc-adopt-failed"
+    project = null
+    region = null
+    state = null
+  k0rdent_kubernetes_cluster.test["lc-adopt-failed"] status=""
+    adopt_only = true
+    allow_replace = null
+    api_endpoint = "https://lc-adopt-failed.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-adopt-failed"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-failed"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = "10m"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-adopt-failed"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-adopt-failed","project":"demo","region":"us-texas-1"}

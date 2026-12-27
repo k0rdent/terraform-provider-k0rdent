@@ -2,12 +2,9 @@ package realapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
-	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
@@ -115,91 +112,14 @@ func (s stackEnv) vet(ctx context.Context, o *output, repo, why string) (string,
 	return have, nil
 }
 
-// leftovers are the objects in the project and the organization that look/
-// or the walkthroughs would read: clusters, groups, VPCs, networks, security
-// groups, file stores, webhook subscriptions and other projects but the one
-// REAL_API_OTHER_PROJECT names, as "<kind> <id>". A passing run removes its
-// own, so on a stack only this check uses, each came from an interrupted run. It reads with the organization's service
-// account, and fails on any answer but a 200 with JSON, so a list it can't
-// read never passes as an empty one.
 func (s stackEnv) leftovers(ctx context.Context) ([]string, error) {
 	c, err := client(s.endpoint, k0rdent.NewServiceAccountCredential(s.orgID, s.orgSecret, nil))
 	if err != nil {
 		return nil, err
 	}
-	// read is the answer's top-level fields, and fails unless it's a 200
-	// with a JSON object.
-	read := func(what string, call func(context.Context) (*http.Response, error)) (map[string]json.RawMessage, error) {
-		body, gerr := get(ctx, call)
-		if gerr != nil {
-			return nil, fail("reading %s to check the stack is clean answered %s, so what an earlier run left can't be counted. Check REAL_API_ORG_CLIENT_ID's roles and the stack, then run this again", what, notOK(gerr))
-		}
-		var m map[string]json.RawMessage
-		if json.Unmarshal(body, &m) != nil {
-			return nil, fail("reading %s to check the stack is clean answered 200 with no JSON object, so what an earlier run left can't be counted", what)
-		}
-		return m, nil
-	}
-	// ids is the id of each item of the answer's lists.
-	ids := func(what string, call func(context.Context) (*http.Response, error)) ([]string, error) {
-		m, rerr := read(what, call)
-		var out []string
-		for _, k := range slices.Sorted(maps.Keys(m)) {
-			var items []struct{ ID string }
-			if json.Unmarshal(m[k], &items) != nil {
-				continue
-			}
-			for _, i := range items {
-				if i.ID != "" {
-					out = append(out, i.ID)
-				}
-			}
-		}
-		return out, rerr
-	}
-	var left []string
-	r, p := s.region, s.project
-	base := "/v1/regions/" + s.region + "/projects/" + s.project + "/"
-	for _, l := range []struct {
-		label, path string
-		call        func(context.Context) (*http.Response, error)
-	}{
-		{"clusters", base + "compute/clusters", func(ctx context.Context) (*http.Response, error) { return c.ListClusters(ctx, r, p, nil) }},
-		{"instance-groups", base + "compute/instance-groups", func(ctx context.Context) (*http.Response, error) { return c.ListInstanceGroups(ctx, r, p, nil) }},
-		{"vpcs", base + "networking/vpcs", func(ctx context.Context) (*http.Response, error) { return c.ListVPCs(ctx, r, p, nil) }},
-		{"networks", base + "networking/networks", func(ctx context.Context) (*http.Response, error) { return c.ListNetworks(ctx, r, p, nil) }},
-		{"security-groups", base + "networking/security-groups", func(ctx context.Context) (*http.Response, error) { return c.ListSecurityGroups(ctx, r, p, nil) }},
-		{"file-stores", base + "storage/file-stores", func(ctx context.Context) (*http.Response, error) { return c.ListFileStores(ctx, r, p, nil) }},
-		{"webhook", "/v1/regions/global/notifications/webhooks", func(ctx context.Context) (*http.Response, error) { return c.ListWebhookSubscriptions(ctx) }},
-	} {
-		found, lerr := ids(l.path, l.call)
-		if lerr != nil {
-			return nil, lerr
-		}
-		for _, id := range found {
-			left = append(left, l.label+" "+id)
-		}
-	}
-	orgs, err := ids("/v1/regions/global/organizations", func(ctx context.Context) (*http.Response, error) { return c.ListOrganizations(ctx, nil) })
-	if err != nil {
-		return nil, err
-	}
-	if len(orgs) == 0 {
-		return nil, fail("the organization's service account sees no organization on %s", s.endpoint)
-	}
-	projects, err := ids("/v1/regions/global/organizations/"+orgs[0]+"/projects", func(ctx context.Context) (*http.Response, error) {
-		return c.ListProjects(ctx, &k0rdent.ListProjectsParams{OrganizationId: &orgs[0]})
-	})
-	if err != nil {
-		return nil, err
-	}
-	other := os.Getenv("REAL_API_OTHER_PROJECT")
-	for _, id := range projects {
-		if id != s.project && id != other {
-			left = append(left, "project "+id)
-		}
-	}
-	return left, nil
+	regional, regionalErr := (projectInventory{c, s.region, s.project}).list(ctx, false)
+	global, globalErr := globalInventory(ctx, c, s.project, os.Getenv("REAL_API_OTHER_PROJECT"))
+	return append(regional, global...), errors.Join(regionalErr, globalErr)
 }
 
 // notOK says what a refused read answered.

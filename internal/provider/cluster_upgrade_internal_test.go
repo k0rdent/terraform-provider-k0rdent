@@ -165,7 +165,7 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 		}
 		writeJSON(w, body)
 	})
-	mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/compute/clusters/{id}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/compute/clusters/{id}", func(w http.ResponseWriter, _ *http.Request) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if a.clusterGET++; a.goneAtRead != 0 && a.clusterGET >= a.goneAtRead {

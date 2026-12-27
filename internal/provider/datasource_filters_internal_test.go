@@ -140,22 +140,22 @@ func TestEveryPluralDataSourceFiltersOnWhatItsObjectsCarry(t *testing.T) {
 		var s datasource.SchemaResponse
 		ds.Schema(ctx, datasource.SchemaRequest{}, &s)
 
-		checkPluralDataSourceFilters(t, ctx, md.TypeName, s.Schema.Attributes)
+		checkPluralDataSourceFilters(ctx, t, md.TypeName, s.Schema.Attributes)
 	}
 }
 
-func checkPluralDataSourceFilters(t *testing.T, ctx context.Context, typeName string, attrs map[string]schema.Attribute) {
+func checkPluralDataSourceFilters(ctx context.Context, t *testing.T, typeName string, attrs map[string]schema.Attribute) {
 	t.Helper()
 	for listName, a := range attrs {
 		list, ok := a.(schema.ListNestedAttribute)
 		if !ok || !list.Computed {
 			continue
 		}
-		checkCarriedFilters(t, ctx, typeName, listName, list.NestedObject.Attributes, attrs)
+		checkCarriedFilters(ctx, t, typeName, listName, list.NestedObject.Attributes, attrs)
 	}
 }
 
-func checkCarriedFilters(t *testing.T, ctx context.Context, typeName, listName string, carried, attrs map[string]schema.Attribute) {
+func checkCarriedFilters(ctx context.Context, t *testing.T, typeName, listName string, carried, attrs map[string]schema.Attribute) {
 	t.Helper()
 	for field, filter := range map[string]string{
 		"display_name": "display_name_regex",
@@ -171,11 +171,11 @@ func checkCarriedFilters(t *testing.T, ctx context.Context, typeName, listName s
 			t.Errorf("%s: `%s` carries `%s` but there's no `%s` filter", typeName, listName, field, filter)
 			continue
 		}
-		checkPluralDataSourceFilter(t, ctx, typeName, filter, got)
+		checkPluralDataSourceFilter(ctx, t, typeName, filter, got)
 	}
 }
 
-func checkPluralDataSourceFilter(t *testing.T, ctx context.Context, typeName, filter string, got schema.Attribute) {
+func checkPluralDataSourceFilter(ctx context.Context, t *testing.T, typeName, filter string, got schema.Attribute) {
 	t.Helper()
 	if !got.IsOptional() || got.IsRequired() || got.IsComputed() {
 		t.Errorf("%s: `%s` has to be Optional only", typeName, filter)
@@ -272,7 +272,7 @@ func TestAStateTheListTakesReachesThePlatform(t *testing.T) {
 				map[string]any{"id": "b", "state": "failed", "tags": map[string]any{}},
 			}},
 			ds: func(m *Meta) datasource.DataSource { return &securityGroupsDataSource{meta: m} },
-			count: func(t *testing.T, resp datasource.ReadResponse) int {
+			count: func(_ *testing.T, resp datasource.ReadResponse) int {
 				var got securityGroupsModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
 				return len(got.SecurityGroups)
@@ -287,7 +287,7 @@ func TestAStateTheListTakesReachesThePlatform(t *testing.T) {
 				map[string]any{"id": "inst-b", "state": "stopped"},
 			}},
 			ds: func(m *Meta) datasource.DataSource { return &instancesDataSource{meta: m} },
-			count: func(t *testing.T, resp datasource.ReadResponse) int {
+			count: func(_ *testing.T, resp datasource.ReadResponse) int {
 				var got instancesModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
 				return len(got.Instances)
@@ -302,7 +302,7 @@ func TestAStateTheListTakesReachesThePlatform(t *testing.T) {
 				map[string]any{"id": "b", "organizationId": "o", "status": "suspended"},
 			}},
 			ds: func(m *Meta) datasource.DataSource { return &projectsDataSource{meta: m} },
-			count: func(t *testing.T, resp datasource.ReadResponse) int {
+			count: func(_ *testing.T, resp datasource.ReadResponse) int {
 				var got projectsModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
 				return len(got.Projects)
@@ -447,7 +447,7 @@ func TestEveryListReportsNoTagsAsNull(t *testing.T) {
 				map[string]any{"id": "b", "type": "evpn", "tags": token},
 			},
 			ds: func(m *Meta) datasource.DataSource { return &networksDataSource{meta: m} },
-			tags: func(t *testing.T, resp datasource.ReadResponse) []types.Map {
+			tags: func(_ *testing.T, resp datasource.ReadResponse) []types.Map {
 				var got networksModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
 				var out []types.Map
@@ -465,7 +465,7 @@ func TestEveryListReportsNoTagsAsNull(t *testing.T) {
 			},
 			ds:  func(m *Meta) datasource.DataSource { return &subnetsDataSource{meta: m} },
 			set: map[string]tftypes.Value{"network": str("n")},
-			tags: func(t *testing.T, resp datasource.ReadResponse) []types.Map {
+			tags: func(_ *testing.T, resp datasource.ReadResponse) []types.Map {
 				var got subnetsModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
 				var out []types.Map
@@ -482,7 +482,7 @@ func TestEveryListReportsNoTagsAsNull(t *testing.T) {
 				map[string]any{"id": "b", "tags": token},
 			},
 			ds: func(m *Meta) datasource.DataSource { return &securityGroupsDataSource{meta: m} },
-			tags: func(t *testing.T, resp datasource.ReadResponse) []types.Map {
+			tags: func(_ *testing.T, resp datasource.ReadResponse) []types.Map {
 				var got securityGroupsModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
 				var out []types.Map
@@ -500,7 +500,7 @@ func TestEveryListReportsNoTagsAsNull(t *testing.T) {
 			},
 			ds:  func(m *Meta) datasource.DataSource { return &vpcPeeringsDataSource{meta: m} },
 			set: map[string]tftypes.Value{"vpc": str("v")},
-			tags: func(t *testing.T, resp datasource.ReadResponse) []types.Map {
+			tags: func(_ *testing.T, resp datasource.ReadResponse) []types.Map {
 				var got vpcPeeringsModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
 				var out []types.Map

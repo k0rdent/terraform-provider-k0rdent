@@ -83,6 +83,11 @@ func refuses(t *testing.T, what string, code int, out string, want ...string) {
 // unless answers names a path ending, and the status and body to answer it
 // with.
 func standIn(t *testing.T, answers map[string]string) string {
+	inventoryFields := map[string]string{
+		"clusters": "clusters", "instance-groups": "instanceGroups", "instances": "instances",
+		"networks": "networks", "vpcs": "vpcs", "security-groups": "securityGroups",
+		"file-stores": "fileStores", "webhooks": "subscriptions",
+	}
 	t.Helper()
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -104,11 +109,11 @@ func standIn(t *testing.T, answers map[string]string) string {
 		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/organizations"):
-			fmt.Fprint(w, `{"organizations":[{"id":"o"}]}`)
+			fmt.Fprint(w, `{"organizations":[{"id":"o"}],"totalCount":1}`)
 		case strings.HasSuffix(r.URL.Path, "/projects"):
-			fmt.Fprint(w, `{"projects":[{"id":"p"}]}`)
+			fmt.Fprint(w, `{"projects":[{"id":"p"}],"totalCount":1}`)
 		default:
-			fmt.Fprint(w, `{"items":[]}`)
+			fmt.Fprintf(w, `{%q:[]}`, inventoryFields[filepath.Base(r.URL.Path)])
 		}
 	}))
 	t.Cleanup(s.Close)
@@ -156,13 +161,13 @@ func TestStackCheckRefuses(t *testing.T) {
 			t.Errorf("%s: a stack with nothing on it isn't taken as clean:\n%s", cmd, out)
 		}
 		for answer, want := range map[string]string{
-			`compute/clusters=200:{"clusters":[{"id":"c1"}]}`:     "the stack holds what an earlier run left: clusters c1",
-			`/projects=200:{"projects":[{"id":"p"},{"id":"p2"}]}`: "the stack holds what an earlier run left: project p2",
-			`networking/vpcs=403:{}`:                              "answered 403, not 200",
-			`notifications/webhooks=500:{}`:                       "answered 500, not 200",
-			`storage/file-stores=404:{}`:                          "answered 404, not 200",
-			`networking/networks=200:nope`:                        "answered 200 with no JSON object",
-			`/organizations=403:{}`:                               "answered 403, not 200",
+			`compute/clusters=200:{"clusters":[{"id":"c1"}]}`:                    "the stack holds what an earlier run left: clusters c1",
+			`/projects=200:{"projects":[{"id":"p"},{"id":"p2"}],"totalCount":2}`: "the stack holds what an earlier run left: project p2",
+			`networking/vpcs=403:{}`:                                             "answered 403, not 200",
+			`notifications/webhooks=500:{}`:                                      "answered 500, not 200",
+			`storage/file-stores=404:{}`:                                         "answered 404, not 200",
+			`networking/networks=200:nope`:                                       "answered 200 with no JSON object",
+			`/organizations=403:{}`:                                              "answered 403, not 200",
 		} {
 			end, a, _ := strings.Cut(answer, "=")
 			out := check(cmd, map[string]string{end: a})
@@ -452,7 +457,7 @@ func checkCredentialRedirect(t *testing.T, repo, tf, key string) {
 	// The picker reads the versions from A, which redirects to B. B must
 	// see nothing.
 	var reachedB bool
-	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { reachedB = true }))
+	b := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) { reachedB = true }))
 	defer b.Close()
 	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {

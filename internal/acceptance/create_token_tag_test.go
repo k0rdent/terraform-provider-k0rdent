@@ -89,9 +89,8 @@ func TestAccAnOlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 	}
 }
 
-// The fixture has one cluster. A row from before the provider held UIDs has
-// no private state to carry the UID forward.
-func pushLegacyClusterState(t *testing.T, c *cliRun) {
+// The fixture has one cluster. Remove all private state or just the named keys.
+func pushLegacyClusterState(t *testing.T, c *cliRun, remove ...string) {
 	t.Helper()
 	out := c.must("state", "pull")
 	var state map[string]json.RawMessage
@@ -103,7 +102,23 @@ func pushLegacyClusterState(t *testing.T, c *cliRun) {
 		json.Unmarshal(resources[0]["instances"], &instances) != nil || len(instances) != 1 {
 		t.Fatalf("expected one instance and a serial in the fixture state:\n%s", out)
 	}
-	delete(instances[0], "private")
+	instance := instances[0]
+	if len(remove) == 0 {
+		delete(instance, "private")
+	} else {
+		var encoded []byte
+		var private map[string]json.RawMessage
+		if err := json.Unmarshal(instance["private"], &encoded); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(encoded, &private); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range remove {
+			delete(private, key)
+		}
+		instance["private"] = mustJSON(t, []byte(mustJSON(t, private)))
+	}
 	resources[0]["instances"] = mustJSON(t, instances)
 	state["resources"] = mustJSON(t, resources)
 	state["serial"] = mustJSON(t, serial+1)

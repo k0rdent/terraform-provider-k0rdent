@@ -454,7 +454,7 @@ func TestIncludeResourceIsWhatAnImportReads(t *testing.T) {
 	typeName := ResourceName(securityGroupResourceSuffix)
 	stateType := schemas.ResourceSchemas[typeName].ValueType()
 	for _, listed := range got {
-		checkListedImport(t, ctx, server, typeName, stateType, listed)
+		checkListedImport(ctx, t, server, typeName, stateType, listed)
 	}
 }
 
@@ -727,7 +727,7 @@ func checkListCase(t *testing.T, tc listCase) {
 	}
 }
 
-func checkListedImport(t *testing.T, ctx context.Context, server tfprotov6.ProviderServer, typeName string, stateType tftypes.Type, listed listedResult) {
+func checkListedImport(ctx context.Context, t *testing.T, server tfprotov6.ProviderServer, typeName string, stateType tftypes.Type, listed listedResult) {
 	t.Helper()
 	if listed.resource.IsNull() || !listed.resource.IsKnown() {
 		t.Fatalf("%s carries no resource", listed.key())

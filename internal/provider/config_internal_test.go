@@ -612,7 +612,7 @@ func TestPollIntervalHasAFloorOnlyAgainstARemoteEndpoint(t *testing.T) {
 
 	// resolveSettings always reports the missing credential, so look for this
 	// diagnostic by name rather than asking whether anything failed.
-	refused := func(s Settings, d diag.Diagnostics) bool {
+	refused := func(_ Settings, d diag.Diagnostics) bool {
 		for _, e := range d.Errors() {
 			if e.Summary() == "Poll interval too short" {
 				return true

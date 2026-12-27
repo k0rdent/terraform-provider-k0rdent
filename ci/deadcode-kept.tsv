@@ -1,0 +1,34 @@
+internal/k0rdent.WithRefreshSkew	copied from k0rdent-clients with client.go, covered by its tests
+internal/k0rdent.WithTimeout	copied from k0rdent-clients with client.go, used by internal/realapi
+internal/k0rdent.WithClientOption	copied from k0rdent-clients with client.go, covered by its tests
+internal/provider.LooksLikeCredential	the credential gate, run by credential_gate_test.go over every schema
+internal/provider.nameWords	the credential gate, run by credential_gate_test.go over every schema
+internal/provider.CredentialViolations	the credential gate, run by credential_gate_test.go over every schema
+internal/provider.walkSchemaAttributes	the credential gate, run by credential_gate_test.go over every schema
+internal/provider.walkTypeFields	the credential gate, run by credential_gate_test.go over every schema
+internal/provider.SchemaCredentialFindings	the credential gate, run by credential_gate_test.go over every schema
+internal/provider.ListResourceCredentialViolations	the credential gate, run by credential_gate_test.go over every schema
+internal/provider.Releases	reads CHANGELOG.md for internal/tools/release and the upgrade acceptance test
+internal/provider.MetaFromEnvironment	the sweeper's client, used by internal/acceptance/sweep_test.go
+internal/provider.RetriedStatuses	the retried statuses internal/repocheck checks the docs against
+internal/provider.schemaSurface	builds the doc page sections for internal/tools/docsections
+internal/provider.docSurfaces	builds the doc page sections for internal/tools/docsections
+internal/provider.listAndActionSurfaces	builds the doc page sections for internal/tools/docsections
+internal/provider.registeredDocPages	builds the doc page sections for internal/tools/docsections
+internal/provider.counterpartLinks	builds the doc page sections for internal/tools/docsections
+internal/provider.relatedLinks	builds the doc page sections for internal/tools/docsections
+internal/provider.PageSections	builds the doc page sections for internal/tools/docsections
+internal/provider.documentedTimeouts	builds the doc page sections for internal/tools/docsections
+internal/provider.timeoutsSection	builds the doc page sections for internal/tools/docsections
+internal/provider.writeTimeoutExample	builds the doc page sections for internal/tools/docsections
+internal/testmatrix.Finish	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.touchesByObject	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.touch.add	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.credits	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.touch.planCredits	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.lastIn	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.readFacts	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.keptByAll	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.historyBefore	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.Skipped	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.Wrap	the testing matrix recorder, run by the acceptance suite

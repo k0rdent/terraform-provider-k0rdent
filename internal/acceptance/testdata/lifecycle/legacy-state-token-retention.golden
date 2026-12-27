@@ -1,0 +1,402 @@
+# row: older state and token retention
+
+== config import a cluster without a create record
+
+== terraform import k0rdent_kubernetes_cluster.test us-texas-1/demo/lc-legacy
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/ssh-access -> 200
+output:
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "legacy"
+    id = "lc-legacy"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-legacy"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
+# older Terraform row with no private keys
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "legacy"
+    id = "lc-legacy"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-legacy"
+    identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
+
+== terraform apply -refresh-only -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/ssh-access -> 200
+output:
+  Plan: 0 to add, 0 to change, 0 to destroy.
+  Apply complete! Resources: 0 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "legacy"
+    id = "lc-legacy"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-legacy"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
+# older Terraform row with a private UID and no create record
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "legacy"
+    id = "lc-legacy"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-legacy"
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
+
+== config add a token to the bound row
+
+== terraform plan -out=retag.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/ssh-access -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The cluster's create token tag will be written
+    | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
+plan:
+  k0rdent_kubernetes_cluster.test [update]  replace=null
+    unknown: node_count tags_all
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "legacy"
+    id = "lc-legacy"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-legacy"
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
+
+== terraform apply retag.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  PATCH /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200 {"displayName":"legacy","tags":{"owner":"team-a","terraform-provider-k0rdent/create-token":"trace-legacy-token-fixture"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test update
+  warning [k0rdent_kubernetes_cluster.test] The cluster's create token tag will be written
+    | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
+  Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "legacy"
+    id = "lc-legacy"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags.owner = "team-a"
+    tags_all.owner = "team-a"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-legacy"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-2>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
+
+== config edit user tags with the token still set
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  PATCH /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200 {"displayName":"legacy","tags":{"owner":"team-b","terraform-provider-k0rdent/create-token":"trace-legacy-token-fixture"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+  Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "legacy"
+    id = "lc-legacy"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags.owner = "team-b"
+    tags_all.owner = "team-b"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-legacy"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-2>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
+
+== config remove the token setting and edit user tags again
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  PATCH /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200 {"displayName":"legacy","tags":{"owner":"team-c","terraform-provider-k0rdent/create-token":"trace-legacy-token-fixture"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+  Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "legacy"
+    id = "lc-legacy"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags.owner = "team-c"
+    tags_all.owner = "team-c"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-legacy"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-2>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
+# verified the reserved token tag remains and state and plan contain no raw token
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/runtime/events?after=lc-legacy%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

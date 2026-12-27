@@ -23,6 +23,7 @@ var treeFiles = map[string]string{
 	"internal/realapi/check.go":             "package realapi\n",
 	"internal/realapi/cli.go":               "package realapi\n",
 	"internal/realapi/hardware.go":          "package realapi\n",
+	"internal/realapi/inventory.go":         "package realapi\n",
 	"internal/realapi/record.go":            "package realapi\n",
 	"internal/realapi/stack.go":             "package realapi\n",
 	"internal/realapi/tf.go":                "package realapi\n",
@@ -90,7 +91,8 @@ func gitIn(t *testing.T, dir string, args ...string) {
 func record(t *testing.T, tree, api, step string, hashing int, gaps ...string) {
 	t.Helper()
 	r := Record{Hashing: hashing, Lists: map[string]string{}, APIVersion: api, Ran: "2026-11-03T00:00:00Z",
-		Steps: orderedSteps{{"fake drift", step}, {"live", "PASS"}}, LandscapeGaps: append([]string{}, gaps...)}
+		Steps: orderedSteps{{"fake drift", step}, {"live", "PASS"}, {"real/destroy inventory", "PASS"},
+			{"real-walkthrough/look-destroy inventory", "PASS"}}, LandscapeGaps: append([]string{}, gaps...)}
 	h, err := treeHashes(tree, true, Hashing)
 	if err != nil {
 		t.Fatal(err)
@@ -99,6 +101,26 @@ func record(t *testing.T, tree, api, step string, hashing int, gaps ...string) {
 	if err := writeJSON(filepath.Join(tree, recordFile), r); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestCheckRecordRequiresDestroyInventory(t *testing.T) {
+	t.Parallel()
+	repo := newTree(t)
+	write(t, filepath.Join(repo, "examples/walkthrough/cluster-own-project/main.tf"), "# cluster-own-project\n")
+	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing)
+	failsWith(t, "missing inventory for an own-project walkthrough", repo, false,
+		"real-walkthrough/cluster-own-project-destroy-resources inventory",
+		"the fake, the API client or the real-API check changed")
+	steps := orderedSteps{
+		{"real/destroy inventory", "PASS"},
+		{"real-walkthrough/cluster-own-project-destroy-resources inventory", "PASS"},
+		{"real-walkthrough/cluster-own-project-destroy inventory", "PASS"},
+		{"real-walkthrough/look-destroy inventory", "PASS"},
+	}
+	if err := WriteRecord(repo, "v1.3.0-rc.5", "", nil, steps); err != nil {
+		t.Fatal(err)
+	}
+	passes(t, "every destroy inventory passed", repo, false)
 }
 
 // verify runs the pull request's or the release's check of tree, and returns

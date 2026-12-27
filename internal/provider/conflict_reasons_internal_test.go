@@ -368,7 +368,7 @@ func TestAnInstanceGroupCreateRefusedForAStateIsReportedWithWhatToDo(t *testing.
 // name in use it is.
 func TestACreateThatLostARaceIsNotSentAgainWhenTheIDReadsTaken(t *testing.T) {
 	api := newClusterAPI(t)
-	api.answer = func(sent int, id string, w http.ResponseWriter) bool {
+	api.answer = func(_ int, id string, w http.ResponseWriter) bool {
 		api.tags[id] = nil // there, without this create's token
 		w.WriteHeader(http.StatusConflict)
 		if _, err := w.Write([]byte(conflictV14("CONFLICT_VERSION"))); err != nil {
@@ -400,7 +400,7 @@ func TestACreateThatLostARaceIsNotSentAgainWhenTheReadFails(t *testing.T) {
 
 // raceCreate is a converging create whose first `refuse` sends lose a race,
 // with the pauses between sends recorded rather than slept.
-func raceCreate(t *testing.T, refuse int, sleepErr error) (convergingCreate, *int, *[]time.Duration) {
+func raceCreate(refuse int, sleepErr error) (convergingCreate, *int, *[]time.Duration) {
 	sends, pauses := 0, []time.Duration{}
 	c := convergingCreate{
 		key: createKey{id: "c1"}, kind: "cluster", what: "create the cluster",
@@ -427,7 +427,7 @@ func raceCreate(t *testing.T, refuse int, sleepErr error) (convergingCreate, *in
 // Each resend waits first, as busyRetry does: up to one poll interval before
 // the first, doubling after.
 func TestACreateThatLostARacePausesBeforeEachResend(t *testing.T) {
-	c, sends, pauses := raceCreate(t, 2, nil)
+	c, sends, pauses := raceCreate(2, nil)
 	outcome, _, diags := c.run(context.Background())
 	if outcome != createDone || diags.HasError() {
 		t.Fatalf("outcome %v, %v", outcome, diags)
@@ -443,7 +443,7 @@ func TestACreateThatLostARacePausesBeforeEachResend(t *testing.T) {
 // A pause the timeout or an interrupt ends sends nothing more, and reports
 // the refusal.
 func TestACreateWhosePauseEndsReportsTheRefusal(t *testing.T) {
-	c, sends, _ := raceCreate(t, 1, context.Canceled)
+	c, sends, _ := raceCreate(1, context.Canceled)
 	outcome, _, diags := c.run(context.Background())
 	if outcome != createFailed || !diags.HasError() {
 		t.Fatalf("outcome %v, %v, want a failure", outcome, diags)

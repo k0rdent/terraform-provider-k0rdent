@@ -1,0 +1,381 @@
+# row: busy destroy, stopped destroy, VPC gone
+
+== config owner with a dependent VPC read
+
+== terraform apply -auto-approve -parallelism=1
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-deletes-slowly","id":"lc-destroy-after-vpc-release","nodePools":[{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/runtime/events?after=lc-destroy-after-vpc-release%3A5&limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-lc-destroy-after-vpc-release -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  planned_change data.k0rdent_vpc.owned read read_because_config_unknown
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  data.k0rdent_vpc.owned status=""
+    backend = "nico"
+    display_name = "fabric"
+    id = "vpc-lc-destroy-after-vpc-release"
+    owner_id = "<uid-2>"
+    owner_kind = "cluster"
+    project = "demo"
+    region = "us-texas-1"
+    security_groups[0] = "vpc-lc-destroy-after-vpc-release-<group-1>-default"
+    self_link = "/v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-lc-destroy-after-vpc-release"
+    state = "active"
+    ufo_cr_name = "vpc_lc_destroy_after_vpc_release"
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "fake-deletes-slowly"
+    id = "lc-destroy-after-vpc-release"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = null
+    timeouts.delete = "1s"
+    timeouts.update = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-destroy-after-vpc-release"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-destroy-after-vpc-release","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve -parallelism=1
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/runtime/events?after=lc-destroy-after-vpc-release%3A3&limit=500 -> 200
+  (repeated)
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  error [] The cluster did not finish deleting
+    | timed out waiting for the operation to settle: waited 1s for the cluster to finish deleting, which is as long as the timeout allows. It was still `deleting` at the last read. The operation may still be running on the platform: the provider never cancels one because it stopped waiting, so read the resource again before assuming it failed. Raise the resource's `timeouts` block, or `operation_timeout` in the provider block, or set K0RDENT_OPERATION_TIMEOUT, if this is normal for your landscape
+    |
+    | The platform's last runtime event was:
+    |   <time-1> info cluster, releasing-hardware: stage releasing-hardware in progress
+    |
+    | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
+    |
+    | The cluster stays in state while the platform carries on deleting it. Next: run `terraform destroy` again. It reads the cluster first and waits for this same delete rather than sending another. If a delete routinely takes this long, raise `delete` in the resource's `timeouts` block and apply before destroying, since a destroy reads its timeout from state. That doesn't work for a tainted cluster: apply replaces it, and the destroy half of that replacement still reads the old timeout. Run `terraform destroy` again instead, which waits once more.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "fake-deletes-slowly"
+    id = "lc-destroy-after-vpc-release"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = null
+    timeouts.delete = "1s"
+    timeouts.update = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-destroy-after-vpc-release"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-destroy-after-vpc-release","project":"demo","region":"us-texas-1"}
+# remove the released VPC while the owner still reads deleting
+
+== config plan against the released VPC, then attempt a new binding
+
+== terraform plan -parallelism=1 -out=missing.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/ssh-access -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-lc-destroy-after-vpc-release -> 404
+output:
+  resource_drift k0rdent_kubernetes_cluster.test update
+  planned_change k0rdent_vpc_security_groups.binding create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_vpc_security_groups.binding] VPC gone after its owner's teardown started
+    | VPC "vpc-lc-destroy-after-vpc-release" in project "demo" of region "us-texas-1" is gone because its owner's teardown started. Applying this plan will fail for this resource if the VPC is still gone when the apply runs. Run `terraform destroy` to finish the teardown.
+plan:
+  k0rdent_kubernetes_cluster.test [no-op]  replace=null
+    unknown:
+  k0rdent_vpc_security_groups.binding [create]  replace=null
+    unknown: attached state
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "fake-deletes-slowly"
+    id = "lc-destroy-after-vpc-release"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = null
+    timeouts.delete = "1s"
+    timeouts.update = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-destroy-after-vpc-release"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-destroy-after-vpc-release","project":"demo","region":"us-texas-1"}
+
+== terraform apply -parallelism=1 missing.tfplan
+exit 1
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-lc-destroy-after-vpc-release -> 404
+  POST /v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-lc-destroy-after-vpc-release -> 404 {"securityGroups":[]}
+output:
+  planned_change k0rdent_vpc_security_groups.binding create
+  error [k0rdent_vpc_security_groups.binding] Could not attach the security groups to the VPC because VPC "vpc-lc-destroy-after-vpc-release" doesn't exist
+    | The platform answered 404 Not Found.
+    |
+    | not found: vpc "vpc-lc-destroy-after-vpc-release"
+    | Detail reasons: NOT_FOUND
+    |
+    | VPC "vpc-lc-destroy-after-vpc-release" doesn't exist in project "demo" of region "us-texas-1". If its owner's teardown started, run `terraform destroy` to finish it. Otherwise check the VPC id in `vpc`.
+    |
+    | Request id: fake-request-id
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "fake-deletes-slowly"
+    id = "lc-destroy-after-vpc-release"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "deleting"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = null
+    timeouts.delete = "1s"
+    timeouts.update = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-destroy-after-vpc-release"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-destroy-after-vpc-release","project":"demo","region":"us-texas-1"}
+
+== config look for the same VPC ID in a different project
+
+== terraform plan -parallelism=1
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-lc-destroy-after-vpc-release -> 404
+  GET /v1/regions/us-texas-1/projects/example/networking/vpcs/vpc-lc-destroy-after-vpc-release -> 404
+output:
+  Plan: 0 to add, 0 to change, 0 to destroy.
+  error [data.k0rdent_vpc.other_scope] No such VPC
+    | No VPC named "vpc-lc-destroy-after-vpc-release" in project "example" of region "us-texas-1". A VPC comes with a cluster or an instance group, so the owning resource may not have been applied yet. If a destroy of the cluster or instance group that owns the VPC was interrupted, `terraform destroy -refresh=false` finishes the teardown.
+  warning [data.k0rdent_vpc.owned] VPC released by its owner
+    | The platform no longer has VPC "vpc-lc-destroy-after-vpc-release" after its owner's teardown released it. This held read returns `id`, `region`, `project`, `self_link` and an empty `security_groups` list. Its other attributes are null so the owner and its dependencies can finish destroying. If a later expression in the plan fails on these values, run `terraform destroy -refresh=false` to finish the teardown.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "fake-deletes-slowly"
+    id = "lc-destroy-after-vpc-release"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "deleting"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = null
+    timeouts.delete = "1s"
+    timeouts.update = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-destroy-after-vpc-release"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-destroy-after-vpc-release","project":"demo","region":"us-texas-1"}
+
+== config store a longer delete budget on the owner
+
+== terraform apply -auto-approve -parallelism=1
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/ssh-access -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+  Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "fake-deletes-slowly"
+    id = "lc-destroy-after-vpc-release"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "deleting"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = null
+    timeouts.delete = "2m"
+    timeouts.update = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-destroy-after-vpc-release"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-destroy-after-vpc-release","project":"demo","region":"us-texas-1"}
+
+== config retry destroy with the dependent read
+
+== terraform destroy -auto-approve -parallelism=1
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-lc-destroy-after-vpc-release -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/runtime/events?after=lc-destroy-after-vpc-release%3A3&limit=500 -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/runtime/events?after=lc-destroy-after-vpc-release%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

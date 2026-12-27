@@ -1,0 +1,134 @@
+# row: stale proof and saved destroy
+
+== config create settles failed and is kept
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-create-fails","id":"lc-saved-destroy-after-recovery","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery/runtime/events?after=lc-saved-destroy-after-recovery%3A5&limit=500 -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery/runtime/events?limit=500&level=warn&level=error -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The platform failed the cluster create
+    | the platform reports the cluster as failed: reason RESERVATION_FAILED; no hosts could be reserved for the node pools, and stayed that way for 2s
+    |
+    | The platform's runtime event log records no warning or error for this operation.
+    |
+    | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
+    |
+    | State records the cluster untainted. Nothing was deleted. The next plan replaces it if the same create operation still reads `failed`, unless `on_failed` is `keep` or the plan is adopt-only. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-saved-destroy-after-recovery"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-saved-destroy-after-recovery","project":"demo","region":"us-texas-1"}
+
+== terraform plan -destroy -out=destroy.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+plan:
+  k0rdent_kubernetes_cluster.test [delete]  replace=null
+    unknown:
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-saved-destroy-after-recovery"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-saved-destroy-after-recovery","project":"demo","region":"us-texas-1"}
+# the held cluster reads active after the destroy plan
+
+== terraform apply destroy.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-saved-destroy-after-recovery/runtime/events?after=lc-saved-destroy-after-recovery%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Apply complete! Resources: 0 added, 0 changed, 1 destroyed.
+state:
+  (no managed rows)

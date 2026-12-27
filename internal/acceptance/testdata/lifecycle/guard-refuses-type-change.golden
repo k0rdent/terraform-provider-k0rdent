@@ -1,0 +1,365 @@
+# row: guard and message parity
+
+== config start at the earlier available version
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>","displayName":"guard","id":"lc-guard","nodePools":[{"id":"gpu-workers","nodeCount":2}],"storage":{"ceilingGiB":100},"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/runtime/events?after=lc-guard%3A5&limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/ssh-access -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "guard"
+    id = "lc-guard"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = 100
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard","project":"demo","region":"us-texas-1"}
+
+== config upgrade within the same cluster type
+
+== terraform plan -out=upgrade.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/ssh-access -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] This plan upgrades the cluster in 1 step
+    | Through version 3, one upgrade per version, each waited out before the next. If a step fails, the apply stops there and state records the version the cluster reached.
+plan:
+  k0rdent_kubernetes_cluster.test [update]  replace=null
+    unknown: cluster_type_resolved node_count
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "guard"
+    id = "lc-guard"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = 100
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard","project":"demo","region":"us-texas-1"}
+
+== terraform apply upgrade.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3> -> 200
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/upgrade -> 200 {"clusterTypeVersionId":"<uid-3>"}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/runtime/events?after=lc-guard%3A5&limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test update
+  warning [k0rdent_kubernetes_cluster.test] This plan upgrades the cluster in 1 step
+    | Through version 3, one upgrade per version, each waited out before the next. If a step fails, the apply stops there and state records the version the cluster reached.
+  Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    create_token = null
+    description = null
+    display_name = "guard"
+    id = "lc-guard"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = 100
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard","project":"demo","region":"us-texas-1"}
+
+== config other cluster type
+
+== terraform plan -out=refused.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/ssh-access -> 200
+output:
+  Plan: 0 to add, 0 to change, 0 to destroy.
+  error [k0rdent_kubernetes_cluster.test] Changing `cluster_type` would replace this cluster
+    | `cluster_type` goes from "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>" to "/v1/regions/us-texas-1/compute/cluster-types/cpu-general". That cannot be done in place, so Terraform would destroy this cluster and create another. A cluster runs tenant workloads, and a replacement deletes it, its nodes and everything scheduled on them before a new, empty cluster is created.
+    |
+    | The plan is refused rather than making the replacement silently. To replace the cluster on purpose, add `allow_replace = true` to this resource and plan again. To keep it, put `cluster_type` back to its current value.
+    |
+    | If you ran `terraform destroy`: Terraform plans a refresh before every destroy as if applying, and this refusal stops that plan. Run `terraform destroy -refresh=false` to destroy from state as it is.
+plan:
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    create_token = null
+    description = null
+    display_name = "guard"
+    id = "lc-guard"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = 100
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard","project":"demo","region":"us-texas-1"}
+
+== config different cluster ID
+
+== terraform plan -out=id-refused.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/ssh-access -> 200
+output:
+  Plan: 0 to add, 0 to change, 0 to destroy.
+  error [k0rdent_kubernetes_cluster.test] Changing `id` would replace this cluster
+    | `id` goes from "lc-guard" to "lc-guard-new-id". That cannot be done in place, so Terraform would destroy this cluster and create another. A cluster runs tenant workloads, and a replacement deletes it, its nodes and everything scheduled on them before a new, empty cluster is created.
+    |
+    | The plan is refused rather than making the replacement silently. To replace the cluster on purpose, add `allow_replace = true` to this resource and plan again. To keep it, put `id` back to its current value.
+    |
+    | If you ran `terraform destroy`: Terraform plans a refresh before every destroy as if applying, and this refusal stops that plan. Run `terraform destroy -refresh=false` to destroy from state as it is.
+plan:
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    create_token = null
+    description = null
+    display_name = "guard"
+    id = "lc-guard"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = 100
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard","project":"demo","region":"us-texas-1"}
+
+== config type change with opt-in
+
+== terraform plan -out=allowed.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/ssh-access -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test replace cannot_update
+  Plan: 1 to add, 0 to change, 1 to destroy.
+plan:
+  k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["cluster_type"]]
+    unknown: api_endpoint cluster_type_resolved kubernetes_version node_count security_groups self_link state storage_ceiling_gib uid vpc
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    create_token = null
+    description = null
+    display_name = "guard"
+    id = "lc-guard"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = 100
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard","project":"demo","region":"us-texas-1"}
+
+== config restore the current binding
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/runtime/events?after=lc-guard%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

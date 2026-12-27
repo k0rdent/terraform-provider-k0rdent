@@ -20,6 +20,7 @@ fake ci/real-api/paths
 fake internal/realapi/check.go
 fake internal/realapi/cli.go
 fake internal/realapi/hardware.go
+fake internal/realapi/inventory.go
 fake internal/realapi/record.go
 fake internal/realapi/stack.go
 fake internal/realapi/tf.go

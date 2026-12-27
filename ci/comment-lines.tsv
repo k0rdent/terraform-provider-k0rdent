@@ -338,7 +338,7 @@ internal/realapi/live.go	29
 internal/realapi/record.go	22
 internal/realapi/record_test.go	4
 internal/realapi/refusals_test.go	4
-internal/realapi/stack.go	3
+internal/realapi/stack.go	0
 internal/realapi/stack_setup_test.go	7
 internal/realapi/storage.go	12
 internal/realapi/tf.go	0

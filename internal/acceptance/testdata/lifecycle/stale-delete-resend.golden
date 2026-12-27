@@ -1,0 +1,192 @@
+# row: stale proof and saved destroy
+
+== config create settles failed and is kept
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-create-fails","id":"lc-stale-delete-resend","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend/runtime/events?after=lc-stale-delete-resend%3A5&limit=500 -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend/runtime/events?limit=500&level=warn&level=error -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The platform failed the cluster create
+    | the platform reports the cluster as failed: reason RESERVATION_FAILED; no hosts could be reserved for the node pools, and stayed that way for 2s
+    |
+    | The platform's runtime event log records no warning or error for this operation.
+    |
+    | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
+    |
+    | State records the cluster untainted. Nothing was deleted. The next plan replaces it if the same create operation still reads `failed`, unless `on_failed` is `keep` or the plan is adopt-only. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-stale-delete-resend"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-stale-delete-resend","project":"demo","region":"us-texas-1"}
+
+== terraform plan -out=retry.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+output:
+  resource_drift k0rdent_kubernetes_cluster.test update
+  planned_change k0rdent_kubernetes_cluster.test replace cannot_update
+  Plan: 1 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The plan replaces cluster "lc-stale-delete-resend" after its create failed
+    | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. Applying this plan deletes UID <uid-1> and creates the cluster again.
+plan:
+  k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["state"]]
+    unknown: api_endpoint cluster_type_resolved kubernetes_version node_count security_groups self_link state storage_ceiling_gib uid vpc
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-stale-delete-resend"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-stale-delete-resend","project":"demo","region":"us-texas-1"}
+# disconnect the first DELETE, then change later-completion
+
+== terraform apply retry.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> held
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test replace cannot_update
+  error [] Could not delete the cluster
+    | The request did not complete: Delete "<endpoint>/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend": EOF
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-stale-delete-resend.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-stale-delete-resend"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = "vpc-lc-stale-delete-resend"
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>","tagDigest":"<digest-1>"}
+    private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-stale-delete-resend","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+  (repeated)
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend/runtime/events?after=lc-stale-delete-resend%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

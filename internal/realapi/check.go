@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
 
@@ -146,7 +147,6 @@ func lifecycle(ctx context.Context, r *tfRun, repo, region, project string) erro
 		{"import-cluster", []string{"import", flagNoInput, cluster, region + "/" + project + "/real-api-check-c"}},
 		{"import-group", []string{"import", flagNoInput, group, region + "/" + project + "/real-api-check-g"}},
 		{"plan-after-import", []string{"plan", flagDetailedExitcode, flagNoInput}},
-		{"destroy", []string{"destroy", flagAutoApprove, flagNoInput}},
 	} {
 		if s.name == "" {
 			// state rm reads no API, so it mints nothing, needs no pause, and
@@ -158,7 +158,7 @@ func lifecycle(ctx context.Context, r *tfRun, repo, region, project string) erro
 			return errStopped
 		}
 	}
-	return nil
+	return r.destroyAndCheck(ctx, "destroy", r.dir, region, project, "")
 }
 
 // side is which walkthrough a run applies: kind's fake or real side, or
@@ -266,13 +266,13 @@ func walkthroughs(ctx context.Context, r *tfRun, repo string, sd side, hw *hwRun
 			return errStopped
 		}
 		if !keep {
-			if err := r.step(ctx, d+"-destroy", dir, "destroy", flagAutoApprove, flagNoInput); err == errStopped {
+			if err := r.destroyWalkthrough(ctx, d, dir, pick, prefix); err != nil {
 				return err
 			}
 		}
 	}
 	if !keep {
-		return stopped(r.step(ctx, "look-destroy", look, "destroy", flagAutoApprove, flagNoInput))
+		return r.destroyAndCheck(ctx, "look-destroy", look, pick.Region, pick.Project, "")
 	}
 	return nil
 }
@@ -464,8 +464,14 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	if err != nil {
 		return err
 	}
+	c, err := client(s.endpoint, k0rdent.NewServiceAccountCredential(s.orgID, s.orgSecret, nil))
+	if err != nil {
+		return err
+	}
+	inventory := &destroyInventory{client: c, seedProject: s.project, otherProject: os.Getenv("REAL_API_OTHER_PROJECT")}
 	r = run("real", merge(common, map[string]string{envVar("ENDPOINT"): recorder.url, "TF_VAR_cluster_type": clusterType}))
 	r.pace = pace
+	r.inventory = inventory
 	if err = lifecycle(ctx, r, repo, s.region, s.project); err != nil {
 		return err
 	}
@@ -474,6 +480,7 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	r = run("real-walkthrough", merge(common, map[string]string{envVar("ENDPOINT"): recorder.url, envVar("CLIENT_ID"): s.orgID, envVar("CLIENT_SECRET"): s.orgSecret}),
 		envVar("REGION"), envVar("PROJECT"))
 	r.pace = pace
+	r.inventory = inventory
 	if err = walkthroughs(ctx, r, repo, kindReal, nil); err != nil {
 		return err
 	}
@@ -520,7 +527,7 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 		status := map[bool]string{true: "PASS", false: "FAIL"}
 		return fail("fake drift %s, live %s. %s is unchanged, so CI still asks for a run", status[drift], status[live], recordFile)
 	}
-	if err := WriteRecord(repo, api, cliVersion(bin), landscapeGaps); err != nil {
+	if err := WriteRecord(repo, api, cliVersion(bin), landscapeGaps, inventory.steps); err != nil {
 		return err
 	}
 	o.good("wrote %s. Commit it with the change.", recordFile)

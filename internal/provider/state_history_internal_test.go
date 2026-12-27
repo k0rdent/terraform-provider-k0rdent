@@ -206,7 +206,7 @@ func TestEveryResourceDeclaresItsStateHistory(t *testing.T) {
 			t.Errorf("%s has no entry in stateHistories", rr.typeName)
 			continue
 		}
-		checkDeclaredStateHistory(t, ctx, rr, h)
+		checkDeclaredStateHistory(ctx, t, rr, h)
 	}
 	for suffix := range stateHistories {
 		if !seen[suffix] {
@@ -1244,7 +1244,7 @@ func parseStateTuple(raw json.RawMessage) (tftypes.Type, error) {
 	return tftypes.Tuple{ElementTypes: elems}, nil
 }
 
-func checkDeclaredStateHistory(t *testing.T, ctx context.Context, rr registeredResource, h stateHistory) {
+func checkDeclaredStateHistory(ctx context.Context, t *testing.T, rr registeredResource, h stateHistory) {
 	t.Helper()
 	if h.version() < 1 {
 		t.Errorf("%s is at schema version %d. Version 0 is what every build wrote before versions were declared, so a resource starts at 1", rr.typeName, h.version())
@@ -1258,7 +1258,7 @@ func checkDeclaredStateHistory(t *testing.T, ctx context.Context, rr registeredR
 		}
 	}
 
-	if !checkStateHistoryUpgraders(t, ctx, rr, h) {
+	if !checkStateHistoryUpgraders(ctx, t, rr, h) {
 		return
 	}
 
@@ -1271,7 +1271,7 @@ func checkDeclaredStateHistory(t *testing.T, ctx context.Context, rr registeredR
 	}
 }
 
-func checkStateHistoryUpgraders(t *testing.T, ctx context.Context, rr registeredResource, h stateHistory) bool {
+func checkStateHistoryUpgraders(ctx context.Context, t *testing.T, rr registeredResource, h stateHistory) bool {
 	t.Helper()
 	upgrading, ok := rr.resource.(resource.ResourceWithUpgradeState)
 	if !ok {

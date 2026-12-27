@@ -176,12 +176,12 @@ func TestReleasePlatformsAgree(t *testing.T) {
 func TestReleasePlatformsRefuse(t *testing.T) {
 	t.Parallel()
 	goreleaser, makefile, artifacts := readReleasePlatformFiles(t)
-	replace := func(t *testing.T, text, old, new string) string {
+	replace := func(t *testing.T, text, old, repl string) string {
 		t.Helper()
 		if !strings.Contains(text, old) {
 			t.Fatalf("no %q to replace", old)
 		}
-		return strings.Replace(text, old, new, 1)
+		return strings.Replace(text, old, repl, 1)
 	}
 	for _, c := range []struct {
 		name                            string

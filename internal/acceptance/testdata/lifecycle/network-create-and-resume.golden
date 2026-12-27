@@ -1,0 +1,358 @@
+# row: shared initial and resumed create
+
+== config initial create through readiness
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume-fresh -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/networking/networks -> 201 {"dhcpEnabled":false,"displayName":"fresh","evpn":{"type":"l3vpn"},"id":"lc-network-create-and-resume-fresh","mtu":9000,"tags":{"team":"ml","terraform-provider-k0rdent/create-token":"<token-1>"},"type":"evpn","vlan":{"id":"auto"}}
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume-fresh -> 200
+  (repeated)
+output:
+  planned_change k0rdent_network.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_network.test status=""
+    allow_replace = null
+    cluster_id = null
+    description = null
+    display_name = "fresh"
+    evpn.dhcp_enabled = false
+    evpn.dns_servers = null
+    evpn.mtu = 9000
+    evpn.service_type = "l3vpn"
+    evpn.vlan_id = "auto"
+    evpn.vlan_id_resolved = "auto"
+    id = "lc-network-create-and-resume-fresh"
+    infiniband = null
+    nvlink = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/networking/networks/lc-network-create-and-resume-fresh"
+    state = "active"
+    tags.team = "ml"
+    tags_all.team = "ml"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    type = "evpn"
+    vpc = null
+    private uid = "<uid-1>"
+    identity {"id":"lc-network-create-and-resume-fresh","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume-fresh -> 200
+  (repeated)
+  DELETE /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume-fresh -> 204
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume-fresh -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume-fresh -> 404
+output:
+  planned_change k0rdent_network.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)
+
+== config initial create runs out of time
+
+== terraform apply -auto-approve
+exit 1
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/networking/networks -> 201 {"dhcpEnabled":false,"displayName":"fake-creates-slowly","evpn":{"type":"l3vpn"},"id":"lc-network-create-and-resume","mtu":9000,"tags":{"team":"ml","terraform-provider-k0rdent/create-token":"<token-2>"},"type":"evpn","vlan":{"id":"auto"}}
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 200
+  (repeated)
+output:
+  planned_change k0rdent_network.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  error [k0rdent_network.test] The network is still being created
+    | timed out waiting for the operation to settle: waited 1s for the network to finish provisioning, which is as long as the timeout allows. It was still `creating` at the last read. The operation may still be running on the platform: the provider never cancels one because it stopped waiting, so read the resource again before assuming it failed. Raise the resource's `timeouts` block, or `operation_timeout` in the provider block, or set K0RDENT_OPERATION_TIMEOUT, if this is normal for your landscape
+    |
+    | Nothing was cancelled or deleted. The network is in state, and Terraform marks it tainted because its create returned this error.
+    |
+    | Next, to wait for this same network, replacing <address> with this resource's address, such as k0rdent_network.example:
+    |
+    |     terraform untaint <address>
+    |     terraform apply
+    |
+    | Don't run `terraform apply` first: Terraform would plan to destroy the network, cancelling what the platform has built so far, and create it again. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
+state:
+  k0rdent_network.test status="tainted"
+    allow_replace = null
+    cluster_id = null
+    description = null
+    display_name = "fake-creates-slowly"
+    evpn.dhcp_enabled = false
+    evpn.dns_servers = null
+    evpn.mtu = 9000
+    evpn.service_type = "l3vpn"
+    evpn.vlan_id = "auto"
+    evpn.vlan_id_resolved = null
+    id = "lc-network-create-and-resume"
+    infiniband = null
+    nvlink = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = null
+    state = null
+    tags.team = "ml"
+    tags_all.team = "ml"
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    type = "evpn"
+    vpc = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform untaint k0rdent_network.test
+exit 0
+requests:
+output:
+state:
+  k0rdent_network.test status=""
+    allow_replace = null
+    cluster_id = null
+    description = null
+    display_name = "fake-creates-slowly"
+    evpn.dhcp_enabled = false
+    evpn.dns_servers = null
+    evpn.mtu = 9000
+    evpn.service_type = "l3vpn"
+    evpn.vlan_id = "auto"
+    evpn.vlan_id_resolved = null
+    id = "lc-network-create-and-resume"
+    infiniband = null
+    nvlink = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = null
+    state = null
+    tags.team = "ml"
+    tags_all.team = "ml"
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    type = "evpn"
+    vpc = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform plan -out=short-resume.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 200
+output:
+  resource_drift k0rdent_network.test update
+  planned_change k0rdent_network.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+plan:
+  k0rdent_network.test [update]  replace=null
+    unknown: cluster_id state vpc
+state:
+  k0rdent_network.test status=""
+    allow_replace = null
+    cluster_id = null
+    description = null
+    display_name = "fake-creates-slowly"
+    evpn.dhcp_enabled = false
+    evpn.dns_servers = null
+    evpn.mtu = 9000
+    evpn.service_type = "l3vpn"
+    evpn.vlan_id = "auto"
+    evpn.vlan_id_resolved = null
+    id = "lc-network-create-and-resume"
+    infiniband = null
+    nvlink = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = null
+    state = null
+    tags.team = "ml"
+    tags_all.team = "ml"
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    type = "evpn"
+    vpc = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform apply short-resume.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 200
+  (repeated)
+output:
+  planned_change k0rdent_network.test update
+  error [k0rdent_network.test] The network is still being created
+    | timed out waiting for the operation to settle: waited 1s for the network to finish provisioning, which is as long as the timeout allows. It was still `creating` at the last read. The operation may still be running on the platform: the provider never cancels one because it stopped waiting, so read the resource again before assuming it failed. Raise the resource's `timeouts` block, or `operation_timeout` in the provider block, or set K0RDENT_OPERATION_TIMEOUT, if this is normal for your landscape
+    |
+    | Nothing was cancelled or deleted, and the network stays in state. Next, run `terraform apply` again to keep waiting for it. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
+state:
+  k0rdent_network.test status=""
+    allow_replace = null
+    cluster_id = null
+    description = null
+    display_name = "fake-creates-slowly"
+    evpn.dhcp_enabled = false
+    evpn.dns_servers = null
+    evpn.mtu = 9000
+    evpn.service_type = "l3vpn"
+    evpn.vlan_id = "auto"
+    evpn.vlan_id_resolved = "auto"
+    id = "lc-network-create-and-resume"
+    infiniband = null
+    nvlink = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/networking/networks/lc-network-create-and-resume"
+    state = "creating"
+    tags.team = "ml"
+    tags_all.team = "ml"
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    type = "evpn"
+    vpc = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== config wait for the same object with a longer create budget
+
+== terraform plan -out=resume.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 200
+output:
+  planned_change k0rdent_network.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+plan:
+  k0rdent_network.test [update]  replace=null
+    unknown: cluster_id evpn.vlan_id_resolved state vpc
+state:
+  k0rdent_network.test status=""
+    allow_replace = null
+    cluster_id = null
+    description = null
+    display_name = "fake-creates-slowly"
+    evpn.dhcp_enabled = false
+    evpn.dns_servers = null
+    evpn.mtu = 9000
+    evpn.service_type = "l3vpn"
+    evpn.vlan_id = "auto"
+    evpn.vlan_id_resolved = "auto"
+    id = "lc-network-create-and-resume"
+    infiniband = null
+    nvlink = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/networking/networks/lc-network-create-and-resume"
+    state = "creating"
+    tags.team = "ml"
+    tags_all.team = "ml"
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    type = "evpn"
+    vpc = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform apply resume.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 200
+  (repeated)
+output:
+  planned_change k0rdent_network.test update
+  Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+state:
+  k0rdent_network.test status=""
+    allow_replace = null
+    cluster_id = null
+    description = null
+    display_name = "fake-creates-slowly"
+    evpn.dhcp_enabled = false
+    evpn.dns_servers = null
+    evpn.mtu = 9000
+    evpn.service_type = "l3vpn"
+    evpn.vlan_id = "auto"
+    evpn.vlan_id_resolved = "auto"
+    id = "lc-network-create-and-resume"
+    infiniband = null
+    nvlink = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/networking/networks/lc-network-create-and-resume"
+    state = "active"
+    tags.team = "ml"
+    tags_all.team = "ml"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    type = "evpn"
+    vpc = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform plan -detailed-exitcode -out=clean.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 200
+output:
+  Plan: 0 to add, 0 to change, 0 to destroy.
+plan:
+  k0rdent_network.test [no-op]  replace=null
+    unknown:
+state:
+  k0rdent_network.test status=""
+    allow_replace = null
+    cluster_id = null
+    description = null
+    display_name = "fake-creates-slowly"
+    evpn.dhcp_enabled = false
+    evpn.dns_servers = null
+    evpn.mtu = 9000
+    evpn.service_type = "l3vpn"
+    evpn.vlan_id = "auto"
+    evpn.vlan_id_resolved = "auto"
+    id = "lc-network-create-and-resume"
+    infiniband = null
+    nvlink = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/networking/networks/lc-network-create-and-resume"
+    state = "active"
+    tags.team = "ml"
+    tags_all.team = "ml"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    type = "evpn"
+    vpc = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 200
+  (repeated)
+  DELETE /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 204
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 404
+output:
+  planned_change k0rdent_network.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

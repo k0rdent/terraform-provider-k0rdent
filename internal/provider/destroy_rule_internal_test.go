@@ -108,11 +108,7 @@ func checkedProvider(t *testing.T) checkedPackage {
 		}
 		c.files = append(c.files, f)
 	}
-	c.info = &types.Info{
-		Types: map[ast.Expr]types.TypeAndValue{},
-		Defs:  map[*ast.Ident]types.Object{},
-		Uses:  map[*ast.Ident]types.Object{},
-	}
+	c.info = destroyRuleTypeInfo()
 	conf := types.Config{Importer: importer.ForCompiler(c.fset, "gc", func(importPath string) (io.ReadCloser, error) {
 		file, ok := exports[importPath]
 		if !ok {
@@ -125,6 +121,16 @@ func checkedProvider(t *testing.T) checkedPackage {
 		t.Fatalf("type-check this package: %v", err)
 	}
 	return c
+}
+
+func destroyRuleTypeInfo() *types.Info {
+	return &types.Info{
+		Types:      map[ast.Expr]types.TypeAndValue{},
+		Defs:       map[*ast.Ident]types.Object{},
+		Uses:       map[*ast.Ident]types.Object{},
+		Instances:  map[*ast.Ident]types.Instance{},
+		Selections: map[*ast.SelectorExpr]*types.Selection{},
+	}
 }
 
 // entryPoint names the framework method fn is, such as "Delete" for a
@@ -180,6 +186,13 @@ func isNamed(t types.Type, pkg, name string) bool {
 // function literal stored in one runs wherever the variable is mentioned.
 type callGraph map[types.Object]map[types.Object]bool
 
+func (g callGraph) add(target, caller types.Object) {
+	if g[target] == nil {
+		g[target] = map[types.Object]bool{}
+	}
+	g[target][caller] = true
+}
+
 // reachedOnlyFrom says whether every way into obj starts at one of the named
 // entry points. Anything nothing mentions, an Update for one, isn't.
 func (g callGraph) reachedOnlyFrom(obj types.Object, entries ...string) bool {
@@ -206,7 +219,10 @@ func (g callGraph) reachedOnlyFrom(obj types.Object, entries ...string) bool {
 // destroyRule walks the package once and answers how many of each kind of
 // site it found, and every site outside what's allowed to reach it.
 func destroyRule(c checkedPackage) (map[string]int, []string) {
-	scan := destroyRuleScan{source: c, graph: callGraph{}}
+	scan := destroyRuleScan{
+		source: c, graph: callGraph{},
+		receivers: concreteReceivers(c), dispatch: map[interfaceMethod][]*types.Func{},
+	}
 	for _, file := range c.files {
 		for _, decl := range file.Decls {
 			scan.visitDeclaration(decl)
@@ -234,9 +250,11 @@ type destroySite struct {
 }
 
 type destroyRuleScan struct {
-	source checkedPackage
-	graph  callGraph
-	sites  []destroySite
+	source    checkedPackage
+	graph     callGraph
+	sites     []destroySite
+	receivers []*types.Named
+	dispatch  map[interfaceMethod][]*types.Func
 }
 
 func (scan *destroyRuleScan) visitDeclaration(decl ast.Decl) {
@@ -286,6 +304,10 @@ func (scan *destroyRuleScan) visit(owner types.Object, root ast.Node) {
 		switch n := n.(type) {
 		case *ast.Ident:
 			scan.visitIdentifier(owner, n, inCase[n])
+		case *ast.SelectorExpr:
+			if sel := scan.source.info.Selections[n]; sel != nil {
+				scan.visitInterfaceMethod(owner, sel)
+			}
 		case *ast.AssignStmt:
 			scan.visitAssignment(owner, n)
 		case *ast.CompositeLit:
@@ -307,10 +329,7 @@ func (scan *destroyRuleScan) visitIdentifier(owner types.Object, n *ast.Ident, i
 	}
 	switch {
 	case obj.Pkg() == scan.source.pkg && (isFunc(obj) || obj.Parent() == scan.source.pkg.Scope()):
-		if scan.graph[obj] == nil {
-			scan.graph[obj] = map[types.Object]bool{}
-		}
-		scan.graph[obj][owner] = true
+		scan.graph.add(obj, owner)
 	case obj.Pkg().Path() == clientPackage && isFunc(obj) && destructiveClientCall.MatchString(obj.Name()):
 		allowed := []string{"Delete"}
 		if cancelClientCall.MatchString(obj.Name()) {

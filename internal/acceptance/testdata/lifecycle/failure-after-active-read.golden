@@ -1,0 +1,139 @@
+# row: delayed or ambiguous failure
+
+== config keep with altered failure evidence
+# alter failed reads: active
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-create-fails","id":"lc-failure-after-active-read","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read/runtime/events?after=lc-failure-after-active-read%3A5&limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read/ssh-access -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The platform failed the cluster create
+    | the cluster reads `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools
+    |
+    | State records the cluster untainted. Nothing was deleted. The next normal apply can wait for it again if it still reads `failed`. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-failure-after-active-read"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-failure-after-active-read","project":"demo","region":"us-texas-1"}
+
+== terraform plan -out=next.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 200
+output:
+  resource_drift k0rdent_kubernetes_cluster.test update
+  planned_change k0rdent_kubernetes_cluster.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] Cluster "lc-failure-after-active-read" is failed
+    | The platform reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. Its create didn't finish. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits until it recovers or stays `failed` for 2s after its operation completed. If it stays `failed` that long, the apply records that its create failed without deleting it, and the next plan replaces the cluster. If the create timeout ends first, nothing is deleted and the next plan tries again. To keep the cluster as it is, and plan no change for it, set `on_failed = "keep"`.
+plan:
+  k0rdent_kubernetes_cluster.test [update]  replace=null
+    unknown: state storage_ceiling_gib
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-failure-after-active-read"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-failure-after-active-read","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 200
+  (repeated)
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read/runtime/events?after=lc-failure-after-active-read%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

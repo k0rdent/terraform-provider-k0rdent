@@ -108,7 +108,7 @@ func heldRetryTest(t *testing.T, base http.RoundTripper, refuse bool) (context.C
 	return ctx, noWaitRetry(base), reads
 }
 
-func send(t *testing.T, ctx context.Context, rt http.RoundTripper, method, url, body string) (*http.Response, error) {
+func send(ctx context.Context, t *testing.T, rt http.RoundTripper, method, url, body string) (*http.Response, error) {
 	t.Helper()
 	var r io.Reader
 	if body != "" {
@@ -131,7 +131,7 @@ func TestRateLimitBacksOffFromAHeaderless429(t *testing.T) {
 	srv := newScriptedServer(t, reply{status: 429}, reply{status: 429}, reply{status: 200})
 	rt, s := fastTransport(t)
 
-	resp, err := send(t, context.Background(), rt, http.MethodGet, srv.URL, "")
+	resp, err := send(context.Background(), t, rt, http.MethodGet, srv.URL, "")
 	if err != nil {
 		t.Fatalf("round trip: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestRateLimitBackoffIsCappedAndBounded(t *testing.T) {
 	srv := newScriptedServer(t, reply{status: 429})
 	rt, s := fastTransport(t)
 
-	resp, err := send(t, context.Background(), rt, http.MethodGet, srv.URL, "")
+	resp, err := send(context.Background(), t, rt, http.MethodGet, srv.URL, "")
 	if err != nil {
 		t.Fatalf("round trip: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestRateLimitWaitsAsLongAsThePlatformAsks(t *testing.T) {
 	srv := newScriptedServer(t, reply{status: 429, retryAfter: "45"}, reply{status: 200})
 	rt, s := fastTransport(t)
 
-	resp, err := send(t, context.Background(), rt, http.MethodGet, srv.URL, "")
+	resp, err := send(context.Background(), t, rt, http.MethodGet, srv.URL, "")
 	if err != nil {
 		t.Fatalf("round trip: %v", err)
 	}
@@ -225,7 +225,7 @@ func TestRateLimitFailsFastWhenTheWaitOutlivesTheDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := send(t, ctx, rt, http.MethodGet, srv.URL, "")
+	_, err := send(ctx, t, rt, http.MethodGet, srv.URL, "")
 	if err == nil {
 		t.Fatal("round trip succeeded, want an error naming the wait")
 	}
@@ -245,7 +245,7 @@ func TestRateLimitRefusesAnHourLongWait(t *testing.T) {
 	srv := newScriptedServer(t, reply{status: 429, retryAfter: "3600"})
 	rt, s := fastTransport(t)
 
-	_, err := send(t, context.Background(), rt, http.MethodGet, srv.URL, "")
+	_, err := send(context.Background(), t, rt, http.MethodGet, srv.URL, "")
 	if err == nil || !strings.Contains(err.Error(), "1h0m0s") {
 		t.Errorf("error %v, want one naming the 1h0m0s wait", err)
 	}
@@ -281,7 +281,7 @@ func TestRateLimitReplaysThePostBody(t *testing.T) {
 	rt, _ := fastTransport(t)
 	rt.base = consumingTransport{base: testTransport(t)}
 
-	resp, err := send(t, context.Background(), rt, http.MethodPost, srv.URL, `{"id":"c1"}`)
+	resp, err := send(context.Background(), t, rt, http.MethodPost, srv.URL, `{"id":"c1"}`)
 	if err != nil {
 		t.Fatalf("round trip: %v", err)
 	}
@@ -306,7 +306,7 @@ func TestRateLimitRetriesNothingButATooManyRequests(t *testing.T) {
 	for _, status := range []int{401, 409, 500, 502, 503, 504} {
 		srv := newScriptedServer(t, reply{status: status, retryAfter: "1"}, reply{status: 200})
 		rt, _ := fastTransport(t)
-		resp, err := send(t, context.Background(), rt, http.MethodPost, srv.URL, `{}`)
+		resp, err := send(context.Background(), t, rt, http.MethodPost, srv.URL, `{}`)
 		if err != nil {
 			t.Fatalf("round trip: %v", err)
 		}
@@ -325,7 +325,7 @@ func TestRateLimitStopsWaitingWhenTheRunIsCancelled(t *testing.T) {
 	time.AfterFunc(50*time.Millisecond, cancel)
 
 	start := time.Now()
-	_, err := send(t, ctx, rt, http.MethodGet, srv.URL, "")
+	_, err := send(ctx, t, rt, http.MethodGet, srv.URL, "")
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("error %v, want context.Canceled", err)
 	}
@@ -371,7 +371,7 @@ func TestRetryAfterReadsBothFormsAndToleratesSkew(t *testing.T) {
 func TestAnUnrepresentableRetryAfterIsRefused(t *testing.T) {
 	srv := newScriptedServer(t, reply{status: 429, retryAfter: "10000000000"}, reply{status: 200})
 	rt, _ := fastTransport(t)
-	if _, err := send(t, context.Background(), rt, http.MethodGet, srv.URL, ""); err == nil {
+	if _, err := send(context.Background(), t, rt, http.MethodGet, srv.URL, ""); err == nil {
 		t.Fatal("a Retry-After of 10000000000 seconds was not refused")
 	}
 	if got := srv.calls(); got != 1 {
@@ -388,7 +388,7 @@ func TestABackoffPastTheDeadlineReturnsThe429(t *testing.T) {
 	rt.jitter = func(d time.Duration) time.Duration { return d }
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	resp, err := send(t, ctx, rt, http.MethodGet, srv.URL, "")
+	resp, err := send(ctx, t, rt, http.MethodGet, srv.URL, "")
 	if err != nil {
 		t.Fatalf("err = %v, want the 429 response", err)
 	}
@@ -401,7 +401,7 @@ const peeringsPath = "/v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-a
 
 // sendAs sends a request the way the provider does, through the generated
 // client, so it carries the operation id the transport decides a 503 by.
-func sendAs(t *testing.T, ctx context.Context, rt http.RoundTripper, server string,
+func sendAs(ctx context.Context, t *testing.T, rt http.RoundTripper, server string,
 	call func(context.Context, *k0rdent.Client) (*http.Response, error)) (*http.Response, error) {
 	t.Helper()
 	c, err := k0rdent.NewClient(server, k0rdent.WithHTTPClient(&http.Client{Transport: rt}))
@@ -430,7 +430,7 @@ func TestARetrySafe503OnACreateIsWaitedOut(t *testing.T) {
 	rt, s := fastTransport(t)
 	rt.base = consumingTransport{base: testTransport(t)}
 
-	resp, err := sendAs(t, context.Background(), rt, srv.URL, peeringCreate(`{"id":"p1"}`))
+	resp, err := sendAs(context.Background(), t, rt, srv.URL, peeringCreate(`{"id":"p1"}`))
 	if err != nil {
 		t.Fatalf("round trip: %v", err)
 	}
@@ -451,7 +451,7 @@ func TestARetrySafe503HonoursRetryAfter(t *testing.T) {
 	srv := newScriptedServer(t, reply{status: 503, retryAfter: "7"}, reply{status: 200})
 	rt, s := fastTransport(t)
 
-	resp, err := sendAs(t, context.Background(), rt, srv.URL,
+	resp, err := sendAs(context.Background(), t, rt, srv.URL,
 		func(ctx context.Context, c *k0rdent.Client) (*http.Response, error) {
 			return c.CreateFileStoreWithBody(ctx, "us-texas-1", "demo", "application/json", strings.NewReader(`{}`))
 		})
@@ -471,7 +471,7 @@ func TestA503WaitPastTheDeadlineFailsAndSaysWhy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := sendAs(t, ctx, rt, srv.URL, peeringCreate(`{}`))
+	_, err := sendAs(ctx, t, rt, srv.URL, peeringCreate(`{}`))
 	if err == nil {
 		t.Fatal("round trip succeeded, want an error naming the wait")
 	}
@@ -491,7 +491,7 @@ func TestARetrySafe503IsBounded(t *testing.T) {
 	srv := newScriptedServer(t, reply{status: 503})
 	rt, s := fastTransport(t)
 
-	resp, err := sendAs(t, context.Background(), rt, srv.URL, peeringCreate(`{}`))
+	resp, err := sendAs(context.Background(), t, rt, srv.URL, peeringCreate(`{}`))
 	if err != nil {
 		t.Fatalf("round trip: %v", err)
 	}
@@ -562,7 +562,7 @@ func TestAHeaderless429OnTheTokenMintBacksOffAndRetries(t *testing.T) {
 	rt, s := fastTransport(t)
 	rt.base = consumingTransport{base: testTransport(t)}
 
-	resp, err := send(t, context.Background(), rt, http.MethodPost, srv.URL+"/v1/regions/global/auth/token", mint)
+	resp, err := send(context.Background(), t, rt, http.MethodPost, srv.URL+"/v1/regions/global/auth/token", mint)
 	if err != nil {
 		t.Fatalf("round trip: %v", err)
 	}
@@ -621,7 +621,7 @@ func TestARefusedWaitClosesTheResponse(t *testing.T) {
 	rt, _ := fastTransport(t)
 	rt.base = base
 
-	resp, err := send(t, context.Background(), rt, http.MethodGet, "https://api.example/v1/regions", "")
+	resp, err := send(context.Background(), t, rt, http.MethodGet, "https://api.example/v1/regions", "")
 	if err == nil || resp != nil {
 		t.Fatalf("got %v, %v, want no response and an error", resp, err)
 	}
@@ -645,7 +645,7 @@ func TestARetryAfterOfZeroIsSpreadLikeNoHeader(t *testing.T) {
 			drawn = append(drawn, d)
 			return d
 		}
-		if _, err := send(t, context.Background(), rt, http.MethodGet, srv.URL, ""); err != nil {
+		if _, err := send(context.Background(), t, rt, http.MethodGet, srv.URL, ""); err != nil {
 			t.Fatalf("Retry-After %q: %v", header, err)
 		}
 		want := []time.Duration{time.Second, 2 * time.Second}
@@ -677,7 +677,7 @@ func TestANamedRetryAfterIsNeverShortenedAndSpreadALittle(t *testing.T) {
 			drawn = append(drawn, d)
 			return c.jitter(d)
 		}
-		if _, err := send(t, context.Background(), rt, http.MethodGet, srv.URL, ""); err != nil {
+		if _, err := send(context.Background(), t, rt, http.MethodGet, srv.URL, ""); err != nil {
 			t.Fatal(err)
 		}
 		if !slices.Equal(s.waits, []time.Duration{c.want}) {
@@ -697,7 +697,7 @@ func TestTheSpreadNeverOutlivesTheDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 9500*time.Millisecond)
 	defer cancel()
 
-	if _, err := send(t, ctx, rt, http.MethodGet, srv.URL, ""); err != nil {
+	if _, err := send(ctx, t, rt, http.MethodGet, srv.URL, ""); err != nil {
 		t.Fatalf("round trip: %v", err)
 	}
 	if len(s.waits) != 1 || s.waits[0] != 9*time.Second {
@@ -723,7 +723,7 @@ func TestAGatewayFailureIsRetriedOnlyWhereResendingIsSafe(t *testing.T) {
 		} {
 			srv := newScriptedServer(t, reply{status: status}, reply{status: 200})
 			rt, _ := fastTransport(t)
-			if _, err := send(t, context.Background(), rt, c.method, srv.URL+peeringsPath, ""); err != nil {
+			if _, err := send(context.Background(), t, rt, c.method, srv.URL+peeringsPath, ""); err != nil {
 				t.Fatalf("%d on %s: %v", status, c.method, err)
 			}
 			if srv.calls() != c.want {
@@ -739,7 +739,7 @@ func dropFirst(t *testing.T, n int) (*httptest.Server, func() int) {
 	t.Helper()
 	var mu sync.Mutex
 	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		mu.Lock()
 		calls++
 		drop := calls <= n
@@ -769,7 +769,7 @@ func dropFirst(t *testing.T, n int) (*httptest.Server, func() int) {
 func TestADroppedConnectionIsRetriedOnlyWhereResendingIsSafe(t *testing.T) {
 	srv, calls := dropFirst(t, 2)
 	rt, s := fastTransport(t)
-	resp, err := send(t, context.Background(), rt, http.MethodGet, srv.URL, "")
+	resp, err := send(context.Background(), t, rt, http.MethodGet, srv.URL, "")
 	if err != nil {
 		t.Fatalf("GET after two dropped connections: %v", err)
 	}
@@ -782,7 +782,7 @@ func TestADroppedConnectionIsRetriedOnlyWhereResendingIsSafe(t *testing.T) {
 
 	srv, calls = dropFirst(t, 1)
 	rt, _ = fastTransport(t)
-	if _, err := send(t, context.Background(), rt, http.MethodPost, srv.URL, `{}`); err == nil {
+	if _, err := send(context.Background(), t, rt, http.MethodPost, srv.URL, `{}`); err == nil {
 		t.Error("a POST whose connection dropped was retried into a success, want the error")
 	}
 	if calls() != 1 {
@@ -797,7 +797,7 @@ func TestARefusedConnectionIsNotRetried(t *testing.T) {
 	url := srv.URL
 	srv.Close()
 	rt, s := fastTransport(t)
-	if _, err := send(t, context.Background(), rt, http.MethodGet, url, ""); err == nil {
+	if _, err := send(context.Background(), t, rt, http.MethodGet, url, ""); err == nil {
 		t.Fatal("a GET to a closed port succeeded")
 	}
 	if len(s.waits) != 0 {
@@ -812,7 +812,7 @@ func TestACancelledWaitKeepsThePlatformsAnswer(t *testing.T) {
 	rt, _ := fastTransport(t)
 	rt.sleep = func(context.Context, time.Duration) error { return context.Canceled }
 
-	_, err := send(t, context.Background(), rt, http.MethodGet, srv.URL, "")
+	_, err := send(context.Background(), t, rt, http.MethodGet, srv.URL, "")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error %v, want context.Canceled", err)
 	}
@@ -868,9 +868,9 @@ func TestAHeldWriteIsResentOnlyAfterADeferralAndARead(t *testing.T) {
 			if tc.method == http.MethodPatch || tc.method == http.MethodPost {
 				body = `{"displayName":"new"}`
 			}
-			_, err = send(t, ctx, rt, tc.method, srv.URL, body)
+			_, err = send(ctx, t, rt, tc.method, srv.URL, body)
 		} else {
-			_, err = sendAs(t, ctx, rt, srv.URL, func(ctx context.Context, c *k0rdent.Client) (*http.Response, error) {
+			_, err = sendAs(ctx, t, rt, srv.URL, func(ctx context.Context, c *k0rdent.Client) (*http.Response, error) {
 				switch tc.operation {
 				case "scale":
 					return c.ScaleCluster(ctx, "test", "test", "c1", k0rdent.ClusterScaleRequest{})
@@ -911,7 +911,7 @@ func TestAHeldDeleteIsNotResentAfterADrop(t *testing.T) {
 	srv := newScriptedServer(t, reply{status: http.StatusNoContent})
 	calls := 0
 	ctx, rt, confirms := heldRetryTest(t, droppingTransport{base: testTransport(t), calls: &calls}, false)
-	if _, err := send(t, ctx, rt, http.MethodDelete, srv.URL, ""); err == nil || calls != 1 || *confirms != 0 {
+	if _, err := send(ctx, t, rt, http.MethodDelete, srv.URL, ""); err == nil || calls != 1 || *confirms != 0 {
 		t.Errorf("a dropped held DELETE: %d sends, error %v, want one send and the drop", calls, err)
 	}
 }
@@ -987,7 +987,7 @@ func TestARetryWaitIsLoggedAtInfoOrWarn(t *testing.T) {
 		rt := noWaitRetry(testTransport(t))
 		var out bytes.Buffer
 		ctx := tflogtest.RootLogger(context.Background(), &out)
-		if _, err := send(t, ctx, rt, http.MethodGet, srv.URL+"/v1/clusters/c1", ""); err != nil {
+		if _, err := send(ctx, t, rt, http.MethodGet, srv.URL+"/v1/clusters/c1", ""); err != nil {
 			t.Fatal(err)
 		}
 		var found bool

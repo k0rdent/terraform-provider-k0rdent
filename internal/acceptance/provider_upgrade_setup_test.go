@@ -253,7 +253,7 @@ func (up upgradeRun) workDir(t *testing.T) string {
 // whichever release last installed, whatever happened.
 func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjson.State)) {
 	t.Helper()
-	w := copyWalkthrough(t, up.walkthrough, dir, up.workDir(t), nil)
+	w := copyWalkthrough(t, up.walkthrough, dir, up.workDir(t), upgradeEnv(dir))
 	w.fill(up.vars(dir))
 	install := func(from, to string) {
 		w.edit("main.tf", func(s string) (string, error) {
@@ -299,6 +299,11 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 	}
 	if acceptErr != nil {
 		t.Error(acceptErr)
+	}
+	if dir == changedWalkthrough && planErr == nil && len(found) == 0 && !t.Failed() {
+		t.Run("then this build scales it, adds a create token and destroys it", func(t *testing.T) {
+			changeAfterUpgrade(t, w)
+		})
 	}
 }
 

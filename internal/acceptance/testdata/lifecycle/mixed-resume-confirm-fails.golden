@@ -1,0 +1,188 @@
+# row: mixed resume or partial change
+
+== config kept cluster still creating
+
+== terraform apply -auto-approve
+exit 1
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-creates-slowly","id":"lc-mixed-resume-confirm-fails","nodePools":[{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails/runtime/events?after=lc-mixed-resume-confirm-fails%3A5&limit=500 -> 200
+  (repeated)
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The cluster is still being created
+    | The create timeout expired with the cluster `creating`. State records it untainted, and nothing was cancelled or deleted. The next `terraform plan` proposes an in-place update whose apply waits for this same cluster, or a refresh reads it settled and plans nothing. If this run must produce a ready cluster, fail it with a `state == "active"` postcondition on `k0rdent_kubernetes_cluster`.
+  error [] Resource postcondition failed
+    | The cluster is not active.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-mixed-resume-confirm-fails"
+    kubernetes_version = null
+    node_count = null
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "creating"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-mixed-resume-confirm-fails","project":"demo","region":"us-texas-1"}
+
+== config the next plan waits and includes metadata
+
+== terraform plan -out=mixed.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails/ssh-access -> 200
+output:
+  resource_drift k0rdent_kubernetes_cluster.test update
+  planned_change k0rdent_kubernetes_cluster.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+plan:
+  k0rdent_kubernetes_cluster.test [update]  replace=null
+    unknown: api_endpoint state storage_ceiling_gib
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-mixed-resume-confirm-fails"
+    kubernetes_version = null
+    node_count = null
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "creating"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-mixed-resume-confirm-fails","project":"demo","region":"us-texas-1"}
+# preflight reads creating, the wait reads active, and GET four refuses confirmation
+
+== terraform apply mixed.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 500
+output:
+  planned_change k0rdent_kubernetes_cluster.test update
+  error [k0rdent_kubernetes_cluster.test] Could not read the cluster before updating it
+    | The platform answered 500 Internal Server Error.
+    |
+    | The platform failed, not the configuration. Apply again later. If it keeps failing, report it to the platform team with the request id.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-mixed-resume-confirm-fails.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
+    create_token = null
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-mixed-resume-confirm-fails"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-1>"
+    vpc = "vpc-lc-mixed-resume-confirm-fails"
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-mixed-resume-confirm-fails","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-mixed-resume-confirm-fails/runtime/events?after=lc-mixed-resume-confirm-fails%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

@@ -1,0 +1,325 @@
+# row: shared initial and resumed create
+
+== config initial create through readiness
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/instance-groups -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fresh","id":"lc-instance-group-create-and-resume-fresh","nodePools":[{"nodePool":"gpu-workers","size":1}]}
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&instanceGroupId=<uid-1> -> 200
+output:
+  planned_change k0rdent_instance_group.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_instance_group.test status=""
+    allow_replace = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
+    description = null
+    display_name = "fresh"
+    id = "lc-instance-group-create-and-resume-fresh"
+    node_pool.gpu-workers.size = 1
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-1>"
+    vpc = "vpc-lc-instance-group-create-and-resume-fresh"
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-instance-group-create-and-resume-fresh","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&instanceGroupId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 404
+output:
+  planned_change k0rdent_instance_group.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)
+
+== config initial create runs out of time
+
+== terraform apply -auto-approve
+exit 1
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/instance-groups -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-creates-slowly","id":"lc-instance-group-create-and-resume","nodePools":[{"nodePool":"gpu-workers","size":1}]}
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
+  (repeated)
+output:
+  planned_change k0rdent_instance_group.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  error [k0rdent_instance_group.test] The instance group is still being created
+    | timed out waiting for the operation to settle: waited 1s for the instance group to finish provisioning, which is as long as the timeout allows. It was still `creating` at the last read. The operation may still be running on the platform: the provider never cancels one because it stopped waiting, so read the resource again before assuming it failed. Raise the resource's `timeouts` block, or `operation_timeout` in the provider block, or set K0RDENT_OPERATION_TIMEOUT, if this is normal for your landscape
+    |
+    | Nothing was cancelled or deleted. The instance group is in state, and Terraform marks it tainted because its create returned this error.
+    |
+    | Next, to wait for this same instance group, replacing <address> with this resource's address, such as k0rdent_instance_group.example:
+    |
+    |     terraform untaint <address>
+    |     terraform apply
+    |
+    | Don't run `terraform apply` first: Terraform would plan to destroy the instance group, cancelling what the platform has built so far, and create it again. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
+state:
+  k0rdent_instance_group.test status="tainted"
+    allow_replace = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-instance-group-create-and-resume"
+    node_pool.gpu-workers.size = 1
+    project = "demo"
+    region = "us-texas-1"
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = null
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = null
+    vpc = null
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-3>"
+    identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform untaint k0rdent_instance_group.test
+exit 0
+requests:
+output:
+state:
+  k0rdent_instance_group.test status=""
+    allow_replace = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-instance-group-create-and-resume"
+    node_pool.gpu-workers.size = 1
+    project = "demo"
+    region = "us-texas-1"
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = null
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = null
+    vpc = null
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-3>"
+    identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform plan -out=short-resume.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&instanceGroupId=<uid-3> -> 200
+output:
+  resource_drift k0rdent_instance_group.test update
+  planned_change k0rdent_instance_group.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+plan:
+  k0rdent_instance_group.test [update]  replace=null
+    unknown: state
+state:
+  k0rdent_instance_group.test status=""
+    allow_replace = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-instance-group-create-and-resume"
+    node_pool.gpu-workers.size = 1
+    project = "demo"
+    region = "us-texas-1"
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = null
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = null
+    vpc = null
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-3>"
+    identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform apply short-resume.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
+  (repeated)
+output:
+  planned_change k0rdent_instance_group.test update
+  error [k0rdent_instance_group.test] The instance group is still being created
+    | timed out waiting for the operation to settle: waited 1s for the instance group to finish provisioning, which is as long as the timeout allows. It was still `creating` at the last read. The operation may still be running on the platform: the provider never cancels one because it stopped waiting, so read the resource again before assuming it failed. Raise the resource's `timeouts` block, or `operation_timeout` in the provider block, or set K0RDENT_OPERATION_TIMEOUT, if this is normal for your landscape
+    |
+    | Nothing was cancelled or deleted, and the instance group stays in state. Next, run `terraform apply` again to keep waiting for it. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
+state:
+  k0rdent_instance_group.test status=""
+    allow_replace = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-instance-group-create-and-resume"
+    node_pool.gpu-workers.size = 1
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "creating"
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-3>"
+    vpc = "vpc-lc-instance-group-create-and-resume"
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-3>"
+    identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== config wait for the same object with a longer create budget
+
+== terraform plan -out=resume.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&instanceGroupId=<uid-3> -> 200
+output:
+  planned_change k0rdent_instance_group.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+plan:
+  k0rdent_instance_group.test [update]  replace=null
+    unknown: state
+state:
+  k0rdent_instance_group.test status=""
+    allow_replace = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-instance-group-create-and-resume"
+    node_pool.gpu-workers.size = 1
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "creating"
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-3>"
+    vpc = "vpc-lc-instance-group-create-and-resume"
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-3>"
+    identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform apply resume.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&instanceGroupId=<uid-3> -> 200
+output:
+  planned_change k0rdent_instance_group.test update
+  Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+state:
+  k0rdent_instance_group.test status=""
+    allow_replace = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-instance-group-create-and-resume"
+    node_pool.gpu-workers.size = 1
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-3>"
+    vpc = "vpc-lc-instance-group-create-and-resume"
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-3>"
+    identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform plan -detailed-exitcode -out=clean.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&instanceGroupId=<uid-3> -> 200
+output:
+  Plan: 0 to add, 0 to change, 0 to destroy.
+plan:
+  k0rdent_instance_group.test [no-op]  replace=null
+    unknown:
+state:
+  k0rdent_instance_group.test status=""
+    allow_replace = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-instance-group-create-and-resume"
+    node_pool.gpu-workers.size = 1
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-3>"
+    vpc = "vpc-lc-instance-group-create-and-resume"
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-3>"
+    identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&instanceGroupId=<uid-3> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 404
+output:
+  planned_change k0rdent_instance_group.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

@@ -452,3 +452,26 @@ func hooks(t *testing.T, s *scratch, ticket string) {
 		t.Fatalf("the pre-commit hook exited %d on a staged hit, want 1\n%s", got, s.out)
 	}
 }
+
+// A company's name is refused however it's written, so every "deal" rule in
+// the repository's own hashed.txt hashes the word lowercased.
+func TestDealNamesMatchInAnyCase(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", hashedFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deals := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, "deal:") {
+			continue
+		}
+		deals++
+		if !strings.HasPrefix(line, "deal:i:") {
+			t.Errorf("hashed.txt line %q matches one spelling only; hash it with the i flag", line)
+		}
+	}
+	if deals == 0 {
+		t.Fatal("hashed.txt has no deal lines")
+	}
+}

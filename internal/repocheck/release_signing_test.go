@@ -249,7 +249,7 @@ func workflowTriggers(workflow string) ([]string, error) {
 		}
 	}
 	if on == nil {
-		return nil, fmt.Errorf("workflow has no on:")
+		return nil, fmt.Errorf("workflow has no on key")
 	}
 	var triggers []string
 	switch on.Kind {

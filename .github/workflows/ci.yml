@@ -104,6 +104,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RANGE: ${{ steps.range.outputs.range }}
         run: ./scripts/verify-signatures.sh "$RANGE"
+      - name: the golden-commits gate can still fail
+        run: make golden-commits-test
+      # A lifecycle golden records what the provider does, so a pull request
+      # changes one in a commit of its own, apart from the code.
+      - name: no commit changes a lifecycle golden with provider code
+        if: github.event_name == 'pull_request'
+        env:
+          GOLDEN_RANGE: ${{ steps.range.outputs.range }}
+        run: make golden-commits-check
 
   # The deny-list in .github/public-text/: ticket keys, internal links and
   # hosts, people, home paths, deal names and AI trailers. GitHub's secret

@@ -8,7 +8,7 @@ Documentation examples, schema descriptions, request boundaries, release notes, 
 
 ## Decision
 
-Write the repository and release gates in Go, as tests that parse the provider's registry, its documentation and its workflows. Check examples against schemas, request restrictions against the lint configuration and changelog entries against release changes. Keep ratchets and exception ledgers checked in: `ci/unknown-budget.json`, `ci/fake-drift-accepted.json` and the comment-line ceilings of existing files in `ci/comment-lines.tsv`.
+Write the repository and release gates in Go, as tests that parse the provider's registry, its documentation and its workflows. Check examples against schemas, request restrictions against the lint configuration and changelog entries against release changes. Keep ratchets and exception ledgers checked in: `ci/unknown-budget.json`, `ci/fake-drift-accepted.json`, the comment-line ceilings of existing files in `ci/comment-lines.tsv`, the functions deadcode may find unreachable in `ci/deadcode-kept.tsv`, each with its reason, and the count of functions above SonarQube's default cognitive complexity of 15 in `ci/cognitive-complexity.tsv`. Lint runs with revive at its defaults and reports zero. On a pull request, a commit that changes a lifecycle golden under `internal/acceptance/testdata/lifecycle` together with non-test Go code is refused, so a change can't rewrite the traces that judge it.
 
 ## Rejected alternatives
 

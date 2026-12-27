@@ -117,7 +117,7 @@ func (a *cancelAPI) serve(t *testing.T) *httptest.Server {
 	t.Helper()
 	const clusterPath = "/v1/regions/{r}/projects/{p}/compute/clusters/{id}"
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+clusterPath, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+clusterPath, func(w http.ResponseWriter, _ *http.Request) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if a.reads++; a.reads == a.replacedOnRead {
@@ -158,7 +158,7 @@ func (a *cancelAPI) serve(t *testing.T) *httptest.Server {
 		}
 		writeJSON(w, body)
 	})
-	mux.HandleFunc("DELETE "+clusterPath, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("DELETE "+clusterPath, func(w http.ResponseWriter, _ *http.Request) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		a.calls = append(a.calls, "delete")
