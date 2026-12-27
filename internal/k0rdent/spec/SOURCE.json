@@ -1,5 +1,4 @@
 {
-  "clientsRepo": "k0rdent/k0rdent-clients",
   "clientsCommit": "cc78b52fc5ac5e1b28f76d6fdebb8e02eb8eb752",
   "preparedSpec": "go/spec/prepared/openapi.yaml",
   "preparedSHA256": "5c4257185ba9c5e7ce6d71ab8b205237832f5754ac4a21fdd3c2f0f9333486cd",

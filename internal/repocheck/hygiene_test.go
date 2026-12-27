@@ -95,7 +95,9 @@ var (
 		".demo/**",
 		".conformance/**",
 		".live/**",
-		"campaign/**/k0rdent-clients/**",
+		"campaign/**/go.mod",
+		"campaign/**/go.sum",
+		"campaign/**/*.go",
 	}
 	restrictedExtensions = []string{"zip", "tar", "gz", "tgz", "exe", "dll", "so", "dylib", "test", "tfstate", "tfplan"}
 	restrictedPathRes    = globsToRegexps(restrictedPaths)
@@ -330,7 +332,8 @@ func TestHygieneGatesFire(t *testing.T) {
 		{"a restricted extension, upper case", "dl/tool.ZIP", "x", "dl/tool.ZIP has the restricted extension .zip"},
 		{"a restricted top-level path", "dist/terraform-provider", "x", "dist/terraform-provider is under the restricted path dist/**"},
 		{"a restricted path at any depth", "a/b/.terraform/providers/p", "x", "a/b/.terraform/providers/p is under the restricted path **/.terraform/**"},
-		{"a restricted path a directory deep", "campaign/run1/k0rdent-clients/go.mod", "x", "is under the restricted path campaign/**/k0rdent-clients/**"},
+		{"a Go module in a campaign checkout", "campaign/run1/scratch-client/go.mod", "x", "is under the restricted path campaign/**/go.mod"},
+		{"Go source in a campaign checkout", "campaign/run1/scratch-client/client.go", "x", "is under the restricted path campaign/**/*.go"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -348,7 +351,7 @@ func TestHygieneGatesFire(t *testing.T) {
 	})
 	t.Run("names like the rules that the rules don't cover", func(t *testing.T) {
 		t.Parallel()
-		near := map[string]string{"docs/dist/page.md": "x", "campaign/k0rdent-clients.md": "x", "tools/zip.go": "x", "x.tfstate.md": "x"}
+		near := map[string]string{"docs/dist/page.md": "x", "campaign/scratch-client.md": "x", "tools/zip.go": "x", "x.tfstate.md": "x"}
 		if p := hygieneProblems(t, hygieneRepo(t, near), maxTrackedBytes); len(p) > 0 {
 			t.Fatalf("a file no rule covers was rejected: %v", p)
 		}

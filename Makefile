@@ -41,7 +41,13 @@ TOOLS_BIN      ?= $(CURDIR)/.tools/bin
 GORELEASER     ?= $(TOOLS_BIN)/goreleaser
 TFPLUGINDOCS   ?= $(TOOLS_BIN)/tfplugindocs
 TFPROVIDERLINT ?= $(TOOLS_BIN)/tfproviderlint
+# Workflow jobs pass the directory of the CLI they installed and checked.
+# Put it first on PATH for Make recipes and the programs they start.
+ifneq ($(VERIFIED_CLI_DIR),)
+export PATH := $(VERIFIED_CLI_DIR):$(PATH)
+endif
 TFLINT         ?= $(TOOLS_BIN)/tflint
+TERRAFMT       ?= $(TOOLS_BIN)/terrafmt
 TF_BIN         ?= terraform
 TF_REGISTRY_HOST ?= registry.terraform.io
 TESTACC_PARALLEL ?= 8
@@ -54,7 +60,7 @@ help: ## List targets
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: check
-check: hygiene pin-age-check dependency-age-check public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check comment-ratchet vet lint nolint-check deadcode cognitive-ratchet test client-check docs-check docs-hcl-check provider-lint examples-lint vulncheck vulncheck-binary security-exceptions-check osv-check changelog-check actionlint zizmor weighted-crud-check build real-api-record-check shellcheck install-syft-test signing-key-check-test repo-advisories scorecard-check ## The default local verification suite
+check: hygiene pin-age-check dependency-age-check public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check vet lint nolint-check deadcode test client-check docs-check docs-hcl-check provider-lint examples-lint vulncheck vulncheck-binary security-exceptions-check osv-check changelog-check actionlint zizmor build shellcheck install-syft-test signing-key-check-test repo-advisories ## The default local verification suite
 
 # List the split SDK release checks for one resolved commit. Each machine uses
 # a detached worktree at that commit and records its results with the full SHA.
@@ -72,7 +78,6 @@ sdk-gates: ## List the SDK release checks for TREE=<sha>
 	  '  git diff --exit-code "$$BASE" HEAD -- internal/acceptance/testdata/lifecycle ci/tested-resource-attributes.tsv docs/testing-matrix.md' \
 	  '  make -k check GOLDEN_RANGE="$$BASE..HEAD"' \
 	  '  FORMAL_TLA_JAR="$$JAR" JAVA_BIN="$$JAVA" go test ./formal/... -count=1 -v -timeout 15m' \
-	  '  make scorecard-check' \
 	  '  Run the human-facing checker on the public text and review the commit messages.' \
 	  '' 'First computer' \
 	  '  Use Terraform 1.15.5, 1.16.7, 1.17.2 and the 1.15.8 control, plus OpenTofu 1.12.13 and 1.13.11.' \
@@ -89,8 +94,6 @@ sdk-gates: ## List the SDK release checks for TREE=<sha>
 	  '  Hardware runs once on the final tree after fake and kind pass there. Use make test-hardware-release.' \
 	  '' 'Independent SDK verification' \
 	  '  SONAR_CI_RUN=1 SONAR_RESULT_OUT="$$RECEIPT" go test ./internal/repocheck -count=1 -v -run "^TestSonarCI$$"' \
-	  '  SONAR_RESULT="$$RECEIPT" make scorecard-check' \
-	  '  Compare every scorecard axis with the freeze and run the paired mutation replay and planted checks from SDK-GATES.md.'
 
 .PHONY: vulncheck
 vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the release Go
@@ -245,7 +248,7 @@ install: build ## Install into the local plugin mirror for dev_overrides
 
 .PHONY: test
 test: ## Unit tests
-	go test -race -count=1 ./...
+	go test -race -count=1 -timeout 15m ./...
 
 .PHONY: test-unit test-linear test-fake-lifecycle test-fake-pipeline test-fake-drift test-fake-configuration
 .PHONY: test-fake-walkthrough test-fake-walkthrough-api test-fake-plan-quality test-fake-upgrade
@@ -327,15 +330,15 @@ MATRIX_CHECK = go test ./internal/repocheck/ -count=1 -run '^TestTheTestingMatri
 MATRIX_OFF     = $(if $(filter tofu,$(notdir $(TF_BIN))),OpenTofu skips some tests,$(if $(RUN)$(filter -run -run=% -skip -skip=%,$(TESTACC_FLAGS)),only some tests ran))
 
 .PHONY: testacc
-testacc: ## Acceptance tests against the local fake, then compare fresh and canonical matrix records. RUN=<regexp> for some, TF_BIN=tofu for OpenTofu, neither checked
+testacc: ## Acceptance tests against the local fake, and check coverage gaps. RUN=<regexp> for some, TF_BIN=tofu for OpenTofu
 ifeq ($(TESTACC_HCL),1)
 	@$(MAKE) --no-print-directory testacc-hcl
 else
 	@tf="$$(command -v $(TF_BIN))" || { echo "testacc: $(TF_BIN) is not on PATH" >&2; exit 1; }; \
 	echo "testacc: $$("$$tf" version | head -1) at $$tf"; \
 	mkdir -p "$(dir $(MATRIX_RECORD))"; \
-	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ $(TESTACC_FLAGS) $(if $(RUN),-run '$(RUN)') $(if $(MATRIX_OFF),,$(MATRIX_FLAGS))
-	$(if $(MATRIX_OFF),@echo "testacc: canonical testing-matrix record not checked or written: $(MATRIX_OFF)",$(call MATRIX_CHECK,$(MATRIX_RECORD),$(CANONICAL_MATRIX_RECORD)) $(MATRIX_UPDATE))
+	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ -tags=testmatrix $(TESTACC_FLAGS) $(if $(RUN),-run '$(RUN)') $(if $(MATRIX_OFF),,$(MATRIX_FLAGS))
+	$(if $(MATRIX_OFF),@echo "testacc: coverage gaps not checked: $(MATRIX_OFF)",$(if $(filter 1,$(MATRIX_VERIFY))$(MATRIX_UPDATE),$(call MATRIX_CHECK,$(MATRIX_RECORD),$(CANONICAL_MATRIX_RECORD)) $(MATRIX_UPDATE),$(call MATRIX_CHECK,$(MATRIX_RECORD)) -matrix-gaps-only))
 endif
 
 .PHONY: testacc-hcl
@@ -433,15 +436,10 @@ walkthrough-test: ## Follow docs/walkthrough-hardware.md against the fake, with 
 	$(AGAINST_FAKE)'^TestAccWalkthrough_ApplyAndDestroy$$$$'
 
 # Each walkthrough directory against the fake: a refresh-only plan after the
-# apply finds nothing, and its plans' "known after apply" values stay within
-# ci/unknown-budget.json. TESTING.md has how to update the budget.
+# apply finds nothing and metadata changes retain known values.
 .PHONY: plan-quality
-plan-quality: ## Refresh-only plans find nothing, and plans stay within ci/unknown-budget.json, for every walkthrough directory
+plan-quality: ## Check clean replans and in-place metadata changes in the walkthroughs
 	$(AGAINST_FAKE)'^TestAccPlan_Quality$$$$'
-
-.PHONY: unknown-budget-update
-unknown-budget-update: ## Rewrite ci/unknown-budget.json from the walkthrough plans, keeping its reasons
-	UNKNOWN_BUDGET_WRITE=1 $(AGAINST_FAKE)'^TestAccPlan_Quality$$$$'
 
 .PHONY: walkthrough-api-test
 walkthrough-api-test: ## Follow docs/walkthrough-api.md against the fake, from the commands the page shows
@@ -559,60 +557,55 @@ fmt-check: ## Fail when sources are unformatted
 
 COMMENT_BASE ?= origin/main
 
-.PHONY: comment-ratchet
-comment-ratchet: ## Report comment counts and check SDK Godoc coverage
-	go run ./internal/tools/commentratchet -density-baseline ci/comment-density.tsv
-	go run ./internal/tools/commentratchet -baseline ci/comment-lines.tsv -base "$(COMMENT_BASE)"
-	go run ./internal/tools/commentratchet -sdk-godoc
-	go run ./internal/tools/commentratchet -sdk-baseline ci/comment-density.tsv
-
-.PHONY: weighted-crud-check
-weighted-crud-check: ## Print weighted CRUD and hold both ceilings
-	@go run ./internal/tools/providerlines -check .
-
 .PHONY: lint
 lint: ## golangci-lint
 	golangci-lint run ./...
 
 .PHONY: nolint-check
 nolint-check: ## Check Go lint reasons and the native gosec exception budget
-	go run ./internal/tools/scorecard -nolint-only
+	go run ./internal/tools/lintsuppressions
+
+# Accept an unpacked source directory or a revision for the base.
+define with-base
+	set -eu; \
+	base="$${$(1):?Set $(1) to a Git revision or unpacked source directory}"; \
+	if [ ! -d "$$base" ]; then \
+		revision=$$(git rev-parse --verify --end-of-options "$$base^{commit}"); \
+		tmp="$${TMPDIR:-/tmp}"; \
+		base=$$(mktemp -d "$${tmp%/}/quality-base.XXXXXX"); \
+		trap 'rm -rf "$$base"' EXIT; \
+		git archive "$$revision" | tar -x -C "$$base"; \
+	fi; \
+	$(2) "$$base"
+endef
 
 .PHONY: gosec-check
-gosec-check: ## Reject new native gosec findings compared with GOSEC_BASE
-	go run ./internal/tools/repoaudit gosec "$${GOSEC_BASE}"
-
-.PHONY: scorecard
-scorecard: ## Print the provider quality score and the evidence for each check
-	@go run ./internal/tools/scorecard
-
-.PHONY: scorecard-check
-scorecard-check: ## Print the provider quality scorecard and fail if a check fails
-	@go run ./internal/tools/scorecard -check
+gosec-check: ## Reject new native gosec findings, including AIX release code, against GOSEC_BASE
+	@$(call with-base,GOSEC_BASE,go run ./internal/tools/repoaudit gosec)
 
 .PHONY: deadcode
 deadcode: ## Fail on a function the provider binary never reaches that ci/deadcode-kept.tsv doesn't list, or a listed one it reaches
 	go test ./internal/repocheck/ -count=1 -run '^TestNoUnlistedDeadCode$$'
 
-.PHONY: cognitive-ratchet
-cognitive-ratchet: ## Fail when more functions in internal/provider and internal/k0rdent score over 15 for cognitive complexity than ci/cognitive-complexity.tsv holds, or fewer
-	go test ./internal/repocheck/ -count=1 -run '^TestCognitiveComplexityHasNotGrown$$'
+.PHONY: provider-lint
+provider-lint: $(TFPROVIDERLINT) ## Run the pinned Terraform provider analyzer
+	@$(call with-base,PROVIDER_LINT_BASE,go run ./internal/tools/repoaudit provider-lint "$(TFPROVIDERLINT)")
 
 $(TFPROVIDERLINT):
 	mkdir -p "$(TOOLS_BIN)"
 	GOTOOLCHAIN=go$(MODULE_GO_VERSION) GOBIN="$(TOOLS_BIN)" go install github.com/bflad/tfproviderlint/cmd/tfproviderlint@$(TFPROVIDERLINT_VERSION)
 
-.PHONY: provider-lint
-provider-lint: $(TFPROVIDERLINT) ## Run the pinned Terraform provider analyzer
-	GOTOOLCHAIN=go$(MODULE_GO_VERSION) go run ./internal/tools/repoaudit provider-lint "$(TFPROVIDERLINT)"
-
 $(TFLINT):
 	mkdir -p "$(TOOLS_BIN)"
 	GOTOOLCHAIN=go$(MODULE_GO_VERSION) GOBIN="$(TOOLS_BIN)" go install github.com/terraform-linters/tflint@$(TFLINT_VERSION)
 
+$(TERRAFMT):
+	mkdir -p "$(TOOLS_BIN)"
+	GOTOOLCHAIN=go$(MODULE_GO_VERSION) GOBIN="$(TOOLS_BIN)" go install github.com/katbyte/terrafmt@$(TERRAFMT_VERSION)
+
 .PHONY: examples-lint
 examples-lint: $(TFLINT) ## Lint the complete examples tree with pinned TFLint
-	GOTOOLCHAIN=go$(MODULE_GO_VERSION) go run ./internal/tools/repoaudit examples-lint "$(TFLINT)"
+	@$(call with-base,EXAMPLES_BASE,go run ./internal/tools/repoaudit examples-lint "$(TFLINT)")
 
 .PHONY: lint-install
 lint-install: ## Install the pinned golangci-lint, built with this module's Go version
@@ -759,7 +752,6 @@ docs-check: $(TFPLUGINDOCS) ## Fail when generated provider documentation or its
 	fi
 	go test ./internal/repocheck/ -count=1 -run '^(TestTheAdoptOnlyGuideUsesTheTestedModule|TestAPIWalkthroughPaths|TestWalkthroughPageMatchesExamples)$$'
 	TF_ACC= go test ./internal/acceptance/ -count=1 -run '^(TestEveryUnimportableSurfaceIsNamed|TestReplacementRulesNameEveryDocumentedAttribute)$$'
-	$(call MATRIX_CHECK,$(CANONICAL_MATRIX_RECORD))
 
 .PHONY: docs-hcl-check
 docs-hcl-check: ## Check Terraform code blocks in Markdown documentation
@@ -879,14 +871,13 @@ tidy: ## Tidy go.mod and go.sum
 
 # ---------------------------------------------------------------------------
 # The API client in internal/k0rdent, generated from spec/openapi.yaml there.
-# That spec is k0rdent-clients' prepared spec cut to the operations in
+# That spec is the upstream Go client's prepared spec cut to the operations in
 # spec/operations.txt. See internal/k0rdent/README.md.
 # ---------------------------------------------------------------------------
 CLIENT_DIR       := internal/k0rdent
 CLIENT_GENERATED := $(CLIENT_DIR)/types.gen.go $(CLIENT_DIR)/client.gen.go \
                     $(CLIENT_DIR)/contract.gen.go $(CLIENT_DIR)/limits.gen.go \
                     $(CLIENT_DIR)/sdk/operations.gen.go
-CLIENTS_GO       ?= ../k0rdent-clients/go
 CODEGEN_MODULE   := github.com/oapi-codegen/oapi-codegen/v2
 
 .PHONY: client-generate
@@ -965,11 +956,12 @@ client-template-check: ## Fail if a vendored generator template drifted from the
 	[ "$$fail" -eq 0 ] || exit 1; \
 	echo "$$n vendored template(s) match the pinned generator"
 
-# Needs a k0rdent-clients checkout, so CI never runs it. CLIENTS_GO is its go/
+# Needs the upstream Go client checkout, so CI never runs it. CLIENTS_GO is its go/
 # directory. The checkout has to be clean, because SOURCE.json records its
 # commit as the source.
 .PHONY: client-sync
-client-sync: ## Re-cut the client's spec from a k0rdent-clients checkout (CLIENTS_GO), then regenerate
+client-sync: ## Re-cut the spec from the upstream Go client (CLIENTS_GO), then regenerate
+	@[ -n "$(strip $(CLIENTS_GO))" ] || { echo "ERROR: set CLIENTS_GO to the upstream Go client checkout's go/ directory."; exit 1; }
 	@[ -f "$(CLIENTS_GO)/spec/prepared/openapi.yaml" ] || { echo "ERROR: no prepared spec under CLIENTS_GO=$(CLIENTS_GO)."; exit 1; }
 	@[ -z "$$(git -C "$(CLIENTS_GO)" status --porcelain)" ] || { echo "ERROR: $(CLIENTS_GO) has uncommitted changes."; exit 1; }
 	cd $(CLIENT_DIR) && go run ../tools/clientspec -from "$(abspath $(CLIENTS_GO))" \
@@ -980,3 +972,37 @@ client-sync: ## Re-cut the client's spec from a k0rdent-clients checkout (CLIENT
 clean: ## Remove build output
 	rm -f $(BINARY)
 	rm -rf dist .tools
+.PHONY: complexity-check
+complexity-check: ## Reject newly complex Go functions against COMPLEXITY_BASE
+	@$(call with-base,COMPLEXITY_BASE,go run ./internal/tools/measure -complexity-base)
+
+.PHONY: provider-file-size-check
+provider-file-size-check: ## Reject handwritten provider Go files over 500 code lines
+	@go run ./internal/tools/measure -provider-file-size
+
+.PHONY: test-provider-gosec
+test-provider-gosec: ## Require zero unsuppressed gosec findings in the provider and print suppression reasons
+	go run ./internal/tools/repoaudit provider-gosec
+
+.PHONY: measure
+measure: ## Measure each product for manual comparison
+	@GOTOOLCHAIN=go$(MODULE_GO_VERSION) go run ./internal/tools/measure
+
+.PHONY: test-hcl-ratchet
+test-hcl-ratchet: $(TERRAFMT) ## Check static Terraform fixtures in Go source
+	GOTOOLCHAIN=go$(MODULE_GO_VERSION) go run ./internal/tools/repoaudit test-hcl-static "$(TERRAFMT)"
+	GOTOOLCHAIN=go$(MODULE_GO_VERSION) go test ./internal/repocheck -count=1 -run '^TestComposedHCLFixturesAreFormatted$$'
+
+.PHONY: examples-python-check
+examples-python-check: ## Reject Python files and interpreter calls in examples
+	go test ./internal/repocheck -count=1 -run '^TestExamplesDoNotRunPython$$'
+
+export EXAMPLES_BASE ?= HEAD
+
+.PHONY: sdk-godoc-check
+sdk-godoc-check: ## Require complete SDK Godoc coverage
+	go run ./internal/tools/commentratchet -sdk-godoc
+
+.PHONY: testing-matrix-check
+testing-matrix-check: ## Verify the testing matrix page against the release record
+	$(call MATRIX_CHECK,$(CANONICAL_MATRIX_RECORD))

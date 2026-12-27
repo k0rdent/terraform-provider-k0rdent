@@ -4,8 +4,22 @@ The public text check catches repository-specific text that is unsuitable
 for public source and pull requests. Its rules are under
 `.github/public-text/`. The denylist contains regular expressions, the
 hash list covers names that should stay out of the repository, and the
-allowlist limits exceptions to a matching path and text. The secrets check
+allowlist limits exceptions to a matching path and text.
+To exempt an exact upstream line for a hashed repository name or a local word,
+anchor the literal repository path and the literal complete line in the
+`PATH:MATCH` allowlist. Use hexadecimal
+regular-expression escapes for the private word in that line. The secrets check
 runs separately.
+
+CI checks private repository names against `.github/public-text/hashed.txt`
+on pushes and pull requests, including those from forks and Dependabot.
+The workflows need no private word list secret. Matches for private repository
+names are reported by location and rule, without the matched text.
+
+For extra coverage locally, keep an untracked word file outside the checkout
+and set `PUBLIC_TEXT_PRIVATE_WORDS_FILE` to its path. You can also set
+`PUBLIC_TEXT_PRIVATE_WORDS` to the list directly, one name per line. When set,
+the inline list takes precedence over the file. Both inputs are optional.
 
 | Input | What the command reads |
 | --- | --- |

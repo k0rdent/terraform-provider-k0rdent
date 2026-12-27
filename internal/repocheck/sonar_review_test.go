@@ -20,41 +20,46 @@ func revise() {
 }
 `
 
-const sonarFixtureKey = "go:S3776\texample.go\trevise"
+const sonarFixtureKey = "go:S3776\t.\tReview this function."
 
 func TestSonarIssueReview(t *testing.T) {
 	accepted := sonarFixtureKey + "\taccepted\tThe full sequence belongs together.\n"
 	emptyReason := sonarFixtureKey + "\taccepted\t \n"
 	falsePositive := sonarFixtureKey + "\tfalse-positive\tThe rule missed this guard.\n"
-	issue := "unlisted SonarQube issue go:S3776 example.go:4 (revise): Review this function.\n"
+	issue := "unlisted SonarQube issue go:S3776 example.go:4: Review this function.\n"
 	row := sonarFixtureKey + "\taccepted\t<reason>"
-	stale := "stale SonarQube row in ci/sonar-issues.tsv, delete it:\n" + strings.TrimSpace(accepted)
 	for _, test := range []struct {
 		name, source, reviews string
+		file                  string
 		count                 int
 		lines                 []int
 		want                  []string
 	}{
 		{name: "unlisted", count: 1, source: sonarFixtureSource, lines: []int{4}, want: []string{issue, row}},
-		{name: "stale", count: 1, source: sonarFixtureSource, reviews: accepted, want: []string{stale}},
+		{name: "file renamed", source: sonarFixtureSource, reviews: accepted, lines: []int{4}, file: "renamed.go"},
+		{name: "fixed issue", source: sonarFixtureSource, reviews: accepted},
 		{name: "duplicate needs another row", count: 1, source: sonarFixtureSource, reviews: accepted, lines: []int{3, 4}, want: []string{issue, row}},
 		{name: "duplicate with two rows", source: sonarFixtureSource, reviews: accepted + falsePositive, lines: []int{3, 4}},
-		{name: "extra duplicate row is stale", count: 1, source: sonarFixtureSource, reviews: accepted + falsePositive, lines: []int{4}, want: []string{strings.Replace(stale, strings.TrimSpace(accepted), strings.TrimSpace(falsePositive), 1)}},
+		{name: "one duplicate fixed", source: sonarFixtureSource, reviews: accepted + falsePositive, lines: []int{4}},
 		{name: "line moved within the function", source: "\n" + sonarFixtureSource, reviews: accepted, lines: []int{5}},
-		{name: "function renamed", count: 2, source: strings.Replace(sonarFixtureSource, "revise", "renamed", 1), reviews: accepted, lines: []int{4},
-			want: []string{"unlisted SonarQube issue go:S3776 example.go:4 (renamed): Review this function.", "go:S3776\texample.go\trenamed\taccepted\t<reason>", stale}},
+		{name: "function renamed and moved", file: "moved.go", source: strings.Replace(sonarFixtureSource, "revise", "renamed", 1), reviews: accepted, lines: []int{4}},
+		{name: "new message needs review", count: 1, source: sonarFixtureSource, reviews: strings.Replace(accepted, "Review this function.", "A different problem.", 1), lines: []int{4}, want: []string{issue, row}},
 		{name: "accepted without a reason", count: 1, source: sonarFixtureSource, reviews: emptyReason, lines: []int{4},
 			want: []string{"ci/sonar-issues.tsv:1: accepted requires a reason"}},
 		{name: "false positive without a reason", count: 1, source: sonarFixtureSource, reviews: strings.Replace(emptyReason, "accepted", "false-positive", 1), lines: []int{4},
 			want: []string{"ci/sonar-issues.tsv:1: false-positive requires a reason"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			file := test.file
+			if file == "" {
+				file = "example.go"
+			}
 			findings, err := collectSonarFindings(func(page int) (sonarPaging, []sonarFinding, error) {
 				var data sonarIssuePage
 				payload := fmt.Sprintf(`{"paging":{"pageIndex":%d,"total":%d},"issues":[]}`, page, len(test.lines))
 				if page <= len(test.lines) {
-					payload = fmt.Sprintf(`{"paging":{"pageIndex":%d,"total":%d},"issues":[{"key":"id-%d","rule":"go:S3776","component":"fixture:example.go","line":%d,"message":"Review this function."}]}`,
-						page, len(test.lines), page, test.lines[page-1])
+					payload = fmt.Sprintf(`{"paging":{"pageIndex":%d,"total":%d},"issues":[{"key":"id-%d","rule":"go:S3776","component":"fixture:%s","line":%d,"message":"Review this function."}]}`,
+						page, len(test.lines), page, file, test.lines[page-1])
 				}
 				err := json.Unmarshal([]byte(payload), &data)
 				return data.Paging, data.Issues, err
@@ -62,7 +67,7 @@ func TestSonarIssueReview(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			tree := fstest.MapFS{"example.go": {Data: []byte(test.source)}}
+			tree := fstest.MapFS{file: {Data: []byte(test.source)}}
 			got := sonarFixtureProblems(t, tree, findings, test.reviews)
 			if len(got) != test.count {
 				t.Fatalf("expected %d problems, got %q", test.count, got)
@@ -127,10 +132,10 @@ func TestSonarSearchQueriesAndReview(t *testing.T) {
 	}
 	findings := slices.Concat(issues, hotspots)
 	tree := fstest.MapFS{"example.go": {Data: []byte(sonarFixtureSource)}}
-	bug := "go:S1\texample.go\trevise\taccepted\tReviewed bug.\n"
-	hotspot := "go:S2\texample.go\trevise\tfalse-positive\tReviewed hotspot.\n"
+	bug := "go:S1\t.\tA bug.\taccepted\tReviewed bug.\n"
+	hotspot := "go:S2\t.\tA hotspot.\tfalse-positive\tReviewed hotspot.\n"
 	got := sonarFixtureProblems(t, tree, findings, bug)
-	if len(got) != 1 || !strings.Contains(got[0], "go:S2 example.go:4 (revise): A hotspot.") {
+	if len(got) != 1 || !strings.Contains(got[0], "go:S2 example.go:4: A hotspot.") {
 		t.Fatalf("expected an unlisted hotspot, got %q", got)
 	}
 	if got := sonarFixtureProblems(t, tree, findings, bug+hotspot); len(got) != 0 {
@@ -138,7 +143,7 @@ func TestSonarSearchQueriesAndReview(t *testing.T) {
 	}
 }
 
-func TestSonarIssueScopeUsesPhysicalGoLines(t *testing.T) {
+func TestSonarIssueLocationsUsePhysicalGoLines(t *testing.T) {
 	tree := fstest.MapFS{"example.go": {Data: []byte(`package example
 type Sample[A, B any] struct{}
 var x = 1
@@ -146,12 +151,50 @@ var x = 1
 func (*Sample[A, B]) revise() {}
 `)}}
 	findings := []sonarFinding{
-		{Rule: "go:S1", Component: "fixture:example.go", Line: 3},
-		{Rule: "go:S2", Component: "fixture:example.go", Line: 5},
+		{Rule: "go:S1", Component: "fixture:example.go", Line: 3, Message: "A declaration."},
+		{Rule: "go:S2", Component: "fixture:example.go", Line: 5, Message: "A method."},
 	}
-	list := "go:S1\texample.go\t<file>\taccepted\tReviewed declaration.\n" +
-		"go:S2\texample.go\tSample.revise\taccepted\tReviewed method.\n"
+	list := "go:S1\t.\tA declaration.\taccepted\tReviewed declaration.\n" +
+		"go:S2\t.\tA method.\taccepted\tReviewed method.\n"
 	if got := sonarFixtureProblems(t, tree, findings, list); len(got) != 0 {
 		t.Fatalf("unexpected review problems: %q", got)
+	}
+}
+
+func TestSonarComplexityReviews(t *testing.T) {
+	const file = "internal/k0rdent/fake/x.go"
+	tree := fstest.MapFS{file: {Data: []byte("package fake\n\nfunc approved() {}\n\nfunc added() {}\n")}}
+	message := func(score int) string {
+		return fmt.Sprintf("Refactor this method to reduce its Cognitive Complexity from %d to the 15 allowed.", score)
+	}
+	finding := func(line, score int) sonarFinding {
+		return sonarFinding{Rule: "go:S3776", Component: "fixture:" + file, Line: line, Message: message(score)}
+	}
+	for _, test := range []struct {
+		name     string
+		listed   int
+		issues   []sonarFinding
+		unlisted string
+	}{
+		{name: "score up", listed: 16, issues: []sonarFinding{finding(3, 17)}},
+		{name: "score down", listed: 17, issues: []sonarFinding{finding(3, 16)}},
+		{name: "same-package piggyback", listed: 16, issues: []sonarFinding{finding(3, 16), finding(5, 17)}, unlisted: file + ":5"},
+		{name: "piggyback with the same score", listed: 16, issues: []sonarFinding{finding(3, 16), finding(5, 16)}, unlisted: file + ":5"},
+		{name: "piggyback while the listed score changes", listed: 16, issues: []sonarFinding{finding(3, 17), finding(5, 18)}, unlisted: file + ":5"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			list := "go:S3776\tinternal/k0rdent/fake\t" + message(test.listed) + "\taccepted\tReviewed.\n"
+			got := sonarFixtureProblems(t, tree, test.issues, list)
+			for _, problem := range got {
+				t.Log(problem)
+			}
+			if test.unlisted == "" {
+				if len(got) != 0 {
+					t.Errorf("expected no review problems, got %d", len(got))
+				}
+			} else if len(got) != 1 || !strings.Contains(got[0], test.unlisted) {
+				t.Errorf("expected one unlisted finding at %s, got %q", test.unlisted, got)
+			}
+		})
 	}
 }

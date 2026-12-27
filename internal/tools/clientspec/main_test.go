@@ -260,12 +260,16 @@ func TestSyncWritesTheCutAndItsSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, key := range []string{`"repo"`, `"asset"`, `"clientsRepo"`} {
+		if strings.Contains(string(raw), key) {
+			t.Errorf("SOURCE.json includes the field %s", key)
+		}
+	}
 	var rec source
 	if err = json.Unmarshal(raw, &rec); err != nil {
 		t.Fatal(err)
 	}
 	want := source{
-		ClientsRepo:    "k0rdent/k0rdent-clients",
 		ClientsCommit:  "0123abc",
 		PreparedSpec:   "go/spec/prepared/openapi.yaml",
 		PreparedSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(prepared))),

@@ -47,13 +47,13 @@ vulnerability. Report it as above.
 
 ## Secrets in CI
 
-A compromised dependency or Action in a pull request, push or scheduled job
-mustn't be able to read a secret. So stored secrets stay out of those jobs.
+Keep release credentials out of pull request, push and scheduled jobs. The
+two [public text check](docs/public-text-check.md) steps can read the private
+word list. The secret-scope gate checks those bindings at step level.
 
 Today:
 
-- The only stored secrets the workflows use are the release signing key's
-  three: `TERRAFORM_PROVIDER_GPG_PRIVATE_KEY`,
+- The stored release signing secrets are `TERRAFORM_PROVIDER_GPG_PRIVATE_KEY`,
   `TERRAFORM_PROVIDER_GPG_PASSPHRASE` and
   `TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT`. They're secrets of the
   `release-signing` environment, not of the repository.
@@ -64,9 +64,9 @@ Today:
 - Two jobs read them: `build-signed-artifacts` in `release-dispatch.yml` and
   `check-signing-key` in `release-signing-check.yml`. Both workflows are
   dispatch only (started by hand or through the API).
-- Every other job uses only the run's own `GITHUB_TOKEN`.
+- The other jobs use the run's own `GITHUB_TOKEN`.
 
-A new secret:
+A new credential:
 
 - lives in its own environment, which needs one approval from its required
   reviewers, blocks self-review and lets only `main` deploy
@@ -80,8 +80,9 @@ A new secret:
   pull request, with the exact names of the secrets that job reads
 
 `make check` enforces the list. It fails when a job the list doesn't name
-reads a secret other than `GITHUB_TOKEN`, when a listed job reads a secret
-its line doesn't name, when a listed job has no environment or another one
+reads a secret other than `GITHUB_TOKEN`,
+when a listed job reads a secret its line doesn't name, when a listed job
+has no environment or another one
 than its line says, and when a listed job's workflow runs on anything but
 `workflow_dispatch`. It also fails on `secrets: inherit`, on reading every
 secret at once, as `toJSON(secrets)` does, and on a line or a secret name

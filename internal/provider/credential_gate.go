@@ -83,7 +83,7 @@ const (
 
 func CredentialViolations(surface SchemaSurface, schema any) []string {
 	var out []string
-	walkSchemaAttributes(reflect.ValueOf(schema), "", func(path string, a attributeFlags) {
+	check := func(path string, a attributeFlags) {
 		name := path[strings.LastIndex(path, ".")+1:]
 		credential := LooksLikeCredential(name)
 		switch {
@@ -98,7 +98,10 @@ func CredentialViolations(surface SchemaSurface, schema any) []string {
 		case surface == EphemeralSurface && credential && !a.sensitive:
 			out = append(out, fmt.Sprintf("%s is named like a credential and isn't marked Sensitive", path))
 		}
-	})
+	}
+	value := reflect.ValueOf(schema)
+	walkSchemaAttributes(value, "GetAttributes", "", check)
+	walkSchemaAttributes(value, "GetBlocks", "", check)
 	slices.Sort(out)
 	return out
 }
@@ -107,42 +110,42 @@ type attributeFlags struct {
 	sensitive, configurable, computed, field, writeOnly bool
 }
 
-func walkSchemaAttributes(v reflect.Value, prefix string, fn func(path string, a attributeFlags)) {
-	for _, method := range []string{"GetAttributes", "GetBlocks"} {
-		get := v.MethodByName(method)
-		if !get.IsValid() {
-			continue
+func walkSchemaAttributes(v reflect.Value, method, prefix string, fn func(path string, a attributeFlags)) {
+	get := v.MethodByName(method)
+	if !get.IsValid() {
+		return
+	}
+	children := get.Call(nil)[0]
+	keys := children.MapKeys()
+	slices.SortFunc(keys, func(a, b reflect.Value) int { return strings.Compare(a.String(), b.String()) })
+	for _, k := range keys {
+		child := children.MapIndex(k).Elem()
+		path := prefix + k.String()
+		a, ok := child.Interface().(interface {
+			IsSensitive() bool
+			IsOptional() bool
+			IsRequired() bool
+			IsComputed() bool
+			GetType() attr.Type
+		})
+		if ok {
+			flags := attributeFlags{
+				sensitive: a.IsSensitive(), configurable: a.IsOptional() || a.IsRequired(), computed: a.IsComputed(),
+			}
+			if wo, ok := child.Interface().(interface{ IsWriteOnly() bool }); ok {
+				flags.writeOnly = wo.IsWriteOnly()
+			}
+			fn(path, flags)
+			if !child.MethodByName("GetNestedObject").IsValid() {
+				// Nested schema attributes are checked below with their own flags.
+				flags.field = true
+				walkTypeFields(a.GetType(), path+".", flags, fn)
+			}
 		}
-		children := get.Call(nil)[0]
-		keys := children.MapKeys()
-		slices.SortFunc(keys, func(a, b reflect.Value) int { return strings.Compare(a.String(), b.String()) })
-		for _, k := range keys {
-			child := children.MapIndex(k).Elem()
-			path := prefix + k.String()
-			a, ok := child.Interface().(interface {
-				IsSensitive() bool
-				IsOptional() bool
-				IsRequired() bool
-				IsComputed() bool
-				GetType() attr.Type
-			})
-			if ok {
-				flags := attributeFlags{
-					sensitive: a.IsSensitive(), configurable: a.IsOptional() || a.IsRequired(), computed: a.IsComputed(),
-				}
-				if wo, ok := child.Interface().(interface{ IsWriteOnly() bool }); ok {
-					flags.writeOnly = wo.IsWriteOnly()
-				}
-				fn(path, flags)
-				if !child.MethodByName("GetNestedObject").IsValid() {
-					// Nested schema attributes are checked below with their own flags.
-					flags.field = true
-					walkTypeFields(a.GetType(), path+".", flags, fn)
-				}
-			}
-			if nested := child.MethodByName("GetNestedObject"); nested.IsValid() {
-				walkSchemaAttributes(nested.Call(nil)[0], path+".", fn)
-			}
+		if nested := child.MethodByName("GetNestedObject"); nested.IsValid() {
+			object := nested.Call(nil)[0]
+			walkSchemaAttributes(object, "GetAttributes", path+".", fn)
+			walkSchemaAttributes(object, "GetBlocks", path+".", fn)
 		}
 	}
 }

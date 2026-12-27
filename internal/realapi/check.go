@@ -464,26 +464,34 @@ func passed(o *output, dir, label string) bool {
 	return true
 }
 
-func checkRun(ctx context.Context, o *output, repo string) error {
-	s, err := readStackEnv("TESTING.md lists what make real-api-check needs.")
-	if err != nil {
-		return err
-	}
+func readCheckInputs() ([]string, bool, string, error) {
 	for _, v := range []string{"CLIENT_ID", "CLIENT_SECRET"} {
 		if getenv(v) == "" {
-			return fail("%s is not set. TESTING.md lists what make real-api-check needs", envVar(v))
+			return nil, false, "", fail("%s is not set. TESTING.md lists what make real-api-check needs", envVar(v))
 		}
 	}
 	landscapeGaps := strings.Fields(os.Getenv("REAL_API_WALKTHROUGH_GAPS"))
 	for _, g := range landscapeGaps {
 		if !slices.Contains(gaps, g) {
-			return fail("REAL_API_WALKTHROUGH_GAPS names %s. The gaps are: %s", g, strings.Join(gaps, " "))
+			return nil, false, "", fail("REAL_API_WALKTHROUGH_GAPS names %s. The gaps are: %s", g, strings.Join(gaps, " "))
 		}
 	}
 	zeroHostPeering := slices.Contains(landscapeGaps, gapNoHosts)
 	clusterType := os.Getenv("REAL_API_CLUSTER_TYPE")
 	if clusterType == "" {
-		return fail("REAL_API_CLUSTER_TYPE is not set. It is a cluster type id in %s with a worker pool", envVar("REGION"))
+		return nil, false, "", fail("REAL_API_CLUSTER_TYPE is not set. It is a cluster type id in %s with a worker pool", envVar("REGION"))
+	}
+	return landscapeGaps, zeroHostPeering, clusterType, nil
+}
+
+func checkRun(ctx context.Context, o *output, repo string) error {
+	s, err := readStackEnv("TESTING.md lists what make real-api-check needs.")
+	if err != nil {
+		return err
+	}
+	landscapeGaps, zeroHostPeering, clusterType, err := readCheckInputs()
+	if err != nil {
+		return err
 	}
 	if err = need("kubectl", "go", "ssh-keygen"); err != nil {
 		return err

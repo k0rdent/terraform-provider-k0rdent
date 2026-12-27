@@ -13,7 +13,7 @@ func TestSigningKeyCommandUsage(t *testing.T) {
 	if got, want := stdout.String(), ""; got != want {
 		t.Fatalf("stdout %q, want %q", got, want)
 	}
-	if got, want := stderr.String(), "usage: release signing-key public|secret KEYFILE\n"; got != want {
+	if got, want := stderr.String(), "usage: go run ./internal/tools/release/signingkey public|secret KEYFILE\n"; got != want {
 		t.Fatalf("stderr %q, want %q", got, want)
 	}
 }

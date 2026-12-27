@@ -32,8 +32,8 @@ type secretRead struct {
 }
 
 // secretScopeProblems refuses a secret that a compromised dependency or
-// Action in a pull request, push or scheduled job could read. Only the jobs
-// in ci/secret-jobs.tsv may read a secret other than GITHUB_TOKEN, and only
+// Action in a pull request, push or scheduled job could read. Reads of stored
+// secrets are limited to the jobs in ci/secret-jobs.tsv, and only to
 // the secrets their line names. Each runs in the environment its line names,
 // in a dispatch-only workflow. No job passes or reads every
 // secret at once, and no line or secret name outlives the read it allows.
@@ -47,22 +47,16 @@ func secretScopeProblems(root string) []string {
 	}
 	reading := map[[2]string]bool{}
 	for _, f := range w.files {
-		var doc yaml.Node
-		if err := yaml.Unmarshal([]byte(w.text[f]), &doc); err != nil {
-			report("%s: can't parse: %v", w.rel(f), err)
+		rel := w.rel(f)
+		top := secretWorkflowMapping(rel, w.text[f], report)
+		if top == nil {
 			continue
 		}
-		if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-			report("%s isn't a YAML mapping", w.rel(f))
+		if strings.Contains(rel, ".github/actions/") {
+			reportActionSecrets(rel, top, report)
 			continue
 		}
-		if strings.Contains(w.rel(f), ".github/actions/") {
-			for _, r := range secretReads(doc.Content[0]) {
-				report("%s reads %s. An action can't be listed in %s: pass the secret in as an input from a listed job. %s", w.rel(f), r, secretJobsFile, secretScopeHelp)
-			}
-			continue
-		}
-		for _, job := range workflowSecretScope(w.rel(f), w.text[f], doc.Content[0], listed, report) {
+		for _, job := range workflowSecretScope(rel, w.text[f], top, listed, report) {
 			reading[job] = true
 		}
 	}
@@ -72,6 +66,25 @@ func secretScopeProblems(root string) []string {
 		}
 	}
 	return problems
+}
+
+func secretWorkflowMapping(rel, text string, report reportFunc) *yaml.Node {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
+		report("%s: can't parse: %v", rel, err)
+		return nil
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		report("%s isn't a YAML mapping", rel)
+		return nil
+	}
+	return doc.Content[0]
+}
+
+func reportActionSecrets(rel string, top *yaml.Node, report reportFunc) {
+	for _, r := range secretReads(top) {
+		report("%s reads %s. An action can't be listed in %s: pass the secret in as an input from a listed job. %s", rel, r, secretJobsFile, secretScopeHelp)
+	}
 }
 
 // workflowSecretScope checks one workflow and returns the listed jobs in it
@@ -95,17 +108,7 @@ func workflowSecretScope(rel, text string, top *yaml.Node, listed map[[2]string]
 	var reading [][2]string
 	for i := 0; i+1 < len(jobs.Content); i += 2 {
 		id, body := jobs.Content[i].Value, jobs.Content[i+1]
-		var named []string
-		if inheritsReusableWorkflowSecrets(body) {
-			report("%s job %s passes every secret with `secrets: inherit`. Name each secret it needs, as secrets.NAME, in a job listed in %s. %s", rel, id, secretJobsFile, secretScopeHelp)
-		}
-		for _, r := range secretReads(body) {
-			if r.wholesale != "" {
-				report("%s job %s %s. Name each secret it needs, as secrets.NAME, in a job listed in %s. %s", rel, id, r.wholesale, secretJobsFile, secretScopeHelp)
-			} else if !slices.Contains(named, strings.ToUpper(r.name)) {
-				named = append(named, strings.ToUpper(r.name))
-			}
-		}
+		named := jobSecrets(rel, id, body, report)
 		if len(named) == 0 {
 			continue
 		}
@@ -120,6 +123,21 @@ func workflowSecretScope(rel, text string, top *yaml.Node, listed map[[2]string]
 		secretJobTriggers(rel, id, text, report)
 	}
 	return reading
+}
+
+func jobSecrets(rel, id string, body *yaml.Node, report reportFunc) []string {
+	var named []string
+	if inheritsReusableWorkflowSecrets(body) {
+		report("%s job %s passes every secret with `secrets: inherit`. Name each secret it needs, as secrets.NAME, in a job listed in %s. %s", rel, id, secretJobsFile, secretScopeHelp)
+	}
+	for _, r := range secretReads(body) {
+		if r.wholesale != "" {
+			report("%s job %s %s. Name each secret it needs, as secrets.NAME, in a job listed in %s. %s", rel, id, r.wholesale, secretJobsFile, secretScopeHelp)
+		} else if !slices.Contains(named, strings.ToUpper(r.name)) {
+			named = append(named, strings.ToUpper(r.name))
+		}
+	}
+	return named
 }
 
 // secretJobNames holds a listed job to the secrets its line names: no more,
@@ -342,6 +360,9 @@ func TestSecretScopeRefuses(t *testing.T) {
 		}, "job sneaky passes every secret with `secrets: inherit`"},
 		{"a secret in the workflow's env", []workflowEdit{{ci, `(\nenv:\n)`, "${1}  NPM: $${{ secrets.NPM_TOKEN }}\n"}}, "reads secrets.NPM_TOKEN in its top-level env, which every job gets"},
 		{"a secret in an action", []workflowEdit{{"actions/install-cli/action.yml", `\$\{\{ inputs\.terraform_version \}\}`, "$${{ secrets.NPM_TOKEN }}"}}, "install-cli/action.yml reads secrets.NPM_TOKEN. An action can't be listed"},
+		{"the private word list in the job env", []workflowEdit{{ci, `(\n  public-text:\n)`, "${1}    env:\n      PUBLIC_TEXT_PRIVATE_WORDS: $${{ secrets.PUBLIC_TEXT_PRIVATE_WORDS }}\n"}}, "job public-text reads secrets.PUBLIC_TEXT_PRIVATE_WORDS"},
+		{"the private word list in the tree scan step", []workflowEdit{{ci, `(\n          DOCS_STYLE_BASE: [^\n]+\n)(        run: make public-text-check\n)`, "${1}          PUBLIC_TEXT_PRIVATE_WORDS: $${{ secrets.PUBLIC_TEXT_PRIVATE_WORDS }}\n${2}"}}, "job public-text reads secrets.PUBLIC_TEXT_PRIVATE_WORDS"},
+		{"the private word list in the pull request text step", []workflowEdit{{"workflows/pr-text.yml", `(\n      - name: no text that isn't for a public repository\n)`, "${1}        env:\n          PUBLIC_TEXT_PRIVATE_WORDS: $${{ secrets.PUBLIC_TEXT_PRIVATE_WORDS }}\n"}}, "job pr-text reads secrets.PUBLIC_TEXT_PRIVATE_WORDS"},
 		// The key's env in the listed job anchored, and an unlisted job
 		// after it given that env by alias.
 		{"a listed job's secrets aliased into another job", []workflowEdit{

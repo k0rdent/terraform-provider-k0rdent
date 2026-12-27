@@ -71,3 +71,8 @@ _test\.go$:^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$
 
 # tfproviderlint names its panic rule R009. Keep the upstream rule identifier in the gate and its testing guide.
 ^(TESTING\.md|internal/tools/repoaudit/main\.go)$:^R009$
+
+# Preserve these exact lines in the pinned upstream API spec and generated client.
+# The same exceptions apply to hashed repository names and the local word list.
+^internal/k0rdent/spec/openapi\.yaml$:^            Whether the pool's hosts get the ufo-\x68\x6f\x73\x74\x2d\x61\x67\x65\x6e\x74, its credentials and a$
+^internal/k0rdent/types\.gen\.go$:^	// Enabled Whether the pool's hosts get the ufo-\x68\x6f\x73\x74\x2d\x61\x67\x65\x6e\x74, its credentials and a$

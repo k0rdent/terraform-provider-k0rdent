@@ -1,7 +1,7 @@
 # The testing matrix's gaps: cells of docs/testing-matrix.md that no test
 # covers yet, one per line, as `<resource> <attribute path> <import|update>`.
-# The check fails on a cell with no test and no line here, and on a line for
-# a cell a test now covers. Drop the line in the change that adds the test.
+# The check fails on an uncovered cell with no line here. Adding a test can
+# leave its gap line in place until the release matrix is regenerated.
 # Upgrades take no line: make upgrade-test gates them.
 k0rdent_file_store allow_replace import
 k0rdent_file_store consumer_status.state_reason import

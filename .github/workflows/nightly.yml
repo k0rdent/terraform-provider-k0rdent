@@ -51,7 +51,7 @@ jobs:
         id: install-terraform
         if: matrix.cli == 'terraform'
         with:
-          terraform_version: "1.17.2"
+          terraform_version: "1.17.3"
       - uses: ./.github/actions/install-cli
         if: matrix.cli == 'tofu'
         with:

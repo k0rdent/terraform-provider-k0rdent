@@ -247,15 +247,14 @@ helpers require the expected reason and the fields for that detail shape.
 
 | What | Source |
 | --- | --- |
-| `spec/openapi.yaml` | `go/spec/prepared/openapi.yaml` in k0rdent-clients, cut to the operations in `spec/operations.txt` by `internal/tools/clientspec` |
-| `spec/SOURCE.json` | The k0rdent-clients commit, the prepared spec's SHA-256, and the API release it was made from |
+| `spec/openapi.yaml` | The prepared public contract cut to the operations in `spec/operations.txt` by `internal/tools/clientspec` |
+| `spec/SOURCE.json` | The API contract release, upstream source commit, and SHA-256 digest of the prepared contract |
 | `*.gen.go` | Generated here from `spec/` by `go generate` |
 | `sdk/operations.gen.go` | Typed SDK operations generated from the pinned contract and wire client |
-| `auth.go`, `client.go`, `error.go`, `httpresult.go`, the tests, `oapi-codegen.*.yaml`, `templates/`, `internal/tools/clientlimits` | Copied from `go/` in k0rdent-clients at the commit in `spec/SOURCE.json` |
+| `auth.go`, `client.go`, `error.go`, `httpresult.go`, the tests, `oapi-codegen.*.yaml`, `templates/`, `internal/tools/clientlimits` | Originally copied from the upstream Go client |
 
-k0rdent-clients is where the API spec is prepared and the generator is set up.
-The prepared spec holds only public operations, and this package holds the
-subset the provider sends.
+The prepared spec holds the public operations from the API release asset. This
+package holds the subset the provider sends.
 
 Changed from the copy:
 
@@ -276,12 +275,12 @@ Changed from the copy:
 | `make client-generate` | Regenerates `*.gen.go` from `spec/` | No |
 | `make client-check` | Regenerates, then fails if `*.gen.go` differ from what's committed or a new one appears. Runs `client-template-check` first | Yes, and in `make check` |
 | `make client-template-check` | Fails if a vendored template in `templates/` no longer matches the pinned generator's stock one | Yes, through `client-check` |
-| `make client-sync CLIENTS_GO=../k0rdent-clients/go` | Re-cuts `spec/` from a clean k0rdent-clients checkout, then regenerates | No, it needs the checkout |
+| `make client-sync CLIENTS_GO=/path/to/checkout/go` | Re-cuts `spec/` from a clean upstream Go client checkout, then regenerates | No, it needs the checkout |
 
 ## Changing which operations it has
 
 1. Add or remove the operationId in `spec/operations.txt`.
-2. `make client-sync CLIENTS_GO=<k0rdent-clients>/go`.
+2. Run `make client-sync CLIENTS_GO=/path/to/checkout/go` with the upstream checkout's `go/` directory.
 3. Commit `spec/` and `*.gen.go` together.
 
 `TestTheClientHoldsOnlyTheOperationsTheProviderCalls` in `internal/provider`
@@ -290,8 +289,8 @@ A call to a missing operation fails to compile.
 
 ## Moving to a newer API release
 
-Update k0rdent-clients first, then run `make client-sync` against the new
-commit. `spec/SOURCE.json` records it.
+Use the upstream Go client checkout that prepared the new API contract.
+`spec/SOURCE.json` records its source commit.
 
 The generator is pinned by the `tool` line in `go.mod`. After an upgrade, run
 `make client-template-check` and see `templates/README.md`.

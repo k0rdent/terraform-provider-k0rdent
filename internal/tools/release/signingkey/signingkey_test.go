@@ -7,9 +7,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,7 +36,11 @@ func TestSigningKeyCheck(t *testing.T) {
 	t.Parallel()
 	// Short, unlike t.TempDir: gpg-agent's socket goes in each keyring, and
 	// a socket path has a length limit.
-	work, err := os.MkdirTemp("", "sk") //nolint:usetesting // t.TempDir's path is too long for gpg-agent's socket on macOS
+	root := ""
+	if runtime.GOOS == "darwin" {
+		root = "/tmp"
+	}
+	work, err := os.MkdirTemp(root, "sk") //nolint:usetesting // t.TempDir's path is too long for gpg-agent's socket on macOS
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,17 +58,28 @@ func TestSigningKeyCheck(t *testing.T) {
 	write("passphrase", passphrase)
 	var homes []string
 	t.Cleanup(func() {
+		var wg sync.WaitGroup
 		for _, h := range homes {
-			quiet.Run(nil, "", "gpgconf", "--homedir", h, "--kill", "all")
+			wg.Go(func() { quiet.Run(nil, "", exec.Command("gpgconf", gpgHomeDirFlag, h, "--kill", "all")) })
 		}
+		wg.Wait()
 	})
+	prepare := func(home string) {
+		t.Helper()
+		homes = append(homes, home)
+		if err := startAgent(home); err != nil {
+			t.Fatal(err)
+		}
+	}
 	gpg := func(home, stdin string, args ...string) string {
 		t.Helper()
 		cmd := exec.Command("gpg", append([]string{"--homedir", home, "--batch", "--pinentry-mode", "loopback", "--passphrase", passphrase}, args...)...)
 		cmd.Stdin = strings.NewReader(stdin)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
 		out, err := cmd.Output()
 		if err != nil {
-			t.Fatalf("gpg %v: %v", args, err)
+			t.Fatalf("gpg %v: %v: %s", args, err, stderr.String())
 		}
 		return string(out)
 	}
@@ -72,7 +89,7 @@ func TestSigningKeyCheck(t *testing.T) {
 		if err := os.Mkdir(home, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		homes = append(homes, home)
+		prepare(home)
 		return home
 	}
 	listing := func(home string) []gpgKey { return listKeys(gpg(home, "", "--with-colons", "--list-keys")) }
@@ -108,19 +125,23 @@ func TestSigningKeyCheck(t *testing.T) {
 		code := checkSigningKey(mode, keyfile, e, cliout.New(&stdout), cliout.New(&stderr))
 		return signingKeyTestResult{code: code, output: stdout.String() + stderr.String()}
 	}
-	at := func(now int64) env {
-		return env{"SIGNING_KEY_NOW": strconv.FormatInt(now, 10), "PATH": os.Getenv("PATH")}
+	publicHome := filepath.Join(work, "show-keys")
+	if err := os.Mkdir(publicHome, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	plain := env{"PATH": os.Getenv("PATH")}
+	at := func(now int64) env {
+		return env{"SIGNING_KEY_NOW": strconv.FormatInt(now, 10), "PATH": os.Getenv("PATH"), "GNUPGHOME": publicHome}
+	}
+	plain := env{"PATH": os.Getenv("PATH"), "GNUPGHOME": publicHome}
 	// secret runs the secret mode in a fresh keyring, the way the workflow
 	// gives it one.
 	secret := func(keyfile, key, fpr string, pass ...string) signingKeyTestResult {
 		t.Helper()
-		home, err := os.MkdirTemp(work, "ci.") //nolint:usetesting // inside work, which t.Cleanup removes
+		home, err := os.MkdirTemp(work, "ci.") //nolint:usetesting // GnuPG needs the short socket path under work, which t.Cleanup removes.
 		if err != nil {
 			t.Fatal(err)
 		}
-		homes = append(homes, home)
+		prepare(home)
 		e := env{"PATH": os.Getenv("PATH"), "GNUPGHOME": home, "GPG_PRIVATE_KEY": key, "GPG_KEY_FINGERPRINT": fpr,
 			"GPG_PASSPHRASE_FILE": append(pass, passfile)[0]}
 		return check(e, "secret", keyfile)
@@ -231,7 +252,7 @@ func TestSigningKeyCheck(t *testing.T) {
 	// date, none for a fresh key, and the near-expiry failure still writes its
 	// line.
 	due = write("due", "")
-	e = env{"PATH": os.Getenv("PATH"), "SIGNING_KEY_DUE_FILE": due}
+	e = env{"PATH": os.Getenv("PATH"), "SIGNING_KEY_DUE_FILE": due, "GNUPGHOME": publicHome}
 	check(e, "public", goodPub).requirePass(t, "a fresh key", "")
 	requireDueFile(t, due, "a fresh key", "")
 	e = at(created + 400*day)
@@ -319,7 +340,7 @@ func requireDueFile(t *testing.T, path, name, prefix string) {
 
 func readFile(t *testing.T, path string) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(path) //nolint:gosec // the test's own file
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}

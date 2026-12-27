@@ -26,8 +26,8 @@ func selectedJobs(s selection) []string {
 	return out
 }
 
-const wholeTreeJobs = "tracked-ignored records public-text secrets test"
-const goJobs = "testacc testacc-opentofu build sonar-quality lint vulncheck vulncheck-binary gosec-budget"
+const wholeTreeJobs = "tracked-ignored records public-text secrets test fixture-quality"
+const goJobs = "testacc testacc-opentofu build sonar-quality lint vulncheck vulncheck-binary gosec-budget code-size"
 const lifecycleJobs = "real-api-hardware against-fake formal plan-quality upgrade upgrade-tofu"
 const productJobs = goJobs + " " + lifecycleJobs + " real-api-record docs release-validation"
 const everyJob = wholeTreeJobs + " " + productJobs + " workflow-audit osv release-checkout"
@@ -90,7 +90,7 @@ func TestPathGroups(t *testing.T) {
 		{group: "docs-generator", paths: []string{"internal/tools/docsections/main.go"}, selected: wholeTreeJobs + " " + goJobs + " docs"},
 		{group: "bench", paths: []string{"internal/tools/bench/budget.json"}, selected: wholeTreeJobs + " lint"},
 		{group: "provider-lines", paths: []string{"internal/tools/providerlines/testdata/budget.tsv"}, selected: wholeTreeJobs + " lint"},
-		{group: "scorecard", paths: []string{"internal/tools/scorecard/testdata/budget.tsv"}, selected: wholeTreeJobs + " sonar-quality gosec-budget"},
+		{group: "lint-suppressions", paths: []string{"internal/tools/lintsuppressions/testdata/budget.tsv"}, selected: wholeTreeJobs + " gosec-budget"},
 		{group: "release", paths: []string{".goreleaser.yaml"}, selected: wholeTreeJobs + " release-validation", release: true},
 		{group: "release-tools", paths: []string{"internal/tools/release/artifacts.go"}, selected: wholeTreeJobs + " " + goJobs + " release-validation", release: true},
 		{group: "release-checks", paths: []string{"internal/tools/doctor/main.go"}, selected: wholeTreeJobs + " " + goJobs + " release-validation"},

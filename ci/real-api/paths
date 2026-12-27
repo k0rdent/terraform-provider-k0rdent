@@ -6,7 +6,6 @@
 #   fake <path>   in the fake hash and the code hash
 #   code <path>   in the code hash only
 #   skip <path>   left out of both
-#
 # The record keeps a digest of each list, so a change here says so plainly
 # when a record is checked, and needs a new run like any other change it
 # covers.
@@ -29,14 +28,12 @@ fake internal/realapi/record.go
 fake internal/realapi/stack.go
 fake internal/realapi/tf.go
 fake internal/tools/realapi
-
 code go.mod
 code go.sum
 code main.go
 code internal
 code examples/live
 code examples/walkthrough
-
 skip *_test.go
 skip internal/acceptance
 skip internal/repocheck

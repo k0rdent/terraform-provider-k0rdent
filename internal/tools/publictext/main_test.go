@@ -9,8 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/publictext"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
@@ -31,6 +34,8 @@ type scratch struct {
 	out      string // what the last run printed
 }
 
+const hashedRulesFile = ".github/public-text/hashed.txt"
+
 func TestMain(m *testing.M) {
 	testutil.IsolateGitEnv()
 	os.Exit(m.Run())
@@ -48,7 +53,7 @@ func newScratch(t *testing.T) *scratch {
 	}
 	s.git("init", "-q")
 	own := func(f string) string {
-		raw, rerr := os.ReadFile(filepath.Join(repo, ".github", "public-text", f)) //nolint:gosec // a file in this repository
+		raw, rerr := os.ReadFile(filepath.Join(repo, ".github", "public-text", f))
 		if rerr != nil {
 			t.Fatal(rerr)
 		}
@@ -113,10 +118,19 @@ func (s *scratch) track(paths ...string) {
 func (s *scratch) exec(dir string, env []string, name string, args ...string) int {
 	s.t.Helper()
 	cmd := exec.Command(name, args...)
-	cmd.Dir, cmd.Env = dir, testutil.GitEnv(env...)
+	cmd.Dir = dir
+	cmd.Env = slices.DeleteFunc(testutil.GitEnv(), func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		switch name {
+		case "CI", "GITHUB_ACTIONS", "GITHUB_ACTOR", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH", "PUBLIC_TEXT_PRIVATE_WORDS", "PUBLIC_TEXT_PRIVATE_WORDS_FILE":
+			return true
+		}
+		return false
+	})
+	cmd.Env = append(cmd.Env, env...)
 	out, err := cmd.CombinedOutput()
 	s.out = string(out)
-	if exit, ok := err.(*exec.ExitError); ok { //nolint:errorlint // only the exit code is wanted
+	if exit, ok := err.(*exec.ExitError); ok {
 		return exit.ExitCode()
 	}
 	if err != nil {
@@ -192,8 +206,8 @@ func TestPublicTextScansEveryNewlineConvention(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			rep := &report{hits: map[string][]hit{}, rule: map[string][2]string{}}
-			r := rules{}
-			rules := []rule{{name: "forbidden", pattern: pattern, rx: regexp.MustCompile(pattern)}}
+			r := publictext.Rules{}
+			rules := []publictext.Rule{{Name: "forbidden", Pattern: pattern, Regexp: regexp.MustCompile(pattern)}}
 			rep.scan(r, "planted.md", []byte("Forbidden example"+newline+"Forbidden example\nExample ŅForbidden example"), rules, false)
 			hits := rep.hits["forbidden\x00"+pattern]
 			if len(hits) != 2 || hits[0].line != 1 || hits[1].line != 2 {
@@ -201,6 +215,147 @@ func TestPublicTextScansEveryNewlineConvention(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPublicTextAllowsOnlyTheExactQualifiedToken(t *testing.T) {
+	s := newScratch(t)
+	s.write(publictext.AllowFile, s.read(publictext.AllowFile)+`^spec\.yaml$:^acme-vault\.example/gpu$`+"\n")
+	const qualified = "acme-vault.example/gpu"
+	s.write("spec.yaml", "example: "+qualified+"\n")
+	s.track("spec.yaml", ".github")
+	s.expect(0, "the qualified token at the allowed path")
+
+	s.write("spec.yaml", "example: "+qualified+" acme-vault\n")
+	s.expect(1, "the same hashed word outside the qualified token on the same line")
+	s.printed("only the standalone word is reported", `^== repo \(1 hits\)`)
+
+	s.write("spec.yaml", "example: "+qualified+"/other\n")
+	s.expect(1, "the qualified token inside a longer name")
+
+	s.write("spec.yaml", "example: "+qualified+"\n")
+	s.write("other.yaml", "example: "+qualified+"\n")
+	s.track("other.yaml")
+	s.expect(1, "the qualified token at a different path")
+	s.printed("only the other path is reported", `^other\.yaml:1:acme-vault$`)
+}
+
+func TestPublicTextPrivateWords(t *testing.T) {
+	s := newScratch(t)
+	const word = "zz-private-word-test"
+	const fileWord = "zz-private-file.test"
+	const page = "notes.md"
+	s.write(publictext.AllowFile, s.read(publictext.AllowFile)+`^notes\.md$:.`+"\n")
+	s.write(page, "Updated the client.\n")
+	s.track(page, ".github")
+	s.git("commit", "-qm", "Add the clean files")
+
+	listPath := filepath.Join(t.TempDir(), "words.txt")
+	if err := os.WriteFile(listPath, []byte(fileWord+"\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileEnv := []string{"PUBLIC_TEXT_PRIVATE_WORDS_FILE=" + listPath}
+	inline := "PUBLIC_TEXT_PRIVATE_WORDS=" + word + "\nzz-another-private-test\n"
+	s.write(page, fileWord+"\n")
+	s.expect(0, "the local word file is optional")
+	s.expectEnv(1, "words loaded from a local file", fileEnv)
+	s.printed("the file and rule", `^notes\.md:1:private-word$`)
+	s.expectEnv(0, "the environment takes precedence over the file", append(fileEnv, inline))
+	s.write(page, "x"+word+"\n"+word+"_suffix\n"+strings.ReplaceAll(fileWord, ".", "X")+"\n")
+	s.expectEnv(0, "a substring of a word doesn't match", []string{inline})
+	s.expectEnv(0, "periods in the list are literal", fileEnv)
+	s.write(page, "See https://example.com/team/"+strings.ToUpper(word)+".git\n")
+	s.expectEnv(1, "a private word in a tracked file with an allowlist entry", []string{inline, "GITHUB_ACTIONS=true"})
+	s.printed("the file and rule", `^notes\.md:1:private-word$`)
+	s.printed("the workflow annotation", `^::error file=notes\.md,line=1::private-word$`)
+	assertPrivateWordHidden(t, s.out, word)
+
+	line := "Component: " + word
+	exact := `^notes\.md$:^Component: \x7az-private-word-test$` + "\n"
+	s.write(publictext.AllowFile, s.read(publictext.AllowFile)+exact)
+	s.write(page, line+"\n")
+	s.expectEnv(0, "one exact vendor line at its approved path", []string{inline})
+	s.write(page, line+" elsewhere\n")
+	s.expectEnv(1, "similar text at the same path", []string{inline})
+	s.write(page, "Updated the client.\n")
+	s.write("other.md", line+"\n")
+	s.track("other.md")
+	s.expectEnv(1, "the same line in another file", []string{inline})
+	s.write("other.md", "Updated the client.\n")
+
+	hash := s.run(0, "--hash", "repo", "i", word)
+	s.write(hashedRulesFile, s.read(hashedRulesFile)+hash+"\n")
+	s.git("commit", "-q", "--allow-empty", "-m", "Update the client", "-m", "Synced with "+word+".")
+	s.expectEnv(1, "a private word in a commit message", []string{inline, "GITHUB_ACTIONS=true"}, "--commits", "HEAD~1..HEAD")
+	s.printed("the matching commit and rule", `^commit [0-9a-f]{12}:3:private-word$`)
+	s.printed("the workflow annotation", `^::error title=public text::commit [0-9a-f]{12}:3:private-word$`)
+	assertPrivateWordHidden(t, s.out, word)
+}
+
+func assertPrivateWordHidden(t *testing.T, output, word string) {
+	t.Helper()
+	if strings.Contains(strings.ToLower(output), word) {
+		t.Fatalf("the private match appeared in the output:\n%s", output)
+	}
+}
+
+func TestPublicTextHashesInCI(t *testing.T) {
+	s := newScratch(t)
+	const word = "zz-private-repo-test"
+	hash := s.run(0, "--hash", publictext.PrivateRepoRule, "i", word)
+	s.write(hashedRulesFile, s.read(hashedRulesFile)+hash+"\n")
+	s.write("page.md", "A plain line.\n")
+	s.track("page.md", ".github")
+
+	for _, tt := range []struct {
+		name, event, actor string
+		headRepo           int
+	}{
+		{name: "same repository", event: "pull_request", actor: "contributor", headRepo: 1},
+		{name: "fork", event: "pull_request", actor: "contributor", headRepo: 2},
+		{name: "Dependabot", event: "pull_request", actor: "dependabot[bot]", headRepo: 1},
+		{name: "push", event: "push", actor: "contributor"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := *s
+			s.t = t
+			const event = "event.json"
+			s.write(event, fmt.Sprintf(`{"pull_request":{"head":{"repo":{"id":%d}},"base":{"repo":{"id":1}}}}`, tt.headRepo))
+			env := []string{
+				"CI=true",
+				"GITHUB_ACTIONS=true",
+				"GITHUB_ACTOR=" + tt.actor,
+				"GITHUB_EVENT_NAME=" + tt.event,
+				"GITHUB_EVENT_PATH=" + filepath.Join(s.dir, event),
+			}
+			s.write("page.md", "A plain line.\n")
+			s.expectEnv(0, "a clean tree without an optional word list", env)
+			s.write("page.md", strings.ToUpper(word)+"\n")
+			s.expectEnv(1, "a hashed name without an optional word list", env)
+			s.printed("the file and rule", `^page\.md:1:private-repo$`)
+			s.printed("the workflow annotation", `^::error file=page\.md,line=1::private-repo$`)
+			assertPrivateWordHidden(t, s.out, word)
+		})
+	}
+}
+
+func TestPublicTextAllowsExactHashedPrivateRepoLine(t *testing.T) {
+	s := newScratch(t)
+	const word = "zz-private-repo-test"
+	const line = "Component: " + word
+	hash := s.run(0, "--hash", publictext.PrivateRepoRule, "i", word)
+	s.write(hashedRulesFile, s.read(hashedRulesFile)+hash+"\n")
+	s.write(publictext.AllowFile, s.read(publictext.AllowFile)+`^vendor\.yaml$:^Component: \x7az-private-repo-test$`+"\n")
+	s.write("vendor.yaml", line+"\n")
+	s.track("vendor.yaml", ".github")
+	s.expect(0, "the exact line at the allowed path")
+
+	s.write("vendor.yaml", line+" elsewhere\n")
+	s.expect(1, "a different line at the allowed path")
+	s.write("vendor.yaml", line+"\n")
+	s.write("other.yaml", line+"\n")
+	s.track("other.yaml")
+	s.expect(1, "the same line at a different path")
+	s.printed("the other path", `^other\.yaml:1:private-repo$`)
 }
 
 func TestPublicText(t *testing.T) {
@@ -476,7 +631,7 @@ func hooks(t *testing.T, s *scratch, ticket string) {
 		t.Fatal(err)
 	}
 	s.write("hooks/commit-msg", fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", filepath.Join(s.repo, "scripts", "hooks", "commit-msg")))
-	if err := os.Chmod(filepath.Join(dir, "commit-msg"), 0o700); err != nil { //nolint:gosec // a hook git has to run
+	if err := os.Chmod(filepath.Join(dir, "commit-msg"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	commit := func(env []string, args ...string) int {
@@ -511,7 +666,7 @@ func hooks(t *testing.T, s *scratch, ticket string) {
 // the repository's own hashed.txt hashes the word lowercased.
 func TestDealNamesMatchInAnyCase(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", hashedFile))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", hashedRulesFile))
 	if err != nil {
 		t.Fatal(err)
 	}

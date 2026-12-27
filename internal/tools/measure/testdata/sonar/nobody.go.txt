@@ -1,0 +1,12 @@
+package fixture
+
+import _ "unsafe"
+
+// Implemented elsewhere: a declaration with no body.
+//
+//go:linkname nanotime runtime.nanotime
+func nanotime() int64
+
+func usesNanotime() bool {
+	return nanotime() > 0 && nanotime() < 1<<62
+}

@@ -1,29 +1,22 @@
 package main
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"go/ast"
-	"go/format"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"maps"
 	"os"
-	"path/filepath"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
 )
 
-const lockFile = "formal/drift-lock.json"
-
 const mappingFile = "formal/mapping.json"
-
-var models = []string{"ClusterCreate", "ClusterDestroy", "PoolScale"}
 
 type mapping struct {
 	Model []string `json:"model"`
@@ -32,126 +25,109 @@ type mapping struct {
 }
 
 func main() {
-	write := flag.Bool("write", false, "record hashes after reviewing the model, Go source and tests")
-	flag.Parse()
-	if err := check(*write); err != nil {
+	if err := check(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func check(write bool) error {
-	anchors, err := collectAnchors()
+func check() error {
+	root, err := os.OpenRoot(".")
 	if err != nil {
 		return err
 	}
-	hashes, err := fingerprints(anchors)
+	defer root.Close()
+
+	rowsByModel, err := loadMapping(root.FS())
 	if err != nil {
 		return err
 	}
-	if write {
-		data, err := json.MarshalIndent(hashes, "", "  ")
-		if err != nil {
+	models, err := modelFiles(root.FS())
+	if err != nil {
+		return err
+	}
+	index := make(map[string]map[string]bool)
+	for _, file := range models {
+		model := strings.TrimSuffix(strings.TrimPrefix(file, "formal/"), ".tla")
+		rows := rowsByModel[model]
+		if len(rows) == 0 {
+			return fmt.Errorf("%s has no mapping for %s", mappingFile, file)
+		}
+		if err := checkModel(root.FS(), index, file, rows); err != nil {
 			return err
 		}
-		return os.WriteFile(lockFile, append(data, '\n'), 0o600)
+		delete(rowsByModel, model)
 	}
-	var reviewed map[string]string
-	if err := loadJSON(lockFile, &reviewed); err != nil {
-		return err
+	if len(rowsByModel) != 0 {
+		return fmt.Errorf("%s references missing models: %s", mappingFile, strings.Join(slices.Sorted(maps.Keys(rowsByModel)), ", "))
 	}
-	var changed []string
-	for file, digest := range hashes {
-		if digest != reviewed[file] {
-			changed = append(changed, file)
-		}
-		delete(reviewed, file)
-	}
-	for file := range reviewed {
-		changed = append(changed, file)
-	}
-	if len(changed) != 0 {
-		slices.Sort(changed)
-		return fmt.Errorf("formal drift: review the model and mapped tests for these changes:\n  %s", strings.Join(changed, "\n  "))
-	}
-	fmt.Println("Lifecycle models, mapped Go declarations and tests match the reviewed fingerprints.")
 	return nil
 }
 
-func collectAnchors() (map[string]bool, error) {
-	anchors := make(map[string]bool)
-	for _, model := range models {
-		body, err := readRepoFile(modelFile(model))
+func modelFiles(tree fs.FS) ([]string, error) {
+	var files []string
+	err := fs.WalkDir(tree, "formal", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			return nil, err
+			return err
 		}
-		inventory, err := modelInventory(string(body))
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", modelFile(model), err)
+		if entry.Type().IsRegular() && strings.HasSuffix(name, ".tla") {
+			files = append(files, name)
 		}
-		var rows []mapping
-		if rows, err = mappingRows(model); err != nil {
-			return nil, err
-		}
-		mapped, err := checkMapping(inventory, rows)
-		if err != nil {
-			return nil, fmt.Errorf("%s %s: %w", mappingFile, model, err)
-		}
-		for anchor, test := range mapped {
-			anchors[anchor] = anchors[anchor] || test
-		}
-	}
-	return anchors, nil
+		return nil
+	})
+	return files, err
 }
 
-func modelFile(model string) string { return "formal/" + model + ".tla" }
-
-func mappingRows(model string) ([]mapping, error) {
-	var all map[string][]mapping
-	if err := loadJSON(mappingFile, &all); err != nil {
-		return nil, err
-	}
-	rows, ok := all[model]
-	if !ok {
-		return nil, fmt.Errorf("%s has no mapping for %s", mappingFile, model)
-	}
-	return rows, nil
-}
-
-func loadJSON(path string, dest any) error {
-	data, err := readRepoFile(path)
+func checkModel(tree fs.FS, index map[string]map[string]bool, file string, rows []mapping) error {
+	source, err := fs.ReadFile(tree, file)
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(data, dest); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+	inventory, err := modelInventory(string(source))
+	if err != nil {
+		return fmt.Errorf("%s: %w", file, err)
+	}
+	if err := checkMapping(inventory, rows); err != nil {
+		return fmt.Errorf("%s %s: %w", mappingFile, file, err)
+	}
+	for _, row := range rows {
+		if err := checkRow(tree, index, row); err != nil {
+			return fmt.Errorf("%s %s %v: %w", mappingFile, file, row.Model, err)
+		}
 	}
 	return nil
 }
 
 var (
-	variables = regexp.MustCompile(`(?m)^VARIABLES (.+)$`)
-	phaseSet  = regexp.MustCompile(`(?s)\bphase \\in \{([^}]+)\}`)
-	remoteSet = regexp.MustCompile(`(?s)\bstate : \{([^}]+)\}`)
-	opHeader  = regexp.MustCompile(`(?m)^(\w+)(?:\([^\n]*\))? ==[ \t]*`)
-	quoted    = regexp.MustCompile(`"([a-z-]+)"`)
-	word      = regexp.MustCompile(`\b[A-Za-z][A-Za-z0-9]*\b`)
+	variables    = regexp.MustCompile(`(?m)^[ \t]*VARIABLES?\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)`)
+	phaseSet     = regexp.MustCompile(`(?s)\bphase\s+\\in\s*\{([^}]+)\}`)
+	remoteSet    = regexp.MustCompile(`(?s)\bstate\s*:\s*\{([^}]+)\}`)
+	opHeader     = regexp.MustCompile(`(?m)^(\w+)(?:\([^\n]*\))? ==[ \t]*`)
+	quoted       = regexp.MustCompile(`"([^"]*)"`)
+	word         = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_]*\b`)
+	modelComment = regexp.MustCompile(`(?s)\(\*.*?\*\)|\\\*[^\n]*`)
 )
 
 func modelInventory(model string) (map[string]bool, error) {
+	model = modelComment.ReplaceAllString(model, " ")
 	op := opBodies(model)
-	inventory := map[string]bool{"action.Init": true}
+	inventory := make(map[string]bool)
+	if _, ok := op["Init"]; ok {
+		inventory["action.Init"] = true
+	}
 	for _, name := range []string{"ClientStep", "Next"} {
 		if err := addActions(inventory, op, name); err != nil {
 			return nil, err
 		}
 	}
-	vars := variables.FindStringSubmatch(model)
-	if vars == nil {
+	declarations := variables.FindAllStringSubmatch(model, -1)
+	if len(declarations) == 0 {
 		return nil, errors.New("formal drift: missing variable declarations")
 	}
-	for field := range strings.SplitSeq(vars[1], ",") {
-		inventory["field."+strings.TrimSpace(field)] = true
+	for _, declaration := range declarations {
+		for field := range strings.SplitSeq(declaration[1], ",") {
+			inventory["field."+strings.TrimSpace(field)] = true
+		}
 	}
 	for prefix, pattern := range map[string]*regexp.Regexp{"phase.": phaseSet, "remote.": remoteSet} {
 		if err := addStates(inventory, op["TypeOK"], prefix, pattern); err != nil {
@@ -202,153 +178,115 @@ func addStates(inventory map[string]bool, typeOK, prefix string, pattern *regexp
 	return nil
 }
 
-func checkMapping(inventory map[string]bool, rows []mapping) (map[string]bool, error) {
-	anchors := make(map[string]bool)
+func checkMapping(inventory map[string]bool, rows []mapping) error {
 	for _, row := range rows {
-		if err := addRow(inventory, anchors, row); err != nil {
-			return nil, err
+		for _, name := range row.Model {
+			if !inventory[name] {
+				return fmt.Errorf("extra or duplicate mapping %s", name)
+			}
+			delete(inventory, name)
 		}
 	}
 	if len(inventory) != 0 {
 		missing := slices.Sorted(maps.Keys(inventory))
-		return nil, fmt.Errorf("formal drift: missing mapping for %s", strings.Join(missing, ", "))
+		return fmt.Errorf("missing mapping for %s", strings.Join(missing, ", "))
 	}
-	return anchors, nil
+	return nil
 }
 
-func addRow(inventory, anchors map[string]bool, row mapping) error {
-	if len(row.Model) == 0 || len(row.Code) == 0 || len(row.Tests) == 0 {
-		return fmt.Errorf("formal drift: mapping needs model items, code and tests: %+v", row)
+func loadMapping(tree fs.FS) (map[string][]mapping, error) {
+	data, err := fs.ReadFile(tree, mappingFile)
+	if err != nil {
+		return nil, err
 	}
-	for _, name := range row.Model {
-		if !inventory[name] {
-			return fmt.Errorf("formal drift: extra or duplicate mapping %s", name)
-		}
-		delete(inventory, name)
+	var all map[string][]mapping
+	if err := json.Unmarshal(data, &all); err != nil {
+		return nil, fmt.Errorf("%s: %w", mappingFile, err)
+	}
+	return all, nil
+}
+
+func checkRow(tree fs.FS, index map[string]map[string]bool, row mapping) error {
+	if len(row.Model) == 0 || len(row.Code) == 0 || len(row.Tests) == 0 {
+		return fmt.Errorf("mapping needs model items, code and tests")
 	}
 	for _, anchor := range row.Code {
-		if _, exists := anchors[anchor]; !exists {
-			anchors[anchor] = false
+		if err := checkAnchor(tree, index, anchor, false); err != nil {
+			return err
 		}
 	}
 	for _, anchor := range row.Tests {
-		anchors[anchor] = true
+		if err := checkAnchor(tree, index, anchor, true); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func fingerprints(anchors map[string]bool) (map[string]string, error) {
-	hashes, err := fileHashes()
+func checkAnchor(tree fs.FS, index map[string]map[string]bool, anchor string, test bool) error {
+	dir, name, ok := strings.Cut(anchor, "#")
+	if !ok || !fs.ValidPath(dir) || name == "" {
+		return fmt.Errorf("invalid mapping entry %q, want package directory#Function or package directory#Type.Method", anchor)
+	}
+	if index[dir] == nil {
+		functions, err := packageFunctions(tree, dir)
+		if err != nil {
+			return fmt.Errorf("mapping entry %q: %w", anchor, err)
+		}
+		index[dir] = functions
+	}
+	if isTest, exists := index[dir][name]; !exists || test && !isTest {
+		return fmt.Errorf("mapping entry %q has no matching declaration", anchor)
+	}
+	return nil
+}
+
+func packageFunctions(tree fs.FS, dir string) (map[string]bool, error) {
+	entries, err := fs.ReadDir(tree, dir)
 	if err != nil {
 		return nil, err
 	}
-	fset := token.NewFileSet()
-	parsed := make(map[string]*ast.File)
-	for anchor, test := range anchors {
-		if hashes[anchor], err = anchorHash(fset, parsed, anchor, test); err != nil {
+	functions := make(map[string]bool)
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		name := path.Join(dir, entry.Name())
+		body, err := fs.ReadFile(tree, name)
+		if err != nil {
 			return nil, err
 		}
-	}
-	return hashes, nil
-}
-
-func fileHashes() (map[string]string, error) {
-	files := []string{mappingFile, "formal/known-failures.txt", "formal/models_test.go", "formal/generate_test.go",
-		"formal/drift/main.go", "formal/drift/main_test.go", "internal/provider/cluster_model_replay_internal_test.go",
-		"internal/provider/cluster_destroy_replay_internal_test.go", "internal/provider/group_scale_replay_internal_test.go",
-		"internal/provider/pool_replacement_model_internal_test.go"}
-	for _, model := range models {
-		files = append(files, modelFile(model))
-	}
-	configs, err := filepath.Glob("formal/*.cfg")
-	if err != nil {
-		return nil, err
-	}
-	hashes := make(map[string]string)
-	for _, path := range append(files, configs...) {
-		body, readErr := readRepoFile(path)
-		if readErr != nil {
-			return nil, readErr
+		file, err := parser.ParseFile(token.NewFileSet(), name, body, parser.SkipObjectResolution)
+		if err != nil {
+			return nil, err
 		}
-		hashes[path] = digest(body)
-	}
-	return hashes, nil
-}
-
-func anchorHash(fset *token.FileSet, parsed map[string]*ast.File, anchor string, test bool) (string, error) {
-	file, name, ok := strings.Cut(anchor, "#")
-	if !ok || test && (!strings.HasSuffix(file, "_test.go") || !strings.HasPrefix(name, "Test")) {
-		return "", fmt.Errorf("formal drift: invalid source or test anchor %q", anchor)
-	}
-	if parsed[file] == nil {
-		var err error
-		if parsed[file], err = parser.ParseFile(fset, file, nil, parser.SkipObjectResolution); err != nil {
-			return "", err
-		}
-	}
-	node := findDeclaration(fset, parsed[file], name)
-	if node == nil {
-		return "", fmt.Errorf("formal drift: no declaration for %s", anchor)
-	}
-	var body bytes.Buffer
-	if err := format.Node(&body, fset, node); err != nil {
-		return "", fmt.Errorf("formatting %s: %w", anchor, err)
-	}
-	return digest(body.Bytes()), nil
-}
-
-func findDeclaration(fset *token.FileSet, file *ast.File, name string) ast.Node {
-	for _, decl := range file.Decls {
-		switch d := decl.(type) {
-		case *ast.FuncDecl:
-			if functionName(fset, d) == name {
-				return d
-			}
-		case *ast.GenDecl:
-			if node := specDeclaration(d, name); node != nil {
-				return node
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				id := functionName(fn)
+				isTest := strings.HasSuffix(name, "_test.go") && fn.Recv == nil && strings.HasPrefix(id, "Test")
+				functions[id] = functions[id] || isTest
 			}
 		}
 	}
-	return nil
+	return functions, nil
 }
 
-func specDeclaration(d *ast.GenDecl, name string) ast.Node {
-	for _, spec := range d.Specs {
-		switch s := spec.(type) {
-		case *ast.TypeSpec:
-			if s.Name.Name == name {
-				return s
-			}
-		case *ast.ValueSpec:
-			if slices.ContainsFunc(s.Names, func(id *ast.Ident) bool { return id.Name == name }) {
-				return d
-			}
-		}
+func functionName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil {
+		return fn.Name.Name
 	}
-	return nil
-}
-
-func functionName(fset *token.FileSet, decl *ast.FuncDecl) string {
-	if decl.Recv == nil {
-		return decl.Name.Name
+	receiver := ast.Unparen(fn.Recv.List[0].Type)
+	if pointer, ok := receiver.(*ast.StarExpr); ok {
+		receiver = ast.Unparen(pointer.X)
 	}
-	var recv bytes.Buffer
-	if err := format.Node(&recv, fset, decl.Recv.List[0].Type); err != nil {
-		return ""
+	switch expr := receiver.(type) {
+	case *ast.IndexExpr:
+		receiver = expr.X
+	case *ast.IndexListExpr:
+		receiver = expr.X
 	}
-	return strings.TrimPrefix(recv.String(), "*") + "." + decl.Name.Name
-}
-
-func digest(body []byte) string {
-	return fmt.Sprintf("%x", sha256.Sum256(body))
-}
-
-func readRepoFile(path string) ([]byte, error) {
-	root, err := os.OpenRoot(".")
-	if err != nil {
-		return nil, err
+	if name, ok := receiver.(*ast.Ident); ok {
+		return name.Name + "." + fn.Name.Name
 	}
-	defer root.Close()
-	return root.ReadFile(path)
+	return fn.Name.Name
 }

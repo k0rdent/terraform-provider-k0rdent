@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,11 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"strings"
 	"syscall"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/gitread"
 )
 
 type selection struct {
@@ -22,7 +21,7 @@ type selection struct {
 }
 
 // These jobs cover the whole tree and run on every pull request.
-const always = "tracked-ignored records public-text secrets test"
+const always = "tracked-ignored records public-text secrets test fixture-quality"
 
 const acceptance = "testacc testacc-opentofu"
 const releaseValidation = "release-validation"
@@ -38,12 +37,12 @@ type rule struct {
 }
 
 var jobIDs = strings.Fields(always + " " + behavior + ` workflow-audit real-api-record build sonar-quality
-lint vulncheck vulncheck-binary gosec-budget osv docs release-checkout ` + releaseValidation)
+lint vulncheck vulncheck-binary gosec-budget osv docs release-checkout code-size ` + releaseValidation)
 
 var shared = rule{name: "shared", matches: paths(".github/", ".changelog/", "ci/", "scripts/", "Makefile", "go.mod", "go.sum",
 	"go.work", "go.work.sum", ".go-release-version", "internal/fakeserver/", "internal/apiaudit/",
 	"internal/testwait/", "internal/repocheck/", "internal/tools/cipaths/", "internal/tools/repoaudit/",
-	"internal/tools/fakeapi/", "internal/tools/fakedrift/")}
+	"internal/tools/fakeapi/", "internal/tools/fakedrift/", "internal/execpath/")}
 
 var rules = []rule{
 	{name: "docs", matches: docsInput, jobs: "docs"},
@@ -56,7 +55,7 @@ var rules = []rule{
 	{name: "live-examples", matches: paths("examples/live/"), jobs: "real-api-record"},
 	{name: "signing-key", matches: paths("docs/signing-key.asc"), jobs: releaseValidation},
 	{name: "upgrade-changelog", matches: paths("CHANGELOG.md"), jobs: "upgrade upgrade-tofu"},
-	{name: "code", matches: goSource, jobs: acceptance + " build sonar-quality lint vulncheck vulncheck-binary gosec-budget"},
+	{name: "code", matches: goSource, jobs: acceptance + " build sonar-quality lint vulncheck vulncheck-binary gosec-budget code-size"},
 	{name: "provider", matches: providerInput,
 		jobs: behavior + " real-api-record docs " + releaseValidation, release: true},
 	{name: "sdk", matches: paths("internal/k0rdent/"),
@@ -72,7 +71,7 @@ var rules = []rule{
 	{name: "docs-generator", matches: paths("internal/tools/docsections/"), jobs: "docs"},
 	{name: "bench", matches: paths("internal/tools/bench/"), jobs: "lint"},
 	{name: "provider-lines", matches: paths("internal/tools/providerlines/"), jobs: "lint"},
-	{name: "scorecard", matches: paths("internal/tools/scorecard/"), jobs: "sonar-quality gosec-budget"},
+	{name: "lint-suppressions", matches: paths("internal/tools/lintsuppressions/"), jobs: "gosec-budget"},
 	{name: "release", matches: paths(".goreleaser.yaml", ".syft.yaml", ".syft.yml", "terraform-registry-manifest.json"),
 		jobs: releaseValidation, release: true},
 	{name: "release-tools", matches: paths("internal/tools/release/"), jobs: releaseValidation, release: true},
@@ -157,27 +156,25 @@ func changedPaths(ctx context.Context, dir, base, head string) ([]string, error)
 	if base == "" || head == "" {
 		return nil, errors.New("pull_request classification needs both BASE and HEAD")
 	}
-	// #nosec G204 -- Git receives the two revisions after --end-of-options and no path arguments.
-	cmd := exec.CommandContext(ctx, "git", "diff", "--name-only", "--no-renames", "-z", "--end-of-options", base, head, "--")
-	cmd.Dir = dir
-	diff, err := cmd.Output()
+	repo, err := gitread.Open(dir)
 	if err != nil {
-		var status *exec.ExitError
-		if errors.As(err, &status) {
-			return nil, fmt.Errorf("git diff: %w: %s", err, bytes.TrimSpace(status.Stderr))
-		}
 		return nil, fmt.Errorf("git diff: %w", err)
 	}
-	parts := bytes.Split(diff, []byte{0})
-	if len(parts) > 0 && len(parts[len(parts)-1]) == 0 {
-		parts = parts[:len(parts)-1]
+	left, err := gitread.Commit(repo, base)
+	if err != nil {
+		return nil, fmt.Errorf("git diff: %w", err)
 	}
-	paths := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if len(part) == 0 {
-			return nil, errors.New("git diff returned an empty path")
-		}
-		paths = append(paths, string(part))
+	right, err := gitread.Commit(repo, head)
+	if err != nil {
+		return nil, fmt.Errorf("git diff: %w", err)
+	}
+	changes, err := gitread.Changes(ctx, left, right)
+	if err != nil {
+		return nil, fmt.Errorf("git diff: %w", err)
+	}
+	paths := make([]string, 0, len(changes))
+	for _, change := range changes {
+		paths = append(paths, change.Path)
 	}
 	return paths, nil
 }
