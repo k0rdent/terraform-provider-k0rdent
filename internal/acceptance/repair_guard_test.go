@@ -200,7 +200,7 @@ func TestAccRepairGuard_NewerSettingsAreKept(t *testing.T) {
 		c.step("the expansion that fails", 1, "", "apply", "-auto-approve")
 		saved := saveRepair(c)
 		mustSend(t, http.MethodPatch, path, `{"capacityGiB":2048}`)
-		c.step("apply the stale repair", 1, "changed by something else", "apply", saved)
+		c.step("apply the stale repair", 1, "has settled at 2048 GiB", "apply", saved)
 		if got := rowOf(t, path).CapacityGiB; got != 2048 {
 			t.Errorf("the store holds %d GiB", got)
 		}
@@ -238,7 +238,7 @@ func TestAccRepairGuard_GroupsDontHideAnotherFailure(t *testing.T) {
 	t.Run("imported create", func(t *testing.T) {
 		const name = "rg-import"
 		c := newCLIRun(t)
-		failedOutside(t, name, createFails)
+		failedWithoutProof(t, c, name, createFails)
 		base := importedFailed(name, createFails, "")
 		c.write(base)
 		c.must("import", clusterType+".test", name)
@@ -405,7 +405,7 @@ func TestAccRepairGuard_ExpansionThatNeverLands(t *testing.T) {
 	t.Run("go back", func(t *testing.T) {
 		const name = "rg-back"
 		c := broken(t, name)
-		c.step("the way back", 2, "set `capacity_gib` back to 512", "plan", "-detailed-exitcode")
+		c.step("the way back", 2, "set it back to the size before the expansion", "plan", "-detailed-exitcode")
 		c.write(fileStoreConfig(name, never, 512, oneConsumer))
 		c.step("apply the old size", 0, "", "apply", "-auto-approve")
 		c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
@@ -414,20 +414,31 @@ func TestAccRepairGuard_ExpansionThatNeverLands(t *testing.T) {
 		c.write(fileStoreConfig(name, never, 512, oneConsumer))
 		c.must("destroy", "-auto-approve")
 	})
+	t.Run("go back from a larger one", func(t *testing.T) {
+		const name = "rg-back-larger"
+		c := broken(t, name)
+		c.write(fileStoreConfig(name, never, 2048, oneConsumer))
+		c.step("the larger expansion", 1, "STORAGE_ERROR", "apply", "-auto-approve")
+		c.step("the way back", 2, "set it back to the size before the expansion", "plan", "-detailed-exitcode")
+		c.write(fileStoreConfig(name, never, 512, oneConsumer))
+		c.step("apply the old size", 0, "", "apply", "-auto-approve")
+		c.must("destroy", "-auto-approve")
+	})
 	t.Run("destroy with the old size", func(t *testing.T) {
 		const name = "rg-back-destroy"
 		c := broken(t, name)
 		c.write(fileStoreConfig(name, never, 512, oneConsumer))
 		c.step("destroy", 0, "", "destroy", "-auto-approve")
 	})
-	t.Run("unknown old size", func(t *testing.T) {
+	t.Run("imported", func(t *testing.T) {
 		const name = "rg-back-import"
 		c := broken(t, name)
 		c.must("state", "rm", fileStoreType+".test")
 		c.must("import", fileStoreType+".test", name)
 		c.write(fileStoreConfig(name, never, 512, oneConsumer))
-		c.step("apply", 1, "earlier size isn't known", "apply", "-auto-approve")
-		c.step("destroy", 0, "", "destroy", "-auto-approve")
+		c.step("apply the old size", 0, "", "apply", "-auto-approve")
+		c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
+		c.must("destroy", "-auto-approve")
 	})
 }
 
@@ -510,26 +521,6 @@ func TestAccRepairGuard_FailedChangeWithoutARecord(t *testing.T) {
 	untilState(t, path, "active")
 	c.step("apply", 0, "", "apply", "-auto-approve")
 	c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
-	c.must("destroy", "-auto-approve")
-}
-
-// Only the consumer's removal failed, so the store may have grown.
-func TestAccRepairGuard_GrownStoreIsNotShrunk(t *testing.T) {
-	t.Parallel()
-	fakeOnly(t, markerOnly)
-	const name = "rg-grown"
-	c := newCLIRun(t)
-	c.write(fileStoreConfig(name, revokeFailsOnce, 512, twoConsumers))
-	c.must("apply", "-auto-approve")
-	c.write(fileStoreConfig(name, revokeFailsOnce, 1024, oneConsumer))
-	c.step("grow and remove a consumer", 1, "", "apply", "-auto-approve")
-	if out, _ := c.runCode("plan"); strings.Contains(out, "back to 512") {
-		t.Errorf("the plan advises a shrink:\n%s", out)
-	}
-	c.write(fileStoreConfig(name, revokeFailsOnce, 512, oneConsumer))
-	c.step("the old size", 1, "earlier size isn't known", "apply", "-auto-approve")
-	c.write(fileStoreConfig(name, revokeFailsOnce, 1024, oneConsumer))
-	c.must("apply", "-auto-approve")
 	c.must("destroy", "-auto-approve")
 }
 

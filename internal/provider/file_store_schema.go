@@ -51,11 +51,11 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:    idValidators(),
 			},
-			// Not RequiresReplace, which would destroy a store that holds data. ModifyPlan refuses a shrink.
+			// Not RequiresReplace, which would destroy a store that holds data. ModifyPlan refuses to shrink a settled store.
 			nameCapacityGiB: schema.Int64Attribute{
 				Required: true,
 				MarkdownDescription: "Declared capacity in binary gibibytes. **Expand-only**: Raise the capacity to grow the store. " +
-					"The plan refuses a decrease, except back to the size before an expansion that failed. To release capacity, create a smaller store and migrate the data.\n" +
+					"The plan refuses a decrease, unless the store's last change failed. Then the plan warns and allows a smaller size, so you can go back from an expansion that can't land. API v1.3.2 may accept any smaller size, because it doesn't record how much a store holds. Check what the store holds before you apply. To release capacity, create a smaller store and migrate the data.\n" +
 					"\n**Not enforced as a quota.** The storage behind this API does not currently cap consumption " +
 					"at this figure, so it is a declaration for planning and accounting.",
 				Validators: []validator.Int64{int64validator.Between(

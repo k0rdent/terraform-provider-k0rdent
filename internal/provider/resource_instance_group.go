@@ -82,6 +82,7 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 	body.NodePools = targets.CreatePools()
 
 	held := &heldAnswer[instancegroup.Group]{}
+	var made groupCreate
 	create := instanceGroupStates.newCreate(operationCreateInstanceGroup, key, scopedImportID(target))
 	create.waitDeleting = func(ctx context.Context, id string) error {
 		return instanceGroupStates.awaitNameFree(ctx, r.meta.Wait, r.reader(target, id))
@@ -97,6 +98,7 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 		answer := createAnswer{resp: response, body: raw, err: err}
 		if created != nil {
 			answer.id, answer.uid = created.Id, uidOf(created.Uid)
+			made = groupCreate{UID: answer.uid, Execution: deref(created.ExecutionId)}
 			held.answeredWith(created, answer.uid, err)
 		}
 		return answer
@@ -153,6 +155,7 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 	}.run(ctx, create, createRecordingOf(r.meta, req, resp))
 	if !resp.State.Raw.IsNull() {
 		resp.Diagnostics.Append(saveFingerprints(ctx, resp.Private, fingerprintsOf(sentKeys(sshAccess)))...)
+		resp.Diagnostics.Append(made.record(ctx, resp)...)
 	}
 }
 
@@ -169,12 +172,14 @@ func (r *instanceGroupResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 	warnSurplusHosts(state.observedGroup, state.NodePool.Elements(), &resp.Diagnostics)
+	refreshGroupCreate(ctx, req, resp, state.observedGroup)
 	resp.Diagnostics.Append(recordReleased(ctx, resp.Private, state.SSHAccessHeld)...)
 	resp.Diagnostics.Append(holdKeysInState(ctx, resp.Private, state.SSHAccess)...)
 	resp.Diagnostics.Append(holdPlatformFingerprints(ctx, r.meta, resp.Private, state.SSHAccess, prior.SSHAccess.IsNull())...)
 }
 
 func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	defer forgetReadyGroup(ctx, resp)
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordUpdatedOptIn(ctx, r.meta, req, resp)
 	if onlyOptIn(req) {
@@ -223,6 +228,7 @@ func (r *instanceGroupResource) ops() scopedOps[instanceGroupModel, instancegrou
 func (r *instanceGroupResource) opsWithReadMode(mode instanceGroupReadMode, held string) scopedOps[instanceGroupModel, instancegroup.Group] {
 	return scopedOps[instanceGroupModel, instancegroup.Group]{
 		meta: r.meta, states: instanceGroupStates, provisioning: "the instance group to finish provisioning", stops: r.names().stops,
+		sameFailure: sameGroupFailure,
 		reader: func(t clusterTarget, at instanceGroupModel) stateRead[instancegroup.Group] {
 			return r.reader(t, at.ID.ValueString())
 		},

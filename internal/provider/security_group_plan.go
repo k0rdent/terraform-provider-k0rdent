@@ -60,6 +60,19 @@ func validateSecurityRulePort(where path.Path, name string, value types.String, 
 	)
 }
 
+// planGroupRepair sends the rules of a failed group again, if this state saw
+// the group finished before.
+func planGroupRepair(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, id string, keep ...string) {
+	if priorState(ctx, req.State) != failedState || !unfinishedFailure(ctx, req.Private) {
+		planRepair(ctx, req, resp, securityGroupKind, id, keep...)
+		return
+	}
+	if !resp.Plan.Raw.IsNull() && len(resp.RequiresReplace) == 0 {
+		warnUnprovenFailure(&resp.Diagnostics, securityGroupKind, id, ResourceName(securityGroupResourceSuffix))
+		planWaitOn(ctx, req, resp, failedState, keep...)
+	}
+}
+
 func warnPlannedRules(ctx context.Context, resp *resource.ModifyPlanResponse) {
 	if resp.Plan.Raw.IsNull() {
 		return
@@ -180,7 +193,7 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	planResume(ctx, req, resp, keep...)
 	if _, platform := platformOwner(ctx, nameOwnerKind, owned, req.State); !platform {
 		id, _ := knownPlanString(ctx, tfsdk.Plan(req.State), "id")
-		planRepair(ctx, req, resp, securityGroupKind, id, keep...)
+		planGroupRepair(ctx, req, resp, id, keep...)
 	}
 	planSettledState(ctx, securityGroupStates.settle, req, resp)
 }

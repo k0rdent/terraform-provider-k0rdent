@@ -332,3 +332,38 @@ func TestFileStoreDetachAfterTerminalExpansionFailure(t *testing.T) {
 		t.Fatalf("cleanup: %v, requests %v", resp.Diagnostics, api.calls)
 	}
 }
+
+// The store grew while the update waited out a refusal. The planned size would
+// now shrink a settled store, so it isn't sent again.
+func TestFileStoreUpdateIsNotSentAgainOverAGrownStore(t *testing.T) {
+	b := newBusyStore(t, 3)
+	b.settlesAs["capacityGiB"] = 200
+	_, errs := updateBusyStore(t, b, time.Minute)
+	if len(errs) != 1 || !strings.Contains(errs[0], "has settled at 200 GiB") || !strings.Contains(errs[0], "Nothing was changed") {
+		t.Errorf("the update over a grown store reported %v", errs)
+	}
+	if got := b.api.etags(); len(got) != 1 {
+		t.Errorf("%d PATCHes, want only the refused one", len(got))
+	}
+}
+
+// Private state from an earlier build can hold the size before an expansion.
+// It decides nothing: the size goes to the platform.
+func TestFileStoreUpdateIgnoresARecordedEarlierSize(t *testing.T) {
+	failed := fileStoreBody("active")
+	failed["reconciling"], failed["stateReason"] = true, "STORAGE_ERROR"
+	api := &storeAPI{}
+	api.get = func(int) map[string]any {
+		if len(api.patches) == 0 {
+			return failed
+		}
+		done := fileStoreBody("active")
+		done["capacityGiB"] = 50
+		return done
+	}
+	api.patch = func(w http.ResponseWriter) { writeJSON(w, api.get(0)) }
+	resp := updateDrifted(t, api.serve(t).URL, map[string]string{"stopped_change": "true", "undelivered_from": "80"}, 50)
+	if resp.Diagnostics.HasError() || len(api.patches) != 1 || api.patches[0]["capacityGiB"] != float64(50) {
+		t.Errorf("sent %v and reported %v", api.patches, resp.Diagnostics.Errors())
+	}
+}

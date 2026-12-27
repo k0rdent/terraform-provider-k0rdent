@@ -216,7 +216,7 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	p := heldPin(ctx, req.Private, target, s.id, s.uid)
 	p.importID = o.importIDFormat(target)
 	ctx = withPermit(ctx, func(ctx context.Context) error {
-		return verifyLive(ctx, p, o.reader(target, state), allowDelete[B])
+		return verifyLive(ctx, p, o.reader(target, state), o.deletable(ctx, req.Private))
 	})
 	started := o.states.destroyTarget(ctx, o.meta.Wait, deleteRequest{path: path, send: send(target, state)}, owned, &resp.Diagnostics)
 	if started == deleteRefused && o.refused != nil {
@@ -229,6 +229,7 @@ func (o scopedOps[M, B]) readBack(ctx context.Context, t clusterTarget, plan, st
 	next, ok := o.readBackModel(ctx, t, plan, state, what, summary, &resp.Diagnostics)
 	if ok {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+		refuseStillFailed(o.states.name, next.scoped().settlement, &resp.Diagnostics)
 	}
 	return next, ok && !resp.Diagnostics.HasError()
 }

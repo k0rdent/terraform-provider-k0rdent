@@ -78,10 +78,8 @@ func (r *fileStoreResource) sendUpdate(ctx context.Context, patch *fileStorePatc
 	resend, refused := false, false
 	waitErr := busy.sendUntilSettled(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
 		if resend {
-			if refusal := grantsRefusedBy(last, patch.grants.configured); body.Consumers != nil && refusal.HasError() {
-				diags.Append(refusal...)
-				refused = true
-				return nil, nil, errGrantsRefused
+			if refused = patch.refusedBy(last, diags); refused {
+				return nil, nil, errResendRefused
 			}
 			body.Etag = etagAfterWait(ctx, last, patch.prior, body.Etag)
 		}
@@ -100,7 +98,19 @@ func (r *fileStoreResource) sendUpdate(ctx context.Context, patch *fileStorePatc
 	return answer, !refused
 }
 
-var errGrantsRefused = errors.New("a consumer group can no longer be granted")
+var errResendRefused = errors.New("the file store no longer takes this update")
+
+// refusedBy judges the store as read while waiting to send the update again.
+func (p *fileStorePatch) refusedBy(live *filestore.FileStore, diags *diag.Diagnostics) bool {
+	if live == nil {
+		return false
+	}
+	if refusal := grantsRefusedBy(live, p.grants.configured); p.body.Consumers != nil && refusal.HasError() {
+		diags.Append(refusal...)
+		return true
+	}
+	return refuseGrownStore(observedSettlement(fileStoreStates, *live), live.CapacityGiB, *p.body.CapacityGiB, p.id, diags)
+}
 
 func etagAfterWait(ctx context.Context, fresh *filestore.FileStore, prior fileStoreModel, sent *string) *string {
 	if fresh == nil {

@@ -7,8 +7,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 func (r *clusterResource) planVersionChange(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, intent clusterVersionIntent) {
@@ -32,7 +30,9 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 		return
 	}
 	want, bound := configured.ValueString(), boundRef(prior)
-	change, refusal := classifyRefChange(want, bound, k0rdent.ClusterState(prior.State.ValueString()))
+	var onFailed types.String
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onFailedAttribute), &onFailed)...)
+	change, refusal := classifyRefChange(want, bound, upgradesFrom(ctx, req.Private, prior.State, onFailed))
 	if change != refUpgrade && change != refRefused {
 		r.checkClusterPoolCounts(ctx, req, resp, prior)
 		return
@@ -49,8 +49,6 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 
 	attr := path.Root(nameClusterType)
 	if change == refRefused {
-		var onFailed types.String
-		resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onFailedAttribute), &onFailed)...)
 		waits := advisesKeep(ctx, req.Private, onFailed)
 		resp.Diagnostics.AddAttributeWarning(attr, versionRefusal, redactDiagnosticText(refusal+refusedAtApply(bound, waits)))
 		return

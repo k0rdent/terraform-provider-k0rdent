@@ -52,7 +52,11 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 	v := c.verdict(ctx, h, &record, recovery)
 	c.recordStop(ctx, err, v, recovery.keep)
 	if takeover {
-		v = finishTakeover(ctx, v, err)
+		if v.state == failedState && !v.clear {
+			v = c.finishFailedTakeover(ctx, h, v, err)
+		} else {
+			v = finishTakeover(ctx, v, err)
+		}
 		recovery.keep = !v.clear
 	}
 
@@ -64,7 +68,7 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(nameState), types.StringValue(v.state))...)
 	}
 	c.recordKeptCluster(budget, target, recovery, v, &record)
-	record.CompletedAt = v.failedAt
+	record.CompletedAt, record.Cancelled = v.failedAt, v.cancelled
 	if !resp.State.Raw.IsNull() {
 		v.diagnostics = taintedWithoutToken(v.diagnostics, nameCluster, ResourceName(clusterResourceSuffix))
 		if v.failedRead {

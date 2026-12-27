@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
@@ -19,46 +20,19 @@ func recordStoppedChange(ctx context.Context, private privateWriter, state fileS
 	if state.undelivered {
 		return stoppedChangeKey.set(ctx, private, true)
 	}
-	diags := stoppedChangeKey.clear(ctx, private)
-	if state.settlement.outcome == settled {
-		diags.Append(undeliveredFromKey.clear(ctx, private)...)
-	}
-	return diags
+	return stoppedChangeKey.clear(ctx, private)
 }
 
-// undeliveredFromKey holds the capacity the store had before an expansion that
-// hasn't landed. The store reads back the new capacity at once, so this is the
-// only record of the size that's still in force.
-var undeliveredFromKey = privateKey[int64]{"undelivered_from", "the capacity before an unfinished expansion"}
-
-func recordUndeliveredFrom(ctx context.Context, prior privateState, next privateWriter, from, to int64) diag.Diagnostics {
-	if _, held := undeliveredFromKey.get(ctx, prior); held || to <= from {
-		return nil
+// refuseGrownStore refuses a size below that of a settled store. The plan was
+// made while a change was failed or not yet visible, and the store grew since.
+func refuseGrownStore(now createSettlement, holds, to int64, id string, diags *diag.Diagnostics) bool {
+	if now.outcome != settled || holds <= to {
+		return false
 	}
-	return undeliveredFromKey.set(ctx, next, from)
-}
-
-// expansionStoppedFrom is the size a stopped expansion started from. While a
-// consumer is unfinished it's unknown, because the platform settles capacity
-// apart from consumers, so the store may have grown.
-func expansionStoppedFrom(ctx context.Context, private privateState, state fileStoreModel, diags *diag.Diagnostics) (int64, bool) {
-	from, held := undeliveredFromKey.get(ctx, private)
-	if !held || !stoppedChange(ctx, private) {
-		return 0, false
-	}
-	for _, grant := range grantReportOf(ctx, state.ConsumerStatus, diags) {
-		if grant.unfinished() {
-			return 0, false
-		}
-	}
-	return from, true
-}
-
-func addUnknownExpansion(diags *diag.Diagnostics, id string, from, to int64) {
-	diags.AddError("The file store's earlier size isn't known", redactDiagnosticText(fmt.Sprintf(
-		"`capacity_gib` goes from %d to %d on %q, whose last change failed. The provider doesn't know which size is in force, because this state "+
-			"has no record of the size before that change or a consumer's change is unfinished. So the provider can't tell whether this only takes back a failed expansion or shrinks a store "+
-			"that holds data. Nothing was sent. Set `capacity_gib` to %d or more, or destroy the store.", from, to, id, from)))
+	diags.AddAttributeError(path.Root(nameCapacityGiB), "The file store has grown since the plan", redactDiagnosticText(fmt.Sprintf(
+		"The plan sets `capacity_gib` to %d on %q, but the store has settled at %d GiB, and the provider doesn't shrink a settled store. "+
+			"Nothing was changed. Set `capacity_gib` to %d or more, then plan again.", to, id, holds, holds)))
+	return true
 }
 
 func stoppedChange(ctx context.Context, private privateState) bool {

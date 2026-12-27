@@ -29,7 +29,7 @@ func (f createFinish[M]) takeOver(ctx context.Context, create convergingCreate, 
 		return nil
 	})
 	if err := f.claimWait(ctx, made); err != nil {
-		addClaimProvisionError(diags, create.kind, "The claimed "+create.kind+" did not finish provisioning", err)
+		f.unsettledTakeover(ctx, create, made, err, recording)
 		return none, false
 	}
 	if f.claim != nil {
@@ -67,7 +67,7 @@ func (f createFinish[M]) takeOverNamed(ctx context.Context, create convergingCre
 		return none, false
 	}
 	if waitErr != nil {
-		addClaimProvisionError(recording.diags, create.kind, "The claimed "+create.kind+" did not finish provisioning", waitErr)
+		f.unsettledTakeover(ctx, create, made, waitErr, recording)
 		return none, false
 	}
 	return f.takeOver(ctx, create, made, recording)

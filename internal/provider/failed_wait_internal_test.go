@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -153,10 +154,12 @@ func pendingKinds() map[string]pendingKind {
 const pendingUID = "00000000-0000-4000-8000-00000000000f"
 
 type pendingPlatform struct {
-	mu        sync.Mutex
-	requests  []string
-	body      map[string]any
+	mu       sync.Mutex
+	requests []string
+	body     map[string]any
+	// interrupt runs on the first read of what the create made.
 	interrupt func()
+	posted    bool
 	// createdUID, when set, is the uid the create's answer names, and a read
 	// without readUID names it too when body has none. Unset, it's body's
 	// uid, or pendingUID.
@@ -173,6 +176,19 @@ func (p *pendingPlatform) serve(t *testing.T) *httptest.Server {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
 		p.requests = append(p.requests, r.Method+" "+r.URL.Path)
+		bindingPath := strings.Contains(r.URL.Path, "/networking/vpcs/") && !strings.Contains(r.URL.Path, "/peerings")
+		if r.Method == http.MethodGet && !p.posted {
+			vpc := maps.Clone(p.body)
+			p.mu.Unlock()
+			if !bindingPath {
+				writeTestError(t, w, http.StatusNotFound, "not created yet")
+				return
+			}
+			vpc["state"] = "active" // The VPC is there before anything binds to it.
+			writeJSON(w, vpc)
+			return
+		}
+		p.posted = p.posted || r.Method == http.MethodPost
 		interrupt := p.interrupt
 		if r.Method == http.MethodGet {
 			p.interrupt = nil
@@ -390,7 +406,7 @@ func checkCreateUID(t *testing.T, k pendingKind, tc createUIDCase) {
 	t.Helper()
 	ctx := t.Context()
 	meta := testClusterMeta(t, "http://localhost", time.Minute)
-	meta.Client = testHandlerClient(t, createUIDFixture(t, k.body, tc))
+	meta.Client = testHandlerClient(t, absentUntilCreated(t, createUIDFixture(t, k.body, tc)))
 	r := k.build(meta)
 	raw, schema := testValue(t, r, k.plan(t, r))
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: schema.Schema}}
@@ -485,16 +501,26 @@ func TestAFailedWaitRecordsTheUIDOfWhatTheCreateMade(t *testing.T) {
 				}
 				r := k.build(testClusterMeta(t, platform.serve(t).URL, timeout))
 				values := k.plan(t, r)
-				// A 504 names no UID, so a kind whose configured id carries no
-				// token of this apply's is refused before any wait, and only a
-				// generated id proves what the 504 named.
-				if tc.read && (kind == "file store" || kind == "instance group" || kind == "subnet" || kind == "VPC peering") {
-					values["id"] = tftypes.NewValue(tftypes.String, nil)
+				// A 504 names no UID, and a file store has no tags to show a
+				// token in, so only a derived id proves what the 504 named. It
+				// proves it to the next apply too, so no row is saved for it.
+				if tc.read && kind == "file store" {
+					values["id"], values[createTokenAttribute] = tftypes.NewValue(tftypes.String, nil), str("run-1")
 				}
 				planRaw, s := testValue(t, r, values)
 				resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}
 				freshPrivate(t, &resp.Private, nil)
-				r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}, &resp)
+				r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}, Config: tfsdk.Config{Raw: planRaw, Schema: s.Schema}}, &resp)
+				if tc.read && (kind == instanceGroupKind || kind == "file store") {
+					// Nothing a group carries can prove what the 504 named.
+					if !resp.Diagnostics.HasError() || !resp.State.Raw.IsNull() || heldUID(context.Background(), resp.Private) != "" {
+						t.Errorf("the %s was recorded: %v", kind, resp.State.Raw)
+					}
+					if again := strings.Contains(diagText(resp.Diagnostics), "Apply again with the same create token"); again != (kind == "file store") {
+						t.Errorf("offers the same token again = %t: %v", again, resp.Diagnostics)
+					}
+					return
+				}
 				if tc.interrupted {
 					checkInterruptedCreateKept(t, resp)
 				} else if !resp.Diagnostics.HasError() {

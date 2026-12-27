@@ -44,7 +44,7 @@ func (c clusterRefresh) record(ctx context.Context, a clusterAnswer) {
 	if !c.bindRefresh(ctx, a) {
 		return
 	}
-	record := loadCreateRecord(ctx, req.Private, c.h.uid)
+	record := c.provenFailure(ctx, loadCreateRecord(ctx, req.Private, c.h.uid), a)
 	state, diags := r.model(ctx, clusterObservationAt{a.target, a.cluster}, prior, false, resp.Private)
 	if resp.Diagnostics.Append(diags...); resp.Diagnostics.HasError() {
 		return

@@ -85,6 +85,7 @@ func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 
 	planNetworkResume(ctx, req, resp)
 	planSettledState(ctx, networkStates.settle, req, resp)
+	planStillFailed(ctx, nameNetwork, nameClusterID, req, resp)
 }
 
 func planNetworkResume(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {

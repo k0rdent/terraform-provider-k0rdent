@@ -131,6 +131,7 @@ func (r *vpcPeeringResource) ModifyPlan(ctx context.Context, req resource.Modify
 	}
 	planResume(ctx, req, resp)
 	planSettledState(ctx, vpcPeeringStates.settle, req, resp)
+	planStillFailed(ctx, vpcPeeringKind, "", req, resp)
 }
 
 // The platform assigns the VPC ID. Even a literal ID may depend on an

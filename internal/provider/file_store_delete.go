@@ -44,7 +44,7 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 	}
 	p := heldPin(ctx, req.Private, target, id, identity.uid)
 	ctx = withPermit(ctx, func(ctx context.Context) error {
-		return verifyLive(ctx, p, r.reader(target, id), allowDelete[filestore.FileStore])
+		return verifyLive(ctx, p, r.reader(target, id), r.ops().deletable(ctx, req.Private))
 	})
 	r.deleteOwned(ctx, target, state, identity, resp)
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -68,8 +69,11 @@ func teamIs(got map[string]any, want string) bool {
 // The platform takes a change to a `failed` network's tags, display name or
 // description, or a `failed` instance group's display name or description,
 // and leaves it `failed`. There's no operation to wait for, so the apply
-// doesn't wait for it to become `active`. Each object here failed its create
-// and was untainted, which keeps it in state.
+// doesn't wait for it to become `active`. It records the change and fails,
+// because the object is still `failed`. Each object here failed its create and
+// was untainted, which keeps it in state. The group's reads show another
+// execution, as after a failed change, because the next plan replaces a group
+// that provably failed in its create.
 func TestAccMetadata_ChangeToAFailedNetworkOrInstanceGroup(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -109,6 +113,16 @@ func TestAccMetadata_ChangeToAFailedNetworkOrInstanceGroup(t *testing.T) {
 			addr := tc.typeName + ".test"
 			path := tc.path + tc.name
 			c := newCLIRun(t)
+			if tc.typeName == instanceGroupType {
+				proxyCluster(t, c, func(resp *http.Response) error {
+					return editClusterRead(resp, path, func(row map[string]any) int {
+						if row["state"] == "failed" {
+							row["executionId"] = "a-later-execution"
+						}
+						return http.StatusOK
+					})
+				})
+			}
 			c.write(tc.before)
 			if out, ok := c.run("apply", "-auto-approve"); ok {
 				t.Fatalf("the create passed, want it failed:\n%s", out)
@@ -126,13 +140,13 @@ func TestAccMetadata_ChangeToAFailedNetworkOrInstanceGroup(t *testing.T) {
 			c.write(tc.after)
 			start := time.Now()
 			out, ok := c.run("apply", "-auto-approve")
-			if !ok {
-				t.Fatalf("the metadata change to a failed %s failed:\n%s", tc.typeName, out)
+			if ok {
+				t.Fatalf("the metadata change passed over a %s that is still failed:\n%s", tc.typeName, out)
 			}
 			if took := time.Since(start); took > 30*time.Second {
 				t.Errorf("the metadata change to a failed %s took %s", tc.typeName, took.Round(time.Second))
 			}
-			mustSay(t, "the metadata change", out, "0 added, 1 changed, 0 destroyed")
+			mustSay(t, "the metadata change", out, "is failed", "terraform apply -replace")
 			got := fakeObject(t, path)
 			if !tc.holds(got) {
 				t.Errorf("the fake doesn't hold the change: %v", got)
@@ -140,8 +154,14 @@ func TestAccMetadata_ChangeToAFailedNetworkOrInstanceGroup(t *testing.T) {
 			if got["state"] != "failed" {
 				t.Errorf("the fake has the %s %v, want failed", tc.typeName, got["state"])
 			}
+			// Only the state is left to settle, so the change is in the row.
 			out, _ = c.run("plan")
-			mustSay(t, "the plan after the metadata change", out, "No changes.")
+			mustSay(t, "the plan after the metadata change", out, "0 to add, 1 to change, 0 to destroy", "is failed")
+			for _, name := range []string{"display_name", "description", "tags"} {
+				if strings.Contains(out, "~ "+name) {
+					t.Errorf("the plan lists `%s` again:\n%s", name, out)
+				}
+			}
 
 			out, ok = c.run("destroy", "-auto-approve")
 			if !ok {

@@ -61,12 +61,11 @@ func (r *fileStoreResource) writeFileStoreUpdate(update scopedUpdate[fileStoreMo
 		return false, false
 	}
 	repairing := stoppedChange(ctx, priorPrivate)
-	from, to := state.CapacityGiB.ValueInt64(), plan.CapacityGiB.ValueInt64()
-	if earlier, known := expansionStoppedFrom(ctx, priorPrivate, state, ds); to < from && (!known || to < earlier) {
-		addUnknownExpansion(ds, state.ID.ValueString(), from, to)
+	to := plan.CapacityGiB.ValueInt64()
+	id := state.ID.ValueString()
+	if refuseGrownStore(update.observed.settlement, update.observed.CapacityGiB.ValueInt64(), to, id, ds) {
 		return false, false
 	}
-	id := state.ID.ValueString()
 	patch := fileStorePatch{
 		target: target, id: id, grants: grants, prior: state, private: nextPrivate,
 		watch: r.meta.fileStoreScope().Client.WatchFileStore(target.region, target.project, id, heldUID(ctx, priorPrivate)),
@@ -86,8 +85,6 @@ func (r *fileStoreResource) writeFileStoreUpdate(update scopedUpdate[fileStoreMo
 	// The platform moves the etag whenever it settles something itself, such as
 	// a create or its own repair of a grant.
 	patch.body.Etag = etagOver(ctx, update.observed, state, patch.body.Etag)
-	// Recorded first, so a lost answer still leaves the earlier size.
-	ds.Append(recordUndeliveredFrom(ctx, priorPrivate, nextPrivate, from, to)...)
 	applied := r.patch(ctx, &patch, ds)
 	// Grants and capacity changes still need a readiness check, even if
 	// the reply looks active. A metadata-only PATCH can finish synchronously.

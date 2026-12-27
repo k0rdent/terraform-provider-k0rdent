@@ -127,7 +127,11 @@ func (r *securityGroupResource) createScoped(ctx context.Context, target cluster
 }
 
 func (r *securityGroupResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	r.ops().Read(ctx, req, resp)
+	// The refresh clears the mark of an unfinished create once the group fails.
+	unfinished := createUnsettled(ctx, req.Private)
+	if state, kept := r.ops().Read(ctx, req, resp); kept {
+		recordUnfinishedFailure(ctx, resp, state.State.ValueString(), unfinished)
+	}
 }
 
 func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -219,6 +223,10 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 	o := r.ops()
+	if priorState(ctx, req.State) == failedState && unfinishedFailure(ctx, req.Private) {
+		r.refuseUnfinished(ctx, req, resp)
+		return
+	}
 	update, ok := beginScopedUpdate(ctx, o, req, resp)
 	if !ok {
 		return
@@ -251,6 +259,22 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 
 	o.readBack(ctx, target, update.plan, update.prior, securityGroupChange,
 		securityGroupSettleFailure, resp)
+}
+
+// refuseUnfinished ends an apply over a failed group whose create this state
+// never saw finish. The platform takes rules on any failed group and calls it
+// `active` then, so nothing is sent.
+func (r *securityGroupResource) refuseUnfinished(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	state := decodeModel[securityGroupModel](ctx, req.State.Get, &resp.Diagnostics)
+	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
+	if !ok || resp.Diagnostics.HasError() {
+		return
+	}
+	id, detail := state.ID.ValueString(), ""
+	if got, _, _, err := securityGroupReader(r.meta, target, id)(ctx); err == nil && got != nil {
+		detail = securityGroupStates.detail(*got)
+	}
+	refuseUnprovenFailure(&resp.Diagnostics, securityGroupKind, id, detail, ResourceName(securityGroupResourceSuffix))
 }
 
 func (r *securityGroupResource) names() nameView {
