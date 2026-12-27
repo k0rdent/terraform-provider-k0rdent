@@ -140,20 +140,22 @@ func (g *instanceGroup) settleHosts(o *objects) {
 	members := o.instancesOf(g)
 	for pool, held := range g.held {
 		var kept []int
+		var remaining int32
 		for _, in := range members {
 			if in.pool == pool && !slices.ContainsFunc(g.leaving, func(gone fakeInstance) bool { return gone.id == in.id }) {
 				kept = append(kept, in.slot)
+				remaining++
 			}
 		}
-		if len(kept) == int(held) {
+		if remaining == held {
 			continue
 		}
 		prior := g.poolSlots[pool]
 		g.poolSlots[pool] = poolAllocation{survivors: kept, next: max(prior.next, poolSlot(prior, int(held)-1)+1)}
-		g.held[pool] = int32(len(kept))
+		g.held[pool] = remaining
 		// The API reads an emptied pool's reservation while it's still being
 		// released, so it queues one more membership check for the settled group.
-		g.recheckMembers = g.recheckMembers || len(kept) == 0
+		g.recheckMembers = g.recheckMembers || remaining == 0
 	}
 	for _, in := range g.leaving {
 		delete(g.hosts, in.id)

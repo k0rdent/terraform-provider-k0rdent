@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 const (
@@ -51,6 +53,7 @@ type resizePlatform struct {
 	kill        context.CancelFunc
 	admitted    []string
 	corrections int
+	renamed     bool
 	fewest      int // the fewest hosts the pool `hosts` ever held
 	most        int
 }
@@ -135,6 +138,9 @@ func (f *resizePlatform) group() map[string]any {
 		pools = append(pools, pool)
 	}
 	body["nodePools"] = pools
+	if f.renamed {
+		body["displayName"] = "renamed"
+	}
 	return body
 }
 
@@ -201,6 +207,9 @@ func (f *resizePlatform) serve(w *httptest.ResponseRecorder, req *http.Request) 
 		w.WriteHeader(http.StatusAccepted)
 	case req.Method == http.MethodPost && req.URL.Path == resizeGroupPath+"/scale":
 		f.scale(w, req)
+	case req.Method == http.MethodPatch && req.URL.Path == resizeGroupPath:
+		f.renamed = true
+		writeTestJSON(f.t, w, http.StatusOK, f.group())
 	default:
 		f.t.Errorf("unexpected request: %s %s", req.Method, req.URL)
 		w.WriteHeader(http.StatusTeapot)
@@ -322,6 +331,7 @@ type resizeCase struct {
 	at                int
 	interrupt, change string
 	savedPlan         bool
+	renamed           bool // The plan also changes the display name, which goes out first.
 }
 
 func (c resizeCase) name() string {
@@ -354,6 +364,9 @@ func (c resizeCase) begin(t *testing.T) (*resizeRun, protoPlan) {
 	state, private := initial.read(initial.config, nil)
 	r := &resizeRun{T: t, platform: f, want: c.goal, current: applied{state: state, private: private},
 		config: run(groupConfig{sizes: map[string]int{"hosts": c.goal}, release: names})}
+	if c.renamed {
+		r.config.config = withValues(t, r.config.config, map[string]tftypes.Value{nameDisplayName: str("renamed")})
+	}
 	return r, r.config.plan(state, private)
 }
 
@@ -512,9 +525,12 @@ func TestInstanceGroupResizeAgainstOthers(t *testing.T) {
 			f.record()
 		},
 	} {
-		for _, base := range []resizeCase{{start: 1, goal: 3}, {start: 4, goal: 2, release: []int{1, 3}}} {
+		for _, base := range []resizeCase{
+			{start: 1, goal: 3}, {start: 4, goal: 2, release: []int{1, 3}},
+			{start: 1, goal: 3, renamed: true}, {start: 4, goal: 2, release: []int{1, 3}, renamed: true},
+		} {
 			for at := 1; at <= 14; at++ {
-				t.Run(strings.ReplaceAll(fmt.Sprintf("%s/%d to %d/request %d", name, base.start, base.goal, at), " ", "-"), func(t *testing.T) {
+				t.Run(strings.ReplaceAll(fmt.Sprintf("%s/%d to %d renamed %t/request %d", name, base.start, base.goal, base.renamed, at), " ", "-"), func(t *testing.T) {
 					t.Parallel()
 					r, plan := base.begin(t)
 					f := r.platform
@@ -698,6 +714,22 @@ func TestInstanceGroupNamedReleaseOfAGoneGroupIsRefused(t *testing.T) {
 		t.Fatalf("errors %v, want one", errs)
 	}
 	containsAll(t, "the refusal", errs[0], `The instance group "pig" is gone`, "without `-refresh=false`", "plans a new instance group")
+	if len(r.platform.admitted) != 0 {
+		t.Errorf("the plan sent %v", r.platform.admitted)
+	}
+}
+
+// Named hosts belong to the group in state. Another group under the same ID
+// keeps its own, so the plan stops before it asks which hosts are there.
+func TestInstanceGroupNamedReleaseFromAnotherGroupIsRefused(t *testing.T) {
+	t.Parallel()
+	r, _ := resizeCase{start: 4, goal: 2, release: []int{1, 3}}.begin(t)
+	r.platform.uid = "00000000-0000-4000-8000-0000000000ff"
+	_, errs := r.config.tryPlan(r.current.state, r.current.private)
+	if len(errs) != 1 {
+		t.Fatalf("errors %v, want one", errs)
+	}
+	containsAll(t, "the refusal", errs[0], "Could not read the instance group to plan a named release", "under its ID and UID")
 	if len(r.platform.admitted) != 0 {
 		t.Errorf("the plan sent %v", r.platform.admitted)
 	}

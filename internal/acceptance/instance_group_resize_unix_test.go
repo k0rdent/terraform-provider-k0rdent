@@ -41,8 +41,9 @@ type serverGroup struct {
 	onScale             func(*serverGroup) // outcome of the next admitted scale
 	preScale            func(*serverGroup, http.ResponseWriter) bool
 	display             string
-	touchAfter          int // active reads until the row is written once more
-	omit                int // active reads that answer without live counts
+	hold                bool // the operation in flight doesn't end
+	touchAfter          int  // active reads until the row is written once more
+	omit                int  // active reads that answer without live counts
 	writes              []string
 	path, hosts, gUID   string
 	poolUIDs            map[string]string
@@ -152,7 +153,7 @@ func (g *serverGroup) serve(w http.ResponseWriter, r *http.Request) bool {
 		g.on = false
 		return false
 	case r.Method == http.MethodGet && r.URL.Path == g.path:
-		if g.state == "updating" {
+		if g.state == "updating" && !g.hold {
 			if g.reads++; g.reads > 3 {
 				g.finish()
 			}
@@ -511,6 +512,34 @@ func TestAccInstanceGroup_GrowsAfterTheGroupChanged(t *testing.T) {
 			r.ends(3)
 		})
 	}
+}
+
+// The refresh ran while a growth did, so state already holds the new size. An
+// apply without a refresh can't finish a growth that then falls short, and the
+// refusal names the apply that can.
+func TestAccInstanceGroup_ShortGrowthNamesTheApplyThatFinishesIt(t *testing.T) {
+	t.Parallel()
+	r := newGroupRun(t, "acc-short-norefresh")
+	r.next(fallShort)
+	r.edit(func() { r.hold = true })
+	r.size(3, "  timeouts {\n    update = \"2s\"\n  }")
+	r.fails("updating")
+	r.must("apply", "-refresh-only", "-auto-approve")
+	r.edit(func() { r.hold = false })
+	r.size(3)
+	r.edit(func() { r.finish(); r.writes = nil })
+	out, code := r.runCode("apply", "-auto-approve", "-refresh=false")
+	if code != 1 || strings.Contains(out, "extra hosts") {
+		t.Errorf("the apply without a refresh exited %d:\n%s", code, out)
+	}
+	mustSay(t, "the apply without a refresh", out, "holds 2 hosts and is configured for 3", "apply` again, without `-refresh=false`")
+	r.edit(func() {
+		if len(r.writes) != 0 {
+			t.Errorf("it sent %v", r.writes)
+		}
+	})
+	r.apply()
+	r.ends(3)
 }
 
 func groupTestID(name string) string {

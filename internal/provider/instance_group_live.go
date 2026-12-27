@@ -109,6 +109,15 @@ func surplusAdvice(held int64) string {
 		"To keep them, or if the platform can't release them yet, set the pool's size to %d and remove their names.", held)
 }
 
+// unsettledPoolAdvice is the way out for a pool that this plan can't settle. A
+// pool that's short needs a plan that has read the group again.
+func unsettledPoolAdvice(held, size int64) string {
+	if held < size {
+		return "To grow the pool, run `terraform apply` again, without `-refresh=false`."
+	}
+	return "Plan again. " + surplusAdvice(held)
+}
+
 // warnSurplusHosts reports managed pools that hold more hosts than they ask
 // for. State holds the smaller number, so the plan alone wouldn't show it.
 func warnSurplusHosts(group *instancegroup.Group, managed map[string]attr.Value, diags *diag.Diagnostics) {

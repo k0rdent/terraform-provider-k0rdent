@@ -45,20 +45,8 @@ func (r *instanceGroupResource) planGroupRelease(ctx context.Context, req resour
 	}
 
 	g := r.group(target, deleteIdentity{id: state.ID.ValueString(), uid: state.UID.ValueString()})
-	group, err := r.readGroupForScale(ctx, target, g.held.id)
-	if len(names) != 0 && err == nil && group == nil {
-		resp.Diagnostics.AddError(fmt.Sprintf("The instance group %q is gone", g.held.id),
-			"State holds it, but the platform answers 404 for it, so there are no instances to release. Nothing was sent. "+
-				"Run `terraform plan` again without `-refresh=false`. Its refresh drops the row from state and plans a new instance group.")
-		return false
-	}
-	if len(names) != 0 && err == nil && (g.held.uid == "" || !g.held.identifies(group.Id, uidOf(group.Uid))) {
-		err = errors.New("the platform doesn't report this instance group under its ID and UID")
-	}
+	group := g.groupForPoolPlan(ctx, len(names) != 0, &resp.Diagnostics)
 	switch {
-	case err != nil && len(names) != 0:
-		addWaitError(&resp.Diagnostics, "Could not read the instance group to plan a named release", err)
-		return false
 	case groupIs(group, k0rdent.InstanceGroupStateUpdating):
 		return planAfterOperation(ctx, req, resp, group, want, names)
 	case groupIs(group, k0rdent.InstanceGroupStateActive):
@@ -66,6 +54,30 @@ func (r *instanceGroupResource) planGroupRelease(ctx context.Context, req resour
 		return g.planNamedRelease(ctx, req, resp, group, want, have, names)
 	}
 	return false
+}
+
+// groupForPoolPlan reads the group, or returns nil when the plan can't use the
+// answer. Only a plan that names hosts fails then: it has to know that they're
+// this group's.
+func (g heldGroup) groupForPoolPlan(ctx context.Context, namesHosts bool, diags *diag.Diagnostics) *instancegroup.Group {
+	group, err := g.r.readGroupForScale(ctx, g.target, g.held.id)
+	if !namesHosts {
+		return group
+	}
+	if err == nil && group == nil {
+		diags.AddError(fmt.Sprintf("The instance group %q is gone", g.held.id),
+			"State holds it, but the platform answers 404 for it, so there are no instances to release. Nothing was sent. "+
+				"Run `terraform plan` again without `-refresh=false`. Its refresh drops the row from state and plans a new instance group.")
+		return nil
+	}
+	if err == nil && (g.held.uid == "" || !g.held.identifies(group.Id, uidOf(group.Uid))) {
+		err = errors.New("the platform doesn't report this instance group under its ID and UID")
+	}
+	if err != nil {
+		addWaitError(diags, "Could not read the instance group to plan a named release", err)
+		return nil
+	}
+	return group
 }
 
 // planAfterOperation leaves the decision to the apply, which waits for the
@@ -115,36 +127,12 @@ func (g heldGroup) planNamedRelease(ctx context.Context, req resource.ModifyPlan
 		addWaitError(&resp.Diagnostics, nameReleasePlan, err)
 		return false
 	}
-	at := path.Root(nameNodePool)
-	var release releasedHosts
-	short, stays := false, false
-	for _, id := range sortedKeys(want) {
-		pool, ok := groupPool(group, id)
-		if !ok {
-			continue
-		}
-		held, hosts := heldOrDesired(pool), present.inPool(id)
-		named, extra := int64(len(hosts)), held-want[id]
-		before, managed := have[id]
-		short = short || extra < 0
-		switch {
-		case extra <= 0 || !shrinksPool(before, managed, want[id], pool.DesiredCount):
-		case named == extra:
-			release = release.with(hosts)
-		case named < extra && pool.DesiredCount > want[id]:
-			// Released IDs can't cover a decrease that names no host.
-			resp.RequiresReplace.Append(at)
-			return true
-		case named == 0:
-			// The platform already accepted a release to this size. The refresh warned.
-		default:
-			// Only a warning: an error here would block a destroy too.
-			stays = true
-			resp.Diagnostics.AddAttributeWarning(at.AtMapKey(id), "The named instances don't match the pool's size",
-				fmt.Sprintf("Pool %q holds %d hosts and is configured for %d, and `release_instances` names %d of them. The apply can't release them and fails. %s",
-					id, held, want[id], named, surplusAdvice(held)))
-		}
+	match := matchNamedHosts(group, present, want, have, &resp.Diagnostics)
+	if match.replaces {
+		resp.RequiresReplace.Append(path.Root(nameNodePool))
+		return true
 	}
+	release, stays := match.release, match.stays
 	if limit := k0rdent.InstanceGroupScaleRequestInstancesToDeleteMaxItems; len(release) > limit {
 		resp.Diagnostics.AddAttributeError(path.Root(nameGroupReleaseInstances), nameReleasePlan,
 			fmt.Sprintf("Choose at most %d instances for one shrink.", limit))
@@ -155,7 +143,7 @@ func (g heldGroup) planNamedRelease(ctx context.Context, req resource.ModifyPlan
 	}
 	// The refresh can see an operation that ended short before this read.
 	busy := priorState(ctx, req.State) == string(k0rdent.InstanceGroupStateUpdating)
-	if stays || (short && busy) {
+	if stays || (match.short && busy) {
 		planUnknownState(ctx, req, resp)
 	}
 	if len(release) != 0 {
@@ -167,6 +155,48 @@ func (g heldGroup) planNamedRelease(ctx context.Context, req resource.ModifyPlan
 	// A decrease that the live group already made needs no replacement.
 	_, shrinks := retainedPoolChanges(want, have)
 	return len(release) != 0 || stays || shrinks
+}
+
+// namedHostMatch is what the named hosts and the configured pool sizes come to.
+type namedHostMatch struct {
+	release  releasedHosts
+	replaces bool // a pool shrinks by hosts that nothing names
+	stays    bool // a pool holds more than its size, and the names don't match the difference
+	short    bool // a pool holds fewer hosts than its size
+}
+
+// matchNamedHosts compares each pool's surplus with the hosts named in it. It
+// stops at the first pool that needs a replacement.
+func matchNamedHosts(group *instancegroup.Group, present releasedHosts, want, have map[string]int64, diags *diag.Diagnostics) namedHostMatch {
+	var match namedHostMatch
+	for _, id := range sortedKeys(want) {
+		pool, ok := groupPool(group, id)
+		if !ok {
+			continue
+		}
+		held, hosts := heldOrDesired(pool), present.inPool(id)
+		named, extra := int64(len(hosts)), held-want[id]
+		before, managed := have[id]
+		match.short = match.short || extra < 0
+		switch {
+		case extra <= 0 || !shrinksPool(before, managed, want[id], pool.DesiredCount):
+		case named == extra:
+			match.release = match.release.with(hosts)
+		case named < extra && pool.DesiredCount > want[id]:
+			// Released IDs can't cover a decrease that names no host.
+			match.replaces = true
+			return match
+		case named == 0:
+			// The platform already accepted a release to this size. The refresh warned.
+		default:
+			// Only a warning: an error here would block a destroy too.
+			match.stays = true
+			diags.AddAttributeWarning(path.Root(nameNodePool).AtMapKey(id), "The named instances don't match the pool's size",
+				fmt.Sprintf("Pool %q holds %d hosts and is configured for %d, and `release_instances` names %d of them. The apply can't release them and fails. %s",
+					id, held, want[id], named, surplusAdvice(held)))
+		}
+	}
+	return match
 }
 
 func warnKeptHosts(kept releasedHosts, diags *diag.Diagnostics) {

@@ -66,6 +66,23 @@ type poolChange struct {
 	held, desired, named int64
 }
 
+// grows reports whether the plan asks for more hosts than the pool holds.
+func (c poolChange) grows() bool {
+	return c.held < c.size && (!c.managed || c.before < c.size)
+}
+
+// releasesNamed reports whether releasing the named hosts brings the pool to its size.
+func (c poolChange) releasesNamed() bool {
+	return c.held > c.size && c.named == c.held-c.size && shrinksPool(c.before, c.managed, c.size, c.desired)
+}
+
+// holdsItsSize reports whether the pool needs no hosts added or released. A
+// planned decrease whose named hosts are still in the pool lost other hosts
+// instead, so it isn't settled.
+func (c poolChange) holdsItsSize() bool {
+	return c.held == c.size && (c.before <= c.size || !c.managed || c.named == 0)
+}
+
 // poolSteps collects what each pool needs before any of it is sent.
 type poolSteps struct {
 	correct, grow map[string]int64
@@ -86,12 +103,12 @@ func (s *poolSteps) correctDesired(c poolChange) {
 func (s *poolSteps) add(c poolChange, hosts releasedHosts, sawOperation bool) bool {
 	unchanged := c.managed && c.before == c.size
 	switch {
-	case c.held < c.size && (!c.managed || c.before < c.size):
+	case c.grows():
 		s.grow[c.id] = c.size
 		s.correctDesired(c)
-	case c.held > c.size && c.named == c.held-c.size && shrinksPool(c.before, c.managed, c.size, c.desired):
+	case c.releasesNamed():
 		s.release = s.release.with(hosts)
-	case c.held == c.size && (c.before <= c.size || !c.managed || c.named == 0):
+	case c.holdsItsSize():
 		s.correctDesired(c)
 	case unchanged && !sawOperation && c.held < c.size:
 		// The plan didn't change this pool. The next plan shows its drift.
@@ -133,7 +150,7 @@ func (u groupUpdate) planResize(group *instancegroup.Group, want, prior map[stri
 		change := poolChange{id: id, size: size, before: before, managed: managed, held: held, desired: pool.DesiredCount, named: named}
 		if !steps.add(change, hosts, u.sawOperation()) {
 			diags.AddAttributeError(path.Root(nameNodePool).AtMapKey(id), summary, redactDiagnosticText(fmt.Sprintf("Pool %q holds %d hosts and is configured for %d, and `release_instances` names %d of them%s. "+
-				"This plan can't settle that, so no pool was changed. Plan again. %s", id, held, size, named, lastFailure(group), surplusAdvice(held))))
+				"This plan can't settle that, so no pool was changed. %s", id, held, size, named, lastFailure(group), unsettledPoolAdvice(held, size))))
 			return resize
 		}
 	}
