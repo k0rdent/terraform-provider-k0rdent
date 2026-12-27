@@ -77,7 +77,8 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	}
 	keepManagedPoolMetadata(ctx, req.State, resp)
 	r.planClusterRecovery(ctx, req, resp, uid, record)
-	planCreateTokenTag(ctx, req, resp, record)
+	planCreateTokenTag(ctx, req, resp)
+	warnUnreadToken(ctx, req, resp)
 	intent := r.planClusterVersionIntent(ctx, req, resp)
 	r.warnRunningScale(ctx, req, resp)
 	// resp.Plan, not req.Plan: the scope has just been resolved into it.

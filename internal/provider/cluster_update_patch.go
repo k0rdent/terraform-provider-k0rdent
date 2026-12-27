@@ -41,17 +41,7 @@ func (u *clusterUpdate) writeMetadata(ctx context.Context, md metadataFields) bo
 	if !u.metadataChanged {
 		return true
 	}
-	token := u.remoteToken
-	if u.retag {
-		token = u.token
-		if md.Tags == nil {
-			var ok bool
-			if md.Tags, ok = u.tagsToRetag(ctx); !ok {
-				return false
-			}
-		}
-	}
-	md.Tags = keepCreateToken(md.Tags, token)
+	md.Tags = keepCreateToken(md.Tags, u.remoteToken)
 	u.metadataOnly = u.ownershipSettled() && onlyProviderSettingsChanged(u.plan, u.prior)
 	ctx = context.WithValue(ctx, clusterMetadataPatchKey{}, md)
 	updated, sent := u.patch(ctx, "update the cluster", "metadata update", k0rdent.ClusterUpdateRequest{

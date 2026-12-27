@@ -43,12 +43,32 @@ func (cc clusterClaim) reconcile(ctx context.Context, answer clusterAnswer, resp
 	ctx = u.withResendCheck(ctx)
 	if u.admitChange(ctx, resp.Private) {
 		answer = u.applyClaimChanges(ctx, answer)
+		if !updateResp.Diagnostics.HasError() && claim.missingToken != "" {
+			answer = u.writeMissingToken(ctx, answer)
+		}
 		if updateResp.Diagnostics.HasError() {
 			warnClaimRetry(&updateResp.Diagnostics)
 		}
 	}
 	sentBeforeError(ctx, &updateResp.Diagnostics)
 	return answer, updateResp.Diagnostics
+}
+
+// writeMissingToken puts the configured token on a cluster that `adopt_uid`
+// named and that has none. The takeover goes by that token from then on.
+func (u *clusterUpdate) writeMissingToken(ctx context.Context, answer clusterAnswer) clusterAnswer {
+	state, ds := clusterObservationStateFrom(ctx, *answer.cluster, u.plan, u.r.meta.defaultTags())
+	u.resp.Diagnostics.Append(ds...)
+	if ds.HasError() {
+		return answer
+	}
+	u.state, u.token, u.retag = state, u.claim.missingToken, true
+	u.writeToken(ctx)
+	if u.resp.Diagnostics.HasError() {
+		return answer
+	}
+	u.claim.token, u.claimToken, u.claim.missingToken = u.token, u.token, ""
+	return u.readClaimResult(ctx, answer)
 }
 
 // claimUpdatePlan settles the tags the claim sends. A name, a description and

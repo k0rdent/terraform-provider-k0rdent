@@ -73,7 +73,7 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 // planTokenTag judges whether the update has to write its create token's tag,
 // and works out the tags that go with it.
 func (u *clusterUpdate) planTokenTag(ctx context.Context) bool {
-	u.token, u.retag = u.record.tokenTagStale(ctx, u.req.Config)
+	u.token, u.retag = u.record.withRow(u.prior.UID, u.prior.CreateTokenDigest).tokenTagStale(ctx, u.req.Config)
 	if !u.retag || !u.plan.TagsAll.IsUnknown() {
 		return true
 	}
@@ -131,6 +131,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	if deferred || (u.prior.UID.ValueString() == "" && heldUID(confirmCtx, req.Private) != "" && !explicitImport(confirmCtx, req.Private)) {
 		defer u.keepPoolMetadataOnRefusal(confirmCtx, deferred)
 	}
+	defer u.adviseUnwrittenToken(confirmCtx)
 	u.executeUpdate(confirmCtx)
 }
 
@@ -190,8 +191,8 @@ func (u *clusterUpdate) dispatchUpdate(ctx context.Context, resumed resumable[cl
 	if !u.checkRecoveryEdit(ctx) {
 		return
 	}
-	if u.write(ctx, resumed) {
-		u.readback(ctx)
+	if u.write(ctx, resumed) && u.readback(ctx) && u.retag && u.recoverBeforeToken(ctx, resumed) {
+		u.writeToken(ctx)
 	}
 }
 
@@ -205,8 +206,11 @@ func (u *clusterUpdate) write(ctx context.Context, resumed resumable[clusterMode
 		return false
 	}
 	if !u.queued && !u.metadataChanged {
-		u.sendNothing(ctx, resumed)
-		return false
+		if !u.retag {
+			u.sendNothing(ctx, resumed)
+			return false
+		}
+		u.leftFailed = u.state.State.ValueString() == failedState
 	}
 	return u.awaitWrites(ctx)
 }

@@ -13,7 +13,7 @@ func (u *clusterUpdate) writeChanges(ctx context.Context) bool {
 	if u.resp.Diagnostics.HasError() {
 		return false
 	}
-	u.metadataChanged = metadataChanged || u.retag
+	u.metadataChanged = metadataChanged
 
 	if !u.awaitStoppedOperation(ctx) || !u.confirmGroupsRepair() {
 		return false
