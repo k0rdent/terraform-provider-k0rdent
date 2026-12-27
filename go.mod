@@ -1,11 +1,11 @@
 module github.com/k0rdent/terraform-provider-k0rdent
 
-// 1.26.11 is the first 1.26 with both the crypto/x509 certificate validation
-// fix and the net/http fix for GO-2026-6859, so a build from source can't pick
-// up an older 1.26. golang.org/x/net v0.60.0
+// 1.26.12 is the first 1.26 with the net/http fixes for GO-2026-7051 and
+// GO-2026-7052 (and the earlier crypto/x509 and GO-2026-6859 fixes), so a build
+// from source can't pick up an older 1.26. golang.org/x/net v0.64.0
 // sets the 1.26 floor itself: it declares `go 1.26.0`, and Go refuses to build
 // a module against a dependency that declares a newer version than it does.
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/google/uuid v1.6.0
@@ -75,13 +75,13 @@ require (
 	github.com/vmihailenco/msgpack/v5 v5.4.1 // indirect
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 	github.com/vmware-labs/yaml-jsonpath v0.3.2 // indirect
-	golang.org/x/crypto v0.57.0 // indirect
-	golang.org/x/mod v0.41.0 // indirect
-	golang.org/x/net v0.60.0 // indirect
-	golang.org/x/sync v0.23.0 // indirect
-	golang.org/x/sys v0.48.0 // indirect
-	golang.org/x/text v0.42.0 // indirect
-	golang.org/x/tools v0.49.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
+	golang.org/x/mod v0.42.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/tools v0.52.0 // indirect
 	google.golang.org/appengine v1.6.8 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect
 	google.golang.org/grpc v1.83.2 // indirect
