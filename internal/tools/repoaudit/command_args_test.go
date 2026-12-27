@@ -42,7 +42,6 @@ func TestProviderGosecPackageBoundaries(t *testing.T) {
 }
 
 func TestGosecAIXScansCurrentReleaseWithoutABasePackage(t *testing.T) {
-	t.Parallel()
 	root := t.TempDir()
 	scanner := filepath.Join(root, "scanner")
 	const script = `#!/bin/sh
@@ -57,6 +56,8 @@ printf '%s\n' '{"Golang errors":{},"Issues":[],"Stats":{"Files":1}}'
 	if err := os.MkdirAll(filepath.Join(root, "internal", "tools", "release"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
 	var out bytes.Buffer
 	a := auditSystem{root: root, stdout: &out, stderr: io.Discard}
 	binary := installedAudit{name: gosecAudit, path: scanner}

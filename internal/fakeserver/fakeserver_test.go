@@ -203,8 +203,9 @@ func stubFake(t *testing.T, script string) Options {
 }
 
 func TestStartReportsEarlyExit(t *testing.T) {
-	t.Parallel()
 	o := stubFake(t, "echo 'first line' >&2\nprintf '%8192s' x >&2\necho 'failed to listen' >&2\nexit 23\n")
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
 	var log strings.Builder
 	o.Log = &log
 	fake, err := Start(o)
@@ -220,13 +221,14 @@ func TestStartReportsEarlyExit(t *testing.T) {
 }
 
 func TestStartWaitsPastTenSecondsForURL(t *testing.T) {
-	t.Parallel()
 	var script strings.Builder
 	for _, name := range secretNames {
 		script.WriteString("echo " + name + "=stub >> \"$4\"\n")
 	}
 	script.WriteString("sleep 11\necho http://127.0.0.1:12345\nread -r line\n")
 	o := stubFake(t, script.String())
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
 	fake, err := start(o, startupTimeout, func(_ context.Context, host string) bool {
 		return host == "127.0.0.1:12345"
 	})
@@ -242,8 +244,9 @@ func TestStartWaitsPastTenSecondsForURL(t *testing.T) {
 }
 
 func TestStartReportsDetachedExit(t *testing.T) {
-	t.Parallel()
 	o := stubFake(t, "echo 'startup failed' >&2\nexit 1\n")
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
 	log, err := os.OpenFile(filepath.Join(t.TempDir(), "fake.log"), os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -257,8 +260,9 @@ func TestStartReportsDetachedExit(t *testing.T) {
 }
 
 func TestStartReportsLiveTimeout(t *testing.T) {
-	t.Parallel()
 	o := stubFake(t, "read -r line\n")
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
 	_, err := start(o, 100*time.Millisecond, probeTCP)
 	if err == nil || !strings.Contains(err.Error(), "100ms") || !strings.Contains(err.Error(), "still running") {
 		t.Fatalf("expected the wait and the live process in the error, got %v", err)

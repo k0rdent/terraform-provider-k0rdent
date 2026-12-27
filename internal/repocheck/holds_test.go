@@ -16,7 +16,7 @@ import (
 
 // hold is a vendor whose releases this repository takes nothing of for now,
 // why, and when someone has to look at it again. The rule is one: nothing the
-// vendor released on or after since, until the vendor confirms the fix.
+// vendor released on or after since, until the hold's until is met.
 // Dependabot can't filter by release date, so it holds every one of the
 // vendor's updates. The CLI version policy and make cli-pin hold only the
 // releases from since on.
@@ -27,6 +27,8 @@ type hold struct {
 	// or given a new date, so it can't stay on by being forgotten.
 	review time.Time
 	reason string
+	// until is what has to happen before the hold is lifted.
+	until  string
 	source string
 	// ignores are the dependency-name patterns .github/dependabot.yml
 	// ignores for the hold, by package ecosystem.
@@ -63,9 +65,11 @@ type hold struct {
 var holds = []hold{{
 	vendor: "HashiCorp",
 	since:  time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC),
-	review: time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC),
+	review: time.Date(2027, 1, 11, 0, 0, 0, 0, time.UTC),
 	reason: "HashiCorp's CI credentials, its release-signing keys among them, were reported leaked. " +
-		"Until HashiCorp confirms they're rotated, a new module or action can carry a valid signature and not be HashiCorp's",
+		"A new module or action could carry a valid signature and not be HashiCorp's",
+	until: "HashiCorp issues a new release-signing key, or it says automated upgrades are safe again " +
+		"and new Terraform releases are coming out",
 	source: "https://www.aikido.dev/blog/stolen-hashicorp-release-keys-users-at-risk",
 	ignores: map[string][]string{
 		"gomod":          {"github.com/hashicorp/*"},
@@ -116,6 +120,9 @@ func holdIgnoreProblems(raw []byte, holds []hold) []string {
 		if h.review.IsZero() || !h.review.After(h.since) {
 			problems = append(problems, fmt.Sprintf("the %s hold has no review date after %s", h.vendor, h.since.Format(time.DateOnly)))
 		}
+		if h.until == "" {
+			problems = append(problems, fmt.Sprintf("the %s hold doesn't say what ends it", h.vendor))
+		}
 		for eco, names := range h.ignores {
 			want[eco] = append(want[eco], names...)
 		}
@@ -144,9 +151,9 @@ func holdReviewProblems(now time.Time, holds []hold) []string {
 	for _, h := range holds {
 		if !now.Before(h.review) {
 			problems = append(problems, fmt.Sprintf("the %s hold on Dependabot updates, in force since %s, was due for review on %s. "+
-				"Reason: %s. Source: %s. If the vendor has confirmed the fix, lift it: delete it from internal/repocheck/holds_test.go "+
+				"Reason: %s. Source: %s. It ends when %s. If that has happened, lift it: delete it from internal/repocheck/holds_test.go "+
 				"and its ignore entries from .github/dependabot.yml. If not, set a new review date there.",
-				h.vendor, h.since.Format(time.DateOnly), h.review.Format(time.DateOnly), h.reason, h.source))
+				h.vendor, h.since.Format(time.DateOnly), h.review.Format(time.DateOnly), h.reason, h.source, h.until))
 		}
 	}
 	return problems
@@ -195,6 +202,11 @@ func TestHoldsMatchDependabotRefuse(t *testing.T) {
 	undated[0].review = time.Time{}
 	if p := holdIgnoreProblems([]byte(raw), undated); !slices.ContainsFunc(p, func(s string) bool { return strings.Contains(s, "no review date") }) {
 		t.Fatalf("a hold with no review date passed: %q", p)
+	}
+	endless := slices.Clone(holds)
+	endless[0].until = ""
+	if p := holdIgnoreProblems([]byte(raw), endless); !slices.ContainsFunc(p, func(s string) bool { return strings.Contains(s, "doesn't say what ends it") }) {
+		t.Fatalf("a hold with no end condition passed: %q", p)
 	}
 }
 

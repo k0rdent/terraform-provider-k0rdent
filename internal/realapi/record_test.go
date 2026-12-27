@@ -21,6 +21,8 @@ func TestMain(m *testing.M) {
 // treeFiles is a throwaway tree shaped like this repository, for what the
 // record's hashes cover.
 var treeFiles = map[string]string{
+	"internal/realapi/process_unix.go":      "package realapi\n",
+	"internal/realapi/process_windows.go":   "package realapi\n",
 	managedResourceFloor:                    "k0rdent_kubernetes_cluster\nk0rdent_network\n",
 	"ci/real-api/api-version":               "v1.3.0-rc.5\n",
 	"ci/fake-drift-accepted.json":           "[]\n",

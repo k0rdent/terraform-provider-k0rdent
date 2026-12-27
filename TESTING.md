@@ -304,8 +304,9 @@ CI tests the Terraform and OpenTofu versions one policy names, in
 
 A week is the release age `make pin-age-check` uses, and holds are in
 `internal/repocheck/holds_test.go`. The HashiCorp hold's rule is one:
-nothing HashiCorp released on or after 2026-12-05 until HashiCorp confirms
-its leaked credentials are rotated. Dependabot can't filter by date, so it
+nothing HashiCorp released on or after 2026-12-05 until HashiCorp issues a
+new release-signing key, or says automated upgrades are safe again and new
+Terraform releases are coming out. Dependabot can't filter by date, so it
 holds every HashiCorp update. This policy can, so it tests no Terraform
 release from 2026-12-05 on, and still moves to an older one, such as
 1.17.3. Lifting the hold lets both this policy and `make cli-pin` take

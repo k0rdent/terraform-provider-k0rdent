@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -29,15 +30,15 @@ func TestWalkthroughRecordsBlockedReplan(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(runDir, "full-everything-replan.log"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	bin := filepath.Join(root, "terraform")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // a successful Terraform stub
+	succeeds, err := exec.LookPath("true")
+	if err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
 	o := newOutput(&out, &out)
-	runner := &tfRun{o: o, bin: bin, dir: runDir}
+	runner := &tfRun{o: o, bin: succeeds, dir: runDir}
 	w := walkthroughRun{runner: runner, examples: examples, mode: kindFake, prefix: "test"}
-	err := w.run(context.Background(), fullEverything)
+	err = w.run(context.Background(), fullEverything)
 	if err == nil || !strings.Contains(err.Error(), "full-everything-replan.log") {
 		t.Errorf("walkthrough discarded the blocked replan: %v", err)
 	}

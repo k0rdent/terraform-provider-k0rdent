@@ -64,21 +64,9 @@ func readPathLists(tree string) (pathLists, error) {
 		return pathLists{}, fmt.Errorf("%s has no %s, which says what the real-API record's hashes cover. A tree from before it can't be checked: add the file and run make real-api-check on it", tree, pathsFile)
 	}
 	var l pathLists
-	var entries [][2]string
-	for _, line := range strings.Split(string(raw), "\n") {
-		kind, path := strings.TrimSpace(line), ""
-		if i := strings.IndexFunc(kind, unicode.IsSpace); i >= 0 {
-			kind, path = kind[:i], strings.TrimSpace(kind[i:])
-		}
-		switch {
-		case kind == "" || strings.HasPrefix(kind, "#"):
-			continue
-		case path == "":
-			return l, fmt.Errorf("%s: the %s line names no path", file, kind)
-		case strings.ContainsFunc(path, func(r rune) bool { return r == '#' || unicode.IsSpace(r) }):
-			return l, fmt.Errorf("%s: %q has a # or a space in its path. Put one path a line, and comments on lines of their own", file, kind+" "+path)
-		}
-		entries = append(entries, [2]string{kind, path})
+	entries, err := parseRecordPaths(file, raw)
+	if err != nil {
+		return l, err
 	}
 	matched := make([]bool, len(entries))
 	var wg sync.WaitGroup
@@ -109,6 +97,26 @@ func readPathLists(tree string) (pathLists, error) {
 		return l, fmt.Errorf("%s lists nothing for the fake hash", file)
 	}
 	return l, nil
+}
+
+func parseRecordPaths(file string, raw []byte) ([][2]string, error) {
+	var entries [][2]string
+	for _, line := range strings.Split(string(raw), "\n") {
+		kind, path := strings.TrimSpace(line), ""
+		if i := strings.IndexFunc(kind, unicode.IsSpace); i >= 0 {
+			kind, path = kind[:i], strings.TrimSpace(kind[i:])
+		}
+		switch {
+		case kind == "" || strings.HasPrefix(kind, "#"):
+			continue
+		case path == "":
+			return nil, fmt.Errorf("%s: the %s line names no path", file, kind)
+		case strings.ContainsFunc(path, func(r rune) bool { return r == '#' || unicode.IsSpace(r) }):
+			return nil, fmt.Errorf("%s: %q has a # or a space in its path. Put one path a line, and comments on lines of their own", file, kind+" "+path)
+		}
+		entries = append(entries, [2]string{kind, path})
+	}
+	return entries, nil
 }
 
 func (l pathLists) entries(kind string) []string {

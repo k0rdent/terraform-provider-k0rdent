@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -126,8 +125,8 @@ func privateDir(dir string) error {
 	if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
 		return fail("%s isn't a directory of its own. Refusing to use it as a private directory; point at another path", dir)
 	}
-	if sys, ok := st.Sys().(*syscall.Stat_t); !ok || int(sys.Uid) != os.Getuid() {
-		return fail("%s belongs to another user. Refusing to use it as a private directory; point at another path", dir)
+	if err := checkDirectoryOwnership(dir, st); err != nil {
+		return err
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return fail("could not make %s private: %v", dir, err)
@@ -178,7 +177,7 @@ func (r *tfRun) step(ctx context.Context, name, sub string, args ...string) erro
 	defer func() { _ = f.Close() }()
 	cmd := exec.Command(r.bin, append(args, flagNoColor)...) //nolint:gosec // the CLI under test
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = sub, r.env, f, f
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: r.ownGroup}
+	setProcessGroup(cmd, r.ownGroup)
 	start := time.Now()
 	if r.results != "" {
 		r.sayAt("%s started. Log: %s", label, log)
@@ -218,6 +217,10 @@ func (r *tfRun) step(ctx context.Context, name, sub string, args ...string) erro
 	}
 	code := exitCode(err)
 	appendLine(filepath.Join(r.dir, "steps"), fmt.Sprintf("%s %d", name, code))
+	return r.reportStep(label, log, start, code, stopped)
+}
+
+func (r *tfRun) reportStep(label, log string, start time.Time, code int, stopped bool) error {
 	switch {
 	case stopped:
 		r.result("STOP", label, "interrupted")

@@ -2,15 +2,14 @@ package main
 
 import "testing"
 
-// These are the added paths between fd93a8ac and d8575094. The workflow and
-// Makefile also changed, so exercise them separately from those new files.
+// Exercise individually added paths alongside changes to the workflow and Makefile.
 func TestPathsAddedOnMainBeforeRebase(t *testing.T) {
 	for _, tc := range []struct {
 		paths   []string
 		jobs    string
 		release bool
 	}{
-		{[]string{".changelog/92.txt", "internal/repocheck/docs_test.go", "scripts/generate-provider-docs.sh", ".github/workflows/ci.yml", "Makefile"}, everyJob, true},
+		{[]string{".changelog/92.txt", "internal/repocheck/docs_test.go", "scripts/generate-provider-docs.sh", ".github/workflows/ci.yml", "Makefile"}, everyPRJob, true},
 		{[]string{"internal/realapi/capture.go", "internal/realapi/capture_test.go", "internal/realapi/check_test.go", "internal/realapi/inventory_test.go"},
 			wholeTreeJobs + " " + goJobs + " " + lifecycleJobs + " docs real-api-record release-validation", false},
 		{[]string{"internal/tools/bench/bench_test.go", "internal/tools/bench/budget.go", "internal/tools/bench/config.go",
@@ -35,17 +34,15 @@ func TestPathsAddedOnMainBeforeRebase(t *testing.T) {
 	}
 }
 
-// The paths are the first-parent diffs of the 20 commits through fd93a8ac.
-// Keep the inputs in the test so it also runs in a shallow checkout. The
-// final three entries cover paths absent from those first-parent diffs.
+// Keep representative change sets in the test so it runs in a shallow checkout.
 func TestMainHistory(t *testing.T) {
-	for _, commit := range []struct {
+	for _, change := range []struct {
 		name          string
 		paths         []string
 		jobs          string
 		skipRehearsal bool
 	}{
-		{name: "fd93a8ac", jobs: everyJob, paths: []string{
+		{name: "comment-density-jobs", jobs: everyPRJob, paths: []string{
 			".github/workflows/ci.yml",
 			"Makefile",
 			"TESTING.md",
@@ -57,13 +54,13 @@ func TestMainHistory(t *testing.T) {
 			"internal/tools/scorecard/ratchets.go",
 			"internal/tools/scorecard/ratchets_test.go",
 		}},
-		{name: "db69e648", jobs: everyJob, paths: []string{
+		{name: "changelog-entry", jobs: everyPRJob, paths: []string{
 			".changelog/89.txt",
 		}},
-		{name: "4bbc2101", jobs: everyJob, paths: []string{
+		{name: "real-api-record", jobs: everyPRJob, paths: []string{
 			"ci/real-api/record.json",
 		}},
-		{name: "f6cbe99b", jobs: everyJob, paths: []string{
+		{name: "quality-ledgers", jobs: everyPRJob, paths: []string{
 			".github/workflows/ci.yml",
 			"Makefile",
 			"TESTING.md",
@@ -76,7 +73,7 @@ func TestMainHistory(t *testing.T) {
 			"internal/tools/commentratchet/main.go",
 			"internal/tools/commentratchet/main_test.go",
 		}},
-		{name: "f74fca1f", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "sdk-paging-examples", jobs: wholeTreeJobs + " " + productJobs + " test-sdk", paths: []string{
 			"internal/k0rdent/README.md",
 			"internal/k0rdent/behavior/offset.go",
 			"internal/k0rdent/behavior/page_test.go",
@@ -84,12 +81,12 @@ func TestMainHistory(t *testing.T) {
 			"internal/k0rdent/sdk/examples_test.go",
 			"internal/k0rdent/sdk_examples_test.go",
 		}},
-		{name: "01025f03", jobs: everyJob, paths: []string{
+		{name: "sdk-documentation", jobs: everyPRJob, paths: []string{
 			"internal/k0rdent/README.md",
 			"internal/k0rdent/sdk_examples_test.go",
 			"internal/repocheck/docs_pages_test.go",
 		}},
-		{name: "5d8a5c38", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "sdk-operation-split", jobs: wholeTreeJobs + " " + productJobs + " test-sdk", paths: []string{
 			"internal/k0rdent/addresspool/operations.go",
 			"internal/k0rdent/auth.go",
 			"internal/k0rdent/behavior/call_page.go",
@@ -181,7 +178,7 @@ func TestMainHistory(t *testing.T) {
 			"internal/k0rdent/webhook/subscription.go",
 			"internal/k0rdent/webhook/write.go",
 		}},
-		{name: "93ae9dbd", jobs: everyJob, paths: []string{
+		{name: "sensitive-value-boundaries", jobs: everyPRJob, paths: []string{
 			".github/workflows/ci.yml",
 			"Makefile",
 			"ci/deadcode-kept.tsv",
@@ -208,27 +205,27 @@ func TestMainHistory(t *testing.T) {
 			"main.go",
 			"main_test.go",
 		}},
-		{name: "9c99355b", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "sdk-wide-values", jobs: wholeTreeJobs + " " + productJobs + " test-sdk", paths: []string{
 			"internal/k0rdent/sdk/wide_values_test.go",
 		}},
-		{name: "7d1dc471", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "sdk-resource-scopes", jobs: wholeTreeJobs + " " + productJobs + " test-sdk", paths: []string{
 			"internal/k0rdent/sdk/service_account_scope_test.go",
 			"internal/k0rdent/sdk/subnet_scope_test.go",
 		}},
-		{name: "ec05d5af", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "network-and-subnet", jobs: wholeTreeJobs + " " + productJobs + " test-sdk", paths: []string{
 			"internal/k0rdent/network/client_test.go",
 			"internal/k0rdent/subnet/client.go",
 		}},
-		{name: "4d77dcf0", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "sdk-wait", jobs: wholeTreeJobs + " " + productJobs + " test-sdk", paths: []string{
 			"internal/k0rdent/sdk/wait.go",
 			"internal/k0rdent/sdk/wait_test.go",
 		}},
-		{name: "f7360e97", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "project-lifecycle", jobs: wholeTreeJobs + " " + productJobs + " test-sdk", paths: []string{
 			"internal/k0rdent/project/client.go",
 			"internal/k0rdent/project/client_test.go",
 			"internal/provider/project_lifecycle_internal_test.go",
 		}},
-		{name: "2db1c03c", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "authentication-and-retry", jobs: wholeTreeJobs + " " + productJobs + " test-sdk", paths: []string{
 			"docs/adr/0003-provider-owned-lifecycle.md",
 			"docs/adr/0007-sensitive-value-boundaries.md",
 			"internal/k0rdent/auth.go",
@@ -242,10 +239,10 @@ func TestMainHistory(t *testing.T) {
 			"internal/provider/retry.go",
 			"internal/provider/retry_internal_test.go",
 		}},
-		{name: "4d18965b", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "sdk-client-test", jobs: wholeTreeJobs + " " + productJobs + " test-sdk", paths: []string{
 			"internal/k0rdent/sdk/client_test.go",
 		}},
-		{name: "05806d9b", jobs: everyJob, paths: []string{
+		{name: "request-and-kubeconfig", jobs: everyPRJob, paths: []string{
 			"ci/comment-lines.tsv",
 			"internal/k0rdent/behavior/request.go",
 			"internal/k0rdent/kubeconfig/reader.go",
@@ -253,36 +250,36 @@ func TestMainHistory(t *testing.T) {
 			"internal/provider/readiness_internal_test.go",
 			"internal/provider/transport.go",
 		}},
-		{name: "4d486e49", jobs: everyJob, paths: []string{
+		{name: "provider-schema-docs", jobs: everyPRJob, paths: []string{
 			"ci/comment-lines.tsv",
 			"internal/provider/config.go",
 			"internal/provider/schema_docs_pages.go",
 		}},
-		{name: "bf73c0e8", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "request-and-kubeconfig-wait", jobs: wholeTreeJobs + " " + productJobs + " test-sdk", paths: []string{
 			"internal/k0rdent/behavior/request.go",
 			"internal/k0rdent/sdk/client_test.go",
 			"internal/provider/kubeconfig_wait_internal_test.go",
 		}},
-		{name: "54795b55", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "vpc-security-groups", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
 			"internal/provider/resource_vpc_security_groups.go",
 			"internal/provider/vpc_security_groups_internal_test.go",
 		}},
-		{name: "053ce9a6", jobs: wholeTreeJobs + " " + productJobs, paths: []string{
+		{name: "kubeconfig-reader", jobs: wholeTreeJobs + " " + productJobs + " test-sdk", paths: []string{
 			"internal/k0rdent/kubeconfig/reader.go",
 			"internal/k0rdent/sdk/client_test.go",
 		}},
 		{name: "walkthrough-example", paths: []string{"examples/walkthrough/full/main.tf"},
-			jobs: wholeTreeJobs + " docs testacc testacc-opentofu against-fake plan-quality real-api-hardware", skipRehearsal: true},
+			jobs: wholeTreeJobs + " docs test testacc testacc-opentofu against-fake plan-quality real-api-hardware test-slow", skipRehearsal: true},
 		{name: "formal-go", paths: []string{"formal/drift/main.go"},
 			jobs: wholeTreeJobs + " " + goJobs + " formal", skipRehearsal: true},
 		{name: "release-tool", paths: []string{"internal/tools/release/artifacts.go"},
 			jobs: wholeTreeJobs + " " + goJobs + " release-validation"},
 	} {
-		t.Run(commit.name, func(t *testing.T) {
-			got := selectPaths(commit.paths)
-			requireExactJobs(t, got, commit.jobs)
-			if got.Release == commit.skipRehearsal {
-				t.Errorf("release rehearsal = %t, want %t", got.Release, !commit.skipRehearsal)
+		t.Run(change.name, func(t *testing.T) {
+			got := selectPaths(change.paths)
+			requireExactJobs(t, got, change.jobs)
+			if got.Release == change.skipRehearsal {
+				t.Errorf("release rehearsal = %t, want %t", got.Release, !change.skipRehearsal)
 			}
 		})
 	}

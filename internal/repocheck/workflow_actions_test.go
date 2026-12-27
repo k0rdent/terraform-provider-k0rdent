@@ -16,7 +16,7 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// workflowActionProblems refuses six things in .github/ under root:
+// workflowActionProblems refuses seven things in .github/ under root:
 //
 //  1. A `uses:` that names a tag or a branch. A tag moves, and the job may
 //     hold the App key or the signing key. Pin a full commit with a
@@ -28,14 +28,15 @@ import (
 //  4. A release toolchain named anywhere but .go-release-version, or a `make
 //     vulncheck` that doesn't scan under it. govulncheck only reports
 //     standard library advisories for the Go it runs under.
-//  5. A Terraform or OpenTofu not from ./.github/actions/install-cli, which
-//     checks it against ci/pinned-downloads.txt, or not at an exact version.
-//     Versions other than TESTING.md's two current releases and one pinned
-//     Terraform line, a matrix check name that doesn't show the version, or
-//     a job outside the matrix on an older one.
+//  5. A Terraform or OpenTofu installed outside make install-cli, which
+//     checks it against ci/pinned-downloads.txt. A caller that loses the
+//     verified CLI path, a version outside TESTING.md's supported set, a
+//     matrix check name that hides the version, or a job outside the
+//     matrix on an older version.
 //  6. Third-party Go validation or another action running while the release
 //     job holds its secret key. Signature validation uses a public keyring
 //     after the secret keyring and its agent are gone.
+//  7. A cache in a release run, or a CI cache save outside a push to main.
 func workflowActionProblems(root string) []string {
 	w, err := readWorkflows(root)
 	if err != nil {
@@ -50,7 +51,9 @@ func workflowActionProblems(root string) []string {
 	signingCleanupProblems(w, report)
 	releaseSigningToolProblems(w, report)
 	releaseToolchainProblems(w, report)
+	workflowCacheProblems(w, report)
 	cliInstallProblems(w, report)
+	workflowCLIPathProblems(w, report)
 	cliVersionProblems(w, "terraform", report)
 	cliVersionProblems(w, "tofu", report)
 	return problems
@@ -400,20 +403,14 @@ func shellCommandBeforeComment(line string) string {
 	return line
 }
 
-// directCLIDownload is a step that fetches a CLI from its release site
-// itself, around install-cli.
+// directCLIDownload matches a CLI release site used by a workflow step.
 var directCLIDownload = regexp.MustCompile(`releases\.hashicorp\.com|get\.opentofu\.org|github\.com/opentofu/opentofu/releases/download`)
 
-// installCLI is the one step that installs Terraform or OpenTofu.
-const installCLI = "./.github/actions/install-cli"
+const installCLI = "make install-cli"
 
-// cliInstallProblems is rule 5's first half. setup-terraform and
-// setup-opentofu take an archive on the release's own signature, which a
-// leaked signing key can make for a replaced one. install-cli checks it
-// against the SHA-256 in ci/pinned-downloads.txt, and refuses a version that
-// isn't pinned there.
+// setup-terraform and setup-opentofu trust the release's signature. The
+// Make target uses the SHA-256 in ci/pinned-downloads.txt.
 func cliInstallProblems(w workflowFiles, report reportFunc) {
-	keys := regexp.MustCompile(`(terraform|tofu)_version["']?\s*:`)
 	for _, f := range w.files {
 		for _, s := range workflowSteps(w.text[f]) {
 			for _, action := range []string{"hashicorp/setup-terraform", "opentofu/setup-opentofu"} {
@@ -424,29 +421,16 @@ func cliInstallProblems(w workflowFiles, report reportFunc) {
 			if m := directCLIDownload.FindString(s.text); m != "" {
 				report("%s:%d downloads from %s. Install the CLI with %s, which checks its archive against the pinned SHA-256", w.rel(f), s.line, m, installCLI)
 			}
-			if usesLocal(installCLI).MatchString(s.text) && len(keys.FindAllString(s.text, -1)) != 1 {
-				report("%s:%d uses %s but doesn't set exactly one of terraform_version and tofu_version", w.rel(f), s.line, installCLI)
-			}
 		}
 	}
 }
 
-// cliVersionProblems is rule 5 for one CLI: Terraform or OpenTofu pinned to
-// exact versions. Each runs the two releases TESTING.md names: an acceptance
-// matrix of both, its check names showing which, and every other job on the
-// newer one. Which releases are newest needs the network, so the nightly's
-// make cli-releases-check holds that, not this.
+// cliVersionProblems checks that the acceptance matrices cover the versions
+// in TESTING.md and jobs outside the matrices use the newer release.
 func cliVersionProblems(w workflowFiles, name string, report reportFunc) {
-	key := name + "_version"
-	pinnedKey := regexp.MustCompile(key + `["']?\s*:\s*(["']?[0-9]+\.[0-9]+\.[0-9]+["']?(\s|$)|\$\{\{\s*matrix\.` + name + `\s*\}\})`)
-	anyKey := regexp.MustCompile(key + `["']?\s*:`)
+	key := strings.ToUpper(name) + "_VERSION"
 	var pinned, listed []string
 	for _, f := range w.files {
-		for _, s := range workflowSteps(w.text[f]) {
-			if usesLocal(installCLI).MatchString(s.text) && anyKey.MatchString(s.text) && !pinnedKey.MatchString(s.text) {
-				report("%s:%d uses %s but doesn't pin %s to an exact version such as 1.2.3", w.rel(f), s.line, installCLI, key)
-			}
-		}
 		pinned = append(pinned, pinnedVersions(w.text[f], key)...)
 		listed = append(listed, matrixVersions(w, f, name, key, report)...)
 	}
@@ -554,11 +538,6 @@ var (
 
 func usesAction(action string) *regexp.Regexp {
 	return regexp.MustCompile(`uses["']?\s*:\s*["']?` + regexp.QuoteMeta(action) + `@`)
-}
-
-// usesLocal matches a step that uses the action at path in this repository.
-func usesLocal(path string) *regexp.Regexp {
-	return regexp.MustCompile(`(?m)uses["']?\s*:\s*["']?` + regexp.QuoteMeta(path) + `["']?\s*$`)
 }
 
 func keyFalse(key string) *regexp.Regexp {
@@ -843,6 +822,12 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		// wrote, both by saying so and by leaving setup-go's default on.
 		{"a signing job that restores a cache", []workflowEdit{{"workflows/release-dispatch.yml", `(go-version-file: \.go-release-version\n\s+cache:) false(\n\s+# goreleaser shells out)`, "${1} true${2}"}}, "sets up Go with a cache"},
 		{"a signing job on setup-go's default cache", []workflowEdit{{"workflows/release-dispatch.yml", `(go-version-file: \.go-release-version)\n\s+cache: false\n(\s+# goreleaser shells out)`, "${1}\n${2}"}}, "sets up Go with a cache"},
+		{"setup-go's cache in full CI", []workflowEdit{{"workflows/ci.yml", `cache: false`, "cache: true"}}, "lets setup-go restore and save a cache in a release run"},
+		{"a combined restore and save in CI", []workflowEdit{{"workflows/ci.yml", `uses: actions/cache/restore@`, "uses: actions/cache@"}}, "uses a cache that restores and saves together"},
+		{"a restore in reusable CI", []workflowEdit{{"workflows/ci.yml", regexp.QuoteMeta(cacheReadIf), strings.TrimPrefix(cacheReadIf, noReleaseIf)}}, "can restore a cache in the release gate"},
+		{"a restore on pushes to release branches", []workflowEdit{{"workflows/ci.yml", regexp.QuoteMeta(cacheReadIf), noReleaseIf + "(github.event_name == 'pull_request' || github.event_name == 'push')"}}, "or on a release branch push"},
+		{"a cache save on pull requests", []workflowEdit{{"workflows/ci.yml", regexp.QuoteMeta(cacheWriteIf), cacheReadIf}}, "can save a cache outside a direct push to main"},
+		{"a lint cache in the release gate", []workflowEdit{{"workflows/ci.yml", `skip-cache: true`, "skip-cache: false"}}, "lets golangci-lint cache in a release run"},
 		// The release toolchain written into a CI job, where it can drift
 		// from the file.
 		{"a literal release Go version", []workflowEdit{{"workflows/ci.yml", `go-version-file: \.go-release-version`, `go-version: "1.27.2"`}}, `sets go-version to '"1.27.2"'`},
@@ -859,19 +844,24 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		}, "doesn't scan under the release toolchain"},
 		{"a release Go version not read from its file", []workflowEdit{{"../Makefile", `(?m)^RELEASE_GO_VERSION \?= .*$`, "RELEASE_GO_VERSION ?= 1.27.2"}}, "doesn't read RELEASE_GO_VERSION from .go-release-version"},
 		{"a vulncheck job that doesn't run make vulncheck", []workflowEdit{{"workflows/ci.yml", `run: make vulncheck`, "run: go vet ./..."}}, "vulncheck job doesn't run make vulncheck"},
+		{"the CLI installer changes later steps' PATH", []workflowEdit{{"../Makefile", `(?m)^(install-cli:[^\n]*\n)`, "${1}\techo changed >> \"$$$$GITHUB_PATH\"\n"}}, "changes PATH for later steps"},
+		{"a CLI installed without the Make target", []workflowEdit{{"workflows/nightly.yml", `run: make install-cli`, `run: go run ./internal/tools/repoaudit install-cli terraform "$$TERRAFORM_VERSION"`}}, "must install the CLI with make install-cli"},
+		{"a CLI version interpolated into the script", []workflowEdit{{"workflows/ci.yml", `(?s)(TERRAFORM_VERSION: \$\{\{ matrix\.terraform \}\}\n\s+run: make install-cli)`, `${1} TERRAFORM_VERSION=$${{ matrix.terraform }}`}}, "pass the CLI version through env"},
+		{"Make recipes losing the checked CLI", []workflowEdit{{"../Makefile", regexp.QuoteMeta(useVerifiedCLI), "# use the default PATH"}}, "Makefile does not use the workflow's verified CLI directory"},
+		{"a CLI caller selecting a different installed version", []workflowEdit{{"workflows/ci.yml", `/\.tools/cli/terraform-1\.17\.3`, "/.tools/cli/terraform-1.16.7"}}, "does not select the directory of the CLI it installed"},
 		// An unpinned CLI. A run measured against whatever shipped that day
 		// can't tell a red nightly from a new CLI.
-		{"an install with no version", []workflowEdit{{"workflows/nightly.yml", `\n\s+terraform_version: "[^"]*"`, ""}}, "doesn't set exactly one of terraform_version and tofu_version"},
-		{"an OpenTofu install with no version", []workflowEdit{{"workflows/nightly.yml", `\n\s+tofu_version: "[^"]*"`, ""}}, "doesn't set exactly one of terraform_version and tofu_version"},
-		{"an install that names both CLIs", []workflowEdit{{"workflows/nightly.yml", `(\n\s+)tofu_version: "([^"]*)"`, `${1}tofu_version: "${2}"${1}terraform_version: "1.17.2"`}}, "doesn't set exactly one of terraform_version and tofu_version"},
-		{"an install with an empty version", []workflowEdit{{"workflows/nightly.yml", `tofu_version: "[^"]*"`, `tofu_version: ""`}}, "doesn't pin tofu_version"},
+		{"an install with no version", []workflowEdit{{"workflows/nightly.yml", `\n\s+TERRAFORM_VERSION: "[^"]*"`, ""}}, "doesn't set exactly one of TERRAFORM_VERSION and TOFU_VERSION"},
+		{"an OpenTofu install with no version", []workflowEdit{{"workflows/nightly.yml", `\n\s+TOFU_VERSION: "[^"]*"`, ""}}, "doesn't set exactly one of TERRAFORM_VERSION and TOFU_VERSION"},
+		{"an install that names both CLIs", []workflowEdit{{"workflows/nightly.yml", `(\n\s+)TOFU_VERSION: "([^"]*)"`, `${1}TOFU_VERSION: "${2}"${1}TERRAFORM_VERSION: "1.17.2"`}}, "doesn't set exactly one of TERRAFORM_VERSION and TOFU_VERSION"},
+		{"an install with an empty version", []workflowEdit{{"workflows/nightly.yml", `TOFU_VERSION: "[^"]*"`, `TOFU_VERSION: ""`}}, "doesn't pin TOFU_VERSION"},
 		// The setup actions download on the release's own signature, which a
 		// leaked key can make for a replaced archive.
-		{"setup-terraform", []workflowEdit{{"workflows/ci.yml", `uses: \./\.github/actions/install-cli`, "uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1"}}, "uses hashicorp/setup-terraform. Install the CLI with"},
+		{"setup-terraform", []workflowEdit{{"workflows/ci.yml", `run: make install-cli`, "uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1"}}, "uses hashicorp/setup-terraform. Install the CLI with"},
 		{"a download around install-cli", []workflowEdit{{"workflows/nightly.yml", `run: make demo`, "run: curl -fsSLO https://releases.hashicorp.com/terraform/1.17.2/terraform_1.17.2_linux_amd64.zip && make demo"}}, "downloads from releases.hashicorp.com"},
-		{"setup-opentofu", []workflowEdit{{"workflows/nightly.yml", `(?s)(tofu.*?)uses: \./\.github/actions/install-cli`, "${1}uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4  # v2.0.2"}}, "uses opentofu/setup-opentofu. Install the CLI with"},
+		{"setup-opentofu", []workflowEdit{{"workflows/nightly.yml", `(?s)(tofu.*?)run: make install-cli`, "${1}uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4  # v2.0.2"}}, "uses opentofu/setup-opentofu. Install the CLI with"},
 		// A range is no pin either.
-		{"a terraform_version range", []workflowEdit{{"workflows/ci.yml", `terraform_version: "[0-9][^"]*"`, `terraform_version: "~1.16"`}}, "doesn't pin terraform_version"},
+		{"a TERRAFORM_VERSION range", []workflowEdit{{"workflows/ci.yml", `TERRAFORM_VERSION: "[0-9][^"]*"`, `TERRAFORM_VERSION: "~1.16"`}}, "doesn't pin TERRAFORM_VERSION"},
 		{"a terraform matrix range", []workflowEdit{{"workflows/ci.yml", `terraform: \["1\.16\.\d+"`, `terraform: ["1.16.*"`}}, `lists terraform "1.16.*"`},
 		// Two versions under one check name measure two things and report one.
 		{"a matrix check name without its version", []workflowEdit{{"workflows/ci.yml", `(?m)^(    name: [^\n]*acceptance under Terraform) \$\{\{ matrix\.terraform \}\}("?)$`, "${1}${2}"}}, "doesn't show"},
@@ -882,14 +872,14 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		{"two patches of one minor", []workflowEdit{{"workflows/ci.yml", `terraform: \["1\.16\.\d+"`, `terraform: ["1.17.0"`}}, "aren't two adjacent minor releases"},
 		// A job outside the matrix on the older release tests what the
 		// matrix already covers and skips the newer one.
-		{"a job outside the matrix on the older release", []workflowEdit{{"workflows/nightly.yml", `terraform_version: "[^"]*"`, `terraform_version: "1.16.7"`}}, "not the newer release"},
+		{"a job outside the matrix on the older release", []workflowEdit{{"workflows/nightly.yml", `TERRAFORM_VERSION: "[^"]*"`, `TERRAFORM_VERSION: "1.16.7"`}}, "not the newer release"},
 		// OpenTofu follows the same rule, with its own matrix.
 		{"a tofu matrix range", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+"`, `tofu: ["1.12.*"`}}, `lists tofu "1.12.*"`},
 		{"a tofu matrix check name without its version", []workflowEdit{{"workflows/ci.yml", `(?m)^(    name: [^\n]*acceptance under OpenTofu) \$\{\{ matrix\.tofu \}\}("?)$`, "${1}${2}"}}, "doesn't show ${{ matrix.tofu }}"},
 		{"an older tofu line dropped", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+", `, `tofu: [`}}, "acceptance matrix must include the previous supported minor line"},
 		{"three tofu versions", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+",`, `tofu: ["1.11.6", "1.12.12",`}}, "pin 3 tofu versions"},
 		{"tofu versions two minors apart", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+"`, `tofu: ["1.11.6"`}}, "pin tofu 1.11.6 and "},
-		{"a tofu job outside the matrix on the older release", []workflowEdit{{"workflows/nightly.yml", `tofu_version: "[^"]*"`, `tofu_version: "1.12.12"`}}, "pins tofu 1.12.12, not the newer release"},
+		{"a tofu job outside the matrix on the older release", []workflowEdit{{"workflows/nightly.yml", `TOFU_VERSION: "[^"]*"`, `TOFU_VERSION: "1.12.12"`}}, "pins tofu 1.12.12, not the newer release"},
 		{"no workflows at all", []workflowEdit{{"workflows", "", ""}, {"actions", "", ""}}, "no workflow files under"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

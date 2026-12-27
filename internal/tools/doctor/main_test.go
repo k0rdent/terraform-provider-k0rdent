@@ -39,7 +39,7 @@ func doctorWith(t *testing.T, osName string, extra []string, path string, dirs .
 // Doctor must not green-light golangci-lint v1, or a v2 built with a Go
 // older than go.mod.
 func TestDoctorRefusesAnOldLinter(t *testing.T) {
-	t.Parallel()
+	// Set up each executable before calling doctor in this serial test.
 	path := os.Getenv("PATH")
 	for _, c := range []struct {
 		name, version string
@@ -88,7 +88,6 @@ func TestDoctorRefusesAnOldLinter(t *testing.T) {
 // several lines, a full registry address, an empty file, a directory with no
 // binary in it, and a file that isn't there.
 func TestDoctorReadsTheDevOverride(t *testing.T) {
-	t.Parallel()
 	ok := stubLint(t, "golangci-lint has version 2.13.2 built with go1.26.12 from abc on 2025-01-01")
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bin")
@@ -101,6 +100,8 @@ func TestDoctorReadsTheDevOverride(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "terraform-provider-path"), []byte("#!/bin/sh\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
 	looksLikeBin := filepath.Join(dir, "contains-directory")
 	if err := os.MkdirAll(filepath.Join(looksLikeBin, "terraform-provider-k0rdent"), 0o700); err != nil {
 		t.Fatal(err)
@@ -116,27 +117,32 @@ func TestDoctorReadsTheDevOverride(t *testing.T) {
 		{"mirror after empty override", fmt.Sprintf("provider_installation {\n  dev_overrides {\n  } # no overrides\n  filesystem_mirror { \"path\" = %q }\n}", bin), "has no dev override in it"},
 		{"no binary", "provider_installation {\n  dev_overrides {\n    \"k0rdent/k0rdent\" = \"" + filepath.Join(dir, "nowhere") + "\"\n  }\n}", "names a directory with no provider binary"},
 	} {
-		rc := filepath.Join(dir, strings.ReplaceAll(c.name, " ", "-")+".rc")
-		if err := os.WriteFile(rc, []byte(c.body+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		out, code := doctorWith(t, "darwin", []string{"TF_CLI_CONFIG_FILE=" + rc}, os.Getenv("PATH"), ok)
-		if !strings.Contains(out, c.want) {
-			t.Errorf("override case %s did not report %q\n%s", c.name, c.want, out)
-		}
-		if c.name == "empty" && (!strings.Contains(out, "normal registry") ||
-			!strings.Contains(out, "local development build") || strings.Contains(out, "never published")) {
-			t.Errorf("empty override advice is wrong\n%s", out)
-		}
-		if c.name == "invalid HCL before mapping" && (code == 0 ||
-			!strings.Contains(out, rc+":1,1") || !strings.Contains(out, "Invalid character") ||
-			!strings.Contains(out, "Fix the syntax") || strings.Contains(out, "dev override resolves")) {
-			t.Errorf("invalid override diagnostic or exit code %d is wrong\n%s", code, out)
-		}
+		checkDoctorDevOverride(t, dir, ok, c.name, c.body, c.want)
 	}
 	out, code := doctorWith(t, "darwin", []string{"TF_CLI_CONFIG_FILE=" + filepath.Join(dir, "absent.rc")}, os.Getenv("PATH"), ok)
 	if !strings.Contains(out, "points at a file that is not there") || code == 0 {
 		t.Errorf("a missing TF_CLI_CONFIG_FILE was not reported, or didn't fail tier 1\n%s", out)
+	}
+}
+
+func checkDoctorDevOverride(t *testing.T, dir, linter, name, body, want string) {
+	t.Helper()
+	rc := filepath.Join(dir, strings.ReplaceAll(name, " ", "-")+".rc")
+	if err := os.WriteFile(rc, []byte(body+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, code := doctorWith(t, "darwin", []string{"TF_CLI_CONFIG_FILE=" + rc}, os.Getenv("PATH"), linter)
+	if !strings.Contains(out, want) {
+		t.Errorf("override case %s did not report %q\n%s", name, want, out)
+	}
+	if name == "empty" && (!strings.Contains(out, "normal registry") ||
+		!strings.Contains(out, "local development build") || strings.Contains(out, "never published")) {
+		t.Errorf("empty override advice is wrong\n%s", out)
+	}
+	if name == "invalid HCL before mapping" && (code == 0 ||
+		!strings.Contains(out, rc+":1,1") || !strings.Contains(out, "Invalid character") ||
+		!strings.Contains(out, "Fix the syntax") || strings.Contains(out, "dev override resolves")) {
+		t.Errorf("invalid override diagnostic or exit code %d is wrong\n%s", code, out)
 	}
 }
 
@@ -145,7 +151,6 @@ func TestDoctorReadsTheDevOverride(t *testing.T) {
 // a check that waited for a real kind miss asserted nothing. Instead, on any
 // host, the doctor is told it's on Linux and kind is hidden from PATH.
 func TestDoctorGivesLinuxHints(t *testing.T) {
-	t.Parallel()
 	mirrors := t.TempDir()
 	var path []string
 	for i, dir := range filepath.SplitList(os.Getenv("PATH")) {
@@ -155,6 +160,8 @@ func TestDoctorGivesLinuxHints(t *testing.T) {
 		path = append(path, dir)
 	}
 	ok := stubLint(t, "golangci-lint has version 2.13.2 built with go1.26.12 from abc on 2025-01-01")
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
 	out, _ := doctorWith(t, "linux", nil, strings.Join(path, string(os.PathListSeparator)), ok)
 	if !strings.Contains(out, "kind is not on PATH") {
 		t.Fatalf("kind was hidden from PATH and the doctor did not report it\n%s", out)
@@ -168,7 +175,6 @@ func TestDoctorGivesLinuxHints(t *testing.T) {
 }
 
 func TestDoctorSucceedsOnAReadyHost(t *testing.T) {
-	t.Parallel()
 	dir := t.TempDir()
 	scripts := map[string]string{
 		"make":      "#!/bin/sh\nprintf 'GNU Make 4.4\\n'\n",
@@ -180,8 +186,10 @@ func TestDoctorSucceedsOnAReadyHost(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	out, code := doctorWith(t, "darwin", nil, t.TempDir(), dir,
-		stubLint(t, "golangci-lint has version 2.13.2 built with go1.26.12 from abc on 2025-01-01"))
+	lint := stubLint(t, "golangci-lint has version 2.13.2 built with go1.26.12 from abc on 2025-01-01")
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
+	out, code := doctorWith(t, "darwin", nil, t.TempDir(), dir, lint)
 	if code != 0 || !strings.Contains(out, "Tier 1 is ready") {
 		t.Fatalf("a fully provisioned tier 1 exited %d:\n%s", code, out)
 	}
@@ -225,12 +233,13 @@ func TestDoctorFailsTierOneOnAMissingTool(t *testing.T) {
 }
 
 func TestDoctorNamesRealAPIStackForLowCPU(t *testing.T) {
-	t.Parallel()
 	dir := t.TempDir()
 	script := "#!/bin/sh\ncase \"$1\" in\n  version) printf '27.0\\n' ;;\n  info) printf '4\\n' ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
 	out, _ := doctorWith(t, "darwin", nil, t.TempDir(), dir)
 	if !strings.Contains(out, "make real-api-stack") || strings.Contains(out, "kind-up") {
 		t.Fatalf("low-CPU advice names the wrong target:\n%s", out)
@@ -238,7 +247,6 @@ func TestDoctorNamesRealAPIStackForLowCPU(t *testing.T) {
 }
 
 func TestDoctorMakefileHintsWhenGoIsTooOld(t *testing.T) {
-	t.Parallel()
 	dir := t.TempDir()
 	script := `#!/bin/sh
 if [ "$1" = env ]; then
@@ -257,6 +265,8 @@ exit 0
 	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
 	cmd := exec.Command("make", "--no-print-directory", "-C", repo, "doctor")
 	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "GOTOOLCHAIN=local")
 	out, err := cmd.CombinedOutput()

@@ -57,8 +57,7 @@ func cliVersionsInWorkflows(workflows map[string]string) []string {
 			if node.Kind == yaml.MappingNode {
 				for i := 0; i+1 < len(node.Content); i += 2 {
 					key, value := node.Content[i], node.Content[i+1]
-					versionKey := strings.ToUpper(key.Value)
-					if tool := strings.ToLower(strings.TrimSuffix(versionKey, "_VERSION")); (tool == "terraform" || tool == "tofu") && value.Kind == yaml.ScalarNode && strings.HasSuffix(versionKey, "_VERSION") && !strings.Contains(value.Value, "${{") {
+					if tool := strings.ToLower(strings.TrimSuffix(key.Value, "_VERSION")); (tool == "terraform" || tool == "tofu") && value.Kind == yaml.ScalarNode && strings.HasSuffix(key.Value, "_VERSION") && !strings.Contains(value.Value, "${{") {
 						found = append(found, tool+" "+value.Value)
 					}
 					if (key.Value == "terraform" || key.Value == "tofu") && value.Kind == yaml.SequenceNode {
@@ -151,8 +150,9 @@ func TestUnpinnedCLIsRefuse(t *testing.T) {
 	workflows, pins := readWorkflowFiles(t), readPins(t)
 	for name, edit := range map[string]struct{ pattern, replace, want string }{
 		"a matrix entry":       {`terraform: \["1\.16\.7"`, `terraform: ["1.16.6"`, "terraform 1.16.6 has no lines"},
-		"an install input":     {`tofu_version: "1\.13\.11"`, `tofu_version: "1.13.10"`, "tofu 1.13.10 has no lines"},
-		"a single-job version": {`terraform_version: "1\.17\.3"`, `terraform_version: "1.17.4"`, "terraform 1.17.4 has no lines"},
+		"an install input":     {`TOFU_VERSION: "1\.13\.11"`, `TOFU_VERSION: "1.13.10"`, "tofu 1.13.10 has no lines"},
+		"a single-job version": {`TERRAFORM_VERSION: "1\.17\.3"`, `TERRAFORM_VERSION: "1.17.4"`, "terraform 1.17.4 has no lines"},
+		"a prerelease input":   {`TERRAFORM_VERSION: "1\.17\.3"`, `TERRAFORM_VERSION: "1.17.3-rc.1"`, "terraform 1.17.3-rc.1 has no lines"},
 		"an OpenTofu matrix":   {`tofu: \["1\.12\.13"`, `tofu: ["1.12.12"`, "tofu 1.12.12 has no lines"},
 	} {
 		t.Run(name, func(t *testing.T) {

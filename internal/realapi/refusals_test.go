@@ -586,13 +586,14 @@ exit 0`)
 }
 
 func TestLiveQuotesRecoveryCommand(t *testing.T) {
-	t.Parallel()
 	home := t.TempDir()
 	work := filepath.Join(home, "working directory")
 	if err := os.Mkdir(work, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	tf := stub(t, t.TempDir(), "tf outside PATH", "exit 1")
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
 	var out bytes.Buffer
 	l := &live{o: newOutput(&out, &out), bin: tf, dir: work, rc: filepath.Join(home, "cli's config"),
 		runDir: filepath.Join(home, "kept state"), cluster: "example", outOfState: "r1/p1/example"}

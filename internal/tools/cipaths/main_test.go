@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -26,11 +25,12 @@ func selectedJobs(s selection) []string {
 	return out
 }
 
-const wholeTreeJobs = "tracked-ignored records public-text secrets test fixture-quality"
-const goJobs = "testacc testacc-opentofu build sonar-quality lint vulncheck vulncheck-binary gosec-budget code-size"
+const wholeTreeJobs = "tracked-ignored records public-text secrets fixture-quality"
+const goJobs = "testacc testacc-opentofu build sonar-quality lint vulncheck vulncheck-binary gosec-budget test code-size"
 const lifecycleJobs = "real-api-hardware against-fake formal plan-quality upgrade upgrade-tofu"
-const productJobs = goJobs + " " + lifecycleJobs + " real-api-record docs release-validation"
-const everyJob = wholeTreeJobs + " " + productJobs + " workflow-audit osv release-checkout"
+const productJobs = goJobs + " " + lifecycleJobs + " real-api-record docs release-validation test-slow"
+const everyPRJob = wholeTreeJobs + " " + productJobs + " workflow-audit osv release-checkout test-sdk"
+const everyJob = everyPRJob
 
 func requireExactJobs(t *testing.T, s selection, want string) {
 	t.Helper()
@@ -52,52 +52,64 @@ func TestPathGroups(t *testing.T) {
 	}
 	tests := []fixture{
 		{group: "shared", paths: []string{
-			".github/workflows/ci.yml", ".github/dependabot.yml", ".github/README.md",
-			"ci/sonar-issues.tsv", "ci/README.md", "scripts/check.sh", "scripts/README.md",
+			".github/workflows/ci.yml", ".github/dependabot.yml",
+			"ci/sonar-issues.tsv", "scripts/check.sh",
 			"Makefile", "go.mod", "go.sum", "go.work", "go.work.sum", ".go-release-version",
 			"internal/fakeserver/server.go", "internal/tools/fakeapi/main.go", "internal/tools/fakedrift/main.go",
 			"internal/apiaudit/audit.go", "internal/testwait/wait.go", "internal/repocheck/repo_test.go",
 			"internal/tools/repoaudit/main.go", "internal/tools/cipaths/main.go",
-		}, selected: everyJob, release: true},
+		}, selected: everyPRJob, release: true},
 		{group: "docs", paths: []string{
-			"README.md", "TESTING.md", "docs/guides/import.md", "docs/resources/kubernetes_cluster.md",
-			"templates/guides/import.md.tmpl", "examples/resources/project/resource.tf", "examples/demo/main.tf",
-		}, selected: wholeTreeJobs + " docs"},
+			"README.md", "docs/guides/import.md", "docs/guides/worker-pool-metadata.md", "templates/guides/import.md.tmpl",
+			".github/README.md", "ci/README.md", "scripts/README.md",
+		}, selected: wholeTreeJobs + " docs test"},
+		{group: "slow-unit-inputs", paths: []string{
+			"TESTING.md", "docs/guides/known-limitations.md", "docs/guides/local-demo.md", "docs/design/fake-api-behavior.md",
+			"docs/index.md", "docs/resources/kubernetes_cluster.md", "docs/data-sources/webhook_subscription.md",
+			"docs/actions/cluster_cancel_operation.md", "templates/_partials/related.tsv",
+			"examples/resources/project/resource.tf", "examples/demo/main.tf",
+		}, selected: wholeTreeJobs + " docs test test-slow"},
 		{group: "formal", paths: []string{"formal/ClusterCreate.tla", "formal/README.md"}, selected: wholeTreeJobs + " formal"},
 		{group: "formal-go", paths: []string{"formal/drift/main.go", "formal/drift/main_test.go"}, selected: wholeTreeJobs + " " + goJobs + " formal"},
 		{group: "walkthrough-examples", paths: []string{"examples/walkthrough/full/main.tf", "examples/walkthrough/setup.sh"},
-			selected: wholeTreeJobs + " docs testacc testacc-opentofu against-fake plan-quality real-api-hardware"},
+			selected: wholeTreeJobs + " docs test testacc testacc-opentofu against-fake plan-quality real-api-hardware test-slow"},
+		{group: "gpu-cluster-example", paths: []string{"examples/gpu-cluster-pipeline/main.tf"},
+			selected: wholeTreeJobs + " docs test against-fake test-slow"},
 		{group: "data-source-examples", paths: []string{"examples/data-sources/k0rdent_vpc/data-source.tf", "examples/data-sources/k0rdent_security_group/data-source.tf"},
-			selected: wholeTreeJobs + " docs testacc testacc-opentofu"},
-		{group: "walkthrough-docs", paths: []string{"docs/walkthrough-api.md", "docs/walkthrough-hardware.md"},
-			selected: wholeTreeJobs + " docs against-fake"},
-		{group: "live-examples", paths: []string{"examples/live/storage/main.tf"}, selected: wholeTreeJobs + " docs real-api-record"},
-		{group: "signing-key", paths: []string{"docs/signing-key.asc"}, selected: wholeTreeJobs + " docs release-validation"},
-		{group: "upgrade-changelog", paths: []string{"CHANGELOG.md"}, selected: wholeTreeJobs + " docs upgrade upgrade-tofu"},
+			selected: wholeTreeJobs + " docs test testacc testacc-opentofu test-slow"},
+		{group: "walkthrough-docs", paths: []string{"docs/guides/walkthrough-api.md", "docs/guides/walkthrough-hardware.md"},
+			selected: wholeTreeJobs + " docs test against-fake"},
+		{group: "live-examples", paths: []string{"examples/live/storage/main.tf"}, selected: wholeTreeJobs + " docs test real-api-record test-slow"},
+		{group: "signing-key", paths: []string{"docs/signing-key.asc"}, selected: wholeTreeJobs + " docs test release-validation"},
+		{group: "upgrade-changelog", paths: []string{"CHANGELOG.md"}, selected: wholeTreeJobs + " docs test upgrade upgrade-tofu test-slow"},
 		{group: "code", paths: []string{"internal/tools/commentratchet/main.go", "internal/tools/newtool/x.go"}, selected: wholeTreeJobs + " " + goJobs},
-		{group: "provider", paths: []string{"main.go", "main_test.go", "version.go", "internal/provider/cluster.go", "internal/testmatrix/record.go"},
+		{group: "provider", paths: []string{"main.go", "main_test.go", "version.go", "internal/provider/cluster.go", "internal/createrun/derived_create_run.go", "internal/testmatrix/record.go"},
 			selected: wholeTreeJobs + " " + productJobs, release: true},
-		{group: "sdk", paths: []string{"internal/k0rdent/sdk/client.go", "internal/k0rdent/fake/main.go"}, selected: wholeTreeJobs + " " + productJobs, release: true},
+		{group: "sdk", paths: []string{"internal/k0rdent/sdk/client.go", "internal/k0rdent/fake/main.go"}, selected: wholeTreeJobs + " " + productJobs + " test-sdk", release: true},
 		{group: "sdk-non-go", paths: []string{"internal/k0rdent/README.md", "internal/k0rdent/spec/openapi.yaml"},
-			selected: wholeTreeJobs + " " + lifecycleJobs + " testacc testacc-opentofu build real-api-record docs release-validation", release: true},
+			selected: wholeTreeJobs + " " + lifecycleJobs + " testacc testacc-opentofu build real-api-record docs release-validation test-slow test-sdk", release: true},
 		{group: "sdk-generator", paths: []string{"internal/openapi/k0rdent.yaml"}, selected: wholeTreeJobs + " build"},
 		{group: "behavior", paths: []string{"internal/acceptance/import_test.go"},
 			selected: wholeTreeJobs + " " + goJobs + " " + lifecycleJobs + " docs release-validation"},
-		{group: "record", paths: []string{"internal/tools/demo/main.go"}, selected: wholeTreeJobs + " " + goJobs + " real-api-record"},
+		{group: "record", paths: []string{"internal/tools/demo/main.go"}, selected: wholeTreeJobs + " " + goJobs + " real-api-record test-slow"},
 		{group: "record-dependencies", paths: []string{"internal/cliout/x.go", "internal/testutil/git.go", "internal/walkthrough/walkthrough.go"},
-			selected: wholeTreeJobs + " " + productJobs},
+			selected: wholeTreeJobs + " " + goJobs + " " + lifecycleJobs + " docs real-api-record release-validation"},
 		{group: "attribute-proof", paths: []string{"internal/tools/attributeproof/testdata/attributes.tsv"}, selected: wholeTreeJobs + " testacc testacc-opentofu"},
 		{group: "docs-generator", paths: []string{"internal/tools/docsections/main.go"}, selected: wholeTreeJobs + " " + goJobs + " docs"},
 		{group: "bench", paths: []string{"internal/tools/bench/budget.json"}, selected: wholeTreeJobs + " lint"},
 		{group: "provider-lines", paths: []string{"internal/tools/providerlines/testdata/budget.tsv"}, selected: wholeTreeJobs + " lint"},
 		{group: "lint-suppressions", paths: []string{"internal/tools/lintsuppressions/testdata/budget.tsv"}, selected: wholeTreeJobs + " gosec-budget"},
 		{group: "release", paths: []string{".goreleaser.yaml"}, selected: wholeTreeJobs + " release-validation", release: true},
-		{group: "release-tools", paths: []string{"internal/tools/release/artifacts.go"}, selected: wholeTreeJobs + " " + goJobs + " release-validation", release: true},
+		{group: "release-tools", paths: []string{"internal/tools/release/artifacts.go", "internal/publictext/rules.go"},
+			selected: wholeTreeJobs + " " + goJobs + " release-validation", release: true},
+		{group: "kind-target", paths: []string{"internal/kindtarget/pipeline.go"},
+			selected: wholeTreeJobs + " " + goJobs + " " + lifecycleJobs + " docs release-validation", release: true},
 		{group: "release-checks", paths: []string{"internal/tools/doctor/main.go"}, selected: wholeTreeJobs + " " + goJobs + " release-validation"},
-		{group: "lint-config", paths: []string{".golangci.yml"}, selected: wholeTreeJobs + " lint gosec-budget"},
+		{group: "lint-config", paths: []string{".golangci.yml"}, selected: wholeTreeJobs + " lint gosec-budget test-slow"},
+
 		{group: "secrets-config", paths: []string{".gitleaks.toml"}, selected: wholeTreeJobs},
 		{group: "unknown", paths: []string{"new-file.xyz", "internal/unknown/README.md", "internal/newpkg/x.go", "ci-neighbor/file.txt"},
-			selected: everyJob, release: true},
+			selected: everyPRJob, release: true},
 	}
 	for _, rule := range rules {
 		if !slices.ContainsFunc(tests, func(tc fixture) bool { return tc.group == rule.name }) {
@@ -206,20 +218,20 @@ func TestDependencyPathsSelectRootJobs(t *testing.T) {
 
 func TestSelectionsCombineAcrossFiles(t *testing.T) {
 	got := selectPaths([]string{"docs/README.md", "formal/model.tla", ".golangci.yml"})
-	requireExactJobs(t, got, wholeTreeJobs+" docs formal lint gosec-budget")
+	requireExactJobs(t, got, wholeTreeJobs+" docs test formal lint gosec-budget test-slow")
 }
 
 func TestWorkflowOutputs(t *testing.T) {
 	output := filepath.Join(t.TempDir(), "output")
 	var stdout bytes.Buffer
-	if err := run(t.Context(), []string{"-path", "docs/guide.md", "-github-output", output}, &stdout); err != nil {
+	if err := run(t.Context(), []string{"-repo", "../../..", "-path", "docs/guide.md", "-github-output", output}, &stdout); err != nil {
 		t.Fatal(err)
 	}
 	var got selection
 	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	requireExactJobs(t, got, wholeTreeJobs+" docs")
+	requireExactJobs(t, got, wholeTreeJobs+" docs test")
 	jobs, err := json.Marshal(got.Jobs)
 	if err != nil {
 		t.Fatal(err)
@@ -228,8 +240,10 @@ func TestWorkflowOutputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "jobs=" + string(jobs) + "\nrelease=false\n"; string(raw) != want {
-		t.Errorf("GitHub output = %q, want %q", raw, want)
+	for _, want := range []string{"jobs=" + string(jobs), "release=false", "full=false", "exclude="} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("GitHub output = %q, missing %q", raw, want)
+		}
 	}
 }
 
@@ -242,7 +256,7 @@ func TestWorkflowOutputRejectsSymlinkOutsideItsDirectory(t *testing.T) {
 	if err := os.Symlink(target, output); err != nil {
 		t.Skipf("cannot create a symlink: %v", err)
 	}
-	if err := run(t.Context(), []string{"-path", "docs/guide.md", "-github-output", output}, &bytes.Buffer{}); err == nil {
+	if err := run(t.Context(), []string{"-repo", "../../..", "-path", "docs/guide.md", "-github-output", output}, &bytes.Buffer{}); err == nil {
 		t.Error("expected a GitHub output error for a symlink outside its directory")
 	}
 	contents, err := os.ReadFile(target)
@@ -258,7 +272,7 @@ func TestWorkflowOutputRefusesDanglingSymlinkWithoutCreatingTarget(t *testing.T)
 	if err := os.Symlink(target, output); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(t.Context(), []string{"-path", "docs/guide.md", "-github-output", output}, &bytes.Buffer{}); err == nil {
+	if err := run(t.Context(), []string{"-repo", "../../..", "-path", "docs/guide.md", "-github-output", output}, &bytes.Buffer{}); err == nil {
 		t.Error("expected a GitHub output error for a dangling symlink")
 	}
 	if _, err := os.Lstat(filepath.Join(dir, target)); !errors.Is(err, os.ErrNotExist) {
@@ -267,18 +281,19 @@ func TestWorkflowOutputRefusesDanglingSymlinkWithoutCreatingTarget(t *testing.T)
 }
 
 func TestNonPullRequestEventsSelectEveryJob(t *testing.T) {
-	for _, event := range []string{"push", "workflow_dispatch", "schedule", "merge_group"} {
+	for _, event := range []string{"push", "workflow_dispatch", "schedule", "merge_group", "workflow_call", "release"} {
 		t.Run(event, func(t *testing.T) {
 			var out bytes.Buffer
-			if err := run(context.Background(), []string{"-event", event}, &out); err != nil {
+			if err := run(context.Background(), []string{"-repo", "../../..", "-event", event}, &out); err != nil {
 				t.Fatal(err)
 			}
 			var got selection
 			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(got, allJobs()) {
-				t.Fatalf("selection = %v, want all jobs", got)
+			requireExactJobs(t, got, everyJob)
+			if !got.Full || !got.Release {
+				t.Fatalf("selection did not enable full CI and release validation: %v", got)
 			}
 		})
 	}
@@ -293,6 +308,9 @@ func TestAggregateResultRules(t *testing.T) {
 	base := `{"changes":{"result":"success"},"build":{"result":"success"},"docs":{"result":"skipped"}}`
 	for _, tc := range []struct{ name, results, expected, want string }{
 		{name: "selected success and intentional skip", results: base, expected: `{"build":true,"docs":false}`},
+		{name: "selected skip in full mode", results: base, expected: `{"build":true,"docs":true}`, want: "docs=skipped, required=true"},
+		{name: "selected failure in full mode", results: `{"changes":{"result":"success"},"build":{"result":"failure"}}`, expected: `{"build":true}`, want: "build=failure, required=true"},
+		{name: "full mode cannot skip an unselected job", results: base, expected: `{"build":true,"docs":false}`, want: "full CI must select every job"},
 		{name: "selected skipped", results: base, expected: `{"build":true,"docs":true}`, want: "docs=skipped, required=true"},
 		{name: "selected cancelled", results: `{"changes":{"result":"success"},"build":{"result":"cancelled"}}`, expected: `{"build":true}`, want: "build=cancelled, required=true"},
 		{name: "selected failure", results: `{"changes":{"result":"success"},"build":{"result":"failure"}}`, expected: `{"build":true}`, want: "build=failure, required=true"},
@@ -305,7 +323,8 @@ func TestAggregateResultRules(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-			cmd.Env = append(os.Environ(), "EXPECTED="+tc.expected, "JOB_RESULTS="+tc.results)
+			cmd.Env = append(os.Environ(), "EXPECTED="+tc.expected, "JOB_RESULTS="+tc.results,
+				"FULL="+map[bool]string{true: "true", false: "false"}[strings.Contains(tc.name, "full mode")])
 			out, err := cmd.CombinedOutput()
 			if tc.want == "" {
 				if err != nil {
@@ -384,11 +403,23 @@ func TestChangedPathsNoRenamesDeletionAndMissingBase(t *testing.T) {
 
 type workflow struct {
 	Jobs map[string]struct {
-		Steps []struct {
-			Shell string `yaml:"shell"`
-			Run   string `yaml:"run"`
-		} `yaml:"steps"`
+		Steps    []workflowStep `yaml:"steps"`
+		Strategy struct {
+			Matrix struct {
+				Include []struct {
+					Suite   string `yaml:"suite"`
+					Package string `yaml:"package"`
+				} `yaml:"include"`
+			} `yaml:"matrix"`
+		} `yaml:"strategy"`
 	} `yaml:"jobs"`
+}
+
+type workflowStep struct {
+	Name  string            `yaml:"name"`
+	Shell string            `yaml:"shell"`
+	Run   string            `yaml:"run"`
+	Env   map[string]string `yaml:"env"`
 }
 
 func readWorkflow(t *testing.T) workflow {
@@ -416,6 +447,87 @@ func TestJobMapMatchesTheWorkflow(t *testing.T) {
 	slices.Sort(workflowJobs)
 	if !slices.Equal(classifierJobs, workflowJobs) {
 		t.Fatalf("classifier jobs %v, workflow jobs %v", classifierJobs, workflowJobs)
+	}
+}
+
+func TestUnitLegsPartitionPackages(t *testing.T) {
+	const matrixPackage = "${{ matrix.package }}"
+	repo := filepath.Join("..", "..", "..")
+	list := func(patterns ...string) []string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "go", append([]string{"list", "-race"}, patterns...)...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go list -race %v: %v\n%s", patterns, err, out)
+		}
+		return strings.Fields(string(out))
+	}
+
+	assigned := make(map[string][]string)
+	jobs := readWorkflow(t).Jobs
+	for _, id := range []string{"test", "test-slow", "test-sdk"} {
+		job := jobs[id]
+		test := slices.IndexFunc(job.Steps, func(step workflowStep) bool { return step.Run == "make test-unit" })
+		if test < 0 || len(job.Strategy.Matrix.Include) == 0 {
+			t.Fatalf("%s must run make test-unit in a matrix", id)
+		}
+		if slices.ContainsFunc(job.Steps[test+1:], func(step workflowStep) bool { return step.Run == "make test-unit" }) {
+			t.Fatalf("%s runs make test-unit more than once", id)
+		}
+		selector := slices.IndexFunc(job.Steps[:test], func(step workflowStep) bool {
+			return step.Name == "select unit test packages"
+		})
+		for _, leg := range job.Strategy.Matrix.Include {
+			label := id + "/" + leg.Suite
+			packages := leg.Package
+			if selector >= 0 {
+				step := job.Steps[selector]
+				_, overridesSelection := job.Steps[test].Env["TEST_PACKAGES"]
+				if step.Shell != "bash" || step.Env["PACKAGE"] != matrixPackage || overridesSelection {
+					t.Fatalf("%s must pass the matrix package to the Bash selector", label)
+				}
+				envFile := filepath.Join(t.TempDir(), "env")
+				cmd := exec.CommandContext(t.Context(), "bash", "-c", step.Run)
+				cmd.Dir = repo
+				cmd.Env = append(os.Environ(), "PACKAGE="+leg.Package, "GITHUB_ENV="+envFile)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("%s package selector: %v\n%s", label, err, out)
+				}
+				out, err := os.ReadFile(envFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var found bool
+				packages, found = strings.CutPrefix(strings.TrimSpace(string(out)), "TEST_PACKAGES=")
+				if !found {
+					t.Fatalf("%s did not set TEST_PACKAGES", label)
+				}
+			} else if job.Steps[test].Env["TEST_PACKAGES"] != matrixPackage {
+				t.Fatalf("%s must pass the matrix package to make test-unit", label)
+			}
+			patterns := strings.Fields(packages)
+			if len(patterns) == 0 {
+				t.Fatalf("%s selected no packages", label)
+			}
+			for _, pkg := range list(patterns...) {
+				assigned[pkg] = append(assigned[pkg], label)
+			}
+		}
+	}
+
+	all := list("./...")
+	if len(all) == 0 {
+		t.Fatal("go list returned no packages")
+	}
+	for _, pkg := range all {
+		if legs := assigned[pkg]; len(legs) != 1 {
+			t.Errorf("%s must run in exactly one unit leg, got %v", pkg, legs)
+		}
+		delete(assigned, pkg)
+	}
+	for pkg, legs := range assigned {
+		t.Errorf("unexpected package %s in unit legs %v", pkg, legs)
 	}
 }
 
