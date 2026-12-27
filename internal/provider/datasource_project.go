@@ -20,17 +20,15 @@ var (
 	_ datasource.DataSourceWithConfigure = (*projectDataSource)(nil)
 )
 
-func newProjectDataSource() datasource.DataSource { return &projectDataSource{} }
+func newProjectDataSource() datasource.DataSource {
+	return &projectDataSource{dataSourceBase: dataSourceBase{suffix: projectDataSourceSuffix}}
+}
 
-type projectDataSource struct{ meta *Meta }
+type projectDataSource struct{ dataSourceBase }
 
 type projectDataSourceModel struct {
 	projectEntryModel
 	CreatedAt types.String `tfsdk:"created_at"`
-}
-
-func (d *projectDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(projectDataSourceSuffix)
 }
 
 func (d *projectDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -47,11 +45,7 @@ func (d *projectDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"read by ID against the organization and refuses a project-scoped credential. " +
 			"The provider reads the project list, which includes projects visible to that credential.",
 		Attributes: map[string]schema.Attribute{
-			"id": schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "Project id. This is the value the provider block's `project` takes.",
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
+			"id": requiredDataSourceID("Project id. This is the value the provider block's `project` takes."),
 			nameOrganizationID: schema.StringAttribute{
 				Optional: true,
 				Computed: true,
@@ -59,68 +53,38 @@ func (d *projectDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 					"left out, in the one list request that reads the project.",
 				Validators: []validator.String{urlSafeIdentifier},
 			},
-			nameRegion: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "The region the project is locked to. Every regional resource in " +
-					"the project has to be in it, so it's the value their `region`, or the provider's, " +
-					"takes. Null for a project made before regions were required.",
-			},
-			nameDisplayName: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Human-friendly name. Null when the project has none.",
-			},
-			nameDescription: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Free-form text describing it, for people to read. Null when the project has none.",
-			},
-			nameStatus: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "Lifecycle status. `active` is usable. `suspended` and `disabled` are steady states the " +
-					"platform can hold a project in. `deleting` means the platform accepted teardown and the " +
-					"project takes no new work. Check before deploying there to avoid a 409 during apply.",
-			},
-			nameCreatedAt: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "When the project was created, as RFC 3339. The resource does not " +
-					"carry this and does not need to: it is read every run here and compared " +
-					"against nothing.",
-			},
-			nameSelfLink: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Platform-defined reference to this project.",
-			},
+			nameRegion: computedString("The region the project is locked to. Every regional resource in " +
+				"the project has to be in it, so it's the value their `region`, or the provider's, " +
+				"takes. Null for a project made before regions were required."),
+			nameDisplayName: computedString("Human-friendly name. Null when the project has none."),
+			nameDescription: computedString("Free-form text describing it, for people to read. Null when the project has none."),
+			nameStatus: computedString("Lifecycle status. `active` is usable. `suspended` and `disabled` are steady states the " +
+				"platform can hold a project in. `deleting` means the platform accepted teardown and the " +
+				"project takes no new work. Check before deploying there to avoid a 409 during apply."),
+			nameCreatedAt: computedString("When the project was created, as RFC 3339. The resource does not " +
+				"carry this and does not need to: it is read every run here and compared " +
+				"against nothing."),
+			nameSelfLink: computedString("Platform-defined reference to this project."),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *projectDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *projectDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data projectDataSourceModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !providerConfigured(d.meta, &resp.Diagnostics) {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 
 	var p k0rdent.Project
+	var found bool
 	if data.OrganizationID.IsNull() {
-		row, found := findProject(ctx, d.meta, data.ID.ValueString(), &resp.Diagnostics)
-		if !found {
-			return
-		}
-		p = row
+		p, found = findProject(ctx, d.meta, data.ID.ValueString(), &resp.Diagnostics)
 	} else {
-		row, ok := d.readInOrg(ctx, data.OrganizationID.ValueString(), data.ID.ValueString(), &resp.Diagnostics)
-		if !ok {
-			return
-		}
-		p = row
+		p, found = d.readInOrg(ctx, data.OrganizationID.ValueString(), data.ID.ValueString(), &resp.Diagnostics)
+	}
+	if !found {
+		return
 	}
 
 	entry := projectEntryFrom(p, tenantMetadata{})
@@ -163,8 +127,7 @@ func (d *projectDataSource) readInOrg(ctx context.Context, org, id string, diags
 }
 
 func listedProject(ctx context.Context, meta *Meta, org, id string) (p k0rdent.Project, found bool, err error) {
-	search := id
-	rows, err := readProjects(ctx, meta, k0rdent.ListProjectsParams{OrganizationId: &org, Search: &search})
+	rows, err := readProjects(ctx, meta, k0rdent.ListProjectsParams{OrganizationId: &org, Search: &id})
 	if err != nil {
 		return k0rdent.Project{}, false, err
 	}

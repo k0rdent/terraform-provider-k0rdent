@@ -189,11 +189,11 @@ var offsetCallers = []struct {
 }{
 	{name: "networks", key: "networks", kind: "evpn",
 		ds: func(m *Meta) datasource.DataSource {
-			return &networksDataSource{meta: m}
+			return &networksDataSource{dataSourceBase: dataSourceBase{meta: m}}
 		}},
 	{name: "subnets", key: "subnets",
 		ds: func(m *Meta) datasource.DataSource {
-			return &subnetsDataSource{meta: m}
+			return &subnetsDataSource{dataSourceBase: dataSourceBase{meta: m}}
 		},
 		set: map[string]tftypes.Value{"network": str("n")}},
 	{name: "security_groups", key: "securityGroups",
@@ -201,14 +201,14 @@ var offsetCallers = []struct {
 			return &securityGroupsDataSource{dataSourceBase: dataSourceBase{meta: m}}
 		}},
 	{name: "vpcs", key: "vpcs",
-		ds: func(m *Meta) datasource.DataSource { return &vpcsDataSource{meta: m} }},
+		ds: func(m *Meta) datasource.DataSource { return &vpcsDataSource{dataSourceBase: dataSourceBase{meta: m}} }},
 	{name: "address_pools", key: "addressPools",
 		ds: func(m *Meta) datasource.DataSource {
-			return &addressPoolsDataSource{meta: m}
+			return &addressPoolsDataSource{dataSourceBase: dataSourceBase{meta: m}}
 		}},
 	{name: "organizations", key: "organizations",
 		ds: func(m *Meta) datasource.DataSource {
-			return &organizationsDataSource{meta: m}
+			return &organizationsDataSource{dataSourceBase: dataSourceBase{meta: m}}
 		}},
 	{name: "cluster_types", key: "clusterTypes",
 		ds: func(m *Meta) datasource.DataSource {
@@ -232,7 +232,7 @@ func TestOrganizationListReadsOneRowResponsesPastFortyPages(t *testing.T) {
 		writeTestJSON(t, w, http.StatusOK, map[string]any{"totalCount": total, "organizations": rows})
 	}))
 	t.Cleanup(server.Close)
-	resp := readTestDataSource(t, &organizationsDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}, nil)
+	resp := readTestDataSource(t, &organizationsDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}}, nil)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("read: %v", resp.Diagnostics.Errors())
 	}
@@ -267,7 +267,7 @@ func TestOrganizationListAtTheRowLimitWithoutATotal(t *testing.T) {
 			writeTestJSON(t, w, http.StatusOK, map[string]any{"organizations": rows})
 		}))
 		t.Cleanup(server.Close)
-		resp := readTestDataSource(t, &organizationsDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}, nil)
+		resp := readTestDataSource(t, &organizationsDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}}, nil)
 		var rows types.List
 		if diags := resp.State.GetAttribute(t.Context(), path.Root("organizations"), &rows); diags.HasError() {
 			t.Fatal(diags.Errors())

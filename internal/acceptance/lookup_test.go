@@ -88,7 +88,7 @@ func TestOrganizationStatusFilterSkipsBeforeRealQuery(t *testing.T) {
 			skipTest(t, "the real-mode harness needs Terraform")
 		}
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestAccLookup_OrganizationFilterOnStatus$", "-test.v") //nolint:gosec // this test's own binary
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAccLookup_OrganizationFilterOnStatus$", "-test.v")
 	cmd.Env = append(realStandInEnv(),
 		"TF_ACC=1",
 		"TF_ACC_TERRAFORM_PATH="+terraformBin,

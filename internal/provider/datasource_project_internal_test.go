@@ -32,7 +32,7 @@ func TestAFallbackListThatFailsIsReportedAsAFailure(t *testing.T) {
 	}))
 	defer server.Close()
 
-	d := &projectDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	d := &projectDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}}
 	var diags diag.Diagnostics
 	if _, ok := d.readInOrg(context.Background(), "o", "p", &diags); ok || !diags.HasError() {
 		t.Fatal("a refused read and a failed list read the project")

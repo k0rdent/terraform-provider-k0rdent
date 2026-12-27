@@ -80,7 +80,7 @@ func listProjectFileStores(ctx context.Context, meta *Meta, target clusterTarget
 			got, err := client.ListFileStores(ctx, target.region, target.project,
 				&k0rdent.ListFileStoresParams{Offset: &offset, Limit: &limit, IncludeTotal: new(true)})
 			return holdingPage(offset, limit, behavior.Page[filestore.FileStore]{
-				Items: rowsOf(got.FileStores), Offset: got.Offset, Limit: got.Limit, Total: got.TotalCount, NextToken: got.NextPageToken,
+				Items: derefOrNil(got.FileStores), Offset: got.Offset, Limit: got.Limit, Total: got.TotalCount, NextToken: got.NextPageToken,
 			}, id, err)
 		})
 }

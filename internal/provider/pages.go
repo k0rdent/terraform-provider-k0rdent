@@ -16,13 +16,6 @@ type page[T any] struct {
 	total *int64
 }
 
-func rowsOf[T any](p *[]T) []T {
-	if p == nil {
-		return nil
-	}
-	return *p
-}
-
 type pager struct{ size, maxPages, maxRows int }
 
 const (
@@ -36,20 +29,12 @@ var catalog = pager{size: catalogPageSize, maxPages: maxCatalogPages}
 var OffsetPageLimit = catalogPageSize
 
 func listByToken[T any](diags *diag.Diagnostics, noun string, fetch func(token *string, size *int) (page[T], error)) ([]T, bool) {
-	return listByTokenAt(diags, catalog, noun, fetch)
+	items, err := byToken(catalog, noun, fetch)
+	return reportList(diags, noun, items, err)
 }
 
 func cappedPager(size int) pager {
 	return pager{size: size, maxPages: 1 + (maxCatalogRows-1)/max(1, size)}
-}
-
-func listByTokenAt[T any](diags *diag.Diagnostics, p pager, noun string, fetch func(token *string, size *int) (page[T], error)) ([]T, bool) {
-	items, err := byToken(p, noun, fetch)
-	if err != nil {
-		addListError(diags, noun, err)
-		return nil, false
-	}
-	return items, true
 }
 
 func listByOffset[T any](diags *diag.Diagnostics, noun string, key func(T) string, fetch func(offset, limit int32) (page[T], error)) ([]T, bool) {
@@ -58,15 +43,14 @@ func listByOffset[T any](diags *diag.Diagnostics, noun string, key func(T) strin
 
 func listByOffsetAt[T any](diags *diag.Diagnostics, p pager, noun string, key func(T) string, fetch func(offset, limit int32) (page[T], error)) ([]T, bool) {
 	items, err := readByOffsetAt(p, noun, key, fetch)
-	if err != nil {
-		addListError(diags, noun, err)
-		return nil, false
-	}
-	return items, true
+	return reportList(diags, noun, items, err)
 }
 
 func reportOffsetCatalog[T any](diags *diag.Diagnostics, noun string, items T, settled bool, err error) (T, bool) {
-	err = offsetCatalogError(cappedPager(OffsetPageLimit), noun, settled, err)
+	return reportList(diags, noun, items, offsetCatalogError(cappedPager(OffsetPageLimit), noun, settled, err))
+}
+
+func reportList[T any](diags *diag.Diagnostics, noun string, items T, err error) (T, bool) {
 	if err != nil {
 		addListError(diags, noun, err)
 		var empty T
@@ -204,30 +188,18 @@ func (d unverifiedListDiagnostic) Equal(other diag.Diagnostic) bool {
 }
 
 func addListError(diags *diag.Diagnostics, noun string, err error) {
-	var (
-		refusal   pageRefusal
-		resp      pageResponse
-		unended   errListDidNotEnd
-		unsettled errListDidNotSettle
-	)
-	switch {
-	case errors.As(err, &refusal):
+	if refusal, ok := errors.AsType[pageRefusal](err); ok {
 		diags.AddError(refusal.summary, refusal.detail)
-	case errors.As(err, &resp):
+	} else if resp, ok := errors.AsType[pageResponse](err); ok {
 		addAPIError(diags, apiCall("list the "+noun), resp.resp, resp.body, nil)
-	case errors.As(err, &unended):
+	} else if unended, ok := errors.AsType[errListDidNotEnd](err); ok {
 		diags.AddError(fmt.Sprintf("The list of %s did not end", noun), unended.Error())
-	case errors.As(err, &unsettled):
+	} else if unsettled, ok := errors.AsType[errListDidNotSettle](err); ok {
 		diags.Append(unverifiedListDiagnostic{diag.NewErrorDiagnostic(
 			fmt.Sprintf("The list of %s could not be verified", noun), unsettled.Error())})
-	default:
+	} else {
 		addTypedAPIError(diags, apiCall("list the "+noun), err)
 	}
-}
-
-func listPageFromResponse[T, P any](response json200Response[P], err error, toPage func(*P) page[T]) (page[T], error) {
-	payload, resp, raw, err := readJSON200(response, err)
-	return decodePage(payload, resp, raw, err, toPage)
 }
 
 func decodePage[T, P any](payload *P, resp *http.Response, raw []byte, err error, toPage func(*P) page[T]) (page[T], error) {

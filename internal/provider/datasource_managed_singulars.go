@@ -51,19 +51,12 @@ type securityGroupDataSource struct{ dataSourceBase }
 type vpcPeeringDataSource struct{ dataSourceBase }
 
 type networkDataSourceModel struct {
-	ID      types.String `tfsdk:"id"`
+	networkSummaryModel
 	Region  types.String `tfsdk:"region"`
 	Project types.String `tfsdk:"project"`
 
-	Type         types.String `tfsdk:"type"`
-	DisplayName  types.String `tfsdk:"display_name"`
 	Description  types.String `tfsdk:"description"`
-	Tags         types.Map    `tfsdk:"tags"`
-	VPC          types.String `tfsdk:"vpc"`
-	ClusterID    types.String `tfsdk:"cluster_id"`
-	State        types.String `tfsdk:"state"`
 	StateMessage types.String `tfsdk:"state_message"`
-	SelfLink     types.String `tfsdk:"self_link"`
 
 	VlanID    types.String `tfsdk:"vlan_id"`
 	MTU       types.Int64  `tfsdk:"mtu"`
@@ -129,19 +122,9 @@ func (d *networkDataSource) Read(ctx context.Context, req datasource.ReadRequest
 
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
-	data.Type = types.StringValue(view.Type)
-	data.ID = types.StringValue(view.ID)
-	data.DisplayName = stringOrNull(view.DisplayName)
+	data.networkSummaryModel = networkSummary(view.Network)
 	data.Description = stringOrNull(view.Description)
-	data.VPC = stringOrNull(view.VPC)
-	data.ClusterID = stringOrNull(view.ClusterID)
-	data.SelfLink = stringOrNull(view.SelfLink)
 	data.StateMessage = stringOrNull(view.StateMessage)
-	data.State = types.StringNull()
-	if view.State != "" {
-		data.State = types.StringValue(view.State)
-	}
-
 	data.Tags = tagAnswerOf(view.Tags).forDataSource()
 
 	data.VlanID, data.MTU = types.StringNull(), types.Int64Null()
@@ -163,25 +146,16 @@ func (d *networkDataSource) Read(ctx context.Context, req datasource.ReadRequest
 }
 
 type subnetDataSourceModel struct {
-	ID      types.String `tfsdk:"id"`
+	subnetSummaryModel
 	Network types.String `tfsdk:"network"`
 	Region  types.String `tfsdk:"region"`
 	Project types.String `tfsdk:"project"`
 
-	CIDR          types.String   `tfsdk:"cidr"`
-	Gateway       types.String   `tfsdk:"gateway"`
-	PrefixLength  types.Int64    `tfsdk:"prefix_length"`
 	IPVersion     types.String   `tfsdk:"ip_version"`
-	AddressPool   types.String   `tfsdk:"address_pool"`
 	ExcludeRanges []types.String `tfsdk:"exclude_ranges"`
-	DisplayName   types.String   `tfsdk:"display_name"`
 	Description   types.String   `tfsdk:"description"`
-	ClusterID     types.String   `tfsdk:"cluster_id"`
-	Tags          types.Map      `tfsdk:"tags"`
-	State         types.String   `tfsdk:"state"`
 	StateMessage  types.String   `tfsdk:"state_message"`
 	StateReason   types.String   `tfsdk:"state_reason"`
-	SelfLink      types.String   `tfsdk:"self_link"`
 }
 
 func (d *subnetDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -239,10 +213,9 @@ func (d *subnetDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 }
 
 func (data *subnetDataSourceModel) fillSubnet(s network.Subnet) {
-	observed := subnetSummary(s)
-	data.CIDR, data.Gateway, data.PrefixLength = observed.CIDR, observed.Gateway, observed.PrefixLength
-	data.AddressPool, data.DisplayName = observed.AddressPool, observed.DisplayName
-	data.ClusterID, data.SelfLink, data.State = observed.ClusterID, observed.SelfLink, observed.State
+	id := data.ID // the configured id stays: the contract doesn't require one in the reply
+	data.subnetSummaryModel = subnetSummary(s)
+	data.ID = id
 	data.Description = stringOrNull(s.Description)
 	data.StateMessage = stringOrNull(s.StateMessage)
 	data.StateReason = enumOrNull(s.StateReason)
@@ -270,11 +243,11 @@ type securityGroupDataSourceModel struct {
 	Egress  []ruleModel `tfsdk:"egress"`
 }
 
-func (d *securityGroupDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
-	securityGroupDataSourceSchema(ctx, ruleAttributes(), resp)
+func (d *securityGroupDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	securityGroupDataSourceSchema(ruleAttributes(), resp)
 }
 
-func securityGroupDataSourceSchema(_ context.Context, attributes map[string]rschema.Attribute, resp *datasource.SchemaResponse) {
+func securityGroupDataSourceSchema(attributes map[string]rschema.Attribute, resp *datasource.SchemaResponse) {
 	rules, err := ruleDataSourceAttributes(attributes)
 	if err != nil {
 		resp.Diagnostics.AddError("Could not describe security group rules", err.Error())
@@ -311,14 +284,14 @@ func securityGroupDataSourceSchema(_ context.Context, attributes map[string]rsch
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
+// ruleDataSourceAttributes mirrors the resource's string rule attributes as computed strings.
 func ruleDataSourceAttributes(rules map[string]rschema.Attribute) (map[string]schema.Attribute, error) {
 	out := make(map[string]schema.Attribute, len(rules))
 	for name, attr := range rules {
-		s, ok := attr.(rschema.StringAttribute)
-		if !ok {
+		if _, ok := attr.(rschema.StringAttribute); !ok {
 			return nil, fmt.Errorf("rule attribute %q is a %T, which the data source can't mirror", name, attr)
 		}
-		out[name] = computedString(s.MarkdownDescription)
+		out[name] = computedString(attr.GetMarkdownDescription())
 	}
 	return out, nil
 }

@@ -6,7 +6,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
@@ -24,11 +23,15 @@ const (
 	subnetsDataSourceSuffix  = "subnets"
 )
 
-func newNetworksDataSource() datasource.DataSource { return &networksDataSource{} }
-func newSubnetsDataSource() datasource.DataSource  { return &subnetsDataSource{} }
+func newNetworksDataSource() datasource.DataSource {
+	return &networksDataSource{dataSourceBase: dataSourceBase{suffix: networksDataSourceSuffix}}
+}
+func newSubnetsDataSource() datasource.DataSource {
+	return &subnetsDataSource{dataSourceBase: dataSourceBase{suffix: subnetsDataSourceSuffix}}
+}
 
-type networksDataSource struct{ meta *Meta }
-type subnetsDataSource struct{ meta *Meta }
+type networksDataSource struct{ dataSourceBase }
+type subnetsDataSource struct{ dataSourceBase }
 
 type networkSummaryModel struct {
 	ID          types.String `tfsdk:"id"`
@@ -41,6 +44,18 @@ type networkSummaryModel struct {
 	SelfLink    types.String `tfsdk:"self_link"`
 }
 
+func networkSummary(n network.Network) networkSummaryModel {
+	return networkSummaryModel{
+		ID:          types.StringValue(n.ID),
+		Type:        types.StringValue(n.Type),
+		DisplayName: stringOrNull(n.DisplayName),
+		State:       textOrNull(&n.State),
+		VPC:         stringOrNull(n.VPC),
+		ClusterID:   stringOrNull(n.ClusterID),
+		SelfLink:    stringOrNull(n.SelfLink),
+	}
+}
+
 type networksModel struct {
 	Region           types.String          `tfsdk:"region"`
 	Project          types.String          `tfsdk:"project"`
@@ -49,7 +64,7 @@ type networksModel struct {
 	DisplayNameRegex types.String          `tfsdk:"display_name_regex"`
 	State            types.String          `tfsdk:"state"`
 	Networks         []networkSummaryModel `tfsdk:"networks"`
-	IDs              types.List            `tfsdk:"ids"`
+	IDs              []string              `tfsdk:"ids"`
 }
 
 type subnetSummaryModel struct {
@@ -90,10 +105,6 @@ type subnetsModel struct {
 	CIDRs            types.List           `tfsdk:"cidrs"`
 }
 
-func (d *networksDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(networksDataSourceSuffix)
-}
-
 func (d *networksDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Every network in a project, including the ones a cluster created " +
@@ -103,55 +114,35 @@ func (d *networksDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 		Attributes: map[string]schema.Attribute{
 			nameRegion:  dataSourceRegionAttribute(),
 			nameProject: dataSourceProjectAttribute(),
-			"only_tenant_owned": schema.BoolAttribute{
-				Optional: true,
-				MarkdownDescription: "Return only the networks with no `cluster_id`, which are the " +
-					"ones a `" + ResourceName(networkResourceSuffix) + "` can manage. Filtered in " +
-					"the provider: the list operation takes no filter.",
-			},
+			"only_tenant_owned": optionalDataSourceBool("Return only the networks with no `cluster_id`, which are the " +
+				"ones a `" + ResourceName(networkResourceSuffix) + "` can manage. Filtered in " +
+				"the provider: the list operation takes no filter."),
 			"tags":               tagsFilterAttribute("networks"),
 			nameDisplayNameRegex: displayNameRegexAttribute("networks"),
 			nameState:            stateFilterAttribute("networks", nameState, networkStatesFilter, false),
-			"networks": schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The networks, sorted by `id`, which is the network's name. " +
-					"That order is stable when the platform reorders them but not when one is added, " +
-					"so reach an element with `for_each` rather than `networks[0]`.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"id":            schema.StringAttribute{Computed: true, MarkdownDescription: "The network's name."},
-						"type":          schema.StringAttribute{Computed: true, MarkdownDescription: "`evpn`, `infiniband` or `nvlink`."},
-						nameDisplayName: readDisplayNameAttribute(),
-						"tags":          listedTagsAttribute(),
-						nameState:       readStateAttribute(),
-						"vpc":           schema.StringAttribute{Computed: true, MarkdownDescription: "The fabric VPC this network attaches to, on a cluster-provisioned network."},
-						nameClusterID: schema.StringAttribute{
-							Computed: true,
-							MarkdownDescription: "UID of the cluster that provisioned it. Null on a " +
-								"network a tenant created, set on one the cluster lifecycle owns.",
-						},
-						nameSelfLink: readSelfLinkAttribute(),
-					},
-				},
-			},
-			"ids": schema.ListAttribute{
-				Computed:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "Just the ids, for `for_each` and `contains`. Sorted by `id`, at the same positions as `networks`.",
-			},
+			"networks": computedObjectList("The networks, sorted by `id`, which is the network's name. "+
+				"That order is stable when the platform reorders them but not when one is added, "+
+				"so reach an element with `for_each` rather than `networks[0]`.",
+				map[string]schema.Attribute{
+					"id":            computedString("The network's name."),
+					"type":          computedString("`evpn`, `infiniband` or `nvlink`."),
+					nameDisplayName: readDisplayNameAttribute(),
+					"tags":          listedTagsAttribute(),
+					nameState:       readStateAttribute(),
+					"vpc":           computedString("The fabric VPC this network attaches to, on a cluster-provisioned network."),
+					nameClusterID: computedString("UID of the cluster that provisioned it. Null on a " +
+						"network a tenant created, set on one the cluster lifecycle owns."),
+					nameSelfLink: readSelfLinkAttribute(),
+				}),
+			"ids": computedStringList("Just the ids, for `for_each` and `contains`. Sorted by `id`, at the same positions as `networks`."),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *networksDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *networksDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data networksModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)
@@ -183,30 +174,14 @@ func (d *networksDataSource) Read(ctx context.Context, req datasource.ReadReques
 		if !filter.keeps(filterSubject{tags: tags.tags, displayName: view.DisplayName, state: view.State}) {
 			continue
 		}
-		data.Networks = append(data.Networks, networkSummaryModel{
-			ID:          types.StringValue(view.ID),
-			Type:        types.StringValue(view.Type),
-			DisplayName: stringOrNull(view.DisplayName),
-			Tags:        tags.forList(),
-			State:       textOrNull(&view.State),
-			VPC:         stringOrNull(view.VPC),
-			ClusterID:   stringOrNull(view.ClusterID),
-			SelfLink:    stringOrNull(view.SelfLink),
-		})
+		entry := networkSummary(view.Network)
+		entry.Tags = tags.forList()
+		data.Networks = append(data.Networks, entry)
 	}
 
-	list, diags := listedIDs(ctx, data.Networks, func(n networkSummaryModel) types.String { return n.ID })
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	data.IDs = list
+	data.IDs = listedIDs(data.Networks, func(n networkSummaryModel) types.String { return n.ID })
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-}
-
-func (d *subnetsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(subnetsDataSourceSuffix)
 }
 
 func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -214,59 +189,38 @@ func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 		MarkdownDescription: "Every subnet inside one network, including the ones a cluster created.\n\nRead this data source " +
 			"for the CIDR the platform gave a cluster. Use that CIDR in a firewall rule or peering.",
 		Attributes: map[string]schema.Attribute{
-			nameRegion:  dataSourceRegionAttribute(),
-			nameProject: dataSourceProjectAttribute(),
-			nameNetwork: schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "Id of the network to read.",
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
+			nameRegion:           dataSourceRegionAttribute(),
+			nameProject:          dataSourceProjectAttribute(),
+			nameNetwork:          requiredDataSourceID("Id of the network to read."),
 			"tags":               tagsFilterAttribute("subnets"),
 			nameDisplayNameRegex: displayNameRegexAttribute("subnets"),
 			nameState:            stateFilterAttribute("subnets", nameState, subnetStatesFilter, false),
-			"subnets": schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The subnets, sorted by `id`, which is the subnet's name. " +
-					"That order is stable when the platform reorders them but not when one is added, " +
-					"so reach an element with `for_each` rather than `subnets[0]`.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"id":             schema.StringAttribute{Computed: true, MarkdownDescription: "The subnet's name."},
-						nameDisplayName:  readDisplayNameAttribute(),
-						"tags":           listedTagsAttribute(),
-						"cidr":           schema.StringAttribute{Computed: true, MarkdownDescription: "The allocated block. Empty until the subnet is `active`."},
-						nameGateway:      schema.StringAttribute{Computed: true, MarkdownDescription: "Resolved gateway address, where one was allocated."},
-						namePrefixLength: schema.Int64Attribute{Computed: true, MarkdownDescription: "Allocation prefix length."},
-						nameAddressPool: schema.StringAttribute{
-							Computed: true,
-							MarkdownDescription: "The pool the CIDR came from. Null on a " +
-								"cluster-provisioned subnet, whose CIDR came from the cluster " +
-								"lifecycle rather than a pool the tenant named.",
-						},
-						nameState:     readStateAttribute(),
-						nameClusterID: schema.StringAttribute{Computed: true, MarkdownDescription: "UID of the cluster that provisioned it, if any."},
-						nameSelfLink:  readSelfLinkAttribute(),
-					},
-				},
-			},
-			"cidrs": schema.ListAttribute{
-				Computed:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "Just the allocated blocks, sorted by the subnet's `id`, at the same positions as `subnets`.",
-			},
+			"subnets": computedObjectList("The subnets, sorted by `id`, which is the subnet's name. "+
+				"That order is stable when the platform reorders them but not when one is added, "+
+				"so reach an element with `for_each` rather than `subnets[0]`.",
+				map[string]schema.Attribute{
+					"id":             computedString("The subnet's name."),
+					nameDisplayName:  readDisplayNameAttribute(),
+					"tags":           listedTagsAttribute(),
+					"cidr":           computedString("The allocated block. Empty until the subnet is `active`."),
+					nameGateway:      computedString("Resolved gateway address, where one was allocated."),
+					namePrefixLength: computedInt64("Allocation prefix length."),
+					nameAddressPool: computedString("The pool the CIDR came from. Null on a " +
+						"cluster-provisioned subnet, whose CIDR came from the cluster " +
+						"lifecycle rather than a pool the tenant named."),
+					nameState:     readStateAttribute(),
+					nameClusterID: computedString("UID of the cluster that provisioned it, if any."),
+					nameSelfLink:  readSelfLinkAttribute(),
+				}),
+			"cidrs": computedStringList("Just the allocated blocks, sorted by the subnet's `id`, at the same positions as `subnets`."),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *subnetsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *subnetsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data subnetsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)

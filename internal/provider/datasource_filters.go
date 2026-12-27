@@ -66,6 +66,27 @@ func readObjectFilter(ctx context.Context, tags types.Map, displayNameRegex, sta
 	return f, diags
 }
 
+// keptEntries projects the rows the filter keeps, in order, and stops at the
+// first projection that fails. A filter that keeps nothing gives an empty
+// list rather than null.
+func keptEntries[R, E any](ctx context.Context, filter objectFilter, rows []R, subject func(R) filterSubject,
+	entry func(context.Context, R) (E, diag.Diagnostics)) ([]E, diag.Diagnostics) {
+	out := []E{}
+	var diags diag.Diagnostics
+	for _, row := range rows {
+		if !filter.keeps(subject(row)) {
+			continue
+		}
+		e, d := entry(ctx, row)
+		diags.Append(d...)
+		if diags.HasError() {
+			return nil, diags
+		}
+		out = append(out, e)
+	}
+	return out, diags
+}
+
 var (
 	networkStatesFilter       = enumStrings(k0rdent.NetworkEVPNStateValues()...)
 	subnetStatesFilter        = enumStrings(k0rdent.SubnetStateValues()...)
@@ -103,11 +124,7 @@ func enumProse[T ~string](values []T) string {
 }
 
 func listedTagsAttribute() schema.MapAttribute {
-	return schema.MapAttribute{
-		Computed:            true,
-		ElementType:         types.StringType,
-		MarkdownDescription: "User-defined labels, as key-value pairs. Null when the object has none.",
-	}
+	return computedStringMap("User-defined labels, as key-value pairs. Null when the object has none.")
 }
 
 const (

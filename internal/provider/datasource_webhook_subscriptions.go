@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -127,9 +126,9 @@ func (d *webhookSubscriptionDataSource) Read(ctx context.Context, req datasource
 }
 
 type webhookSubscriptionsModel struct {
-	URL           types.String `tfsdk:"url"`
-	IsActive      types.Bool   `tfsdk:"is_active"`
-	Subscriptions types.List   `tfsdk:"subscriptions"`
+	URL           types.String              `tfsdk:"url"`
+	IsActive      types.Bool                `tfsdk:"is_active"`
+	Subscriptions []webhookSubscriptionView `tfsdk:"subscriptions"`
 }
 
 func (d *webhookSubscriptionsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -179,18 +178,8 @@ func (d *webhookSubscriptionsDataSource) Read(ctx context.Context, req datasourc
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	list, diags := types.ListValueFrom(ctx, types.ObjectType{AttrTypes: webhookSubscriptionViewTypes()}, views)
-	resp.Diagnostics.Append(diags...)
-	data.Subscriptions = list
+	data.Subscriptions = views
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-}
-
-func webhookSubscriptionViewTypes() map[string]attr.Type {
-	out := map[string]attr.Type{}
-	for name, a := range webhookSubscriptionViewAttributes() {
-		out[name] = a.GetType()
-	}
-	return out
 }
 
 var subscriptionID = stringCheck{

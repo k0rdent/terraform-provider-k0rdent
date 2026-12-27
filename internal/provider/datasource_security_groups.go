@@ -74,7 +74,7 @@ type securityGroupsModel struct {
 	DisplayNameRegex types.String                `tfsdk:"display_name_regex"`
 	State            types.String                `tfsdk:"state"`
 	SecurityGroups   []securityGroupSummaryModel `tfsdk:"security_groups"`
-	IDs              types.List                  `tfsdk:"ids"`
+	IDs              []string                    `tfsdk:"ids"`
 }
 
 type effectiveGroupModel struct {
@@ -191,12 +191,7 @@ func (d *securityGroupsDataSource) Read(ctx context.Context, req datasource.Read
 		})
 	}
 
-	list, diags := listedIDs(ctx, data.SecurityGroups, func(g securityGroupSummaryModel) types.String { return g.ID })
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	data.IDs = list
+	data.IDs = listedIDs(data.SecurityGroups, func(g securityGroupSummaryModel) types.String { return g.ID })
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

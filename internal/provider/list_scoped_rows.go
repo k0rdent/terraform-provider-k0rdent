@@ -22,10 +22,7 @@ func listScopedCatalog[T any](rows listScopedFetch[T], ownershipFilter bool,
 	project func(T, bool, *diag.Diagnostics) listRow) func(context.Context, *Meta, listConfig, *diag.Diagnostics) []listedObject {
 	return func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
 		target, ok := listScope(meta, config, diags)
-		owned := false
-		if ownershipFilter {
-			owned = config.flag(nameIncludePlatformOwned, diags)
-		}
+		owned := ownershipFilter && config.flag(nameIncludePlatformOwned, diags)
 		if !ok || diags.HasError() {
 			return nil
 		}

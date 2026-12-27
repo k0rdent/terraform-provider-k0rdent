@@ -19,9 +19,11 @@ var (
 	_ datasource.DataSourceWithConfigure = (*organizationsDataSource)(nil)
 )
 
-func newOrganizationsDataSource() datasource.DataSource { return &organizationsDataSource{} }
+func newOrganizationsDataSource() datasource.DataSource {
+	return &organizationsDataSource{dataSourceBase: dataSourceBase{suffix: organizationsDataSourceSuffix}}
+}
 
-type organizationsDataSource struct{ meta *Meta }
+type organizationsDataSource struct{ dataSourceBase }
 
 type organizationScope struct{ Client organization.Catalog }
 
@@ -33,7 +35,7 @@ type organizationsModel struct {
 	Status           types.String             `tfsdk:"status"`
 	DisplayNameRegex types.String             `tfsdk:"display_name_regex"`
 	Organizations    []organizationEntryModel `tfsdk:"organizations"`
-	IDs              types.List               `tfsdk:"ids"`
+	IDs              []string                 `tfsdk:"ids"`
 }
 
 type organizationEntryModel struct {
@@ -54,10 +56,6 @@ func organizationEntryFrom[S ~string](id, name, description, link *string, statu
 	}
 }
 
-func (d *organizationsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(organizationsDataSourceSuffix)
-}
-
 func (d *organizationsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Every organization the token can see.\n\n" +
@@ -73,60 +71,31 @@ func (d *organizationsDataSource) Schema(_ context.Context, _ datasource.SchemaR
 				Validators: []validator.String{oneOfEnum(k0rdent.ListOrganizationsParamsStatusValues())},
 			},
 			nameDisplayNameRegex: displayNameRegexAttribute("organizations"),
-			"organizations": schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The organizations. Sorted by `id`. The order is stable across reads. Inserting an organization " +
-					"shifts the indexes after it. Use `for_each` for stable keys. An index such as " +
-					"`organizations[0]` can refer to a different entry later.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"id": schema.StringAttribute{
-							Computed: true,
-							MarkdownDescription: "The id that goes in `" + ResourceName(projectResourceSuffix) +
-								"`'s `organization_id`.",
-						},
-						nameDisplayName: schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "Human-readable name. Null for an organization created before the platform required one.",
-						},
-						nameDescription: schema.StringAttribute{
-							Computed: true,
-							MarkdownDescription: "Free-form text describing it, for people to read. The value is null when the credential lacks " +
-								"a role that reads organization settings, such as `organizations-viewer`. Project credentials " +
-								"or `compute-admin` alone can read only ID, name, status and link. Also null for an " +
-								"organization created before the platform required a description.",
-						},
-						nameStatus: schema.StringAttribute{
-							Computed: true,
-							MarkdownDescription: "Lifecycle status. `active` is the one a project can be " +
-								"created in.",
-						},
-						nameSelfLink: schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "Server-defined URL for this organization.",
-						},
-					},
-				},
-			},
-			"ids": schema.ListAttribute{
-				Computed:    true,
-				ElementType: types.StringType,
-				MarkdownDescription: "Just the ids, for `for_each` and `contains`. Same order as " +
-					"`organizations`: sorted by `id`.",
-			},
+			"organizations": computedObjectList("The organizations. Sorted by `id`. The order is stable across reads. Inserting an organization "+
+				"shifts the indexes after it. Use `for_each` for stable keys. An index such as "+
+				"`organizations[0]` can refer to a different entry later.",
+				map[string]schema.Attribute{
+					"id": computedString("The id that goes in `" + ResourceName(projectResourceSuffix) +
+						"`'s `organization_id`."),
+					nameDisplayName: computedString("Human-readable name. Null for an organization created before the platform required one."),
+					nameDescription: computedString("Free-form text describing it, for people to read. The value is null when the credential lacks " +
+						"a role that reads organization settings, such as `organizations-viewer`. Project credentials " +
+						"or `compute-admin` alone can read only ID, name, status and link. Also null for an " +
+						"organization created before the platform required a description."),
+					nameStatus: computedString("Lifecycle status. `active` is the one a project can be " +
+						"created in."),
+					nameSelfLink: computedString("Server-defined URL for this organization."),
+				}),
+			"ids": computedStringList("Just the ids, for `for_each` and `contains`. Same order as " +
+				"`organizations`: sorted by `id`."),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *organizationsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *organizationsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data organizationsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() || !providerConfigured(d.meta, &resp.Diagnostics) {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 
@@ -147,7 +116,7 @@ func (d *organizationsDataSource) Read(ctx context.Context, req datasource.ReadR
 		func(offset, limit int32) (page[k0rdent.Organization], error) {
 			params.Offset, params.Limit = &offset, &limit
 			got, err := scope.Client.ListOrganizations(ctx, &params)
-			return page[k0rdent.Organization]{items: rowsOf(got.Organizations), total: got.TotalCount}, err
+			return page[k0rdent.Organization]{items: derefOrNil(got.Organizations), total: got.TotalCount}, err
 		})
 	if !ok {
 		return
@@ -166,11 +135,7 @@ func (d *organizationsDataSource) Read(ctx context.Context, req datasource.ReadR
 		return cmp.Compare(a.ID.ValueString(), b.ID.ValueString())
 	})
 
-	data.IDs, diags = listedIDs(ctx, data.Organizations, func(row organizationEntryModel) types.String { return row.ID })
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
+	data.IDs = listedIDs(data.Organizations, func(row organizationEntryModel) types.String { return row.ID })
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

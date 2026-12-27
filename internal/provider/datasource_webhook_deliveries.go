@@ -29,10 +29,10 @@ const (
 )
 
 func newWebhookDeliveriesDataSource() datasource.DataSource {
-	return &webhookDeliveriesDataSource{}
+	return &webhookDeliveriesDataSource{dataSourceBase: dataSourceBase{suffix: webhookDeliveriesDataSourceSuffix}}
 }
 
-type webhookDeliveriesDataSource struct{ meta *Meta }
+type webhookDeliveriesDataSource struct{ dataSourceBase }
 
 type webhookDeliveriesModel struct {
 	SubscriptionID types.String           `tfsdk:"subscription_id"`
@@ -71,10 +71,6 @@ func webhookDeliveryModelFrom(row history.WebhookDelivery) webhookDeliveryModel 
 	}
 }
 
-func (d *webhookDeliveriesDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(webhookDeliveriesDataSourceSuffix)
-}
-
 func (d *webhookDeliveriesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "One webhook subscription's recent delivery attempts, newest first.\n\nThe subscription's own " +
@@ -102,71 +98,35 @@ func (d *webhookDeliveriesDataSource) Schema(_ context.Context, _ datasource.Sch
 					"the provider, among the newest `limit` deliveries: the list operation takes no such filter.",
 				Validators: []validator.String{oneOfEnum(k0rdent.WebhookDeliveryStatusValues())},
 			},
-			"deliveries": schema.ListNestedAttribute{
-				Computed:            true,
-				MarkdownDescription: "The deliveries, newest first, as the platform orders them.",
-				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
-					"id": schema.StringAttribute{
-						Computed:            true,
-						MarkdownDescription: "The delivery's id, a UUID.",
-					},
-					nameStatus: schema.StringAttribute{
-						Computed: true,
-						MarkdownDescription: "One of " + enumProse(k0rdent.WebhookDeliveryStatusValues()) + ". " +
-							"`failed` covers a delivery still being retried and one dead-lettered: " +
-							"`retry_scheduled` tells them apart.",
-					},
-					"attempts": schema.Int64Attribute{
-						Computed: true,
-						MarkdownDescription: "How many times the platform has tried this delivery, counting a try " +
-							"that failed on the platform's side before anything was sent.",
-					},
-					"response_code": schema.Int64Attribute{
-						Computed:            true,
-						MarkdownDescription: "The HTTP status the endpoint answered the last attempt with. Null when none was received.",
-					},
-					"last_error": schema.StringAttribute{
-						Computed: true,
-						MarkdownDescription: "The platform's account of the last failed attempt. Null when no attempt has failed, and once " +
-							"the delivery succeeds, even after failed attempts. The platform never reads the endpoint's " +
-							"answer, so no response body is here. The service reports the network's connection error. It " +
-							"can include the endpoint from the subscription's `url` or the URL that the endpoint redirected " +
-							"to.",
-					},
-					nameCreatedAt: schema.StringAttribute{
-						Computed:            true,
-						MarkdownDescription: "When the delivery was queued, as RFC 3339.",
-					},
-					"settled_at": schema.StringAttribute{
-						Computed: true,
-						MarkdownDescription: "When the delivery was delivered or dead-lettered, as RFC 3339. Null " +
-							"while it's queued or being retried.",
-					},
-					"next_attempt_at": schema.StringAttribute{
-						Computed: true,
-						MarkdownDescription: "When the next retry is due, as RFC 3339. Null unless " +
-							"`retry_scheduled` is true.",
-					},
-					"retry_scheduled": schema.BoolAttribute{
-						Computed: true,
-						MarkdownDescription: "Whether a failed delivery will be retried. False on a `failed` " +
-							"delivery means it was dead-lettered and won't be tried again.",
-					},
-				}},
-			},
+			"deliveries": computedObjectList("The deliveries, newest first, as the platform orders them.", map[string]schema.Attribute{
+				"id": computedString("The delivery's id, a UUID."),
+				nameStatus: computedString("One of " + enumProse(k0rdent.WebhookDeliveryStatusValues()) + ". " +
+					"`failed` covers a delivery still being retried and one dead-lettered: " +
+					"`retry_scheduled` tells them apart."),
+				"attempts": computedInt64("How many times the platform has tried this delivery, counting a try " +
+					"that failed on the platform's side before anything was sent."),
+				"response_code": computedInt64("The HTTP status the endpoint answered the last attempt with. Null when none was received."),
+				"last_error": computedString("The platform's account of the last failed attempt. Null when no attempt has failed, and once " +
+					"the delivery succeeds, even after failed attempts. The platform never reads the endpoint's " +
+					"answer, so no response body is here. The service reports the network's connection error. It " +
+					"can include the endpoint from the subscription's `url` or the URL that the endpoint redirected " +
+					"to."),
+				nameCreatedAt: computedString("When the delivery was queued, as RFC 3339."),
+				"settled_at": computedString("When the delivery was delivered or dead-lettered, as RFC 3339. Null " +
+					"while it's queued or being retried."),
+				"next_attempt_at": computedString("When the next retry is due, as RFC 3339. Null unless " +
+					"`retry_scheduled` is true."),
+				"retry_scheduled": computedBool("Whether a failed delivery will be retried. False on a `failed` " +
+					"delivery means it was dead-lettered and won't be tried again."),
+			}),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *webhookDeliveriesDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *webhookDeliveriesDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data webhookDeliveriesModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() || !providerConfigured(d.meta, &resp.Diagnostics) {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 	id := data.SubscriptionID.ValueString()

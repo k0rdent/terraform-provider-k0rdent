@@ -369,6 +369,7 @@ func adoptedBlocks(src []byte, keep func(identity map[string]string) bool) ([]by
 		return nil, nil, fmt.Errorf("the generated configuration isn't native syntax")
 	}
 	wanted := map[string]bool{}
+	imports := map[*hclsyntax.Block]string{}
 	types := map[string]int{}
 	for _, b := range body.Blocks {
 		if b.Type != "import" {
@@ -387,6 +388,7 @@ func adoptedBlocks(src []byte, keep func(identity map[string]string) bool) ([]by
 			return nil, nil, fmt.Errorf("an import block at line %d imports to something that isn't a resource address", b.DefRange().Start.Line)
 		}
 		typ, name := traversal.RootName(), attr.Name
+		imports[b] = typ + "." + name
 		identity, err := identityOf(b)
 		if err != nil {
 			return nil, nil, err
@@ -400,10 +402,7 @@ func adoptedBlocks(src []byte, keep func(identity map[string]string) bool) ([]by
 	for _, b := range body.Blocks {
 		switch {
 		case b.Type == "import":
-			to := b.Body.Attributes["to"]
-			traversal, _ := hcl.AbsTraversalForExpr(to.Expr) //nolint:errcheck // checked in the first pass
-			attr, _ := traversal[1].(hcl.TraverseAttr)       //nolint:errcheck // as above
-			if !wanted[traversal.RootName()+"."+attr.Name] {
+			if !wanted[imports[b]] {
 				continue
 			}
 		case b.Type == "resource" && len(b.Labels) == 2:

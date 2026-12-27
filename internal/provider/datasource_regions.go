@@ -14,15 +14,17 @@ var (
 	_ datasource.DataSourceWithConfigure = (*regionsDataSource)(nil)
 )
 
-func newRegionsDataSource() datasource.DataSource { return &regionsDataSource{} }
+func newRegionsDataSource() datasource.DataSource {
+	return &regionsDataSource{dataSourceBase: dataSourceBase{suffix: regionsDataSourceSuffix}}
+}
 
-type regionsDataSource struct{ meta *Meta }
+type regionsDataSource struct{ dataSourceBase }
 
 type regionsModel struct {
 	IncludeGlobal types.Bool         `tfsdk:"include_global"`
 	Regions       []regionEntryModel `tfsdk:"regions"`
-	IDs           types.List         `tfsdk:"ids"`
-	ProjectIDs    types.List         `tfsdk:"project_region_ids"`
+	IDs           []string           `tfsdk:"ids"`
+	ProjectIDs    []string           `tfsdk:"project_region_ids"`
 }
 
 type regionEntryModel struct {
@@ -31,75 +33,37 @@ type regionEntryModel struct {
 	HostsProjects types.Bool   `tfsdk:"hosts_projects"`
 }
 
-func (d *regionsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(regionsDataSourceSuffix)
-}
-
 func (d *regionsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Every region the token can reach.\n\nOperators define region IDs. There's no published list. Use " +
 			"this data source to find an ID for the provider's `region`.",
 		Attributes: map[string]schema.Attribute{
-			"include_global": schema.BoolAttribute{
-				Optional: true,
-				MarkdownDescription: "Include the `global` control-plane tier even where it holds no " +
-					"compute. Left out, `global` is listed only where it hosts projects, which is the " +
-					"all-in-one install that runs compute under it.",
-			},
-			"regions": schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The regions. Sorted by `id`.\n\nThe order stays the same when the platform reorders the " +
-					"response. Adding a region shifts the indexes of any regions that sort after it. Prefer " +
-					"`for_each` over `[0]`.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"id": schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "The value that goes in the provider's `region`.",
-						},
-						"type": schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "`regional` or `global`.",
-						},
-						"hosts_projects": schema.BoolAttribute{
-							Computed: true,
-							MarkdownDescription: "Whether a project can be created here: the regions a `" +
-								ResourceName(projectResourceSuffix) + "`'s `region` accepts. Every `regional` " +
-								"region does. `global` does only on an installation that runs compute under it.",
-						},
-					},
-				},
-			},
-			"ids": schema.ListAttribute{
-				Computed:    true,
-				ElementType: types.StringType,
-				MarkdownDescription: "Just the ids, for `for_each` and `contains`. Sorted by `id` " +
-					"alongside `regions`, so `ids[i]` is the id of `regions[i]`.",
-			},
-			"project_region_ids": schema.ListAttribute{
-				Computed:    true,
-				ElementType: types.StringType,
-				MarkdownDescription: "The ids of the regions that host projects, sorted: the values a `" +
-					ResourceName(projectResourceSuffix) + "`'s `region` takes. The contract asks a client " +
-					"offering a choice of project region to offer these, not the `regional` ones.",
-			},
+			"include_global": optionalDataSourceBool("Include the `global` control-plane tier even where it holds no " +
+				"compute. Left out, `global` is listed only where it hosts projects, which is the " +
+				"all-in-one install that runs compute under it."),
+			"regions": computedObjectList("The regions. Sorted by `id`.\n\nThe order stays the same when the platform reorders the "+
+				"response. Adding a region shifts the indexes of any regions that sort after it. Prefer "+
+				"`for_each` over `[0]`.",
+				map[string]schema.Attribute{
+					"id":   computedString("The value that goes in the provider's `region`."),
+					"type": computedString("`regional` or `global`."),
+					"hosts_projects": computedBool("Whether a project can be created here: the regions a `" +
+						ResourceName(projectResourceSuffix) + "`'s `region` accepts. Every `regional` " +
+						"region does. `global` does only on an installation that runs compute under it."),
+				}),
+			"ids": computedStringList("Just the ids, for `for_each` and `contains`. Sorted by `id` " +
+				"alongside `regions`, so `ids[i]` is the id of `regions[i]`."),
+			"project_region_ids": computedStringList("The ids of the regions that host projects, sorted: the values a `" +
+				ResourceName(projectResourceSuffix) + "`'s `region` takes. The contract asks a client " +
+				"offering a choice of project region to offer these, not the `regional` ones."),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *regionsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *regionsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data regionsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	if !providerConfigured(d.meta, &resp.Diagnostics) {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 
@@ -109,14 +73,12 @@ func (d *regionsDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		return
 	}
 
-	includeGlobal := !data.IncludeGlobal.IsNull() && data.IncludeGlobal.ValueBool()
-
 	regions := page.Regions
 	sort.SliceStable(regions, func(i, j int) bool { return regions[i].Id < regions[j].Id })
 
 	data.Regions = []regionEntryModel{}
 	for _, r := range regions {
-		if r.Id == globalRegion && !includeGlobal && !r.HostsProjects {
+		if r.Id == globalRegion && !data.IncludeGlobal.ValueBool() && !r.HostsProjects {
 			continue
 		}
 		data.Regions = append(data.Regions, regionEntryModel{
@@ -126,14 +88,8 @@ func (d *regionsDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		})
 	}
 
-	list, diags := listedIDs(ctx, data.Regions, func(r regionEntryModel) types.String { return r.ID })
-	resp.Diagnostics.Append(diags...)
-	projectIDs, diags := types.ListValueFrom(ctx, types.StringType, page.ProjectRegionIDs())
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	data.IDs, data.ProjectIDs = list, projectIDs
+	data.IDs = listedIDs(data.Regions, func(r regionEntryModel) types.String { return r.ID })
+	data.ProjectIDs = page.ProjectRegionIDs()
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

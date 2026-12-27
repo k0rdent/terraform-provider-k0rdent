@@ -21,11 +21,15 @@ var (
 	_ datasource.DataSourceWithConfigure = (*vpcDataSource)(nil)
 )
 
-func newVPCsDataSource() datasource.DataSource { return &vpcsDataSource{} }
-func newVPCDataSource() datasource.DataSource  { return &vpcDataSource{} }
+func newVPCsDataSource() datasource.DataSource {
+	return &vpcsDataSource{dataSourceBase: dataSourceBase{suffix: vpcsDataSourceSuffix}}
+}
+func newVPCDataSource() datasource.DataSource {
+	return &vpcDataSource{dataSourceBase: dataSourceBase{suffix: vpcDataSourceSuffix}}
+}
 
-type vpcsDataSource struct{ meta *Meta }
-type vpcDataSource struct{ meta *Meta }
+type vpcsDataSource struct{ dataSourceBase }
+type vpcDataSource struct{ dataSourceBase }
 
 type vpcEntryModel struct {
 	ID             types.String `tfsdk:"id"`
@@ -45,7 +49,7 @@ type vpcsModel struct {
 	DisplayNameRegex types.String    `tfsdk:"display_name_regex"`
 	State            types.String    `tfsdk:"state"`
 	VPCs             []vpcEntryModel `tfsdk:"vpcs"`
-	IDs              types.List      `tfsdk:"ids"`
+	IDs              []string        `tfsdk:"ids"`
 }
 
 type vpcModel struct {
@@ -73,79 +77,46 @@ func dataSourceProjectAttribute() schema.StringAttribute {
 }
 
 func readDisplayNameAttribute() schema.StringAttribute {
-	return schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."}
+	return computedString("Human-friendly name, for display only.")
 }
 
 func readDescriptionAttribute() schema.StringAttribute {
-	return schema.StringAttribute{Computed: true, MarkdownDescription: descFreeForm}
+	return computedString(descFreeForm)
 }
 
 func readTagsAttribute() schema.MapAttribute {
-	return schema.MapAttribute{
-		Computed:            true,
-		ElementType:         types.StringType,
-		MarkdownDescription: "User-defined labels, as key-value pairs.",
-	}
+	return computedStringMap("User-defined labels, as key-value pairs.")
 }
 
 func readStateAttribute() schema.StringAttribute {
-	return schema.StringAttribute{Computed: true, MarkdownDescription: descLifecycleState}
+	return computedString(descLifecycleState)
 }
 
 func readSelfLinkAttribute() schema.StringAttribute {
-	return schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."}
+	return computedString("Platform-defined reference to this object.")
 }
 
 func vpcEntryAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
-		"id": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "The VPC's name.",
-		},
+		"id":            computedString("The VPC's name."),
 		nameDisplayName: readDisplayNameAttribute(),
-		"backend": schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "Fabric backend serving the VPC. Only a `nico` VPC can carry " +
-				"security groups. For other backends, `security_groups` is empty and the platform " +
-				"refuses attachments.",
-		},
-		nameOwnerKind: schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "What created this VPC: a cluster or an instance group. " +
-				"Deleting that owner deletes the VPC.",
-		},
-		"owner_id": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "UID of the owning cluster or instance group.",
-		},
-		nameSecurityGroups: schema.ListAttribute{
-			Computed:    true,
-			ElementType: types.StringType,
-			MarkdownDescription: "Ids of the attached security groups, in the order they were last " +
-				"set. Usually non-empty on a live `nico` VPC: clearing the binding reinstates the " +
-				"platform's DEFAULT group rather than leaving none. A VPC with no subnet prefixes, or " +
-				"more than 16, has no default group and starts with an empty binding instead.",
-		},
-		nameState: schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "Lifecycle state. `updating` means a security-group change has " +
-				"been accepted and `security_groups` is what the API will converge on, not " +
-				"necessarily what the fabric enforces yet.",
-		},
-		nameSelfLink: schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "Platform-defined reference to this VPC.",
-		},
-		"ufo_cr_name": schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "The VPC's fabric name. This is the value a " +
-				"cluster-provisioned `" + ResourceName(networkResourceSuffix) + "` reports as `vpc`.",
-		},
+		"backend": computedString("Fabric backend serving the VPC. Only a `nico` VPC can carry " +
+			"security groups. For other backends, `security_groups` is empty and the platform " +
+			"refuses attachments."),
+		nameOwnerKind: computedString("What created this VPC: a cluster or an instance group. " +
+			"Deleting that owner deletes the VPC."),
+		"owner_id": computedString("UID of the owning cluster or instance group."),
+		nameSecurityGroups: computedStringList("Ids of the attached security groups, in the order they were last " +
+			"set. Usually non-empty on a live `nico` VPC: clearing the binding reinstates the " +
+			"platform's DEFAULT group rather than leaving none. A VPC with no subnet prefixes, or " +
+			"more than 16, has no default group and starts with an empty binding instead."),
+		nameState: computedString("Lifecycle state. `updating` means a security-group change has " +
+			"been accepted and `security_groups` is what the API will converge on, not " +
+			"necessarily what the fabric enforces yet."),
+		nameSelfLink: computedString("Platform-defined reference to this VPC."),
+		"ufo_cr_name": computedString("The VPC's fabric name. This is the value a " +
+			"cluster-provisioned `" + ResourceName(networkResourceSuffix) + "` reports as `vpc`."),
 	}
-}
-
-func (d *vpcsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(vpcsDataSourceSuffix)
 }
 
 func (d *vpcsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -159,31 +130,18 @@ func (d *vpcsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 			nameProject:          dataSourceProjectAttribute(),
 			nameDisplayNameRegex: displayNameRegexAttribute("VPCs"),
 			nameState:            stateFilterAttribute("VPCs", nameState, vpcStatesFilter, false),
-			"vpcs": schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The VPCs. Sorted by `id`. The order survives an upstream reorder. A new `id` can shift later " +
-					"indexes. Use `for_each` over `ids` for stable keys. An index such as `vpcs[0]` can refer " +
-					"to a different entry later.",
-				NestedObject: schema.NestedAttributeObject{Attributes: vpcEntryAttributes()},
-			},
-			"ids": schema.ListAttribute{
-				Computed:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "Just the ids, at the same positions as `vpcs`. Sorted by `id`.",
-			},
+			"vpcs": computedObjectList("The VPCs. Sorted by `id`. The order survives an upstream reorder. A new `id` can shift later "+
+				"indexes. Use `for_each` over `ids` for stable keys. An index such as `vpcs[0]` can refer "+
+				"to a different entry later.", vpcEntryAttributes()),
+			"ids": computedStringList("Just the ids, at the same positions as `vpcs`. Sorted by `id`."),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *vpcsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *vpcsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data vpcsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)
@@ -203,26 +161,17 @@ func (d *vpcsDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
-	data.VPCs = []vpcEntryModel{}
 	sort.SliceStable(vpcs, func(i, j int) bool { return vpcs[i].Id < vpcs[j].Id })
-	for _, v := range vpcs {
-		if !filter.keeps(filterSubject{displayName: v.DisplayName, state: stateString(v.State)}) {
-			continue
-		}
-		entry, diags := vpcEntryFrom(ctx, v)
-		resp.Diagnostics.Append(diags...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		data.VPCs = append(data.VPCs, entry)
-	}
-
-	list, diags := listedIDs(ctx, data.VPCs, func(v vpcEntryModel) types.String { return v.ID })
+	entries, diags := keptEntries(ctx, filter, vpcs, func(v k0rdent.VPC) filterSubject {
+		return filterSubject{displayName: v.DisplayName, state: stateString(v.State)}
+	}, vpcEntryFrom)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	data.IDs = list
+	data.VPCs = entries
+
+	data.IDs = listedIDs(data.VPCs, func(v vpcEntryModel) types.String { return v.ID })
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -234,17 +183,9 @@ func ownedVPC(ctx context.Context, meta *Meta, target clusterTarget, kind k0rden
 	return types.StringPointerValue(id), diags
 }
 
-func (d *vpcDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(vpcDataSourceSuffix)
-}
-
 func (d *vpcDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	attrs := vpcEntryAttributes()
-	attrs["id"] = schema.StringAttribute{
-		Required:            true,
-		MarkdownDescription: "The VPC's name.",
-		Validators:          []validator.String{urlSafeIdentifier},
-	}
+	attrs["id"] = requiredDataSourceID("The VPC's name.")
 	attrs[nameRegion] = dataSourceRegionAttribute()
 	attrs[nameProject] = dataSourceProjectAttribute()
 
@@ -266,14 +207,9 @@ func (d *vpcDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, re
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *vpcDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *vpcDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data vpcModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)
@@ -281,19 +217,14 @@ func (d *vpcDataSource) Read(ctx context.Context, req datasource.ReadRequest, re
 		return
 	}
 	id := data.ID.ValueString()
+	data.Region = types.StringValue(target.region)
+	data.Project = types.StringValue(target.project)
 
 	got, response, body, err := vpcReader(d.meta, target, id)(ctx)
 	if isNotFound(response, body) {
 		if vpcTeardownOf(d.meta).held(target, id) {
-			data.Region = types.StringValue(target.region)
-			data.Project = types.StringValue(target.project)
 			data.SelfLink = types.StringValue(remoteVPCURI(target, id))
-			groups, diags := types.ListValueFrom(ctx, types.StringType, []string{})
-			resp.Diagnostics.Append(diags...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
-			data.SecurityGroups = groups
+			data.SecurityGroups = types.ListValueMust(types.StringType, nil)
 			resp.Diagnostics.AddWarning(
 				"VPC released by its owner",
 				fmt.Sprintf("The platform no longer has VPC %q after its owner's teardown released it. "+
@@ -326,8 +257,6 @@ func (d *vpcDataSource) Read(ctx context.Context, req datasource.ReadRequest, re
 		return
 	}
 	data.vpcEntryModel = entry
-	data.Region = types.StringValue(target.region)
-	data.Project = types.StringValue(target.project)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

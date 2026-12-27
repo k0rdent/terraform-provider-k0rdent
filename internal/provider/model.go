@@ -173,14 +173,14 @@ func stringListOrNull(ctx context.Context, p *[]string) (types.List, diag.Diagno
 	return types.ListValueFrom(ctx, types.StringType, *p)
 }
 
-func listedIDs[M any](ctx context.Context, rows []M, id func(M) types.String) (types.List, diag.Diagnostics) {
+func listedIDs[M any](rows []M, id func(M) types.String) []string {
 	ids := make([]string, 0, len(rows))
 	for _, row := range rows {
 		if value := id(row); !value.IsNull() {
 			ids = append(ids, value.ValueString())
 		}
 	}
-	return types.ListValueFrom(ctx, types.StringType, ids)
+	return ids
 }
 
 func stringMapOrNull(ctx context.Context, p *map[string]string) (types.Map, diag.Diagnostics) {

@@ -48,7 +48,7 @@ func TestNetworksDoNotPublishStateWhenTheSecondPageFails(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 
-			ds := &networksDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			ds := &networksDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}}
 			resp := readTestDataSource(t, ds, map[string]tftypes.Value{"display_name_regex": str("^included$")})
 			switch errs := resp.Diagnostics.Errors(); {
 			case len(errs) != 1:
@@ -60,7 +60,7 @@ func TestNetworksDoNotPublishStateWhenTheSecondPageFails(t *testing.T) {
 			if diags := resp.State.Get(context.Background(), &state); diags.HasError() {
 				t.Fatalf("read state: %v", diags.Errors())
 			}
-			if state.Networks != nil || !state.IDs.IsNull() {
+			if state.Networks != nil || state.IDs != nil {
 				t.Errorf("state published networks = %v and ids = %v after a failed read", state.Networks, state.IDs)
 			}
 		})

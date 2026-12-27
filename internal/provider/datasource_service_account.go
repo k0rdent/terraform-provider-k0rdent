@@ -13,9 +13,11 @@ var (
 	_ datasource.DataSourceWithConfigure = (*serviceAccountDataSource)(nil)
 )
 
-func newServiceAccountDataSource() datasource.DataSource { return &serviceAccountDataSource{} }
+func newServiceAccountDataSource() datasource.DataSource {
+	return &serviceAccountDataSource{dataSourceBase: dataSourceBase{suffix: serviceAccountDataSourceSuffix}}
+}
 
-type serviceAccountDataSource struct{ meta *Meta }
+type serviceAccountDataSource struct{ dataSourceBase }
 
 type serviceAccountDataSourceModel struct {
 	serviceAccountView
@@ -23,92 +25,28 @@ type serviceAccountDataSourceModel struct {
 	OrganizationID types.String `tfsdk:"organization_id"`
 }
 
-func (d *serviceAccountDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(serviceAccountDataSourceSuffix)
-}
-
 func (d *serviceAccountDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	attrs := serviceAccountViewAttributes()
+	attrs["id"] = requiredBoundedDataSourceID("Service account id.")
+	attrs[nameOrganizationID] = requiredBoundedDataSourceID("The organization the service account is in.")
+	attrs[nameStatus] = computedString("`active`, or `disabled`, in which case no credential of it mints a " +
+		"token and its outstanding tokens were revoked when it was disabled.")
+	attrs["active_credential_count"] = computedInt64("Credentials that haven't expired, of the five an account can hold. " +
+		"It drops on its own as credentials lapse.")
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "One service account, read rather than managed.\n\nUse this data source to supply a pipeline's " +
 			"`client_id` or check that the account is still `active`. The account's destroy stays outside " +
 			"this state file. Like the resource, it takes no `region` and no `project`, and is addressed " +
 			"inside an organization. Unlike a project's, the organization can't be looked up from the id: " +
 			"the platform lists service accounts only within a scope.",
-		Attributes: map[string]schema.Attribute{
-			"id": schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "Service account id.",
-				Validators:          idValidators(),
-			},
-			nameOrganizationID: schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "The organization the service account is in.",
-				Validators:          idValidators(),
-			},
-			nameDisplayName: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Human-friendly name the account is shown under.",
-			},
-			nameDescription: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "What the account is for, if anyone said.",
-			},
-			nameScope: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "The level its roles apply at: `organization`, `folder` or `project`.",
-			},
-			nameScopeID: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "The organization, folder or project `scope` names.",
-			},
-			nameRoles: schema.SetAttribute{
-				Computed:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "Role slugs bound to the account at its scope.",
-			},
-			nameStatus: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "`active`, or `disabled`, in which case no credential of it mints a " +
-					"token and its outstanding tokens were revoked when it was disabled.",
-			},
-			"client_id": schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "The OAuth2 client id the account authenticates with.",
-			},
-			"active_credential_count": schema.Int64Attribute{
-				Computed: true,
-				MarkdownDescription: "Credentials that haven't expired, of the five an account can hold. " +
-					"It drops on its own as credentials lapse.",
-			},
-			nameCreatedBy: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: descCreatedBy,
-			},
-			nameCreatedAt: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: descCreatedAt,
-			},
-			"updated_at": schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "When it last changed, as RFC 3339.",
-			},
-			nameSelfLink: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Platform-defined reference to this service account.",
-			},
-		},
+		Attributes: attrs,
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *serviceAccountDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *serviceAccountDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data serviceAccountDataSourceModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() || !providerConfigured(d.meta, &resp.Diagnostics) {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 
