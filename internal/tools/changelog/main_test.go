@@ -295,14 +295,14 @@ const repo = "https://github.com/example/terraform-provider-example"
 
 func TestRenderFollowsTheHashiCorpSpec(t *testing.T) {
 	notes := []Note{
-		{Type: "bug", Body: "resource/example_subnet: Fix the read", Issue: "80"},
-		{Type: "bug", Body: "provider: Fix the token refresh", Issue: "81"},
-		{Type: "bug", Body: "data-source/example_regions: Fix the filter", Issue: "79"},
-		{Type: "enhancement", Body: "resource/example_project: Add `region` argument", Issue: "106"},
-		{Type: "new-resource", Body: "example_project", Issue: "75"},
-		{Type: "new-data-source", Body: "example_regions", Issue: "76"},
-		{Type: "breaking-change", Body: "resource/example_project: `region` is required", Issue: "106"},
-		{Type: "note", Body: "provider: Terraform 1.10 is the minimum", Issue: "77"},
+		{Type: "bug", Body: "resource/example_subnet: Fix the read", PR: "80"},
+		{Type: "bug", Body: "provider: Fix the token refresh", PR: "81"},
+		{Type: "bug", Body: "data-source/example_regions: Fix the filter", PR: "79"},
+		{Type: "enhancement", Body: "resource/example_project: Add `region` argument", PR: "106"},
+		{Type: "new-resource", Body: "example_project", PR: "75"},
+		{Type: "new-data-source", Body: "example_regions", PR: "76"},
+		{Type: "breaking-change", Body: "resource/example_project: `region` is required", PR: "106"},
+		{Type: "note", Body: "provider: Terraform 1.10 is the minimum", PR: "77"},
 	}
 	got := render(notes, "0.2.0", "", repo)
 	want := `## 0.2.0 (Unreleased)
@@ -336,7 +336,7 @@ BUG FIXES:
 }
 
 func TestRenderDatesARelease(t *testing.T) {
-	got := render([]Note{{Type: "bug", Body: "provider: Fix", Issue: "1"}}, "0.2.0", "2026-10-20", repo)
+	got := render([]Note{{Type: "bug", Body: "provider: Fix", PR: "1"}}, "0.2.0", "2026-10-20", repo)
 	if !strings.HasPrefix(got, "## 0.2.0 (October 20, 2026)\n") {
 		t.Fatalf("got\n%s", got)
 	}
@@ -345,7 +345,7 @@ func TestRenderDatesARelease(t *testing.T) {
 // A placeholder renders without a link, since there is nothing to link to.
 func TestRenderLeavesAPlaceholderUnlinked(t *testing.T) {
 	got := render([]Note{{Type: "bug", Body: "provider: Fix", Issue: "PENDING-changelog"}}, "0.2.0", "", repo)
-	if !strings.Contains(got, "* provider: Fix (PENDING-changelog)\n") {
+	if !strings.Contains(got, "* provider: Fix\n") {
 		t.Fatalf("got\n%s", got)
 	}
 }
@@ -354,5 +354,21 @@ func TestRenderSaysWhenThereIsNothing(t *testing.T) {
 	got := render(nil, "0.2.0", "", repo)
 	if got != "## 0.2.0 (Unreleased)\n\nNo changes recorded in .changelog/ yet.\n" {
 		t.Fatalf("got\n%s", got)
+	}
+}
+
+func TestRenderUsesOnlyMappedPullRequests(t *testing.T) {
+	notes := []Note{{Type: "bug", Body: "provider: Fix", Issue: "80"}, {Type: "bug", Body: "provider: More", Issue: "81"}}
+	for _, bad := range []string{"80 99", "80 99\n81 0", "80 99\n81 97\n80 98", "80 99\n81 97\n82 100"} {
+		if err := linkNotes(notes, bad, true); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if err := linkNotes(notes, "80 99", false); err != nil {
+		t.Fatal(err)
+	}
+	got := render(notes, "0.2.0", "", repo)
+	if !strings.Contains(got, "[#99]("+repo+"/pull/99)") || strings.Count(got, "/pull/") != 1 {
+		t.Fatal(got)
 	}
 }

@@ -10,6 +10,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
@@ -19,47 +22,121 @@ type Tfvars struct {
 	Build                 map[string]bool
 }
 
-var (
-	tfvarsLine   = regexp.MustCompile(`^([a-z_]+)\s*=\s*(.*?)\s*(#.*)?$`)
-	tfvarsSwitch = regexp.MustCompile(`^(\s+)([a-z_]+)(\s*=\s*)(true|false)\b *`)
-)
+const tfvarsFilename = "terraform.tfvars"
+
+var tfvarsSwitch = regexp.MustCompile(`^(\s+)([a-z_]+)(\s*=\s*)(true|false)\b *`)
+
+type tfvarsEdit struct {
+	name, value      string
+	endLine          int
+	setting, missing bool
+}
+
+func tfvarsAttributeEdits(shipped string, settings, values map[string]any) (map[int]tfvarsEdit, error) {
+	source := []byte(shipped)
+	file, diags := hclsyntax.ParseConfig(source, tfvarsFilename, hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		return nil, diags
+	}
+	body, ok := file.Body.(*hclsyntax.Body)
+	if !ok {
+		return nil, fmt.Errorf("terraform.tfvars is not native HCL syntax")
+	}
+	edits := map[int]tfvarsEdit{}
+	for name, attr := range body.Attributes {
+		line := attr.NameRange.Start.Line
+		expr := attr.Expr.Range()
+		value, setting := settings[name]
+		if !setting {
+			var ok bool
+			value, ok = values[name]
+			if !ok {
+				if slices.Contains([]string{`""`, "[]", "{}"}, string(expr.SliceBytes(source))) {
+					edits[line] = tfvarsEdit{name: name, missing: true}
+				}
+				continue
+			}
+		}
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		edits[line] = tfvarsEdit{name: name, value: string(raw), endLine: expr.End.Line, setting: setting}
+	}
+	return edits, nil
+}
+
+type tfvarsExpansion struct {
+	f                   Tfvars
+	settings            map[string]any
+	build               map[string]bool
+	edits               map[int]tfvarsEdit
+	out, missing, empty []string
+}
 
 func (f Tfvars) Into(name, shipped string) (string, error) {
-	var out, missing, empty []string
-	build, inBuild := maps.Clone(f.Build), false
-	for _, line := range strings.Split(strings.TrimSuffix(shipped, "\n"), "\n") {
-		m := tfvarsLine.FindStringSubmatch(line)
-		switch v, ok := f.Values[m1(m)]; {
-		case ok && v == "":
-			empty = append(empty, m[1])
-		case ok:
-			raw, err := json.Marshal(v)
-			if err != nil {
-				return "", err
+	settings := maps.Clone(f.Settings)
+	edits, err := tfvarsAttributeEdits(shipped, settings, f.Values)
+	if err != nil {
+		return "", err
+	}
+	expansion := tfvarsExpansion{f: f, settings: settings, build: maps.Clone(f.Build), edits: edits}
+	expansion.readLines(shipped)
+	if err := expansion.appendSettings(); err != nil {
+		return "", err
+	}
+	if err := expansion.validate(name); err != nil {
+		return "", err
+	}
+	return strings.Join(expansion.out, "\n") + "\n", nil
+}
+
+func (e *tfvarsExpansion) readLines(shipped string) {
+	skipThrough, inBuild := 0, false
+	for lineNumber, line := range strings.Split(strings.TrimSuffix(shipped, "\n"), "\n") {
+		lineNumber++
+		if lineNumber <= skipThrough {
+			continue
+		}
+		if edit, ok := e.edits[lineNumber]; ok {
+			if edit.missing {
+				e.missing = append(e.missing, edit.name)
+			} else {
+				line = edit.name + " = " + edit.value
+				skipThrough = edit.endLine
+				if edit.setting {
+					delete(e.settings, edit.name)
+				} else if edit.value == `""` {
+					e.empty = append(e.empty, edit.name)
+				}
 			}
-			line = m[1] + " = " + string(raw)
-		case m != nil && slices.Contains([]string{`""`, "[]", "{}"}, m[2]):
-			missing = append(missing, m[1])
 		}
-		line, inBuild = f.buildLine(line, build, inBuild)
-		out = append(out, line)
+		line, inBuild = e.f.buildLine(line, e.build, inBuild)
+		e.out = append(e.out, line)
 	}
-	for _, k := range slices.Sorted(maps.Keys(f.Settings)) {
-		raw, err := json.Marshal(f.Settings[k])
+}
+
+func (e *tfvarsExpansion) appendSettings() error {
+	for _, k := range slices.Sorted(maps.Keys(e.settings)) {
+		raw, err := json.Marshal(e.settings[k])
 		if err != nil {
-			return "", err
+			return err
 		}
-		out = append(out, k+" = "+string(raw))
+		e.out = append(e.out, k+" = "+string(raw))
 	}
+	return nil
+}
+
+func (e *tfvarsExpansion) validate(name string) error {
 	switch {
-	case len(empty) > 0:
-		return "", fmt.Errorf("look gave no value for %s in %s/terraform.tfvars", strings.Join(empty, ", "), name)
-	case len(missing) > 0:
-		return "", fmt.Errorf("%s/terraform.tfvars needs %s, which the test doesn't fill in", name, strings.Join(missing, ", "))
-	case len(build) > 0:
-		return "", fmt.Errorf("%s/terraform.tfvars has no build switch %s", name, strings.Join(slices.Sorted(maps.Keys(build)), ", "))
+	case len(e.empty) > 0:
+		return fmt.Errorf("look gave no value for %s in %s/terraform.tfvars", strings.Join(e.empty, ", "), name)
+	case len(e.missing) > 0:
+		return fmt.Errorf("%s/terraform.tfvars needs %s, which the test doesn't fill in", name, strings.Join(e.missing, ", "))
+	case len(e.build) > 0:
+		return fmt.Errorf("%s/terraform.tfvars has no build switch %s", name, strings.Join(slices.Sorted(maps.Keys(e.build)), ", "))
 	}
-	return strings.Join(out, "\n") + "\n", nil
+	return nil
 }
 
 func (f Tfvars) buildLine(line string, build map[string]bool, inBuild bool) (string, bool) {
@@ -84,9 +161,16 @@ func (f Tfvars) buildLine(line string, build map[string]bool, inBuild bool) (str
 }
 
 func (f Tfvars) Fill(name, dir string) error {
-	path := filepath.Join(dir, "terraform.tfvars")
-	shipped, err := os.ReadFile(path)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	shipped, err := root.ReadFile(tfvarsFilename)
 	if os.IsNotExist(err) {
+		if len(f.Build) > 0 || f.Everything || f.OnlyBuild {
+			return err
+		}
 		return nil
 	}
 	if err != nil {
@@ -96,14 +180,7 @@ func (f Tfvars) Fill(name, dir string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(filled), 0o600)
-}
-
-func m1(m []string) string {
-	if m == nil {
-		return ""
-	}
-	return m[1]
+	return root.WriteFile(tfvarsFilename, []byte(filled), 0o600)
 }
 
 type Picks struct{ Region, ClusterType, Filtered, Organization, Project string }
@@ -210,8 +287,8 @@ func APIPaths(page, url string) (map[string]string, error) {
 	const exportPrefix = "export "
 	setup := blocks[0]
 	for _, r := range [][2]string{
-		{exportPrefix + provider.EnvVar("ENDPOINT") + "=https://<the gateway's host>", exportPrefix + provider.EnvVar("ENDPOINT") + "=" + url},
-		{exportPrefix + provider.EnvVar("CLIENT_ID") + "=<the service account's client id>", exportPrefix + provider.EnvVar("CLIENT_ID") + `="$FAKE_CLIENT_ID"`},
+		{exportPrefix + provider.EnvVar("ENDPOINT") + `="https://<the gateway's host>"`, exportPrefix + provider.EnvVar("ENDPOINT") + "=" + url},
+		{exportPrefix + provider.EnvVar("CLIENT_ID") + `="<the service account's client id>"`, exportPrefix + provider.EnvVar("CLIENT_ID") + `="$FAKE_CLIENT_ID"`},
 		{"<region id>", "us-texas-1"}, {"<a project id>", "demo"}, {"<a cluster type id>", "gpu-training"},
 	} {
 		if !strings.Contains(setup, r[0]) {

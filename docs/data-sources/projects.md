@@ -60,5 +60,5 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_project`](../data-sources/project.md) data source: reads one by id.
-- [`k0rdent_organizations`](../data-sources/organizations.md) data source: lists the organizations projects live in.
+- [`k0rdent_project`](project.md) data source: reads one by id.
+- [`k0rdent_organizations`](organizations.md) data source: lists the organizations projects live in.

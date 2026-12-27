@@ -71,7 +71,7 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_project_quota`](../data-sources/project_quota.md) data source: reports one project's share of it.
+- [`k0rdent_project_quota`](project_quota.md) data source: reports one project's share of it.
 - [`k0rdent_kubernetes_cluster`](../resources/kubernetes_cluster.md) resource: sizes a node pool, which the quota caps.
-- [`k0rdent_cluster_type`](../data-sources/cluster_type.md) data source: reads the ClusterType a cluster is built from.
+- [`k0rdent_cluster_type`](cluster_type.md) data source: reads the ClusterType a cluster is built from.
 - [`k0rdent_project`](../resources/project.md) resource: creates projects inside an organization.

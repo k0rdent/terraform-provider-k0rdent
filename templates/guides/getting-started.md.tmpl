@@ -1,6 +1,6 @@
 ---
 page_title: "Getting started"
-subcategory: ""
+subcategory: "Getting started"
 description: |-
   From a credential to a running tenant cluster in one configuration.
 ---
@@ -11,12 +11,9 @@ One configuration, from nothing to a cluster you can reach.
 
 You need:
 
-- Terraform 1.15.5, 1.16 or 1.17, or OpenTofu 1.12 or 1.13, the versions CI
-  tests.
-  Not Terraform 1.16.0 to 1.16.4, which can empty the state file when an
-  apply is interrupted.
+- A Terraform or OpenTofu version from the [support matrix](support-matrix.md).
 - A service account's client ID and secret. See
-  [how to get a credential](authentication.md#get-a-credential).
+  [how to get a credential](auth-service-account.md#get-a-credential).
 
 ## 1. Configure the provider
 
@@ -25,7 +22,14 @@ terraform {
   required_providers {
     k0rdent = {
       source  = "k0rdent/k0rdent"
-      version = "~> 0.1"
+      version = "~> 0.2.0"
+    }
+    kubernetes = {
+      source = "hashicorp/kubernetes"
+    }
+    helm = {
+      source  = "hashicorp/helm"
+      version = "~> 3.0"
     }
   }
 }
@@ -68,7 +72,17 @@ output "node_pools" {
 }
 ```
 
-Use a worker pool's `id` in the next step. Control-plane pools can't be resized.
+Use a worker pool's `id` in the next step. Set a count for every pool whose
+`node_count_default` is null. Other pools use their defaults if you omit them.
+Check `node_count_min` and `node_count_max` before choosing a count.
+Control-plane pools can't be resized.
+
+To pin a version, filter [the version history](../data-sources/cluster_type_versions.md)
+by `cluster_type`, `status = "available"` and `version`. Pass the matching
+`version_id` to [the version data source](../data-sources/cluster_type_version.md).
+Check each worker's `machine_type` and count bounds there. Use that snapshot's
+`self_link` for `cluster_type` in step 3. The type's own link can bind a newer
+version at creation.
 
 ## 3. Create the cluster
 
@@ -82,8 +96,6 @@ resource "k0rdent_kubernetes_cluster" "training" {
     team = "ml-platform"
   }
 
-  # Size the worker pool by its id from step 2. Pools you leave out keep
-  # their defaults.
   node_pool = {
     gpu-workers = {
       node_count = 8
@@ -103,6 +115,7 @@ so you can build on it in the same run.
 ## 4. Connect to it
 
 The kubeconfig is an **ephemeral resource**, so it's never written to state.
+The Helm provider block uses the Helm 3 `kubernetes` argument.
 
 ```hcl
 ephemeral "k0rdent_cluster_kubeconfig" "training" {
@@ -133,9 +146,19 @@ provider "helm" {
     token                  = ephemeral.k0rdent_cluster_kubeconfig.training.token
   }
 }
+
+# The cluster resource's plain CA attribute can be saved in an output. The
+# ephemeral kubeconfig's values can't.
+output "training_cluster_ca_certificate" {
+  description = "PEM certificate bundle for the training cluster's API server."
+  value       = k0rdent_kubernetes_cluster.training.cluster_ca_certificate
+}
 ```
 
-- `cluster_ca_certificate` is already PEM, so it needs no `base64decode`.
+- `cluster_ca_certificate` is already PEM, so it needs no `base64decode`. The
+  cluster resource's attribute is null until the platform returns the bundle.
+  Hosted control plane clusters have no CA here. For those clusters, use
+  `ephemeral.k0rdent_cluster_kubeconfig.training.cluster_ca_certificate`.
 - The token is short-lived and can't be renewed. If in-cluster work can run
   past it, set `relay = true` on the ephemeral resource, and the connection
   keeps working until the run ends.
@@ -144,12 +167,28 @@ provider "helm" {
 
 ## 5. Scale it
 
-Change the count and apply.
+In the resource from step 3, change `node_count` for `gpu-workers` from 8
+to 16 and apply. Keep the rest of your configuration unchanged.
 
 ```hcl
-node_pool = {
-  gpu-workers = {
-    node_count = 16
+resource "k0rdent_kubernetes_cluster" "training" {
+  id           = "ml-training"
+  cluster_type = data.k0rdent_cluster_type.training.self_link
+  display_name = "ML training"
+
+  tags = {
+    team = "ml-platform"
+  }
+
+  node_pool = {
+    gpu-workers = {
+      node_count = 16
+    }
+  }
+
+  # Building hardware can take more than 2 hours, so creates default to 3h.
+  timeouts {
+    create = "3h"
   }
 }
 ```
@@ -160,6 +199,7 @@ a bug.
 ## Next
 
 - [Authenticate a pipeline](authentication.md) and rotate its credentials.
+- [Configure a GPU worker pool](gpu-cluster-pipeline.md) with a pinned ClusterType version.
 - [Import clusters](import.md) created in the console.
 - [What happens during an apply](apply-lifecycle.md) explains interrupted
   creates and replacements.

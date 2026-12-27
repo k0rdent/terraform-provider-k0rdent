@@ -1,23 +1,26 @@
 ---
 page_title: "Running from remote state"
-subcategory: ""
+subcategory: "Operations"
 description: |-
   Keeping state in a remote backend, so any runner can plan and apply.
 ---
 
 # Running from remote state
 
-The provider works with any Terraform backend and keeps nothing on the machine
-that runs it. One runner can apply, and another can plan or destroy later from
-the same state, with only the configuration and the credential.
+The provider works with any Terraform backend. One runner can apply, and
+another can plan or destroy later from the same state using the configuration
+and its credential.
 
 ## What a runner keeps
 
-- The provider writes no files: no token cache, kubeconfig or lock.
+- For derived IDs, the provider uses private lease and reservation files in
+  the `k0rdent-provider` subdirectory of the CLI data directory. Give each
+  runner a writable `TF_DATA_DIR`, which defaults to `.terraform` when unset.
+  See [data directory requirements](credential-reference.md#state-files-and-logs).
 - It reads settings only from the `provider` block and `K0RDENT_*` environment
   variables.
-- `.terraform` and `.terraform.lock.hcl` are Terraform's, and `terraform init`
-  rebuilds them on a fresh runner.
+- Run `terraform init` on a fresh runner to initialize the backend and install
+  the providers selected in `.terraform.lock.hcl`.
 - If you need the kubeconfig on disk, write it yourself from the
   `k0rdent_cluster_kubeconfig` ephemeral resource.
 
@@ -33,7 +36,8 @@ An S3-compatible bucket:
 terraform {
   required_providers {
     k0rdent = {
-      source = "k0rdent/k0rdent"
+      source  = "k0rdent/k0rdent"
+      version = "~> 0.2.0"
     }
   }
 

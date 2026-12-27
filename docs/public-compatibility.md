@@ -1,65 +1,139 @@
 # Compatibility and upgrades
 
-What stays stable between versions, and how to migrate when something
-changes.
+Before upgrading the provider or the platform, check **NOTES** and
+**BREAKING CHANGES** in the [release notes](guides/release-notes.md). Match both the
+kind and the name to your configuration. A data source and an ephemeral
+resource can share a name and have different upgrade paths.
 
 ## Deprecation policy
 
-Anything the provider retires (a resource, data source, ephemeral resource,
-list resource, action or attribute) is deprecated first, and keeps working
-until the next major version.
+The provider is in initial development (`0.y.z`) under items 4 and 5 of
+[Semantic Versioning](https://semver.org/#semantic-versioning-specification-semver).
+Before 1.0.0, a minor release may contain breaking changes. Each change
+appears under **BREAKING CHANGES** in the release notes and has a migration
+in a Registry upgrade guide. See [Upgrade from 0.1 to 0.2](guides/upgrade-to-0-2.md)
+for the 0.2 changes.
 
-- It warns on every validate and plan that uses it. The warning names
-  what replaces it and the version that removes it, for example "Use
-  `network_id` instead. `vpc_id` is removed in v1.0.0." The registry page
-  marks it Deprecated.
-- It's announced under NOTES in [`CHANGELOG.md`](../CHANGELOG.md).
-- It keeps working until the next major version. Below 1.0, that's
-  1.0.0.
-- Its removal is a breaking change, listed under BREAKING CHANGES, with
-  the migration on this page.
+Set `version = "~> 0.2.0"` in `required_providers` to allow only 0.2.x.
+[Terraform version constraints](https://developer.hashicorp.com/terraform/language/expressions/version-constraints#version-constraint-syntax)
 
-When the platform removes an operation or field, the provider can't keep it
-working. That goes under BREAKING CHANGES in the next release, with a
-migration here.
+### When the provider retires a feature
+
+From 1.0.0 onward, breaking changes come only in a major release after a
+deprecation. The deprecation must ship in a released version at least one minor release and
+at least 90 days before the major release that removes the feature. When the
+provider renames a feature, it supports both names until the next major
+release. The old name follows the same notice period.
+
+The registry page marks the feature **Deprecated**. The warning and the
+**NOTES** entry name the removal version and explain what to use instead.
+Terraform warns on each `validate` and `plan` that uses the deprecated feature.
+Review queries and action invocations separately, since a normal plan can
+miss them.
+
+| Deprecated kind | What to check before upgrading |
+| --- | --- |
+| Managed resource | Follow the migration for existing state. Review the plan for unexpected deletes or replacements before applying. |
+| Data source | Update the `data` block and every reference to its results, including outputs. |
+| Ephemeral resource | Update the `ephemeral` block and the consumers of its values. Keep ephemeral values out of state. |
+| List resource | Update the `list` blocks in your `.tfquery.hcl` files and review the results of `terraform query`. |
+| Action | Check `action` blocks, `action_trigger` references and scripts that use `-invoke`. |
+| Provider setting, attribute or nested block | Update the affected argument or block in each module. For a read-only attribute, update expressions that read it. |
+
+The release that removes the feature lists it under **BREAKING CHANGES**.
+The [v1.0.0 upgrade guide](guides/upgrade-to-1-0.md) gives the migration steps
+for the next major release.
+
+### What counts as a breaking change
+
+A provider change is breaking if you must edit a previously valid Terraform
+configuration to keep an existing deployment working as expected.
+
+- Removing a resource, data source, ephemeral resource, list resource,
+  action, provider function, argument, attribute or block.
+- Renaming an element and dropping its old name.
+- Making an optional argument required, dropping the computed behavior of an
+  attribute, tightening validation or changing a default.
+- Introducing unexpected plan changes on upgrade.
+- Changing the expected behavior of create, update or import.
+
+The provider can add new features, optional arguments or read-only computed
+attributes within a major version. It can also accept more values in
+validation and fix behavior to match the published documentation.
+
+### When the platform removes an operation or field
+
+A deprecated feature keeps working until the next major version only while
+the platform still supports it. If the platform removes an API operation or
+field first, even a pinned provider can stop working against that deployment.
+Check the API version with your platform operator and migrate before either
+upgrade removes support. When the provider adopts the API change, it keeps
+the deprecated schema through the scheduled major release and reports an
+error with migration steps when the operation can no longer work. The
+release that adopts the change lists it under **BREAKING CHANGES** and
+updates the upgrade guide.
+
+When an API response includes a valid `Deprecation` or `Sunset` date, the
+provider warns once per API operation in the run. The warning says the
+platform published a deprecation notice for the named operation and lists
+the valid Deprecation and Sunset dates in UTC. It omits response `Link`
+headers in Terraform diagnostics and in warnings logged at provider
+shutdown. The pinned API specification (v1.3.2-rc.2) does not advertise these
+headers.
 
 ## Current deprecations
 
+| Deprecated element | Removed in | Replacement |
+| --- | --- | --- |
+| [`data-source/k0rdent_cluster_kubeconfig`](data-sources/cluster_kubeconfig.md) | v1.0.0 | Read credentials from the ephemeral resource and readiness from the cluster. |
+
 ### Kubeconfig metadata
 
-The `k0rdent_cluster_kubeconfig` data source stops working when the platform
-moves to API 1.4, which removes kubeconfig records. It's removed from the
-provider in v1.0.0.
+The [`k0rdent_cluster_kubeconfig` data source](data-sources/cluster_kubeconfig.md)
+has two independent limits.
 
-- Move to `raw` on the `k0rdent_cluster_kubeconfig` ephemeral resource now for
-  the kubeconfig.
-- For readiness, use `state` on the `k0rdent_kubernetes_cluster` resource or
-  data source. `active` means settled and usable.
+- **Platform API 1.4** removes kubeconfig records. The data source can no
+  longer read them, even with an older provider.
+- **Provider v1.0.0** removes the data source from its schema, even if your
+  platform still serves those records.
 
-There are no replacements for the data source's `id`, `issued_for`, `status`
-or `available` attributes because the platform is removing the underlying
-records.
+Migrate before the first of those upgrades. The
+[`k0rdent_cluster_kubeconfig` ephemeral resource](ephemeral-resources/cluster_kubeconfig.md)
+downloads the credentials. Use its `raw` attribute for the kubeconfig body.
+Use a Terraform or OpenTofu version listed in the [support matrix](guides/support-matrix.md#terraform-and-opentofu).
+For cluster readiness, read `state` on the `k0rdent_kubernetes_cluster`
+resource or data source and check for `active`.
 
-## State upgrades
+The ephemeral resource can't select a stored record by `id` or report its
+`issued_for`, `status` or `available` metadata. These fields have no replacement.
+Remove references to them before removing the `data` block.
 
-When a new version changes how a resource is stored in state, the provider
-upgrades the state the first time Terraform reads it. There's nothing to run.
+## Upgrading the provider and platform independently
 
-**You can't go back afterwards.** An older provider can't read the upgraded
-state, and Terraform stops with "Resource instance managed by newer provider
-version". To keep that option, save the state before upgrading:
+Ask your platform operator for the deployed API version before upgrading either
+product. The deployed API determines which operations are available.
 
-```sh
-terraform state pull > before-upgrade.tfstate
-```
+| API behavior | Provider v0.1.0 | Provider v0.2.0 |
+| --- | --- | --- |
+| The API serves kubeconfig records | The data source reads the records. | The data source reads the records and warns that it is deprecated. |
+| The API no longer serves kubeconfig records | The data source fails. | The data source fails with migration instructions on HTTP 404 or 410. |
+| The download operation returns credentials | The ephemeral resource downloads them without reading records. | The ephemeral resource downloads them without reading records. |
+| A download returns a temporary 404 for an active cluster | The ephemeral resource may read the old records for a failure reason. If the records are unavailable, it can still retry the download. | The ephemeral resource retries the download without reading the old records. |
 
-To go back, pin the older provider and restore the copy. `-force` is needed
-because Terraform refuses to push an older state. Anything the newer provider
-recorded since is lost.
+If you upgrade the platform first, migrate the data source before the
+upgrade. Pinning the provider cannot restore records the API no longer
+serves. If you upgrade the provider first, use the warning to locate
+affected modules while the platform still serves the records.
 
-```sh
-terraform state push -force before-upgrade.tfstate
-```
+## Pin and downgrade
+
+Keep a minor-series constraint in `required_providers` and commit
+`.terraform.lock.hcl` to keep CI on its selected patch. Set an exact
+version when you need to restore a specific earlier patch. Before upgrading, keep a
+copy of the configuration, lock file and state. Terraform can upgrade the
+stored resource format when it reads state. An older provider can then
+refuse to read it. Follow [Pin and downgrade in the v1.0.0 upgrade guide](guides/upgrade-to-1-0.md#pin-and-downgrade)
+to reinstall the earlier version and recover compatible state.
 
 Attributes added in a new version read as null until the first refresh.
 
@@ -68,6 +142,17 @@ recovering an interrupted create. A fresh create plan shows
 `+ create_token = (write-only attribute)` even when configuration omits it.
 Plans for existing state don't change. The attribute needs Terraform or
 OpenTofu 1.11 or later.
+
+### Cluster version pins from v0.1.0
+
+When v0.1.0 refreshed a cluster, it could store the live version in both
+`cluster_type` and `cluster_type_resolved`, losing the previous pin. Until the
+first apply records the configured pin, a version of the same cluster type
+that's older than the live version is treated as drift. The plan warns
+**Cluster version advanced outside Terraform**. The apply keeps the live
+version, applies other planned edits such as a display name change, and
+records the configured pin. Once the pin is recorded, changing it to an
+earlier version than the live version fails at apply.
 
 ## Import
 
@@ -89,15 +174,18 @@ interface.
 
 ## Terraform and cluster types
 
-- The [support matrix](support-matrix.md) lists the Terraform and OpenTofu
+- The [support matrix](guides/support-matrix.md) lists the Terraform and OpenTofu
   versions CI tests.
 - An unversioned `cluster_type` stays as written, and the version the
   platform picked is in `cluster_type_resolved`.
 - Naming a different cluster type replaces the cluster.
-- Naming a later `available` version of the same cluster type upgrades it in
-  place, one version per step.
-- Naming an earlier version plans with a warning and fails the apply, sending
-  nothing, since upgrades only go forward.
+- On deployments that implement `upgradeCluster`, a later `available` version
+  of the same cluster type upgrades it in place, one version per step.
+  [Check deployment support before upgrading](guides/cluster-type-upgrades.md).
+- Naming an earlier version normally plans with a warning and fails the
+  apply before sending any writes. See
+  [cluster version pins from v0.1.0](#cluster-version-pins-from-v010) for the
+  first apply after a v0.1.0 refresh.
 
 ## Migrations
 
@@ -118,7 +206,8 @@ resource "k0rdent_project" "production" {
   source.
 - Changing the region replaces the project. The provider asks for
   `allow_replace = true` first, and the platform refuses to delete a project
-  that still has clusters.
+  that still has clusters. API v1.3.2 also refuses deletion until registered
+  file stores have been fully removed.
 - An existing project needs no change if its configuration leaves
   `region` out. The first refresh reads its region. A project made before
   regions existed has none, and setting `region` on it fails the plan.
@@ -127,7 +216,8 @@ resource "k0rdent_project" "production" {
   provider region. By default, destroy deletes the project when all of those
   checks find no holdings. It refuses the delete if anything remains or cannot
   be checked. `delete_nonempty_projects = true` is the explicit override that
-  allows deletion after the checks, including when the inventory is unavailable.
+  allows the provider to submit deletion even when the inventory is unavailable.
+  The API still enforces its deletion requirements.
 - Regional resources must be in their project's region. The platform
   refuses anything else with `409 PROJECT_REGION_MISMATCH`, and the provider
   catches it at plan where it can.
@@ -153,7 +243,7 @@ their quota isn't freed.
   still there, since the tenant API can't delete it.
 - Objects made elsewhere stop the destroy. Delete them, or import them
   into a configuration and destroy them there, then destroy again.
-- To delete the project anyway, as v0.1.0 did, set it in the provider
+- To submit deletion when the provider finds holdings, set the override in the provider
   block. It's read when the destroy runs, so no apply is needed first:
 
 ```hcl
@@ -196,9 +286,12 @@ the ephemeral resource instead, which is never saved:
 
 ```hcl
 ephemeral "k0rdent_cluster_kubeconfig" "training" {
-  cluster_id = k0rdent_kubernetes_cluster.training.id
+  cluster_id = k0rdent_kubernetes_cluster.training.state != null ? k0rdent_kubernetes_cluster.training.id : null
 }
 ```
+
+Use the `state` check when you create the cluster and fetch its kubeconfig in
+the same apply. It lets Terraform defer the kubeconfig request until the cluster exists.
 
 ### Provider renamed from `k0rdentai`
 

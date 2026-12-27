@@ -3,6 +3,9 @@
 page_title: "k0rdent Provider"
 description: |-
   Manages k0rdent AI infrastructure through the k0rdent AI API.
+  Install the provider guides/install.md and set up credentials in the environment guides/authentication.md. Then follow getting started guides/getting-started.md. Terraform and OpenTofu versions are in the support matrix guides/support-matrix.md.
+  Use the local walkthrough guides/walkthrough.md to try the provider without an account. Use the GPU cluster pipeline guides/gpu-cluster-pipeline.md to pin a ClusterType version and configure worker pools.
+  Before deploying, review known limitations guides/known-limitations.md and performance and scale guides/performance.md. For an upgrade, check provider and platform migrations guides/compatibility.md or ClusterType upgrades guides/cluster-type-upgrades.md.
   A few values still have to be written as literals, because no read a tenant credential can make supplies them. The hardcoded values guides/hardcoded-values.md guide names each known gap and the side that has to change.
 ---
 
@@ -10,7 +13,32 @@ description: |-
 
 Manages k0rdent AI infrastructure through the k0rdent AI API.
 
+[Install the provider](guides/install.md) and set up [credentials in the environment](guides/authentication.md). Then follow [getting started](guides/getting-started.md). Terraform and OpenTofu versions are in the [support matrix](guides/support-matrix.md).
+
+Use the [local walkthrough](guides/walkthrough.md) to try the provider without an account. Use the [GPU cluster pipeline](guides/gpu-cluster-pipeline.md) to pin a ClusterType version and configure worker pools.
+
+Before deploying, review [known limitations](guides/known-limitations.md) and [performance and scale](guides/performance.md). For an upgrade, check [provider and platform migrations](guides/compatibility.md) or [ClusterType upgrades](guides/cluster-type-upgrades.md).
+
 A few values still have to be written as literals, because no read a tenant credential can make supplies them. The [hardcoded values](guides/hardcoded-values.md) guide names each known gap and the side that has to change.
+
+Use the [quickstart](guides/quickstart.md) to verify access with a read-only
+plan. For help, see [common issues](guides/common-issues.md),
+[support](guides/support.md) and [security](guides/security.md).
+The provider is licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+
+## Versioning
+
+The provider is in initial development (`0.y.z`) under items 4 and 5 of
+[Semantic Versioning](https://semver.org/#semantic-versioning-specification-semver).
+Before 1.0.0, a minor release may contain breaking changes. Each change appears
+under **BREAKING CHANGES** in the [release notes](guides/release-notes.md)
+with a migration in a Registry upgrade guide.
+
+Use `version = "~> 0.2.0"` to allow only 0.2.x.
+[Terraform version constraints](https://developer.hashicorp.com/terraform/language/expressions/version-constraints#version-constraint-syntax)
+
+From 1.0.0 onward, breaking changes come only in a major release after a
+deprecation. See the [compatibility policy](guides/compatibility.md#deprecation-policy).
 
 ## Example Usage
 
@@ -64,11 +92,11 @@ provider "k0rdent" {
 - `adopt_only` (Boolean) Refuse creates, replacements and deletes for every resource using this provider configuration, including instances missing from configuration. Defaults to `false`. Use the same plan-time variable for this setting and the cluster's `adopt_only`. Set it to `false` for intentional destroy.
 - `api_version` (String) Deployed API version used for version-specific platform behavior, for example `v1.4.0`. Set it on each provider alias that targets an installation running a different version. Falls back to the `K0RDENT_API_VERSION` environment variable.
 - `default_tags` (Map of String) Tags for every resource this provider manages that carries `tags`. Each resource reports the merged tags in `tags_all`. When its own `tags` share a key with a default tag, the resource's value wins. Changing or removing a default tag updates each resource in place, with two exceptions. The API sets VPC peering tags only at creation. A platform-owned network or security group keeps its tags and the plan warns. A value that isn't known until apply is allowed. The plan leaves `tags_all` unknown. It plans updates for clusters and for networks and security groups that the platform doesn't own. Apply sends an update only if the resolved tags differ. A VPC peering plans nothing. The provider reserves `terraform-provider-k0rdent/create-token` and `terraform-provider-k0rdent/create-receipt`. No value is null.
-- `delete_nonempty_projects` (Boolean) Let a destroy delete a `k0rdent_project` that still holds clusters, instance groups, networks, security groups or file stores. Falls back to the `K0RDENT_DELETE_NONEMPTY_PROJECTS` environment variable, then to `false`.
+- `delete_nonempty_projects` (Boolean) Let a destroy submit a delete for a `k0rdent_project` that still holds clusters, instance groups, networks, security groups or file stores. Falls back to the `K0RDENT_DELETE_NONEMPTY_PROJECTS` environment variable, then to `false`.
 
 Left `false`, a project's destroy first lists what the project holds and fails, naming each object, when anything is left. A VPC's default security group and a cluster's own network go with their owner and don't count. It also fails when a list can't be read. Terraform deletes what a configuration manages before the project only when resource references or `depends_on` create that graph edge. Missing graph dependencies can also leave objects for this refusal to name.
 
-It exists because deleting a project doesn't delete what it holds. The API keeps a deleted project's objects under its ID, and they still count against quota. Creating a project with the same ID in the original organization and region restores access to those objects. For a legacy project with no assigned region, recreate it with that ID in the original organization and recover each holding in its own region. Set it to `true` to delete the project anyway. The destroy then names what's left in a warning and carries on.
+It exists because deleting a project doesn't delete what it holds. The API keeps a deleted project's objects under its ID, and they still count against quota. Creating a project with the same ID in the original organization and region restores access to those objects. For a legacy project with no assigned region, recreate it with that ID in the original organization and recover each holding in its own region. Set it to `true` to delete the project if the platform allows it. On API v1.3.2, registered file stores must be fully removed first.
 
 It's read when the destroy runs, so it can be set in the same run as the destroy, without an apply first.
 - `endpoint` (String) Base URL of the k0rdent AI API, for example `https://api.k0rdent.ai`. Falls back to the `K0RDENT_ENDPOINT` environment variable, then to `https://api.k0rdent.ai`. This default comes from the API contract. The default hasn't been verified against a deployment.

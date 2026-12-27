@@ -1,6 +1,6 @@
 ---
 page_title: "Hardcoded values: known gaps"
-subcategory: ""
+subcategory: "Reference"
 description: |-
   Values a tenant credential can't read, sources for the literals, and what needs to change.
 ---

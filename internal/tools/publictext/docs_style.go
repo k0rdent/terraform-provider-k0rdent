@@ -2,10 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"html"
 	"maps"
 	"os"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -13,13 +13,14 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/text"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/gitread"
 )
 
 const docsStyleFile = ".github/public-text/docs-style.tsv"
@@ -40,7 +41,9 @@ var docsStyleRules = []struct {
 
 var docsEntity = regexp.MustCompile(`&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);`)
 
-type docsStyleKey struct{ path, rule string }
+type docsStyleKey struct{ path, rule, sentence string }
+
+type docsStyleHit struct{ line, words int }
 
 func docsStyle(args []string, out *cliout.Writer) (int, error) {
 	countMode := len(args) == 1 && args[0] == "--counts"
@@ -75,7 +78,7 @@ func docsStyle(args []string, out *cliout.Writer) (int, error) {
 	}
 	failures := checkDocsStyleCounts(found, counts, limits, out)
 	if baseMode {
-		old, err := previousDocsStyleCounts(args[1])
+		old, err := previousDocsStyleCounts(args[1], limits)
 		if err != nil {
 			return 0, err
 		}
@@ -89,16 +92,20 @@ func docsStyle(args []string, out *cliout.Writer) (int, error) {
 
 func printDocsStyleCounts(counts map[docsStyleKey]int, out *cliout.Writer) {
 	for _, key := range docsStyleKeys(counts) {
-		out.Printf("%s\t%s\t%d\n", key.path, key.rule, counts[key])
+		if key.rule == schemaSentenceRule {
+			out.Printf("%s\t%s\t%s\n", key.path, key.rule, key.sentence)
+		} else {
+			out.Printf("%s\t%s\t%d\n", key.path, key.rule, counts[key])
+		}
 	}
 }
 
-func collectDocsStyle(root *os.Root) (map[docsStyleKey][]int, error) {
+func collectDocsStyle(root *os.Root) (map[docsStyleKey][]docsStyleHit, error) {
 	paths, err := trackedPaths([]string{"docs"}, false)
 	if err != nil {
 		return nil, err
 	}
-	found := map[docsStyleKey][]int{}
+	found := map[docsStyleKey][]docsStyleHit{}
 	for _, path := range paths {
 		if !strings.HasSuffix(path, ".md") {
 			continue
@@ -107,19 +114,34 @@ func collectDocsStyle(root *os.Root) (map[docsStyleKey][]int, error) {
 		if err != nil {
 			return nil, err
 		}
-		for rule, locations := range scanDocsStyle(page) {
-			found[docsStyleKey{path, rule}] = locations
+		rules, sentences := scanDocsStyle(page)
+		for rule, locations := range rules {
+			key := docsStyleKey{path: path, rule: rule}
+			for _, line := range locations {
+				found[key] = append(found[key], docsStyleHit{line: line})
+			}
+		}
+		for _, hit := range sentences {
+			key := docsStyleKey{path, schemaSentenceRule, hit.sentence}
+			found[key] = append(found[key], docsStyleHit{hit.line, hit.words})
 		}
 	}
 	return found, nil
 }
 
-func checkDocsStyleCounts(found map[docsStyleKey][]int, counts, limits map[docsStyleKey]int, out *cliout.Writer) int {
+func checkDocsStyleCounts(found map[docsStyleKey][]docsStyleHit, counts, limits map[docsStyleKey]int, out *cliout.Writer) int {
 	var failures int
 	for _, key := range docsStyleKeys(counts) {
-		if counts[key] > limits[key] {
-			failures++
-			out.Printf("%s:%d: %s has %d hit(s), %d allowed\n", key.path, found[key][0], key.rule, counts[key], limits[key])
+		if counts[key] <= limits[key] {
+			continue
+		}
+		failures++
+		if key.rule == schemaSentenceRule {
+			for _, hit := range found[key][limits[key]:] {
+				out.Printf("%s:%d: %s has %d words (limit %d): %s\n", key.path, hit.line, key.rule, hit.words, schemaSentenceLimit, key.sentence)
+			}
+		} else {
+			out.Printf("%s:%d: %s has %d hit(s), %d allowed\n", key.path, found[key][0].line, key.rule, counts[key], limits[key])
 		}
 	}
 	if failures == 0 && !maps.Equal(counts, limits) {
@@ -135,8 +157,13 @@ func checkDocsStyleBase(limits, old map[docsStyleKey]int, out *cliout.Writer) in
 	}
 	var failures int
 	for _, key := range docsStyleKeys(limits) {
-		if limits[key] > old[key] {
-			failures++
+		if limits[key] <= old[key] {
+			continue
+		}
+		failures++
+		if key.rule == schemaSentenceRule {
+			out.Printf("%s: %s allowance names a sentence absent from the base findings: %s\n", key.path, key.rule, key.sentence)
+		} else {
 			out.Printf("%s: %s ceiling rose from %d to %d\n", key.path, key.rule, old[key], limits[key])
 		}
 	}
@@ -145,10 +172,13 @@ func checkDocsStyleBase(limits, old map[docsStyleKey]int, out *cliout.Writer) in
 
 func docsStyleKeys[V any](entries map[docsStyleKey]V) []docsStyleKey {
 	return slices.SortedFunc(maps.Keys(entries), func(a, b docsStyleKey) int {
-		if a.path == b.path {
-			return strings.Compare(a.rule, b.rule)
+		if byPath := strings.Compare(a.path, b.path); byPath != 0 {
+			return byPath
 		}
-		return strings.Compare(a.path, b.path)
+		if byRule := strings.Compare(a.rule, b.rule); byRule != 0 {
+			return byRule
+		}
+		return strings.Compare(a.sentence, b.sentence)
 	})
 }
 
@@ -158,66 +188,100 @@ func parseDocsStyleCounts(data []byte) (map[docsStyleKey]int, error) {
 	}
 	counts := map[docsStyleKey]int{}
 	for _, line := range nonEmpty(strings.Split(string(data), "\n")) {
-		fields := strings.Split(line, "\t")
-		if len(fields) != 3 || !strings.HasPrefix(fields[0], "docs/") {
-			return nil, cantRun("invalid docs style count %q", line)
+		key, count, err := parseDocsStyleRow(line)
+		if err != nil {
+			return nil, err
 		}
-		key := docsStyleKey{fields[0], fields[1]}
-		count, err := strconv.Atoi(fields[2])
-		if err != nil || count < 1 || counts[key] > 0 {
-			return nil, cantRun("invalid or repeated docs style count %q", line)
+		if counts[key] > 0 {
+			return nil, cantRun("repeated docs style row %q", line)
 		}
 		counts[key] = count
 	}
 	return counts, nil
 }
 
-func previousDocsStyleCounts(base string) (map[docsStyleKey]int, error) {
+func parseDocsStyleRow(line string) (docsStyleKey, int, error) {
+	fields := strings.Split(line, "\t")
+	if len(fields) != 3 || !strings.HasPrefix(fields[0], "docs/") {
+		return docsStyleKey{}, 0, cantRun("invalid docs style count %q", line)
+	}
+	key := docsStyleKey{path: fields[0], rule: fields[1]}
+	if key.rule == schemaSentenceRule {
+		key.sentence = fields[2]
+		if !strings.Contains(key.sentence, " ") {
+			return docsStyleKey{}, 0, cantRun("expected exact sentence text in docs style row %q", line)
+		}
+		return key, 1, nil
+	}
+	count, err := strconv.Atoi(fields[2])
+	if err != nil || count < 1 {
+		return docsStyleKey{}, 0, cantRun("invalid docs style count %q", line)
+	}
+	return key, count, nil
+}
+
+func previousDocsStyleCounts(base string, limits map[docsStyleKey]int) (map[docsStyleKey]int, error) {
 	if base == strings.Repeat("0", 40) {
 		return nil, nil
 	}
-	if strings.ContainsAny(base, "\r\n\x00") {
-		return nil, cantRun("invalid docs style base revision")
-	}
-	stat := exec.Command("git", "cat-file", "--batch-check")
-	stat.Stdin = strings.NewReader(base + "^{commit}\n")
-	entry, err := gitOutput(stat)
+	repo, err := gitread.Open(".")
 	if err != nil {
 		return nil, err
 	}
-	fields := strings.Fields(string(entry))
-	if len(fields) != 3 || fields[1] != "commit" {
-		return nil, cantRun("docs style base does not resolve to a commit")
-	}
-	id, err := execpath.GitObjectID(fields[0])
+	commit, err := gitread.Commit(repo, base)
 	if err != nil {
 		return nil, err
 	}
-
-	blob := id + ":" + docsStyleFile
-	read := exec.Command("git", "cat-file", "--batch")
-	read.Stdin = strings.NewReader(blob + "\n")
-	output, err := gitOutput(read)
-	if err != nil {
-		return nil, err
-	}
-	header, data, _ := bytes.Cut(output, []byte("\n"))
-	if string(header) == blob+" missing" {
+	raw, err := gitread.Blob(commit, docsStyleFile)
+	if errors.Is(err, object.ErrFileNotFound) {
 		return nil, nil
 	}
-	raw, ok := bytes.CutSuffix(data, []byte("\n"))
-	if !ok || !bytes.Contains(header, []byte(" blob ")) {
-		return nil, cantRun("docs style baseline is not a Git blob")
+	if err != nil {
+		return nil, err
 	}
-	return parseDocsStyleCounts(raw)
+	counts, err := parseDocsStyleCounts(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := creditOlderDocsStyleSentences(commit, limits, counts); err != nil {
+		return nil, err
+	}
+	return counts, nil
 }
 
-func scanDocsStyle(page []byte) map[string][]int {
+func creditOlderDocsStyleSentences(commit *object.Commit, limits, counts map[docsStyleKey]int) error {
+	// A sentence allowance can carry forward an exact finding on a base
+	// that predates the sentence rule. Other rules use the recorded counts.
+	scanned := map[string]bool{}
+	for key := range limits {
+		if key.rule != schemaSentenceRule || counts[key] != 0 || scanned[key.path] {
+			continue
+		}
+		scanned[key.path] = true
+		page, err := gitread.Blob(commit, key.path)
+		if errors.Is(err, object.ErrFileNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		_, sentences := scanDocsStyle(page)
+		for _, hit := range sentences {
+			counts[docsStyleKey{key.path, schemaSentenceRule, hit.sentence}] = 1
+		}
+	}
+	return nil
+}
+
+func scanDocsStyle(page []byte) (map[string][]int, []schemaSentenceHit) {
 	source, skippedLines := docsBody(page)
 	document := docsMarkdown.Parser().Parse(text.NewReader(source))
 	found := map[string][]int{}
 	scanDocsBlocks(document, source, skippedLines, found)
-	return found
+	if generatedSchemaPage(page) {
+		return found, schemaSentenceLengths(document, source, skippedLines)
+	}
+	return found, nil
 }
 
 func scanDocsBlocks(node ast.Node, source []byte, skippedLines int, found map[string][]int) {
@@ -287,13 +351,17 @@ func docsProse(node ast.Node, source []byte) string {
 }
 
 func mappedDocsProse(node ast.Node, source []byte, skippedLines int) docsProseText {
+	return mappedProse(node, source, skippedLines, false)
+}
+
+func mappedProse(node ast.Node, source []byte, skippedLines int, schema bool) docsProseText {
 	var raw docsProseText
 	line := skippedLines + 1
 	if node.Type() == ast.TypeBlock && node.Lines().Len() > 0 {
 		start := node.Lines().At(0).Start
 		line += bytes.Count(source[:start], []byte{'\n'})
 	}
-	appendDocsProse(&raw, node, source, skippedLines, line)
+	appendDocsProse(&raw, node, source, skippedLines, line, schema)
 
 	var decoded docsProseText
 	last := 0
@@ -327,10 +395,22 @@ func mappedDocsProse(node ast.Node, source []byte, skippedLines int) docsProseTe
 	return prose
 }
 
-func appendDocsProse(prose *docsProseText, node ast.Node, source []byte, skippedLines, line int) {
+func appendDocsProse(prose *docsProseText, node ast.Node, source []byte, skippedLines, line int, schema bool) {
 	switch part := node.(type) {
-	case *ast.CodeSpan, *ast.AutoLink, *ast.Image:
+	case *ast.CodeSpan:
+		appendCodeSpan(prose, part, source, skippedLines, line, schema)
+	case *ast.AutoLink:
+		if schema {
+			prose.writeAtLine(schemaLiteral(string(part.Label(source))), line)
+		} else {
+			prose.writeAtLine(" ", line)
+		}
+	case *ast.Image:
 		prose.writeAtLine(" ", line)
+	case *ast.RawHTML:
+		if schema && schemaHTMLBreak.Match(part.Segments.Value(source)) {
+			prose.writeAtLine(" ", line)
+		}
 	case *ast.Text:
 		line = skippedLines + bytes.Count(source[:part.Segment.Start], []byte{'\n'}) + 1
 		prose.writeAtLine(string(part.Segment.Value(source)), line)
@@ -341,9 +421,29 @@ func appendDocsProse(prose *docsProseText, node ast.Node, source []byte, skipped
 		prose.writeAtLine(string(part.Value), line)
 	default:
 		for child := node.FirstChild(); child != nil; child = child.NextSibling() {
-			appendDocsProse(prose, child, source, skippedLines, line)
+			appendDocsProse(prose, child, source, skippedLines, line, schema)
 		}
 	}
+}
+
+func appendCodeSpan(prose *docsProseText, span *ast.CodeSpan, source []byte, skippedLines, line int, schema bool) {
+	if !schema {
+		prose.writeAtLine(" ", line)
+		return
+	}
+	var code strings.Builder
+	for child := span.FirstChild(); child != nil; child = child.NextSibling() {
+		codeText, ok := child.(*ast.Text)
+		if !ok {
+			continue
+		}
+		segment := codeText.Segment
+		if child == span.FirstChild() {
+			line = skippedLines + bytes.Count(source[:segment.Start], []byte{'\n'}) + 1
+		}
+		code.Write(segment.Value(source))
+	}
+	prose.writeAtLine(schemaLiteral("`"+strings.Join(strings.Fields(code.String()), " ")+"`"), line)
 }
 
 func docsBoldLabel(first ast.Node, source []byte) bool {

@@ -215,8 +215,8 @@ resource "k0rdent_security_group" "example" {
 
 - [`k0rdent_security_group`](../data-sources/security_group.md) data source: reads one this configuration doesn't manage.
 - [`k0rdent_security_group`](../list-resources/security_group.md) list resource: finds every one, for `terraform query` to adopt.
-- [`k0rdent_kubernetes_cluster`](../resources/kubernetes_cluster.md) resource: binds groups to a cluster through `security_groups`.
-- [`k0rdent_vpc_security_groups`](../resources/vpc_security_groups.md) resource: binds groups to a VPC.
+- [`k0rdent_kubernetes_cluster`](kubernetes_cluster.md) resource: binds groups to a cluster through `security_groups`.
+- [`k0rdent_vpc_security_groups`](vpc_security_groups.md) resource: binds groups to a VPC.
 - [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports the merged desired security group bindings for the queried object kind.
 
 ## Import

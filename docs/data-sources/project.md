@@ -71,4 +71,4 @@ provider "k0rdent" {
 ## Related
 
 - [`k0rdent_project`](../resources/project.md) resource: manages one.
-- [`k0rdent_projects`](../data-sources/projects.md) data source: lists every one.
+- [`k0rdent_projects`](projects.md) data source: lists every one.

@@ -137,8 +137,8 @@ resource "k0rdent_vpc_peering" "example" {
 - [`k0rdent_vpc_peering`](../list-resources/vpc_peering.md) list resource: finds every one, for `terraform query` to adopt.
 - [`k0rdent_vpc`](../data-sources/vpc.md) data source: reads a VPC's `self_link`, which `remote_vpc` takes for one in another project.
 - [`k0rdent_vpcs`](../data-sources/vpcs.md) data source: lists the VPCs `vpc` and `remote_vpc` name.
-- [`k0rdent_kubernetes_cluster`](../resources/kubernetes_cluster.md) resource: creates the VPC a peering is declared under.
-- [`k0rdent_instance_group`](../resources/instance_group.md) resource: creates a VPC too, whose `vpc` a peering in this project takes as `remote_vpc`.
+- [`k0rdent_kubernetes_cluster`](kubernetes_cluster.md) resource: creates the VPC a peering is declared under.
+- [`k0rdent_instance_group`](instance_group.md) resource: creates a VPC too, whose `vpc` a peering in this project takes as `remote_vpc`.
 
 ## Import
 

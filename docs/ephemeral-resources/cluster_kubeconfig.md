@@ -4,6 +4,7 @@ page_title: "k0rdent_cluster_kubeconfig Ephemeral Resource - k0rdent"
 subcategory: ""
 description: |-
   A kubeconfig for a cluster, fetched for the length of the run and never written to state.
+  See the kubeconfig migration ../guides/compatibility.md#kubeconfig-metadata if you use the data source today.
   For a cluster created in the same apply, pass cluster_id = <cluster>.state != null ? <cluster>.id : null. Terraform opens an ephemeral resource at plan time when its arguments are known, even with depends_on. The cluster's id comes from configuration. A plain .id reference can open the resource before the cluster exists. state is unknown until the create runs, which holds the open until the apply.
   The platform mints a token for the caller as the resource opens. It lasts minutes and carries the caller's roles. With an API key, those are the key's roles. The platform can't renew it, and Terraform can't hand a new one to a kubernetes or helm provider it has already configured. The lifetime starts when the resource opens. During cluster creation, this happens as soon as the cluster becomes active. In-cluster work may start later. So without relay, in-cluster work that runs past it fails with 401 Unauthorized, and the next run opens a new one.
   With relay = true, this provider runs a proxy on 127.0.0.1 for the length of the run, and host, cluster_ca_certificate, token and raw point at it. It sends each request to the cluster with the platform's current token, so the kubernetes and helm providers keep working after the first token expires. Set it when in-cluster work can run past the token, such as a long Helm install or a rollout wait. It needs nothing installed on the cluster or this machine.
@@ -24,6 +25,8 @@ description: |-
 # k0rdent_cluster_kubeconfig (Ephemeral Resource)
 
 A kubeconfig for a cluster, fetched for the length of the run and never written to state.
+
+See [the kubeconfig migration](../guides/compatibility.md#kubeconfig-metadata) if you use the data source today.
 
 For a cluster created in the same apply, pass `cluster_id = <cluster>.state != null ? <cluster>.id : null`. Terraform opens an ephemeral resource at plan time when its arguments are known, even with `depends_on`. The cluster's `id` comes from configuration. A plain `.id` reference can open the resource before the cluster exists. `state` is unknown until the create runs, which holds the open until the apply.
 

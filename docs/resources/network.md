@@ -181,7 +181,7 @@ resource "k0rdent_network" "example" {
 
 - [`k0rdent_network`](../data-sources/network.md) data source: reads one this configuration doesn't manage.
 - [`k0rdent_network`](../list-resources/network.md) list resource: finds every one, for `terraform query` to adopt.
-- [`k0rdent_subnet`](../resources/subnet.md) resource: allocates a CIDR inside the network.
+- [`k0rdent_subnet`](subnet.md) resource: allocates a CIDR inside the network.
 
 ## Import
 

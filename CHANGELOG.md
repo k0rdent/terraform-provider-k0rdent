@@ -14,6 +14,86 @@ the section headed `recorded before .changelog/`, written by hand in the
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format, and stay as
 written.
 
+## 0.2.0 (Unreleased)
+
+BREAKING CHANGES:
+
+* resource/k0rdent_kubernetes_cluster: On the API 1.3 line before v1.3.2-rc.1, and on v1.4.0 development builds before v1.4.0-dev.10, apply refuses to grow a worker pool if the live count is zero or missing. The same guard applies when the version is missing or invalid. Empty pools can grow on API v1.3.2-rc.1 and later supported 1.3.x builds. Set `api_version` or `K0RDENT_API_VERSION` to the full deployed version and choose a positive `node_count` at creation.
+* resource/k0rdent_project: Destroy refuses to delete a project if it still holds tenant objects or the provider can't check its holdings. The provider's `delete_nonempty_projects = true` or `K0RDENT_DELETE_NONEMPTY_PROJECTS=true` allows the provider to submit the delete. On API v1.3.2 the platform requires registered file stores to be fully removed first.
+* resource/k0rdent_webhook_subscription: Create refuses an active subscription with the same URL and event types in the organization. For a replacement using `create_before_destroy`, use a different URL to overlap both subscriptions, or remove that lifecycle setting and allow a brief pause in deliveries.
+
+NOTES:
+
+* provider: Warn when a platform API operation advertises a deprecation or sunset date in its HTTP response.
+* provider: Document pre-1.0 version constraints and publish the [0.2 upgrade guide](docs/guides/upgrade-to-0-2.md), examples, support and release verification on the registries.
+* provider: Check the live object's identity and ownership before writes and write retries. If the provider can't verify ownership, check the object and explicitly import it before retrying.
+* provider: Target API v1.3.2 and build the client against v1.3.2-rc.2. API v1.3.1 remains supported. Building the provider from source requires Go 1.26.12 or later.
+* data-source/k0rdent_cluster_kubeconfig: Deprecated. API 1.4 removes kubeconfig records, and provider v1.0.0 removes this data source. Read `raw` from the `k0rdent_cluster_kubeconfig` ephemeral resource and use the cluster's `state` to check readiness.
+* action/k0rdent_cluster_cancel_operation: On API v1.3.1, a scale cancelled before it changes the cluster can leave it `active` at its old size. A cancelled create or upgrade leaves it `failed`.
+
+FEATURES:
+
+* **New Action:** `k0rdent_instance_power`
+* **New Data Source:** `k0rdent_kubernetes_clusters`
+* **New Data Source:** `k0rdent_webhook_deliveries`
+* resource/k0rdent_kubernetes_cluster: Add `adopt_only` for recovery before destroy. When an active, failed or still-creating cluster has no state entry, use the [recovery module](docs/guides/import.md#recover-a-cluster-after-a-lost-runner) to import the verified cluster in an unattended apply.
+
+ENHANCEMENTS:
+
+* provider: Set `api_version` per provider alias, with `K0RDENT_API_VERSION` as the fallback.
+* resource/k0rdent_kubernetes_cluster: Add an optional write-only `create_token` for recovering an interrupted create. A retry can recover a settled cluster when the original ID, token and create inputs match. Add `on_create_timeout = "keep"` to retain a verified create in state without taint when the wait times out.
+* resource/k0rdent_kubernetes_cluster: Read the cluster's `uid`, `api_endpoint` and `cluster_ca_certificate` when the platform reports them. Read worker pool `labels` and `taints` from the bound ClusterType version.
+* data-source/k0rdent_kubernetes_cluster: Read `uid`, `api_endpoint` and `cluster_ca_certificate`.
+* resource/k0rdent_instance_group: Read the group's `uid` and report when a pool's desired size needs correction after a failed scale.
+* resource/k0rdent_instance_group: Set `release_instances` to release named hosts when reducing a pool's count. A retry verifies the recorded members before completing a release or recovering an interrupted scale.
+* data-source/k0rdent_instance: Expose the platform's hardware inventory in the singular and plural instance data sources.
+* data-source/k0rdent_instance_group: Read the group's `uid`.
+* provider: Networks, security groups, subnets, VPC peerings, file stores and projects derive a repeatable ID from an optional `create_token` when `id` is unset. Use a fresh token when replacing a resource whose ID was derived this way.
+* resource/k0rdent_webhook_subscription: Read `disabled_at` when the platform turns off a subscription after delivery failures. The singular and plural webhook subscription data sources also expose it.
+* ephemeral-resource/k0rdent_cluster_kubeconfig: Add an opt-in local relay that renews the platform token during the run.
+
+BUG FIXES:
+
+* provider: On Linux and macOS, derived-ID operations require a writable CLI data directory with protected parents. Set `TF_DATA_DIR` to a directory you own if the default path is shared.
+* resource/k0rdent_network: Refuse recovery by create token when EVPN DNS servers or MTU appear unexpectedly or the InfiniBand partition or PKey differs. The apply gives the import command and leaves state empty.
+* resource/k0rdent_kubernetes_cluster: Refuse recovery by create token when any node pool ID or count differs. The apply gives the import command and leaves state empty.
+* release tooling: Fail the release check when hardware coverage is missing for any resource kind the kind run omitted.
+* test tooling: Restrict the drift recorder to loopback Host values, require a new output file, and escape control characters in field diagnostics.
+* CI tooling: Quote paths and escape control characters in the lifecycle golden commit check.
+* CI tooling: Reject malformed Terraform and OpenTofu version pins before constructing download URLs or paths.
+* provider: Bound HTTP retries by the operation deadline or five minutes, and read only a small prefix of discarded responses.
+* provider: Reject platform API responses larger than 32 MiB and report the operation that received them.
+* provider: Refresh a rejected cached access token and retry the API operation once after a 401.
+* provider: Retry a token request after a 502, 503, 504, dropped connection, timeout or cut-off answer. One of these while a create waited used to fail the create and taint its object. If no token can be had, the create's error now says how to keep the object.
+* resource/k0rdent_kubernetes_cluster: Fix a retry with `create_token` refusing the cluster its own interrupted create made when `node_pool` leaves out a pool. A pool left out is accepted at the default count of the ClusterType version the cluster is bound to, and stays unmanaged.
+* provider: Fix the advice after a read fails while a create, a claim or a VPC security group binding waits, for example on an HTTP 500. The error said to apply again, which replaced the tainted object. It now gives the `terraform untaint` steps that keep it.
+* provider: Fix `terraform destroy` failing at plan when an earlier destroy of an unfinished create was interrupted or timed out. It now waits for the delete already under way. An apply still refuses without a write.
+* resource/k0rdent_kubernetes_cluster, resource/k0rdent_network and resource/k0rdent_security_group: Fix a second address with the same `id` and `create_token` adopting the object another address in state holds. Removing the second address then deleted the object. The provider now refuses the second address before it sends a write.
+* provider: Keep one operation's short deadline or cancellation from failing other operations that wait on the same token request or webhook subscription list.
+* resource/k0rdent_webhook_subscription: Recover an interrupted create only by the UUID from its accepted response. Verify and import the subscription when the response did not identify it.
+* provider: Keep the last verified identity and progress of an interrupted create so a later apply can resume it. Stop if the live object has a different UID, and report when the object has entered teardown.
+* provider: Preserve explicit import IDs when a refresh omits them. Finish a delete retry when a fresh ownership check confirms the object is gone.
+* provider: Finish offset-paged catalog reads when the final page is full and the API omits `totalCount`.
+* resource/k0rdent_kubernetes_cluster: Report a failed or cancelled scale even if the cluster returns to `active`. Keep the node counts the platform reports.
+* resource/k0rdent_kubernetes_cluster: On saved-plan retry, skip an upgrade that already reached its target. Ask for a fresh plan when the live binding or pool counts no longer match the saved evidence.
+* resource/k0rdent_kubernetes_cluster: Keep an unchanged version pin after a verified platform advance within the same ClusterType, and warn about the observed version.
+* resource/k0rdent_kubernetes_cluster: Keep polling through an HTTP 403 with no reason for up to 60 seconds while waiting on a create, scale, update, upgrade or delete the provider sent. `k0rdent_instance_group` does the same for its create and scale.
+* resource/k0rdent_kubernetes_cluster: Reject invalid or cross-region `cluster_type` references at plan time. Send the path when the configuration uses a full URL. The same checks apply to `k0rdent_instance_group`.
+* resource/k0rdent_kubernetes_cluster: Wait for the VPC when the bound ClusterType version declares one, and keep the VPC ID in state during teardown so a destroy can resume after the VPC is gone. `k0rdent_instance_group` handles VPCs the same way.
+* resource/k0rdent_instance_group: Keep only configured pools in `node_pool`. Leaving a pool out stops managing it, and adding an existing pool can scale it in place. After a failed scale, record managed pool sizes using the counts the platform reports.
+* resource/k0rdent_file_store: Wait for provisioning to settle before editing a store. Retry consumer detach when a capacity change is still settling during destroy.
+* resource/k0rdent_network: Accept `"auto"` or VLAN IDs from `1` to `4094` at plan time. Let the fabric choose InfiniBand defaults when `index0` or `ip_over_ib` is unset.
+* resource/k0rdent_security_group: Warn when ingress and egress rules share a name.
+* resource/k0rdent_vpc_peering: Expose the observed peering state and warn about failed peerings in the resource and singular data source.
+* resource/k0rdent_vpc_security_groups: Remember the accepted security group list when a wait is interrupted. Verify the settled list before the next edit and report differences without resending the earlier write.
+* data-source/k0rdent_webhook_deliveries: Read past repeated deliveries and warn if repeated cursors or a lack of progress leave the result short.
+
+DOCUMENTATION:
+
+* provider: Add [upgrade steps for 0.1.x](docs/guides/apply-lifecycle.md#upgrading-from-01x) and document how to recover an interrupted create or replace a resource.
+* resource/k0rdent_kubernetes_cluster: Show the [recovery module](docs/guides/import.md#recover-a-cluster-after-a-lost-runner) for importing before an unattended destroy.
+* provider: Record the pinned API in the [support matrix](docs/guides/support-matrix.md) and mark release hardware testing as pending.
+
 ## 0.1.0 (November 6, 2026)
 
 BREAKING CHANGES:
@@ -27,14 +107,14 @@ BREAKING CHANGES:
 
 NOTES:
 
-* provider: A deprecated resource, data source or attribute now warns on every plan that uses it and is kept until the next major version, as `docs/public-compatibility.md` sets out
+* provider: A deprecated resource, data source or attribute now warns on every plan that uses it and is kept until the next major version, as [the compatibility guide](docs/public-compatibility.md) sets out
 * provider: Building from source now needs Go 1.26.10 or later, the first 1.26 with the crypto/x509 certificate validation fix. Released binaries are unaffected ([#19](https://github.com/k0rdent/terraform-provider-k0rdent/pull/19))
 * provider: Each version is published as a GitHub Release holding the zips, the signed `SHA256SUMS` and its `.sig`, and the registry manifest. The Terraform and OpenTofu registries download it from there
 * provider: Release notes now follow HashiCorp's changelog format, with BREAKING CHANGES, NOTES, FEATURES, ENHANCEMENTS and BUG FIXES sections and each line naming the resource it changes
-* provider: Releases are signed with key `B21783BFD3FD4F365F33DE67F36CA5FCE570B234`. Its public key is `docs/signing-key.asc`, and `SECURITY.md` says how to check a release against it ([#18](https://github.com/k0rdent/terraform-provider-k0rdent/pull/18))
+* provider: Releases are signed with key `B21783BFD3FD4F365F33DE67F36CA5FCE570B234`. The [release verification guide](docs/guides/release-verification.md) includes the public key and the steps to check a release ([#18](https://github.com/k0rdent/terraform-provider-k0rdent/pull/18))
 * provider: Terraform 1.16.0 to 1.16.4 can crash on one ctrl-C during an apply that is creating two or more resources, and leave the state file empty, so what the apply created is no longer managed. Use Terraform 1.16.5 or later, or OpenTofu. The known limitations say how to import what a crashed run created ([#91](https://github.com/k0rdent/terraform-provider-k0rdent/pull/91))
 * provider: The hardware walkthrough adds `network/`, a network, a subnet and a security group with no cluster, and `full/`, nearly every tenant resource in one apply with a switch for each part a deployment may lack
-* provider: The hardware walkthrough is now directories to copy from `examples/walkthrough`, each with one `terraform.tfvars` to fill in, and adds a `nodes/` directory that prints an `ssh` command for each node
+* provider: The hardware walkthrough is now directories to copy from the [hardware walkthrough](docs/guides/walkthrough-hardware.md#example-files), each with one `terraform.tfvars` to fill in, and adds a `nodes/` directory that prints an `ssh` command for each node
 * action/k0rdent_cluster_cancel_operation: Cancels the create, scale or upgrade a cluster is running and keeps the cluster, which the platform settles `failed`. Left unpinned it cancels whatever is running when the invoke runs, which can be an operation that started after the plan, and with `execution_id` set it cancels only that operation and refuses any other. A cluster with nothing in flight succeeds with a warning, a plan that invokes it warns what it will cancel, and the invoke streams each state it reads. Actions need Terraform 1.14, and a configuration that uses none runs where it ran before, OpenTofu included
 * resource/k0rdent_instance_group: A plan to create an `id` that another state holds now passes with a warning instead of being refused, since it can't be told from the plan that replaces a tainted group. Its apply fails with "already exists", and nothing is replaced or deleted ([#16](https://github.com/k0rdent/terraform-provider-k0rdent/pull/16))
 * resource/k0rdent_instance_group: The first refresh after upgrading reads `ssh_public_key_refs` for each SSH user. The plan stays empty ([#86](https://github.com/k0rdent/terraform-provider-k0rdent/pull/86))
@@ -176,7 +256,7 @@ BUG FIXES:
 * resource/k0rdent_subnet: Fix a create whose wait timed out, was interrupted or failed leaving no `uid` in state for it, so the next refresh took whatever object it found under the name. After the object was deleted outside Terraform and another made with the same name, `terraform untaint` then `terraform destroy` deleted the other one. The create now records the `uid` from its answer, or from the read that claims the object, before it waits ([#75](https://github.com/k0rdent/terraform-provider-k0rdent/pull/75))
 * resource/k0rdent_subnet: Importing a subnet whose address pool is in another region now records `allocate_gateway`. The pool is read in the region its URI names, once per run
 * resource/k0rdent_vpc_peering: Fix a create whose wait timed out, was interrupted or failed leaving no `uid` in state for it, so the next refresh took whatever object it found under the name. After the object was deleted outside Terraform and another made with the same name, `terraform untaint` then `terraform destroy` deleted the other one. The create now records the `uid` from its answer, or from the read that claims the object, before it waits ([#75](https://github.com/k0rdent/terraform-provider-k0rdent/pull/75))
-* resource/k0rdent_vpc_peering: Fix a rename of the cluster or instance group behind a peering replacing the peering. Name the far VPC by id, which stays known at plan, as `examples/walkthrough/full` now does
+* resource/k0rdent_vpc_peering: Fix a rename of the cluster or instance group behind a peering replacing the peering. Name the far VPC by id, which stays known at plan, as the full configuration in the [hardware walkthrough](docs/guides/walkthrough-hardware.md#example-files) now does
 * resource/k0rdent_vpc_security_groups: Fix `terraform destroy` failing with 409 on a VPC with no default security group, which the k0rdent API v1.3.0-rc.4 makes for a VPC with no subnet prefixes or more than 16. The destroy leaves the groups on the VPC, warns that they stay until the VPC is deleted with its owner, and drops the binding from state ([#57](https://github.com/k0rdent/terraform-provider-k0rdent/pull/57))
 * resource/k0rdent_vpc_security_groups: Fix the description and the destroy and replace warnings saying the VPC's default group permits all egress. From the k0rdent API v1.3.0-rc.3 it permits traffic between the VPC's own subnet prefixes and nothing else ([#38](https://github.com/k0rdent/terraform-provider-k0rdent/pull/38))
 * resource/k0rdent_vpc_security_groups: Fix the destroy and replace warnings saying traffic the tenant groups kept out is let in. With the default group back, traffic between the VPC's subnet prefixes is permitted and all other traffic is denied unless the owner's groups permit it ([#57](https://github.com/k0rdent/terraform-provider-k0rdent/pull/57))
@@ -362,23 +442,23 @@ BUG FIXES:
 - `vpc` on `k0rdent_kubernetes_cluster` and `k0rdent_instance_group`, the VPC
   each brought with it. A peering or binding that names it stays put while the
   cluster changes, where a data source lookup would replace it.
-- `docs/walkthrough.md`: zero to a cluster on real hardware, rehearsed against
+- The [hardware walkthrough](docs/guides/walkthrough-hardware.md) goes from zero to a cluster on real hardware, rehearsed against
   the local fake first so the live run tests the deployment rather than the
   walkthrough. Five environment variables are the only difference between them.
-- `examples/live` carries a switch for each capability the API supports, and
+- The [laptop walkthrough example](docs/guides/walkthrough.md#example-files) carries a switch for each capability the API supports, and
   a `scorecard` output that answers every capability from the run rather than
   from an opinion. The ones with no API behind them say so, with the
   requirement id, instead of being left out.
 - Three guides on the registry pages. Getting started goes from a credential to
   a cluster you can reach in one configuration, and the other two cover
   authenticating a pipeline and importing an existing estate.
-- `docs/known-limitations.md`, the places the plan cannot say what the apply
+- The [known limitations guide](docs/guides/known-limitations.md) covers the places the plan cannot say what the apply
   will do, and what the API does not let a configuration manage at all.
-- `docs/support-matrix.md`, which Terraform, OpenTofu and contract versions the
+- The [support matrix](docs/guides/support-matrix.md) lists the Terraform, OpenTofu and contract versions the
   provider is built and tested against, and which platform versions it is
   supported against, which is still open.
 - An air-gapped install through a filesystem mirror in
-  `docs/install.md`, with the lock file that is the only check
+  the [installation guide](docs/guides/install.md#air-gapped-sites), with the lock file that is the only check
   `terraform init` makes against a mirror.
 - `k0rdent_kubernetes_cluster` data source: a cluster another configuration
   owns, read without adopting it. It carries what the resource cannot without
@@ -493,12 +573,12 @@ BUG FIXES:
   state changes but the version. It isn't reversible: an earlier build stops
   on a version 1 state with "Resource instance managed by newer provider
   version". Keep a copy of the state to go back to, as
-  `docs/public-compatibility.md` describes.
+  [the compatibility guide](docs/public-compatibility.md) describes.
 - A `moved` block from `k0rdentai_kubernetes_cluster` and
   `k0rdentai_instance_group`, the pre-release names, to the current types.
   The documented `terraform state mv` never worked across the rename:
   Terraform refuses it with "resource types don't match". The steps that do
-  are in `docs/public-compatibility.md`.
+  are in [the compatibility guide](docs/public-compatibility.md).
 - The error for a cluster that ends `failed`, after a create, a scale, an
   update or an upgrade step, quotes the last five warnings and errors of the
   operation's runtime event log, newest last, with each line's time,
@@ -656,7 +736,7 @@ BUG FIXES:
 - A security-group rule's `action`, `protocol`, prefixes and port ranges are
   checked in the plan. Each of them was a 422 arriving partway through an apply
   the user had already approved. So is an EVPN `service_type` and a subnet
-  `prefix_length` outside the addressable range; a `prefix_length` outside the
+  `prefix_length` outside the addressable range. A `prefix_length` outside the
   pool's own narrower bounds still cannot be caught before apply, because a
   validator has no way to read another object.
 - A network, subnet or security group the platform owns rather than the tenant
@@ -684,7 +764,7 @@ BUG FIXES:
   contract documents.
 - Every acceptance case asserts its resources actually went away. None did, and
   Terraform drops the state entry whether or not Delete reached the platform, so
-  a Delete that quietly returned would have passed. The binding resource is
+  a Delete that returned success without deleting would have passed. The binding resource is
   checked differently, because its destroy is a write: the assertion is that the
   VPC went back to its platform-managed DEFAULT group.
 - The local fake can settle an object into `failed` or into a state the
@@ -763,7 +843,7 @@ BUG FIXES:
   project needs no change while its configuration leaves `region` out: its
   state upgrades and the next refresh reads its region. A project made before
   regions were required has none and can't be given one, so setting `region`
-  on it fails the plan. Migration is in `docs/public-compatibility.md`.
+  on it fails the plan. Migration is in [the compatibility guide](docs/public-compatibility.md).
 - The data sources read tags and exclude ranges the platform answers as `{}`
   or `[]` as null, the way they read them when the platform left them out.
   The API now always answers them.
@@ -773,7 +853,7 @@ BUG FIXES:
 - `limits`, `used` and `remaining` are gone from `k0rdent_tenant_quota`. Read
   `dimensions["<name>"].headroom` and its `scopes` instead: the old maps
   described the organization alone and read an unmeasured usage as 0.
-  Migration is in `docs/public-compatibility.md`.
+  Migration is in [the compatibility guide](docs/public-compatibility.md).
 - `id` and `issued_for` are gone from the `k0rdent_cluster_kubeconfig`
   ephemeral resource. A cluster has one kubeconfig and its token is issued to
   whoever opens it, so there is nothing to select and no one else it was
@@ -781,7 +861,7 @@ BUG FIXES:
 - `download` and `raw` are gone from the `k0rdent_cluster_kubeconfig` data
   source. They wrote a cluster credential into state in plain text. Read the
   body from the ephemeral resource of the same name, which Terraform never
-  persists. Migration is in `docs/public-compatibility.md`.
+  persists. Migration is in [the compatibility guide](docs/public-compatibility.md).
 - A change that would replace a cluster, instance group, file store, subnet,
   network or project now fails the plan instead of planning a destroy and a
   create. The error names the attribute that forces the replacement and says

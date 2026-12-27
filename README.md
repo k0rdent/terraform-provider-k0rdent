@@ -9,11 +9,9 @@ stores, projects and webhooks.
   [Terraform Registry](https://registry.terraform.io/providers/k0rdent/k0rdent/latest)
   and the
   [OpenTofu Registry](https://search.opentofu.org/provider/k0rdent/k0rdent/latest)
-- Tested with Terraform 1.15.5 and the two newest minor versions of Terraform
-  and OpenTofu once a release is a week old, listed in the
-  [support matrix](docs/support-matrix.md)
-- Not Terraform 1.16.0 to 1.16.4 ([why](docs/known-limitations.md#terraform-1160-to-1164))
-- Reference docs: [`docs/`](docs/index.md), the same pages both registries show
+- [Support matrix](docs/guides/support-matrix.md) for CI-tested CLI versions and
+  platform compatibility
+- [Provider reference](docs/index.md) and [installation guide](docs/guides/install.md)
 
 ## Install
 
@@ -22,7 +20,7 @@ terraform {
   required_providers {
     k0rdent = {
       source  = "k0rdent/k0rdent"
-      version = "~> 0.1"
+      version = "~> 0.2.0"
     }
   }
 }
@@ -33,7 +31,7 @@ terraform init
 ```
 
 - `tofu init` works the same way.
-- Air-gapped sites: [docs/install.md](docs/install.md).
+- Air-gapped sites: [docs/guides/install.md](docs/guides/install.md).
 
 ## Authenticate
 
@@ -93,20 +91,25 @@ output "cluster_types" {
 | Guide | What it covers |
 | --- | --- |
 | [Getting started](docs/guides/getting-started.md) | From a credential to a cluster you can reach |
-| [Authentication](docs/guides/authentication.md) | Service accounts, API keys, rotation |
+| [Authentication](docs/guides/authentication.md) | Service account setup and rotation |
+| [Credential reference](docs/guides/credential-reference.md) | API access, state and cluster credentials |
 | [Import](docs/guides/import.md) | Adopting existing objects |
+| [What happens during an apply](docs/guides/apply-lifecycle.md) | Interrupted runs, recovery and replacement |
 | [Remote state](docs/guides/remote-state.md) | Running from a remote backend in a pipeline |
+| [ClusterType upgrades](docs/guides/cluster-type-upgrades.md) | Check platform support and move to a newer version |
 | [Hardcoded values](docs/guides/hardcoded-values.md) | Values you still have to write as literals |
 
 Also:
 
 - [`examples/`](examples): a configuration for each resource and data source
-- [Walkthrough](docs/walkthrough.md): the whole lifecycle on your laptop
-- [Known limitations](docs/known-limitations.md)
-- [Support matrix](docs/support-matrix.md)
+- [Local walkthrough](docs/guides/walkthrough.md) and [demo commands](docs/guides/local-demo.md)
+- [Hardware walkthrough](docs/guides/walkthrough-hardware.md) and [API walkthrough](docs/guides/walkthrough-api.md)
+- [GPU cluster pipeline](examples/gpu-cluster-pipeline/README.md) with a pinned ClusterType version and explicit worker counts
+- [Known limitations](docs/guides/known-limitations.md)
+- [Performance and scale](docs/guides/performance.md)
 - [Compatibility and upgrades](docs/public-compatibility.md)
 
-## Try it without an account
+## Run the local demo
 
 `make demo` builds the provider and runs apply, re-plan, scale, import and
 destroy against a local fake API. No credential needed.
@@ -145,7 +148,7 @@ provider_installation {
 }
 ```
 
-Full steps: [docs/build-from-source.md](docs/build-from-source.md).
+Full steps: [docs/guides/build-from-source.md](docs/guides/build-from-source.md).
 
 ## Develop and test
 
@@ -160,9 +163,8 @@ See [TESTING.md](TESTING.md) and [RELEASE.md](RELEASE.md).
 
 ## Support
 
-- Bugs and feature requests: [GitHub issues](https://github.com/k0rdent/terraform-provider-k0rdent/issues)
-- Security problems: report privately, as [SECURITY.md](SECURITY.md) says.
-  Don't open an issue.
+- Bugs and feature requests: [support guide](docs/guides/support.md)
+- Security problems: [private reporting instructions](docs/guides/security.md#report-a-vulnerability).
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## License

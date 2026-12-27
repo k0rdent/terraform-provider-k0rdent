@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework/action"
@@ -106,12 +108,12 @@ func fallsBack(suffix, def string) string {
 	return clause
 }
 
+//go:embed provider_intro.md
+var providerIntro string
+
 func (p *aiProvider) Schema(ctx context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages k0rdent AI infrastructure through the k0rdent AI API.\n\n" +
-			"A few values still have to be written as literals, because no read a tenant " +
-			"credential can make supplies them. The [hardcoded values](" + HardcodedValuesIndexLink +
-			") guide names each known gap and the side that has to change.",
+		MarkdownDescription: strings.ReplaceAll(strings.TrimSuffix(providerIntro, "\n"), "{{hardcoded_values_link}}", HardcodedValuesIndexLink),
 		Attributes: map[string]schema.Attribute{
 			adoptOnlyAttribute: schema.BoolAttribute{
 				Optional: true,
@@ -177,7 +179,7 @@ func (p *aiProvider) Schema(ctx context.Context, _ provider.SchemaRequest, resp 
 			},
 			deleteNonemptyAttribute: schema.BoolAttribute{
 				Optional: true,
-				MarkdownDescription: "Let a destroy delete a `" +
+				MarkdownDescription: "Let a destroy submit a delete for a `" +
 					ResourceName(projectResourceSuffix) +
 					"` that still holds clusters, instance groups, networks, security groups or file stores. " +
 					fallsBack(envDeleteNonempty, "false") +
@@ -191,7 +193,7 @@ func (p *aiProvider) Schema(ctx context.Context, _ provider.SchemaRequest, resp 
 					"project with the same ID in the original organization and region restores access to those " +
 					"objects. For a legacy project with no assigned region, recreate it with that ID in the original " +
 					"organization and recover each holding in its own region. Set it to `true` to delete the " +
-					"project anyway. The destroy then names what's left in a warning and carries on.\n\nIt's read " +
+					"project if the platform allows it. On API v1.3.2, registered file stores must be fully removed first.\n\nIt's read " +
 					"when the destroy runs, so it can be set in the same run as the destroy, without an apply first.",
 			},
 			"poll_interval": schema.StringAttribute{

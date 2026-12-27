@@ -79,6 +79,6 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_subnet`](../data-sources/subnet.md) data source: reads one by id.
-- [`k0rdent_networks`](../data-sources/networks.md) data source: lists the networks whose subnets this reads.
-- [`k0rdent_address_pools`](../data-sources/address_pools.md) data source: lists the pools subnets are allocated from.
+- [`k0rdent_subnet`](subnet.md) data source: reads one by id.
+- [`k0rdent_networks`](networks.md) data source: lists the networks whose subnets this reads.
+- [`k0rdent_address_pools`](address_pools.md) data source: lists the pools subnets are allocated from.

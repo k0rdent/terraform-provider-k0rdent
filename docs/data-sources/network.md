@@ -72,5 +72,5 @@ check "network_is_ours_to_manage" {
 ## Related
 
 - [`k0rdent_network`](../resources/network.md) resource: manages one.
-- [`k0rdent_networks`](../data-sources/networks.md) data source: lists every one.
+- [`k0rdent_networks`](networks.md) data source: lists every one.
 - [`k0rdent_subnet`](../resources/subnet.md) resource: allocates a CIDR inside a network.

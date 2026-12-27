@@ -1,6 +1,6 @@
 ---
 page_title: "Why credentials come from the environment"
-subcategory: ""
+subcategory: "Getting started"
 description: |-
   How the provider keeps secrets out of Terraform files and gives a pipeline its own identity.
 ---

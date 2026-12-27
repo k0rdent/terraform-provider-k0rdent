@@ -126,8 +126,10 @@ var inputClasses = map[attrRef]inputClass{
 	// The provider block.
 	{"provider", "", "default_tags"}:             free,
 	{"provider", "", "endpoint"}:                 free,
+	{"provider", "", "api_version"}:              free,
 	{"provider", "", "operation_timeout"}:        free,
 	{"provider", "", "poll_interval"}:            free,
+	{"provider", "", "adopt_only"}:               free,
 	{"provider", "", "delete_nonempty_projects"}: free,
 	{"provider", "", "project"}:                  read("projects"),
 	{"provider", "", "region"}:                   read("regions"),
@@ -148,12 +150,17 @@ var inputClasses = map[attrRef]inputClass{
 	// The configuration's own permission to replace a resource holding tenant state.
 	{"resource", "", "allow_replace"}: free,
 	// The configuration's own lifecycle policy choices.
+	{"resource", "", "create_token"}:                        free,
 	{"resource", "kubernetes_cluster", "adopt_only"}:        free,
-	{"resource", "kubernetes_cluster", "create_token"}:      free,
 	{"resource", "kubernetes_cluster", "on_create_timeout"}: free,
+	{"resource", "instance_group", "on_create_timeout"}:     free,
+	{"resource", "network", "on_create_timeout"}:            free,
+	{"resource", "subnet", "on_create_timeout"}:             free,
+	{"resource", "security_group", "on_create_timeout"}:     free,
+	{"resource", "vpc_peering", "on_create_timeout"}:        free,
+	{"resource", "file_store", "on_create_timeout"}:         free,
 	{"resource", "kubernetes_cluster", "on_destroy_busy"}:   free,
 	{"resource", "kubernetes_cluster", "on_failed"}:         free,
-	{"resource", "network", "create_token"}:                 free,
 
 	// Resources. An id of something the tenant made itself is free: the
 	// configuration that made it, or the person who did, already has it.
@@ -169,6 +176,7 @@ var inputClasses = map[attrRef]inputClass{
 	{"resource", "file_store", "consumers.network.mac_address"}: readAt("instances", "instances.network_interfaces.mac_address"),
 	{"resource", "file_store", "consumers.network.guid"}:        readAt("instances", "instances.network_interfaces.guid"),
 	{"resource", "instance_group", "node_pool.size"}:            free,
+	{"resource", "instance_group", "release_instances"}:         readAt("instances", "ids"),
 	{"resource", "kubernetes_cluster", "node_pool.node_count"}:  free,
 	{"resource", "kubernetes_cluster", "security_groups"}:       read("security_groups"),
 	{"resource", "kubernetes_cluster", "storage_ceiling_gib"}:   free,
@@ -249,6 +257,7 @@ var inputClasses = map[attrRef]inputClass{
 	{"data source", "cluster_type_version", "cluster_type"}:     read("cluster_types"),
 	{"data source", "cluster_type_version", "version_id"}:       read("cluster_type_versions"),
 	{"data source", "cluster_type_versions", "cluster_type"}:    read("cluster_types"),
+	{"data source", "cluster_type_versions", "version"}:         readAt("cluster_type_versions", "versions.version"),
 	{"data source", "cluster_type_versions", "status"}:          free,
 	{"data source", "network", "id"}:                            read("networks"),
 	{"data source", "networks", "only_tenant_owned"}:            free,
@@ -280,6 +289,7 @@ var inputClasses = map[attrRef]inputClass{
 	{"data source", "organization", "id"}:                    readAt("organizations", "ids"),
 	{"data source", "organizations", "status"}:               free,
 	{"data source", "instance", "id"}:                        readAt("instances", "ids"),
+	{"data source", "instances", "cluster_uid"}:              readAt("kubernetes_cluster", "uid"),
 	{"data source", "instances", "instance_group"}:           free,
 	{"data source", "instances", "node_pool"}:                readAt("instance_group", "node_pools"),
 	{"data source", "webhook_subscription", "id"}:            readAt("webhook_subscriptions", "subscriptions.id"),
@@ -309,6 +319,7 @@ var inputClasses = map[attrRef]inputClass{
 	// The power action names a host the tenant's group holds, where it is,
 	// and what to do to it.
 	{"action", "instance_power", "instance_id"}: readAt("instances", "ids"),
+	{"action", "instance_power", "server_slug"}: readAt("instances", "instances.server_slug"),
 	{"action", "instance_power", "region"}:      read("regions"),
 	{"action", "instance_power", "project"}:     read("projects"),
 	{"action", "instance_power", "action"}:      free,
@@ -325,6 +336,12 @@ func classify(kind, suffix, path string) (inputClass, bool) {
 
 // catalogName is the second net: an attribute named like a catalog value.
 var catalogName = regexp.MustCompile(`(^|[._])(machine_types?|images?|zones?|gpu[a-z_]*)$`)
+
+// These inventory objects describe GPUs already installed on an instance.
+var observedHardware = map[attrRef]bool{
+	{"data source", "instance", "inventory.gpu"}:            true,
+	{"data source", "instances", "instances.inventory.gpu"}: true,
+}
 
 // attributeToken finds an attribute address written in backticks on the page.
 var attributeToken = regexp.MustCompile("`(" + regexp.QuoteMeta(provider.ProviderTypeName) + `_[a-z_]+\.[a-z_.]+)` + "`")
@@ -349,7 +366,7 @@ func isHardcoded(kind, suffix, path string) bool {
 // everyHardcodedValueIsNamed reads the published page under root. See the
 // comment at the top of this file for what it can and cannot see.
 func everyHardcodedValueIsNamed(root string) error {
-	raw, err := os.ReadFile(filepath.Join(root, hardcodedValuesPage)) //nolint:gosec // a path inside this repository
+	raw, err := os.ReadFile(filepath.Join(root, hardcodedValuesPage))
 	if err != nil {
 		return fmt.Errorf("read %s: %w", hardcodedValuesPage, err)
 	}
@@ -397,7 +414,7 @@ func judgeInputs() (problems []string, inputs int, used map[attrRef]bool) {
 
 func unlistedHardcodedValue(ref attrRef, a attribute, hardcoded bool) []string {
 	var problems []string
-	if catalogName.MatchString(ref.Path) && !hardcoded {
+	if catalogName.MatchString(ref.Path) && !hardcoded && !observedHardware[ref] {
 		problems = append(problems, fmt.Sprintf("%s is named like a catalog value and is not on %s", ref, hardcodedValuesPage))
 	}
 	if strings.Contains(a.Doc, hardcodedValuesLink) && !hardcoded {
@@ -535,6 +552,12 @@ func publishedPage(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return string(raw)
+}
+
+func TestHardcodedValuesPagePassesAsPublished(t *testing.T) {
+	if err := runAgainstPage(t, publishedPage(t)); err != nil {
+		t.Fatalf("the published page should pass: %v", err)
+	}
 }
 
 func TestHardcodedValuesPageMissingARowFails(t *testing.T) {

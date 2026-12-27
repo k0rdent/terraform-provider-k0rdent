@@ -63,7 +63,7 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_vpc`](../data-sources/vpc.md) data source: reads one by id.
+- [`k0rdent_vpc`](vpc.md) data source: reads one by id.
 - [`k0rdent_vpc_peering`](../resources/vpc_peering.md) resource: peers a VPC with another.
 - [`k0rdent_vpc_security_groups`](../resources/vpc_security_groups.md) resource: binds security groups to a VPC.
-- [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports the direct VPC bindings desired for the VPC's interfaces.
+- [`k0rdent_effective_security_groups`](effective_security_groups.md) data source: reports the direct VPC bindings desired for the VPC's interfaces.

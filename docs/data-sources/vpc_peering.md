@@ -58,4 +58,4 @@ check "peering_is_up" {
 ## Related
 
 - [`k0rdent_vpc_peering`](../resources/vpc_peering.md) resource: manages one.
-- [`k0rdent_vpc_peerings`](../data-sources/vpc_peerings.md) data source: lists every one.
+- [`k0rdent_vpc_peerings`](vpc_peerings.md) data source: lists every one.

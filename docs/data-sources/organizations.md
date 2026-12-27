@@ -54,5 +54,5 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_organization`](../data-sources/organization.md) data source: reads one by id.
+- [`k0rdent_organization`](organization.md) data source: reads one by id.
 - [`k0rdent_project`](../resources/project.md) resource: takes an organization's id in `organization_id`.

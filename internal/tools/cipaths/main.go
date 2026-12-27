@@ -49,7 +49,7 @@ lint vulncheck vulncheck-binary gosec-budget osv docs release-checkout code-size
 var shared = rule{name: "shared", matches: paths(".github/", ".changelog/", "ci/", "scripts/", "Makefile", "go.mod", "go.sum",
 	"go.work", "go.work.sum", ".go-release-version", "internal/fakeserver/", "internal/apiaudit/",
 	"internal/testwait/", "internal/repocheck/", "internal/tools/cipaths/", "internal/tools/repoaudit/",
-	"internal/tools/fakeapi/", "internal/tools/fakedrift/", "internal/execpath/")}
+	"internal/tools/fakeapi/", "internal/tools/fakedrift/", "internal/gitread/", "internal/execpath/")}
 
 var providerLinesPath = paths("internal/tools/providerlines/")
 

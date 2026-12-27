@@ -12,6 +12,8 @@ One provider configuration can serve global discovery, regional catalogs and res
 
 An explicit provider setting wins over its environment variable. Empty or whitespace-only strings fall through to the environment and then to an applicable default. An explicit boolean `false` wins over its environment value. Invalid booleans and durations produce diagnostics. Durations need a unit and a positive value.
 
+The optional `api_version` setting selects version-specific platform behavior for one provider alias. It falls back to `K0RDENT_API_VERSION`, so aliases that target installations running different versions can override a shared environment.
+
 The endpoint defaults to the server declared in the API contract. A base path can route to an installation, while API version segments, query strings and fragments are refused. The generated client supplies the operation paths and their versions. The provider's region-discovery message and cluster type examples are explanatory strings. The cluster type reference parser checks a supplied value at plan time using the platform's reference form.
 
 Region and project are optional when the provider configures. Region discovery works before a region is known, and region-wide catalogs need no project. Each scoped call checks the identifiers it uses, including values from state and imports. The provider applies the contract's identifier form early so it can name the invalid attribute. The client also guards against empty and dot path segments, which URL normalization could remove. The `global` region is valid where the installation lists it for projects. See [provider configuration](../index.md).

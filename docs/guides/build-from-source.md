@@ -1,9 +1,17 @@
+---
+page_title: "Building the provider from source"
+subcategory: "Getting started"
+description: |-
+  Build and select a local provider binary.
+---
+
 # Building the provider from source
 
-Until the provider is published, build it once and tell Terraform where the
-build is. For released versions, see [installing the provider](install.md).
+Build from source to try a change before release. For a released version,
+see [installing the provider](install.md).
 
-You need Go 1.26.12 or newer and `git`.
+You need Go 1.26.12 or newer. Use Git to build an unreleased change from
+an existing source checkout.
 
 ## Build it
 
@@ -11,9 +19,18 @@ The build goes in a cache directory only you can write to, since whoever can
 write it chooses the provider Terraform runs with your credential. If you set
 `XDG_CACHE_HOME`, use it in place of `~/.cache` here and below.
 
+For released source, download the Go module and copy it to a writable
+directory. Set `version` to the release you need.
+
 ```sh
-git clone https://github.com/k0rdent/terraform-provider-k0rdent
-cd terraform-provider-k0rdent
+version=v0.2.0
+go mod download -json "github.com/k0rdent/terraform-provider-k0rdent@$version"
+```
+
+The command prints the source path as `Dir`. For an unreleased change, use
+your source checkout instead. Build from that directory.
+
+```sh
 DEV=~/.cache/k0rdent-dev
 mkdir -p $DEV
 chmod 700 $DEV
@@ -55,7 +72,8 @@ For the hardware walkthrough, build into a run folder instead, as
 
 ## Updating it
 
-Pull, then rebuild. The override already points at the new binary.
+For an existing checkout, pull and rebuild. For downloaded source, repeat
+the build with the new version. The override points at the updated binary.
 
 ```sh
 cd terraform-provider-k0rdent

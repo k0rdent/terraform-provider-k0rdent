@@ -13,7 +13,7 @@ body:
     id: proposal
     attributes:
       label: What you'd like
-      description: A resource, data source, attribute or behaviour. An example configuration helps.
+      description: A resource, data source, attribute or behavior. An example configuration helps.
       render: hcl
   - type: dropdown
     id: api

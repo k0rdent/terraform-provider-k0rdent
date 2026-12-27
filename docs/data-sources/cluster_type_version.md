@@ -94,6 +94,6 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_cluster_type_versions`](../data-sources/cluster_type_versions.md) data source: lists every one.
+- [`k0rdent_cluster_type_versions`](cluster_type_versions.md) data source: lists every one.
 - [`k0rdent_kubernetes_cluster`](../resources/kubernetes_cluster.md) resource: is pinned to a version by the version's `self_link`.
-- [`k0rdent_cluster_type`](../data-sources/cluster_type.md) data source: reads the ClusterType at its newest version.
+- [`k0rdent_cluster_type`](cluster_type.md) data source: reads the ClusterType at its newest version.

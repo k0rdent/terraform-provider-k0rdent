@@ -55,5 +55,5 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_vpc_peering`](../data-sources/vpc_peering.md) data source: reads one by id.
-- [`k0rdent_vpcs`](../data-sources/vpcs.md) data source: lists the VPCs a peering joins.
+- [`k0rdent_vpc_peering`](vpc_peering.md) data source: reads one by id.
+- [`k0rdent_vpcs`](vpcs.md) data source: lists the VPCs a peering joins.

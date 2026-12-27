@@ -97,7 +97,7 @@ func TestDocsGenerationUsesConfiguredCLI(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("make docs exited %d with an OpenTofu-only PATH\n%s", code, out)
 	}
-	raw, err := os.ReadFile(log) //nolint:gosec // the test's own log
+	raw, err := os.ReadFile(log)
 	if err != nil {
 		t.Fatal(err)
 	}

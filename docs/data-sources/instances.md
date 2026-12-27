@@ -209,7 +209,7 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_instance`](../data-sources/instance.md) data source: reads one by id.
+- [`k0rdent_instance`](instance.md) data source: reads one by id.
 - [`k0rdent_instance_group`](../resources/instance_group.md) resource: manages the groups the hosts belong to.
 - [`k0rdent_kubernetes_cluster`](../resources/kubernetes_cluster.md) resource: provides the UID used to select hosts from one cluster.
 - [`k0rdent_file_store`](../resources/file_store.md) resource: grants hosts by the addresses read here.

@@ -7,13 +7,15 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/hashicorp/hcl/v2/hclparse"
 )
 
 // Into sets what it has, flips the build switches, uncomments settings, and
 // refuses what it can't fill.
 func TestTfvarsInto(t *testing.T) {
 	t.Parallel()
-	shipped := "prefix = \"\" # yours\nenvironment = \"dev\"\nallowed_cidrs = []\nbuild = {\n  network        = true  # a network\n  instance_group = false # hosts\n}\n"
+	shipped := "prefix = \"\" # yours\nenvironment = \"dev\"\nallowed_cidrs = []\nquota_checks = true\nbuild = {\n  network        = true  # a network\n  instance_group = false # hosts\n}\n"
 	f := Tfvars{Values: map[string]any{"prefix": "ci", "allowed_cidrs": []string{"a", "b"}}, Settings: map[string]any{"quota_checks": false}}
 	for _, c := range []struct {
 		name    string
@@ -42,6 +44,86 @@ func TestTfvarsInto(t *testing.T) {
 			if !strings.Contains(got, w+"\n") {
 				t.Errorf("%s: filled\n%s\nwithout %q", c.name, got, w)
 			}
+		}
+		if c.name == "as shipped" && err == nil {
+			if count := strings.Count(got, "quota_checks ="); count != 1 {
+				t.Errorf("generated tfvars has %d quota_checks assignments, want one:\n%s", count, got)
+			}
+			if _, diags := hclparse.NewParser().ParseHCL([]byte(got), "terraform.tfvars"); diags.HasErrors() {
+				t.Errorf("generated tfvars is invalid: %s", diags.Error())
+			}
+		}
+	}
+}
+
+func TestTfvarsHCLAssignments(t *testing.T) {
+	t.Parallel()
+	shipped := "  address_pool = \"old\"\ndescription = <<-EOT\n  old body\nEOT\n"
+	vars := Tfvars{Settings: map[string]any{"address_pool": "pool-a", "description": "new body"}}
+	got, err := vars.Into("hardware", shipped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"address_pool", "description"} {
+		if count := strings.Count(got, name+" ="); count != 1 {
+			t.Errorf("generated tfvars has %d %s assignments, want one:\n%s", count, name, got)
+		}
+	}
+	if strings.Contains(got, "old body") {
+		t.Errorf("the replaced heredoc left its old body:\n%s", got)
+	}
+	if _, diags := hclparse.NewParser().ParseHCL([]byte(got), "terraform.tfvars"); diags.HasErrors() {
+		t.Errorf("generated tfvars is invalid: %s\n%s", diags.Error(), got)
+	}
+}
+
+func TestTfvarsOverridesOnlyTopLevelAssignments(t *testing.T) {
+	t.Parallel()
+	const shipped = "labels = {\nprefix = \"nested\"\nquota_checks = true\nzone = \"\"\n}\nprefix = \"default\"\n"
+	vars := Tfvars{
+		Values:   map[string]any{"prefix": "ci"},
+		Settings: map[string]any{"quota_checks": false},
+	}
+	got, err := vars.Into("full", shipped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "labels = {\nprefix = \"nested\"\nquota_checks = true\nzone = \"\"\n}\nprefix = \"ci\"\nquota_checks = false\n"
+	if got != want {
+		t.Errorf("filled tfvars:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestTfvarsFillRequiresFileForBuildOverrides(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		vars Tfvars
+	}{
+		{name: "named build switch", vars: Tfvars{Build: map[string]bool{"file_store": false}}},
+		{name: "everything", vars: Tfvars{Everything: true}},
+		{name: "only build", vars: Tfvars{OnlyBuild: true}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := test.vars.Fill("full", t.TempDir()); !os.IsNotExist(err) {
+				t.Errorf("Fill returned %v for a missing terraform.tfvars with requested build changes", err)
+			}
+		})
+	}
+	if err := (Tfvars{}).Fill("look", t.TempDir()); err != nil {
+		t.Errorf("an optional missing terraform.tfvars returned %v with no requested changes", err)
+	}
+}
+
+func TestWalkthroughDocsQualifyOptionalTfvars(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"../acceptance/walkthrough_runner_test.go", "../../TESTING.md"} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), "when no build override is requested") {
+			t.Errorf("%s describes a missing terraform.tfvars as unconditionally optional", path)
 		}
 	}
 }

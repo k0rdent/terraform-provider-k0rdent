@@ -61,4 +61,4 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_webhook_subscription`](../data-sources/webhook_subscription.md) data source: reads one by id.
+- [`k0rdent_webhook_subscription`](webhook_subscription.md) data source: reads one by id.

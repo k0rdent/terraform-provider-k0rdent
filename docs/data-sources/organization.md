@@ -55,5 +55,5 @@ resource "k0rdent_project" "research" {
 
 ## Related
 
-- [`k0rdent_organizations`](../data-sources/organizations.md) data source: lists every one.
+- [`k0rdent_organizations`](organizations.md) data source: lists every one.
 - [`k0rdent_project`](../resources/project.md) resource: takes an organization's id in `organization_id`.

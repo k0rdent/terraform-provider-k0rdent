@@ -72,4 +72,4 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_service_accounts`](../data-sources/service_accounts.md) data source: reports the role ids each account holds in `roles`.
+- [`k0rdent_service_accounts`](service_accounts.md) data source: reports the role ids each account holds in `roles`.

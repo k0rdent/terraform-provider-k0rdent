@@ -72,4 +72,4 @@ output "route_target" {
 ## Related
 
 - [`k0rdent_subnet`](../resources/subnet.md) resource: manages one.
-- [`k0rdent_subnets`](../data-sources/subnets.md) data source: lists every one.
+- [`k0rdent_subnets`](subnets.md) data source: lists every one.

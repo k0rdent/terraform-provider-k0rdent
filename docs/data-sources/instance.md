@@ -152,6 +152,6 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_instances`](../data-sources/instances.md) data source: lists every one.
+- [`k0rdent_instances`](instances.md) data source: lists every one.
 - [`k0rdent_instance_group`](../resources/instance_group.md) resource: manages the group the host belongs to.
 - [`k0rdent_file_store`](../resources/file_store.md) resource: grants a host by the addresses read here.

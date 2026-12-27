@@ -54,7 +54,7 @@ variable "environment" {
 
   validation {
     condition     = can(regex("^[a-z][a-z0-9]{0,15}$", var.environment))
-    error_message = "Set environment to a short lower-case word, such as dev, staging or prod."
+    error_message = "Set environment to a short lower-case word, such as dev, test or prod."
   }
 }
 

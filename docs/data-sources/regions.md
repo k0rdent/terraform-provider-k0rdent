@@ -51,5 +51,5 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_cluster_types`](../data-sources/cluster_types.md) data source: lists what a region offers to build clusters from.
-- [`k0rdent_address_pools`](../data-sources/address_pools.md) data source: lists the pools a region allocates subnets from.
+- [`k0rdent_cluster_types`](cluster_types.md) data source: lists what a region offers to build clusters from.
+- [`k0rdent_address_pools`](address_pools.md) data source: lists the pools a region allocates subnets from.

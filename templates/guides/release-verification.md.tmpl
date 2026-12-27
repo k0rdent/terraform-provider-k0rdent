@@ -1,0 +1,57 @@
+---
+page_title: "Verify a release"
+subcategory: "Releases"
+description: |-
+  Verify the release signature and archive checksums for an offline mirror.
+---
+
+# Verify a release
+
+Terraform and OpenTofu check signed checksums during registry installation.
+For an [offline mirror](install.md#air-gapped-sites), use the
+[release downloads](https://github.com/k0rdent/terraform-provider-k0rdent/releases)
+to get the archives, `SHA256SUMS` and its `.sig` from the same tag.
+
+The primary signing key fingerprint is
+`B21783BFD3FD4F365F33DE67F36CA5FCE570B234`. Signing subkeys rotate. GPG may
+show a subkey fingerprint as well as the primary fingerprint.
+
+## Public key
+
+Save this block as `signing-key.asc` beside the downloads.
+
+{{ codefile "text" "docs/signing-key.asc" }}
+
+## Verify the signature and an archive
+
+Run this block in Bash with GPG and GNU `sha256sum`. Set `version` and
+`platform` to match the archive you downloaded. Repeat for each platform
+you mirror. Each archive must report `OK`.
+
+```bash
+(
+  set -euo pipefail
+  version=0.2.0
+  platform=linux_amd64
+  sums="terraform-provider-k0rdent_${version}_SHA256SUMS"
+  archive="terraform-provider-k0rdent_${version}_${platform}.zip"
+  fingerprint=B21783BFD3FD4F365F33DE67F36CA5FCE570B234
+
+  keyring="$(mktemp -d)"
+  trap 'rm -rf "$keyring"' EXIT
+  gpg --batch --homedir "$keyring" --import signing-key.asc
+  gpg --batch --homedir "$keyring" --status-fd 1 --verify "$sums.sig" "$sums" |
+    awk -v key="$fingerprint" '
+      $1 == "[GNUPG:]" && $2 == "VALIDSIG" && ($3 == key || $NF == key) { valid = 1 }
+      END { exit !valid }
+    '
+
+  awk -v archive="$archive" '
+    $2 == archive || $2 == "*" archive { print; matches++ }
+    END { exit (matches != 1) }
+  ' "$sums" | sha256sum --check --strict
+)
+```
+
+Report an invalid signature or an unexpected signing key through
+[private vulnerability intake](security.md#report-a-vulnerability).

@@ -53,18 +53,18 @@ One plan reads the cluster once. `readPlannedCluster` keeps the answer in the co
 
 ## Update
 
-`admitUpdate` runs every check that can refuse before anything is sent, so a refusal never leaves half an update. That includes a storage ceiling lowered by a value unknown at plan time and a version change the plan only warned about.
+`admitUpdate` checks for a lower storage ceiling or an unsupported version change before the first write. Later checks can still stop the update. For example, a rename persists if the next read omits a pool and the provider refuses to resize it. The provider doesn't roll back earlier writes.
 
-`write` sends in a fixed order, each step for a platform reason:
+`writeChanges` sends changes in this order.
 
 1. The metadata PATCH. Its tags replace the platform's, so the create token tag is read back and sent with them. The provider accepts a decoded 200 cluster response or a decoded 202 queued-workflow response. It reports an error if there is a request error or neither response decoded. This PATCH leaves a `failed` cluster `failed`.
 2. Security groups, in a PATCH of their own, because the platform answers 422 to `securityGroups` sent with any other field. It answers 202 and moves the cluster to `updating`, so it's waited out before the next step.
 3. A storage raise, which is refused while the cluster isn't `active`.
-4. The upgrade or a `scaleCluster`. Scaling is a separate operation. The API refuses unchanged counts, unknown pools and a request mixing increases with decreases, so `poolChanges` splits it in two, and `scaleEach` waits each out because a second request against a running workflow is a 409. `scaleMayRetry` sends a refused scale again only for the 409s the storage ceiling section lists, and only while the cluster reads `active`, `creating` or `updating`, as an instance group's scale does. On `active` that 409 is quota accounting catching up or an operation that has finished. On `creating` or `updating` it's another operation still running, such as a scale an interrupted apply sent, so the wait lets it settle before the resend, and a plain recovery apply finishes instead of failing. On a `failed` cluster, or with another reason such as `QUOTA_EXCEEDED`, it's final.
+4. The upgrade or a `scaleCluster`. Scaling is a separate operation. The API refuses unchanged counts, unknown pools and a request mixing increases with decreases, so `poolChanges` separates increases from decreases. `scaleEach` sends increases first and waits for them to settle before sending decreases. A second request during a running workflow returns 409. `scaleMayRetry` sends a refused scale again only for the 409s the storage ceiling section lists, and only while the cluster reads `active`, `creating` or `updating`, as an instance group's scale does. On `active` that 409 is quota accounting catching up or an operation that has finished. On `creating` or `updating` it's another operation still running, such as a scale an interrupted apply sent, so the wait lets it settle before the resend, and a plain recovery apply finishes instead of failing. On a `failed` cluster, or with another reason such as `QUOTA_EXCEEDED`, it's final.
 
 An update that sends nothing doesn't wait, unless the plan promised to finish a pending create, which runs under the create's timeout. A changed `on_destroy_busy` never waits, because switching to `cancel` mustn't wait out the operation it would cancel. `planOverPrior` fills only the attributes the plan left unknown, since Terraform requires every known planned value back.
 
-A scale someone else cancels settles `active` with the old counts, so the wait looks like success. `addScaleCancelledError` turns that into an error, or the old counts would reach state against the plan and Terraform would report a provider bug.
+A scale-up can time out or be cancelled after some nodes join. The cluster can return to `active` with the nodes it kept. `addObservedScaleOutcomeError` checks the operation's execution ID so a later operation's failure doesn't count against this resize. When the failed or cancelled scale matches, the provider reports the observed and requested counts and records the observed counts in state.
 
 ## Upgrades
 
@@ -96,6 +96,13 @@ A cluster made before `create_token` was configured carries a per-call token in 
 `failed` isn't final (see `shared-lifecycle.md`), so a plan over a `failed` cluster warns with the platform's reason and plans an update that waits for it. Without that update, `terraform apply` would exit 0 with "No changes" on a cluster that doesn't work. The plan warns and never errors, because `terraform destroy` plans first.
 
 Reason `CANCELLED` is final and plans nothing, because the tenant asked for that stop. `on_failed = "keep"` plans nothing either. Every other reason is waited on, and so is a `failed` with no reason. A confirmed failed create is the exception in an ordinary recovery plan. Outside an adopt-only plan, with a known `on_failed` other than `keep`, the plan replaces it when the recorded create evidence still matches the same UID, create execution and completion time. Missing or changed evidence keeps the wait path. The reason and the message move without a write, so the read keeps them in private state, not in attributes.
+
+A cluster can report `active` while an operation is still running. The provider
+checks both the cluster UID and the original create execution ID before it
+accepts `active` with operation status `succeeded` as evidence of success.
+It keeps the ownership information and clears the pending execution, including
+legacy records that could restore it on refresh. A later failure for that
+execution cannot authorize automatic replacement.
 
 ## Destroy
 
