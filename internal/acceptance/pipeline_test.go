@@ -5,8 +5,10 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -26,9 +29,11 @@ import (
 
 	tfjson "github.com/hashicorp/terraform-json"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 type pipelineRun struct {
@@ -36,6 +41,7 @@ type pipelineRun struct {
 	timing pipelineTiming
 	*cliRun
 	name           string
+	keyed          bool // The module has the cluster under a `for_each` key.
 	token          string
 	path           string
 	mintToken      func(context.Context) (string, error)
@@ -43,8 +49,13 @@ type pipelineRun struct {
 	backend        *pipelineStateBackend
 	mirror         *pipelineProviderMirror
 	recorder       *pipelineRecorder
+	savedPlans     map[string]savedPlanCommand // by the plan's file
 	owned          map[string]bool
 	cleanupOnlyUID string
+	confirmedGone  bool // The cleanup ran and nothing of this run is left.
+	pinnedVersion  string
+	engine         string // the registry host of a CLI other than the suite's
+	defaultControl string // omit this pool from configuration, but check its live count
 }
 
 type pipelineRequest struct {
@@ -69,22 +80,159 @@ func (r pipelineRequest) String() string {
 }
 
 type pipelineRecorder struct {
-	endpoint string
-	mu       sync.Mutex
-	rows     []pipelineRequest
-	// refusedSeeds counts the fixture's own creates the quota refused, which
-	// made no cluster and aren't the provider's.
-	refusedSeeds   int
-	requestFixture *pipelineRequest
-	responseGate   *pipelineResponseGate
-	responseEdit   func(*http.Response) error
-	firstCreate    *pipelineCreateRewrite
+	lost        func(error)
+	endpoint    string
+	mu          sync.Mutex
+	rows        []pipelineRequest
+	answers     []clusterAnswer
+	readOnly    bool
+	createdUIDs map[string]bool // from the answers to accepted creates
+	// refusedSeeds counts fixture creates rejected for exceeding quota. Those
+	// requests create no clusters and don't count as provider creates.
+	refusedSeeds    int
+	requestFixtures []*pipelineRequest
+	responseGate    *pipelineResponseGate
+	responseEdit    func(*http.Response) error
+	firstCreate     *pipelineCreateRewrite
+	pair            *pipelineReadPair
+}
+
+// pipelineReadPair tracks overlapping reads of the same path. It holds the
+// first until the second arrives. If the first caller cancels before then, the
+// next read starts a new pair.
+type pipelineReadPair struct {
+	path  string
+	first *http.Request // The read that's held, if there is one.
+	both  chan struct{}
+	limit time.Duration
+}
+
+// pairReads pairs the next two reads of path. The function it returns fails the
+// test if they didn't come at the same time.
+func (r *pipelineRecorder) pairReads(t *testing.T, path string) (paired func()) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pair := &pipelineReadPair{path: path, both: make(chan struct{}), limit: 10 * time.Second}
+	r.pair = pair
+	return func() {
+		t.Helper()
+		select {
+		case <-pair.both:
+		default:
+			t.Errorf("%s had no two reads at the same time", path)
+		}
+	}
+}
+
+func (r *pipelineRecorder) waitForPair(req *http.Request) {
+	r.mu.Lock()
+	pair := r.pair
+	if pair == nil || req.Method != http.MethodGet || req.URL.Path != pair.path {
+		r.mu.Unlock()
+		return
+	}
+	if first := pair.first; first != nil && first.Context().Err() == nil {
+		r.pair = nil
+		close(pair.both)
+		r.mu.Unlock()
+		return
+	}
+	pair.first = req
+	r.mu.Unlock()
+	expired := false
+	select {
+	case <-pair.both:
+		return
+	case <-req.Context().Done():
+	case <-time.After(pair.limit):
+		expired = true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if pair.first != req {
+		return // Its caller had gone, and another read is held now.
+	}
+	pair.first = nil
+	if expired {
+		r.pair = nil // Stop pairing reads after the wait expires.
+	}
+}
+
+// TestPairedReadsAreBothAlive checks that a cancelled read can't form a pair
+// even if the gate hasn't processed the cancellation yet.
+func TestPairedReadsAreBothAlive(t *testing.T) {
+	t.Parallel()
+	gone, stop := context.WithCancel(t.Context())
+	stop()
+	read := httptest.NewRequestWithContext(gone, http.MethodGet, "/one", nil)
+	pair := &pipelineReadPair{path: "/one", first: read, both: make(chan struct{}), limit: time.Minute}
+	(&pipelineRecorder{pair: pair}).waitForPair(read.WithContext(gone))
+	select {
+	case <-pair.both:
+		t.Error("a read that was given up counts as half of a pair")
+	default:
+	}
+}
+
+// Two reads that follow each other are no pair.
+func TestPairedReadsOverlap(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		limit  time.Duration
+		cancel bool // The first read's caller gives up.
+		want   bool
+	}{
+		"at the same time": {limit: time.Minute, want: true},
+		"given up":         {limit: time.Minute, cancel: true},
+		"timed out":        {limit: time.Millisecond},
+	} {
+		pair := &pipelineReadPair{path: "/one", both: make(chan struct{}), limit: tc.limit}
+		r := &pipelineRecorder{pair: pair}
+		ctx, cancel := context.WithCancel(t.Context())
+		read := httptest.NewRequestWithContext(ctx, http.MethodGet, "/one", nil)
+		first := make(chan struct{})
+		go func() {
+			defer close(first)
+			r.waitForPair(read)
+		}()
+		if tc.cancel {
+			cancel()
+		}
+		if !tc.want {
+			<-first
+		} else if !testwait.Within(t.Context(), time.Minute, time.Millisecond, func(context.Context) bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return pair.first != nil
+		}) {
+			t.Fatal("the first read isn't held")
+		}
+		// The second caller gives up at once, so it isn't held as a new first one.
+		gone, stop := context.WithCancel(t.Context())
+		stop()
+		r.waitForPair(read.WithContext(gone))
+		overlapped := false
+		select {
+		case <-pair.both:
+			overlapped = true
+		default:
+		}
+		if cancel(); overlapped != tc.want {
+			t.Errorf("%s: the two reads count as a pair: %t, want %t", name, overlapped, tc.want)
+		}
+		<-first
+	}
 }
 
 type pipelineResponseGate struct {
-	after    string
+	after string
+	// skip lets that many matching answers through first. An empty method
+	// matches all of them.
+	skip     int
 	method   string
 	path     string
+	uid      string
 	accepted chan struct{}
 	release  chan struct{}
 }
@@ -95,7 +243,8 @@ func newPipelineRecorder(t *testing.T, upstreamURL string) *pipelineRecorder {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := &pipelineRecorder{}
+	recorder := &pipelineRecorder{lost: func(err error) { t.Error(err) }}
+	answerLimit := max(harnessCallLimit, createAnswerWait(t))
 	proxy := &httputil.ReverseProxy{
 		Rewrite:        func(req *httputil.ProxyRequest) { req.SetURL(upstream) },
 		ModifyResponse: recorder.recordResponse,
@@ -107,6 +256,12 @@ func newPipelineRecorder(t *testing.T, upstreamURL string) *pipelineRecorder {
 			return
 		}
 		req = recorder.recordIncoming(req)
+		if recorder.refusesWrite(req) {
+			recorder.recordHandlerStatus(req, http.StatusForbidden)
+			http.Error(w, "the pipeline recorder refuses writes", http.StatusForbidden)
+			return
+		}
+		recorder.waitForPair(req)
 		if fixture := recorder.takeFixture(req); fixture != nil {
 			fixture.answer(w)
 			return
@@ -116,6 +271,14 @@ func newPipelineRecorder(t *testing.T, upstreamURL string) *pipelineRecorder {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if req.Method == http.MethodPost {
+			// The platform can accept a create whose runner is gone by then, and only
+			// its answer has the UID. Without a deadline of its own, ReverseProxy
+			// would still end the request with the connection.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), answerLimit)
+			defer cancel()
+			req = req.WithContext(ctx)
+		}
 		proxy.ServeHTTP(w, req)
 	}))
 	t.Cleanup(server.Close)
@@ -123,23 +286,48 @@ func newPipelineRecorder(t *testing.T, upstreamURL string) *pipelineRecorder {
 	return recorder
 }
 
-// interceptWrite answers once, before forwarding a matching method and path.
-// Status zero means the recorder drops the connection without an HTTP answer.
-func (r *pipelineRecorder) interceptWrite(t *testing.T, method, path string, status int) func() {
+// refuseWrites makes the recorder answer every write itself, with a 403. Only
+// token requests go through.
+func (r *pipelineRecorder) refuseWrites() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.readOnly = true
+}
+
+func (r *pipelineRecorder) refusesWrite(req *http.Request) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.readOnly && pipelineWrite(req.Method, req.URL.Path)
+}
+
+func pipelineWrite(method, path string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return false
+	case http.MethodPost:
+		return !strings.HasSuffix(path, "/auth/token")
+	default:
+		return true
+	}
+}
+
+// interceptWrite answers matching writes itself, one for each status in turn,
+// before it forwards any. Status zero means the recorder drops the connection
+// without an HTTP answer.
+func (r *pipelineRecorder) interceptWrite(t *testing.T, method, path string, statuses ...int) func() {
 	t.Helper()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.requestFixture != nil {
+	if len(r.requestFixtures) != 0 {
 		t.Fatal("a request fixture is already armed")
 	}
-	fixture := &pipelineRequest{method: method, path: path, status: status, fixture: true}
-	r.requestFixture = fixture
+	for _, status := range statuses {
+		r.requestFixtures = append(r.requestFixtures, &pipelineRequest{method: method, path: path, status: status, fixture: true})
+	}
 	return func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if r.requestFixture == fixture {
-			r.requestFixture = nil
-		}
+		r.requestFixtures = nil
 	}
 }
 
@@ -177,11 +365,14 @@ func (r *pipelineRecorder) recordProxyError(w http.ResponseWriter, req *http.Req
 func (r *pipelineRecorder) takeFixture(req *http.Request) *pipelineRequest {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	fixture := r.requestFixture
-	if fixture == nil || fixture.method != req.Method || fixture.path != req.URL.Path {
+	if len(r.requestFixtures) == 0 {
 		return nil
 	}
-	r.requestFixture = nil
+	fixture := r.requestFixtures[0]
+	if fixture.method != req.Method || fixture.path != req.URL.Path {
+		return nil
+	}
+	r.requestFixtures = r.requestFixtures[1:]
 	if row, ok := pipelineRequestRow(req); ok {
 		r.rows[row] = *fixture
 	}
@@ -218,6 +409,14 @@ func (r *pipelineRecorder) holdAcceptedWrite(t *testing.T, method, path string) 
 	return r.responseGate
 }
 
+// disarmResponseGate drops a gate that no answer opened, so that the commands
+// of the cleanup don't wait at it.
+func (r *pipelineRecorder) disarmResponseGate() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.responseGate = nil
+}
+
 func (r *pipelineRecorder) mark() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -248,8 +447,8 @@ func (r *pipelineRecorder) createCount() int {
 	return count
 }
 
-// deletedCluster is whether the platform accepted a cluster delete from this
-// run, by the provider or by the harness.
+// deletedCluster reports whether the platform accepted a cluster delete from
+// the provider or the test harness during this run.
 func (r *pipelineRecorder) deletedCluster() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -314,15 +513,15 @@ func validatePipelineClusterID(name string) error {
 	return nil
 }
 
-func newPipelineRun(t *testing.T, id string, plain bool) *pipelineRun {
+func newPipelineRun(t *testing.T, id string) *pipelineRun {
 	t.Helper()
-	return newPipelineRunWithMirror(t, id, plain, &pipelineFastMirror)
+	return newPipelineRunWithMirror(t, id, &pipelineFastMirror)
 }
 
-func newPipelineRunWithMirror(t *testing.T, id string, plain bool, mirror *pipelineProviderMirror) *pipelineRun {
+func newPipelineRunWithMirror(t *testing.T, id string, mirror *pipelineProviderMirror) *pipelineRun {
 	t.Helper()
 	p := preparePipelineRun(t, id, mirror)
-	p.writeModule(plain)
+	p.writeModule()
 	p.init()
 	return p
 }
@@ -345,12 +544,13 @@ func preparePipelineRun(t *testing.T, id string, mirror *pipelineProviderMirror)
 	if err := validatePipelineClusterID(p.name); err != nil {
 		t.Fatal(err)
 	}
+	recordSweepName(t, "cluster", p.name)
 	p.path = clusterAPIPath(p.name)
 	p.backend.attach(c, "/"+p.name)
 	c.addEnv(testmatrix.RejectPlannedPrivateTokenEnv, p.token)
 	p.recorder = newPipelineRecorder(t, endpoint)
 	c.addEnv(provider.EnvVar("ENDPOINT"), p.recorder.endpoint)
-	t.Cleanup(p.cleanup)
+	t.Cleanup(func() { p.confirmedGone = p.cleanup() })
 	for name, value := range map[string]string{
 		"TF_VAR_cluster_id":     p.name,
 		"TF_VAR_region":         accRegion,
@@ -365,6 +565,7 @@ func preparePipelineRun(t *testing.T, id string, mirror *pipelineProviderMirror)
 		c.addEnv(name, value)
 	}
 	p.requireGone()
+	awaitQuotaRoom(t)
 	return p
 }
 
@@ -375,11 +576,53 @@ func (p *pipelineRun) newDirectory() *pipelineRun {
 	next := *p
 	next.cliRun = newCLIRunWithConfig(p.t, func() string { return p.mirror.rc(p.t) })
 	next.env = slices.Clone(p.env)
-	next.writeModule(false)
+	next.terraform = p.terraform
+	next.writeModule()
 	if next.dir == p.dir {
 		p.t.Fatal("a pipeline run reused its previous working directory")
 	}
 	return &next
+}
+
+func (p *pipelineRun) copyConfig(fresh *pipelineRun) {
+	p.t.Helper()
+	configs, err := filepath.Glob(filepath.Join(p.dir, "*.tf"))
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	for _, path := range configs {
+		body, readErr := os.ReadFile(path)
+		if readErr != nil {
+			p.t.Fatal(readErr)
+		}
+		writeFile(p.t, filepath.Join(fresh.dir, filepath.Base(path)), string(body))
+	}
+}
+
+// withEmptyState is a run in a new directory with a state of its own, as after a
+// lost runner. The inputs stay.
+func (p *pipelineRun) withEmptyState() *pipelineRun {
+	p.t.Helper()
+	next := p.newDirectory()
+	next.backend = newPipelineStateBackend(p.t)
+	next.backend.attach(next.cliRun, "/"+next.name)
+	return next
+}
+
+// withCopiedState is a run on a copy of this one's whole configuration and state.
+// What it does leaves the original state alone.
+func (p *pipelineRun) withCopiedState() *pipelineRun {
+	p.t.Helper()
+	held := p.savedBackendState()
+	next := p.withEmptyState()
+	p.copyConfig(next)
+	next.init()
+	writeFile(p.t, filepath.Join(next.dir, "held.tfstate"), held)
+	next.expect(0, "state", "push", "held.tfstate")
+	if got, want := len(next.state()), len(p.state()); got != want {
+		p.t.Fatalf("the copied state holds %d clusters, want %d", got, want)
+	}
+	return next
 }
 
 func (p *pipelineRun) init() {
@@ -402,6 +645,7 @@ var (
 
 type pipelineProviderMirror struct {
 	name  string
+	host  string // empty for the suite's own CLI
 	build func(string) error
 	once  sync.Once
 	dir   string
@@ -411,9 +655,9 @@ type pipelineProviderMirror struct {
 
 func (m *pipelineProviderMirror) rc(t *testing.T) string {
 	t.Helper()
-	host := "registry.terraform.io"
-	if underOpenTofu(t) {
-		host = openTofuRegistry
+	host := m.host
+	if host == "" {
+		host, _, _ = strings.Cut(providerAddress(t), "/")
 	}
 	m.once.Do(func() { m.err = m.install(host) })
 	if m.err != nil {
@@ -454,15 +698,23 @@ func (p *pipelineRun) requireInstalledProvider() {
 	if err != nil {
 		p.t.Fatalf("reading the lock file written by init: %v", err)
 	}
-	if !bytes.Contains(lock, []byte(providerAddress(p.t))) {
-		p.t.Fatalf("the lock file doesn't name %s:\n%s", providerAddress(p.t), lock)
+	if !bytes.Contains(lock, []byte(p.providerAddress())) {
+		p.t.Fatalf("the lock file doesn't name %s:\n%s", p.providerAddress(), lock)
 	}
-	pattern := filepath.Join(p.dir, ".terraform", "providers", providerAddress(p.t), pipelineProviderVersion,
+	pattern := filepath.Join(p.dir, ".terraform", "providers", p.providerAddress(), pipelineProviderVersion,
 		runtime.GOOS+"_"+runtime.GOARCH, "terraform-provider-"+provider.ProviderTypeName+"*")
 	installed, err := filepath.Glob(pattern)
 	if err != nil || len(installed) != 1 {
 		p.t.Fatalf("init installed %d provider binaries at %s, want one: %v", len(installed), pattern, err)
 	}
+}
+
+func (p *pipelineRun) providerAddress() string {
+	p.t.Helper()
+	if p.engine == "" {
+		return providerAddress(p.t)
+	}
+	return p.engine + "/" + provider.RegistryNamespace + "/" + provider.ProviderTypeName
 }
 
 func pipelineNodePool(t *testing.T) string {
@@ -483,13 +735,31 @@ func pipelineNodePool(t *testing.T) string {
 	return string(mustJSON(t, pools))
 }
 
-func (p *pipelineRun) writeModule(plain bool, extra ...string) {
+func (p *pipelineRun) writeModule(extra ...string) {
 	p.t.Helper()
-	config := pipelineModuleConfig(plain) + strings.Join(extra, "\n")
+	config := pipelineModuleConfig(p.keyed) + strings.Join(extra, "\n")
 	writeFile(p.t, filepath.Join(p.dir, "main.tf"), config)
 }
 
-func pipelineModuleConfig(plain bool) string {
+// moveToKeyedModule gives the cluster a `for_each` key, as a configuration
+// with several clusters has, and moves the existing row there.
+func (p *pipelineRun) moveToKeyedModule() {
+	p.t.Helper()
+	from := p.address()
+	p.keyed = true
+	p.writeModule(fmt.Sprintf("\nmoved {\n  from = %s\n  to   = %s\n}\n", from, p.address()))
+}
+
+// address is the cluster's in the module that this run uses.
+func (p *pipelineRun) address() string {
+	address := clusterType + ".test"
+	if p.keyed {
+		address += "[" + strconv.Quote(p.name) + "]"
+	}
+	return address
+}
+
+func pipelineModuleConfig(keyed bool) string {
 	config := strings.Replace(adoptOnlyConfig(), "terraform {", "terraform {\n  backend \"http\" {}\n", 1)
 	config = strings.Replace(config, strconv.Quote(clusterTypeRef), "var.cluster_type", 1)
 	config = strings.Replace(config, `"acceptance"`, "var.display_name", 1)
@@ -497,18 +767,8 @@ func pipelineModuleConfig(plain bool) string {
 	poolEnd := strings.Index(config[poolStart:], "\n  }\n  timeouts {")
 	config = config[:poolStart] + "  node_pool         = var.node_pool\n" + config[poolStart+poolEnd+5:]
 	config = strings.Replace(config, `create = "3h"`, "create = var.create_timeout", 1)
-	if plain {
-		begin := strings.Index(config, "data "+strconv.Quote(clusterType+"s"))
-		end := strings.Index(config[begin:], "resource "+strconv.Quote(clusterType))
-		config = config[:begin] + config[begin+end:]
-		config = strings.Replace(config, "  for_each          = local.adoptees\n", "", 1)
-		for old, replacement := range map[string]string{
-			"each.key":           "var.cluster_id",
-			"each.value.region":  "var.region",
-			"each.value.project": "var.project",
-		} {
-			config = strings.ReplaceAll(config, old, replacement)
-		}
+	if keyed {
+		config = keyedModule(config)
 	}
 	return config + `
 variable "cluster_type" { type = string }
@@ -518,8 +778,8 @@ variable "create_timeout" { type = string }
 `
 }
 
-func pipelineMovedBlock(name string) string {
-	return testutil.AdoptOnlyMovedBlock(clusterType, name)
+func keyedModule(config string) string {
+	return strings.Replace(config, "= var.cluster_id\n", "= each.key\n  for_each          = toset([var.cluster_id])\n", 1)
 }
 
 type pipelineManualRecoveryPattern struct{ pattern *regexp.Regexp }
@@ -553,13 +813,31 @@ func TestPipelineManualRecovery(t *testing.T) {
 
 func (p *pipelineRun) expect(want int, args ...string) string {
 	p.t.Helper()
+	out, _ := p.expectAny([]int{want}, args...)
+	return out
+}
+
+func (p *pipelineRun) expectAny(want []int, args ...string) (string, int) {
+	p.t.Helper()
+	return p.expectAgain(func() { p.planAgain(args) }, want, args...)
+}
+
+// expectAgain is expectAny with its own preparation for another try after a
+// throttled token request.
+func (p *pipelineRun) expectAgain(again func(), want []int, args ...string) (string, int) {
+	p.t.Helper()
 	checkLock := p.backend != nil && (args[0] == "plan" || args[0] == "apply")
 	var start int
 	if checkLock {
 		start = len(p.backend.methodLog("/" + p.name))
 	}
-	out, code := p.runUnthrottled(func() {}, args...)
-	if code != want {
+	out, code := p.runUnthrottled(func() {
+		again()
+		if checkLock {
+			start = len(p.backend.methodLog("/" + p.name))
+		}
+	}, args...)
+	if !slices.Contains(want, code) {
 		p.t.Fatalf("terraform %v exited %d, want %d:\n%s", args, code, want, out)
 	}
 	if checkLock {
@@ -574,7 +852,90 @@ func (p *pipelineRun) expect(want int, args ...string) string {
 	} else {
 		p.t.Logf("terraform %v\n%s", args, out)
 	}
-	return out
+	p.rememberPlan(args, code)
+	return out, code
+}
+
+// savedPlanCommand is how a saved plan was made.
+type savedPlanCommand struct {
+	args []string
+	code int
+}
+
+func (p *pipelineRun) rememberPlan(args []string, code int) {
+	if args[0] != "plan" {
+		return
+	}
+	for _, arg := range args {
+		if file, found := strings.CutPrefix(arg, "-out="); found {
+			if p.savedPlans == nil {
+				p.savedPlans = map[string]savedPlanCommand{}
+			}
+			p.savedPlans[filepath.Join(p.dir, file)] = savedPlanCommand{slices.Clone(args), code}
+		}
+	}
+}
+
+// planAgain regenerates a saved plan that a failed apply may have invalidated.
+// The original checks apply only if both plans propose the same changes.
+func (p *pipelineRun) planAgain(apply []string) {
+	p.t.Helper()
+	if apply[0] != "apply" {
+		return
+	}
+	label, found := strings.CutSuffix(apply[len(apply)-1], ".tfplan")
+	made, known := p.savedPlans[filepath.Join(p.dir, label+".tfplan")]
+	if !found || !known {
+		p.t.Fatalf("terraform %v was throttled, and no command is known that makes its plan again", apply)
+	}
+	first := p.readSavedPlan(label)
+	p.requireNoManualRecovery("plan "+label, p.expect(made.code, made.args...))
+	if err := samePlan(first, p.readSavedPlan(label)); err != nil {
+		p.t.Fatalf("the plan %s made again after a throttled token request isn't the one that was checked: %v", label, err)
+	}
+}
+
+// samePlan compares managed changes by address, action, import status, and
+// prior UID. Planned values and unknowns must match for fields whose prior
+// values haven't changed.
+func samePlan(first, second *tfjson.Plan) error {
+	before, after := pipelineManagedChanges(first), pipelineManagedChanges(second)
+	if len(before) != len(after) {
+		return fmt.Errorf("it has %d managed changes, want %d", len(after), len(before))
+	}
+	for i, old := range before {
+		if err := sameChange(old, after[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sameChange(first, second *tfjson.ResourceChange) error {
+	old, made := first.Change, second.Change
+	if first.Address != second.Address || !slices.Equal(old.Actions, made.Actions) || (old.Importing == nil) != (made.Importing == nil) {
+		return fmt.Errorf("it plans %v of %s, want %v of %s", made.Actions, second.Address, old.Actions, first.Address)
+	}
+	was, is := asObject(old.Before), asObject(made.Before)
+	if was["uid"] != is["uid"] {
+		return fmt.Errorf("%s has UID %v, want %v", second.Address, is["uid"], was["uid"])
+	}
+	for _, values := range [][2]map[string]any{
+		{asObject(old.After), asObject(made.After)},
+		{asObject(old.AfterUnknown), asObject(made.AfterUnknown)},
+	} {
+		keys := maps.Clone(values[0])
+		if keys == nil {
+			keys = map[string]any{}
+		}
+		maps.Copy(keys, values[1])
+		for _, key := range slices.Sorted(maps.Keys(keys)) {
+			if reflect.DeepEqual(was[key], is[key]) && !reflect.DeepEqual(values[0][key], values[1][key]) {
+				return fmt.Errorf("%s plans another %s", second.Address, key)
+			}
+		}
+	}
+	return nil
 }
 
 func (p *pipelineRun) plan(label string, want int, args ...string) (string, *tfjson.Plan) {
@@ -606,9 +967,22 @@ func (p *pipelineRun) apply(label string) string {
 	return p.applyExpect(label, 0)
 }
 
-func (p *pipelineRun) applySavedPlanUnthrottled(label string, checks ...func(*tfjson.Plan)) (string, int) {
+// applyOld applies a saved plan that is out of date on purpose. After a throttled
+// token request the same plan goes again, because a new one would plan something
+// else.
+func (p *pipelineRun) applyOld(label string) string {
+	p.t.Helper()
+	out, _ := p.expectAgain(func() {}, []int{0}, "apply", "-input=false", label+".tfplan")
+	p.requireNoManualRecovery("apply "+label, out)
+	return out
+}
+
+func (p *pipelineRun) applySavedPlanUnthrottled(label string, beforePlan func(), checks ...func(*tfjson.Plan)) (string, int) {
 	p.t.Helper()
 	return p.runUnthrottled(func() {
+		if beforePlan != nil {
+			beforePlan()
+		}
 		_, plan := p.plan(label, 0)
 		for _, check := range checks {
 			check(plan)
@@ -663,11 +1037,12 @@ type pipelineStateRow struct {
 	indexKey     json.RawMessage
 	status       string
 	attributes   struct {
-		UID           string            `json:"uid"`
-		State         string            `json:"state"`
-		DisplayName   string            `json:"display_name"`
-		ReceiptDigest string            `json:"create_receipt_digest"`
-		Tags          map[string]string `json:"tags"`
+		UID         string            `json:"uid"`
+		State       string            `json:"state"`
+		DisplayName string            `json:"display_name"`
+		TokenDigest string            `json:"create_token_digest"`
+		ClusterType string            `json:"cluster_type"`
+		Tags        map[string]string `json:"tags"`
 	}
 }
 
@@ -721,16 +1096,16 @@ func (p *pipelineRun) state() []pipelineStateRow {
 	return rows
 }
 
-func (p *pipelineRun) checkState(uid, lifecycle string, keyed bool) pipelineStateRow {
+func (p *pipelineRun) checkState(uid, lifecycle string) pipelineStateRow {
 	p.t.Helper()
-	row := p.checkHeldUID(uid, keyed)
+	row := p.checkHeldUID(uid)
 	if row.attributes.State != lifecycle {
 		p.t.Fatalf("state lifecycle = %q, want %q for UID %s", row.attributes.State, lifecycle, uid)
 	}
 	return row
 }
 
-func (p *pipelineRun) checkHeldUID(uid string, keyed bool) pipelineStateRow {
+func (p *pipelineRun) checkHeldUID(uid string) pipelineStateRow {
 	p.t.Helper()
 	rows := p.state()
 	if len(rows) != 1 {
@@ -740,7 +1115,7 @@ func (p *pipelineRun) checkHeldUID(uid string, keyed bool) pipelineStateRow {
 	if row.resourceType+"."+row.name != clusterType+".test" {
 		p.t.Fatalf("state address = %s.%s, want %s.test", row.resourceType, row.name, clusterType)
 	}
-	if keyed {
+	if p.keyed {
 		var key string
 		if json.Unmarshal(row.indexKey, &key) != nil || key != p.name {
 			p.t.Fatalf("state index key = %s, want %q", row.indexKey, p.name)
@@ -757,7 +1132,7 @@ func (p *pipelineRun) checkHeldUID(uid string, keyed bool) pipelineStateRow {
 
 func (p *pipelineRun) checkDisplay(uid, display string) *pipelineCluster {
 	p.t.Helper()
-	if got := p.checkState(uid, "active", true).attributes.DisplayName; got != display {
+	if got := p.checkState(uid, "active").attributes.DisplayName; got != display {
 		p.t.Fatalf("state display name = %q, want %q", got, display)
 	}
 	row := p.observe()
@@ -774,7 +1149,7 @@ func (p *pipelineRun) requireNoManagedState() {
 	}
 }
 
-func (p *pipelineRun) create(keyed bool) string {
+func (p *pipelineRun) create() string {
 	p.t.Helper()
 	p.plan("create", 0)
 	start := time.Now()
@@ -782,9 +1157,36 @@ func (p *pipelineRun) create(keyed bool) string {
 	p.timing.create = time.Since(start)
 	p.timing.cluster = p.observe()
 	uid := p.timing.cluster.UID
-	p.owned[uid] = true
-	p.checkState(uid, "active", keyed)
+	p.ownCreated(uid)
+	p.checkState(uid, "active")
 	return uid
+}
+
+// ownCreated authorizes cleanup for this UID only when the recorder captured it
+// in a create response. A lookup by name can return a different cluster.
+func (p *pipelineRun) ownCreated(uid string) {
+	p.t.Helper()
+	if err := p.tryOwnCreated(uid); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+func (p *pipelineRun) tryOwnCreated(uid string) error {
+	p.recorder.mu.Lock()
+	accepted := p.recorder.createdUIDs[uid]
+	p.recorder.mu.Unlock()
+	if !accepted {
+		return fmt.Errorf("no accepted create named UID %q. Another cluster may have taken the name %q", uid, p.name)
+	}
+	p.owned[uid] = true
+	return nil
+}
+
+func (p *pipelineRun) requireEmptyPlan(label string) {
+	p.t.Helper()
+	out, plan := p.plan(label, 0, "-detailed-exitcode")
+	p.requireActions(label, plan)
+	mustSay(p.t, label, out, "No changes.")
 }
 
 func (p *pipelineRun) adopt() (string, *tfjson.Plan) {
@@ -806,6 +1208,50 @@ func (p *pipelineRun) adopt() (string, *tfjson.Plan) {
 	return out, plan
 }
 
+// planAdoption plans an `adopt_only` apply that records the cluster with this
+// UID. No plan of it imports anything, with or without a row.
+func (p *pipelineRun) planAdoption(label, uid string) string {
+	p.t.Helper()
+	p.addEnv("TF_VAR_adopt_only", "true")
+	held := len(p.state()) != 0
+	out, plan := p.plan(label, 0)
+	requireAdoptionPlan(p.t, out, p.onlyChange(plan), held, uid)
+	return out
+}
+
+// requireAdoptionPlan checks the planned change of an `adopt_only` apply. With
+// no row it's a create, and its plan has to name the cluster it records.
+func requireAdoptionPlan(t *testing.T, out string, change *tfjson.ResourceChange, held bool, uid string) {
+	t.Helper()
+	actions := change.Change.Actions
+	if change.Change.Importing != nil || held && !actions.NoOp() && !actions.Update() || !held && !actions.Create() {
+		t.Fatalf("the adoption of %s plans %v, importing %v", change.Address, actions, change.Change.Importing)
+	}
+	if !held {
+		mustSay(t, "adoption plan", out, "The apply only records cluster", "it sends nothing", uid)
+	}
+}
+
+// recordsNothing runs a full teardown with `adopt_only` when no cluster belongs
+// to the configuration. Both applies must succeed without sending writes.
+func (p *pipelineRun) recordsNothing(label string, why ...string) {
+	p.t.Helper()
+	p.addEnv("TF_VAR_adopt_only", "true")
+	start := p.recorder.mark()
+	out, plan := p.plan(label, 0)
+	mustSay(p.t, label+" plan", out, why...)
+	if change := p.onlyChange(plan).Change; change.Importing != nil || !change.Actions.Create() {
+		p.t.Fatalf("%s plans %v, importing %v", label, change.Actions, change.Importing)
+	}
+	p.apply(label)
+	p.checkHeldUID("")
+	_, plan = p.plan(label+"-destroy", 0, "-destroy")
+	p.requireActions(label+" destroy", plan)
+	p.apply(label + "-destroy")
+	p.requireNoManagedState()
+	p.requireNoWrites(start, label)
+}
+
 func (p *pipelineRun) requireNoWrites(start int, step string) {
 	p.t.Helper()
 	if writes := p.recorder.writesSince(start); len(writes) != 0 {
@@ -822,43 +1268,59 @@ func (p *pipelineRun) requireWrites(start int, step string, want ...pipelineRequ
 	}
 }
 
-func (p *pipelineRun) destroy(expected int, uid string) {
+func (p *pipelineRun) destroy(uid string) {
 	p.t.Helper()
-	if len(p.state()) != expected {
-		p.t.Fatalf("expected %d managed instances before destroy", expected)
-	}
-	if expected == 0 {
-		p.addEnv("TF_VAR_adopt_only", "false")
-		_, plan := p.plan("destroy", 0, "-destroy")
-		if changes := pipelineManagedChanges(plan); len(changes) != 0 {
-			p.t.Fatalf("absent destroy planned managed changes: %v", changes)
-		}
-	} else {
-		p.planDestroy("destroy", uid)
-	}
-	start := time.Now()
-	p.apply("destroy")
+	p.planDestroy("destroy", uid)
+	p.applyDestroy("destroy", uid, p.apply)
+}
+
+// applyDestroy applies a saved destroy. It has to see the cluster gone itself, and
+// leave an empty state.
+func (p *pipelineRun) applyDestroy(label, uid string, apply func(string) string) {
+	p.t.Helper()
+	mark, start := p.recorder.mark(), time.Now()
+	apply(label)
 	p.timing.destroy = time.Since(start)
+	p.confirmDestroyed(uid, mark)
 	p.requireNoManagedState()
-	p.requireGone()
 }
 
 func (p *pipelineRun) planDestroy(label, uid string) {
 	p.t.Helper()
-	p.addEnv("TF_VAR_adopt_only", "false")
+	plan := p.saveDestroyPlan(label)
+	if err := checkDestroyPlan(label, plan, p.address(), uid); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// saveDestroyPlan changes no input. A pipeline destroys with what its last apply
+// had, with or without adopt_only.
+func (p *pipelineRun) saveDestroyPlan(label string) *tfjson.Plan {
+	p.t.Helper()
 	start := p.recorder.mark()
 	_, plan := p.plan(label, 0, "-destroy")
 	p.requireNoWrites(start, label+" planning")
-	p.requireActions(label, plan, "delete")
-	if p.failedKeyedChange(plan).Change.Importing != nil {
-		p.t.Fatal("destroy unexpectedly planned an import")
+	return plan
+}
+
+func checkDestroyPlan(label string, plan *tfjson.Plan, address, uid string) error {
+	if actions := pipelineActions(plan); !slices.Equal(actions, []string{"delete"}) {
+		return fmt.Errorf("%s actions = %v, want [delete]", label, actions)
+	}
+	rows := pipelineManagedChanges(plan)
+	if len(rows) != 1 || rows[0].Address != address {
+		return fmt.Errorf("saved plan doesn't have exactly one managed change for %s", address)
+	}
+	if rows[0].Change.Importing != nil {
+		return fmt.Errorf("destroy unexpectedly planned an import")
 	}
 	if uid != "" {
-		before, ok := pipelineManagedChanges(plan)[0].Change.Before.(map[string]any)
+		before, ok := rows[0].Change.Before.(map[string]any)
 		if !ok || before["uid"] != uid {
-			p.t.Fatalf("%s targets before %v, want UID %s", label, before, uid)
+			return fmt.Errorf("%s targets before %v, want UID %s", label, before, uid)
 		}
 	}
+	return nil
 }
 
 func (p *pipelineRun) requireCreates(want int) {
@@ -925,7 +1387,67 @@ func (p *pipelineRun) api(ctx context.Context, method, path string, payload any,
 	}
 }
 
+// readUntilDeadline retries reads during an outage until ctx expires, then
+// returns the context error.
+func (p *pipelineRun) readUntilDeadline(ctx context.Context) (*pipelineCluster, error) {
+	p.t.Helper()
+	var lastError string
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		status, raw, err := p.send(ctx, http.MethodGet, p.path, nil, []int{http.StatusOK, http.StatusNotFound})
+		if err == nil && status == http.StatusNotFound {
+			if k0rdent.NewAPIError(&http.Response{StatusCode: status}, raw).IsServiceNotFound() {
+				return nil, nil
+			}
+			err = errGatewayNotFound
+		}
+		if err == nil {
+			var row pipelineCluster
+			if err = json.Unmarshal(raw, &row); err != nil {
+				return nil, fmt.Errorf("reading %s: %w", p.path, err)
+			}
+			return &row, nil
+		}
+		if !pipelineOutage(err) {
+			return nil, err
+		}
+		if text := err.Error(); text != lastError {
+			p.t.Logf("reading %s again after an outage: %v", p.path, err)
+			lastError = text
+		}
+		if stop := waitCleanupPoll(ctx, pipelineOutagePause()); stop != nil {
+			return nil, fmt.Errorf("reading %s: %w, last error: %v", p.path, stop, err)
+		}
+	}
+}
+
+func pipelineOutage(err error) bool {
+	var answer *unexpectedAnswer
+	return errors.Is(err, errGatewayNotFound) || passingOutage(err) || errors.As(err, &answer) && answer.status >= 500 && answer.status < 600
+}
+
+func pipelineOutagePause() time.Duration {
+	if realAPI {
+		return 5 * time.Second
+	}
+	return 20 * time.Millisecond
+}
+
+// send gives one request harnessCallLimit at most. One that hangs for that long
+// counts as an outage if ctx has time left.
 func (p *pipelineRun) send(ctx context.Context, method, path string, payload any, expected []int) (int, []byte, error) {
+	once, cancel := context.WithTimeout(ctx, harnessCallLimit)
+	defer cancel()
+	status, raw, err := p.sendOnce(once, method, path, payload, expected)
+	if err != nil && once.Err() != nil && ctx.Err() == nil {
+		err = &droppedBody{fmt.Errorf("%s %s got no answer in %s: %w", method, path, harnessCallLimit, err)}
+	}
+	return status, raw, err
+}
+
+func (p *pipelineRun) sendOnce(ctx context.Context, method, path string, payload any, expected []int) (int, []byte, error) {
 	mint := p.mintToken
 	if mint == nil {
 		mint = pipelineToken
@@ -991,7 +1513,7 @@ func (p *pipelineRun) read(ctx context.Context) *pipelineCluster {
 
 func (p *pipelineRun) observe() *pipelineCluster {
 	p.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := p.readContext()
 	defer cancel()
 	row := p.read(ctx)
 	if row == nil || row.UID == "" {
@@ -1023,7 +1545,7 @@ func TestPipelineRequireGoneWaitsFor404(t *testing.T) {
 			}
 			return
 		}
-		w.WriteHeader(http.StatusNotFound)
+		answerCluster(t, w, "", "")
 	}))
 	p := newPipelineDeletionFixture(t, server)
 	p.requireGone()
@@ -1069,7 +1591,7 @@ func TestPipelineCleanupWaitsThroughTombstoneWithoutWrite(t *testing.T) {
 			}
 			return
 		}
-		w.WriteHeader(http.StatusNotFound)
+		answerCluster(t, w, "", "")
 	}))
 	p := newPipelineDeletionFixture(t, server)
 
@@ -1080,6 +1602,104 @@ func TestPipelineCleanupWaitsThroughTombstoneWithoutWrite(t *testing.T) {
 	if got := gets.Load(); got != 2 {
 		t.Errorf("cleanup GET count = %d, want a deleted tombstone followed by 404", got)
 	}
+}
+
+func TestPipelineCleanupRetriesUncertainDelete(t *testing.T) {
+	t.Parallel()
+	active := pipelineCleanupStep{method: http.MethodGet, status: http.StatusOK, state: "active"}
+	uncertain := pipelineCleanupStep{method: http.MethodDelete, status: http.StatusGatewayTimeout}
+	gone := pipelineCleanupStep{method: http.MethodGet, status: http.StatusNotFound}
+	for _, tc := range []struct {
+		name  string
+		after []pipelineCleanupStep
+	}{
+		{"already deleting", []pipelineCleanupStep{{method: http.MethodGet, status: http.StatusOK, state: "deleting"}}},
+		{"still active", []pipelineCleanupStep{active, {method: http.MethodDelete, status: http.StatusNoContent}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := append([]pipelineCleanupStep{active, active, uncertain}, tc.after...)
+			p := pipelineCleanupFixture(t, append(steps, gone)...)
+			if !p.cleanup() {
+				t.Error("cleanup didn't confirm the cluster was gone")
+			}
+		})
+	}
+}
+
+func TestPipelineCleanupReadsPastOutageLimit(t *testing.T) {
+	t.Parallel()
+	steps := make([]pipelineCleanupStep, 0, readOutageLimit+2)
+	for range readOutageLimit + 1 {
+		steps = append(steps, pipelineCleanupStep{method: http.MethodGet, status: http.StatusServiceUnavailable})
+	}
+	steps = append(steps, pipelineCleanupStep{method: http.MethodGet, status: http.StatusNotFound})
+	if p := pipelineCleanupFixture(t, steps...); !p.cleanup() {
+		t.Error("cleanup didn't confirm the cluster was gone after the outage")
+	}
+}
+
+func TestPipelineCleanupMarksDeleteRefusal(t *testing.T) {
+	t.Parallel()
+	p := pipelineCleanupFixture(t,
+		pipelineCleanupStep{method: http.MethodGet, status: http.StatusOK, state: "active"},
+		pipelineCleanupStep{method: http.MethodDelete, status: http.StatusForbidden},
+	)
+	err := p.tryRemoveCleanupUID(t.Context(), "fixture")
+	if err == nil || !strings.Contains(err.Error(), "cleanup didn't remove /fixture (UID fixture):") ||
+		!strings.Contains(err.Error(), "HTTP 403") {
+		t.Errorf("cleanup refusal = %v, want the leftover marker and 403", err)
+	}
+}
+
+type pipelineCleanupStep struct {
+	method          string
+	status          int
+	state           string
+	body            string
+	cancelExecution string
+}
+
+func pipelineCleanupFixture(t *testing.T, steps ...pipelineCleanupStep) *pipelineRun {
+	t.Helper()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		i := int(calls.Add(1)) - 1
+		if i >= len(steps) || req.Method != steps[i].method {
+			t.Errorf("unexpected cleanup request %d: %s %s", i+1, req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		step := steps[i]
+		if step.cancelExecution != "" {
+			var payload struct{ ExecutionID string }
+			if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || req.URL.Path != "/fixture/cancel" || payload.ExecutionID != step.cancelExecution {
+				t.Errorf("cleanup request %d canceled %q at %s, want %q at /fixture/cancel: %v",
+					i+1, payload.ExecutionID, req.URL.Path, step.cancelExecution, err)
+			}
+		}
+		w.WriteHeader(step.status)
+		body := step.body
+		if step.status == http.StatusNotFound && body == "" {
+			body = pipelineNotFound
+		}
+		if step.state != "" {
+			body = fmt.Sprintf(`{"uid":"fixture","state":%q}`, step.state)
+		}
+		if body != "" {
+			if _, err := io.WriteString(w, body); err != nil {
+				t.Error(err)
+			}
+		}
+	}))
+	p := newPipelineDeletionFixture(t, server)
+	p.owned = map[string]bool{"fixture": true}
+	p.deleteInterval = time.Millisecond
+	t.Cleanup(func() {
+		if got := int(calls.Load()); got != len(steps) {
+			t.Errorf("cleanup requests = %d, want %d", got, len(steps))
+		}
+	})
+	return p
 }
 
 func (p *pipelineRun) deletePollInterval() time.Duration {
@@ -1115,7 +1735,7 @@ func (p *pipelineRun) waitGoneReading(ctx context.Context, read func(context.Con
 
 func (p *pipelineRun) requireGone() {
 	p.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), pipelineDeadline(p.t))
 	defer cancel()
 	if err := p.waitGone(ctx); err != nil {
 		p.t.Fatal(err)
@@ -1150,36 +1770,65 @@ func (p *pipelineRun) seedInState(token, display, state string) string {
 	if token != "" {
 		payload["tags"] = map[string]string{createTokenKey: token, receiptTag: pipelineRandomHex(p.t, 16)}
 	}
-	raw := p.sendSeed(payload, seedQuotaWait, seedQuotaPause)
-	if len(raw) != 0 {
-		var created pipelineCluster
-		if err := json.Unmarshal(raw, &created); err != nil {
-			p.t.Fatal(err)
-		}
-		if created.UID != "" {
-			p.owned[created.UID] = true
-		}
+	raw := p.sendSeed(payload, quotaWait(p.t), seedQuotaPause)
+	var created pipelineCreatedIdentity
+	if err := json.Unmarshal(raw, &created); err != nil {
+		p.t.Fatalf("reading the seed create answer: %v", err)
 	}
-	row := p.wait(state)
-	p.owned[row.UID] = true
-	return row.UID
+	if created.UID == "" {
+		p.t.Fatal("the seed create answered without a cluster UID")
+	}
+	p.owned[created.UID] = true
+	if row := p.wait(state); row.UID != created.UID {
+		p.t.Fatalf("the seed create answered with UID %q, but the platform now has UID %q", created.UID, row.UID)
+	}
+	return created.UID
 }
 
 // The platform frees a deleted cluster's quota shortly after its 404, so a
 // fixture that follows a delete can be refused until then.
 const (
-	seedQuotaWait  = 5 * time.Minute
+	seedQuotaWait  = hardwareturn.ReleaseLimit
 	seedQuotaPause = 5 * time.Second
 )
 
-// sendSeed sends the fixture's create. If this run has deleted a cluster, it
-// sends the create again while the quota refuses it, for at most limit. Any
-// other refusal, or one with no delete before it, fails the test at once.
+// quotaWait limits how long a create waits for a deleted cluster's quota to
+// become available. It has a separate setting because quota release can lag
+// behind deletion.
+func quotaWait(t *testing.T) time.Duration {
+	t.Helper()
+	return waitSetting(t, "ACC_REAL_PIPELINE_QUOTA_WAIT", seedQuotaWait)
+}
+
+// createAnswerWait is how long the platform may take to answer a create, before the
+// cluster is up. It has a setting of its own too.
+func createAnswerWait(t *testing.T) time.Duration {
+	t.Helper()
+	limit := time.Minute
+	if realAPIRequested() {
+		limit = 15 * time.Minute
+	}
+	return waitSetting(t, "ACC_REAL_PIPELINE_ANSWER_WAIT", limit)
+}
+
+func waitSetting(t *testing.T, name string, otherwise time.Duration) time.Duration {
+	t.Helper()
+	value := realOr(name, otherwise.String())
+	limit, err := time.ParseDuration(value)
+	if err != nil || limit <= 0 {
+		t.Fatalf("%s = %q, want a positive duration", name, value)
+	}
+	return limit
+}
+
+// sendSeed sends the fixture's create request. If this run deleted a cluster,
+// retry quota rejections for up to limit. Fail immediately on any other
+// rejection or if this run hasn't deleted a cluster.
 func (p *pipelineRun) sendSeed(payload map[string]any, limit, pause time.Duration) []byte {
 	p.t.Helper()
 	deadline := time.Now().Add(limit)
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), harnessCallLimit)
 		status, raw := p.api(ctx, http.MethodPost, clusterCollection, payload,
 			http.StatusOK, http.StatusCreated, http.StatusAccepted, http.StatusConflict)
 		cancel()
@@ -1193,7 +1842,7 @@ func (p *pipelineRun) sendSeed(payload map[string]any, limit, pause time.Duratio
 			p.t.Fatalf("the quota still refused the fixture create %s after this run deleted a cluster, the fixture create answered 409: %s", limit, raw)
 		}
 		p.recorder.countRefusedSeed()
-		p.t.Logf("the quota refused the fixture create after a delete by this run, sending it again in %s", pause)
+		p.t.Logf("the quota refused the fixture create after a delete by this run, waiting up to %s and retrying in %s", limit, pause)
 		<-time.After(pause)
 	}
 }
@@ -1249,7 +1898,7 @@ func (p *pipelineRun) wait(want string) *pipelineCluster {
 // keeps a later fixture from racing the original cluster's teardown.
 func (p *pipelineRun) delete(uid string) {
 	p.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := p.readContext()
 	row := p.read(ctx)
 	if row == nil || row.UID != uid || !p.owned[uid] {
 		p.t.Fatalf("delete refused UID %q, observed %+v, owned %t", uid, row, p.owned[uid])
@@ -1261,59 +1910,138 @@ func (p *pipelineRun) delete(uid string) {
 
 func pipelineDeadline(t *testing.T) time.Time {
 	t.Helper()
-	seconds, err := strconv.ParseFloat(realOr("ACC_REAL_PIPELINE_WAIT_SECONDS", "900"), 64)
-	if err != nil || seconds <= 0 {
-		t.Fatalf("ACC_REAL_PIPELINE_WAIT_SECONDS must be positive seconds: %v", err)
+	deadline, err := configuredPipelineDeadline()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return time.Now().Add(time.Duration(seconds * float64(time.Second)))
+	return deadline
 }
 
-func (p *pipelineRun) cleanup() {
+func configuredPipelineDeadline() (time.Time, error) {
+	seconds, err := strconv.ParseFloat(realOr("ACC_REAL_PIPELINE_WAIT_SECONDS", "900"), 64)
+	if err != nil || seconds <= 0 {
+		return time.Time{}, fmt.Errorf("ACC_REAL_PIPELINE_WAIT_SECONDS must be positive seconds: %v", err)
+	}
+	return time.Now().Add(time.Duration(seconds * float64(time.Second))), nil
+}
+
+// cleanup deletes the run's cluster if present and returns whether the platform
+// confirmed its absence. It reports the result to the release runner without
+// ending the test.
+func (p *pipelineRun) cleanup() bool {
+	p.t.Helper()
 	// A failed test may still be simulating a different lifecycle state.
 	// Cleanup needs the simulator's actual UID and state before it can act.
 	if !realAPI {
 		p.editReads(nil)
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), pipelineDeadline(p.t))
-	defer cancel()
-	row := p.read(ctx)
-	if row == nil {
-		return
+	deadline, err := configuredPipelineDeadline()
+	if err != nil {
+		p.t.Errorf("cleanup didn't remove %s: %v", p.describeOwned(), err)
+		return false
 	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	row, err := p.readUntilDeadline(ctx)
+	if err != nil {
+		p.t.Errorf("cleanup didn't remove %s: %v", p.describeOwned(), err)
+		return false
+	}
+	if row == nil {
+		return true
+	}
+	// A different cluster now has the original name.
 	if p.cleanupOnlyUID != "" && row.UID != p.cleanupOnlyUID {
 		p.t.Logf("cleanup left replacement UID %s in place", row.UID)
-		return
+		return true
 	}
-	if !p.owned[row.UID] && row.Tags[createTokenKey] != p.token {
-		p.t.Errorf("cleanup refused unowned UID %s", row.UID)
-		return
+	// The run uses a fresh random token. If the create response was lost, cleanup
+	// relies on the token to identify the cluster.
+	if p.cleanupOnlyUID == "" && !p.owned[row.UID] && row.Tags[createTokenKey] != p.token {
+		p.t.Errorf("cleanup refused unowned UID %s: %s", row.UID, describeCluster(p.path, row.UID))
+		return false
 	}
-	if row.State == "creating" && row.Operation.ExecutionID != "" {
-		p.api(ctx, http.MethodPost, p.path+"/cancel", map[string]string{"executionId": row.Operation.ExecutionID},
-			http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusConflict)
-	}
-	p.removeCleanupUID(ctx, row.UID)
+	return p.removeCleanupUID(ctx, row.UID)
 }
 
-func (p *pipelineRun) removeCleanupUID(ctx context.Context, uid string) {
+// describeOwned names the cluster with every UID this run knows to be its own.
+func (p *pipelineRun) describeOwned() string {
+	uids := slices.Sorted(maps.Keys(p.owned))
+	if len(uids) == 0 {
+		uids = []string{"unknown"}
+	}
+	return describeCluster(p.path, strings.Join(uids, " or "))
+}
+
+func (p *pipelineRun) removeCleanupUID(ctx context.Context, uid string) bool {
+	p.t.Helper()
+	if err := p.tryRemoveCleanupUID(ctx, uid); err != nil {
+		p.t.Errorf("%v", err)
+		return false
+	}
+	return true
+}
+
+// tryRemoveCleanupUID reads the UID again before each cancel or delete. The
+// platform refuses to delete a cluster while an operation runs on it, so that one
+// gets canceled first, once.
+func (p *pipelineRun) tryRemoveCleanupUID(ctx context.Context, uid string) error {
+	p.t.Helper()
+	canceled := ""
 	for {
-		current := p.read(ctx)
+		current, err := p.readUntilDeadline(ctx)
+		if err != nil {
+			return fmt.Errorf("cleanup didn't remove %s: %w", describeCluster(p.path, uid), err)
+		}
 		if current == nil {
-			return
+			return nil
 		}
 		if current.UID != uid {
-			p.t.Errorf("cleanup stopped because UID changed from %s to %s", uid, current.UID)
-			return
+			return fmt.Errorf("cleanup stopped because UID changed from %s to %s: %s", uid, current.UID, describeCluster(p.path, uid))
 		}
-		if current.State != "deleting" && current.State != "deleted" {
-			p.api(ctx, http.MethodDelete, p.path, nil,
-				http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusNotFound, http.StatusConflict)
+		pause := p.deletePollInterval()
+		busy := current.State == "creating" || current.State == "updating"
+		if execution := current.Operation.ExecutionID; busy && execution != "" && execution != canceled {
+			if p.cancelForCleanup(ctx, execution) {
+				canceled = execution
+			} else {
+				pause = max(pause, pipelineOutagePause())
+			}
+		} else if current.State != "deleting" && current.State != "deleted" {
+			_, _, err := p.send(ctx, http.MethodDelete, p.path, nil,
+				[]int{http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusNotFound, http.StatusConflict})
+			if err != nil {
+				if !pipelineOutage(err) {
+					return fmt.Errorf("cleanup didn't remove %s: %w", describeCluster(p.path, uid), err)
+				}
+				p.t.Logf("cleanup will read %s again after an uncertain delete: %v", p.name, err)
+				pause = max(pause, pipelineOutagePause())
+			}
 		}
-		select {
-		case <-ctx.Done():
-			p.t.Errorf("cleanup didn't remove %s: %v", p.name, ctx.Err())
-			return
-		case <-time.After(p.deletePollInterval()):
+		if err := waitCleanupPoll(ctx, pause); err != nil {
+			return fmt.Errorf("cleanup didn't remove %s: %w", describeCluster(p.path, uid), err)
 		}
+	}
+}
+
+// cancelForCleanup reports whether the cancellation attempt ended without an
+// outage. A refusal counts as a response.
+func (p *pipelineRun) cancelForCleanup(ctx context.Context, execution string) bool {
+	p.t.Helper()
+	_, _, err := p.send(ctx, http.MethodPost, p.path+"/cancel", map[string]string{"executionId": execution},
+		[]int{http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusConflict})
+	if err != nil {
+		p.t.Logf("cleanup cancel for %s: %v", p.name, err)
+		return !pipelineOutage(err)
+	}
+	return true
+}
+
+func waitCleanupPoll(ctx context.Context, pause time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(pause):
+		return nil
 	}
 }

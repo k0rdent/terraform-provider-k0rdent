@@ -972,6 +972,8 @@ process on loopback with basic auth.
 | Set the configured token on an existing cluster, then adopt the same UID from fresh state | `TestAccPipeline_TokenToAnOlderCluster` |
 | Run the checks that leave a cluster alone on one shared cluster, to find bugs early on hardware. It isn't release proof | `TestAccPipeline_SharedCluster` |
 | Upgrade state written by the previous release, check scaling and set its create token, then move the singleton to its keyed address and destroy the same UID in the original state | `TestAccPipeline_UpgradeFromPreviousRelease` |
+| Kill the update that renames a cluster and grows its empty pool, finish it from a fresh directory, then scale the pool back to zero. On hardware it's the release proof for the two cases above | `TestAccPipeline_KilledScaleFromZero` |
+| Meet a cluster that reused the name in the state that created the original, and with a destroy saved from a second state. On hardware it's the release proof for both separate cases | `TestAccPipeline_ReusedName` |
 
 On Unix, `make testacc` runs
 `TestAccInstanceGroup_RefusesInterruptedReplacementWithoutToken` with Terraform

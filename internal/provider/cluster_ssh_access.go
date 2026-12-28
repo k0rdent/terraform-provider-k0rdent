@@ -34,7 +34,7 @@ func noSSHUsers(v types.Set) bool {
 }
 
 func clusterSSHAccessRequiresReplace(ctx context.Context, req planmodifier.SetRequest, resp *setplanmodifier.RequiresReplaceIfFuncResponse) {
-	if noSSHUsers(req.PlanValue) && wasReleased(ctx, req.Private) {
+	if isAdoptOnly(ctx, req.Config) || noSSHUsers(req.PlanValue) && wasReleased(ctx, req.Private) {
 		return
 	}
 	if keysOnlyMoved(ctx, req, &resp.Diagnostics) {

@@ -44,7 +44,7 @@ func legacyFixture(t *testing.T, kind, scenario string) (*slowPlatform, *protoco
 		t.Fatal(f.diags)
 	}
 	state, private := f.state, legacyUID(t, identityHeld)
-	if kind != "instance group" {
+	if kind == "cluster" {
 		state = withoutTokenDigest(t, state) // v0.1.0 recorded none.
 	}
 	if kind == "network" {
@@ -100,21 +100,20 @@ func checkLegacyOperation(t *testing.T, kind, scenario string) {
 	p, r, state, private := legacyFixture(t, kind, scenario)
 	watchLegacyWrites(t, p)
 	if strings.HasPrefix(scenario, "refresh") {
-		prior := state
+		prior, before := state, private
 		state, private = r.read(state, private)
 		if scenario == "refresh another" {
+			if !state.IsNull() {
+				t.Fatal("adopted a replacement")
+			}
 			if kind == "cluster" {
-				if !state.Equal(prior) {
-					t.Fatal("refresh changed the original cluster")
-				}
-				got := r.destroy(state, private)
+				// Without a refresh the delete still finds the other cluster.
+				got := r.destroy(prior, before)
 				checkLegacyDestroy(t, p, scenario, got)
 				if !got.state.IsNull() || len(diagnosticErrors(got.diags)) != 0 {
 					t.Fatal(protoDiagText(got.diags))
 				}
 				containsAll(t, "destroy", protoDiagText(got.diags), identityHeld, identityOther, "sent nothing to it")
-			} else if !state.IsNull() {
-				t.Fatal("adopted a replacement")
 			}
 			return
 		}

@@ -109,8 +109,10 @@ func TestFileStoreReplacementWarnsAboutEnforcedConsumers(t *testing.T) {
 }
 
 func TestFileStoreLostDeleteMatchesEveryEndpointForm(t *testing.T) {
+	t.Parallel()
 	for _, suffix := range []string{"", "/", "/api", "/api/"} {
 		t.Run("endpoint suffix "+suffix, func(t *testing.T) {
+			t.Parallel()
 			script := &fileStoreLostDeleteScript{answers: []int{http.StatusBadGateway, http.StatusAccepted}}
 			server := script.serve(t)
 			resp := deleteFileStoreWithRetry(t, server.URL+suffix)

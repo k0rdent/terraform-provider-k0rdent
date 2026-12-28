@@ -50,6 +50,15 @@ func checkRecoveryFailedMetadata(t *testing.T, mode string) {
 	if mode == "noProof" {
 		run.record.Execution = ""
 	}
+	if mode == "cancelled" || mode == "wait" {
+		// The create provably failed, so the change goes to a new cluster.
+		run.planOnly = true
+		plan := run.run(t, p).plan
+		if len(p.sent()) != 0 || len(plan.replace) != 1 || plan.replace[0].String() != tftypes.NewAttributePath().WithAttributeName(nameState).String() {
+			t.Errorf("writes %v, replacement paths %v, want only the failed cluster state", p.sent(), plan.replace)
+		}
+		return
+	}
 	result := run.run(t, p)
 	if len(p.sent()) != 1 || len(diagnosticErrors(result.applied.diags)) != 0 || stateOf(t, result.applied.state) != "failed" {
 		t.Errorf("metadata writes %v: %s", p.sent(), protoDiagText(result.applied.diags))

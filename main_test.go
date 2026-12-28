@@ -269,9 +269,11 @@ func TestReleaseBuildOmitsTestRecorder(t *testing.T) {
 	}
 }
 
-func TestDebugRejectsDuplicateTokenAcrossConfigurations(t *testing.T) {
+// TestDebugChecksDuplicateTokensInEachPlan checks that a provider process
+// reused under -debug rejects duplicate tokens within a plan and clears its
+// record of planned creates before the next plan.
+func TestDebugChecksDuplicateTokensInEachPlan(t *testing.T) {
 	t.Setenv(testmatrix.RecordEnv, "")
-	t.Setenv("TF_DATA_DIR", t.TempDir())
 	t.Setenv("K0RDENT_CLIENT_ID", "example")
 	t.Setenv("K0RDENT_CLIENT_SECRET", "example")
 	server := httptest.NewServer(http.NotFoundHandler())
@@ -318,21 +320,14 @@ func TestDebugRejectsDuplicateTokenAcrossConfigurations(t *testing.T) {
 			}
 			typ := schema.ResourceSchemas[name].ValueType()
 			obj := value(typ, map[string]string{"create_token": "same", "display_name": "test", "organization_id": "org", "region": "test"})
-			plan, err := ps.PlanResourceChange(t.Context(), &tfprotov6.PlanResourceChangeRequest{TypeName: name, Config: obj, PriorState: value(typ, nil), ProposedNewState: obj})
-			if err != nil {
-				return err
-			}
-			duplicate := false
-			for _, d := range plan.Diagnostics {
-				if d.Severity == tfprotov6.DiagnosticSeverityError {
-					if !strings.Contains(d.Summary, "Duplicate create token") {
-						t.Fatal(d.Summary, d.Detail)
-					}
-					duplicate = true
+			for _, second := range []bool{false, true} {
+				plan, err := ps.PlanResourceChange(t.Context(), &tfprotov6.PlanResourceChangeRequest{TypeName: name, Config: obj, PriorState: value(typ, nil), ProposedNewState: obj})
+				if err != nil {
+					return err
 				}
-			}
-			if duplicate != (i == 1) {
-				t.Fatalf("configuration %d: duplicate token refusal = %t", i+1, duplicate)
+				if duplicate := refusesDuplicateToken(t, plan.Diagnostics); duplicate != second {
+					t.Fatalf("configuration %d, second address = %t: duplicate token refusal = %t", i+1, second, duplicate)
+				}
 			}
 		}
 		return nil
@@ -340,4 +335,19 @@ func TestDebugRejectsDuplicateTokenAcrossConfigurations(t *testing.T) {
 	if err := run([]string{"-debug"}, serve, providerserver.ServeOpts{Address: "registry.terraform.io/k0rdent/k0rdent"}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func refusesDuplicateToken(t *testing.T, diags []*tfprotov6.Diagnostic) bool {
+	t.Helper()
+	refused := false
+	for _, d := range diags {
+		if d.Severity != tfprotov6.DiagnosticSeverityError {
+			continue
+		}
+		if !strings.Contains(d.Summary, "Duplicate create token") {
+			t.Fatal(d.Summary, d.Detail)
+		}
+		refused = true
+	}
+	return refused
 }

@@ -11,8 +11,9 @@ is a guard that must stay. The code is in `internal/provider`.
 - A create doesn't wait: the platform inserts the project `active` and
   `ProjectStatus` has no in-progress create state. A delete waits for the
   first 404, because a `deleting` project still holds its id.
-- A project has no tags, so no create token. Only the generated id proves a
-  project found after a lost create answer is this one.
+- A project has no tags, so it carries no create token. The id derived from
+  `create_token` proves that a project is this configuration's. With an id of
+  its own, only `adopt_uid` does.
 - `deleteProjectInOrg` answers 409 both for a project already `deleting` and
   for one that still holds clusters. A project reports `status`, not `state`.
 - The contract refuses an empty PATCH, so a `timeouts`-only update sends
@@ -76,7 +77,7 @@ is a guard that must stay. The code is in `internal/provider`.
   whole desired state, so it's resent once the group settles.
 - `sourcePortRange` on an `icmp` rule is a 422, so `ValidateConfig` rejects it
   before an approved apply starts.
-- A generated name makes a retried create safe: a repeat is a 409, since
+- Every create sends an id, which makes a retry safe: a repeat is a 409, since
   there's no idempotency key header.
 - A `deleting` group still holds its name, so the delete waits it out.
 - A delete 409 doesn't say what holds the group. `nameTheHolders` reads the
@@ -111,8 +112,10 @@ is a guard that must stay. The code is in `internal/provider`.
   or size, asks, because an existing subnet keeps its size whatever the pool
   says now. The pool doesn't report its free space, so a pool too full for
   the size still fails at create with `INSUFFICIENT_CAPACITY`.
-- An `address_pool` is a URI the platform gave or a bare id. A URI's
-  segments arrive unescaped and go into a request path, so `addressPoolRef`
+- A new subnet's `address_pool` has to be a path that the API takes on create,
+  and `checkSubnetPoolURI` refuses anything else at plan. A row can hold a
+  full URI or a bare id. To compare those, `addressPoolRef` reads both. A URI's
+  segments arrive unescaped and go into a request path, so it
   accepts only plain path segments.
 
 ## VPC peerings (`resource_vpc_peering.go`)
@@ -210,9 +213,9 @@ is a guard that must stay. The code is in `internal/provider`.
 ## Webhook subscriptions (`resource_webhook_subscription.go`)
 
 - The platform picks a subscription's id, so a create whose answer is lost
-  can't be read back by a name the provider chose, and a second apply makes
-  a second subscription. `addLostCreateAdvice` says how to find and import
-  it.
+  can't be read back by a name the provider chose. The next create finds the
+  subscription by its URL and event types, refuses, and gives the `adopt_uid`
+  line. A secret can't be compared, so a takeover rotates it first.
 - An empty `event_types` means every event, the same as none, and the
   platform answers both as an empty list. So a read records null and
   `everyEventIsUnset` refuses an empty set.

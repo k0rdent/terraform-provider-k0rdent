@@ -15,7 +15,7 @@ func pipelineShortTimeoutLateFailure(t *testing.T, omitExecution bool) {
 	if omitExecution {
 		id = "short-poll-execution"
 	}
-	p := newPipelineRunWithMirror(t, id, false, &pipelineReleaseMirror)
+	p := newPipelineRunWithMirror(t, id, &pipelineReleaseMirror)
 	defer p.verifyBackend()
 	p.addEnv("TF_VAR_create_timeout", "2s")
 	p.recorder.failFirstCreate(p.name)
@@ -27,7 +27,7 @@ func pipelineShortTimeoutLateFailure(t *testing.T, omitExecution bool) {
 	p.recorder.setResponseEdit(clock.edit)
 	defer p.recorder.setResponseEdit(nil)
 	failed := p.originalTimedFailure(&fixture)
-	p.checkState(failed.UID, "creating", true)
+	p.checkState(failed.UID, "creating")
 	p.requireCreateProvenance(p.pipelineCreateRecord(), failed.UID, fixture.execution)
 	t.Logf("pending create UID %s, execution %s, POST omitted execution: %t", failed.UID, fixture.execution, omitExecution)
 
@@ -43,7 +43,7 @@ func pipelineShortTimeoutLateFailure(t *testing.T, omitExecution bool) {
 func (p *pipelineRun) checkInsideFailureWindow(clock *pipelineFailureClock, failed *pipelineCluster) {
 	p.t.Helper()
 	out := p.planTimedFailureWait("short-inside", failed.UID)
-	mustSay(p.t, "inside-window plan", out, "The next normal plan can replace it if the failure policy allows replacement.", "The original non-cancelled execution, UID, completion time and failed state must still match.")
+	mustSay(p.t, "inside-window plan", out, "If it stays `failed` that long, the apply fails, and the next plan replaces the cluster while it's still `failed`.")
 	start := p.recorder.mark()
 	began := time.Now()
 	out = p.applyExpect("short-inside", 1)
@@ -58,7 +58,7 @@ func (p *pipelineRun) checkInsideFailureWindow(clock *pipelineFailureClock, fail
 	if age >= pipelineFailureWindow || last.date.Sub(last.completed) >= pipelineFailureWindow {
 		p.t.Fatalf("the window passed before the inside-window CLI apply returned (platform age %s, elapsed age %s)", last.date.Sub(last.completed), age)
 	}
-	p.checkState(failed.UID, "failed", true)
+	p.checkState(failed.UID, "failed")
 	mark := p.pipelineCreateRecord()
 	if !mark.CompletedAt.IsZero() {
 		p.t.Fatalf("inside-window apply recorded failed create completion %s before 120s elapsed", mark.CompletedAt.Format(time.RFC3339Nano))
@@ -84,7 +84,7 @@ func (p *pipelineRun) checkAfterFailureWindow(clock *pipelineFailureClock, faile
 		p.t.Fatal("the test ended before the failure window passed")
 	}
 	began := time.Now()
-	p.planTimedFailureWait("short-after", failed.UID)
+	p.planFailedReplacement("short-after", failed)
 	_, last := clock.samples(p.recorder)
 	age := first.ageAt(time.Now())
 	p.logFailureClock("after-window plan", last, age)
@@ -94,18 +94,13 @@ func (p *pipelineRun) checkAfterFailureWindow(clock *pipelineFailureClock, faile
 	if age < pipelineFailureWindow || last.date.Sub(last.completed) < pipelineFailureWindow {
 		p.t.Fatalf("after-window plan ran inside the window (platform age %s, elapsed age %s)", last.date.Sub(last.completed), age)
 	}
-	elapsed := p.applyTimedFailureWait("short-after", failed)
-	p.t.Logf("after-window CLI apply took %s", elapsed.Round(time.Millisecond))
-	if elapsed >= 60*time.Second {
-		p.t.Fatalf("after-window CLI apply took %s, want less than 60s", elapsed)
-	}
 }
 
 func (p *pipelineRun) replaceAfterShortTimeout(failed *pipelineCluster) {
 	p.t.Helper()
 	p.planFailedReplacement("short-replace", failed)
 	start := p.recorder.mark()
-	out, code := p.runUnthrottled(func() {}, "apply", "-input=false", "short-replace.tfplan")
+	out, code := p.runUnthrottled(func() { p.planFailedReplacement("short-replace", failed) }, "apply", "-input=false", "short-replace.tfplan")
 	p.requireReplacementOrder(start)
 	if code == 1 {
 		p.checkFailedApply("short-replace", out, code, 1)
@@ -116,7 +111,7 @@ func (p *pipelineRun) replaceAfterShortTimeout(failed *pipelineCluster) {
 	}
 	replacement := p.wait("active")
 	p.requireNewCreate(failed.UID, replacement)
-	p.checkHeldUID(replacement.UID, true)
+	p.checkHeldUID(replacement.UID)
 	p.finishTimedReplacement(replacement.UID, "active")
 }
 
@@ -125,14 +120,14 @@ func pipelineSkewedPlatformClock(t *testing.T, shift time.Duration) {
 	if shift < 0 {
 		id = "clock-behind"
 	}
-	p := newPipelineRunWithMirror(t, id, false, &pipelineReleaseMirror)
+	p := newPipelineRunWithMirror(t, id, &pipelineReleaseMirror)
 	defer p.verifyBackend()
 	p.addEnv("TF_VAR_create_timeout", "10m")
 	p.recorder.failFirstCreate(p.name)
 	config, vars := p.failedInputs()
 	_, plan := p.plan("skew-initial", 0)
 	p.requireActions("skewed create", plan, "create")
-	p.failedKeyedChange(plan)
+	p.onlyChange(plan)
 	clock := &pipelineFailureClock{path: p.path, shift: shift}
 	var fixture pipelineInitialFailure
 	p.recorder.setResponseEdit(func(resp *http.Response) error {

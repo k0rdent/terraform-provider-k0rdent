@@ -90,11 +90,34 @@ func TestAccTaintedDestroy_AfterADerivedCreateTimesOut(t *testing.T) {
 	})
 }
 
-// Applying the replacement of a tainted object under its old token stops
-// before any write, in either order and with a plan saved earlier. The row
-// survives it, so every way on from there still works.
-func TestAccTaintedDestroy_RefusedReplacementChangesNothing(t *testing.T) {
-	fakeOnly(t, "it records every write the refused replacement sends")
+// oldTokenEnd is how a replacement under the old create token ends: its exit
+// code, what it says, and the only writes it sends.
+type oldTokenEnd struct {
+	exit             int
+	says             string
+	deletes, creates int
+}
+
+// oldTokenReplacement returns the expected result for each resource type. The
+// platform refuses to delete the network because a subnet still uses it and
+// isn't part of the replacement.
+func oldTokenReplacement(k taintedKind, createFirst bool) oldTokenEnd {
+	switch {
+	case createFirst:
+		return oldTokenEnd{says: "The replacement adopted the same object"}
+	case k.typ == networkType:
+		return oldTokenEnd{exit: 1, says: "subnet", deletes: 1}
+	}
+	return oldTokenEnd{says: "1 added, 0 changed, 1 destroyed", deletes: 1, creates: 1}
+}
+
+// TestAccTaintedDestroy_ReplacementUnderTheOldToken checks that the row's UID
+// identifies the tainted object to delete. Replacement creates a new object
+// with the same derived ID, even with a saved plan. With create_before_destroy,
+// the provider adopts the existing object instead. If deletion fails, the row
+// still identifies the original object for a retry.
+func TestAccTaintedDestroy_ReplacementUnderTheOldToken(t *testing.T) {
+	fakeOnly(t, "it records every write the replacement sends")
 	t.Parallel()
 	const cbd = "  lifecycle { create_before_destroy = true }\n"
 	for _, mode := range []struct {
@@ -121,35 +144,43 @@ func TestAccTaintedDestroy_RefusedReplacementChangesNothing(t *testing.T) {
 				}
 				c.write(config)
 				c.must("apply", "-auto-approve")
-				before := c.cliInstance(k.address()).Attributes.UID
+				end := oldTokenReplacement(k, mode.lifecycle != "")
+				id := c.cliInstance(k.address()).Attributes.ID
+				object := path.Dir(k.path) + "/" + id
+				replace := func(args ...string) {
+					t.Helper()
+					before, mark := fakeUID(t, object), recorder.mark()
+					c.step("replace the tainted object", end.exit, end.says, args...)
+					requireOnlyWrites(t, recorder, mark, object, end)
+					row := c.cliInstance(k.address())
+					if tainted := row.Status == "tainted"; tainted != (end.exit != 0) {
+						t.Errorf("the row's status is %q after exit %d", row.Status, end.exit)
+					}
+					uid := fakeUID(t, object)
+					if row.Attributes.ID != id || row.Attributes.UID != uid || (uid != before) != (end.creates == 1) {
+						t.Errorf("state holds %v, the platform has uid %s, and it was %s before", row.Attributes, uid, before)
+					}
+				}
 				c.must("taint", k.address())
+				if mode.plan != nil {
+					mustSay(t, "the plan", c.must(mode.plan...), "An object already exists at the derived ID", "change `create_token` instead")
+				}
+				replace(mode.apply...)
 
 				mark := recorder.mark()
-				if mode.plan != nil {
-					mustSay(t, "the plan", c.must(mode.plan...), "Change `create_token`", "terraform untaint <address>")
-				}
-				out, code := c.runCode(mode.apply...)
-				if code != 1 {
-					t.Fatalf("the replacement under the old token exited %d, want 1:\n%s", code, out)
-				}
-				requireNoWrites(t, recorder, mark)
-
 				c.must("apply", "-refresh-only", "-auto-approve")
-				c.must("untaint", k.address())
-				c.must("plan", "-detailed-exitcode")
-				if got := c.cliInstance(k.address()).Attributes.UID; got != before {
-					t.Errorf("state holds UID %q after the refusal, want %q", got, before)
+				if end.exit != 0 {
+					c.must("untaint", k.address())
 				}
-				requireNoWrites(t, recorder, mark)
-				id := c.cliInstance(k.address()).Attributes.ID
+				c.step("plan after the replacement", 0, "No changes", "plan", "-detailed-exitcode")
 				c.must("state", "rm", k.address())
 				c.must("import", k.address(), path.Dir(k.importID)+"/"+id)
 				c.must("plan")
 				c.must("taint", k.address())
-				if out, code := c.runCode(mode.apply[0], "-auto-approve"); code != 1 {
-					t.Fatalf("the second replacement exited %d, want 1:\n%s", code, out)
-				}
+				requireOnlyWrites(t, recorder, mark, object, oldTokenEnd{})
+				replace(mode.apply[0], "-auto-approve")
 				c.must("destroy", "-auto-approve")
+				awaitFakeGone(t, object)
 			})
 		})
 	}
@@ -166,18 +197,30 @@ resource %q "dependent" {
 `, subnetType, name, networkType, accRegion, accAddressPool)
 }
 
-func requireNoWrites(t *testing.T, recorder *pipelineRecorder, mark int) {
+// requireOnlyWrites checks that the deletes and creates of one object are all
+// that was sent since the mark.
+func requireOnlyWrites(t *testing.T, recorder *pipelineRecorder, mark int, object string, want oldTokenEnd) {
 	t.Helper()
+	got := oldTokenEnd{exit: want.exit, says: want.says}
 	for _, row := range recorder.snapshot()[mark:] {
-		if row.method != http.MethodGet && !strings.HasSuffix(row.path, "/auth/token") {
-			t.Errorf("the refused replacement sent %s %s (HTTP %d)", row.method, row.path, row.status)
+		switch {
+		case row.method == http.MethodGet || strings.HasSuffix(row.path, "/auth/token"):
+		case row.method == http.MethodDelete && row.path == object:
+			got.deletes++
+		case row.method == http.MethodPost && row.path == path.Dir(object):
+			got.creates++
+		default:
+			t.Errorf("the replacement also sent %s %s (HTTP %d)", row.method, row.path, row.status)
 		}
+	}
+	if got != want {
+		t.Errorf("the replacement sent %d deletes and %d creates, want %d and %d", got.deletes, got.creates, want.deletes, want.creates)
 	}
 }
 
 // A plan saved for create-before-destroy reaches the create in a later run,
 // which can't know that state holds the object. The create finds it on the
-// platform, and either takes it over or asks for an import. Neither deletes it.
+// platform by its token or derived ID and takes it over. Nothing is written.
 func TestAccTaintedDestroy_SavedCreateBeforeDestroyKeepsTheObject(t *testing.T) {
 	fakeOnly(t, "it records the requests of the replacement")
 	t.Parallel()
@@ -186,31 +229,20 @@ func TestAccTaintedDestroy_SavedCreateBeforeDestroyKeepsTheObject(t *testing.T) 
 		c.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
 		c.write(inLast(derivedWithToken(k, "acc-ds"), "  lifecycle { create_before_destroy = true }\n"))
 		c.must("apply", "-auto-approve")
-		before := c.cliInstance(k.address()).Attributes.UID
+		before := c.cliInstance(k.address()).Attributes
+		object := path.Dir(k.path) + "/" + before.ID
 		c.must("taint", k.address())
-		mustSay(t, "the plan", c.must("plan", "-out=r.tfplan"), "Change `create_token`")
+		mustSay(t, "the plan", c.must("plan", "-out=r.tfplan"), "An object already exists at the derived ID", "change `create_token` instead")
 		mark := recorder.mark()
-		out, code := c.runCode("apply", "r.tfplan")
-		if onlyKinds(networkType, securityGroupType)(k) {
-			mustSay(t, "the claim", out, "The replacement adopted the same object")
-			if code != 0 {
-				t.Errorf("the replacement exited %d, want 0", code)
-			}
-		} else {
-			mustSay(t, "the refusal", out, "already exists", "terraform import <address>")
-			if code != 1 {
-				t.Errorf("the replacement exited %d, want 1", code)
-			}
+		c.step("apply the saved plan", 0, "The replacement adopted the same object", "apply", "r.tfplan")
+		requireOnlyWrites(t, recorder, mark, object, oldTokenEnd{})
+		row := c.cliInstance(k.address())
+		if row.Status == "tainted" || row.Attributes.UID != before.UID || fakeUID(t, object) != before.UID {
+			t.Errorf("state holds a row %q with UID %q, want %q", row.Status, row.Attributes.UID, before.UID)
 		}
-		for _, row := range recorder.snapshot()[mark:] {
-			if row.method == http.MethodDelete {
-				t.Errorf("the replacement sent DELETE %s", row.path)
-			}
-		}
-		if got := c.cliInstance(k.address()).Attributes.UID; got != before {
-			t.Errorf("state holds UID %q, want %q", got, before)
-		}
+		c.step("plan after the takeover", 0, "No changes", "plan", "-detailed-exitcode")
 		c.must("destroy", "-auto-approve")
+		awaitFakeGone(t, object)
 	})
 }
 
@@ -234,12 +266,7 @@ func TestAccTaintedDestroy_SecondAddressIsStillRefused(t *testing.T) {
 				}
 				c.write(first + heldNetwork("b", "", "acc-second-"+name, extra))
 				out, code := c.runCode("plan", "-out=second.tfplan", "-no-color")
-				if code == 0 {
-					// Terraform planned the second address before it read the first.
-					mustSay(t, "the plan", out, "The create token is already used by an object in state")
-					out, code = c.runCode("apply", "-auto-approve", "-no-color")
-				}
-				if code != 1 || !strings.Contains(out, "Duplicate create token") && !strings.Contains(out, "already held in state") {
+				if code != 1 || !strings.Contains(out, "Duplicate create token") && !strings.Contains(out, "Two addresses use the same ID") {
 					t.Errorf("the second address exited %d, want a refusal:\n%s", code, out)
 				}
 				mustSay(t, "the refusal", out, "terraform destroy -refresh=false")

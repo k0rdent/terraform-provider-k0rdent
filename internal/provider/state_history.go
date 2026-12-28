@@ -69,7 +69,7 @@ var tagsAllAdded = stateStep{
 }
 
 func withCreateToken(step stateStep) stateStep {
-	step.addedLater = map[string]string{createTokenAttribute: stateTypeString}
+	step.addedLater = map[string]string{createTokenAttribute: stateTypeString, adoptUIDAttribute: stateTypeString}
 	return step
 }
 
@@ -121,8 +121,9 @@ var stateHistories = map[string]stateHistory{
 				"on_failed":                      stateTypeString,
 				"on_create_timeout":              stateTypeString,
 				"create_token":                   stateTypeString,
-				"create_receipt_digest":          stateTypeString,
+				adoptUIDAttribute:                stateTypeString,
 				tokenDigestAttribute:             stateTypeString,
+				takeoverShrinkAttribute:          stateTypeString,
 				"adopt_only":                     `"bool"`,
 				nameSSHPublicKeysWO:              `["map",["list","string"]]`,
 				"ssh_access.ssh_public_key_refs": `["list","string"]`,
@@ -145,6 +146,7 @@ var stateHistories = map[string]stateHistory{
 				nameGroupReleaseInstances:        `["map",["set","string"]]`,
 				"uid":                            stateTypeString,
 				onCreateTimeoutAttribute:         stateTypeString,
+				adoptUIDAttribute:                stateTypeString,
 			},
 		}},
 		formerNames: []formerName{preReleaseName(instanceGroupResourceSuffix)},
@@ -155,13 +157,12 @@ var stateHistories = map[string]stateHistory{
 		addedLater: map[string]string{
 			createTokenAttribute:     stateTypeString,
 			onCreateTimeoutAttribute: stateTypeString,
+			adoptUIDAttribute:        stateTypeString,
 			"uid":                    stateTypeString,
-			receiptDigestAttribute:   stateTypeString,
-			tokenDigestAttribute:     stateTypeString,
 		},
 	}}},
 	subnetResourceSuffix:            {steps: []stateStep{withOwnership(withOnCreateTimeout(withCreateToken(versionDeclared)))}},
-	securityGroupResourceSuffix:     {steps: []stateStep{versionDeclared, withOwnership(withOnCreateTimeout(withCreateToken(tagsAllAdded)), receiptDigestAttribute, tokenDigestAttribute)}},
+	securityGroupResourceSuffix:     {steps: []stateStep{versionDeclared, withOwnership(withOnCreateTimeout(withCreateToken(tagsAllAdded)))}},
 	vpcPeeringResourceSuffix:        {steps: []stateStep{versionDeclared, withOwnership(withOnCreateTimeout(withCreateToken(tagsAllAdded)))}},
 	vpcSecurityGroupsResourceSuffix: {steps: []stateStep{withOwnership(versionDeclared)}},
 	fileStoreResourceSuffix:         {steps: []stateStep{withOwnership(withOnCreateTimeout(withCreateToken(versionDeclared)))}},
@@ -169,7 +170,7 @@ var stateHistories = map[string]stateHistory{
 		why: "Adds `region`, the region the API locks a project to. A state " +
 			"from before it reads null there, and the refresh that follows the upgrade fills it from the " +
 			"project. A project the platform reports with no region keeps the null.",
-		addedLater: map[string]string{createTokenAttribute: stateTypeString, "uid": stateTypeString},
+		addedLater: map[string]string{createTokenAttribute: stateTypeString, adoptUIDAttribute: stateTypeString, "uid": stateTypeString},
 	}}},
 	webhookSubscriptionResourceSuffix: {
 		steps: []stateStep{{

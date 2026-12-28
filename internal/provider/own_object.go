@@ -4,17 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 
 	dsschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
@@ -123,13 +120,13 @@ func addDeleteError(diags *diag.Diagnostics, summary string, err error) (dropped
 	return false
 }
 
-func addAnotherObject(diags *diag.Diagnostics, kind, id, was, now string, importAdvice bool) {
-	detail := fmt.Sprintf(replacedObjectDetail+"It was dropped from "+
-		"state rather than adopted, so Terraform won't change or delete it.", kind, id, was, kind, now)
-	if importAdvice {
-		detail += " To manage it from this configuration, import it."
-	}
-	diags.AddWarning(fmt.Sprintf("The %s %q is another %s now", kind, id, kind), detail)
+// addAnotherObject reports that refresh dropped the row because a different
+// object now has the same name.
+func addAnotherObject(diags *diag.Diagnostics, kind, id, was, now string) {
+	diags.AddWarning(fmt.Sprintf("The %s %q is another %s now", kind, id, kind),
+		fmt.Sprintf(replacedObjectDetail+"The old row was dropped from state, and nothing was sent to the other one. "+
+			"If the configuration still has this %s, its plan says what a create under this id needs.",
+			kind, id, was, kind, now, kind))
 }
 
 func addAnotherObjectAtDestroy(diags *diag.Diagnostics, kind, id, was, now string) {
@@ -141,196 +138,44 @@ func addAnotherObjectAtDestroy(diags *diag.Diagnostics, kind, id, was, now strin
 	)
 }
 
-// confirmRead compares what a refresh asked for with what the read named.
-// The receiver holds the unconfirmed create's identity. The body supplies named and uid.
-func (create unprovenCreateID) confirmRead(ctx context.Context, held privateState, resp *resource.ReadResponse, named, uid string) bool {
-	if _, unproven := unprovenCreate(ctx, held); unproven {
-		if named != create.id {
-			addUnprovenRead(&resp.Diagnostics, create, foundNamed(named),
-				"This refresh is what recovers it, and reading it back", "It is not taken over, and state is left as it is.")
-			return false
-		}
-		if uid != "" {
-			resp.Diagnostics.Append(unprovenCreateKey.clear(ctx, resp.Private)...)
-		}
-	}
+type privateReadWriter interface {
+	privateState
+	privateWriter
+}
+
+// confirmRead binds the row to the object read during refresh. If another
+// object has the same ID, the provider drops the row without sending a write.
+func confirmRead(ctx context.Context, held privateState, resp *resource.ReadResponse, kind, id, uid string) bool {
 	if was, same := heldObject(ctx, held, uid); !same {
-		addAnotherObject(&resp.Diagnostics, create.kind, create.id, was, uid, true)
+		addAnotherObject(&resp.Diagnostics, kind, id, was, uid)
 		resp.State.RemoveResource(ctx)
-		droppedFor.Store(create.id, uid)
+		droppedFor.Store(foundInstead{id, uid}, was)
 		return false
 	}
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, uid)...)
 	return true
 }
 
-// unprovenCreateKey holds the import ID of a create that kept its ID in state
-// with no UID, because nothing it read proved which object it made. The next
-// refresh, update or delete is that create's recovery, so like the create's read back
-// it needs a body that names the ID. An import holds no such record, so its
-// refresh binds what it reads, as before.
-var unprovenCreateKey = privateKey[string]{"unproven_create", "the unproven create"}
-
-type privateReadWriter interface {
-	privateState
-	privateWriter
-}
-
-func markUnprovenCreate(ctx context.Context, state tfsdk.State, private privateReadWriter, importID func(id string) string) diag.Diagnostics {
-	if state.Raw.IsNull() || heldUID(ctx, private) != "" {
-		return nil
-	}
-	var id types.String
-	diags := state.GetAttribute(ctx, path.Root("id"), &id)
-	if diags.HasError() || id.ValueString() == "" {
-		return diags
-	}
-	return append(diags, unprovenCreateKey.set(ctx, private, importID(id.ValueString()))...)
-}
-
-func unprovenCreate(ctx context.Context, held privateState) (string, bool) {
-	importID, marked := unprovenCreateKey.get(ctx, held)
-	return importID, marked && importID != "" && heldUID(ctx, held) == ""
-}
-
 type namedRead func(context.Context) (named, uid string, found bool, diags diag.Diagnostics)
 
-// unprovenCreateID is the generated identity a refresh, update or delete must
-// prove, and the import ID its private record keeps for the way out.
-type unprovenCreateID struct {
-	kind, resource, id, importID string
-}
-
-func newUnprovenCreateID(ctx context.Context, held privateState, kind, resource, id string) unprovenCreateID {
-	importID, _ := unprovenCreate(ctx, held)
-	return unprovenCreateID{kind: kind, resource: resource, id: id, importID: importID}
-}
-
-type unprovenSend struct {
-	create           unprovenCreateID
-	reading, outcome string
-}
-
-// proven is false when the send must stop before anything goes out. For an
-// unproven create it reads the generated ID first. A body that names no ID or
-// another one stops it, and so does a failed read, since neither can show the
-// object is the one the create made.
-func (s unprovenSend) proven(ctx context.Context, held privateReadWriter, read namedRead, diags *diag.Diagnostics) bool {
-	_, unproven := unprovenCreate(ctx, held)
-	if !unproven {
-		return true
-	}
-	named, uid, found, readDiags := read(ctx)
-	diags.Append(readDiags...)
-	var finding string
-	switch {
-	case readDiags.HasError():
-		finding = "failed"
-	case !found:
-		finding = "answered 404"
-	case named != s.create.id:
-		finding = foundNamed(named)
-	case uid == "":
-		finding = "found one that names no UID"
-	default:
-		diags.Append(recordUID(ctx, held, uid)...)
-		diags.Append(unprovenCreateKey.clear(ctx, held)...)
-		return !diags.HasError()
-	}
-	addUnprovenRead(diags, s.create, finding, s.reading, s.outcome)
-	return false
-}
-
-// provenForDelete is false when a delete must stop before sending anything.
-// An absent object cannot establish a generated UID.
-func provenForDelete(ctx context.Context, held privateReadWriter, create unprovenCreateID, read namedRead, diags *diag.Diagnostics) bool {
-	return unprovenSend{create: create,
-		reading: "Reading it before the delete", outcome: "The destroy sent nothing to it, and the resource stays in state."}.
-		proven(ctx, held, read, diags)
-}
-
-// provenForUpdate is false when an update must stop before sending anything.
-// `terraform untaint` and an apply with -refresh=false reach it with no
-// refresh first. A 404 stops it too, since there's nothing to update.
-func provenForUpdate[M any](ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse,
-	create unprovenCreateID, read namedRead) bool {
-	if resp.Private == nil {
-		resp.Private = req.Private
-	}
-	send := unprovenSend{create: create,
-		reading: "Reading it before the update", outcome: "The update sent nothing to it, and state is left as it is."}
-	if send.proven(ctx, resp.Private, read, &resp.Diagnostics) {
-		return true
-	}
-	prior := decodeModel[M](ctx, req.State.Get, &resp.Diagnostics)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &prior)...)
-	return false
-}
-
-func addUnprovenRead(diags *diag.Diagnostics, create unprovenCreateID, finding, reading, outcome string) {
-	diags.AddError(fmt.Sprintf("Could not confirm the %s is the one this configuration created", create.kind),
-		redactDiagnosticText(withoutUnprovenID(fmt.Sprintf("An earlier create for %s %q couldn't confirm which object it made, so "+
-			"state kept that ID with no UID. %s %s, so it can't show it's the one that create "+
-			"made. %s\n\n"+
-			"Follow these steps, %s. %s\n\n"+
-			"If it isn't, `terraform state rm <address>` alone drops it from state and sends nothing. "+
-			"A later create attempt can still fail with an ID conflict.",
-			create.kind, create.id, reading, finding, outcome, addressHint(ResourceName(create.resource)), reimportSteps(create.importID, "id")),
-			create.id)+" "+unprovenIDWhereabouts))
-}
-
-const unprovenIDPlaceholder = "<generated-id>"
-
-const unprovenIDWhereabouts = "This message shows " + unprovenIDPlaceholder + " in place of the ID, since it " +
-	"isn't proven yet. `terraform state show <address>` gives it."
-
-const keptUnprovenIDAdvice = "State records the generated ID so that the next run reads it back rather than " +
-	"creating another. Terraform marks it tainted: if the next plan finds it and proposes to " +
-	"replace it, `terraform untaint` keeps it as it is. " + unprovenIDWhereabouts
-
-func hideUnprovenID(diags diag.Diagnostics, id string) diag.Diagnostics {
-	var out diag.Diagnostics
-	for _, d := range diags {
-		summary, detail := withoutUnprovenID(d.Summary(), id), withoutUnprovenID(d.Detail(), id)
-		switch {
-		case summary == d.Summary() && detail == d.Detail():
-			out.Append(d)
-			continue
-		case !strings.Contains(detail, unprovenIDWhereabouts):
-			detail += "\n\n" + unprovenIDWhereabouts
-		}
-		var rewritten diag.Diagnostic = diag.NewWarningDiagnostic(summary, detail)
-		if d.Severity() == diag.SeverityError {
-			rewritten = diag.NewErrorDiagnostic(summary, detail)
-		}
-		if attributed, ok := d.(diag.DiagnosticWithPath); ok {
-			rewritten = diag.WithPath(attributed.Path(), rewritten)
-		}
-		out.Append(rewritten)
-	}
-	return out
-}
-
-func withoutUnprovenID(text, id string) string {
-	if id == "" {
-		return text
-	}
-	return strings.ReplaceAll(text, id, unprovenIDPlaceholder)
-}
-
-func foundNamed(named string) string {
-	if named == "" {
-		return "found one that names no ID"
-	}
-	return fmt.Sprintf("found one that names another ID, %q", named)
-}
+// foundInstead identifies the object found during refresh when its UID differs
+// from the recorded UID and the old row is dropped. The UID distinguishes
+// objects with the same ID in different projects.
+type foundInstead struct{ id, uid string }
 
 // Process-wide: Terraform runs a resource's refresh and plan in one process.
 var droppedFor sync.Map
 
 func wasDropped(id, uid string) bool {
-	held, ok := droppedFor.Load(id)
-	return ok && held == uid
+	_, dropped := heldBefore(id, uid)
+	return dropped
+}
+
+// heldBefore is the UID of the row that was dropped for this object.
+func heldBefore(id, uid string) (string, bool) {
+	held, _ := droppedFor.Load(foundInstead{id, uid})
+	was, dropped := held.(string)
+	return was, dropped
 }
 
 func uidOf(u *openapi_types.UUID) string {
@@ -353,13 +198,9 @@ func uidDescription(kind string) string {
 }
 
 func uidAttribute(kind string) schema.StringAttribute {
-	return uidAttributeWithRefresh(kind, fmt.Sprintf("drops the %s from state with a warning rather than adopting the other one.", kind))
-}
-
-func uidAttributeWithRefresh(kind, refresh string) schema.StringAttribute {
 	return schema.StringAttribute{
 		Computed:            true,
-		MarkdownDescription: uidDescription(kind) + " A refresh that finds another uid under `id` " + refresh,
+		MarkdownDescription: uidDescription(kind) + fmt.Sprintf(" A refresh that finds another uid under `id` drops the %s from state with a warning rather than adopting the other one.", kind),
 		PlanModifiers:       []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 	}
 }
@@ -373,15 +214,10 @@ func vpcUIDAttribute() schema.StringAttribute {
 	}
 }
 
-func receiptDigestSchema(kind string) schema.StringAttribute {
-	return computedStringUseStateForUnknown(fmt.Sprintf("Digest of the %s's create receipt, null without one. "+
-		"The provider checks it before it deletes a tainted %s.", kind, kind))
-}
-
 func tokenDigestSchema(kind string) schema.StringAttribute {
-	return computedStringUseStateForUnknown(fmt.Sprintf("Digest of the create token recorded for the %s, never the token itself. "+
-		"It's null in state from an earlier version until a refresh fills it. "+
-		"The provider checks it before it deletes a tainted %s.", kind, kind))
+	return computedStringUseStateForUnknown(fmt.Sprintf("Digest of the create token the %s carries, never the token itself. "+
+		"A plan compares it with `create_token` to see whether the token has to be written. "+
+		"It's null in state from an earlier version until a refresh fills it.", kind))
 }
 
 func uidDataSourceAttribute(kind string) dsschema.StringAttribute {

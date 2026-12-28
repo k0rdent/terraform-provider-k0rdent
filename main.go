@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	fwprovider "github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6/tf6server"
@@ -26,7 +27,7 @@ func main() {
 	}
 }
 
-func run(args []string, serve providerServe, opts providerserver.ServeOpts) (err error) {
+func run(args []string, serve providerServe, opts providerserver.ServeOpts) error {
 	var debug bool
 	flags := flag.NewFlagSet("k0rdent", flag.ContinueOnError)
 	flags.BoolVar(&debug, "debug", false, "run the provider with support for debuggers like delve")
@@ -40,13 +41,7 @@ func run(args []string, serve providerServe, opts providerserver.ServeOpts) (err
 	if !debug {
 		surviveSIGTERM()
 	}
-	factory, closeStore := provider.NewForCLI(version)
-	defer func() {
-		if closeErr := closeStore(); closeErr != nil {
-			err = errors.Join(err, closeErr)
-		}
-	}()
-
+	factory := func() fwprovider.Provider { return provider.New(version)() }
 	if handled, testErr := serveTestMatrix(opts.Address, factory, debug); handled {
 		return testErr
 	}

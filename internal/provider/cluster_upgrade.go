@@ -81,7 +81,7 @@ func (r *clusterResource) recordPass(ctx context.Context, recording clusterRecor
 	h, st := recording.h, recording.state
 	answer := h.readUpgradePools(ctx)
 	if base, ok := ctx.Value(clusterVersionBaseKey{}).(clusterVersionBase); ok && answer.kind == clusterSame {
-		if err := base.check(deref(answer.cluster.ClusterType)); err != nil {
+		if err := base.check(ctx, *answer.cluster); err != nil {
 			addStaleClusterBinding(diags, err)
 			return "", nil, false
 		}

@@ -242,6 +242,13 @@ func (p *pipelineRun) savedBackendState() string {
 	return body
 }
 
+// restore puts back the bytes savedBackendState returned.
+func (b *pipelineStateBackend) restore(path, state string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.states[path] = []byte(state)
+}
+
 func (b *pipelineStateBackend) methodLog(path string) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()

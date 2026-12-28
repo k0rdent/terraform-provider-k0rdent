@@ -51,12 +51,16 @@ var hardwarePipelineGroups = map[string][]string{
 var tokenScopeCases = []string{pipelineTokenScope + "/id", pipelineTokenScope + "/project", pipelineTokenScope + "/region"}
 var failedCreateCases = []string{pipelineFailedCreate + "/adopt-destroy", pipelineFailedCreate + "/replace-destroy"}
 
+const earlyHardwareRun = "early hardware bug finding"
+
 func validatePipelineGroups(index []string) error {
 	groups := map[string]string{
 		testmatrix.PipelineUpgradeTest:            stepUpgrade,
 		pipelineFailedCreate:                      "kind failed-create recovery",
 		testmatrix.PipelineEmptyStateRecoveryTest: "local fake empty-state recovery",
-		testmatrix.PipelineSharedClusterTest:      "early hardware bug finding",
+		testmatrix.PipelineSharedClusterTest:      earlyHardwareRun,
+		testmatrix.PipelineKilledScaleTest:        earlyHardwareRun,
+		testmatrix.PipelineReusedNameTest:         earlyHardwareRun,
 	}
 	for _, stage := range tierOneHardwareStages {
 		for _, name := range hardwarePipelineGroups[stage] {

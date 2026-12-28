@@ -7,6 +7,7 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -161,9 +162,10 @@ type fakeFileStore struct {
 	expanding    bool
 	expandReads  int
 	expandFailed bool
-	delivered    int64 // the capacity of the last expansion that landed
+	delivered    int64  // capacity after the last successful resize
+	usedGiB      *int64 // nil until measured, and only the harness measures
 
-	failedOnce bool // a once-only failure marker was spent
+	failedOnce bool // the marker has already triggered a failure
 
 	refusedBusy     bool
 	refusedSettling bool
@@ -184,8 +186,8 @@ func advanceFileStore(_ *objects, fs *fakeFileStore) (bool, error) {
 	return false, nil
 }
 
-// beginChange starts the operation of a change to an active store, whether an
-// update or the platform's own repair of a grant asked for it.
+// beginChange starts an operation on an active store for either an update or a
+// grant repair initiated by the platform.
 func (fs *fakeFileStore) beginChange() {
 	if fs.operation != nil && fs.operation.status == "running" {
 		return
@@ -195,7 +197,7 @@ func (fs *fakeFileStore) beginChange() {
 	fs.operation = &fakeOperation{executionID: newUUID(), status: "running", startedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 }
 
-// finishChange settles that operation. The settle moves the etag.
+// finishChange completes the operation and updates the etag.
 func (fs *fakeFileStore) finishChange() {
 	if !fs.changing || fs.state != "active" || fs.expanding || fs.applying() {
 		return
@@ -394,6 +396,25 @@ func (s *state) fileStoreAbsoluteLinkHarness(w http.ResponseWriter, r *http.Requ
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// fileStoreUsageHarness sets the store's measured usage for a test. API v1.3.2
+// has fields for these measurements but doesn't collect them.
+func (s *state) fileStoreUsageHarness(w http.ResponseWriter, r *http.Request) {
+	used, err := strconv.ParseInt(r.PathValue("gib"), 10, 64)
+	if err != nil || used < 0 {
+		http.Error(w, "usage must be a whole number of GiB", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fs, ok := s.in(r).fileStores[at{id: r.PathValue("id")}]
+	if !ok {
+		http.Error(w, "no such file store", http.StatusNotFound)
+		return
+	}
+	fs.usedGiB = &used
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func observeFileStore(o *objects, fs *fakeFileStore) {
 	fs.statuses = advanceStatuses(fs.statuses)
 	fs.createStatuses = advanceStatuses(fs.createStatuses)
@@ -402,7 +423,8 @@ func observeFileStore(o *objects, fs *fakeFileStore) {
 	}
 	fs.finishCreate()
 	if fs.expanding {
-		// An expansion asked for during the create's own operation outlives it.
+		// An expansion requested during creation continues after the create operation
+		// finishes.
 		fs.beginChange()
 	}
 	if fs.expanding {
@@ -454,7 +476,7 @@ func (s *state) updateFileStore(w http.ResponseWriter, r *http.Request) {
 	if !fs.admitPatch(w, body) {
 		return
 	}
-	if body.CapacityGiB != nil && !s.checkFileStoreExpansion(w, fs, *body.CapacityGiB) {
+	if body.CapacityGiB != nil && !s.checkFileStoreCapacity(w, fs, *body.CapacityGiB) {
 		return
 	}
 
@@ -529,17 +551,16 @@ func (fs *fakeFileStore) refuseRevocationOnce() {
 }
 
 func (fs *fakeFileStore) applyCapacity(capacity int64) {
-	if capacity > fs.capacityGiB {
+	if capacity != fs.capacityGiB {
 		fs.expanding, fs.expandReads, fs.expandFailed = true, 0, false
 	}
 	fs.capacityGiB = capacity
 }
 
-func (s *state) checkFileStoreExpansion(w http.ResponseWriter, fs *fakeFileStore, capacity int64) bool {
-	reverts := fs.expandFailed && capacity >= fs.delivered
-	if capacity < fs.capacityGiB && !reverts {
-		storageError(w, http.StatusConflict, "CONFLICT_IMMUTABLE",
-			fmt.Sprintf("capacity is expand-only: %d is below the store's current %d", capacity, fs.capacityGiB))
+func (s *state) checkFileStoreCapacity(w http.ResponseWriter, fs *fakeFileStore, capacity int64) bool {
+	if capacity < fs.capacityGiB && fs.usedGiB != nil && capacity < *fs.usedGiB {
+		storageError(w, http.StatusConflict, "CONFLICT_CAPACITY_BELOW_USAGE",
+			fmt.Sprintf("capacityGiB %d is below the %d GiB the store already holds", capacity, *fs.usedGiB))
 		return false
 	}
 	if capacity > maxCapacityGiB {
@@ -613,7 +634,8 @@ func (s *state) deleteFileStore(w http.ResponseWriter, r *http.Request) {
 				len(fs.consumers)))
 		return
 	}
-	// Not reconciling(): a failed change keeps that true and isn't being applied.
+	// Don't use reconciling() here. It can remain true after a change fails even
+	// when the platform has stopped applying it.
 	if fs.state == "active" && (fs.expanding || fs.applying()) {
 		storageError(w, http.StatusConflict, "CONFLICT_IN_USE",
 			"a change to the store is still being applied; wait until reconciling is false and retry")

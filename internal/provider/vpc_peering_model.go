@@ -25,6 +25,7 @@ type vpcPeeringModel struct {
 
 	ID              types.String   `tfsdk:"id"`
 	CreateToken     types.String   `tfsdk:"create_token"`
+	AdoptUID        types.String   `tfsdk:"adopt_uid"`
 	Region          types.String   `tfsdk:"region"`
 	Project         types.String   `tfsdk:"project"`
 	VPC             types.String   `tfsdk:"vpc"`
@@ -93,6 +94,7 @@ func vpcPeeringStateFrom(p k0rdent.VPCPeering, vpc string, prior vpcPeeringModel
 		Project:           prior.Project,
 		Timeouts:          prior.Timeouts,
 		OnCreateTimeout:   prior.OnCreateTimeout,
+		AdoptUID:          prior.AdoptUID,
 		VPC:               types.StringValue(vpc),
 		LocalVPC:          stringOrNull(p.LocalVpc),
 		peeringReadFields: peeringFieldsFrom(p),

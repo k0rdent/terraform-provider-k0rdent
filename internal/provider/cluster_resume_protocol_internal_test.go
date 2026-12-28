@@ -408,7 +408,7 @@ func TestAUIDOnlyCreateRecordIsNotWrittenWithoutLegacyKeys(t *testing.T) {
 // `active` under another name, so there's nothing to wait for yet, and the
 // confirm read finds it `failed` under its own create with the planned name
 // back. That failure is the create's: the apply records it in the create
-// record, warns once, and writes nothing to a cluster whose create failed.
+// record, fails once, and writes nothing to a cluster whose create failed.
 func TestAFailedCreateFoundAtTheConfirmIsRecordedAndNothingIsWritten(t *testing.T) {
 	t.Parallel()
 	p := &keptPlatform{reads: []func(map[string]any){
@@ -433,8 +433,8 @@ func TestAFailedCreateFoundAtTheConfirmIsRecordedAndNothingIsWritten(t *testing.
 	if writes := p.sent(); len(writes) != 0 {
 		t.Errorf("writes %v, want none to a cluster whose create failed", writes)
 	}
-	if len(diagnosticErrors(got.applied.diags)) != 0 || strings.Count(text, failedCreateSummary) != 1 {
-		t.Errorf("want the one create-failure warning, diagnostics:\n%s", text)
+	if len(diagnosticErrors(got.applied.diags)) != 1 || strings.Count(text, failedCreateSummary) != 1 {
+		t.Errorf("want the one create-failure error, diagnostics:\n%s", text)
 	}
 	if !got.record.failed() || !got.record.CompletedAt.Equal(pendingCompleted) {
 		t.Errorf("create record %+v, want the failure recorded", got.record)
@@ -527,8 +527,8 @@ func TestAFailureAfterTheWaitSawActiveIsNotTheCreates(t *testing.T) {
 	t.Parallel()
 	const past, future = "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z"
 	p := &keptPlatform{reads: []func(map[string]any){
-		failedUnder(failedState, past),   // the refresh
-		failedUnder(failedState, future), // the update's first read, inside the failure window
+		failedUnder(failedState, future), // the refresh, inside the failure window
+		failedUnder(failedState, future), // the update's first read, still inside it
 		failedUnder("active", past),
 		failedUnder(failedState, past),
 	}}
@@ -603,10 +603,9 @@ func failedUnderAnother(state string) func(map[string]any) {
 	}
 }
 
-// A resume proves and records the cluster's own create failed, then the
-// confirm read finds the cluster `creating` again and the resume waits once
-// more. When that wait finds the same failure, it's no longer a pending
-// create's: it isn't recorded a second time, and the apply fails on it.
+// A resume proves and records that the cluster's own create failed, and the
+// apply ends there with one error. It doesn't read on, so it can't find the
+// cluster `creating` again and report the same failure a second time.
 func TestARecordedCreateFailureIsNotRecordedAgain(t *testing.T) {
 	t.Parallel()
 	p := &keptPlatform{reads: []func(map[string]any){
@@ -619,9 +618,8 @@ func TestARecordedCreateFailureIsNotRecordedAgain(t *testing.T) {
 	got := keptRun{state: failedState, record: createRecord{UID: identityHeld, Execution: pendingExecution},
 		change: map[string]tftypes.Value{"cluster_type": str("/v1/regions/test/compute/cluster-types/test/")}}.run(t, p)
 	text := protoDiagText(got.applied.diags)
-	if errs := diagnosticErrors(got.applied.diags); len(errs) != 1 || !strings.Contains(text, "The cluster's create failed: ") ||
-		strings.Count(text, failedCreateSummary) != 1 {
-		t.Fatalf("want the create failure recorded once, then the create-failed error, diagnostics:\n%s", text)
+	if errs := diagnosticErrors(got.applied.diags); len(errs) != 1 || strings.Count(text, failedCreateSummary) != 1 {
+		t.Fatalf("want the create failure reported once, diagnostics:\n%s", text)
 	}
 	if !got.record.failed() || !got.record.CompletedAt.Equal(pendingCompleted) {
 		t.Errorf("create record %+v, want the failure recorded", got.record)

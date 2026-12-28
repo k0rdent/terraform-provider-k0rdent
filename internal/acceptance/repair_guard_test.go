@@ -95,8 +95,8 @@ func destroyUnreferenced(c *cliRun) {
 	c.must("destroy", "-auto-approve")
 }
 
-// Somebody else changes the object between a planned repair and its apply. The
-// repair must not put the older settings back.
+// TestAccRepairGuard_NewerSettingsAreKept checks that a repair doesn't
+// overwrite settings changed between plan and apply.
 func TestAccRepairGuard_NewerSettingsAreKept(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, markerOnly)
@@ -200,7 +200,7 @@ func TestAccRepairGuard_NewerSettingsAreKept(t *testing.T) {
 		c.step("the expansion that fails", 1, "", "apply", "-auto-approve")
 		saved := saveRepair(c)
 		mustSend(t, http.MethodPatch, path, `{"capacityGiB":2048}`)
-		c.step("apply the stale repair", 1, "changed by something else", "apply", saved)
+		c.step("apply the stale repair", 1, "has settled at 2048 GiB", "apply", saved)
 		if got := rowOf(t, path).CapacityGiB; got != 2048 {
 			t.Errorf("the store holds %d GiB", got)
 		}
@@ -209,8 +209,9 @@ func TestAccRepairGuard_NewerSettingsAreKept(t *testing.T) {
 	})
 }
 
-// The platform reads a failed cluster active after any group change, so an edit
-// must not hide a create or an upgrade that failed.
+// TestAccRepairGuard_GroupsDontHideAnotherFailure checks that a group edit
+// can't mask a failed create or upgrade. The platform reports a failed cluster
+// as active after any group change.
 func TestAccRepairGuard_GroupsDontHideAnotherFailure(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, markerOnly)
@@ -238,7 +239,7 @@ func TestAccRepairGuard_GroupsDontHideAnotherFailure(t *testing.T) {
 	t.Run("imported create", func(t *testing.T) {
 		const name = "rg-import"
 		c := newCLIRun(t)
-		failedOutside(t, name, createFails)
+		failedWithoutProof(t, c, name, createFails)
 		base := importedFailed(name, createFails, "")
 		c.write(base)
 		c.must("import", clusterType+".test", name)
@@ -337,8 +338,8 @@ func TestAccRepairGuard_FailedOutsideIsRefused(t *testing.T) {
 	c.must("destroy", "-auto-approve")
 }
 
-// Taking `security_groups` out changes nothing on the platform, so the repair
-// sends the list the platform holds and the plan names it.
+// TestAccRepairGuard_RemovedAttribute omits `security_groups`. The plan must
+// show the platform's current list and the repair must resend it.
 func TestAccRepairGuard_RemovedAttribute(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, markerOnly)
@@ -503,8 +504,9 @@ func TestAccRepairGuard_LostAnswer(t *testing.T) {
 	})
 }
 
-// State has no record after an import. The refusal names the request that
-// finishes the change, and sending it works.
+// TestAccRepairGuard_FailedChangeWithoutARecord imports a cluster without a
+// record of its failed group change. It sends the API request from the error
+// and checks that the change completes.
 func TestAccRepairGuard_FailedChangeWithoutARecord(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, markerOnly)
@@ -595,7 +597,8 @@ func TestAccRepairGuard_LandedExpansionIsNotTakenBack(t *testing.T) {
 	}
 }
 
-// `on_failed = "keep"` would turn the repair off, so nothing may advise it.
+// TestAccRepairGuard_VersionRefusalKeepsTheRepair checks that the error doesn't
+// recommend `on_failed = "keep"` because that setting disables the repair.
 func TestAccRepairGuard_VersionRefusalKeepsTheRepair(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, markerOnly)

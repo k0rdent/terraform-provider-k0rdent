@@ -162,7 +162,7 @@ func TestHeldClusterPolicies(t *testing.T) {
 			}
 			attempts = 0
 			var ds diag.Diagnostics
-			ctx = clusterDeleteContext(ctx, h, clusterPin(ctx, nil, h, clusterModel{}), tc.mark)
+			ctx = clusterDeleteContext(ctx, h, heldPin(ctx, nil, h.target, h.id, h.uid), tc.mark)
 			waits := (&clusterDelete{r: r, h: h, onBusy: destroyCancels, keep: true, mark: tc.mark, diags: &ds}).start(ctx)
 			mu.Lock()
 			defer mu.Unlock()
@@ -631,7 +631,7 @@ func TestHeldDeleteResend(t *testing.T) {
 				Wait: waitConfig{Timeout: 5 * time.Second, Interval: time.Millisecond}})
 			var diags diag.Diagnostics
 			h := heldTestCluster(r, identityHeld)
-			ctx := clusterDeleteContext(t.Context(), h, clusterPin(t.Context(), nil, h, clusterModel{}), createRecord{})
+			ctx := clusterDeleteContext(t.Context(), h, heldPin(t.Context(), nil, h.target, h.id, h.uid), createRecord{})
 			waits := (&clusterDelete{r: r, h: h, onBusy: destroyCancels, keep: true, diags: &diags}).start(ctx)
 			mu.Lock()
 			defer mu.Unlock()

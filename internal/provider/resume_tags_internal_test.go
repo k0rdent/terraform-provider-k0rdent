@@ -48,13 +48,16 @@ func (w *resumeTagFixture) configure(t *testing.T, defaults tftypes.Value) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := w.run.ps.ConfigureProvider(t.Context(), &tfprotov6.ConfigureProviderRequest{Config: &dv})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if errs := diagnosticErrors(resp.Diagnostics); len(errs) > 0 {
-		t.Fatal(errs)
-	}
+	w.run.configureWith(func() {
+		t.Helper()
+		resp, err := w.run.ps.ConfigureProvider(t.Context(), &tfprotov6.ConfigureProviderRequest{Config: &dv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if errs := diagnosticErrors(resp.Diagnostics); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+	})
 }
 
 func newResumeTagFixture(t *testing.T, kind, owner string) *resumeTagFixture {

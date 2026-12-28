@@ -15,6 +15,9 @@ import (
 
 func (u *clusterUpdate) metadataPatch(ctx context.Context) (metadataFields, bool, diag.Diagnostics) {
 	plan := u.plan.metadata()
+	if u.claim != nil {
+		return plan.takeover(ctx, u.state.metadata())
+	}
 	if !u.hasSavedPlanBase() {
 		return plan.patch(ctx, u.state.metadata())
 	}
@@ -38,25 +41,14 @@ func (u *clusterUpdate) writeMetadata(ctx context.Context, md metadataFields) bo
 	if !u.metadataChanged {
 		return true
 	}
-	tags, ok := u.metadataTags(ctx, md.Tags)
-	if !ok {
-		return false
-	}
-	md.Tags = tags
-	confirmedUnclaimed := !u.unconfirmed && u.claim == nil
-	u.metadataOnly = confirmedUnclaimed && !u.retag && u.claimReceipt == "" && onlyProviderSettingsChanged(u.plan, u.prior)
+	md.Tags = keepCreateToken(md.Tags, u.remoteToken)
+	u.metadataOnly = u.ownershipSettled() && onlyProviderSettingsChanged(u.plan, u.prior)
 	ctx = context.WithValue(ctx, clusterMetadataPatchKey{}, md)
-	if u.retag {
-		u.resp.Diagnostics.Append(nextTokenKey.set(ctx, u.resp.Private, receiptDigest(u.token))...)
-	}
 	updated, sent := u.patch(ctx, "update the cluster", "metadata update", k0rdent.ClusterUpdateRequest{
 		DisplayName: md.DisplayName,
 		Description: md.Description,
 		Tags:        md.Tags,
 	})
-	if sent {
-		u.pinSentTags(watchedPin(ctx))
-	}
 	u.metadataOnly = u.metadataOnly && updated != nil
 	u.leftFailed = u.state.State.ValueString() == string(k0rdent.ClusterStateFailed) &&
 		updated != nil && updated.State != nil &&
@@ -64,48 +56,7 @@ func (u *clusterUpdate) writeMetadata(ctx context.Context, md metadataFields) bo
 	return sent
 }
 
-// pinSentTags makes later checks expect the ownership tags this update sent.
-func (u *clusterUpdate) pinSentTags(p *objectPin) {
-	if p == nil {
-		return
-	}
-	if u.claim != nil {
-		p.proof.Receipt = receiptDigest(u.claimReceipt)
-	}
-	if u.retag {
-		p.proof.Token = receiptDigest(u.token)
-	}
-}
-
-func (u *clusterUpdate) metadataTags(ctx context.Context, tags *map[string]string) (*map[string]string, bool) {
-	token := u.remoteToken
-	if u.retag {
-		token = u.token
-	}
-	switch {
-	case u.retag || u.claimReceipt != "":
-		var ok bool
-		if tags, ok = u.tagsToRetag(ctx, tags); !ok {
-			return nil, false
-		}
-		tags = keepCreateToken(tags, token)
-	case tags != nil:
-		tags = keepCreateToken(tags, u.remoteToken)
-	}
-	receipt := u.state.ownershipReceipt
-	if u.claimReceipt != "" {
-		receipt = u.claimReceipt
-	}
-	if tags != nil && receipt != "" {
-		tags = withOwnershipReceipt(tags, receipt)
-	}
-	return tags, true
-}
-
-func (u *clusterUpdate) tagsToRetag(ctx context.Context, tags *map[string]string) (*map[string]string, bool) {
-	if tags != nil {
-		return tags, true
-	}
+func (u *clusterUpdate) tagsToRetag(ctx context.Context) (*map[string]string, bool) {
 	sent, diags := optionalStringMap(ctx, u.state.metadata().sent())
 	if u.resp.Diagnostics.Append(diags...); u.resp.Diagnostics.HasError() {
 		return nil, false
@@ -158,11 +109,16 @@ func (u *clusterUpdate) writeSecurityGroups(ctx context.Context) bool {
 	return !u.resp.Diagnostics.HasError()
 }
 
-// patch sends one cluster PATCH. The answer is a decoded 200 cluster or a decoded 202 queued workflow.
-func (u *clusterUpdate) patch(ctx context.Context, what apiCall, sent string, body k0rdent.ClusterUpdateRequest) (*cluster.Observation, bool) {
-	updated, httpResp, respBody, err := sdkResult(managedWrite(ctx, func(ctx context.Context) (behavior.Result[cluster.Observation], error) {
+func (u *clusterUpdate) send(ctx context.Context, body k0rdent.ClusterUpdateRequest) (*cluster.Observation, *http.Response, []byte, error) {
+	return sdkResult(managedWrite(ctx, func(ctx context.Context) (behavior.Result[cluster.Observation], error) {
 		return u.r.meta.clusterScope().Client.UpdateCluster(ctx, u.h.target.region, u.h.target.project, u.h.id, body)
 	}))
+}
+
+// patch sends one cluster PATCH. It decodes the response as a cluster for HTTP
+// 200 or a queued workflow for HTTP 202.
+func (u *clusterUpdate) patch(ctx context.Context, what apiCall, sent string, body k0rdent.ClusterUpdateRequest) (*cluster.Observation, bool) {
+	updated, httpResp, respBody, err := u.send(ctx, body)
 	if updated == nil {
 		addAPIError(&u.resp.Diagnostics, what, httpResp, respBody, err)
 		return nil, false

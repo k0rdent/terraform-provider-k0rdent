@@ -14,6 +14,10 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
+// TestAccCluster_PlanKeepsTheOriginalUIDUnderAReusedID checks that refresh
+// drops the old row and the plan offers adoption by UID when another cluster
+// reuses the ID. Without refresh, destroy must leave the new cluster untouched.
+// The model mapping uses this test name.
 func TestAccCluster_PlanKeepsTheOriginalUIDUnderAReusedID(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	fakeOnly(t, countsServed)
 	const name = "acc-reused-id-plan"
@@ -25,11 +29,15 @@ func TestAccCluster_PlanKeepsTheOriginalUIDUnderAReusedID(t *testing.T) { //noli
 	replacement := replaceSeededCluster(t, name, "")
 	unchanged := clusterWrites(t, path)
 	creates := countRequests(t, http.MethodPost, clusterCollection)
-	out := c.must("plan", "-detailed-exitcode")
-	mustSay(t, "plain plan", out, "No changes", "State keeps the original UID", original, replacement)
-	out = c.must("destroy", "-auto-approve")
-	mustSay(t, "plain destroy", out, fmt.Sprintf("Warning: The cluster %q is another cluster now", name),
-		original, replacement, "sent nothing to it")
+	another := fmt.Sprintf("The cluster %q is another cluster now", name)
+	out, code := c.runCode("plan", "-detailed-exitcode")
+	if code != 2 {
+		t.Fatalf("plan exited %d, want 2 for a create:\n%s", code, out)
+	}
+	mustSay(t, "plain plan", out, "1 to add, 0 to change, 0 to destroy", another, original, replacement,
+		"The old row was dropped from state", fmt.Sprintf("adopt_uid = %q", replacement))
+	out = c.must("destroy", "-auto-approve", "-refresh=false")
+	mustSay(t, "plain destroy", out, "Warning: "+another, original, replacement, "sent nothing to it")
 	requireNoManagedState(t, c)
 	unchanged("plan and destroy")
 	creates(0)
@@ -38,27 +46,26 @@ func TestAccCluster_PlanKeepsTheOriginalUIDUnderAReusedID(t *testing.T) { //noli
 	}
 }
 
-// A create that stops waiting leaves its row tainted, and the platform can
-// still finish the cluster. If that cluster is then deleted outside Terraform
-// and another tool makes one under the same id, the row must not take the new
-// one for its own: a destroy would delete it. The row keeps the uid the
-// create's answer named, so through the real CLI:
+// TestAccCluster_DestroyLeavesAClusterMadeUnderAReusedID checks a tainted row
+// left by a create timeout. The platform finishes creating the cluster, then
+// another tool replaces it under the same ID. Destroy must use the recorded UID
+// to protect the replacement. The test runs these steps through the CLI.
 //
 //  1. `terraform apply` with a 1s create timeout fails, tainted, with the uid
 //     recorded
 //  2. the platform finishes it, it's deleted outside Terraform, and another
 //     tool makes a cluster under the id, which gets a new uid and settles
 //     `active`
-//  3. plan keeps the tainted row and warns about both UIDs
-//  4. destroy removes only the row. A replacement apply also removes the row,
-//     then refuses the create. Neither path writes to the platform.
+//  3. plan drops the tainted row and warns about both UIDs
+//  4. destroy removes only the row, with a refresh and without one. An apply
+//     refuses the create. None of them writes to the platform.
 //  5. the other tool's cluster is still there
 func TestAccCluster_DestroyLeavesAClusterMadeUnderAReusedID(t *testing.T) { //nolint:paralleltest // it counts every create the fake serves
 	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
-	for _, first := range []string{"destroy", "apply"} {
+	for _, first := range []string{"destroy", "unread", "apply"} {
 		t.Run(first, func(t *testing.T) {
 			name := "acc-reused-id-" + first
 			path := clusterAPIPath(name)
@@ -122,31 +129,36 @@ func TestAccCluster_DestroyLeavesAClusterMadeUnderAReusedID(t *testing.T) { //no
 			if !ok {
 				t.Errorf("the plan was refused:\n%s", out)
 			}
-			mustSay(t, "the plan", out, another, ours, theirs, holds, "`terraform destroy` finishes",
-				"`terraform apply` is refused when it plans again, and sends nothing", "1 to add, 0 to change, 1 to destroy", "State keeps the original UID")
+			mustSay(t, "the plan", out, another, ours, theirs, holds, "`terraform destroy` has nothing to delete",
+				"`terraform apply` is refused when it plans again, and sends nothing", "1 to add, 0 to change, 0 to destroy", "The old row was dropped from state")
 			sentNothing("the plan")
 
 			if first == "apply" {
-				// The new provider process refuses the create after Delete drops the old row.
 				out, ok = c.run("apply", "-auto-approve")
 				if ok {
 					t.Fatalf("the apply passed:\n%s", out)
 				}
-				mustSay(t, "the apply", out, holds, another, ours, theirs, "sent nothing to it", "Nothing was sent: the plan was refused.")
+				mustSay(t, "the apply", out, holds, another, ours, theirs, "Error: A cluster named", "already exists")
 				sentNothing("the apply")
 				requireNoManagedState(t, c)
 			}
-			out, ok = c.run("destroy", "-auto-approve")
+			destroy := []string{"destroy", "-auto-approve"}
+			if first == "unread" {
+				destroy = append(destroy, "-refresh=false")
+			}
+			out, ok = c.run(destroy...)
 			if !ok {
 				t.Fatalf("the destroy failed:\n%s", out)
 			}
-			if first == "destroy" {
+			if first == "unread" {
 				mustSay(t, "the destroy", out, "Warning: "+another, ours, theirs, "sent nothing to it", "1 destroyed")
-				if strings.Contains(out, "will cancel the operation") {
-					t.Errorf("destroy warned about cancelling the old cluster's operation:\n%s", out)
-				}
 			} else {
-				mustSay(t, "the destroy after the apply", out, "0 destroyed")
+				// Terraform doesn't show what the refresh warned about.
+				mustSay(t, "the destroy after a refresh", out, "0 destroyed")
+			}
+			// Without a refresh the plan knows only the row, which is still creating.
+			if first != "unread" && strings.Contains(out, "will cancel the operation") {
+				t.Errorf("destroy warned about cancelling the old cluster's operation:\n%s", out)
 			}
 			sentNothing("the destroy")
 			if listed, ok := c.run("state", "list"); !ok || strings.TrimSpace(listed) != "" {
@@ -206,6 +218,9 @@ func (c *cliRun) privateState(addr string) map[string][]byte {
 	for _, r := range st.Resources {
 		if r.Type+"."+r.Name != addr || len(r.Instances) == 0 {
 			continue
+		}
+		if r.Instances[0].Private == "" {
+			return nil
 		}
 		// Terraform keeps the provider's private state base64 encoded, and
 		// the framework keeps each key's JSON value base64 encoded in it.

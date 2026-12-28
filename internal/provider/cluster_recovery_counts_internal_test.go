@@ -24,6 +24,10 @@ func TestClusterRecoveryResizesOnlyWhenPlanned(t *testing.T) {
 		{"concurrent reduction", 2, 1, false},
 		{"growth after tag patch", 2, 3, true},
 		{"reduction after tag patch", 2, 1, true},
+		{"growth past a planned growth", 3, 5, false},
+		{"growth past a planned growth after tag patch", 3, 5, true},
+		{"reduction past a planned reduction", 1, 0, false},
+		{"growth before a planned reduction after tag patch", 1, 4, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &keptPlatform{}
@@ -128,9 +132,9 @@ func (f *recoveryWorkerCounts) checkRequests(t *testing.T, planned int) {
 	if tags := preflightPatchTags(t, writes[0]); tags["owner"] != "release" || tags["team"] != "ml" {
 		t.Error("wrong tag edit")
 	}
-	if planned == 2 {
+	if planned == 2 || f.live != 2 {
 		if len(writes) != 1 {
-			t.Errorf("tag-only plan sent %v", writes)
+			t.Errorf("want the tags alone, got %v", writes)
 		}
 		return
 	}

@@ -218,7 +218,7 @@ func checkProjectUpdateUID(t *testing.T, tc updateUIDCase) {
 	if d := recordUID(context.Background(), req.Private, heldUpdateUID); d.HasError() {
 		t.Fatal(d)
 	}
-	resp := resource.UpdateResponse{State: state}
+	resp := resource.UpdateResponse{State: state, Private: req.Private}
 	r := withMeta(&projectResource{}, testClusterMeta(t, server.URL, time.Minute))
 	r.Update(context.Background(), req, &resp)
 	writes := 0

@@ -35,8 +35,8 @@ func TestClusterSuccessDuringPlanningPreservesUnrelatedPendingCreate(t *testing.
 	}
 
 	got, next := applyAfterClusterPlanSuccess(t, run, p, prior, plan)
-	if len(diagnosticErrors(got.diags)) != 0 || !strings.Contains(protoDiagText(got.diags), failedCreateSummary) {
-		t.Errorf("expected a warning recording the original create failure, got %s", protoDiagText(got.diags))
+	if errs := diagnosticErrors(got.diags); len(errs) != 1 || !strings.Contains(errs[0], failedCreateSummary) {
+		t.Errorf("expected the original create failure as an error, got %s", protoDiagText(got.diags))
 	}
 	record := protocolCreateRecord(t, got.private)
 	if !record.failed() || record.Execution != pendingExecution || !record.CompletedAt.Equal(pendingCompleted) {
@@ -47,8 +47,9 @@ func TestClusterSuccessDuringPlanningPreservesUnrelatedPendingCreate(t *testing.
 	}
 }
 
-// Only the planning GET sees success. Keep the UID and completion time fixed
-// so the next failed read would otherwise match the original create.
+// planAfterFailedClusterRefresh refreshes during the failure window. Only the
+// planning GET reports success. The UID and completion time stay fixed so the
+// next failed read would otherwise match the original create.
 func planAfterFailedClusterRefresh(t *testing.T, execution string) (*protocolRun, *slowPlatform, tftypes.Value, protoPlan) {
 	t.Helper()
 	p := hardwarePlatform(t, "cluster")
@@ -56,7 +57,7 @@ func planAfterFailedClusterRefresh(t *testing.T, execution string) (*protocolRun
 	run, created := startEvidenceCreate(t, p, "1s")
 	checkEvidenceRow(t, p, created, creatingState)
 
-	setPlanSuccessReply(p, reportEvidenceFailure)
+	setPlanSuccessReply(p, reportFailureInsideWindow)
 	fresh, private := run.read(created.state, created.private)
 	checkEvidenceRow(t, p, applied{state: fresh, private: private}, failedState)
 	if record := protocolCreateRecord(t, private); !record.pending() || record.Execution != pendingExecution {

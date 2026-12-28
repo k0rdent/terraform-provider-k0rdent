@@ -31,7 +31,6 @@ func TestClusterSuccessRefreshBlocksLegacyFallback(t *testing.T) {
 			keys := refreshSuccessKeys(t)
 			if !tc.current {
 				delete(keys, createRecordKey.name)
-				delete(keys, tagsKey.name)
 			}
 			addRefreshSuccessLegacy(t, keys, tc.completed)
 			checkClusterSuccessRefresh(t, keys, pendingExecution)
@@ -62,7 +61,6 @@ func TestClusterSuccessRefreshPreservesUnrelatedPendingCreate(t *testing.T) {
 			keys := refreshSuccessKeys(t)
 			if name == "legacy" {
 				delete(keys, createRecordKey.name)
-				delete(keys, tagsKey.name)
 				addRefreshSuccessLegacy(t, keys, false)
 			}
 			checkClusterSuccessRefresh(t, keys, "other-execution")
@@ -79,9 +77,6 @@ func refreshSuccessKeys(t *testing.T) memPrivate {
 	keys := memPrivate{}
 	ctx := t.Context()
 	if ds := recordUID(ctx, keys, identityHeld); ds.HasError() {
-		t.Fatal(ds)
-	}
-	if ds := tagsKey.set(ctx, keys, proofFor(refreshSuccessToken, "")); ds.HasError() {
 		t.Fatal(ds)
 	}
 	if ds := createRecordKey.set(ctx, keys, refreshSuccessRecord()); ds.HasError() {
@@ -171,9 +166,6 @@ func checkRefreshSuccessRow(t *testing.T, state tftypes.Value, raw []byte, lifec
 	var keys memPrivate
 	if err := json.Unmarshal(raw, &keys); err != nil {
 		t.Fatal(err)
-	}
-	if proof, ok := tagsKey.get(t.Context(), keys); !ok || proof != proofFor(refreshSuccessToken, "") {
-		t.Error("refresh lost the original create token proof")
 	}
 	if got := loadCreateRecord(t.Context(), keys, identityHeld); got != want {
 		t.Errorf("create record after %s refresh = %+v, want %+v", lifecycle, got, want)

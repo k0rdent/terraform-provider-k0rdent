@@ -160,11 +160,12 @@ requests wait concurrently and a benchmark charges for extra requests.
 
 - Every 409 and 422 carries its reason under `details[].reason`, not at the
   top level (`storageError`).
-- Capacity is expand-only, except back to the last size that landed after an
-  expansion that failed. A lower value is a 409 `CONFLICT_IMMUTABLE`. API
-  v1.3.2 is looser and takes any size its measured usage allows,
-  although the backend doesn't enforce capacity as a quota. A raise shows in
-  `capacityGiB` at once while the backing storage catches up.
+- Capacity goes up or down, as in API v1.3.2. A size below measured usage is a
+  409 `CONFLICT_CAPACITY_BELOW_USAGE`, and an unmeasured store takes any size.
+  Only a test measures one, with `POST .../file-stores/{id}/usage/{gib}` under
+  `/_harness`, because API v1.3.2 has the columns and nothing that fills them.
+  A new size shows in `capacityGiB` at once while the backing storage catches
+  up.
 - An update is checked in this order: `shareType` present (409
   `CONFLICT_IMMUTABLE`), no field but `etag` (400), store not `active` (409
   `CONFLICT_IN_USE`), stale `etag` (409 `CONFLICT_VERSION`), then the values.

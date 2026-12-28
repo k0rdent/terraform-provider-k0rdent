@@ -29,7 +29,7 @@ type busyFake struct {
 	t  *testing.T
 	mu sync.Mutex
 	// reads is what each GET path answers, one state per read, the last one
-	// repeating. A path with none answers 404.
+	// repeating. A path with none answers 404, and so does a read of gone.
 	reads map[string][]string
 	// extra is merged into every GET of a path, for the fields a read needs.
 	extra map[string]map[string]any
@@ -122,7 +122,12 @@ func (f *busyFake) read(w http.ResponseWriter, path string) {
 	}
 	states := f.reads[path]
 	if len(states) == 0 || states[0] == gone {
-		f.events = append(f.events, "404 "+path)
+		if len(states) > 1 {
+			f.reads[path] = states[1:]
+		}
+		if path != groupsPath { // The events are about the group, not the list beside it.
+			f.events = append(f.events, "404 "+path)
+		}
 		f.answer(w, http.StatusNotFound, map[string]any{"error": map[string]any{
 			"code": 404, "status": "NOT_FOUND", "message": "not found",
 			"details": []any{map[string]any{"reason": "NOT_FOUND"}},
@@ -375,8 +380,8 @@ func TestASubnetConflictDoesNotInventTheLookupToken(t *testing.T) {
 	f := newBusyFake(t)
 	f.refusals[subnets] = 1
 	f.reason[subnets] = "CONFLICT_DUPLICATE"
-	f.reads[subnets+"/s1"] = []string{"active"}
-	f.extra[subnets+"/s1"] = map[string]any{"uid": "00000000-0000-4000-8000-000000000001"}
+	f.reads[subnets+"/s1"] = []string{gone, "active"}
+	f.extra[subnets+"/s1"] = map[string]any{"uid": identityHeld}
 
 	r := withMeta(&subnetResource{}, testClusterMeta(t, f.serve().URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{
@@ -386,7 +391,10 @@ func TestASubnetConflictDoesNotInventTheLookupToken(t *testing.T) {
 	})
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
-	assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/test/n1/s1")
+	assertRefusedWithAdopt(t, resp.Diagnostics, identityHeld)
+	if got := f.sent(subnets); got != 1 {
+		t.Errorf("sent %d creates, want the one that was refused", got)
+	}
 	if !resp.State.Raw.IsNull() {
 		t.Errorf("state was written for a subnet without this create's token: %v", resp.State.Raw)
 	}
@@ -691,20 +699,42 @@ func TestABindingDestroyWhileTheVPCIsUpdatingIsSentAgain(t *testing.T) {
 	}
 }
 
-// A group still tearing down hasn't released its id, so a create under that
-// id answers CONFLICT_DUPLICATE until it's gone. That's what a replacement
-// with a configured id meets when another run is deleting the old group.
-func TestASecurityGroupCreateWaitsForTheOldOneToFinishDeleting(t *testing.T) {
+// createSecurityGroup simulates successive reads of g1 in the supplied states
+// and rejects the specified number of create requests as duplicates.
+func createSecurityGroup(t *testing.T, refusals int, reads ...string) (*busyFake, resource.CreateResponse) {
+	t.Helper()
 	f := newBusyFake(t)
-	f.refusals[groupsPath] = 1
+	f.refusals[groupsPath] = refusals
 	f.reason[groupsPath] = "CONFLICT_DUPLICATE"
-	f.reads[groupPath] = []string{"deleting", "deleting", "deleting", gone}
-	f.extra[groupPath] = map[string]any{"rules": map[string]any{"ingress": []any{}, "egress": []any{}}}
+	f.reads[groupPath] = reads
+	f.extra[groupPath] = map[string]any{"uid": identityHeld, "rules": map[string]any{"ingress": []any{}, "egress": []any{}}}
 
 	r := withMeta(&securityGroupResource{}, testClusterMeta(t, f.serve().URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{"id": str("g1"), "region": str("test"), "project": str("test")})
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
+	return f, resp
+}
+
+// A create that finds the old group still tearing down waits, and sends its one
+// create once the name is free.
+func TestASecurityGroupCreateWaitsBeforeItsFirstCreate(t *testing.T) {
+	f, resp := createSecurityGroup(t, 0, "deleting", "deleting", "deleting", gone)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("the create didn't wait for the name: %v", resp.Diagnostics.Errors())
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n := len(f.events); n < 2 || f.events[n-1] != "POST "+groupsPath || f.writes[groupsPath] != 1 {
+		t.Errorf("want one create after the name read as missing, got %v", f.events)
+	}
+}
+
+// TestASecurityGroupCreateWaitsForTheOldOneToFinishDeleting simulates an
+// initial lookup that misses a group being deleted. A create with the same ID
+// returns CONFLICT_DUPLICATE until deletion finishes.
+func TestASecurityGroupCreateWaitsForTheOldOneToFinishDeleting(t *testing.T) {
+	f, resp := createSecurityGroup(t, 1, gone, "deleting", "deleting", "deleting", gone)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("the create failed on a refusal that waiting clears: %v", resp.Diagnostics.Errors())
 	}
@@ -713,42 +743,37 @@ func TestASecurityGroupCreateWaitsForTheOldOneToFinishDeleting(t *testing.T) {
 	missing := "404 " + groupPath
 	write := "POST " + groupsPath
 	n := len(f.events)
-	if n < 3 || f.events[0] != write || f.events[n-1] != write || slices.ContainsFunc(f.events[1:n-1], func(event string) bool { return event != missing }) {
+	if n < 4 || f.events[0] != missing || f.events[1] != write || f.events[n-1] != write || slices.ContainsFunc(f.events[2:n-1], func(event string) bool { return event != missing }) {
 		t.Errorf("want two creates separated by missing reads, got %v", f.events)
 	}
 }
 
+// TestASecurityGroupCreateStopsIfTheDeletingGroupBecomesActive checks that a
+// group still occupying the name blocks creation, including a retry after the
+// platform rejected the first request.
 func TestASecurityGroupCreateStopsIfTheDeletingGroupBecomesActive(t *testing.T) {
-	f := newBusyFake(t)
-	f.refusals[groupsPath] = 1
-	f.reason[groupsPath] = "CONFLICT_DUPLICATE"
-	f.reads[groupPath] = []string{"deleting", "deleting", "active"}
-	f.extra[groupPath] = map[string]any{"rules": map[string]any{"ingress": []any{}, "egress": []any{}}}
-
-	r := withMeta(&securityGroupResource{}, testClusterMeta(t, f.serve().URL, time.Minute))
-	raw, s := testValue(t, r, map[string]tftypes.Value{"id": str("g1"), "region": str("test"), "project": str("test")})
-	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
-	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
-	assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/test/g1")
-	if got := f.sent(groupsPath); got != 1 {
-		t.Errorf("sent %d creates for an occupied name, want 1", got)
+	for name, tc := range map[string]struct {
+		reads []string
+		sent  int
+	}{
+		"found by the first read":   {[]string{"deleting", "deleting", "active"}, 0},
+		"found by a refused create": {[]string{gone, "deleting", "deleting", "active"}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, resp := createSecurityGroup(t, 1, tc.reads...)
+			assertRefusedWithAdopt(t, resp.Diagnostics, identityHeld)
+			if got := f.sent(groupsPath); got != tc.sent {
+				t.Errorf("sent %d creates for an occupied name, want %d", got, tc.sent)
+			}
+		})
 	}
 }
 
 // The same CONFLICT_DUPLICATE on a group that isn't going anywhere is a
-// name in use, and stays a refusal with the import command.
+// name in use, and stays a refusal with the `adopt_uid` line.
 func TestASecurityGroupCreateOnALiveDuplicateIsRefused(t *testing.T) {
-	f := newBusyFake(t)
-	f.refusals[groupsPath] = 1
-	f.reason[groupsPath] = "CONFLICT_DUPLICATE"
-	f.reads[groupPath] = []string{"active"}
-	f.extra[groupPath] = map[string]any{"rules": map[string]any{"ingress": []any{}, "egress": []any{}}}
-
-	r := withMeta(&securityGroupResource{}, testClusterMeta(t, f.serve().URL, time.Minute))
-	raw, s := testValue(t, r, map[string]tftypes.Value{"id": str("g1"), "region": str("test"), "project": str("test")})
-	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
-	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
-	assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/test/g1")
+	f, resp := createSecurityGroup(t, 1, gone, "active")
+	assertRefusedWithAdopt(t, resp.Diagnostics, identityHeld)
 	if got := f.sent(groupsPath); got != 1 {
 		t.Errorf("the create was sent %d times, want 1", got)
 	}

@@ -258,13 +258,17 @@ func writeCases(t *testing.T, path string, seed uint64, cases []map[string]any) 
 
 func distinctStep(action string, before, after state) string {
 	switch action {
-	case "Reapply":
-		if field(after, "plan", "poolsMatch") == false {
-			return "ReapplyDifferentPools"
+	case "Reapply", "ReapplyTakeover", "PlanReplacement":
+		if number(after, "plan", "pools") != number(before, "plan", "pools") {
+			return action + "OtherPools"
 		}
-	case "LookupFirst", "Lookup":
-		if text(after, "phase") == "pool-refused" {
-			return action + "RefusesPools"
+	case "CheckScale":
+		if number(after, "readbackUID") != number(after, "remote", "uid") {
+			return "OtherScaleRead"
+		}
+	case "StopTakeover":
+		if text(before, "phase") == "scale-wire" && text(after, "remote", "state") == "updating" {
+			return "StopWithTheScaleLanded"
 		}
 	case "LoseAnswer":
 		switch {
@@ -280,6 +284,12 @@ func distinctStep(action string, before, after state) string {
 		}
 		return "Expire"
 	case "PlatformProgress":
+		if text(before, "remote", "state") == "updating" && text(after, "remote", "state") == "active" {
+			if number(after, "remote", "pools") == number(before, "remote", "target") {
+				return "scaled"
+			}
+			return "scale-refused"
+		}
 		return text(after, "remote", "state")
 	case "ReadbackIdentity":
 		switch number(after, "readbackUID") {
@@ -298,7 +308,7 @@ func distinctStep(action string, before, after state) string {
 
 // Each create apply without a held UID starts with LookupFirst, the read
 // before its first POST: 404 sends, the create token claims, anything else
-// refuses. A hard stop at the start comes before that read. claimPattern is a
+// refuses. replaces is the next apply after a failed create. A hard stop at the start comes before that read. claimPattern is a
 // POST the original create beats, answered 409 and claimed by its lookup.
 const (
 	confirmPattern = "ObserveReady MatchingReadback ConfirmReady"
@@ -309,6 +319,20 @@ const (
 	dropPattern    = "Send Drop Lookup"
 	hardStop       = "KillRunner Reapply " + first
 	heldStop       = "KeepInterrupted Reapply"
+
+	replaces = "PlanReplacement ReplaceFailed " + first + createPattern
+
+	// differs starts the takeover sequence for a mismatched worker count. The
+	// provider reads the cluster, resizes the pool, and reads it again before
+	// saving a row.
+	differs     = "ObserveReady MatchingReadback BeginScale "
+	sendScale   = "CheckScale SendScale "
+	scaleOpen   = differs + sendScale
+	scaleEnds   = "scaled FinishScale MatchingReadback ConfirmReady"
+	otherPools  = "ReapplyOtherPools " + first
+	lostRunner  = first + createPattern + " KillRunner active "
+	takeAgain   = " ReapplyTakeover " + first
+	takeAgainAs = " ReapplyTakeoverOtherPools " + first
 )
 
 type family struct {
@@ -337,18 +361,56 @@ func coreFamilies() []family {
 		{"original-arrives-too-late", []string{first + "Send " + hardStop + createPattern + " Expire " + activePattern}},
 		{"admitted-before-exit", []string{first + createPattern + " " + hardStop + activePattern,
 			first + createPattern + " KillRunner active Reapply " + first + confirmPattern}},
-		{"pool-mismatch", []string{
-			first + createPattern + " KillRunner ReapplyDifferentPools LookupFirstRefusesPools",
-			first + createPattern + " KillRunner active ReapplyDifferentPools LookupFirstRefusesPools",
-			first + "Send KillRunner Deliver ReapplyDifferentPools LookupFirstRefusesPools",
-			first + "Send KillRunner ReapplyDifferentPools " + first + "Send Deliver Receive LookupRefusesPools",
-			first + dropPattern + " " + dropPattern + " Send KillRunner ReapplyDifferentPools " +
-				first + "Send Deliver Receive LookupRefusesPools",
+		{"takeover-scale", []string{
+			first + createPattern + " KillRunner " + otherPools + "active " + scaleOpen + scaleEnds,
+			lostRunner + otherPools + scaleOpen + scaleEnds,
+			first + "Send KillRunner Deliver " + otherPools + "active " + scaleOpen + scaleEnds,
+		}},
+		// An earlier create succeeds between this apply's lookup and its create
+		// request. The platform returns 409 to the second request.
+		{"takeover-after-conflict", []string{
+			first + "Send KillRunner " + otherPools + claimPattern + " active " + scaleOpen + scaleEnds,
+			first + dropPattern + " " + dropPattern + " Send KillRunner " + otherPools + claimPattern + " active " + scaleOpen + scaleEnds,
+			first + "Send " + hardStop + claimPattern + " StopTakeover" + takeAgain + activePattern,
+		}},
+		// A takeover stopped at each step, then the next plain apply.
+		{"takeover-stop", []string{
+			first + createPattern + " " + hardStop + "StopTakeover" + takeAgain + activePattern,
+			first + createPattern + " KillRunner " + otherPools + "StopTakeover active" + takeAgain + scaleOpen + scaleEnds,
+			lostRunner + "Reapply " + first + "ObserveReady StopTakeover" + takeAgain + confirmPattern,
+			lostRunner + otherPools + "ObserveReady StopTakeover" + takeAgain + scaleOpen + scaleEnds,
+			lostRunner + otherPools + differs + "StopTakeover" + takeAgain + scaleOpen + scaleEnds,
+			lostRunner + otherPools + differs + "CheckScale StopTakeover" + takeAgain + scaleOpen + scaleEnds,
+			lostRunner + otherPools + differs + "CheckScale StopWithTheScaleLanded" + takeAgain + "scaled " + confirmPattern,
+			lostRunner + otherPools + scaleOpen + "StopTakeover scaled" + takeAgain + confirmPattern,
+			lostRunner + otherPools + scaleOpen + "StopTakeover scaled" + takeAgainAs + scaleOpen + scaleEnds,
+		}},
+		{"takeover-scale-refused", []string{lostRunner + otherPools + scaleOpen + "scale-refused FinishScale"}},
+		{"takeover-other-identity", []string{
+			lostRunner + otherPools + differs + "OtherScaleRead",
+			lostRunner + "Reapply " + first + "ObserveReady OtherReadback RejectReadback",
+			lostRunner + otherPools + scaleOpen + "scaled FinishScale OtherReadback RejectReadback",
+		}},
+		{"takeover-refused-readback", []string{
+			lostRunner + "Reapply " + first + "ObserveReady GoneReadback RejectReadback",
+			lostRunner + "Reapply " + first + "ObserveReady ForbiddenReadback RejectReadback",
+		}},
+		// The platform accepts the earlier create after this apply loses its own create
+		// response.
+		{"late-create-other-pools", []string{
+			first + "Send KillRunner " + otherPools + "Send Drop Deliver Lookup active " + scaleOpen + scaleEnds,
+			first + "Send KillRunner " + otherPools + dropPattern + " " + claimPattern + " active " + scaleOpen + scaleEnds,
 		}},
 		{"graceful-stop", []string{first + createPattern + " " + heldStop + " " + activePattern,
 			first + createPattern + " KeepInterrupted active Reapply " + confirmPattern}},
-		{"cancel-during-reapply", []string{first + createPattern + " " + heldStop + " CancelOperation cancelled KeepCancelled"}},
-		{"cancel-before-reapply", []string{first + createPattern + " KeepInterrupted CancelOperation cancelled Reapply KeepCancelled"}},
+		{"cancel-during-reapply", []string{first + createPattern + " " + heldStop + " CancelOperation cancelled RecordFailure " + replaces + " " + activePattern}},
+		{"cancel-before-reapply", []string{first + createPattern + " KeepInterrupted CancelOperation cancelled " + replaces + " " + activePattern}},
+		// Between planning the replacement and deleting the cluster, the cluster
+		// recovers or another tool reuses its ID.
+		{"replacement-overtaken", []string{
+			first + createPattern + " KeepInterrupted CancelOperation cancelled PlanReplacement RepairFailed ReplaceFailed ReapplyOvertaken " + confirmPattern,
+			first + createPattern + " KeepInterrupted CancelOperation cancelled PlanReplacement ReuseTaintedID ReplaceFailed ReapplyOvertaken LookupFirst",
+		}},
 		{"completion-wins", []string{first + createPattern + " " + heldStop + " CancelOperation " + activePattern,
 			first + createPattern + " KeepInterrupted CancelOperation active Reapply " + confirmPattern}},
 		{"response-lost", lost("Send LostAdmission Lookup "+activePattern, 0, 1, 2)},
@@ -366,8 +428,8 @@ func coreFamilies() []family {
 			hardStop + createPattern + " active ObserveReady ForbiddenReadback RejectReadback",
 		}},
 		{"tokenless-replacement", []string{
-			createPattern + " active ObserveReady OtherReadback RejectReadback DestroyTainted " + createPattern + " " + activePattern,
-			createPattern + " active ObserveReady OtherReadback RejectReadback ReuseTaintedID DestroyTainted " + createPattern + " Lookup",
+			first + createPattern + " active ObserveReady OtherReadback RejectReadback DestroyTainted " + first + createPattern + " " + activePattern,
+			first + createPattern + " active ObserveReady OtherReadback RejectReadback ReuseTaintedID DestroyTainted LookupFirst",
 		}},
 	}
 }
@@ -375,7 +437,7 @@ func coreFamilies() []family {
 func boundaryFamilies() []family {
 	return []family{
 		{"provisional-failure", []string{first + createPattern + " " + heldStop + " provisional " + activePattern}},
-		{"persistent-failure", []string{first + createPattern + " " + heldStop + " failed RecordFailure"}},
+		{"persistent-failure", []string{first + createPattern + " " + heldStop + " failed RecordFailure " + replaces + " failed RecordFailure"}},
 		{"transport-outage", []string{hardStop + dropPattern + " " + dropPattern + " " + dropPattern}},
 	}
 }
@@ -418,11 +480,10 @@ func (s traceSearch) successors(node string, index int) []step {
 	var out []step
 	if index == len(s.words) {
 		current := s.m.states[node]
-		// A refused claim ends the apply while the platform may still settle
-		// the original create on its own.
+		// These phases end an apply, and only the next one goes on from there.
 		phase := text(current, "phase")
 		if len(s.m.edges[node]) == 0 || phase == "identity-unconfirmed" ||
-			phase == "pool-refused" && number(current, "outstanding") == 0 {
+			phase == "takeover-stopped" && number(current, "outstanding") == 0 {
 			out = []step{{"", node}}
 		}
 	}
@@ -471,21 +532,8 @@ func createCases(baseline, boundaries machine, seed uint64, rounds int) ([]map[s
 		cases = append(cases, mixed)
 	}
 	rng.Shuffle(len(cases), func(i, j int) { cases[i], cases[j] = cases[j], cases[i] })
-	const poolRecovery = first + createPattern + " KillRunner active ReapplyDifferentPools LookupFirstRefusesPools " +
-		"ReapplyMatchingPools " + first + confirmPattern
-	trace, err := selectTrace(baseline, poolRecovery, rng, "absent")
-	if err != nil {
-		return nil, err
-	}
-	cases = append(cases, map[string]any{"name": "pool-refusal-recovery", "family": "pool-refusal-recovery", "trace": trace})
 	if err := coversEveryAction(cases, baseline, boundaries); err != nil {
 		return nil, err
-	}
-	// The protocol driver uses the next plan to start each Reapply stage.
-	for _, point := range trace {
-		if text(point, "action") == "ReapplyMatchingPools" {
-			point["action"] = "Reapply"
-		}
 	}
 	return cases, nil
 }
@@ -934,15 +982,41 @@ func (m machine) gracefulReplacement(path []step) ([]step, error) {
 	return path, nil
 }
 
-const providerTests = "./internal/provider"
+const (
+	providerTests = "./internal/provider"
+	createTest    = "TestClusterCreateModelReplay"
+)
 
 var (
 	lifecycleTests = []string{"TestClusterDestroyModelReplay", "TestGroupScaleModelReplay",
-		"TestClusterDeleteReceiptDecision", "TestClusterReceiptLoss", "TestClusterClaimTransfersItsReceiptBeforeReplacementCleanup"}
+		"TestDestroySendsNothingToAnotherClusterUnderTheID", "TestClusterTagLoss", "TestAStoppedClusterTakeoverIsFinishedByTheNextApply"}
 	identityTests = []string{"TestAnInstanceGroupCreateKeepsTheUIDItWasAnswered",
 		"TestAnInstanceGroupDestroyLeavesAGroupMadeSinceThePlan", "TestADestroyLeavesAnObjectMadeSinceThePlan",
 		"TestInstanceGroupReplacementTimingReplay"}
 )
+
+// TestTheReplayedTestsExist detects renamed or deleted tests referenced by the
+// model run. Without this check, go test would exit 0 even if -run matched no
+// tests.
+func TestTheReplayedTestsExist(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("..", providerTests, "*_test.go"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no provider tests found: %v", err)
+	}
+	var source strings.Builder
+	for _, file := range files {
+		content, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source.Write(content)
+	}
+	for _, name := range slices.Concat([]string{createTest}, lifecycleTests, identityTests) {
+		if !strings.Contains(source.String(), "\nfunc "+name+"(") {
+			t.Errorf("the model run names %s, and no provider test has that name", name)
+		}
+	}
+}
 
 // replay runs the provider's replay tests on the generated traces, and the
 // identity checks of an instance group against another tool's group, keeping
@@ -956,7 +1030,7 @@ func replay(t *testing.T, out string, seed uint64) {
 	lifecycle := "FORMAL_LIFECYCLE_JSON=" + filepath.Join(out, "lifecycle.json")
 	identity := "FORMAL_REPLACEMENT_REPLAY=1"
 	t.Run("create", func(t *testing.T) {
-		goTest(t, out, "create", providerTests, []string{scripts}, true, "-run", "^TestClusterCreateModelReplay$")
+		goTest(t, out, "create", providerTests, []string{scripts}, true, passing(createTest, known)...)
 	})
 	t.Run("lifecycle", func(t *testing.T) {
 		for _, test := range lifecycleTests {
@@ -973,7 +1047,7 @@ func replay(t *testing.T, out string, seed uint64) {
 		}
 	})
 	t.Run("known failures", func(t *testing.T) {
-		stillFailing(t, out, providerTests, []string{lifecycle, identity}, known, says)
+		stillFailing(t, out, providerTests, []string{scripts, lifecycle, identity}, known, says)
 	})
 }
 

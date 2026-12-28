@@ -6,43 +6,54 @@ Status: Accepted
 
 A transport failure can leave a create's outcome unknown. Another create sent without an ownership check can duplicate an object or adopt one made elsewhere. The platform makes a create safe to repeat only when it names its id: a second create with the same id answers 409 and makes nothing. An id can also be reused after its object is deleted.
 
+A run can stop at any request. What it saved until then has to be right for the next run, which may be a plain apply or a destroy without anybody watching.
+
 ## Decision
 
-For a resource that accepts an `id`, every create names it. Resolve a lost or refused answer by reading the object back and comparing ownership evidence before adopting it. Bind each row to the object's uid as soon as the platform names it, and drop a row whose id now holds another object rather than adopting it. Record the id for generated IDs and confirmed ownership paths so the next run can settle it. An unresolved create with a configured ID records nothing and refuses adoption. A webhook has a server-assigned UUID. Its list-and-import recovery checks for an identical URL and event set before create.
+For a resource that accepts an `id`, every create names it, and the name comes from the configuration. It's the configured ID, or one derived from `create_token`. With neither, the plan warns and the apply sends nothing. A webhook has a server-assigned UUID. Its create checks the list for an identical URL and event set first.
 
-Clusters, networks, and security groups can recover an interrupted create without import. The provider requires the platform to return the object's UID and an exact match for the configured `create_token`. An object with missing or mismatched ownership evidence requires import.
-
-A token links a retry to its first create. The platform shows tokens on reads, so use a new `create_token` for each new object, including after a destroy. The provider requires the original token, scope, UID, and applicable claim checks before recording an object. A cluster claim requires all node pool IDs and counts to match the configuration. The provider applies supported in-place edits after recovery and before final success. The [cluster create request](../../internal/k0rdent/types.gen.go#L4914) accepts an API-server audit policy. The [cluster read response](../../internal/k0rdent/types.gen.go#L4670) omits it, so a retry cannot verify the audit policy on a token match.
+1. A row belongs to one UID. Every write and every delete checks it first. The create token isn't checked again after that. If another UID has the id, the row goes and nothing is sent.
+2. An object that state doesn't hold is taken over only with proof. That's the exact `create_token` in its tag, the ID derived from the token for a kind without tags, or its UID in `adopt_uid`. If `create_token` is set and the object carries another token, `adopt_uid` doesn't help.
+3. A takeover saves its row last. It first waits for the object and sends the changes that are still open. If anything stops it, there's an error and no row, so nothing is tainted, and the next plain apply does it again. The exception is an object whose create provably failed. It gets a row, so that rule 5 applies. A setting that can't change in place has to match, and the refusal names it.
+4. A create of this run that's interrupted, or that times out with `on_create_timeout = "keep"`, saves an untainted row that isn't ready. The next apply waits for the same object. Without `keep`, a timeout taints the row.
+5. An object whose create provably failed or was cancelled is replaced by the next normal plan. Without proof nothing is replaced, and the error says so.
+6. `adopt_only` on a cluster sends nothing and doesn't fail when there's nothing to record. It records this configuration's cluster or an empty row.
+7. What the platform shows about an object warns at plan and refuses at apply. `terraform destroy` makes a normal plan first, so an error there would block it.
 
 ### IDs derived from a create token
 
 Network, subnet, security group, VPC peering, file store, and project can omit `id` and supply `create_token`. Their ID is `tf-` and the first 16 hex digits of SHA-256 over the project scope, region, resource type and token, in that order. Each UTF-8 value is prefixed by its byte length as an unsigned varint. A project's organization is its scope. A retry derives the same ID, checks it before POST, and uses the conflict read if another request wins the race.
 
-A create that finds an existing subnet, VPC peering, file store, or project gives its import command and writes no state. If a create loses its answer and the ID was generated at random by this apply, a read can recover that object within the same apply. Subnets and VPC peerings have no tag update operation, and file stores and projects have no tag field. Each derived ID still locates the original object, and the provider still refuses duplicate reservations within one run.
+A file store and a project have no tags, so the derived ID is itself the proof. Before the object exists, only the holder of the token can compute it. Networks, subnets, security groups and VPC peerings have a tag, and there the tag has to match.
 
-Network and security group adoption rotates the object's create receipt, with either an explicit or a derived ID. A regular cluster claim transfers its receipt before returning success. An unsettled claim fails retryably with no new state row, leaving the original state copy intact. Delete compares the receipt and UID to the recorded values before sending a write. Within one CLI run, a delete and a claim take turns on an object from the ownership read to the platform's answer, so a claim can't land between a delete's last read and its request. Addresses of one provider share a lock in memory. Provider aliases share one through the reservation store, so they take no turns when that store can't open. Two runs that start apart never share it. Cluster, network and security group state also keeps a receipt digest for tainted replacements, whose delete plan can omit private data. An earlier copy loses permission to delete after the later claim completes its receipt transfer.
+### What the evidence can't show
 
-When both inputs are omitted, Create still chooses a random ID. The plan warns that a retry after lost state will choose another ID.
+A create token is a tag that anyone who can read the object can copy. Two configurations that set the same token count as one deployment. The [cluster create request](../../internal/k0rdent/types.gen.go#L4914) accepts an API-server audit policy. The [cluster read response](../../internal/k0rdent/types.gen.go#L4670) omits it, so a takeover can't compare it.
 
-A network's create token is a tag anyone who can tag objects in the project can copy. Recovery requires the reported fabric settings to match the planned create. Omitting EVPN DNS servers asks for an empty list, and omitting MTU asks for no MTU. InfiniBand partition names and PKeys must match exactly, including omission. A backend that reports a different PKey requires import. Omitting the NVLink partition asks for no reported partition. An unrequested value or a PKey mismatch fails with "already exists", gives the import command and leaves state empty.
-
-The provider can still claim a network when the platform chooses an EVPN VLAN or applies InfiniBand flag defaults. It warns when the platform reports values for those settings and the configuration leaves them to the platform.
-
-A cluster create can return HTTP 201 with an unreadable receipt. The provider uses a read to confirm the cluster's identity before saving it.
+The API's delete takes no UID, so an object that's replaced between the last check and the delete can be deleted in its place. No provider can close that gap.
 
 ## Rejected alternatives
 
 Blind create retries, adoption by display name and immediate failure after a lost response. They can duplicate, capture or strand resources.
 
-Requiring the create UID before an instance group can adopt would prevent
-recovery with a plain apply if the runner disappears before saving the UID.
-The ID is `tf-` followed by 64 bits from `crypto/rand`, written in hex.
-Other callers can't predict the ID before our create lands.
-[`create_converge.go:61`](../../internal/provider/create_converge.go#L61),
-[`randomHex` in `derived_create_reservation.go:22`](../../internal/provider/derived_create_reservation.go#L22).
+A second tag that each takeover rewrites, so that an older copy of the state loses the object. A run that was stopped after it wrote the tag and before it saved state left an object that no state could change or delete. The UID ties a row to its object without a write.
+
+A random ID when the configuration names none. The next run can't compute it after a lost state, so it makes a second object.
+
+A row saved before the takeover is finished. Terraform taints it when the apply fails, and the next apply deletes a healthy object.
+
+Reservation files that let provider processes take turns. They need a private directory on every runner, and don't help between two runs.
 
 ## Consequences
 
-Each row keeps its object's uid in private state and in its `uid` attribute. Terraform plans the replacement of a tainted object with no private data, so the delete half reads the attribute. A network or security group also keeps `create_receipt_digest`, because create-before-destroy with an unchanged token claims the same object and the uid alone can't show that. A cluster, network or security group also keeps `create_token_digest`, a SHA-256 digest that shows whether another deployment has put its own token on the object. State from before that attribute reads null there. Until a refresh fills it, a tainted replacement binds the token it reads, as before. A row with neither uid is refused, since taking the live object's uid could delete another object under a reused ID. Tests simulate a lost response before, during and after the object is made.
+Each row keeps its object's uid in private state and in its `uid` attribute. Terraform plans the replacement of a tainted object with no private data, so the delete half reads the attribute. A row with neither uid is refused, since taking the live object's uid could delete another object under a reused ID. [v0.1.0 could leave such a row](../design/shared-lifecycle.md#object-identity), and the provider recovers it by comparing the object with everything the row recorded.
 
-Governed code: [create_converge.go](../../internal/provider/create_converge.go), [create_guard.go](../../internal/provider/create_guard.go), [own_object.go](../../internal/provider/own_object.go) and [create_finish_internal_test.go](../../internal/provider/create_finish_internal_test.go).
+An object whose create carried no token needs one manual step after a lost state, the `adopt_uid` line. The plan and the refused apply give it.
+
+Provider aliases run in separate processes and can't see each other's rows. One token in two aliases can put one object at two addresses.
+
+With `create_before_destroy` and an unchanged token, the replacement takes the same object over. A run that's stopped between the two halves leaves two rows with one UID. The next run can delete the object if it can't see both.
+
+`internal/ownership` holds the decisions as a table: every kind, row, live state, proof and command, with the end it has to reach. A test runs every cell.
+
+Governed code: [create_found.go](../../internal/provider/create_found.go), [create_proof.go](../../internal/provider/create_proof.go), [create_transfer.go](../../internal/provider/create_transfer.go), [create_finish.go](../../internal/provider/create_finish.go), [planned_ids.go](../../internal/provider/planned_ids.go), [own_object.go](../../internal/provider/own_object.go) and [table.go](../../internal/ownership/table.go).

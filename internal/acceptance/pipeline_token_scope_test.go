@@ -56,9 +56,9 @@ func TestAccPipeline_CreateTokenChecksProjectAndRegion(t *testing.T) {
 
 func pipelineTokenScopeReal(t *testing.T) {
 	t.Helper()
-	owner := newPipelineRun(t, "token-scope", false)
+	owner := newPipelineRun(t, "token-scope")
 	defer owner.verifyBackend()
-	uid := owner.create(true)
+	uid := owner.create()
 
 	otherRegion := realOr(realOtherRegion, "eu-west-1")
 	if otherRegion == accRegion {
@@ -97,12 +97,7 @@ func pipelineTokenScopeReal(t *testing.T) {
 				out, _ := fresh.plan("wrong-scope", 1)
 				mustSay(t, "region refusal", out, "The cluster type is in another region", scope.region, accRegion)
 			} else {
-				_, plan := fresh.plan("wrong-scope", 0)
-				if len(pipelineManagedChanges(plan)) != 0 {
-					t.Fatal("the matching token escaped its ID or project and planned an adoption")
-				}
-				fresh.apply("wrong-scope")
-				fresh.requireNoManagedState()
+				fresh.recordsNothing("wrong-scope", "There is no cluster")
 			}
 			for _, req := range fresh.recorder.snapshot()[start:] {
 				if req.method != http.MethodGet && strings.Contains(req.path, "/compute/clusters") {
@@ -116,7 +111,7 @@ func pipelineTokenScopeReal(t *testing.T) {
 		})
 	}
 	owner.adopt()
-	owner.destroy(1, uid)
+	owner.destroy(uid)
 }
 
 func useKindTokenScopeCredential(t *testing.T, run *cliRun) {

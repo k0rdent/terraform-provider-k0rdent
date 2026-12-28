@@ -17,6 +17,21 @@ type upgradePoolBase struct {
 	ids           []string
 	initialRef    string
 	reachedNewRef bool
+	// want contains the planned counts. running identifies the operation in
+	// progress at plan time. If it moves a count toward the target, that count
+	// becomes the new baseline.
+	want    map[string]int64
+	running runningOperation
+}
+
+func (b *upgradePoolBase) follow(live cluster.Observation) {
+	counts := live.SettledSizes().ByID
+	for _, id := range b.ids {
+		target, planned := b.want[id]
+		if current, present := counts[id]; planned && present && b.running.movedPool(live, target, b.counts[id], current) {
+			b.counts[id] = current
+		}
+	}
 }
 
 func upgradePoolBaseFrom(ctx context.Context) *upgradePoolBase {

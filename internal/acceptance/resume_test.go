@@ -208,6 +208,16 @@ func mustSay(t *testing.T, step, out string, wants ...string) {
 // other objects on the same collection.
 func checkSingleCreate(t *testing.T, c *cliRun, collection string) func() {
 	t.Helper()
+	creates := countCreates(t, c, collection)
+	return func() {
+		t.Helper()
+		creates(1)
+	}
+}
+
+// countCreates counts this workspace's POSTs to a collection, and no other's.
+func countCreates(t *testing.T, c *cliRun, collection string) func(want int32) {
+	t.Helper()
 	var creates atomic.Int32
 	proxyClusterRequests(t, c, nil, func(_ http.ResponseWriter, req *http.Request) bool {
 		if req.Method == http.MethodPost && req.URL.Path == collection {
@@ -215,10 +225,10 @@ func checkSingleCreate(t *testing.T, c *cliRun, collection string) func() {
 		}
 		return false
 	})
-	return func() {
+	return func(want int32) {
 		t.Helper()
-		if n := creates.Load(); n != 1 {
-			t.Errorf("workspace sent %d POSTs to %s, want one", n, collection)
+		if n := creates.Load(); n != want {
+			t.Errorf("workspace sent %d POSTs to %s, want %d", n, collection, want)
 		}
 	}
 }

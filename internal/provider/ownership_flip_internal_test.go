@@ -9,29 +9,34 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
+// flipRun uses a timeout long enough to allow for host load. Tests that depend
+// on the timeout expiring use a virtual clock.
 func flipRun(t *testing.T, k string, p *slowPlatform) *protocolRun {
 	kind := pendingKinds()[k]
 	cfg := kind.plan(t, kind.build(&Meta{}))
 	cfg[createTokenAttribute] = str("token")
 	h := p.handler()
 	if k == "cluster" {
-		h = (claimAccessCase{}).server(t, h).Config.Handler
+		h = (claimAccessCase{}).handler(t, h)
 		cfg[onCreateTimeoutAttribute] = str("keep")
 	}
-	return newProtocolRunWithProvider(t, "http://127.0.0.1", resumableKinds[k], cfg, map[string]string{"create": "90ms", "update": "90ms", "delete": "90ms"}, &protocolHandlerProvider{aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}, handler: h, t: t})
+	return newProtocolRunWithProvider(t, "http://127.0.0.1", resumableKinds[k], cfg, map[string]string{"create": "30s", "update": "30s", "delete": "30s"}, &protocolHandlerProvider{aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}, handler: h, t: t})
 }
 
 func flipCaseAdopt(t *testing.T) {
 	for _, mode := range []string{"same", "token", "uid", "id", "404", "403"} {
-		t.Run(mode, func(t *testing.T) { runAdoptFlip(t, mode) })
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			runAdoptFlip(t, mode)
+		})
 	}
 }
 
@@ -45,29 +50,45 @@ func runAdoptFlip(t *testing.T, mode string) {
 		t.Fatal(f.diags)
 	}
 	r.config = withValues(t, r.config, map[string]tftypes.Value{adoptOnlyAttribute: tftypes.NewValue(tftypes.Bool, true)})
-	pl := r.legacyAdoptCreatePlan()
 	n := 0
 	p.answer = func(req *http.Request, _ map[string]any) {
 		answerAdoptFlip(p, mode, req, &n)
 	}
-	g := r.apply(t.Context(), null, pl)
-	if !g.state.IsNull() || len(diagnosticErrors(g.diags)) == 0 {
-		t.Errorf("unverified adoption or duplicate authority for %s", mode)
-	}
-	if !g.state.IsNull() && len(diagnosticErrors(g.diags)) == 0 {
-		switch mode {
-		case "same":
-			r.destroy(f.state, f.private)
-		case "token":
-			r.destroy(g.state, g.private)
+	// The plan reads the cluster before the change. The apply
+	// reads it afterwards.
+	g := r.apply(t.Context(), null, r.plan(null, nil))
+	uid := map[string]tftypes.Value{"same": recoveryValue(t, f.state, "uid"), "uid": str(otherDeleteUID)}[mode]
+	switch failed := len(diagnosticErrors(g.diags)) != 0; {
+	case mode == "403":
+		if !failed || !g.state.IsNull() {
+			t.Errorf("a refused read left the row %s: %s", g.state, protoDiagText(g.diags))
 		}
-		t.Errorf("DELETE=%d", p.sent("DELETE", ""))
+		return
+	case failed || g.state.IsNull():
+		t.Fatalf("the adoption failed: %s", protoDiagText(g.diags))
+	case uid.IsNull() != recoveryValue(t, g.state, "uid").IsNull(), !uid.IsNull() && !recoveryValue(t, g.state, "uid").Equal(uid):
+		t.Errorf("recorded the UID %s, want %s", recoveryValue(t, g.state, "uid"), uid)
+	}
+	// The older row doesn't authorize changes to an object this process took
+	// over or couldn't identify.
+	r.destroy(f.state, f.private)
+	if n := p.sent("DELETE", ""); n != 0 {
+		t.Errorf("the older row's destroy sent %d deletes", n)
+	}
+	r.destroy(g.state, g.private)
+	want := 0
+	if !uid.IsNull() {
+		want = 1
+	}
+	if n := p.sent("DELETE", ""); n != want {
+		t.Errorf("the new row's destroy sent %d deletes, want %d", n, want)
 	}
 }
 
 func flipCaseStale(t *testing.T) {
 	for _, k := range []string{"cluster", "security group", "network"} {
 		t.Run(k, func(t *testing.T) {
+			t.Parallel()
 			p, _ := resumableRun(t, k)
 			p.createState = "active"
 			r := flipRun(t, k, p)
@@ -78,11 +99,7 @@ func flipCaseStale(t *testing.T) {
 			}
 			r.config = withValues(t, r.config, map[string]tftypes.Value{"description": str("old edit")})
 			pl := r.plan(f.state, f.private)
-			r2 := flipRun(t, k, p)
-			g := r2.apply(t.Context(), null, r2.plan(null, nil))
-			if g.state.IsNull() || len(diagnosticErrors(g.diags)) > 0 {
-				t.Fatal(g.diags)
-			}
+			p.setField("uid", otherDeleteUID)
 			before := p.sent("PATCH", "")
 			o := r.apply(t.Context(), f.state, pl)
 			if n := p.sent("PATCH", "") - before; n != 0 || len(diagnosticErrors(o.diags)) == 0 {
@@ -99,6 +116,7 @@ func flipCaseStale(t *testing.T) {
 func flipCaseNoPrivate(t *testing.T) {
 	for _, k := range []string{"cluster", "security group", "network", "file store", "instance group", "subnet", "VPC peering"} {
 		t.Run(k, func(t *testing.T) {
+			t.Parallel()
 			p, r := resumableRunWithTimeouts(t, k, nil)
 			f := interruptedCreate(r, p)
 			if f.state.IsNull() {
@@ -123,7 +141,10 @@ func flipCaseNoPrivate(t *testing.T) {
 func flipCaseFinalClaim(t *testing.T) {
 	for _, k := range []string{"security group", "network"} {
 		for _, mode := range []string{"deleting", "failed", "updating"} {
-			t.Run(k+"/"+mode, func(t *testing.T) { runFinalClaimFlip(t, k, mode) })
+			t.Run(k+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				runFinalClaimFlip(t, k, mode)
+			})
 		}
 	}
 }
@@ -154,8 +175,13 @@ func runFinalClaimFlip(t *testing.T, k, mode string) {
 }
 
 func flipCaseClaimRace(t *testing.T) {
-	for _, mode := range []string{"failed", "deleting", "updating", "lateGroups", "stealReceipt", "postFailure"} {
-		t.Run(mode, func(t *testing.T) { runClaimRaceFlip(t, mode) })
+	for _, mode := range []string{"failed", "deleting", "updating", "lateGroups", "stealToken", "postFailure"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			// After postFailure's write the cluster never settles, so only the
+			// limit ends its wait.
+			synctest.Test(t, func(t *testing.T) { runClaimRaceFlip(t, mode) })
+		})
 	}
 }
 
@@ -168,7 +194,8 @@ func runClaimRaceFlip(t *testing.T, mode string) {
 	if f.state.IsNull() {
 		t.Fatal(f.diags)
 	}
-	old, _ := platformReceipt(p)
+	p.setField("displayName", "before the takeover")
+	r.config = withValues(t, r.config, map[string]tftypes.Value{nameDisplayName: str("the takeover's")})
 	if mode != "lateGroups" {
 		r.config = withValues(t, r.config, map[string]tftypes.Value{onCreateTimeoutAttribute: str("taint")})
 	}
@@ -178,23 +205,31 @@ func runClaimRaceFlip(t *testing.T, mode string) {
 		answerClaimRaceFlip(p, mode, req, b, &n)
 	}
 	g := r.apply(t.Context(), null, pl)
-	curr, _ := platformReceipt(p)
-	transferred := mode == "lateGroups" || mode == "postFailure"
+	if mode == "failed" {
+		if p.sent("PATCH", "") != 0 || len(diagnosticErrors(g.diags)) == 0 || !g.state.IsNull() {
+			t.Errorf("want an error, no row and no change sent: %s", protoDiagText(g.diags))
+		}
+		return
+	}
+	written := mode == "lateGroups" || mode == "postFailure"
 	want := 0
-	if transferred {
+	if written {
 		want = 1
 	}
-	if p.sent("PATCH", "") != want || len(diagnosticErrors(g.diags)) == 0 || transferred == g.state.IsNull() || transferred && old == curr {
-		t.Errorf("PATCH=%d null=%v changed=%v: %s", p.sent("PATCH", ""), g.state.IsNull(), old != curr, protoDiagText(g.diags))
+	if p.sent("PATCH", "") != want || len(diagnosticErrors(g.diags)) == 0 || !g.state.IsNull() {
+		t.Errorf("PATCH=%d null=%v: %s", p.sent("PATCH", ""), g.state.IsNull(), protoDiagText(g.diags))
 	}
-	if !transferred {
+	if !written {
 		checkNullAdvice(t, protoDiagText(g.diags))
 	}
 }
 
 func flipCaseProven(t *testing.T) {
 	for _, mode := range []string{"pollUID", "pollNoUID", "pollToken", "final404", "short403", "plain404", "shortSparse404", "finalUID", "poll403"} {
-		t.Run(mode, func(t *testing.T) { runProvenFlip(t, mode) })
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			runProvenFlip(t, mode)
+		})
 	}
 }
 
@@ -217,7 +252,10 @@ func runProvenFlip(t *testing.T, mode string) {
 
 func flipCaseSecond(t *testing.T) {
 	for _, k := range []string{"security group", "network", "file store", "instance group"} {
-		t.Run(k, func(t *testing.T) { runSecondFlip(t, k) })
+		t.Run(k, func(t *testing.T) {
+			t.Parallel()
+			runSecondFlip(t, k)
+		})
 	}
 }
 
@@ -255,26 +293,27 @@ func runSecondFlip(t *testing.T, k string) {
 	}
 }
 
-func flipCaseUnprovenDelete(t *testing.T) {
-	for _, kind := range unprovenKinds()[:2] {
+func flipCaseHeldDelete(t *testing.T) {
+	for _, kind := range namedKinds()[:2] {
 		t.Run(kind.name, func(t *testing.T) {
-			r, p, c := runUnconfirmedCreate(t, kind)
-			p.readAs(namesIt)
-			base := kind.body
-			p.kind.body = func(id string) map[string]any {
-				b := base(id)
-				if p.reads > 1 {
-					b["uid"] = unprovenOtherUID
-				}
-				return b
-			}
-			resp := resource.DeleteResponse{State: c.State, Private: c.Private}
-			r.Delete(t.Context(), resource.DeleteRequest{State: c.State, Private: c.Private}, &resp)
-			deletes, writes := p.sends()
-			if p.reads < 2 || deletes != 0 || writes != 0 {
+			t.Parallel()
+			r, p, state := heldNamedRow(t, kind, func(body map[string]any) { body["uid"] = namedOtherUID })
+			resp := resource.DeleteResponse{State: state}
+			r.Delete(t.Context(), heldDelete(t, state, namedOurUID), &resp)
+			if deletes, writes := p.sends(); p.reads < 2 || deletes != 0 || writes != 0 {
 				t.Errorf("reads=%d DELETE=%d writes=%d", p.reads, deletes, writes)
 			}
 		})
+	}
+}
+
+func flipProjectUpdate(t *testing.T, field string) {
+	r, p, state := heldNamedRow(t, namedKinds()[0], func(body map[string]any) {
+		body[field] = map[string]any{"uid": namedOtherUID, "organizationId": "another", "status": "deleting"}[field]
+	})
+	resp := updateNamed(t, r, state, namedOurUID)
+	if _, n := p.sends(); p.reads < 2 || n != 0 || !resp.Diagnostics.HasError() {
+		t.Errorf("%s flip after %d reads PATCH=%d", field, p.reads, n)
 	}
 }
 
@@ -284,7 +323,10 @@ func flipCaseResend(t *testing.T) {
 			if status == 409 && k != "security group" {
 				continue
 			}
-			t.Run(k+http.StatusText(status), func(t *testing.T) { runResendFlip(t, k, status) })
+			t.Run(k+http.StatusText(status), func(t *testing.T) {
+				t.Parallel()
+				runResendFlip(t, k, status)
+			})
 		}
 	}
 }
@@ -313,7 +355,7 @@ func runResendFlip(t *testing.T, k string, status int) {
 		p.handler().ServeHTTP(w, req)
 	}))
 	defer server.Close()
-	r := newProtocolRun(t, server.URL, resumableKinds[k], cfg, map[string]string{"update": "3s"})
+	r := newProtocolRun(t, server.URL, resumableKinds[k], cfg, map[string]string{"update": "30s"})
 	f := interruptedCreate(r, p)
 	s, pr := r.read(f.state, f.private)
 	r.config = withValues(t, r.config, map[string]tftypes.Value{"description": str("wanted")})
@@ -326,15 +368,18 @@ func runResendFlip(t *testing.T, k string, status int) {
 }
 
 func flipCaseClaimMoreWrites(t *testing.T) {
-	for _, mode := range []string{"receipt", "access", "scope", "del"} {
-		t.Run(mode, func(t *testing.T) { runClaimMoreWritesFlip(t, mode) })
+	for _, mode := range []string{"token", "access", "scope", "del"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			runClaimMoreWritesFlip(t, mode)
+		})
 	}
 }
 
 func runClaimMoreWritesFlip(t *testing.T, mode string) {
 	p := hardwarePlatform(t, "cluster")
 	p.settle()
-	p.body["tags"] = map[string]any{createTokenTag(): "token", derivedOwnershipTag: "prior"}
+	p.body["tags"] = map[string]any{createTokenTag(): "token"}
 	r := flipRun(t, "cluster", p)
 	null := tftypes.NewValue(r.obj, nil)
 	r.config = withValues(t, r.config, map[string]tftypes.Value{"security_groups": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("sg1")})})
@@ -347,14 +392,17 @@ func runClaimMoreWritesFlip(t *testing.T, mode string) {
 	if mode == "scope" {
 		want = 0
 	}
-	if p.sent("PATCH", "") != want || len(diagnosticErrors(g.diags)) == 0 || g.state.IsNull() != (want == 0) {
+	if p.sent("PATCH", "") != want || len(diagnosticErrors(g.diags)) == 0 || !g.state.IsNull() {
 		t.Errorf("PATCH=%d null=%v", p.sent("PATCH", ""), g.state.IsNull())
 	}
 }
 
 func flipCaseMissingPrivateRefresh(t *testing.T) {
 	for _, k := range []string{"cluster", "network", "security group"} {
-		t.Run(k, func(t *testing.T) { runMissingPrivateRefreshFlip(t, k) })
+		t.Run(k, func(t *testing.T) {
+			t.Parallel()
+			runMissingPrivateRefreshFlip(t, k)
+		})
 	}
 }
 
@@ -370,15 +418,9 @@ func runMissingPrivateRefreshFlip(t *testing.T, k string) {
 	if f.state.IsNull() {
 		t.Fatal(f.diags)
 	}
+	p.setField("uid", otherDeleteUID)
 	if k == "cluster" {
-		p.body["uid"] = otherDeleteUID
-		p.body["tags"] = map[string]any{}
-	} else {
-		r2 := flipRun(t, k, p)
-		g := r2.apply(t.Context(), null, r2.plan(null, nil))
-		if g.state.IsNull() || len(diagnosticErrors(g.diags)) > 0 {
-			t.Fatal(g.diags)
-		}
+		p.setField("tags", map[string]any{})
 	}
 	s, pr := r.read(f.state, nil)
 	p.answer = func(req *http.Request, _ map[string]any) {
@@ -397,6 +439,7 @@ func runMissingPrivateRefreshFlip(t *testing.T, k string) {
 func flipCaseNewUIDAfterWrite(t *testing.T) {
 	for _, k := range []string{"security group", "network", "instance group", "file store"} {
 		t.Run(k, func(t *testing.T) {
+			t.Parallel()
 			p, r := resumableRunWithTimeouts(t, k, nil)
 			f := interruptedCreate(r, p)
 			s, pr := r.read(f.state, f.private)
@@ -437,8 +480,8 @@ func checkProvenFlip(t *testing.T, mode string, g applied) {
 			t.Error("invented a lookup before POST")
 		}
 	case "pollToken":
-		if !strings.Contains(text, "create token") || strings.Contains(text, "returned UID") {
-			t.Errorf("wrong evidence: %s", text)
+		if g.state.IsNull() || len(diagnosticErrors(g.diags)) != 0 || stateOf(t, g.state) != settledState {
+			t.Errorf("the create's own cluster was given up with its tags: %s", text)
 		}
 	default:
 		if !g.state.IsNull() || len(diagnosticErrors(g.diags)) == 0 {
@@ -456,29 +499,66 @@ func checkNullAdvice(t *testing.T, text string) {
 }
 
 func TestOwnershipFlip(t *testing.T) {
-	cases := map[string]func(*testing.T){"Adopt": flipCaseAdopt, "Stale": flipCaseStale, "NoPrivate": flipCaseNoPrivate, "FinalClaim": flipCaseFinalClaim, "ClaimRace": flipCaseClaimRace, "Proven": flipCaseProven, "Second": flipCaseSecond, "UnprovenDelete": flipCaseUnprovenDelete, "Resend": flipCaseResend, "ClaimMoreWrites": flipCaseClaimMoreWrites, "MissingPrivateRefresh": flipCaseMissingPrivateRefresh, "NewUIDAfterWrite": flipCaseNewUIDAfterWrite}
+	t.Parallel()
+	cases := map[string]func(*testing.T){"Adopt": flipCaseAdopt, "Stale": flipCaseStale, "NoPrivate": flipCaseNoPrivate, "FinalClaim": flipCaseFinalClaim, "ClaimRace": flipCaseClaimRace, "Proven": flipCaseProven, "Second": flipCaseSecond, "HeldDelete": flipCaseHeldDelete, "Resend": flipCaseResend, "ClaimMoreWrites": flipCaseClaimMoreWrites, "MissingPrivateRefresh": flipCaseMissingPrivateRefresh, "NewUIDAfterWrite": flipCaseNewUIDAfterWrite}
 	for _, seed := range []int64{61, 607, 6007} {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			t.Parallel()
 			rng := rand.New(rand.NewSource(seed))
-			t.Run("binding", func(t *testing.T) { flipBinding(t, rand.New(rand.NewSource(seed))) })
-			t.Run("subscription", func(t *testing.T) { flipSubscription(t, rand.New(rand.NewSource(seed))) })
-			t.Run("project", func(t *testing.T) { flipProjectUpdate(t, rand.New(rand.NewSource(seed))) })
+			bindingAt := 1 + rand.New(rand.NewSource(seed)).Intn(2)
+			t.Run("binding", func(t *testing.T) {
+				t.Parallel()
+				flipBinding(t, bindingAt)
+			})
+			subscriptionUID := []string{otherDeleteUID, namedOtherUID}[rand.New(rand.NewSource(seed)).Intn(2)]
+			t.Run("subscription", func(t *testing.T) {
+				t.Parallel()
+				flipSubscription(t, subscriptionUID)
+			})
+			projectField := []string{"uid", "organizationId", "status"}[rand.New(rand.NewSource(seed)).Intn(3)]
+			t.Run("project", func(t *testing.T) {
+				t.Parallel()
+				flipProjectUpdate(t, projectField)
+			})
 			for _, k := range []string{"cluster", "security group", "network"} {
-				t.Run(k+"/claim", func(t *testing.T) { flipClaim(t, rand.New(rand.NewSource(seed)), k) })
+				claimRand := rand.New(rand.NewSource(seed))
+				field, at := unboundFields[claimRand.Intn(len(unboundFields))], 2+claimRand.Intn(6)
+				t.Run(k+"/claim", func(t *testing.T) {
+					t.Parallel()
+					flipClaim(t, k, field, at)
+				})
 			}
 			for _, kind := range []string{"cluster", "security group", "network", "file store", "instance group", "subnet", "VPC peering"} {
 				for _, path := range []string{"create", "update", "destroy", "resend"} {
-					sub := rng.Int63()
-					t.Run(kind+"/"+path, func(t *testing.T) { runFlip(t, rand.New(rand.NewSource(sub)), kind, path) })
+					sub := rand.New(rand.NewSource(rng.Int63()))
+					fields := boundFields // A create answer names the UID, so only a resend looks at the token.
+					if path == "resend" {
+						fields = unboundFields
+					}
+					field, at := fields[sub.Intn(len(fields))], 1+sub.Intn(2)
+					t.Run(kind+"/"+path, func(t *testing.T) {
+						t.Parallel()
+						runFlip(t, kind, path, field, at)
+					})
 				}
 			}
 		})
 	}
 	// Fixed boundary cases complement the randomized read positions.
 	for name, run := range cases {
-		t.Run("seed=61/"+name, run)
+		t.Run("seed=61/"+name, func(t *testing.T) {
+			t.Parallel()
+			run(t)
+		})
 	}
 }
+
+// The provider matches a row to its object by UID, ID, and scope. It also
+// checks the create token until the row has a UID.
+var (
+	boundFields   = []string{"uid", "id", "scope", "lifecycle"}
+	unboundFields = append([]string{"token"}, boundFields...)
+)
 
 // The platform changes on a read and stays changed. Count attempts at the
 // handler boundary, including a request the handler itself would refuse.
@@ -487,6 +567,9 @@ type flipSchedule struct {
 	at                int
 	reads, bad, posts atomic.Int64
 	changed, armed    atomic.Bool
+	// ends completes the pending delete after two more reads. Without it,
+	// destroy would wait for deletion until the timeout.
+	ends bool
 }
 
 func (s *flipSchedule) observe(p *slowPlatform, req *http.Request, b map[string]any) {
@@ -512,10 +595,11 @@ func (s *flipSchedule) observe(p *slowPlatform, req *http.Request, b map[string]
 		b["selfLink"] = "/v1/regions/other/projects/elsewhere/compute/clusters/" + p.id
 	case "token":
 		b["tags"] = map[string]any{createTokenTag(): "changed"}
-	case "receipt":
-		b["tags"] = map[string]any{derivedOwnershipTag: "changed"}
 	case "lifecycle":
 		b["state"] = "deleting"
+		if s.ends && s.reads.Load() >= int64(s.at)+2 {
+			p.reap()
+		}
 	}
 }
 
@@ -536,20 +620,19 @@ func (s *flipSchedule) serve(p *slowPlatform, path string) http.Handler {
 	})
 }
 
-func runFlip(t *testing.T, rng *rand.Rand, k, path string) {
+func runFlip(t *testing.T, k, path, field string, at int) {
 	if path == "update" && (k == "subnet" || k == "VPC peering") {
 		return
 	}
 	p, _ := resumableRun(t, k)
 	p.createState = "active"
-	fields := []string{"uid", "id", "scope", "token", "receipt", "lifecycle"}
-	s := &flipSchedule{field: fields[rng.Intn(len(fields))], at: 1 + rng.Intn(2)}
+	s := &flipSchedule{field: field, at: at, ends: path == "destroy"}
 	p.setAnswer(func(req *http.Request, b map[string]any) { s.observe(p, req, b) })
 	server := httptest.NewServer(s.serve(p, path))
 	defer server.Close()
 	kind := pendingKinds()[k]
 	cfg := kind.plan(t, kind.build(&Meta{}))
-	r := newProtocolRun(t, server.URL, resumableKinds[k], cfg, map[string]string{"create": "250ms", "update": "250ms", "delete": "250ms"})
+	r := newProtocolRun(t, server.URL, resumableKinds[k], cfg, map[string]string{"create": "30s", "update": "30s", "delete": "30s"})
 	null := tftypes.NewValue(r.obj, nil)
 	pl := r.plan(null, nil)
 	s.armed.Store(path == "create" || path == "resend")
@@ -586,32 +669,8 @@ func flipExisting(t *testing.T, r *protocolRun, s *flipSchedule, path string, a 
 	return r.apply(t.Context(), a.state, plan)
 }
 
-func flipProjectUpdate(t *testing.T, rng *rand.Rand) {
-	r, p, c := runUnconfirmedCreate(t, unprovenKinds()[0])
-	p.readAs(namesIt)
-	original := p.kind.body
-	field := []string{"uid", "organizationId", "status"}[rng.Intn(3)]
-	p.kind.body = func(id string) map[string]any {
-		b := original(id)
-		if p.reads >= 2 {
-			b[field] = map[string]any{"uid": unprovenOtherUID, "organizationId": "another", "status": "deleting"}[field]
-		}
-		return b
-	}
-	plan := tfsdk.Plan(c.State)
-	if d := plan.SetAttribute(t.Context(), path.Root("display_name"), "renamed"); d.HasError() {
-		t.Fatal(d)
-	}
-	resp := resource.UpdateResponse{State: c.State, Private: c.Private}
-	r.Update(t.Context(), resource.UpdateRequest{Plan: plan, State: c.State, Private: c.Private}, &resp)
-	if _, n := p.sends(); n != 0 || !resp.Diagnostics.HasError() {
-		t.Errorf("%s flip PATCH=%d", field, n)
-	}
-}
-
-func flipSubscription(t *testing.T, rng *rand.Rand) {
+func flipSubscription(t *testing.T, other string) {
 	writes := 0
-	other := []string{otherDeleteUID, unprovenOtherUID}[rng.Intn(2)]
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != "GET" {
 			writes++
@@ -632,17 +691,16 @@ func flipSubscription(t *testing.T, rng *rand.Rand) {
 	}
 }
 
-func flipBinding(t *testing.T, rng *rand.Rand) {
+func flipBinding(t *testing.T, at int) {
 	k := pendingKinds()["VPC security group binding"]
 	p := &slowPlatform{t: t, id: "v1", body: k.body, createState: "active"}
 	p.settle()
-	r := newProtocolRun(t, p.serve().URL, vpcSecurityGroupsResourceSuffix, k.plan(t, k.build(&Meta{})), map[string]string{"create": "150ms", "update": "150ms"})
+	r := newProtocolRun(t, p.serve().URL, vpcSecurityGroupsResourceSuffix, k.plan(t, k.build(&Meta{})), map[string]string{"create": "30s", "update": "30s"})
 	state, private := createSettledBinding(t, p, r)
 	state, private = r.read(state, private)
 	r.config = withValues(t, r.config, map[string]tftypes.Value{"security_groups": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("g2")})})
 	pl := r.plan(state, private)
 	n := p.sent("POST", "")
-	at := 1 + rng.Intn(2)
 	reads := 0
 	p.answer = func(req *http.Request, b map[string]any) {
 		if req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/v1") {
@@ -659,7 +717,7 @@ func flipBinding(t *testing.T, rng *rand.Rand) {
 	}
 }
 
-func flipClaim(t *testing.T, rng *rand.Rand, k string) {
+func flipClaim(t *testing.T, k, field string, at int) {
 	p, _ := resumableRun(t, k)
 	p.createState = "active"
 	r := flipRun(t, k, p)
@@ -669,7 +727,7 @@ func flipClaim(t *testing.T, rng *rand.Rand, k string) {
 		t.Fatal(f.diags)
 	}
 	pl := r.plan(null, nil)
-	s := &flipSchedule{field: []string{"uid", "id", "scope", "receipt", "token", "lifecycle"}[rng.Intn(6)], at: 2 + rng.Intn(6)}
+	s := &flipSchedule{field: field, at: at}
 	s.armed.Store(true)
 	p.setAnswer(func(req *http.Request, b map[string]any) {
 		if s.changed.Load() && (req.Method == "PATCH" || req.Method == "DELETE") {
@@ -692,7 +750,7 @@ func answerAdoptFlip(p *slowPlatform, mode string, req *http.Request, n *int) {
 		if *n == 1 {
 			switch mode {
 			case "token":
-				p.body["tags"] = map[string]any{createTokenTag(): "other", derivedOwnershipTag: "other-owner"}
+				p.body["tags"] = map[string]any{createTokenTag(): "other"}
 			case "uid":
 				p.body["uid"] = otherDeleteUID
 			case "id":
@@ -749,9 +807,9 @@ func answerClaimRaceFlip(p *slowPlatform, mode string, req *http.Request, b map[
 		if p.sent("PATCH", "") > 0 {
 			b["securityGroups"] = []any{"extra"}
 		}
-	case "stealReceipt":
+	case "stealToken":
 		if *n == 4 {
-			p.body["tags"] = map[string]any{createTokenTag(): "token", derivedOwnershipTag: "changed"}
+			p.body["tags"] = map[string]any{createTokenTag(): "changed"}
 			b["tags"] = p.body["tags"]
 		}
 	case "postFailure":
@@ -770,8 +828,8 @@ func answerClaimMoreWritesFlip(p *slowPlatform, mode string, req *http.Request, 
 		}
 		if p.sent("PATCH", "") >= 1 {
 			switch mode {
-			case "receipt":
-				b["tags"] = map[string]any{createTokenTag(): "token", derivedOwnershipTag: "different"}
+			case "token":
+				b["tags"] = map[string]any{createTokenTag(): "different"}
 			case "access":
 				b["storage"] = map[string]any{"ceilingGiB": 500}
 			case "del":
@@ -813,16 +871,21 @@ func adjustProvenPost(p *slowPlatform, mode string, req *http.Request, b map[str
 // Exercise the same change on both sides of the transport boundary. The
 // first write receives a refusal. Every subsequent read shows a new owner.
 func TestOwnershipFlipRetry(t *testing.T) {
+	t.Parallel()
 	for _, seed := range []int64{61, 607, 6007} {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			t.Parallel()
 			rng := rand.New(rand.NewSource(seed))
 			for _, kind := range []string{"cluster", "security group", "network", "file store", "instance group", "subnet", "VPC peering"} {
 				for _, verb := range []string{"DELETE", "PATCH"} {
 					if verb == "PATCH" && (kind == "subnet" || kind == "VPC peering") {
 						continue
 					}
-					field := []string{"uid", "token", "receipt", "id", "scope", "lifecycle"}[rng.Intn(6)]
-					t.Run(kind+"/"+verb+"/"+field, func(t *testing.T) { retryAfterFlip(t, kind, verb, field, 429) })
+					field := boundFields[rng.Intn(len(boundFields))]
+					t.Run(kind+"/"+verb+"/"+field, func(t *testing.T) {
+						t.Parallel()
+						retryAfterFlip(t, kind, verb, field, 429)
+					})
 				}
 			}
 		})
@@ -832,7 +895,7 @@ func TestOwnershipFlipRetry(t *testing.T) {
 func retryAfterFlip(t *testing.T, kind, verb, field string, status int) {
 	p, _ := resumableRun(t, kind)
 	p.createState = "active"
-	schedule := &flipSchedule{field: field, at: 1}
+	schedule := &flipSchedule{field: field, at: 1, ends: verb == "DELETE"}
 	// A timed-out request can leave its handler running after the operation returns.
 	var mu sync.Mutex
 	p.answer = func(req *http.Request, b map[string]any) {
@@ -858,7 +921,7 @@ func retryAfterFlip(t *testing.T, kind, verb, field string, status int) {
 	t.Cleanup(server.Close)
 	k := pendingKinds()[kind]
 	cfg := k.plan(t, k.build(&Meta{}))
-	r := newProtocolRun(t, server.URL, resumableKinds[kind], cfg, map[string]string{"create": "1s", "update": "2s", "delete": "2s"})
+	r := newProtocolRun(t, server.URL, resumableKinds[kind], cfg, map[string]string{"create": "30s", "update": "30s", "delete": "30s"})
 	null := tftypes.NewValue(r.obj, nil)
 	created := r.apply(t.Context(), null, r.plan(null, nil))
 	if created.state.IsNull() || len(diagnosticErrors(created.diags)) > 0 {
@@ -881,18 +944,29 @@ func retryAfterFlip(t *testing.T, kind, verb, field string, status int) {
 }
 
 func TestOwnershipFlipTransfer(t *testing.T) {
+	t.Parallel()
 	for _, seed := range []int64{61, 607, 6007} {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			t.Parallel()
 			rng := rand.New(rand.NewSource(seed))
-			field := func() string { return []string{"uid", "token", "receipt", "id", "scope", "lifecycle"}[rng.Intn(6)] }
+			field := func() string { return boundFields[rng.Intn(len(boundFields))] }
 			conflict := field()
-			t.Run("busy/"+conflict, func(t *testing.T) { retryAfterFlip(t, "security group", "PATCH", conflict, 409) })
+			t.Run("busy/"+conflict, func(t *testing.T) {
+				t.Parallel()
+				retryAfterFlip(t, "security group", "PATCH", conflict, 409)
+			})
 			for _, k := range []string{"cluster", "security group", "network"} {
 				f := field()
-				t.Run(k+"/cleanup/"+f, func(t *testing.T) { flipPrior(t, k, f, false) })
+				t.Run(k+"/cleanup/"+f, func(t *testing.T) {
+					t.Parallel()
+					flipPrior(t, k, f, false)
+				})
 			}
-			f := field()
-			t.Run("cluster/adopt/"+f, func(t *testing.T) { flipPrior(t, "cluster", f, true) })
+			f := boundFields[rng.Intn(3)] // Adoption can proceed during deletion.
+			t.Run("cluster/adopt/"+f, func(t *testing.T) {
+				t.Parallel()
+				flipPrior(t, "cluster", f, true)
+			})
 		})
 	}
 }

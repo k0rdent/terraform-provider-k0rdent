@@ -8,8 +8,8 @@ import (
 )
 
 // A kept create that the platform fails after the apply stopped watching it:
-// the first re-plan waits in place, its apply records the failure, and the
-// plan after it replaces the cluster. A plan that also renames the cluster
+// the first re-plan waits in place, its apply fails and records the failure,
+// and the plan after it replaces the cluster. A plan that also renames the cluster
 // still ends with a result that matches it, and one that stops naming a pool
 // waits out the failure window once.
 func TestAccCluster_KeptCreateLaterFailedConverges(t *testing.T) {
@@ -51,7 +51,7 @@ func TestAccCluster_KeptCreateLaterFailedConverges(t *testing.T) {
 			if code != 0 || !strings.Contains(out, "0 to add, 1 to change, 0 to destroy") {
 				t.Fatalf("first plan after the failure exited %d:\n%s", code, out)
 			}
-			mustSay(t, "first plan", out, "If it stays `failed` that long, apply records the failure without deleting the cluster.", "The next normal plan can replace it if the failure policy allows replacement.", "The original non-cancelled execution, UID, completion time and failed state must still match.")
+			mustSay(t, "first plan", out, "If it stays `failed` that long, the apply fails, and the next plan replaces the cluster while it's still `failed`.")
 			flat := strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " ")
 			for _, unwanted := range []string{"-replace", "allow_replace", "the apply fails and nothing is deleted"} {
 				if strings.Contains(flat, unwanted) {
@@ -59,19 +59,20 @@ func TestAccCluster_KeptCreateLaterFailedConverges(t *testing.T) {
 				}
 			}
 			out, code = c.runCode("apply", "wait.tfplan")
-			if code != 1 || strings.Count(out, "Error:") != 1 {
-				t.Fatalf("wait apply exited %d, want 1 with only the postcondition error:\n%s", code, out)
+			if code != 1 || strings.Count(out, "Error:") != 2 {
+				t.Fatalf("wait apply exited %d, want 1 with the create failure and the postcondition error:\n%s", code, out)
 			}
-			mustSay(t, "wait apply", out, "Warning: The platform failed the cluster create", "Error: Resource postcondition failed")
-			if n := strings.Count(out, "Warning: The platform failed the cluster create"); n != 1 {
+			mustSay(t, "wait apply", out, "Error: The platform failed the cluster create", "Error: Resource postcondition failed")
+			if n := strings.Count(out, "The platform failed the cluster create"); n != 1 {
 				t.Errorf("wait apply reported the failure %d times, want once", n)
 			}
 			if strings.Contains(out, "inconsistent result") {
 				t.Fatalf("wait apply returned a result that doesn't match its plan:\n%s", out)
 			}
 			assertCreateOutcome(t, c, name, "failed", false)
-			if got := c.cliInstance(clusterType + ".test"); got.Attributes.DisplayName != display {
-				t.Errorf("display_name = %q, want %q", got.Attributes.DisplayName, display)
+			// The change isn't sent to a cluster whose create failed.
+			if got := c.cliInstance(clusterType + ".test"); got.Attributes.DisplayName != createFails {
+				t.Errorf("display_name = %q, want %q", got.Attributes.DisplayName, createFails)
 			}
 			out, code = c.runCode("plan", "-out=replace.tfplan")
 			if code != 0 || !strings.Contains(out, "1 to add, 0 to change, 1 to destroy") || !strings.Contains(out, uid) {

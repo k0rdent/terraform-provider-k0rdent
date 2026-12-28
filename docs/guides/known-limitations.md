@@ -32,11 +32,13 @@ With `evpn.vlan_id = "auto"`, the platform picks the VLAN. The API reports
 the id as configured, so `vlan_id_resolved` reads `"auto"` too, and the id
 the platform picked isn't readable through the provider.
 
-### 3. An id you leave out is generated during the apply
+### 3. An omitted `id` can remain unknown until apply
 
-On a resource where `id` is optional, leaving it out makes the provider
-generate one during the apply: `tf-` and 16 hex digits. The plan shows it as
-known after apply.
+On a resource where `id` is optional, the provider derives one from
+`create_token` when you leave it out: `tf-` and 16 hex digits. The plan shows
+the ID if it knows the token, the region and the project. Otherwise it's known
+after apply. With neither `id` nor `create_token`, the plan shows it as known
+after apply too, but warns, and the apply sends nothing.
 
 A cluster and an instance group always need an `id`.
 
@@ -70,6 +72,21 @@ the pool in place. Shrinking a pool replaces the whole group and requires
 `capacity_gib` can only grow, and the plan refuses a shrink. But storage
 can use more than the capacity, and the API doesn't report how much a store
 holds.
+
+The exception is a store whose last change failed. Its plan accepts a smaller
+size with a warning, so you can go back from an expansion that can't land.
+API v1.3.2 may accept any smaller size, because it doesn't record how much a
+store holds. Check what the store holds before you apply.
+
+Recovering a store that state doesn't hold never lowers its size, even if its
+last change failed. The plan warns, and the apply refuses and sends nothing.
+Set `capacity_gib` to the store's current size or more. To go back to a smaller
+size, import the store first.
+
+An expansion can also finish after its apply was interrupted. If the
+configuration then has the old size, the plan refuses it, and that stops
+`terraform destroy` too. Set `capacity_gib` to the store's current size, which
+the error names. After that, apply and destroy both work.
 
 ### 7. Default timeouts are estimates
 
@@ -160,10 +177,12 @@ refused credential at once. It retries a 503 on other writes only when the API g
 nothing changed, as for a VPC peering create while its VPC is busy. It
 doesn't resend a cluster scale, upgrade or cancellation after a 503.
 
-Across resources, the provider checks the live object's identity and ownership
-before writes to an existing object and before retrying them. If a create
-loses its reply, the provider can look up the requested ID. A matching name
-alone doesn't prove ownership.
+Across resources, the provider reads the live object and checks its UID before
+it writes to an existing object, and again before it retries the write. The
+API's delete takes no UID. If someone deletes the object and makes another one
+under the same `id` between that check and the delete, the delete can remove
+the new one. If a create loses its reply, the provider looks up the requested
+ID. A matching name alone doesn't prove that the object is yours.
 
 Some 409 conflicts clear while the provider waits.
 
@@ -204,78 +223,258 @@ created stays on the platform, and neither the next apply nor a destroy knows
 about it. It's a Terraform bug, fixed in 1.16.5.
 Use 1.16.5 or later, or OpenTofu, which doesn't have it.
 
-If it already happened, [import](import.md) each resource the run
-created, then keep it or destroy it.
+If it already happened, apply again. Objects with a `create_token` are found
+by it. For the others, the apply gives the
+[`adopt_uid` line](import.md#recover-a-create-after-a-lost-runner).
+
+## A refresh-only plan that exits 2 without changes
+
+With a data source in the configuration,
+`terraform plan -refresh-only -detailed-exitcode` can exit 2 although it prints
+"No changes". That's Terraform's behavior, not the provider's. Terraform 1.15.5,
+1.16.7 and 1.17.3 do it even in a configuration that has only a
+`terraform_remote_state` data source. OpenTofu 1.12.13 and 1.13.11 exit 0 there.
+
+If a pipeline uses this command to find drift, let it read the changes that the
+plan lists, and not only the exit code.
+
+## State loss during a `create_token` change
+
+Adding or changing `create_token` on an existing cluster writes the token to the
+cluster as the last change of the update. A run that's killed around that write
+needs no repair. State holds the cluster's UID, so the next apply and the next
+destroy work with the old token and with the new one.
+
+After state loss, recovery by `create_token` requires a match with the live
+cluster's tag. If the state file is lost as well as
+the run, the cluster can still hold the earlier token. The apply then fails and
+says that the create token doesn't match. Apply with the earlier
+`create_token`, then change it again. If the cluster had no token of yours,
+leave `create_token` out and set
+[`adopt_uid`](import.md#recover-a-create-after-a-lost-runner).
+
+On a network, subnet, security group, VPC peering, file store, or project,
+adding or changing `create_token` changes nothing on the platform. After a lost
+state, such an object is found only by the token it was made with, or by
+`adopt_uid`.
 
 ## A run killed during a create
 
 A run killed after the platform accepts a create and before Terraform saves
-state leaves the object on the platform.
+state leaves the object on the platform. The next apply finds it:
+
+- With the original `create_token`, scope, and parent, the apply takes the
+  object over and records it.
+- Otherwise the apply fails with "already exists" and gives the `adopt_uid`
+  line that takes the object over. That's the case for instance groups, for
+  a file store or project with an `id` of its own,
+  and for anything without a `create_token`.
+
+[How the provider identifies
+objects](apply-lifecycle.md#how-the-provider-identifies-objects)
+has the details. These limits are left:
 
 - A killed run can also leave a local `terraform.tfstate` empty, so the next plan
   creates every object again and a destroy finds nothing to destroy. If that
   file is 0 bytes, copy `terraform.tfstate.backup` over it before you run
-  anything else, then plan and [import](import.md) any object the backup misses.
-  A first apply leaves no backup, so import every object it created.
-- With `id` set and no durable `create_token`, the next apply can fail with
-  "already exists" and give an import command when it identifies a candidate.
-  A new random token can also fail proof and produce that advice.
-- A cluster, network, or security group can recover without import when the
-  retry uses its original `create_token`, scope and parent. The provider checks the returned UID consistently across reads. A token alone cannot prove the original UID after state loss. Applicable claim
-  checks must pass too. Clusters need their original explicit ID. Networks and
-  security groups can recover explicit or derived IDs. Restore changed create-only settings before
-  retrying.
-  See [Recover a create after a lost runner](import.md#recover-a-create-after-a-lost-runner).
-- Subnets, VPC peerings, file stores, and projects require import after an
-  interrupted create leaves an object. The provider finds the same derived
-  ID when given the same token and scope, then gives its import command
-  without writing state. Subnet and VPC peering tags cannot be updated, and
-  file stores and projects have no tag field. Recovery of a generated ID requires a retained, verifiable row.
-- A replacement of an object with a derived ID needs a new `create_token`,
-  for example by adding a revision. This applies to both create-before-destroy
-  and destroy-first replacement. For a tainted object, the plan warns and the
-  apply stops before it deletes or creates anything. The exception is a saved
-  `create_before_destroy` plan for a network or security group, where the
-  apply keeps the object and takes it over again. For an untainted object, the
-  plan is refused. `terraform destroy` works on a tainted object as it is. If a
-  destroy reports the refusal for an untainted one, restore the previous
-  configuration or add `-refresh=false`.
-- Two states that reuse a token for the same kind and scope can derive the
-  same ID. With clusters, networks, and security groups, a second state can
-  present the same token the provider would see after a lost runner.
-  Terraform gives the provider no state identifier. A regular claim transfers
-  the receipt before returning success, so a copy holding the previous receipt then loses permission to delete
-  the object. Give each object a unique token across all workspaces.
-- A `create_token` links a retry to its first create. The platform shows a
-  cluster, network, or security group's create-token tag on reads. Subnets,
-  VPC peerings, file stores, and projects carry no tag, so they show the ID
-  derived from the token instead. Use a new token for each new object,
-  including after a destroy. An adoption can only
-  check settings the platform returns. For example, the API does not return
-  a cluster's create-only API-server audit policy.
-- With both `id` and `create_token` left out, the next apply can duplicate the object,
-  though a same-direction peering can conflict instead. The first has a `tf-` id other than the one
-  `terraform state show` gives, and this resource's display name if it sets
-  one. A data source such as `k0rdent_security_groups` lists them.
-  [Import](import.md) it to keep it or destroy it.
+  anything else, then plan. A first apply leaves no backup. Apply again then,
+  or for a teardown use
+  [`adopt_only`](import.md#recover-a-cluster-after-a-lost-runner).
+- `terraform destroy` without a state can't find anything, because Terraform
+  doesn't call the provider for a resource without a row. Record a cluster with
+  an `adopt_only` apply first. For the other resources, run a normal apply.
+- The create token and the UID are visible to anyone who can read the object.
+  Two states that use one token can both hold the object, and each can delete
+  it. Give each object a unique token across all workspaces.
+- A takeover can only compare settings the platform returns. For example, the
+  API doesn't return a cluster's API-server audit policy.
+- If the answer to a create with a `create_token` is lost, and a read then finds
+  the object, the provider can't tell which run made it. It records the object
+  only when it's ready. `on_create_timeout = "keep"` keeps no row there. The
+  next apply finds the object by its token.
+- A cluster takeover that lowers a `node_count` needs a plan that shows it. If
+  `node_count` is known only during the apply, every apply stops with
+  `Provider produced inconsistent final plan` and sends nothing. Give
+  `node_count` a value that the plan knows.
+- A new or replaced `k0rdent_vpc_security_groups` that names its VPC by a fixed
+  ID can stop with `Provider produced inconsistent final plan` if the same apply
+  replaces the cluster or instance group that owns the VPC. Terraform sends
+  nothing for the binding, so the new VPC doesn't have the configured groups
+  yet. Apply again to attach them. To avoid the error, refer to the owner's
+  VPC attribute instead of writing out the ID.
+- A replacement of an object with a derived ID needs a new `create_token`. See
+  [Replacing a derived ID](#replacing-a-derived-id-with-refresh-skipped).
 - A create stops if an active webhook has the same URL and event types.
   Terraform sends creates without the replaced subscription ID. For a
   `create_before_destroy` replacement, remove that setting and expect a brief
-  delivery pause, or change `url` to overlap both subscriptions. Import a
-  match only after confirming it belongs to this configuration and is outside
-  Terraform state.
+  delivery pause, or change `url` to overlap both subscriptions. Use
+  `adopt_uid` only after confirming that the match belongs to this
+  configuration.
+
+## Two addresses for one object
+
+If two addresses in state hold one object, removing either address deletes it
+for both. The provider refuses a plan that would lead there, with these
+exceptions:
+
+- **Two provider aliases.** Each alias runs in its own process and can't see the
+  other's addresses. If a resource under each alias has the same `create_token`
+  and `id`, the second one takes over the object of the first. Later plans show
+  no change. Give each resource its own token.
+- **An `id` that's known only during the apply.** The plan can't compare it. If
+  the token matches, the second address takes the object over. If both addresses
+  stay in the configuration, the next plan is refused with "Two rows in state
+  hold one object". If you only remove the newer address from the configuration,
+  the plan either leaves the object to the address that stays or is refused
+  with "This plan would delete an object that this address keeps". Run
+  `terraform state rm <address>` for the removed address, then apply again.
+  `terraform destroy` can be refused the same way.
+  `terraform destroy -refresh=false` works.
+
+  If you remove the older address, the provider can't tell that from a stopped
+  `create_before_destroy` replacement. The plan can delete the object and only
+  warns "This plan can delete an object that another row keeps". Run
+  `terraform state rm <address>` for the older address before you remove it
+  from the configuration.
+- **A plan with `-target`.** It can miss the second address.
+
+A rename without a `moved` block is a delete at the old address and a create at
+the new one. Terraform runs both at once, and either can come first, even when
+both addresses have the same `create_token`:
+
+- **The delete comes first.** The object is gone, with its data and workloads.
+  The create makes a new one. If it had already found the old one, it fails and
+  the next apply makes a new one.
+- **The takeover comes first.** The provider then never deletes the object for
+  the old address. While the takeover is under way, the delete fails with "is
+  moving to another address" and keeps its row, so the apply fails too. The next
+  apply normally drops that row and leaves the object alone, with the
+  exceptions in the next section. If the takeover has already finished, the
+  delete drops the row right away.
+
+  Until that next apply, both rows are in state. A `terraform destroy` can then
+  fail once with "Another address may hold the" object and leave the object.
+  Nothing is lost. Run it again.
+
+Always add a `moved` block. If the plan lists a delete you didn't ask for, don't
+apply it. Moving a resource from one provider alias to another without `moved`
+is riskier. The aliases can't see each other, so the delete can also remove the
+object during the takeover or after it. The apply can then succeed although the
+object is gone, and the next plan creates a new one. The plan of the takeover
+warns about this, but it isn't refused. `moved` works between aliases too:
+
+```terraform
+moved {
+  from = k0rdent_kubernetes_cluster.old
+  to   = k0rdent_kubernetes_cluster.new
+}
+```
+
+In a pipeline, stop when the plan lists a delete you don't expect.
+
+## A `create_before_destroy` replacement that was stopped
+
+With `create_before_destroy` and an unchanged `create_token`, the replacement
+takes the same object over. If the run stops before the old copy leaves state,
+two rows hold the object. The next plan normally drops the old copy and leaves
+the object alone. It can't always see both rows:
+
+- The old copy can be planned before the new row, for example for a subnet or a
+  VPC peering that waits for its parent, or with `-parallelism=1`.
+- With `-refresh=false`, the plan has only an older count of the rows.
+
+The plan then warns "This plan can delete an object that another row keeps". If
+you apply it, the object is deleted and the apply after that creates a new one.
+To keep the object, run `terraform state rm <address>` and apply with the same
+`create_token`. The apply takes the object over again.
+
+Three more cases can follow such a stop:
+
+- `terraform destroy` can fail once and leave the object. Run it again.
+- A delete that was planned with `-refresh=false` can fail with "Another address
+  may hold the" object, and its row stays. Run the command again without
+  `-refresh=false`. For a saved plan, make a new plan.
+- If you take the new row out with `terraform state rm` and then apply with
+  `-refresh=false`, the old row can go without deleting the object. Nothing in
+  state holds the object after that. Keep the refresh on.
+
+## Limits of `adopt_only`
+
+- With `create_before_destroy`, an `adopt_only` apply over a tainted cluster
+  needs `create_token` or `adopt_uid`. Without either, it fails and gives the
+  `adopt_uid` line. Add the line before you apply again. Without it, the next
+  plan shows a delete of the old copy, and that delete can go first and remove
+  the cluster.
+- With `create_before_destroy`, if an `adopt_only` apply over a tainted cluster
+  also changes `id`, `region` or `project` to those of another cluster, that
+  apply refuses to delete the old one, but the next apply deletes it. The plan
+  lists that delete without a warning. Before you apply again, follow the steps
+  in the error: put the values back, add the `adopt_uid` line, and run
+  `terraform state rm <address>` if the error asks for it.
+- An `adopt_only` apply over a tainted row removes the row from state and
+  records the cluster again. If the run stops in between, the row is gone and
+  the cluster is untouched. The warning gives the `adopt_uid` line that takes
+  it over.
+- `adopt_only` has to be known when Terraform plans.
+
+## Replacement when the new ID is in use
+
+If you change `id` to a name that another object has, the plan warns and the
+apply stops [before it deletes anything](apply-lifecycle.md#when-a-replacement-needs-a-name-thats-taken).
+By default, a replacement deletes the old object first. Before that delete, the
+provider compares the other object with the configuration. These cases remain:
+
+- **The new `id` is known only during the apply.** The provider can't look under
+  that name before the delete. The old object is deleted first, and the create can
+  still be refused afterwards. The other object isn't touched. Use an `id` that
+  the plan knows when you replace an object you can't lose. You can also set
+  `create_before_destroy` if both objects can exist side by side.
+- **A setting is known only during the apply, or the other object is still
+  changing.** The plan warns that it can't compare the two. The apply refuses and
+  deletes nothing. Plan again once the object is ready and every setting is known.
+- **The other object changed after the plan.** The comparison holds for the object
+  as the plan saw it. If a compared setting is different by then, the apply
+  refuses, also if the object would still fit. It deletes nothing and asks for a
+  new plan.
+
+## A run cancelled while the platform is slow to answer
+
+When you cancel a run during a cluster change, the provider gives each read that
+records the change 2 seconds. A pipeline often kills a run that takes longer to
+stop, and then Terraform saves no state at all. If the platform needs more time
+to answer, state doesn't record what the change did.
+
+- After a version upgrade, a scale, or a change to labels or taints, apply
+  again. The refresh reads what the platform did, and the plan holds what's
+  left. If a step of the upgrade is still running, the apply waits for it and
+  goes on to the configured version. Keep the refresh on. With
+  `-refresh=false`, the apply can stop and ask for a new plan. A saved plan
+  from before the run was killed can't finish an upgrade that stopped between
+  two versions either. State doesn't record the step that run started, so the
+  apply can't tell it from somebody else's upgrade. It refuses with "Cluster
+  binding changed since the plan". Make a new plan and apply that.
+- After a `security_groups` change whose answer was lost, apply again too. If
+  that change then failed, state can't tell that the groups are what failed, so
+  the apply sends nothing and fails. Its error gives the API request that sends
+  the groups again. Send it only if you know that the group change is what
+  failed. The platform reports a failed cluster `active` after any group change,
+  also if its create failed and it was never built. Then wait until the cluster is
+  `active`, and plan again.
 
 ## Replacing a derived ID with refresh skipped
 
-Keep refresh enabled and change `create_token` when you intend to replace a
-resource whose ID the provider derives from that token.
+Change `create_token` when you intend to replace a resource whose ID the
+provider derives from that token. What happens with an unchanged token depends
+on the row:
 
-Subnets, VPC peerings, file stores, and projects refuse to adopt the existing
-object when a replacement reuses its ID. Clusters, networks, and security
-groups can store a provider-managed receipt on the object. A regular claim transfers
-its receipt before returning success, so cleanup with the previous receipt leaves the object
-in place. A legacy pending receipt rotation can require another apply. Older objects that have no receipt can
-still be deleted normally.
+- If the object isn't tainted, the plan is refused, with `-replace` and with a
+  changed setting. `terraform destroy` with that configuration is refused too.
+  Put the configuration back, or add `-refresh=false` to the destroy.
+- If the object is tainted, the default order deletes it and creates a new one
+  under the same ID.
+- If it's tainted and has `create_before_destroy`, the object is
+  [kept, not replaced](apply-lifecycle.md#when-a-tainted-object-is-kept). This
+  also happens with `-refresh=false` and with a saved plan.
 
 ## A refused plan stops `terraform destroy` too
 
@@ -286,35 +485,43 @@ so a refusal at apply would come after the delete.
 
 - A change that replaces a cluster, instance group, file store, subnet,
   network or project, without `allow_replace = true`
-- A smaller `capacity_gib` on a file store
+- A smaller `capacity_gib` on a file store, unless its last change failed
 - A new `url` or `event_types` on a webhook subscription whose configuration
   has no `secret_wo`
 - A `region` that isn't the project's
+- A `cluster_type` that names another region
 - A new address that reuses the `create_token` of an object the same provider
   configuration already read from state
-- A cluster, network or security group that sets `create_token` and whose
-  configured `id` another address in the same region and project already uses,
-  in state or in the same plan. With two provider configurations, or an `id`
-  unknown until apply, the apply refuses the create instead. A saved plan
-  can miss that case, and so can `-target`
+- A new address whose configured `id` another address in the same region and
+  project already uses, in state or in the same plan
 - A replacement of an untainted object whose ID comes from its unchanged
   `create_token`
 - An empty `security_groups` on a `k0rdent_vpc_security_groups` whose VPC has
   no default security group
-- A network, subnet or security group whose `id` names one the platform made
-  for a cluster, when this state doesn't hold it
-- A planned cluster create, including replacement of a tainted import, when
-  the ID is taken, the live cluster has no create token and the configuration
-  sets neither `create_token` nor `allow_replace = true`
+- Two addresses in state that [hold one object](#two-addresses-for-one-object)
+- A change to a network, subnet, or security group that the platform made for a
+  cluster
+- A new or replaced subnet whose `address_pool` isn't one of the
+  [accepted paths](../resources/subnet.md#required), or whose pool can't give
+  `prefix_length`
+- With `adopt_only = true` in the provider block, every create, replacement,
+  and delete, except for a cluster with its own `adopt_only`
 
-For a taken cluster ID, compare the live UID with the UID in state and
-confirm this workspace owns the cluster before you untaint it or skip
-refresh. If they match and the row is tainted, run
-`terraform untaint <address>` and review `terraform plan -destroy`.
-If the UIDs differ or ownership is unclear, stop and resolve ownership first.
+If the name is in use, the provider issues a warning during planning and still
+allows a destroy. With `adopt_only = true` on a cluster, a change that needs
+another cluster, such as a different `id`, only warns too. An apply refuses
+it.
 
-For the other refusals, set the configuration back to what's applied, or run
+If two addresses refer to the same object, keep the address that should manage
+it and remove the duplicate from state. For `adopt_only` in the provider
+block, set it to `false`. For the other refusals, set the configuration back to
+what's applied, or run
 `terraform destroy -refresh=false`, which destroys from state as it is.
+
+A `cluster_type` that isn't a ClusterType reference stops every command,
+because Terraform validates the configuration first. `-refresh=false` doesn't
+help there. Restore a valid reference, or remove the resource block and then
+run the destroy.
 
 A cluster's `cluster_type` version change is made in place, so its refusal
 waits for the apply and doesn't stop a destroy.

@@ -206,9 +206,9 @@ func TestAccPlanKnown_ClusterRenamePlansOnlyTheName(t *testing.T) {
 			{
 				Config: clusterConfig(name, start),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					known(clusterAddr, "create_receipt_digest", knownvalue.Null()),
+					unknownAfterApply(clusterAddr, "create_token_digest"),
 				}},
-				Check: resource.TestCheckNoResourceAttr(clusterAddr, "create_receipt_digest"),
+				Check: resource.TestCheckResourceAttrSet(clusterAddr, "create_token_digest"),
 			},
 			{
 				// An endpoint the platform hasn't given is planned unknown,

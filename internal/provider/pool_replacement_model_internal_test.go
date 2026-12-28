@@ -280,7 +280,7 @@ func replacementNeedsImport(id string, empty bool, errs []string) bool {
 func replacementConflict(id string) string {
 	return fmt.Sprintf("An instance group named %[1]q already exists: The create for instance group %[1]q answered 409. "+
 		"Reading it back found one this apply cannot show it created, since an instance group has no tags to carry a create token, "+
-		"and its id was set in configuration, so it is not taken over.\n\n"+
+		"and its id was set in configuration, so it is not taken over. An earlier apply may have created it and been stopped before it saved state.\n\n"+
 		"If another configuration or workspace manages it, choose another `id` for this one. If none does, import it, "+
 		"replacing <address> with this resource's address, such as k0rdent_instance_group.example:\n\n"+
 		"    terraform import <address> %[2]s/%[3]s/%[1]s\n\n"+

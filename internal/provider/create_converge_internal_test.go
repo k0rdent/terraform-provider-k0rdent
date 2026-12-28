@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -49,7 +50,7 @@ type clusterAPI struct {
 	answer func(n int, id string, w http.ResponseWriter) bool
 	// readAnswer, when set, decides each read's answer.
 	readAnswer func(http.ResponseWriter) bool
-	// readsFail makes every read answer 500.
+	// readsFail makes every read after the first create answer 500.
 	readsFail bool
 }
 
@@ -106,7 +107,7 @@ func (a *clusterAPI) handle(w http.ResponseWriter, r *http.Request) {
 		if a.readAnswer != nil && a.readAnswer(w) {
 			return
 		}
-		if a.readsFail {
+		if a.readsFail && len(a.sent) > 0 {
 			w.WriteHeader(http.StatusInternalServerError)
 			a.write(w, map[string]any{"error": map[string]any{"code": 500, "message": "read failed"}})
 			return
@@ -134,7 +135,7 @@ func (a *clusterAPI) cluster(id string) map[string]any {
 		"health": map[string]string{"state": "unknown"},
 	}
 	if tags := a.tags[id]; tags != nil {
-		c["uid"] = "00000000-0000-4000-8000-0000000000aa"
+		c["uid"] = clusterAPIUID
 		c["tags"] = tags
 	}
 	return c
@@ -194,37 +195,28 @@ func stateID(t *testing.T, s tfsdk.State) string {
 	return id.ValueString()
 }
 
-func assertRefusedWithImport(t *testing.T, diags diag.Diagnostics, command string) {
+// clusterAPIUID is the UID of every cluster of a clusterAPI that has tags.
+const clusterAPIUID = "00000000-0000-4000-8000-0000000000aa"
+
+// assertRefusedWithAdopt checks that the error for an existing object includes
+// the `adopt_uid` line.
+func assertRefusedWithAdopt(t *testing.T, diags diag.Diagnostics, uid string) {
+	t.Helper()
+	assertRefusedSaying(t, diags, adoptLine(uid))
+}
+
+func assertRefusedSaying(t *testing.T, diags diag.Diagnostics, says string) {
 	t.Helper()
 	for _, d := range diags.Errors() {
-		if strings.Contains(d.Summary(), "already exists") && strings.Contains(d.Detail(), command) {
+		if strings.Contains(d.Summary(), "already exists") && strings.Contains(d.Detail(), says) {
 			return
 		}
 	}
-	t.Errorf("no refusal naming %q in %v", command, diags.Errors())
+	t.Errorf("no refusal saying %q in %v", says, diags.Errors())
 }
 
-func TestAGeneratedIDMatchesTheAPIPattern(t *testing.T) {
-	for range 100 {
-		key, err := newCreateKey(types.StringNull(), true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !key.generated || !apiIDPattern.MatchString(key.id) || len(key.id) > 63 {
-			t.Fatalf("generated id %q does not match the API's pattern", key.id)
-		}
-		if len(key.token) != 32 {
-			t.Fatalf("token %q is not 16 random bytes", key.token)
-		}
-	}
-	key, err := newCreateKey(types.StringValue("mine"), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if key.id != "mine" || key.generated || key.token != "" {
-		t.Errorf("a configured id became %+v", key)
-	}
-}
+// uidFor is a made-up UID for the object with this ID.
+func uidFor(id string) string { return uuid.NewSHA1(uuid.NameSpaceOID, []byte(id)).String() }
 
 func TestTheTokenIsAddedWithoutTouchingTheUsersTags(t *testing.T) {
 	key := createKey{id: "c", token: "t"}
@@ -270,9 +262,9 @@ func TestTheTokenNeverReachesState(t *testing.T) {
 	}
 }
 
-// The platform carried the create out and the answer never arrived. The
-// cluster under the generated id carries this create's token, so it is kept
-// and nothing is sent twice.
+// TestClusterCreateSendsConfiguredIDAndFreshToken checks that each create
+// sends the configured ID and a token in a single request and
+// records that ID in state.
 func TestClusterCreateSendsConfiguredIDAndFreshToken(t *testing.T) {
 	api := newClusterAPI(t)
 	server := api.serve()
@@ -299,7 +291,7 @@ func TestClusterCreateSendsConfiguredIDAndFreshToken(t *testing.T) {
 func TestALostCreateAnswerIsReadBackRatherThanSentAgain(t *testing.T) {
 	api := newClusterAPI(t)
 	api.answer = func(n int, _ string, w http.ResponseWriter) bool { return n == 1 && loseAnswer(t, w) }
-	resp := createCluster(t, api.serve(), "")
+	resp := createCluster(t, api.serve(), "c1")
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("a lost answer was not recovered: %v", resp.Diagnostics.Errors())
 	}
@@ -334,11 +326,13 @@ func claimWarningForTest(t *testing.T, key createKey) string {
 	return diags.Warnings()[0].Detail()
 }
 
-// The answer is lost and the cluster does not read back yet, so the create is
-// sent again under the same id and answers 409. The token it carries is this
-// create's, so it is adopted, with a configured id as with a generated one.
-func TestImportOnlyCreateUsesOnlySameApplyRandomIDProof(t *testing.T) {
-	random := createKey{id: "tf-d47545d0fa57e681", generated: true}
+// TestAKindWithoutTagsProvesOnlyItsDerivedID checks that a resource without
+// tags can establish ownership by the ID derived from `create_token`. An
+// explicitly configured ID alone doesn't suffice, even after a
+// lost response or a 409.
+func TestAKindWithoutTagsProvesOnlyItsDerivedID(t *testing.T) {
+	derived := createKey{id: "tf-d47545d0fa57e681", derived: true, durableToken: true}
+	explicit := createKey{id: derived.id}
 	lost := createAnswer{err: errors.New("lost answer")}
 	conflict := createAnswer{resp: &http.Response{StatusCode: http.StatusConflict}}
 	for _, tc := range []struct {
@@ -347,24 +341,25 @@ func TestImportOnlyCreateUsesOnlySameApplyRandomIDProof(t *testing.T) {
 		answers            []createAnswer
 		lookupFirst, adopt bool
 	}{
-		{"first lost answer", random, []createAnswer{lost}, false, true},
-		{"gateway error", random, []createAnswer{{resp: &http.Response{StatusCode: http.StatusBadGateway}}}, false, true},
-		{"409 after a lost answer", random, []createAnswer{lost, conflict}, false, true},
-		{"409 on first send", random, []createAnswer{conflict}, false, false},
-		{"explicit ID even with a generated prefix", createKey{id: random.id}, []createAnswer{lost}, false, false},
-		{"derived ID on this apply", createKey{id: random.id, derived: true, durableToken: true}, []createAnswer{lost}, false, false},
-		{"derived ID found before send", createKey{id: random.id, derived: true, durableToken: true}, nil, true, false},
+		{"first lost answer", derived, []createAnswer{lost}, false, true},
+		{"gateway error", derived, []createAnswer{{resp: &http.Response{StatusCode: http.StatusBadGateway}}}, false, true},
+		{"409 after a lost answer", derived, []createAnswer{lost, conflict}, false, true},
+		{"409 on first send", derived, []createAnswer{conflict}, false, true},
+		{"derived ID found before send", derived, nil, true, true},
+		{"explicit ID after a lost answer", explicit, []createAnswer{lost}, false, false},
+		{"explicit ID after a 409", explicit, []createAnswer{conflict}, false, false},
+		{"explicit ID found before send", explicit, nil, true, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) { checkImportOnlyProof(t, tc.key, tc.answers, tc.lookupFirst, tc.adopt) })
+		t.Run(tc.name, func(t *testing.T) { checkUntaggedProof(t, tc.key, tc.answers, tc.lookupFirst, tc.adopt) })
 	}
 }
 
-func checkImportOnlyProof(t *testing.T, key createKey, answers []createAnswer, lookupFirst, adopt bool) {
+func checkUntaggedProof(t *testing.T, key createKey, answers []createAnswer, lookupFirst, adopt bool) {
 	sent := 0
 	c := convergingCreate{
 		key: key, kind: "project", resourceName: ResourceName(projectResourceSuffix),
-		requireImport: true, lookupBeforeSend: lookupFirst,
-		importID: func(id string) string { return "org/" + id },
+		lookupBeforeSend: lookupFirst,
+		importID:         func(id string) string { return "org/" + id },
 		send: func(context.Context) createAnswer {
 			if sent >= len(answers) {
 				t.Fatal("unexpected create")
@@ -382,8 +377,8 @@ func checkImportOnlyProof(t *testing.T, key createKey, answers []createAnswer, l
 		if outcome != createDone || !made.claimed || made.uid != "created-uid" || ds.HasError() {
 			t.Fatalf("same-apply recovery = %v, %+v, %v", outcome, made, ds)
 		}
-	} else if outcome != createFailed || !strings.Contains(diagText(ds), "terraform import <address> org/"+key.id) {
-		t.Fatalf("create should refuse with import advice: %v, %v", outcome, ds)
+	} else if outcome != createFailed || !strings.Contains(diagText(ds), adoptLine("created-uid")) {
+		t.Fatalf("create should refuse with the line that takes it over: %v, %v", outcome, ds)
 	}
 	if sent != len(answers) {
 		t.Errorf("sent %d creates, want %d", sent, len(answers))
@@ -411,23 +406,27 @@ func TestA409CarryingThisCreatesTokenIsAdopted(t *testing.T) {
 	}
 }
 
-// A cluster with the configured id that this create did not make is not taken
-// over. The error says so, quotes the platform and names the import command.
-// Only a different token suggests a possible interrupted apply.
+// TestA409WithoutThisCreatesTokenIsRefused checks a conflict with a cluster
+// that appeared after the initial lookup. Only a different token suggests an
+// interrupted apply. The error quotes the platform, explains the refusal, and
+// gives the `adopt_uid` line.
 func TestA409WithoutThisCreatesTokenIsRefused(t *testing.T) {
 	const killed = "A killed process or lost CI runner may have stopped an apply before it saved state"
 	for name, tc := range map[string]struct {
 		tags      map[string]string
 		saysKills bool
 	}{
-		"no token":            {nil, false},
+		"no token":            {map[string]string{}, false},
 		"another run's token": {map[string]string{createTokenTag(): "another-run"}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			api := newClusterAPI(t)
-			api.tags["c1"] = tc.tags
+			api.tags["c1"], api.hidden["c1"] = tc.tags, true
 			resp := createCluster(t, api.serve(), "c1")
-			assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/test/c1")
+			assertRefusedWithAdopt(t, resp.Diagnostics, clusterAPIUID)
+			if len(api.sent) != 1 {
+				t.Errorf("creates sent = %v, want the one that was refused", api.sent)
+			}
 			checkRefusalExplanation(t, resp.Diagnostics, killed, tc.saysKills)
 			if !resp.State.Raw.IsNull() {
 				t.Errorf("state was written for a cluster this create did not make: %v", resp.State.Raw)
@@ -454,26 +453,28 @@ func checkRefusalExplanation(t *testing.T, ds diag.Diagnostics, killed string, w
 	}
 }
 
+const stoppedBefore = "An earlier apply may have created it and been stopped before it saved state."
+
 // A kind without tags is refused on its configured id alone, and the reason
 // names the kind with the article English gives it.
 func TestA409ForAKindWithoutTagsNamesTheKindWithItsArticle(t *testing.T) {
 	for kind, want := range map[string]string{
 		"instance group": "since an instance group has no tags to carry a create token",
-		"network":        "since a network has no tags to carry a create token",
+		"file store":     "since a file store has no tags to carry a create token",
 	} {
 		c := convergingCreate{kind: kind, resourceName: ResourceName("test"), importID: func(id string) string { return id }}
 		var diags diag.Diagnostics
 		c.addNotOurs(&diags, "x", createLookup{}, "answered 409", createAnswer{})
-		if errs := diags.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Detail(), want) {
-			t.Errorf("%s: the refusal doesn't say %q: %v", kind, want, errs)
+		if errs := diags.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Detail(), want) || !strings.Contains(errs[0].Detail(), stoppedBefore) {
+			t.Errorf("%s: the refusal doesn't say %q and %q: %v", kind, want, stoppedBefore, errs)
 		}
 	}
 }
 
-// A 409 the platform gives a next step of its own, such as a subnet create on
-// a network the platform owns, is refused with the import alone. The
-// platform's "replace the resource" would undo the import's way back.
-func TestA409ForOneThatExistsGivesOnlyTheImport(t *testing.T) {
+// TestA409ForOneThatExistsGivesOnlyTheTakeover checks the advice after a 409
+// on a platform-owned network. Replacing the resource would prevent recovery
+// by takeover, so the error should give only takeover instructions.
+func TestA409ForOneThatExistsGivesOnlyTheTakeover(t *testing.T) {
 	c := convergingCreate{kind: "subnet", resourceName: ResourceName("test"), importID: func(id string) string { return id }}
 	a := createAnswer{
 		resp: &http.Response{StatusCode: http.StatusConflict, Status: "409 Conflict"},
@@ -481,13 +482,13 @@ func TestA409ForOneThatExistsGivesOnlyTheImport(t *testing.T) {
 			`"details":[{"reason":"CONFLICT_IMMUTABLE"}]}}`),
 	}
 	var diags diag.Diagnostics
-	c.addNotOurs(&diags, "x", createLookup{found: true}, "answered 409", a)
+	c.addNotOurs(&diags, "x", createLookup{found: true, uid: "x-uid"}, "answered 409", a)
 	errs := diags.Errors()
 	if len(errs) != 1 {
 		t.Fatalf("want one error, got %v", errs)
 	}
 	detail := errs[0].Detail()
-	for _, want := range []string{"terraform import <address> x", "CONFLICT_IMMUTABLE"} {
+	for _, want := range []string{adoptLine("x-uid"), "CONFLICT_IMMUTABLE"} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("the refusal doesn't say %q:\n%s", want, detail)
 		}
@@ -510,7 +511,7 @@ func TestACluster504NamingTheClusterIsWaitedOut(t *testing.T) {
 		}})
 		return true
 	}
-	resp := createCluster(t, api.serve(), "")
+	resp := createCluster(t, api.serve(), "c1")
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("a 504 naming the cluster failed the create: %v", resp.Diagnostics.Errors())
 	}
@@ -519,31 +520,6 @@ func TestACluster504NamingTheClusterIsWaitedOut(t *testing.T) {
 	}
 	if len(api.sent) != 1 {
 		t.Errorf("creates sent = %v, want one", api.sent)
-	}
-}
-
-// Nothing can say whether the create landed. The generated id goes to state
-// anyway, so the next run reads it back rather than creating a second cluster.
-func TestALostAnswerThatCannotBeReadBackRecordsTheID(t *testing.T) {
-	api := newClusterAPI(t)
-	api.readsFail = true
-	api.answer = func(_ int, _ string, w http.ResponseWriter) bool { return loseAnswer(t, w) }
-	resp := createCluster(t, api.serve(), "")
-	if !resp.Diagnostics.HasError() {
-		t.Fatal("an unconfirmed create reported success")
-	}
-	if got := stateID(t, resp.State); got == "" || got != api.sent[0] {
-		t.Errorf("id in state = %q, want the one sent, %v", got, api.sent)
-	}
-	if len(api.sent) != 1 {
-		t.Errorf("creates sent = %v, want one", api.sent)
-	}
-	// What the configuration asked for is kept, so the refresh that follows
-	// reads the cluster against it rather than as an import.
-	var clusterType types.String
-	resp.State.GetAttribute(context.Background(), path.Root("cluster_type"), &clusterType)
-	if clusterType.ValueString() != "/v1/regions/test/compute/cluster-types/test" {
-		t.Errorf("cluster_type in state = %s, want the configured one", clusterType)
 	}
 }
 
@@ -578,28 +554,49 @@ func TestAnUnconfirmedCreateWithAConfiguredIDRecordsNothing(t *testing.T) {
 	}
 }
 
-// The next run after that, when the create had landed, stops with the import
-// command rather than adopting a cluster it cannot show it made.
+// TestAConfiguredIDThatLandedUnconfirmedIsRefusedNextRun checks that the next
+// run stops and suggests `adopt_uid` when it can't verify who
+// created the cluster.
 func TestAConfiguredIDThatLandedUnconfirmedIsRefusedNextRun(t *testing.T) {
 	api := newClusterAPI(t)
 	api.tags["c1"] = map[string]string{createTokenTag(): "from-the-earlier-run"}
 	resp := createCluster(t, api.serve(), "c1")
-	assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/test/c1")
-	if !resp.State.Raw.IsNull() {
-		t.Errorf("state was written for a cluster this create cannot show it made: %v", resp.State.Raw)
+	assertRefusedWithAdopt(t, resp.Diagnostics, clusterAPIUID)
+	if !resp.State.Raw.IsNull() || len(api.sent) != 0 {
+		t.Errorf("sent %v and wrote %v for a cluster this create cannot show it made", api.sent, resp.State.Raw)
 	}
 }
 
-func TestDurableTokenMismatchRefusalIncludesImport(t *testing.T) {
-	for name, tags := range map[string]map[string]string{
-		"missing token":   nil,
-		"different token": {createTokenTag(): "from-another-run"},
+// TestDurableTokenMismatchRefusalSaysWhatHelps checks the advice when a
+// configured token doesn't match. If the cluster lacks a token, the diagnostic
+// suggests `adopt_uid`. If it has a different token, the diagnostic asks for
+// the matching token.
+func TestDurableTokenMismatchRefusalSaysWhatHelps(t *testing.T) {
+	for name, tc := range map[string]struct {
+		tags        map[string]string
+		says, never string
+		// before holds the text immediately preceding the single takeover
+		// instruction in the error. It's "" if the error
+		// omits the instruction.
+		before string
+	}{
+		"missing token":   {map[string]string{}, adoptLine(clusterAPIUID), "Set `create_token` back", "take it over with this line in the resource, and apply again:\n\n"},
+		"different token": {map[string]string{createTokenTag(): "from-another-run"}, "Set `create_token` back", adoptLine(clusterAPIUID), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			api := newClusterAPI(t)
-			api.tags["c1"] = tags
+			api.tags["c1"] = tc.tags
 			resp := createCluster(t, api.serve(), "c1", "durable")
-			assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/test/c1")
+			assertRefusedSaying(t, resp.Diagnostics, tc.says)
+			if text := diagText(resp.Diagnostics); strings.Contains(text, tc.never) {
+				t.Errorf("the refusal says %q:\n%s", tc.never, text)
+			}
+			if tc.before != "" {
+				assertRefusedSaying(t, resp.Diagnostics, tc.before+adoptLine(clusterAPIUID))
+				if strings.Count(diagText(resp.Diagnostics), adoptLine(clusterAPIUID)) != 1 {
+					t.Errorf("want the line once:\n%s", diagText(resp.Diagnostics))
+				}
+			}
 			if !resp.State.Raw.IsNull() {
 				t.Errorf("state was written for a cluster with the wrong create token: %v", resp.State.Raw)
 			}
@@ -612,28 +609,29 @@ func TestDurableTokenMismatchRefusalIncludesImport(t *testing.T) {
 
 func TestPlanAndApplyRecoveryAdviceMatch(t *testing.T) {
 	tests := []struct {
-		name, kind, resourceName, id, importID string
-		durable                                bool
-		plan                                   map[string]tftypes.Value
-		body                                   map[string]any
-		planDetail                             string
-		newResource                            func(*Meta) resource.Resource
+		name, kind, resourceName, id string
+		durable, otherToken          bool
+		plan                         map[string]tftypes.Value
+		body                         map[string]any
+		// exactPlan requires an exact match for the plan warning's detail.
+		exactPlan   bool
+		newResource func(*Meta) resource.Resource
 	}{
 		{
 			name: "cluster missing token", kind: nameCluster, resourceName: clusterResourceSuffix,
-			id: "c1", importID: "test/test/c1", durable: true,
+			id: "c1", durable: true,
 			plan: map[string]tftypes.Value{
 				"id": str("c1"), "cluster_type": str("/v1/regions/test/compute/cluster-types/test"),
 				createTokenAttribute: str("configured"),
 			},
-			body: map[string]any{"id": "c1", "state": "active"},
+			body: map[string]any{"id": "c1", "state": "active", "uid": heldDeleteUID},
 			newResource: func(meta *Meta) resource.Resource {
 				return withMeta(&clusterResource{}, meta)
 			},
 		},
 		{
 			name: "cluster different token", kind: nameCluster, resourceName: clusterResourceSuffix,
-			id: "c1", importID: "test/test/c1", durable: true,
+			id: "c1", durable: true, otherToken: true,
 			plan: map[string]tftypes.Value{
 				"id": str("c1"), "cluster_type": str("/v1/regions/test/compute/cluster-types/test"),
 				createTokenAttribute: str("configured"),
@@ -645,35 +643,25 @@ func TestPlanAndApplyRecoveryAdviceMatch(t *testing.T) {
 		},
 		{
 			name: "instance group", kind: instanceGroupKind, resourceName: instanceGroupResourceSuffix,
-			id: "pig", importID: "test/test/pig", plan: opsGroup("active"), body: deletingGroupBody("active"),
+			id: "pig", plan: opsGroup("active"), body: deletingGroupBody("active"),
 			newResource: func(meta *Meta) resource.Resource {
 				return withMeta(&instanceGroupResource{}, meta)
 			},
 		},
 		{
 			name: "file store", kind: fileStoreKind, resourceName: fileStoreResourceSuffix,
-			id: "fs1", importID: "test/elsewhere/fs1", plan: fileStorePlan(nil), body: fileStoreBody("active"),
-			planDetail: "Terraform hides taint from this lookup, so the provider can't tell an object this state holds " +
-				"tainted from a create from empty state. If this state holds it tainted, Terraform plans to replace it. " +
-				"If this state doesn't hold it, applying fails with \"already exists\" and deletes nothing.\n\n" +
-				"If another configuration or workspace manages it, choose another `id` for this one. If none does, " +
-				"import it, replacing <address> with this resource's address, such as k0rdent_file_store.example:\n\n" +
-				"    terraform import <address> test/elsewhere/fs1",
+			id: "fs1", plan: fileStorePlan(nil), body: fileStoreBodyWithUID("active"),
+			exactPlan: true,
 			newResource: func(meta *Meta) resource.Resource {
 				return withMeta(&fileStoreResource{}, meta)
 			},
 		},
 		{
 			name: "project", kind: nameProject, resourceName: projectResourceSuffix,
-			id: "cp-production", importID: "org-ml/cp-production",
-			plan: map[string]tftypes.Value{"id": str("cp-production"), "organization_id": str("org-ml"), "region": str("test")},
-			body: projectBody("active", "", ""),
-			planDetail: "Terraform hides taint from this lookup, so the provider can't tell an object this state holds " +
-				"tainted from a create from empty state. If this state holds it tainted, Terraform plans to replace it. " +
-				"If this state doesn't hold it, applying fails with \"already exists\" and deletes nothing.\n\n" +
-				"If another configuration or workspace manages it, choose another `id` for this one. If none does, " +
-				"import it, replacing <address> with this resource's address, such as k0rdent_project.example:\n\n" +
-				"    terraform import <address> org-ml/cp-production",
+			id:        "cp-production",
+			plan:      map[string]tftypes.Value{"id": str("cp-production"), "organization_id": str("org-ml"), "region": str("test")},
+			body:      projectBody("active", "", ""),
+			exactPlan: true,
 			newResource: func(meta *Meta) resource.Resource {
 				return withMeta(&projectResource{}, meta)
 			},
@@ -694,13 +682,24 @@ func TestPlanAndApplyRecoveryAdviceMatch(t *testing.T) {
 				t.Fatal("resource does not implement createGuard")
 			}
 			guard.refuseExisting(context.Background(), plan, config, &planDiags)
-			checkExactPlanDetail(t, planDiags, tc.planDetail)
+			if tc.exactPlan {
+				checkExactPlanDetail(t, planDiags, "The platform reports it as `active`, and "+aKindMidSentence(tc.kind)+
+					" has no tags to carry a create token, and its id was set in configuration.\n\n"+
+					"Terraform hides taint from this lookup, so the provider can't tell an object this state holds "+
+					"tainted from a create from empty state. If this state holds it tainted, Terraform plans to replace it. "+
+					"If this state doesn't hold it, applying fails with \"already exists\" and deletes nothing.\n\n"+
+					"If another configuration or workspace manages it, choose another `id` for this one. If none does, "+
+					"take it over with this line in the resource, and apply again:\n\n    adopt_uid = \""+uidIn(tc.body)+"\"")
+			}
 
 			resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
 			freshPrivate(t, &resp.Private, nil)
 			r.Create(context.Background(), resource.CreateRequest{Plan: plan, Config: config}, &resp)
 
-			advice := createRecoveryAdvice(tc.kind, ResourceName(tc.resourceName), tc.importID, tc.durable)
+			advice := adoptAdvice(tc.kind, uidIn(tc.body), tc.durable)
+			if tc.otherToken {
+				advice = "Set `create_token` back"
+			}
 			planText, applyText := diagText(planDiags), diagText(resp.Diagnostics)
 			if !strings.Contains(planText, advice) || !strings.Contains(applyText, advice) {
 				t.Errorf("plan and apply don't share the recovery advice %q:\nplan:\n%s\napply:\n%s",
@@ -708,6 +707,19 @@ func TestPlanAndApplyRecoveryAdviceMatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func fileStoreBodyWithUID(state string) map[string]any {
+	body := fileStoreBody(state)
+	body["uid"] = heldDeleteUID
+	return body
+}
+
+func uidIn(body map[string]any) string {
+	if uid, ok := body["uid"].(string); ok {
+		return uid
+	}
+	return ""
 }
 
 func checkExactPlanDetail(t *testing.T, diags diag.Diagnostics, want string) {
@@ -752,7 +764,8 @@ func TestDurableClusterLookupRequiresTheRequestedID(t *testing.T) {
 	meta := testClusterMeta(t, api.serve().URL, time.Minute)
 	observed := &clusterCreateObservation{token: "durable"}
 	lookup := clusterCreateLookup(
-		heldCluster{client: meta.Client, target: clusterTarget{region: "test", project: "test"}}, observed,
+		heldCluster{client: meta.Client, target: clusterTarget{region: "test", project: "test"}},
+		createKey{id: "c1", token: "durable", durableToken: true}, observed,
 	)(context.Background(), "c1")
 	if !lookup.found || lookup.token != "" || lookup.uid != "" {
 		t.Errorf("lookup = %+v, want an existing object with no token or UID when GET c1 returns c2", lookup)
@@ -772,11 +785,17 @@ func TestNetworkRecoveryRequiresTheRequestedID(t *testing.T) {
 }
 
 // A file store has no tags to carry a token. A configured id that answers 409
-// is reported with the import command, never adopted.
+// is reported with the `adopt_uid` line, never adopted.
 func TestAFileStore409WithAConfiguredIDIsRefused(t *testing.T) {
+	posts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && posts == 0 {
+			writeTestError(t, w, http.StatusNotFound, "file store not found") // Another client creates it next.
+			return
+		}
 		if r.Method == http.MethodPost {
+			posts++
 			w.WriteHeader(http.StatusConflict)
 			if _, err := w.Write([]byte(`{"error":{"code":409,"reason":"CONFLICT_DUPLICATE",` +
 				`"message":"file store \"fs1\" already exists in project"}}`)); err != nil {
@@ -784,7 +803,7 @@ func TestAFileStore409WithAConfiguredIDIsRefused(t *testing.T) {
 			}
 			return
 		}
-		if err := json.NewEncoder(w).Encode(fileStoreBody("active")); err != nil {
+		if err := json.NewEncoder(w).Encode(fileStoreBodyWithUID("active")); err != nil {
 			t.Errorf("write: %v", err)
 		}
 	}))
@@ -793,7 +812,13 @@ func TestAFileStore409WithAConfiguredIDIsRefused(t *testing.T) {
 	raw, s := testValue(t, r, fileStorePlan(nil))
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
-	assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/elsewhere/fs1")
+	assertRefusedWithAdopt(t, resp.Diagnostics, heldDeleteUID)
+	if posts != 1 {
+		t.Errorf("sent %d creates, want the one that was refused", posts)
+	}
+	if got := diagText(resp.Diagnostics); !strings.Contains(got, stoppedBefore) {
+		t.Errorf("the refusal doesn't say %q:\n%s", stoppedBefore, got)
+	}
 	if !resp.State.Raw.IsNull() {
 		t.Errorf("state was written for a store this create cannot show it made: %v", resp.State.Raw)
 	}
@@ -819,7 +844,7 @@ func TestAnAnswerNamingAnotherIDIsRefused(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			for configured, advice := range map[string]string{"": "import it", "c1": "import it", "token": "`create_token`"} {
+			for configured, advice := range map[string]string{"c1": "`adopt_uid`", "token": "`create_token`"} {
 				api := newClusterAPI(t)
 				api.answer = func(_ int, id string, w http.ResponseWriter) bool {
 					answer(api, id, w)
@@ -894,8 +919,8 @@ func TestATagUpdateKeepsTheCreateToken(t *testing.T) {
 }
 
 type importAdviceCase struct {
-	name, kind, resourceName, importID  string
-	durable, exactMatch                 bool
+	name, kind, resourceName            string
+	durable, otherToken, exactMatch     bool
 	quiet, held, noRequests             bool
 	platformOwned, transportError       bool
 	status, wantRequests, pageTwoStatus int
@@ -920,7 +945,7 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 	}
 	networkBody := func(token string) map[string]any {
 		body := map[string]any{
-			"id": "n1", "type": "evpn", "state": "active", "evpn": map[string]any{"type": "l3vpn"},
+			"id": "n1", "type": "evpn", "state": "active", "evpn": map[string]any{"type": "l3vpn"}, "uid": uidFor("n1"),
 		}
 		if token != "" {
 			body["tags"] = map[string]string{createTokenTag(): token}
@@ -936,9 +961,11 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 		}
 	}
 	peeringImportPlan := peeringPlan(str("p1"), str("near"))
+	peeringDerivedPlan := peeringPlan(tftypes.NewValue(tftypes.String, nil), str("near"))
+	peeringDerivedPlan[createTokenAttribute] = str("peering token")
 	peeringBody := func(id, remote string) map[string]any {
 		return map[string]any{
-			"id": id, "remoteVpc": remote, "state": "active",
+			"id": id, "remoteVpc": remote, "state": "active", "uid": uidFor(id),
 			"tags": map[string]string{createTokenTag(): "from-another-run"},
 		}
 	}
@@ -949,7 +976,7 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 	tests := []importAdviceCase{
 		{
 			name: "network missing token", kind: nameNetwork, resourceName: networkResourceSuffix,
-			importID: "test/test/n1", durable: true, plan: networkPlan("configured"), apply: networkPlan("configured"),
+			durable: true, plan: networkPlan("configured"), apply: networkPlan("configured"),
 			wantWarning: `The network "n1" already exists`,
 			body:        networkBody(""), newResource: func(meta *Meta) resource.Resource {
 				return withMeta(&networkResource{}, meta)
@@ -957,21 +984,21 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 		},
 		{
 			name: "network different token", kind: nameNetwork, resourceName: networkResourceSuffix,
-			importID: "test/test/n1", durable: true, plan: networkPlan("configured"), apply: networkPlan("configured"),
+			durable: true, otherToken: true, plan: networkPlan("configured"), apply: networkPlan("configured"),
 			body: networkBody("from-another-run"), newResource: func(meta *Meta) resource.Resource {
 				return withMeta(&networkResource{}, meta)
 			},
 		},
 		{
 			name: "network generated token", kind: nameNetwork, resourceName: networkResourceSuffix,
-			importID: "test/test/n1", plan: networkPlan(""), apply: networkPlan(""),
+			plan: networkPlan(""), apply: networkPlan(""),
 			body: networkBody("from-another-run"), newResource: func(meta *Meta) resource.Resource {
 				return withMeta(&networkResource{}, meta)
 			},
 		},
 		{
 			name: "network exact token", kind: nameNetwork, resourceName: networkResourceSuffix,
-			importID: "test/test/n1", durable: true, exactMatch: true,
+			durable: true, exactMatch: true,
 			plan: networkPlan("configured"), body: networkBody("configured"),
 			newResource: func(meta *Meta) resource.Resource {
 				return withMeta(&networkResource{}, meta)
@@ -1011,14 +1038,14 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 			},
 		},
 		{
-			name: "subnet", kind: nameSubnet, resourceName: subnetResourceSuffix, importID: "test/test/n1/s1",
+			name: "subnet", kind: nameSubnet, resourceName: subnetResourceSuffix,
 			plan: map[string]tftypes.Value{"id": str("s1"), "network": str("n1"), "region": str("test"), "project": str("test")},
 			apply: map[string]tftypes.Value{
 				"id": str("s1"), "network": str("n1"), "region": str("test"), "project": str("test"),
 				"address_pool":  str("/v1/regions/test/networking/address-pools/pool"),
 				"prefix_length": tftypes.NewValue(tftypes.Number, 24),
 			},
-			body:        map[string]any{"id": "s1", "network": "n1", "state": "active", "tags": map[string]string{createTokenTag(): "from-another-run"}},
+			body:        map[string]any{"id": "s1", "network": "n1", "state": "active", "uid": uidFor("s1"), "tags": map[string]string{createTokenTag(): "from-another-run"}},
 			newResource: func(meta *Meta) resource.Resource { return withMeta(&subnetResource{}, meta) },
 		},
 		{
@@ -1038,7 +1065,7 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 			newResource: func(meta *Meta) resource.Resource { return withMeta(&subnetResource{}, meta) },
 		},
 		{
-			name: "VPC peering", kind: vpcPeeringKind, resourceName: vpcPeeringResourceSuffix, importID: "test/test/near/p1",
+			name: "VPC peering", kind: vpcPeeringKind, resourceName: vpcPeeringResourceSuffix,
 			wantWarning: `The VPC peering "p1" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
 			plan:        peeringImportPlan, body: peeringImportBody,
 			direction: peeringDirection("/v1/regions/test/projects/other/networking/vpcs/far"),
@@ -1076,7 +1103,6 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 		},
 		{
 			name: "VPC peering same direction another id", kind: vpcPeeringKind, resourceName: vpcPeeringResourceSuffix,
-			importID:    "test/test/near/existing",
 			wantWarning: `The VPC peering "existing" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
 			plan:        peeringImportPlan,
 			apply:       peeringImportPlan,
@@ -1087,20 +1113,19 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 			},
 		},
 		{
-			name: "VPC peering generated id same direction", kind: vpcPeeringKind, resourceName: vpcPeeringResourceSuffix,
-			importID:    "test/test/near/existing",
+			name: "VPC peering derived id same direction", kind: vpcPeeringKind, resourceName: vpcPeeringResourceSuffix,
 			wantWarning: `The VPC peering "existing" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			plan:        peeringPlan(tftypes.NewValue(tftypes.String, tftypes.UnknownValue), str("near")),
-			apply:       peeringPlan(tftypes.NewValue(tftypes.String, tftypes.UnknownValue), str("near")),
+			plan:        peeringDerivedPlan,
+			apply:       peeringDerivedPlan,
 			body:        peeringBody("existing", "/v1/regions/test/projects/other/networking/vpcs/far"),
 			direction:   peeringDirection("/v1/regions/test/projects/other/networking/vpcs/far"),
+			otherToken:  true,
 			newResource: func(meta *Meta) resource.Resource {
 				return withMeta(&vpcPeeringResource{}, meta)
 			},
 		},
 		{
 			name: "VPC peering direction wins over id with id first", kind: vpcPeeringKind, resourceName: vpcPeeringResourceSuffix,
-			importID:    "test/test/near/p2",
 			wantWarning: `The VPC peering "p2" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
 			plan:        peeringImportPlan,
 			apply:       peeringImportPlan,
@@ -1116,7 +1141,6 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 		},
 		{
 			name: "VPC peering direction wins over id with direction first", kind: vpcPeeringKind, resourceName: vpcPeeringResourceSuffix,
-			importID:    "test/test/near/p2",
 			wantWarning: `The VPC peering "p2" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
 			plan:        peeringImportPlan,
 			apply:       peeringImportPlan,
@@ -1156,7 +1180,6 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 		},
 		{
 			name: "VPC peering bare remote id", kind: vpcPeeringKind, resourceName: vpcPeeringResourceSuffix,
-			importID:    "test/test/near/existing",
 			wantWarning: `The VPC peering "existing" already declares "near" to "/v1/regions/test/projects/test/networking/vpcs/far"`,
 			plan: func() map[string]tftypes.Value {
 				plan := peeringPlan(str("p1"), str("near"))
@@ -1184,12 +1207,12 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 		},
 		{
 			name: "VPC peering match on page two", kind: vpcPeeringKind, resourceName: vpcPeeringResourceSuffix,
-			importID: "test/test/near/existing", wantRequests: 2,
-			wantWarning: `The VPC peering "existing" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			plan:        peeringImportPlan,
-			apply:       peeringImportPlan,
-			body:        peeringBody("existing", "/v1/regions/test/projects/other/networking/vpcs/far"),
-			direction:   peeringDirection("/v1/regions/test/projects/other/networking/vpcs/far"),
+			wantRequests: 2,
+			wantWarning:  `The VPC peering "existing" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
+			plan:         peeringImportPlan,
+			apply:        peeringImportPlan,
+			body:         peeringBody("existing", "/v1/regions/test/projects/other/networking/vpcs/far"),
+			direction:    peeringDirection("/v1/regions/test/projects/other/networking/vpcs/far"),
 			pages: []map[string]any{
 				{"peerings": []any{peeringBody("other", "/v1/regions/test/projects/other/networking/vpcs/elsewhere")}, "nextPageToken": "page-2"},
 				{"peerings": []any{peeringBody("existing", "/v1/regions/test/projects/other/networking/vpcs/far")}},
@@ -1219,13 +1242,13 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 			},
 		},
 		{
-			name: "security group", kind: securityGroupKind, resourceName: securityGroupResourceSuffix, importID: "test/test/g1",
+			name: "security group", kind: securityGroupKind, resourceName: securityGroupResourceSuffix,
 			plan: map[string]tftypes.Value{"id": str("g1"), "region": str("test"), "project": str("test"),
 				"ingress": ruleList(t, &securityGroupResource{}, "ingress", 1)},
 			apply: map[string]tftypes.Value{"id": str("g1"), "region": str("test"), "project": str("test"),
 				"ingress": ruleList(t, &securityGroupResource{}, "ingress", 1)},
 			body: map[string]any{
-				"id": "g1", "state": "active", "rules": map[string]any{"ingress": []any{}, "egress": []any{}},
+				"id": "g1", "state": "active", "rules": map[string]any{"ingress": []any{}, "egress": []any{}}, "uid": uidFor("g1"),
 				"tags": map[string]any{createTokenTag(): "from-another-run"},
 			},
 			newResource: func(meta *Meta) resource.Resource {
@@ -1236,38 +1259,21 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 	return tests
 }
 
-func TestImportRecoveryWarningText(t *testing.T) {
-	var diags diag.Diagnostics
-	existing{kind: nameNetwork, resourceName: ResourceName(networkResourceSuffix), id: "n1"}.warnImportRecovery(
-		&diags, "test/test/n1", false)
-	warnings := diags.Warnings()
-	if len(warnings) != 1 {
-		t.Fatalf("warnings = %v, want one", warnings)
-	}
-	want := "Terraform hides taint from this lookup, so the provider can't tell an object this state holds " +
-		"tainted from a create from empty state. If this state holds it tainted, Terraform plans to replace it. " +
-		"If this state doesn't hold it, applying fails with \"already exists\" and deletes nothing.\n\n" +
-		"If another configuration or workspace manages it, choose another `id` for this one. If none does, " +
-		"import it, replacing <address> with this resource's address, such as k0rdent_network.example:\n\n" +
-		"    terraform import <address> test/test/n1"
-	if got := warnings[0].Detail(); got != want {
-		t.Errorf("warning detail = %q, want %q", got, want)
-	}
-}
-
 type peeringReplacementCase struct {
-	name                    string
-	change                  map[string]tftypes.Value
-	marker                  []byte
-	peerings                []any
-	wantWarning, wantImport string
+	name string
+	// moves is set if the first plan sees the replacement, and looks as well.
+	moves                  bool
+	change                 map[string]tftypes.Value
+	marker                 []byte
+	peerings               []any
+	wantWarning, wantAdopt string
 }
 
 func TestPeeringReplacement(t *testing.T) {
 	const far = "/v1/regions/test/projects/other/networking/vpcs/far"
 	const elsewhere = "/v1/regions/test/projects/other/networking/vpcs/elsewhere"
 	peering := func(id, remote string) map[string]any {
-		return map[string]any{"id": id, "remoteVpc": remote, "state": "active"}
+		return map[string]any{"id": id, "remoteVpc": remote, "state": "active", "uid": uidFor(id)}
 	}
 	tests := []peeringReplacementCase{
 		{
@@ -1282,67 +1288,67 @@ func TestPeeringReplacement(t *testing.T) {
 			name: "id", change: map[string]tftypes.Value{"id": str("p3")},
 			peerings:    []any{peering("p1", far), peering("p3", far)},
 			wantWarning: `The VPC peering "p3" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			wantImport:  "test/test/near/p3",
+			wantAdopt:   uidFor("p3"),
 		},
 		{
-			name: "region", change: map[string]tftypes.Value{"region": str("test2")},
+			name: "region", change: map[string]tftypes.Value{"region": str("test2")}, moves: true,
 			peerings:    []any{peering("p1", far)},
 			wantWarning: `The VPC peering "p1" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			wantImport:  "test2/test/near/p1",
+			wantAdopt:   uidFor("p1"),
 		},
 		{
-			name: "project", change: map[string]tftypes.Value{"project": str("test2")},
+			name: "project", change: map[string]tftypes.Value{"project": str("test2")}, moves: true,
 			peerings:    []any{peering("p1", far)},
 			wantWarning: `The VPC peering "p1" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			wantImport:  "test/test2/near/p1",
+			wantAdopt:   uidFor("p1"),
 		},
 		{
 			name: "vpc", change: map[string]tftypes.Value{"vpc": str("near2")},
 			peerings:    []any{peering("p1", far)},
 			wantWarning: `The VPC peering "p1" already declares "near2" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			wantImport:  "test/test/near2/p1",
+			wantAdopt:   uidFor("p1"),
 		},
 		{
 			name: "remote_vpc", change: map[string]tftypes.Value{nameRemoteVPC: str(elsewhere)},
 			peerings:    []any{peering("p1", elsewhere)},
 			wantWarning: `The VPC peering "p1" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/elsewhere"`,
-			wantImport:  "test/test/near/p1",
+			wantAdopt:   uidFor("p1"),
 		},
 		{
 			name: "display_name", change: map[string]tftypes.Value{nameDisplayName: str("new")},
 			peerings:    []any{peering("p1", far), peering("p2", far)},
 			wantWarning: `The VPC peering "p2" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			wantImport:  "test/test/near/p2",
+			wantAdopt:   uidFor("p2"),
 		},
 		{
 			name: "description", change: map[string]tftypes.Value{nameDescription: str("new")},
 			peerings:    []any{peering("p1", far), peering("p2", far)},
 			wantWarning: `The VPC peering "p2" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			wantImport:  "test/test/near/p2",
+			wantAdopt:   uidFor("p2"),
 		},
 		{
 			name: "tags", change: map[string]tftypes.Value{"tags": tfTags(map[string]string{"env": "new"})},
 			peerings:    []any{peering("p1", far), peering("p2", far)},
 			wantWarning: `The VPC peering "p2" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			wantImport:  "test/test/near/p2",
+			wantAdopt:   uidFor("p2"),
 		},
 		{
 			name: "undecodable marker", marker: []byte("true"), peerings: []any{peering("p1", far)},
 			wantWarning: `The VPC peering "p1" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			wantImport:  "test/test/near/p1",
+			wantAdopt:   uidFor("p1"),
 		},
 		{
 			name: "bad import marker", marker: []byte(`{"ImportID":"bad","RemoteVPC":"far"}`),
 			peerings:    []any{peering("p1", far)},
 			wantWarning: `The VPC peering "p1" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			wantImport:  "test/test/near/p1",
+			wantAdopt:   uidFor("p1"),
 		},
 		{
 			name: "invalid matching marker", change: map[string]tftypes.Value{"id": str("P1")},
 			marker:      []byte(`{"ImportID":"test/test/near/P1","RemoteVPC":"` + far + `"}`),
 			peerings:    []any{peering("P1", far)},
 			wantWarning: `The VPC peering "P1" already declares "near" to "/v1/regions/test/projects/other/networking/vpcs/far"`,
-			wantImport:  "test/test/near/P1",
+			wantAdopt:   uidFor("P1"),
 		},
 	}
 	for _, tc := range tests {
@@ -1358,6 +1364,12 @@ func checkPeeringReplacement(t *testing.T, tc peeringReplacementCase, heldRemote
 			lists.Add(1)
 			writeJSON(w, map[string]any{"peerings": tc.peerings})
 			return
+		}
+		for _, listed := range tc.peerings {
+			if peering, ok := listed.(map[string]any); ok && strings.HasSuffix(req.URL.Path, fmt.Sprintf("/peerings/%s", peering["id"])) {
+				writeJSON(w, peering)
+				return
+			}
 		}
 		http.NotFound(w, req)
 	}))
@@ -1381,6 +1393,12 @@ func checkPeeringReplacement(t *testing.T, tc peeringReplacementCase, heldRemote
 	}, &first)
 	if first.Diagnostics.HasError() {
 		t.Fatalf("plan from held state: %v", first.Diagnostics)
+	}
+	if got := lists.Swap(0); (got == 1) != tc.moves || got > 1 {
+		t.Errorf("list requests of the first plan = %d, moves = %t", got, tc.moves)
+	}
+	if warned := strings.Contains(diagText(first.Diagnostics), `VPC peering named "p1" already exists`); warned != tc.moves {
+		t.Errorf("first plan diagnostics = %v, moves = %t", first.Diagnostics, tc.moves)
 	}
 	if tc.marker != nil {
 		diags := first.Private.SetKey(t.Context(), peeringPlannedFromStateKey.name, tc.marker)
@@ -1406,9 +1424,8 @@ func checkPeeringReplacement(t *testing.T, tc peeringReplacementCase, heldRemote
 		}
 		return
 	}
-	wantImport := "terraform import <address> " + tc.wantImport
-	if !strings.Contains(text, tc.wantWarning) || !strings.Contains(text, wantImport) {
-		t.Errorf("replacement diagnostics = %q, want %q and %q", text, tc.wantWarning, wantImport)
+	if !strings.Contains(text, tc.wantWarning) || !strings.Contains(text, adoptLine(tc.wantAdopt)) {
+		t.Errorf("replacement diagnostics = %q, want %q and %q", text, tc.wantWarning, adoptLine(tc.wantAdopt))
 	}
 }
 
@@ -1428,7 +1445,7 @@ func TestVPCPeeringCreateWarnsAfterUpdatedObjectDisappears(t *testing.T) {
 		case req.URL.Path == peerings && gone.Load():
 			lists.Add(1)
 			writeJSON(w, map[string]any{"peerings": []any{
-				map[string]any{"id": "p2", "remoteVpc": remote, "state": "active"},
+				map[string]any{"id": "p2", "remoteVpc": remote, "state": "active", "uid": uidFor("p2")},
 			}})
 		default:
 			writeTestError(t, w, http.StatusNotFound, "peering not found")
@@ -1487,8 +1504,8 @@ func checkVPCPeeringCreateAfterRefresh(t *testing.T, run *protocolRun, state tft
 	warnings := strings.Join(plan.warnings, "\n")
 	if requests := lists.Load() - before; requests != 1 || len(plan.warnings) != 1 ||
 		!strings.Contains(warnings, `The VPC peering "p2" already declares`) ||
-		!strings.Contains(warnings, "terraform import <address> test/test/near/p2") {
-		t.Errorf("create after refresh sent %d list requests and returned warnings %q, want one lookup and advice to import p2", requests, plan.warnings)
+		!strings.Contains(warnings, adoptLine(uidFor("p2"))) {
+		t.Errorf("create after refresh sent %d list requests and returned warnings %q, want one lookup and the line that takes p2 over", requests, plan.warnings)
 	}
 }
 
@@ -1552,9 +1569,16 @@ func runImportAdviceCase(t *testing.T, tc importAdviceCase) {
 		return
 	}
 	planText := diagText(planResp.Diagnostics)
-	advice := createRecoveryAdvice(tc.kind, ResourceName(tc.resourceName), tc.importID, tc.durable)
-	if tc.direction != nil {
-		advice = tc.direction.recoveryAdvice(importAdvicePeeringID(t, tc.body), tc.importID)
+	advice := adoptAdvice(tc.kind, uidIn(tc.body), tc.durable)
+	switch {
+	case tc.direction != nil:
+		otherToken := ""
+		if tc.otherToken {
+			otherToken = "from-another-run"
+		}
+		advice = tc.direction.recoveryAdvice(importAdvicePeeringID(t, tc.body), uidIn(tc.body), otherToken)
+	case tc.otherToken:
+		advice = "Set `create_token` back"
 	}
 	if tc.apply == nil {
 		if !strings.Contains(planText, advice) {
@@ -1576,10 +1600,8 @@ func checkImportAdviceApply(t *testing.T, tc importAdviceCase, planText, applyTe
 	t.Helper()
 	wantApplyLists := 0
 	if tc.direction != nil {
-		wantApplyLists = 1
-		if tc.pages != nil {
-			wantApplyLists = len(tc.pages)
-		}
+		// Once before the create, for what v0.1.0 left, and once after the refusal.
+		wantApplyLists = 2 * max(1, len(tc.pages))
 		checkDirectionApply(t, tc.kind, applyText, advice)
 	}
 	if listRequests != wantApplyLists {
@@ -1710,8 +1732,8 @@ func importAdviceBody(tc importAdviceCase, r *http.Request) map[string]any {
 
 func checkImportAdvicePlan(t *testing.T, tc importAdviceCase, resp resource.ModifyPlanResponse) bool {
 	if tc.platformOwned {
-		if !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), "owned by the platform") {
-			t.Errorf("platform-owned plan diagnostics = %v, want an ownership error", resp.Diagnostics)
+		if resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), "owned by the platform") {
+			t.Errorf("platform-owned plan diagnostics = %v, want an ownership warning", resp.Diagnostics)
 		}
 		return false
 	}
@@ -1757,8 +1779,9 @@ func checkImportAdviceMatch(t *testing.T, tc importAdviceCase, resp resource.Mod
 	return false
 }
 
-// An id is taken until its old object is gone. Importing that object would put
-// a row in state for something on its way out.
+// TestACreateOverADeletingClusterSaysToWait checks that creation waits for the
+// ID to become available. If the wait times out, the provider sends no create
+// request and saves no row for the object being deleted.
 func TestACreateOverADeletingClusterSaysToWait(t *testing.T) {
 	checkCreateOverDeleting(t, "cluster")
 }
@@ -1772,15 +1795,46 @@ func checkCreateOverDeleting(t *testing.T, kind string) {
 	platform := hardwarePlatform(t, kind)
 	platform.conflictOnCreate = true
 	platform.set("deleting")
-	run := hardwareRun(t, kind, platform, nil, nil)
+	run := hardwareRun(t, kind, platform, nil, map[string]string{"create": "1s"})
 	null := tftypes.NewValue(run.obj, nil)
 	got := run.apply(t.Context(), null, run.plan(null, nil))
 	errs := diagnosticErrors(got.diags)
-	if len(errs) != 1 || !got.state.IsNull() {
-		t.Fatalf("errors %v, state %v, want one error and no row", errs, got.state)
+	if len(errs) != 1 || !got.state.IsNull() || platform.sent(http.MethodPost, "") != 0 {
+		t.Fatalf("errors %v, state %v, creates %d, want one error, no row and no create", errs, got.state, platform.sent(http.MethodPost, ""))
 	}
 	containsAll(t, "the refusal", errs[0], fmt.Sprintf("The %s %q is still being deleted", kind, hardwareKinds[kind].id), "answers 404", "choose another `id`")
 	if strings.Contains(errs[0], "import") {
 		t.Errorf("the refusal advises an import:\n%s", errs[0])
+	}
+}
+
+// TestACreateKeyNeverMakesUpAnID checks that the provider uses a configured ID
+// or derives one from the create token. It may generate a token when
+// none was configured.
+func TestACreateKeyNeverMakesUpAnID(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		if key, err := newCreateKey(types.StringNull(), tagged); !errors.Is(err, errUnnamedCreate) || key != (createKey{}) {
+			t.Errorf("a create without a name got %+v, %v", key, err)
+		}
+	}
+	for n := range 100 {
+		id := derivedIDScope{clusterTarget{region: "test", project: "elsewhere"}, networkResourceSuffix}.derive(fmt.Sprint("run-", n))
+		if !apiIDPattern.MatchString(id) || len(id) > 63 {
+			t.Fatalf("derived id %q does not match the API's pattern", id)
+		}
+		key, err := newCreateKey(types.StringValue(id), true)
+		if err != nil || key.id != id {
+			t.Fatalf("a configured id became %+v, %v", key, err)
+		}
+		if !strings.HasPrefix(key.token, randomTokenPrefix) || len(key.token) != len(randomTokenPrefix)+32 || legacyToken.MatchString(key.token) {
+			t.Fatalf("token %q is not the prefix and 16 random bytes", key.token)
+		}
+	}
+	key, err := newCreateKey(types.StringValue("mine"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key.id != "mine" || key.derived || key.token != "" {
+		t.Errorf("a configured id became %+v", key)
 	}
 }

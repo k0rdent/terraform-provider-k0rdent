@@ -167,7 +167,7 @@ func TestEveryStateAfterARefusedScale(t *testing.T) {
 			server, posts := scaleServerIn(t, tc.state, tc.conflict, 1)
 			r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 			h := heldTestCluster(r, identityHeld)
-			_, ds := r.scaleOnce(clusterWriteContext(t.Context(), h), h, k0rdent.ClusterScaleRequest{})
+			_, _, ds := r.scaleOnce(clusterWriteContext(t.Context(), h), h, k0rdent.ClusterScaleRequest{})
 			if got := posts.Load() > 1; got != tc.retried {
 				t.Errorf("retried = %v (posts=%d), want %v", got, posts.Load(), tc.retried)
 			}

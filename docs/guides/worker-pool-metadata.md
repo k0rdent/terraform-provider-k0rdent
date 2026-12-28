@@ -30,7 +30,7 @@ node_pool = {
 
 When you omit a set, the provider sends nothing for that pool's labels or taints.
 A new cluster's pool takes its ClusterType's defaults. State reads the sets the platform reports without planning a change.
-A create whose `create_token` claims an existing cluster keeps that cluster's sets.
+A create that takes over an existing cluster keeps that cluster's sets.
 Once you set `labels` or `taints`, Terraform owns that pool's whole set. The platform replaces each set in one write.
 The next apply removes any label or taint that another client added to a set Terraform owns.
 Use `{}` or `[]` to clear the corresponding set. A pool can set its `taints` and leave its `labels` to the platform.
@@ -51,8 +51,8 @@ Read `effective_taints` in expressions and outputs.
 
 On an existing cluster, the plan uses the set you write or the set the last refresh read, when it knows either.
 On a create, the plan knows the ClusterType version's defaults if it already knows the version.
-This requires that `cluster_type` names a version and no `create_token` could claim an existing cluster.
-Otherwise the create could bind to a later version or keep the claimed cluster's sets.
+This requires that `cluster_type` names a version and no `create_token` or `adopt_uid` could take over an existing cluster.
+Otherwise the create could bind to a later version or keep the existing cluster's sets.
 In those cases, `labels` and `effective_taints` stay unknown until apply. If the create stops at its timeout,
 state records the sets from the last read that proved the cluster reported them.
 With `api_version` set to v1.3.2-rc.2 or later, such a create also knows a pool has no taints when its ClusterType lists none.

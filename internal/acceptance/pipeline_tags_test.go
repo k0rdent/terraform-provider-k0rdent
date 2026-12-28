@@ -9,9 +9,9 @@ import (
 
 func TestAccPipeline_TagChangesKeepTheCreateToken(t *testing.T) {
 	t.Parallel()
-	p := newPipelineRun(t, "tag-changes", false)
+	p := newPipelineRun(t, "tag-changes")
 	defer p.verifyBackend()
-	p.writeModule(false, `
+	p.writeModule(`
 variable "tags" {
   type    = map(string)
   default = {}
@@ -23,7 +23,7 @@ resource %q "test" {
   tags = var.tags
 }
 `, clusterType))
-	uid := p.create(true)
+	uid := p.create()
 	for _, step := range []struct {
 		name string
 		tags map[string]string
@@ -49,13 +49,13 @@ resource %q "test" {
 		if got, present := cluster.Tags["team"]; got != want || present != wantPresent {
 			t.Fatalf("%s left the platform team tag at %q (present: %t), want %q (present: %t)", step.name, got, present, want, wantPresent)
 		}
-		if got := p.checkState(uid, "active", true).attributes.Tags; !maps.Equal(got, step.tags) {
+		if got := p.checkState(uid, "active").attributes.Tags; !maps.Equal(got, step.tags) {
 			t.Fatalf("%s left state tags at %v, want %v", step.name, got, step.tags)
 		}
 		_, settled := p.plan(step.name+"-settled", 0, "-detailed-exitcode")
 		p.requireActions(step.name+" settled", settled)
 	}
 	p.adopt()
-	p.destroy(1, uid)
+	p.destroy(uid)
 	p.requireCreates(1)
 }

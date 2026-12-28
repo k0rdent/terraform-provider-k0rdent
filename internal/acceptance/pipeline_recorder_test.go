@@ -1,15 +1,93 @@
 package acceptance
 
 import (
+	"bytes"
+	"compress/gzip"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestPipelineRecorderHoldsCreateUID(t *testing.T) {
+	t.Parallel()
+	for _, encoding := range []string{"plain", "gzip"} {
+		t.Run(encoding, func(t *testing.T) {
+			body := []byte(`{"uid":"uid-a"}`)
+			var compressed bytes.Buffer
+			if encoding == "gzip" {
+				writer := gzip.NewWriter(&compressed)
+				_, err := writer.Write(body)
+				if err = errors.Join(err, writer.Close()); err != nil {
+					t.Fatal(err)
+				}
+				body = compressed.Bytes()
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if encoding == "gzip" {
+					w.Header().Set("Content-Encoding", encoding)
+				}
+				w.WriteHeader(http.StatusCreated)
+				if _, err := w.Write(body); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			r := newPipelineRecorder(t, upstream.URL+"/gateway")
+			gate := r.holdAcceptedWrite(t, http.MethodPost, clusterCollection)
+			release := sync.OnceFunc(func() { close(gate.release) })
+			defer release()
+			ctx, cancel := context.WithTimeout(t.Context(), harnessCallLimit)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.endpoint+clusterCollection, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// An explicit header keeps Go from decoding gzip in transit.
+			req.Header.Set("Accept-Encoding", "gzip")
+			done := make(chan error, 1)
+			go func() {
+				done <- checkPipelineCreateResponse(upstream.Client(), req, body)
+			}()
+			select {
+			case <-gate.accepted:
+				if gate.uid != "uid-a" {
+					t.Errorf("held create UID = %q, want uid-a", gate.uid)
+				}
+			case err := <-done:
+				t.Fatalf("the create answered before the gate accepted it: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			release()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func checkPipelineCreateResponse(client *http.Client, req *http.Request, want []byte) error {
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err = errors.Join(err, resp.Body.Close()); err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusCreated || !bytes.Equal(body, want) {
+		return fmt.Errorf("released create answered %d with body %q, want 201 with %q", resp.StatusCode, body, want)
+	}
+	return nil
+}
 
 func TestPipelineRecorderRecordsIncomingRequests(t *testing.T) {
 	t.Parallel()

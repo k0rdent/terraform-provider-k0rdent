@@ -1,0 +1,226 @@
+package provider
+
+import "sync"
+
+// plannedIDs tracks IDs retained or created during a walk so the provider can
+// detect conflicting addresses. Terraform configures the provider separately
+// for each plan and apply, so the map on Meta covers one walk. A `-target` run
+// may omit a conflicting address.
+type plannedIDs struct {
+	mu   sync.Mutex
+	byID map[plannedID]*plannedUse
+	rows map[string]*heldRows // by UID
+}
+
+type plannedID struct {
+	kind, region, project, parent, id string
+}
+
+type plannedUse struct {
+	uid     string // the row in state that has this ID
+	kept    bool
+	creates int
+}
+
+// heldRows counts state rows with the same UID. Two rows can result from an
+// interrupted create_before_destroy replacement or from importing one object
+// at two addresses.
+type heldRows struct {
+	id plannedID
+	// latest is the greatest takeover mark among the rows.
+	latest string
+	// read counts rows refreshed during this walk. kept and deleted count rows
+	// the plan retains or removes.
+	read, kept, deleted int
+	// A replacement can delete the object without a planned delete.
+	replaced bool
+	// known is the lowest row count observed by any planned delete, or zero if
+	// no delete was planned.
+	known int
+	// left counts deletes that left the object for another row. sent counts
+	// deletes cleared to proceed.
+	left, sent int
+}
+
+// seen counts rows observed in this walk. Terraform refreshes either all of
+// these rows or none.
+func (h *heldRows) seen() int { return max(h.read, h.kept+h.deleted) }
+
+func (u *plannedUse) shared() bool {
+	return u.creates > 1 || u.kept && u.creates > 0
+}
+
+func (p *plannedIDs) use(id plannedID) *plannedUse {
+	if p.byID == nil {
+		p.byID = map[plannedID]*plannedUse{}
+	}
+	if p.byID[id] == nil {
+		p.byID[id] = &plannedUse{}
+	}
+	return p.byID[id]
+}
+
+func (p *plannedIDs) held(uid, mark string) *heldRows {
+	if p.rows == nil {
+		p.rows = map[string]*heldRows{}
+	}
+	if p.rows[uid] == nil {
+		p.rows[uid] = &heldRows{}
+	}
+	p.rows[uid].latest = max(p.rows[uid].latest, mark)
+	return p.rows[uid]
+}
+
+// read records the refresh of a row with this UID and takeover mark.
+func (p *plannedIDs) read(uid, mark string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.held(uid, mark).read++
+}
+
+// holds reports whether a row this walk has met has the object.
+func (p *plannedIDs) holds(uid string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rows := p.rows[uid]
+	return rows != nil && rows.seen() > 0
+}
+
+// confirmed reports whether this walk refreshed the object's rows or
+// encountered two rows for it. Otherwise the only evidence of another row
+// comes from an earlier command.
+func (p *plannedIDs) confirmed(uid string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rows := p.held(uid, "")
+	return rows.read > 0 || rows.seen() > 1
+}
+
+// others is how many other rows have the object, if a later one took it over.
+func (p *plannedIDs) others(uid, mark string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if rows := p.held(uid, mark); rows.latest > mark {
+		return rows.seen() - 1
+	}
+	return 0
+}
+
+type rowConflict uint8
+
+const (
+	noConflict rowConflict = iota
+	// sharedID is a create that has the row's ID too.
+	sharedID
+	// twoRowsStay is a second row with the same UID that stays or is replaced.
+	twoRowsStay
+	// objectGoes flags a planned delete that could remove an object
+	// another row will keep.
+	objectGoes
+	// laterRowGoes flags a planned deletion of the row that most recently took
+	// ownership. An interrupted replacement keeps that row, so the provider
+	// can reject the deletion.
+	laterRowGoes
+)
+
+// row records the plan of a row in state that isn't deleted.
+func (p *plannedIDs) row(id plannedID, uid, mark string, kept bool) rowConflict {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	use, rows := p.use(id), p.held(uid, mark)
+	use.uid, use.kept, rows.id = uid, kept, id
+	rows.kept++
+	switch {
+	case use.shared():
+		return sharedID
+	case rows.kept > 1 || rows.replaced:
+		return twoRowsStay
+	case rows.known > 0 && rows.known < rows.seen():
+		if kept && mark < rows.latest {
+			return laterRowGoes
+		}
+		return objectGoes
+	}
+	return noConflict
+}
+
+// drop records a planned row deletion and returns how many other rows must
+// release the object before the provider may delete it. The count includes all
+// other rows because any retained row prevents deletion. recorded is the count
+// from refresh. During apply, Terraform replans a deposed copy's deletion
+// using only its refreshed row. After a takeover, only the
+// recorded count is reliable.
+func (p *plannedIDs) drop(uid, mark string, recorded int) (leave int, conflict rowConflict) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rows := p.held(uid, mark)
+	rows.deleted++
+	known := recorded + 1
+	if rows.latest == mark {
+		known = max(known, rows.seen())
+	}
+	if rows.known == 0 || known < rows.known {
+		rows.known = known
+	}
+	if rows.kept > 0 && known < rows.seen() {
+		conflict = objectGoes
+	}
+	return max(known, rows.seen()) - 1, conflict
+}
+
+type deleteFate uint8
+
+const (
+	// goesOut is a delete that removes the object.
+	goesOut deleteFate = iota
+	// leavesObject is a delete that leaves the object to another row.
+	leavesObject
+	// cannotTell is a delete that has only an old count of the other rows.
+	cannotTell
+	// beingTaken is a delete during a takeover of its object for another row.
+	beingTaken
+)
+
+// deletes determines the outcome of a row deletion and counts it. others is
+// the number of rows that must release the object first. oldCount means only
+// an earlier command observed those rows. The provider trusts the count for a
+// deposed copy because Terraform replans its deletion during apply using the
+// row refreshed by this command.
+func (p *plannedIDs) deletes(uid string, others int, oldCount bool) deleteFate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rows := p.held(uid, "")
+	switch {
+	case rows.left >= others:
+		rows.sent++
+		return goesOut
+	case oldCount && rows.seen()+rows.left+rows.sent == 0:
+		return cannotTell
+	}
+	rows.left++
+	return leavesObject
+}
+
+// create records a create, and reports whether another address has the ID.
+// replaced is the UID of the row this create replaces. That row's own plan came
+// first, and couldn't tell yet that it's a replacement.
+func (p *plannedIDs) create(id plannedID, replaced string) (shared, reused bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	use := p.use(id)
+	if prior, planned := p.rows[replaced]; planned && prior.kept > 0 && replaced != "" {
+		prior.kept--
+		prior.replaced = true
+		p.use(prior.id).kept = false
+		reused = prior.id == id
+	}
+	use.creates++
+	return use.shared(), reused
+}
+
+func (p *plannedIDs) creates(id plannedID) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	use := p.byID[id]
+	return use != nil && use.creates > 0
+}

@@ -19,9 +19,8 @@ func TestProjectUpdateKeepsPriorMetadataWhenUIDChangesAfterProof(t *testing.T) {
 	})
 	mux.HandleFunc("GET /v1/regions/global/organizations/org-ml/projects/cp-production", func(w http.ResponseWriter, _ *http.Request) {
 		body := projectBody("active", "Production", "prior description")
-		if reads.Add(1) == 2 {
-			body["uid"] = otherUpdateUID
-		}
+		reads.Add(1)
+		body["uid"] = otherUpdateUID
 		writeJSON(w, body)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -42,16 +41,14 @@ func TestProjectUpdateKeepsPriorMetadataWhenUIDChangesAfterProof(t *testing.T) {
 	planned := projectState(t, map[string]tftypes.Value{
 		"display_name": str("Renamed"), "description": str("planned description"), "status": str("active"),
 	})
-	// The first lookup proves the pending create. The second checks its UID before PATCH.
-	private, err := json.Marshal(map[string][]byte{
-		"unproven_create": []byte(`"org-ml/cp-production"`),
-	})
+	// The lookup right before the PATCH checks the UID.
+	private, err := json.Marshal(map[string][]byte{uidKey.name: []byte(`"` + heldUpdateUID + `"`)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := run.apply(t.Context(), prior.Raw, protoPlan{state: planned.Raw, private: private})
-	if n := reads.Load(); n != 2 {
-		t.Fatalf("got %d project lookups, want 2", n)
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("got %d project lookups, want 1", n)
 	}
 	errs := diagnosticErrors(got.diags)
 	if len(errs) != 1 || !strings.Contains(errs[0], "The project changed identity before the update") {

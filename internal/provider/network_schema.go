@@ -38,15 +38,17 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			nameRegion:               regionAttribute(),
 			nameProject:              projectAttribute(),
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("network"),
-			createTokenAttribute:     withRecoveryText(durableCreateTokenAttribute("network", true), networkRecoveryText),
-			"id": generatedIDAttribute("Network name, and the id this resource is imported by. Omit it to generate a `tf-` ID " +
-				"with 16 hex digits. With `create_token` it is stable across retries. Cannot be changed after creation."),
+			adoptUIDAttribute:        adoptUIDSchemaAttribute(nameNetwork, true),
+			createTokenAttribute:     withRecoveryText(durableCreateTokenAttribute("network"), networkRecoveryText),
+			"id": derivableIDAttribute("Network name, and the id this resource is imported by. Set it, or set `create_token` " +
+				"and the provider derives it, the same on every retry. Cannot be changed after creation."),
 			nameDisplayName: metadataStringAttribute("Human-friendly name. One of three mutable fields."),
 			nameDescription: metadataStringAttribute(descFreeForm),
 			"tags": schema.MapAttribute{
 				Optional:    true,
 				ElementType: types.StringType,
-				MarkdownDescription: "User-defined labels. The platform keeps `systemTags` separately. The resource doesn't expose " +
+				MarkdownDescription: "User-defined labels. Terraform owns the whole map, and the next apply removes a tag set another way. " +
+					"The platform keeps `systemTags` separately. The resource doesn't expose " +
 					"them, so platform writes can't conflict with configured tags.",
 				Validators: tagValidators(),
 			},
@@ -172,11 +174,9 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 
 			"type": computedResourceString("`evpn`, `infiniband` or `nvlink`. Derived from which fabric "+
 				"block is set, never written in configuration.", stringplanmodifier.UseStateForUnknown(), networkTypeFromFabric{"Planned from which of `evpn`, `infiniband` or `nvlink` is set."}),
-			nameState:              computedResourceString(descLifecycleState),
-			"uid":                  uidAttribute(nameNetwork),
-			receiptDigestAttribute: receiptDigestSchema(nameNetwork),
-			tokenDigestAttribute:   tokenDigestSchema(nameNetwork),
-			nameSelfLink:           computedStringUseStateForUnknown("Platform-defined reference to this network."),
+			nameState:    computedResourceString(descLifecycleState),
+			"uid":        uidAttribute(nameNetwork),
+			nameSelfLink: computedStringUseStateForUnknown("Platform-defined reference to this network."),
 			"vpc": computedStringUseStateForUnknown("The fabric VPC this network attaches to. Reported only for " +
 				"cluster-provisioned networks."),
 			nameClusterID: computedStringUseStateForUnknown("UID of the cluster that provisioned this network. Present only " +

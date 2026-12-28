@@ -11,17 +11,18 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-func guardPlan(ctx context.Context, r any, what tenantState, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+// guardPlan returns what the plan of a create found under its name.
+func guardPlan(ctx context.Context, r any, what tenantState, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) (seen seenCreate) {
 	guardReplacement(ctx, what, req, resp)
-	if c, ok := r.(createGuard); ok && req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() &&
-		!resp.Diagnostics.HasError() {
-		c.refuseExisting(ctx, resp.Plan, req.Config, &resp.Diagnostics)
+	if c, ok := r.(createGuard); ok && isCreatePlan(req, resp) && !resp.Diagnostics.HasError() {
+		seen = c.refuseExisting(ctx, resp.Plan, req.Config, &resp.Diagnostics)
 	}
+	return seen
 }
 
 // A destroy's refresh plans like a tainted replacement, so refuseExisting can't simply refuse.
 type createGuard interface {
-	refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics)
+	refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) seenCreate
 }
 
 func recordOptIn(ctx context.Context, from attributeGetter, state *tfsdk.State, diags *diag.Diagnostics) {
@@ -75,9 +76,15 @@ func (m *Meta) guardAdoptionPlan(ctx context.Context, req resource.ModifyPlanReq
 		return
 	}
 	if resp.Plan.Raw.IsNull() {
+		if mark, _ := takenOverKey.get(ctx, req.Private); m.takeovers.heldElsewhere(rowUID(ctx, req, &resp.Diagnostics), mark) {
+			return // Its delete sends nothing.
+		}
 		resp.Diagnostics.AddError("Adopt-only cannot delete a resource",
 			"The provider has `adopt_only = true`. This also protects instances missing from configuration. For intentional teardown, set it to false on the separate destroy run.")
 		return
+	}
+	if req.State.Raw.IsNull() && isAdoptOnly(ctx, req.Config) {
+		return // A create with the resource's own `adopt_only` sends no writes.
 	}
 	// The framework adds attribute replacement paths after ModifyPlan.
 	// Check the same modifiers as the ordinary replacement guard, even

@@ -3,7 +3,6 @@ package provider
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -18,6 +17,7 @@ import (
 
 func (o scopedOps[M, B]) runCreate(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse,
 	create func(context.Context, clusterTarget, M, resource.CreateRequest, *resource.CreateResponse)) {
+	defer o.meta.endTakeover(ctx, resp)
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordOwnership(ctx, resp.Private, &resp.State, &resp.Diagnostics)
 	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
@@ -70,13 +70,8 @@ func (o scopedOps[M, B]) prepareUpdate(ctx context.Context, req resource.UpdateR
 		return plan, state, target, false
 	}
 	resp.Diagnostics.Append(restoreUID(ctx, prior.uid, req.Private, resp.Private)...)
-	// The proof goes before the resume, which binds what it reads.
-	create := newUnprovenCreateID(ctx, req.Private, o.states.name, o.states.resource, prior.id)
-	if !provenForUpdate[M](ctx, req, resp, create, o.namedRead(target, state)) {
-		return plan, state, target, false
-	}
 	req.Private = resp.Private
-	pin := scopedPin(ctx, req.Private, target, prior)
+	pin := heldPin(ctx, req.Private, target, prior.id, prior.uid)
 	if pin.uid == "" {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 		resp.Diagnostics.Append(unsettledCreateKey.set(ctx, resp.Private, true)...)
@@ -98,14 +93,6 @@ func (o scopedOps[M, B]) confirmUpdate(ctx context.Context, target clusterTarget
 		return current.scoped().id, current.scoped().uid, found, readDiags
 	})
 	return current, ok
-}
-
-// namedRead reads the object the way a refresh does and gives the ID its body names.
-func (o scopedOps[M, B]) namedRead(target clusterTarget, state M) namedRead {
-	return func(ctx context.Context) (string, string, bool, diag.Diagnostics) {
-		read, found, diags := o.read(ctx, target, state, state)
-		return read.scoped().id, read.scoped().uid, found, diags
-	}
 }
 
 func confirmUpdateIdentity(ctx context.Context, private privateState, kind, id string, diags *diag.Diagnostics,
@@ -147,7 +134,7 @@ func (o scopedOps[M, B]) updateWithoutWrite(ctx context.Context, req resource.Up
 		return
 	}
 	prior := state.scoped()
-	ctx = watchPin(ctx, scopedPin(ctx, resp.Private, target, prior))
+	ctx = watchPin(ctx, heldPin(ctx, resp.Private, target, prior.id, prior.uid))
 	if prior.state.ValueString() == creatingState {
 		if err := o.wait(ctx, target, state, o.provisioning); err != nil {
 			addWaitError(&resp.Diagnostics, provisioning, err)
@@ -200,17 +187,17 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	s := state.scoped()
+	ctx, cancel := withTimeout(ctx, s.timeouts.Delete, o.states.timeout(o.meta.Wait), &resp.Diagnostics)
+	defer cancel()
+	if resp.Diagnostics.HasError() || o.stops(ctx, req, &resp.Diagnostics) {
+		return
+	}
 	if o.ownedBy != "" && forgetPlatformOwned(ctx, o.ownedBy, o.ownedValue, req.State, &resp.Diagnostics) {
 		return
 	}
-	s := state.scoped()
 	target, ok := resolveScope(o.meta, s.region, s.project, &resp.Diagnostics)
 	if !ok {
-		return
-	}
-	ctx, cancel := withTimeout(ctx, s.timeouts.Delete, o.states.timeout(o.meta.Wait), &resp.Diagnostics)
-	defer cancel()
-	if resp.Diagnostics.HasError() {
 		return
 	}
 	resp.Diagnostics.Append(restoreUID(ctx, s.uid, req.Private)...)
@@ -219,84 +206,22 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 		addAPIError(&resp.Diagnostics, apiCall("delete the "+o.states.name), nil, nil, err)
 		return
 	}
-	create := newUnprovenCreateID(ctx, req.Private, o.states.name, o.states.resource, s.id)
-	if !provenForDelete(ctx, req.Private, create, o.namedRead(target, state), &resp.Diagnostics) {
-		return
-	}
 	identity := deleteIdentity{id: s.id, uid: cmp.Or(heldUID(ctx, req.Private), s.uid)}
-	guard, ok := o.guardDelete(ctx, identity, req.Private, &resp.Diagnostics)
-	if !ok {
+	owned := o.states.deleteTarget(identity, o.reader(target, state))
+	done, ours := o.meta.startDelete(ctx, o.states.name, identity, req, resp)
+	defer done()
+	if !ours {
 		return
 	}
-	owned := o.states.deleteTarget(identity, o.reader(target, state))
-	var superseded bool
-	if o.objectReceipt != nil {
-		held, _ := ownershipReceiptKey.get(ctx, req.Private)
-		owned.same = o.receiptCheck(identity, target, cmp.Or(receiptDigest(held), s.receiptDigest), &superseded, &resp.Diagnostics)
-	}
-	p := scopedPin(ctx, req.Private, target, s)
+	p := heldPin(ctx, req.Private, target, s.id, s.uid)
 	p.importID = o.importIDFormat(target)
-	ctx = o.deleteContext(ctx, target, state, p, owned)
+	ctx = withPermit(ctx, func(ctx context.Context) error {
+		return verifyLive(ctx, p, o.reader(target, state), o.deletable(ctx, req.Private))
+	})
 	started := o.states.destroyTarget(ctx, o.meta.Wait, deleteRequest{path: path, send: send(target, state)}, owned, &resp.Diagnostics)
 	if started == deleteRefused && o.refused != nil {
 		o.refused(ctx, target, state, &resp.Diagnostics)
 	}
-	if !superseded && (started == deleteGone || started == deleteAccepted) {
-		guard.confirm(derivedIDScope{target, o.states.resource}, &resp.Diagnostics)
-	}
-}
-
-// deleteContext confirms the object right before each send. One that another
-// address can claim is also held until the platform answers.
-func (o scopedOps[M, B]) deleteContext(ctx context.Context, target clusterTarget, state M, p *objectPin, owned deleteTarget[B]) context.Context {
-	ctx = withPermit(ctx, func(ctx context.Context) error {
-		err := verifyLive(ctx, p, o.reader(target, state), allowDelete[B])
-		if err == nil || owned.same == nil {
-			return err
-		}
-		// A claim that went first leaves this address nothing to delete. After
-		// a lost answer the object may be going away, so the error stands.
-		if _, lost := lostDeleteAnswers(ctx, false); lost {
-			return err
-		}
-		if _, gone, readErr := owned.current(ctx); readErr == nil && gone {
-			return errDeleteTargetGone
-		}
-		return err
-	})
-	if o.objectReceipt == nil || !p.claimable() {
-		return ctx
-	}
-	return withHandoff(ctx, o.meta, derivedIDScope{target, o.states.resource}, p.id)
-}
-
-func (o scopedOps[M, B]) receiptCheck(identity deleteIdentity, target clusterTarget, held string, superseded *bool, ds *diag.Diagnostics) func(B) error {
-	return func(current B) error {
-		if identity.uid == "" {
-			return errMissingHeldUID(o.importIDFormat(target), "id")
-		}
-		changed, err := receiptSuperseded(held, receiptDigest(o.objectReceipt(current)))
-		if errors.Is(err, errMissingCreateReceipt) {
-			return (&objectPin{target: target, id: identity.id, importID: o.importIDFormat(target)}).missingReceipt()
-		}
-		if !changed {
-			return err
-		}
-		if !*superseded {
-			ds.AddWarning("The replacement adopted the same object",
-				fmt.Sprintf("Another address now holds %q with a different create receipt. The provider dropped this copy from state and sent no delete. Use a new `create_token` to replace the object.", identity.id))
-		}
-		*superseded = true
-		return errDeleteTargetGone
-	}
-}
-
-func (o scopedOps[M, B]) guardDelete(ctx context.Context, identity deleteIdentity,
-	private privateState, ds *diag.Diagnostics) (derivedDelete, bool) {
-	if !o.derivedDeletes {
-		return derivedDelete{}, true
-	}
-	return checkDerivedDelete(ctx, o.meta, identity, private, ds)
 }
 
 func (o scopedOps[M, B]) readBack(ctx context.Context, t clusterTarget, plan, state M, what, summary string,
@@ -304,8 +229,9 @@ func (o scopedOps[M, B]) readBack(ctx context.Context, t clusterTarget, plan, st
 	next, ok := o.readBackModel(ctx, t, plan, state, what, summary, &resp.Diagnostics)
 	if ok {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+		refuseStillFailed(o.states.name, next.scoped().settlement, &resp.Diagnostics)
 	}
-	return next, ok
+	return next, ok && !resp.Diagnostics.HasError()
 }
 
 func (o scopedOps[M, B]) readBackModel(ctx context.Context, t clusterTarget, plan, state M, what, summary string,

@@ -8,10 +8,10 @@ import (
 
 func TestAccPipeline_MoveToTheKeyedAddress(t *testing.T) {
 	t.Parallel()
-	p := newPipelineRun(t, "move", true)
+	p := newPipelineRun(t, "move")
 	defer p.verifyBackend()
-	uid := p.create(false)
-	p.writeModule(false, pipelineMovedBlock(p.name))
+	uid := p.create()
+	p.moveToKeyedModule()
 	p.addEnv("TF_VAR_adopt_only", "true")
 	start := p.recorder.mark()
 	out, plan := p.plan("adopt", 0)
@@ -26,10 +26,10 @@ func TestAccPipeline_MoveToTheKeyedAddress(t *testing.T) {
 	}
 	p.apply("adopt")
 	p.requireNoWrites(start, "address move")
-	p.checkState(uid, "active", true)
+	p.checkState(uid, "active")
 	if got := p.observe().UID; got != uid {
 		t.Fatalf("the address move changed UID from %s to %s", uid, got)
 	}
 	p.requireCreates(1)
-	p.destroy(1, uid)
+	p.destroy(uid)
 }

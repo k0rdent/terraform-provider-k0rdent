@@ -386,6 +386,7 @@ func TestADestroyAlreadyUnderWayUsesPhaseNeutralDiagnostics(t *testing.T) {
 }
 
 func TestADestroyChecksTheUIDBeforeEachResend(t *testing.T) {
+	t.Parallel()
 	another := deleteView{uid: otherDeleteUID, state: "active"}
 	resends := []struct {
 		name  string
@@ -402,6 +403,7 @@ func TestADestroyChecksTheUIDBeforeEachResend(t *testing.T) {
 				continue
 			}
 			t.Run(c.name+" "+r.name, func(t *testing.T) {
+				t.Parallel()
 				c.destroy(t, heldUntilWritten(another), firstThen(r.first, http.StatusAccepted)).checkLeftForAnother(t, 1)
 			})
 		}
@@ -426,6 +428,7 @@ func TestADestroyChecksTheUIDWhileItWaitsToDelete(t *testing.T) {
 }
 
 func TestADestroyAsksAgainAfterAnUnansweredDelete(t *testing.T) {
+	t.Parallel()
 	afters := []struct {
 		name       string
 		after      deleteView
@@ -440,6 +443,7 @@ func TestADestroyAsksAgainAfterAnUnansweredDelete(t *testing.T) {
 		}
 		for _, a := range afters {
 			t.Run(c.name+" "+a.name, func(t *testing.T) {
+				t.Parallel()
 				read := func(writes, _ int) deleteView {
 					switch {
 					case writes == 0:
@@ -534,11 +538,13 @@ func TestADestroySurvivesARunOfLostAnswers(t *testing.T) {
 }
 
 func TestADestroyThatNeverHearsBackSaysToRunItAgain(t *testing.T) {
+	t.Parallel()
 	for _, c := range deleteUIDCases() {
 		if c.write != http.MethodDelete {
 			continue
 		}
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			run := c.destroy(t, heldUntilWritten(deleteView{uid: heldDeleteUID, state: "active"}), always(http.StatusBadGateway))
 			errs := strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n")
 			if !strings.Contains(errs, "didn't say whether it took the delete") || !strings.Contains(errs, "502") || !run.kept {
@@ -638,11 +644,13 @@ func TestADestroyReports429WhenConfirmationIsCancelled(t *testing.T) {
 }
 
 func TestADestroyStoppedAfterA429KeepsEarlierGatewayUncertainty(t *testing.T) {
+	t.Parallel()
 	for _, c := range deleteUIDCases() {
 		if c.write != http.MethodDelete {
 			continue
 		}
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			read := func(writes, _ int) deleteView {
 				if writes < 2 {
 					return deleteView{uid: heldDeleteUID, state: "active"}

@@ -124,8 +124,8 @@ func TestAccSecurity_DestroyImportedEmptyGroup(t *testing.T) {
 }
 
 // Terraform deletes a tainted group with only the attributes in its row, so an
-// import has to record the digest of the group's create token there.
-func TestAccSecurity_GroupImportRecordsTheCreateReceipt(t *testing.T) {
+// import has to record the group's UID there.
+func TestAccSecurity_GroupImportRecordsTheUID(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, countsServed)
 	const id = "acc-import-receipt"
@@ -135,14 +135,14 @@ func TestAccSecurity_GroupImportRecordsTheCreateReceipt(t *testing.T) {
 	c.write(config)
 	c.must("apply", "-auto-approve")
 	made := c.cliInstance(securityGroupAddr).Attributes
-	if made.ReceiptDigest == "" {
-		t.Fatal("the create recorded no receipt digest")
+	if made.UID == "" {
+		t.Fatal("the create recorded no UID")
 	}
 	c.must("state", "rm", securityGroupAddr)
 	c.write(adopt(config, securityGroupType, accRegion+"/"+accProject+"/"+id))
 	c.must("apply", "-auto-approve")
-	if held := c.cliInstance(securityGroupAddr).Attributes; held.ReceiptDigest != made.ReceiptDigest || held.UID != made.UID {
-		t.Fatalf("the import recorded digest %q and UID %q, want %q and %q", held.ReceiptDigest, held.UID, made.ReceiptDigest, made.UID)
+	if held := c.cliInstance(securityGroupAddr).Attributes; held.UID != made.UID {
+		t.Fatalf("the import recorded UID %q, want %q", held.UID, made.UID)
 	}
 	c.must("plan", "-detailed-exitcode")
 	c.must("taint", securityGroupAddr)

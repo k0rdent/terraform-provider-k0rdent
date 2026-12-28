@@ -151,6 +151,7 @@ var inputClasses = map[attrRef]inputClass{
 	{"resource", "", "allow_replace"}: free,
 	// The configuration's own lifecycle policy choices.
 	{"resource", "", "create_token"}:                        free,
+	{"resource", "", "adopt_uid"}:                           free,
 	{"resource", "kubernetes_cluster", "adopt_only"}:        free,
 	{"resource", "kubernetes_cluster", "on_create_timeout"}: free,
 	{"resource", "instance_group", "on_create_timeout"}:     free,

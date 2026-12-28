@@ -26,20 +26,24 @@ const (
 	formalCollection = "/v1/regions/" + formalRegion + "/projects/" + formalProject + "/compute/clusters"
 	formalToken      = "formal-replay-owned"
 	formalForeign    = "formal-replay-foreign"
+	formalFirstPools = 2 // ClusterCreate.FirstPools
 )
 
 type formalPoint struct {
 	Action, Phase                  string
 	Held, Outstanding, ReadbackUID int
 	Plan                           struct {
-		PoolsMatch bool
-		FollowUp   string
+		Pools    int
+		FollowUp string
 	}
-	Remote struct {
-		State string
-		UID   int
-		Tag   bool
-	}
+	Remote formalRemote
+}
+
+type formalRemote struct {
+	State string
+	UID   int
+	Tag   bool
+	Pools int
 }
 
 type formalCase struct {
@@ -64,7 +68,20 @@ type formalStage struct {
 	provisional              bool
 	readbackFault            int
 	destroyTainted, reusedID bool
-	claim                    bool // a lookup takes the object, so the apply may rotate its receipt
+	replaceFailed            bool // the apply starts with the plan and the delete of a failed cluster
+	repaired                 bool // somebody brings that cluster back between the two
+	claim                    bool // a lookup takes the object, so the apply may change its metadata
+	reads                    int  // reads up to the lookup that found the cluster
+	scales                   int  // scales the apply sends
+	scaleReadFault           bool // the read right before the scale shows another UID
+	stop                     *formalStop
+}
+
+// formalStop records the phase when the model interrupts a takeover and
+// whether a pending resize request reached the platform.
+type formalStop struct {
+	phase  string
+	landed bool
 }
 
 // stages projects model actions onto provider HTTP calls and environment
@@ -76,8 +93,19 @@ func (c formalCase) stages(t *testing.T) []formalStage {
 	for i, point := range c.Trace[1:] {
 		before := c.Trace[i]
 		stage := &stages[len(stages)-1]
-		if point.Action == "Reapply" || point.Action == "ReapplyRejectedReadback" {
-			stages = append(stages, newFormalStage())
+		switch point.Action {
+		case "Reapply", "ReapplyRejectedReadback", "ReapplyTakeover", "ReapplyOvertaken":
+			next := newFormalStage()
+			next.reusedID = point.Action == "ReapplyOvertaken" && point.Remote.UID == 0
+			stages = append(stages, next)
+			continue
+		case "PlanReplacement":
+			next := newFormalStage()
+			next.replaceFailed, next.end = true, point
+			stages = append(stages, next)
+			continue
+		case "RepairFailed":
+			stage.repaired = true
 			continue
 		}
 		if point.Action == "DestroyTainted" {
@@ -88,7 +116,10 @@ func (c formalCase) stages(t *testing.T) []formalStage {
 			continue
 		}
 		if point.Action == "ReuseTaintedID" {
-			continue // The ID changes between apply and replacement.
+			// The ID changes between apply and replacement, or between the plan
+			// of a replacement and its delete.
+			stage.reusedID = stage.replaceFailed
+			continue
 		}
 		stage.end = point
 		if !stage.project(before, point) {
@@ -131,6 +162,23 @@ func (s *formalStage) project(before, point formalPoint) bool {
 		}
 		s.requests = append(s.requests, formalExchange{method: http.MethodGet, status: status})
 		s.claim = s.claim || point.Phase == "waiting"
+		s.reads = 0
+		for _, request := range s.requests {
+			if request.method == http.MethodGet {
+				s.reads++
+			}
+		}
+	case "CheckScale":
+		s.scaleReadFault = point.ReadbackUID == 3 // ClusterCreate.OtherUID
+	case "SendScale":
+		s.scales++
+	case "StopTakeover":
+		s.interruption = point.Action
+		s.interruptAfterPosts = len(s.posts)
+		s.stop = &formalStop{phase: before.Phase, landed: before.Phase == "scale-wire" && point.Remote.State == "updating"}
+		if before.Phase == "scale-wire" {
+			s.scales++
+		}
 	case "ReadbackIdentity":
 		switch point.ReadbackUID {
 		case 3: // ClusterCreate.OtherUID
@@ -140,7 +188,7 @@ func (s *formalStage) project(before, point formalPoint) bool {
 		case 5: // ClusterCreate.Forbidden
 			s.readbackFault = http.StatusForbidden
 		}
-	case "ObserveReady", "ConfirmReady", "RejectReadback", "KeepCancelled", "RecordFailure":
+	case "ObserveReady", "ConfirmReady", "RejectReadback", "RecordFailure", "ReplaceFailed", "BeginScale", "FinishScale":
 	default:
 		return false
 	}
@@ -172,7 +220,7 @@ func (s *formalStage) deliverLate(before, point formalPoint) {
 	case "wire":
 		last := &s.posts[len(s.posts)-1]
 		last.before = append(last.before, point)
-	case "stopped":
+	case "stopped", "takeover-stopped":
 		s.between = append(s.between, point)
 	default:
 		s.beforeRead[len(s.posts)] = append(s.beforeRead[len(s.posts)], point)
@@ -180,7 +228,7 @@ func (s *formalStage) deliverLate(before, point formalPoint) {
 }
 
 func (s *formalStage) platformStep(before, point formalPoint) {
-	if before.Phase == "stopped" {
+	if before.Phase == "stopped" || before.Phase == "takeover-stopped" {
 		s.between = append(s.between, point)
 	} else if point.Action == "CancelOperation" {
 		s.beforeRead[len(s.posts)] = append(s.beforeRead[len(s.posts)], point)
@@ -192,6 +240,19 @@ type formalRow struct {
 	UID, State, StateReason string
 	Tags                    map[string]string
 	Operation               struct{ ExecutionID, Status string }
+	NodePools               []struct {
+		ID        string
+		NodeCount int
+	}
+}
+
+func (r formalRow) workers() int {
+	for _, pool := range r.NodePools {
+		if pool.ID == "gpu-workers" {
+			return pool.NodeCount
+		}
+	}
+	return 0
 }
 
 func (r formalRow) lifecycle() string {
@@ -249,11 +310,15 @@ type formalProxy struct {
 	postIndex           int
 	exchangeStart       int
 	interrupted         bool
-	sawActive           bool
 	servedReadbackFault bool
-	rotated             bool // the stage's claim sent its receipt PATCH
-	calm                bool // pass every call through, for the next plain apply
-	calmDeletes         int  // DELETEs on the cluster sent while calm
+	patched             bool // the stage's claim sent its metadata PATCH
+	reads               int  // reads of the cluster in this stage
+	scales              int  // scales sent in this stage
+	settledReads        int  // reads since the apply first saw the cluster active, or active again after its scale
+	servedScaleFault    bool
+	reuser              applied // another actor's cluster that took the ID before a replacement's delete
+	calm                bool    // pass every call through, for the next plain apply
+	calmDeletes         int     // DELETEs on the cluster sent while calm
 	err                 error
 	plant               bool
 }
@@ -426,8 +491,10 @@ func (p *formalProxy) handle(req *http.Request) (formalReply, bool, error) {
 		return reply, false, sendErr
 	case req.Method == http.MethodPost && req.URL.Path == formalCollection && p.current != nil:
 		return p.scriptedPost(req.Context(), sent)
+	case req.Method == http.MethodPost && req.URL.Path == p.path+"/scale" && p.current != nil:
+		return p.scriptedScale(req.Context(), sent)
 	case req.Method == http.MethodPatch && req.URL.Path == p.path && p.current != nil && p.current.claim:
-		return p.rotateReceipt(req.Context(), sent)
+		return p.claimChange(req.Context(), sent)
 	case req.URL.Path == p.path && req.Method != http.MethodGet:
 		return formalReply{}, false, fmt.Errorf("unexpected %s on cluster", req.Method)
 	case req.URL.Path != p.path || p.current == nil:
@@ -453,12 +520,69 @@ func (p *formalProxy) scriptedPost(ctx context.Context, sent formalRequest) (for
 	return p.sendPost(ctx, sent, post)
 }
 
-// rotateReceipt forwards the one write a claim makes: the metadata PATCH that
-// gives the claimed cluster this apply's create receipt (ADR 4). The model has
-// no receipt or metadata, so the PATCH must change nothing else: any display
-// name or description it sends is the one the platform holds, and its tags
-// keep this configuration's create token. A stage sends it at most once.
-func (p *formalProxy) rotateReceipt(ctx context.Context, sent formalRequest) (formalReply, bool, error) {
+// scriptedScale forwards a takeover's scale, or stops the run while it's on the wire.
+func (p *formalProxy) scriptedScale(ctx context.Context, sent formalRequest) (formalReply, bool, error) {
+	if p.scales >= p.current.scales || p.interrupted {
+		return formalReply{}, false, fmt.Errorf("provider sent a scale the model doesn't send: %s", sent.body)
+	}
+	p.scales++
+	p.settledReads = 0
+	stop := p.current.stop
+	onWire := stop != nil && stop.phase == "scale-wire"
+	if onWire {
+		p.interrupted = true
+		p.interrupt()
+		// The run's context ends the request. The platform still gets it.
+		ctx = context.WithoutCancel(ctx)
+	}
+	if onWire && !stop.landed {
+		p.exchanges = append(p.exchanges, formalExchange{method: http.MethodPost, stage: "scale"})
+		return formalReply{}, true, nil
+	}
+	reply, err := p.send(ctx, sent)
+	p.exchanges = append(p.exchanges, formalExchange{method: http.MethodPost, stage: "scale", status: reply.status})
+	if err == nil && reply.status != http.StatusOK {
+		err = fmt.Errorf("the scale answered %d: %s", reply.status, reply.body)
+	}
+	return reply, onWire, err
+}
+
+// stopsHere reports the read at which the model interrupts a takeover. After the
+// lookup that found the cluster, the apply reads it to compare its fixed
+// settings, waits until it's active, reads it back, and reads it once more
+// before a scale.
+func (p *formalProxy) stopsHere() bool {
+	afterLookup := p.reads - p.current.reads
+	switch p.current.stop.phase {
+	case "waiting":
+		return afterLookup == 2
+	case "readback":
+		return p.settledReads == 1
+	case "scale":
+		return p.settledReads == 2
+	case "scaling":
+		return p.scales > 0
+	default:
+		return false
+	}
+}
+
+// countRead notes a read that the platform answered.
+func (p *formalProxy) countRead(status int) {
+	row := p.exchanges[len(p.exchanges)-1].row
+	switch {
+	case p.settledReads > 0:
+		p.settledReads++
+	case status == http.StatusOK && row.State == "active" && (!p.current.claim || p.reads-p.current.reads >= 2):
+		p.settledReads = 1
+	}
+}
+
+// claimChange forwards the only write a claim can send, a metadata PATCH. The
+// model omits metadata, so the PATCH must preserve all modelled values. Any
+// display name or description must match the current value, and the tags must
+// retain the configuration's create token. Each stage sends at most one PATCH.
+func (p *formalProxy) claimChange(ctx context.Context, sent formalRequest) (formalReply, bool, error) {
 	var body, held map[string]json.RawMessage
 	if err := json.Unmarshal(sent.body, &body); err != nil {
 		return formalReply{}, false, err
@@ -476,14 +600,14 @@ func (p *formalProxy) rotateReceipt(ctx context.Context, sent formalRequest) (fo
 		}
 	}
 	var tags map[string]string
-	if err = json.Unmarshal(body["tags"], &tags); err != nil || tags[createTokenTag()] != formalToken || tags[derivedOwnershipTag] == "" {
-		return formalReply{}, false, fmt.Errorf("claim PATCH dropped the create token or carries no receipt: %s", sent.body)
+	if err = json.Unmarshal(body["tags"], &tags); err != nil || tags[createTokenTag()] != formalToken {
+		return formalReply{}, false, fmt.Errorf("claim PATCH dropped the create token: %s", sent.body)
 	}
-	if p.rotated {
-		return formalReply{}, false, fmt.Errorf("claim rotated the receipt twice")
+	if p.patched {
+		return formalReply{}, false, fmt.Errorf("claim sent two metadata changes")
 	}
-	p.rotated = true
-	reply, err := p.forward(ctx, sent, "receipt")
+	p.patched = true
+	reply, err := p.forward(ctx, sent, "claim")
 	return reply, false, err
 }
 
@@ -494,7 +618,12 @@ func (p *formalProxy) poll(ctx context.Context, sent formalRequest) (formalReply
 		}
 	}
 	delete(p.current.beforeRead, p.postIndex)
-	if !p.interrupted && p.current.interruption != "" && p.postIndex == p.current.interruptAfterPosts {
+	p.reads++
+	stops := p.current.interruption != "" && p.postIndex == p.current.interruptAfterPosts
+	if stops && p.current.stop != nil {
+		stops = p.stopsHere()
+	}
+	if !p.interrupted && stops {
 		// The POST already returned the UID. Interrupt before the first
 		// poll's response leaves the proxy, as the protocol controls do.
 		p.interrupted = true
@@ -503,17 +632,26 @@ func (p *formalProxy) poll(ctx context.Context, sent formalRequest) (formalReply
 		return formalReply{}, true, nil
 	}
 	reply, err := p.forward(ctx, sent, "poll")
-	if err == nil && p.current.readbackFault != 0 && reply.status == http.StatusOK {
-		err = p.faultReadback(&reply)
+	if err != nil {
+		return reply, false, err
+	}
+	settled := p.settledReads
+	p.countRead(reply.status)
+	switch {
+	case p.current.scaleReadFault && settled >= 2 && reply.status == http.StatusOK:
+		p.servedScaleFault = true
+		err = wrongReadbackUID(&reply)
+	case p.current.readbackFault != 0 && reply.status == http.StatusOK && p.scales == p.current.scales:
+		err = p.faultReadback(&reply, settled)
 	}
 	return reply, false, err
 }
 
 // faultReadback supplies the model's answer on the first read after the poll
-// that observed readiness. It leaves the underlying fake row alone.
-func (p *formalProxy) faultReadback(reply *formalReply) error {
-	if !p.sawActive || p.servedReadbackFault {
-		p.sawActive = p.sawActive || p.exchanges[len(p.exchanges)-1].row.State == "active"
+// that observed readiness. It leaves the underlying fake row alone. After a
+// scale several reads can follow that poll, so each of them gets the answer.
+func (p *formalProxy) faultReadback(reply *formalReply, settled int) error {
+	if settled == 0 || p.servedReadbackFault && p.scales == 0 {
 		return nil
 	}
 	p.servedReadbackFault = true
@@ -631,43 +769,50 @@ func TestClusterCreateModelReplay(t *testing.T) {
 
 func (c formalCase) replay(t *testing.T, endpoint, id string, p *formalProxy) {
 	t.Helper()
-	newRun := func(match bool) func(string) *protocolRun {
-		return formalClusterRun(t, endpoint, id, p, formalDisplay(c.Family), match)
+	newRun := func(pools int) func(string) *protocolRun {
+		return formalClusterRun(t, endpoint, id, p, formalDisplay(c.Family), pools)
 	}
+	first, last := c.Trace[0].Plan.Pools, c.Trace[len(c.Trace)-1]
 	token := formalToken
 	if c.Trace[0].Plan.FollowUp == "tokenless" {
 		token = ""
 	}
-	null := tftypes.NewValue(newRun(true)(token).obj, nil)
+	null := tftypes.NewValue(newRun(first)(token).obj, nil)
 	var seed applied
 	if c.Trace[0].Remote.State == "active" {
-		foreign := newRun(true)(formalForeign)
+		foreign := newRun(first)(formalForeign)
 		seed = foreign.apply(t.Context(), null, foreign.plan(null, nil))
 		if errs := diagnosticErrors(seed.diags); len(errs) != 0 || protoStateOf(t, seed.state) != "active" {
 			t.Fatalf("seed foreign cluster: %v", errs)
 		}
 	}
 	current := c.replayStages(t, p, newRun, token, applied{state: null})
-	if end := c.Trace[len(c.Trace)-1].Phase; token != "" && createStops[end] {
+	if !p.reuser.state.IsNull() {
+		seed = p.reuser
+	}
+	if end := last.Phase; token != "" && createStops[end] {
 		// The fake keys lasting faults on the display name. The calm run
 		// drops the fault marker to simulate the fault clearing.
-		p.nextPlainApply(t, formalClusterRun(t, endpoint, id, p, formalDisplay(""), true), current, end, seed)
+		p.nextPlainApply(t, formalClusterRun(t, endpoint, id, p, formalDisplay(""), last.Plan.Pools), current, end, seed)
 	}
 }
 
-func (c formalCase) replayStages(t *testing.T, p *formalProxy, newRun func(bool) func(string) *protocolRun, token string, current applied) applied {
+func (c formalCase) replayStages(t *testing.T, p *formalProxy, newRun func(int) func(string) *protocolRun, token string, current applied) applied {
 	t.Helper()
 	for index, stage := range c.stages(t) {
-		run := newRun(stage.end.Plan.PoolsMatch)(token)
+		run := newRun(stage.end.Plan.Pools)(token)
 		if stage.destroyTainted {
-			current = p.replaceTainted(t, newRun(true), run, current, stage.reusedID)
+			current = p.replaceTainted(t, newRun(stage.end.Plan.Pools), run, current, stage.reusedID)
+		}
+		if stage.replaceFailed {
+			current = p.replaceFailed(t, newRun(stage.end.Plan.Pools), run, current, stage)
+		}
+		if stage.end.Phase == "overtaken" {
+			continue // The delete ended that apply.
 		}
 		current = p.runStage(t, run, current, stage)
 		if err := p.checkStage(t, current, stage); err != nil {
 			t.Fatalf("apply %d: %v\nprotocol:\n%sdiagnostics: %s", index+1, err, p.protocol(), protoDiagText(current.diags))
-		}
-		if stage.end.Phase == "failed" {
-			checkFailurePlansReplacement(t, run, current)
 		}
 	}
 	return current
@@ -682,11 +827,13 @@ func formalDisplay(family string) string {
 		display += " fake-create-fails"
 	case "provisional-failure":
 		display += " fake-watchdog-fails"
+	case "takeover-scale-refused":
+		display += " fake-scale-refused-unchanged"
 	}
 	return display
 }
 
-func formalClusterRun(t *testing.T, endpoint, id string, p *formalProxy, display string, match bool) func(token string) *protocolRun {
+func formalClusterRun(t *testing.T, endpoint, id string, p *formalProxy, display string, workers int) func(token string) *protocolRun {
 	t.Helper()
 	return func(token string) *protocolRun {
 		values := map[string]tftypes.Value{
@@ -696,12 +843,6 @@ func formalClusterRun(t *testing.T, endpoint, id string, p *formalProxy, display
 		}
 		if token != "" {
 			values[createTokenAttribute] = str(token)
-		}
-		// A claim refuses another count for a named pool. It accepts a pool left
-		// out at its default count, so the model's different pools name one.
-		workers := 2
-		if !match {
-			workers = 3
 		}
 		values[nameNodePool] = tftypes.NewValue(tftypes.Map{ElementType: clusterPoolTFType()}, map[string]tftypes.Value{
 			"control-plane": clusterPoolTFValue(1),
@@ -714,9 +855,26 @@ func formalClusterRun(t *testing.T, endpoint, id string, p *formalProxy, display
 	}
 }
 
-// replaceTainted runs the destroy half of a destroy-first replacement with
-// the UID and private state the failed apply returned. In the name reuse
-// trace a different actor takes the ID before the modeled destroy.
+// Terraform plans a tainted row as a fresh create. The delete still gets
+// the old state and its UID, but the plan drops the private failure record.
+func destroyTainted(run *protocolRun, prior applied) applied {
+	return run.destroy(prior.state, nil)
+}
+
+func TestTaintedReplacementDropsPrivateData(t *testing.T) {
+	t.Parallel()
+	server := &legacyServer{t: t}
+	obj := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"uid": tftypes.String}}
+	state := tftypes.NewValue(obj, map[string]tftypes.Value{"uid": str("held")})
+	run := &protocolRun{t: t, ps: server, typeName: ResourceName(clusterResourceSuffix), obj: obj, config: state}
+	destroyTainted(run, applied{state: state, private: []byte("failed create")})
+	req := server.applied
+	if req == nil || !run.value(req.PriorState).Equal(state) || !run.value(req.PlannedState).IsNull() || len(req.PlannedPrivate) != 0 {
+		t.Fatalf("want a delete with the held UID and no private data, got %+v", req)
+	}
+}
+
+// In the name reuse trace a different actor takes the ID before the modeled destroy.
 func (p *formalProxy) replaceTainted(t *testing.T, newRun func(string) *protocolRun, run *protocolRun, prior applied, reused bool) applied {
 	t.Helper()
 	p.mu.Lock()
@@ -724,21 +882,12 @@ func (p *formalProxy) replaceTainted(t *testing.T, newRun func(string) *protocol
 	p.mu.Unlock()
 	var foreignUID string
 	if reused {
-		if gone := run.destroy(prior.state, prior.private); !gone.state.IsNull() || len(diagnosticErrors(gone.diags)) != 0 {
-			t.Fatalf("the other actor could not remove the fixture: %s", protoDiagText(gone.diags))
-		}
-		foreign := newRun(formalForeign)
-		null := tftypes.NewValue(foreign.obj, nil)
-		seed := foreign.apply(t.Context(), null, foreign.plan(null, nil))
-		if seed.state.IsNull() || len(diagnosticErrors(seed.diags)) != 0 {
-			t.Fatalf("the other actor could not take the ID: %s", protoDiagText(seed.diags))
-		}
-		foreignUID = valueUID(t, seed.state)
+		foreignUID = valueUID(t, reuseID(t, newRun, run, prior).state)
 	}
 	p.mu.Lock()
 	p.calmDeletes = 0
 	p.mu.Unlock()
-	gone := run.destroy(prior.state, prior.private)
+	gone := destroyTainted(run, prior)
 	if !gone.state.IsNull() || len(diagnosticErrors(gone.diags)) != 0 {
 		t.Fatalf("destroy-first replacement did not clear the row: %s", protoDiagText(gone.diags))
 	}
@@ -757,11 +906,84 @@ func (p *formalProxy) replaceTainted(t *testing.T, newRun func(string) *protocol
 	return gone
 }
 
-func checkFailurePlansReplacement(t *testing.T, run *protocolRun, current applied) {
+// reuseID has another actor remove the held cluster and take its ID.
+func reuseID(t *testing.T, newRun func(string) *protocolRun, run *protocolRun, prior applied) applied {
 	t.Helper()
-	refreshed, private := run.read(current.state, current.private)
-	if protoStateOf(t, refreshed) != "failed" || len(run.plan(refreshed, private).replace) == 0 {
-		t.Fatal("the refreshed failure record did not plan replacement")
+	if gone := run.destroy(prior.state, prior.private); !gone.state.IsNull() || len(diagnosticErrors(gone.diags)) != 0 {
+		t.Fatalf("the other actor could not remove the fixture: %s", protoDiagText(gone.diags))
+	}
+	foreign := newRun(formalForeign)
+	null := tftypes.NewValue(foreign.obj, nil)
+	seed := foreign.apply(t.Context(), null, foreign.plan(null, nil))
+	if seed.state.IsNull() || len(diagnosticErrors(seed.diags)) != 0 {
+		t.Fatalf("the other actor could not take the ID: %s", protoDiagText(seed.diags))
+	}
+	return seed
+}
+
+// replaceFailed runs refresh, planning, and the delete phase of apply after an
+// untainted failed create. The plan calls for replacement. The provider sends
+// the delete only if the cluster still has the same UID and remains failed.
+func (p *formalProxy) replaceFailed(t *testing.T, newRun func(string) *protocolRun, run *protocolRun, prior applied, stage formalStage) applied {
+	t.Helper()
+	p.mu.Lock()
+	p.calm = true
+	p.mu.Unlock()
+	held := valueUID(t, prior.state)
+	state, private := run.read(prior.state, prior.private)
+	plan := run.plan(state, private)
+	if protoStateOf(t, state) != "failed" || len(plan.replace) == 0 {
+		t.Fatalf("the refreshed failure record did not plan replacement, state %q", protoStateOf(t, state))
+	}
+	var want string
+	switch {
+	case stage.repaired:
+		p.repair(t)
+		want = held
+	case stage.reusedID:
+		p.reuser = reuseID(t, newRun, newRun(formalToken), applied{state: state, private: private})
+		want = valueUID(t, p.reuser.state)
+	}
+	p.mu.Lock()
+	p.calmDeletes = 0
+	p.mu.Unlock()
+	gone := run.destroy(state, plan.private)
+	p.mu.Lock()
+	deletes := p.calmDeletes
+	p.calm = false
+	p.mu.Unlock()
+	wantDeletes := 1
+	if stage.repaired || stage.reusedID {
+		wantDeletes = 0
+	}
+	row, err := p.inspect(t.Context())
+	if err != nil || deletes != wantDeletes || row.UID != want {
+		t.Fatalf("the replacement of a failed cluster sent %d DELETEs and left UID %q, want %d and %q: %v", deletes, row.UID, wantDeletes, want, err)
+	}
+	errs := diagnosticErrors(gone.diags)
+	if stage.end.Phase == "overtaken" {
+		if len(errs) != 1 || !strings.Contains(errs[0], "the cluster changed since the plan") || gone.state.IsNull() || valueUID(t, gone.state) != held {
+			t.Fatalf("the delete after the cluster changed should fail and keep its row, got %s", protoDiagText(gone.diags))
+		}
+		return applied{state: gone.state, private: private}
+	}
+	if !gone.state.IsNull() || len(errs) != 0 {
+		t.Fatalf("the replacement of a failed cluster did not clear the row: %s", protoDiagText(gone.diags))
+	}
+	return gone
+}
+
+// repair sends an empty security group list and waits for the cluster to
+// return to `active`.
+func (p *formalProxy) repair(t *testing.T) {
+	t.Helper()
+	header := http.Header{"Authorization": {p.admittedAuth}, "Content-Type": {"application/json"}}
+	reply, err := p.send(t.Context(), formalRequest{http.MethodPatch, p.path, header, []byte(`{"securityGroups":[]}`)})
+	if err != nil || reply.status != http.StatusAccepted {
+		t.Fatalf("the group change that repairs the cluster answered %d: %s %v", reply.status, reply.body, err)
+	}
+	if err := p.awaitPlatform(t.Context(), formalPoint{Remote: formalRemote{State: "active"}}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -792,7 +1014,8 @@ func (p *formalProxy) runStage(t *testing.T, run *protocolRun, current applied, 
 	defer cancel()
 	p.mu.Lock()
 	p.current, p.interrupt, p.postIndex, p.interrupted, p.err = nil, cancel, 0, false, nil
-	p.sawActive, p.servedReadbackFault, p.rotated = false, false, false
+	p.servedReadbackFault, p.servedScaleFault, p.patched = false, false, false
+	p.reads, p.settledReads, p.scales = 0, 0, 0
 	p.exchangeStart = len(p.exchanges)
 	if !prior.IsNull() {
 		p.current = &stage
@@ -834,8 +1057,14 @@ func (p *formalProxy) checkStage(t *testing.T, result applied, stage formalStage
 	if p.postIndex != len(stage.posts) {
 		return fmt.Errorf("provider sent %d creates, model wanted %d", p.postIndex, len(stage.posts))
 	}
-	if len(stage.beforeRead) != 0 || stage.readbackFault != 0 && !p.servedReadbackFault {
+	if len(stage.beforeRead) != 0 || stage.readbackFault != 0 && !p.servedReadbackFault || stage.scaleReadFault && !p.servedScaleFault {
 		return fmt.Errorf("provider did not reach the scheduled read fault")
+	}
+	if p.scales != stage.scales {
+		return fmt.Errorf("provider sent %d scales, model wanted %d", p.scales, stage.scales)
+	}
+	if stage.stop != nil && !p.interrupted {
+		return fmt.Errorf("provider did not reach the scheduled stop in %s", stage.stop.phase)
 	}
 	if err := p.checkRequests(stage.requests); err != nil {
 		return err
@@ -869,7 +1098,7 @@ func (p *formalProxy) checkRequests(wanted []formalExchange) error {
 		if len(wanted) == 0 {
 			break
 		}
-		if got.stage == "late" || got.stage == "expired" || got.stage == "cancel" || got.stage == "receipt" {
+		if got.stage == "late" || got.stage == "expired" || got.stage == "cancel" || got.stage == "claim" || got.stage == "scale" {
 			continue
 		}
 		next := wanted[0]
@@ -887,7 +1116,7 @@ func (p *formalProxy) checkRequests(wanted []formalExchange) error {
 func (p *formalProxy) checkOutcome(t *testing.T, result applied, stage formalStage) error {
 	t.Helper()
 	want := stage.end.Phase
-	if err := checkTerminalDiagnostics(want, result); err != nil {
+	if err := checkTerminalDiagnostics(want, stage, result); err != nil {
 		return err
 	}
 	if stage.end.Held != 0 {
@@ -901,12 +1130,12 @@ func (p *formalProxy) checkOutcome(t *testing.T, result applied, stage formalSta
 	return p.checkPlatformOutcome(t, stage)
 }
 
-func checkTerminalDiagnostics(want string, result applied) error {
+func checkTerminalDiagnostics(want string, stage formalStage, result applied) error {
 	errs := diagnosticErrors(result.diags)
 	switch want {
-	case "pool-refused":
-		if !strings.Contains(strings.Join(errs, "\n"), "its `node_pool` IDs or counts differ") {
-			return fmt.Errorf("the model refused different pools but provider diagnostics were %v", errs)
+	case "takeover-stopped":
+		if len(errs) == 0 {
+			return fmt.Errorf("a stopped takeover should fail, got %s", protoDiagText(result.diags))
 		}
 	case "refused", "exhausted":
 		if len(errs) == 0 {
@@ -914,12 +1143,35 @@ func checkTerminalDiagnostics(want string, result applied) error {
 		}
 	case "readback-forbidden":
 		text := protoDiagText(result.diags)
+		if stage.end.Held == 0 {
+			if len(errs) == 0 || !strings.Contains(text, "403 Forbidden") {
+				return fmt.Errorf("a takeover whose final read got 403 should fail with it, got %s", text)
+			}
+			return nil
+		}
 		if len(errs) != 0 || !strings.Contains(text, "Could not confirm the cluster after create") || !strings.Contains(text, "403 Forbidden") {
 			return fmt.Errorf("the final 403 should retain the row with its warning, got %s", text)
 		}
 	case "readback-gone", "identity-unconfirmed", "tainted":
+		if want == "identity-unconfirmed" && (stage.scaleReadFault || stage.scales > 0) {
+			// The check before the write must report the UID mismatch.
+			if text := protoDiagText(result.diags); len(errs) == 0 || !strings.Contains(text, "UID") {
+				return fmt.Errorf("a takeover that read another UID should fail with it, got %s", text)
+			}
+			return nil
+		}
 		return checkIdentityReadbackDiagnostic(want, errs)
-	case "done", "kept", "failed", "stopped":
+	case "failed":
+		// With `on_create_timeout = "keep"` the apply that sent the create warns. A
+		// later apply over the failed cluster fails.
+		wantErrs := 1
+		if len(stage.posts) > 0 {
+			wantErrs = 0
+		}
+		if len(errs) != wantErrs || !strings.Contains(protoDiagText(result.diags), "The platform failed the cluster create") {
+			return fmt.Errorf("a failed create gave %d errors, want %d that name it: %s", len(errs), wantErrs, protoDiagText(result.diags))
+		}
+	case "done", "stopped":
 		if len(errs) != 0 {
 			return fmt.Errorf("model ended %s but provider rejected: %v", want, errs)
 		}
@@ -949,16 +1201,20 @@ func (p *formalProxy) checkPlatformOutcome(t *testing.T, stage formalStage) erro
 	if want == "exhausted" && row.UID == "" {
 		return nil
 	}
-	if want == "pool-refused" {
-		admitted := p.admissions[0]
-		if row.UID != admitted.UID || row.Tags[createTokenTag()] != formalToken ||
-			row.Tags[derivedOwnershipTag] != admitted.Tags[derivedOwnershipTag] || p.rotated {
-			return fmt.Errorf("pool refusal changed the admitted cluster or its receipt")
-		}
-		return nil
+	if stage.claim && (row.UID != p.admissions[0].UID || row.Tags[createTokenTag()] != formalToken) {
+		return fmt.Errorf("the takeover changed the cluster's UID or token")
+	}
+	if want == "takeover-stopped" && stage.scales == 0 && row.workers() != formalFirstPools {
+		return fmt.Errorf("a takeover that sent no scale left %d workers", row.workers())
+	}
+	if want == "takeover-stopped" {
+		return nil // A cluster still moving settles on the harness reads.
 	}
 	if want == "refused" && (row.UID == "" || row.Tags[createTokenTag()] != formalForeign) {
 		return fmt.Errorf("foreign refusal did not preserve the foreign cluster")
+	}
+	if want == "done" && row.workers() != stage.end.Remote.Pools {
+		return fmt.Errorf("the platform has %d workers, model wanted %d", row.workers(), stage.end.Remote.Pools)
 	}
 	if row.lifecycle() != stage.end.Remote.State {
 		return fmt.Errorf("platform state %q, model wanted %q", row.lifecycle(), stage.end.Remote.State)
@@ -1003,7 +1259,7 @@ func (p *formalProxy) checkHeld(t *testing.T, result applied, end formalPoint) e
 		}
 	}
 	state := protoStateOf(t, result.state)
-	wanted := map[string]string{"done": "active", "kept": "failed", "stopped": "creating"}[phase]
+	wanted := map[string]string{"done": "active", "stopped": "creating"}[phase]
 	if state != wanted {
 		return fmt.Errorf("Terraform state %q, model phase %s wanted %q", state, phase, wanted)
 	}
@@ -1029,7 +1285,7 @@ func checkHeldCreateRecord(encoded []byte, phase, uid string) error {
 }
 
 // createStops are the phases a create run can stop in that aren't the goal.
-var createStops = map[string]bool{"refused": true, "exhausted": true, "failed": true, "identity-unconfirmed": true}
+var createStops = map[string]bool{"refused": true, "exhausted": true, "failed": true, "identity-unconfirmed": true, "takeover-stopped": true}
 
 // nextPlainApply is the rule for a stop in a plain pipeline: the next plain apply,
 // with nothing scripted and no untaint, import, refresh-only or state edit,
@@ -1048,7 +1304,7 @@ func (p *formalProxy) nextPlainApply(t *testing.T, newRun func(string) *protocol
 		t.Fatal(err)
 	}
 	p.mu.Lock()
-	p.calm, p.current = true, nil
+	p.calm, p.current, p.calmDeletes = true, nil, 0
 	p.mu.Unlock()
 	prior, private := current.state, current.private
 	if !prior.IsNull() {
@@ -1056,6 +1312,12 @@ func (p *formalProxy) nextPlainApply(t *testing.T, newRun func(string) *protocol
 	}
 	result := plainApply(t, run, prior, private)
 	errs := diagnosticErrors(result.diags)
+	p.mu.Lock()
+	deletes := p.calmDeletes
+	p.mu.Unlock()
+	if phase == "takeover-stopped" && (deletes != 0 || result.state.IsNull() || valueUID(t, result.state) != before.UID) {
+		t.Fatalf("the apply after a stopped takeover sent %d DELETEs and didn't keep cluster %q: %s", deletes, before.UID, protoDiagText(result.diags))
+	}
 	if phase == "refused" {
 		p.afterRefusal(t, newRun, result, before.UID, seed)
 		return

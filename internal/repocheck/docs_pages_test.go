@@ -469,8 +469,10 @@ func TestLifecycleDocsCoverKeptCreatesAndPowerDeferrals(t *testing.T) {
 }
 
 func TestOwnershipADRScopesUnresolvedCreateRecovery(t *testing.T) {
-	page := requirePageText(t, repoRoot(t), "docs/adr/0004-create-ownership.md", "generated IDs and confirmed ownership",
-		"For a resource that accepts an `id`, every create names it", "configured ID", "server-assigned UUID", "list-and-import")
+	page := requirePageText(t, repoRoot(t), "docs/adr/0004-create-ownership.md",
+		"Its create checks the list for an identical URL and event set first", "A random ID when the configuration names none.",
+		"For a resource that accepts an `id`, every create names it", "configured ID", "server-assigned UUID",
+		"With neither, the plan warns and the apply sends nothing", "taken over only with proof", "its UID in `adopt_uid`", "saves its row last")
 	if strings.Contains(page, "Every create names an id") {
 		t.Error("the ADR still applies the configured-or-generated ID rule to webhooks")
 	}
@@ -572,17 +574,15 @@ func TestTheAdoptOnlyGuideUsesTheTestedModule(t *testing.T) {
 	if !strings.Contains(string(doc), "```hcl\n"+testutil.AdoptOnlyModule()+"```") {
 		t.Fatal("the guide's adopt-only HCL differs from the module the acceptance tests execute")
 	}
-	move := testutil.AdoptOnlyMovedBlock(provider.ResourceName("kubernetes_cluster"), "ml-training")
-	if !strings.Contains(string(doc), strings.TrimSpace(move)) {
-		t.Fatal("the guide's moved block differs from the block the acceptance tests execute")
-	}
 	for page, promises := range map[string][]string{
 		"guides/import.md": {
 			"Each create token must belong to exactly one state",
 			"both states can delete the cluster",
 			"A create kept after a timeout or unconfirmed read can fail later.",
 			"While evidence is pending, a normal `on_failed = \"wait\"` plan schedules an in-place update",
-			"Once recorded, the next normal plan can immediately propose replacement only if the original non-cancelled execution, UID, operation completion time and `failed` state still match.",
+			"The next normal plan then replaces the cluster. A create that was cancelled is replaced the same way.",
+			"The provider replaces a failed cluster only if something proves that its create is what failed.",
+			"Without proof, the apply waits for the cluster to recover, then fails and says what to do.",
 			"A readback that answers no UID warns and records no failure",
 			"If the final read returns another UID, the create returns the identity error under any `on_create_timeout`",
 		},
@@ -591,9 +591,9 @@ func TestTheAdoptOnlyGuideUsesTheTestedModule(t *testing.T) {
 			"Terraform's own `-replace` and taint-driven replacement are outside that guard",
 			"A create kept after a timeout or unconfirmed read can fail later.",
 			"While evidence is pending, a normal `on_failed = \"wait\"` plan schedules an in-place update",
-			"Once recorded, the next normal plan can immediately propose replacement only if the original non-cancelled execution, UID, operation completion time and `failed` state still match.",
+			"Once recorded, the next normal plan can immediately propose replacement only if the original execution, UID, operation completion time and `failed` state still match.",
 			"A final 404 clears the row with or without a durable token.",
-			"With `adopt_only`, use an import block for this cluster.",
+			"With `adopt_only`, that apply records the cluster and sends nothing.",
 			"Without a durable token, the rejected readback keeps the verified UID and Terraform marks the row tainted.",
 		},
 	} {
@@ -689,38 +689,33 @@ func checkWalkthroughExampleLinks(t *testing.T, root, guide string, examples []s
 
 func TestFailedClusterRetryGuidance(t *testing.T) {
 	t.Parallel()
-	const failedRetry = "An already failed cluster needs `on_create_timeout = \"keep\"` on a normal retry before the provider can record it."
-	const importWithoutProof = "An explicit `id` without durable create proof needs import."
-	for _, tc := range []struct {
-		path       string
-		retryCount int
-		teardown   string
-		recovery   string
-	}{
-		{
-			path:       "templates/guides/apply-lifecycle.md.tmpl",
-			retryCount: 1,
-			teardown:   "To record a failed cluster only before teardown, use the [import guide's adopt-only flow](import.md#recover-a-cluster-after-a-lost-runner).",
-			recovery:   "A Kubernetes cluster, network, or security group can recover without import when a retry reuses the original `create_token`.",
+	for path, promises := range map[string][]string{
+		"templates/guides/apply-lifecycle.md.tmpl": {
+			"There is no row, and the object of an earlier run has failed. The apply sends it nothing and fails.",
+			"If the platform shows that the create is what failed, state records the object, and the next plan replaces it.",
+			"It records nothing and replaces nothing, and the error says what to do.",
+			"A later change to an object in state failed. The object isn't replaced.",
+			"To record a failed cluster only before teardown, use the [import guide's adopt-only flow](import.md#recover-a-cluster-after-a-lost-runner).",
+			"Without one of these, the plan warns and the apply fails with \"already exists\".",
+			"| The object's create token tag equals `create_token` | Clusters, networks, subnets, security groups and VPC peerings |",
 		},
-		{
-			path:       "templates/guides/import.md.tmpl",
-			retryCount: 2,
-			teardown:   "To record a failed cluster only before teardown, set `adopt_only = true` and use the flow below.",
-			recovery:   "A cluster needs its original `id` and `create_token` on retry.",
+		"templates/guides/import.md.tmpl": {
+			"If the object has failed, see [what the next apply does](apply-lifecycle.md#when-the-object-has-failed).",
+			"To record a failed cluster only before teardown, set `adopt_only = true` and use the flow below.",
+			"A cluster needs its original `id` and `create_token` on retry.",
+			"Without a `create_token`, the apply fails with \"already exists\" and gives the `adopt_uid` line that takes the object over.",
 		},
 	} {
-		t.Run(filepath.Base(tc.path), func(t *testing.T) {
-			text := guideText(t, tc.path)
-			if got := strings.Count(text, failedRetry); got != tc.retryCount {
-				t.Errorf("%s qualifies failed-cluster retries %d times, want %d", tc.path, got, tc.retryCount)
-			}
-			if !strings.Contains(text, tc.teardown) {
-				t.Errorf("%s doesn't contain %q", tc.path, tc.teardown)
-			}
-			for _, want := range []string{tc.recovery, importWithoutProof} {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			text := guideText(t, path)
+			for _, want := range promises {
 				if !strings.Contains(text, want) {
-					t.Errorf("%s doesn't contain %q", tc.path, want)
+					t.Errorf("%s doesn't contain %q", path, want)
+				}
+			}
+			for _, old := range []string{"needs `on_create_timeout = \"keep\"` on a normal retry", "without durable create proof needs import"} {
+				if strings.Contains(text, old) {
+					t.Errorf("%s still says %q", path, old)
 				}
 			}
 		})
@@ -736,14 +731,14 @@ func guideText(t *testing.T, path string) string {
 	return strings.Join(strings.Fields(string(raw)), " ")
 }
 
-func TestClusterAdoptOnlyRequiresImport(t *testing.T) {
+func TestClusterAdoptOnlyNeedsNoImport(t *testing.T) {
 	cluster, ok := findSurface("resource", provider.ResourceName("kubernetes_cluster"))
 	if !ok {
 		t.Fatal("missing cluster schema")
 	}
 	for key, phrases := range map[string][]string{
-		"adopt_only":   {"Direct adopt-only creation always fails", "Explicit import establishes the state row", "With an existing untainted row"},
-		"create_token": {"use explicit import", "even for a matching `failed` cluster"},
+		"adopt_only":   {"sends no create, update or delete", "saves a row whose `uid` is null", "It needs no import", "With a row in state, the row's `uid` decides"},
+		"create_token": {"an apply with `adopt_only` records the cluster that has this token, even a `failed` one"},
 	} {
 		doc := cluster.Attributes[key].Doc
 		for _, phrase := range phrases {
@@ -828,10 +823,17 @@ func TestAdoptionUsesOnlyTheModuleVariable(t *testing.T) {
 	if !ok || strings.Contains(section, "jq") || strings.Contains(section, "terraform show") {
 		t.Fatal("adoption must work without a saved-plan filter")
 	}
-	required := map[string]bool{"provider": true, "resource": true}
+	required := map[string]bool{"resource": true}
 	for _, block := range adoptOnlyModuleBody(t).Blocks {
+		switch block.Type {
+		case "data", "import", "moved":
+			t.Errorf("the module has a block of type %q. One plain resource is all a teardown needs", block.Type)
+		}
 		if !required[block.Type] {
 			continue
+		}
+		if block.Body.Attributes["for_each"] != nil {
+			t.Error("the module's cluster has a key, so a cluster at the plain address would need a move")
 		}
 		attr := block.Body.Attributes["adopt_only"]
 		if attr == nil {
@@ -867,7 +869,7 @@ func TestRecoveryDisplayName(t *testing.T) {
 				"var": cty.ObjectVal(map[string]cty.Value{"adopt_only": cty.BoolVal(adopt)}),
 			}}
 			got, d := attr.Expr.Value(ctx)
-			if d.HasErrors() || adopt && !got.IsNull() || !adopt && !got.RawEquals(cty.StringVal("acceptance")) {
+			if d.HasErrors() || !got.RawEquals(cty.StringVal("acceptance")) {
 				t.Errorf("adopt_only=%t: display_name = %#v, diagnostics %v", adopt, got, d)
 			}
 		}

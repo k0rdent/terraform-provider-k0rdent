@@ -3,9 +3,10 @@
 package acceptance
 
 import (
-	"crypto/sha256"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"testing"
 )
 
@@ -16,38 +17,55 @@ func TestAccCluster_KeepsTheAdoptedObjectAcrossApplies(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			id := "acc-cluster-ownership-receipt-" + mode
-			fields := fmt.Sprintf(`  id = %q
+			checkSplitDeposed(t, adoptedClusterCase(id), mode, id)
+		})
+	}
+}
+
+func TestAccCluster_KeepsTheAdoptedObjectInOneApply(t *testing.T) {
+	fakeOnly(t, "it checks that the second half of a replacement leaves an adopted cluster")
+	t.Parallel()
+	for _, mode := range []string{"apply", "saved-plan"} {
+		for _, refresh := range []string{"true", "false"} {
+			t.Run(mode+"/refresh="+refresh, func(t *testing.T) {
+				t.Parallel()
+				id := "acc-cluster-one-apply-" + mode + "-" + refresh
+				checkTaintedReplacement(t, adoptedClusterCase(id), mode, "-refresh="+refresh, id)
+			})
+		}
+	}
+}
+
+func adoptedClusterCase(id string) generatedCreateCase {
+	return generatedCreateCase{
+		name: "cluster", resource: clusterType, collection: generatedProjectPath + accProject + "/compute/clusters",
+		fields: fmt.Sprintf(`  id = %q
   cluster_type = %q
   allow_replace = true
   node_pool = {
     %q = { node_count = 1 }
     %q = { node_count = 1 }
   }
-`, id, clusterTypeRef, accControlPlanePool, accWorkerPool)
-			checkSplitDeposed(t, generatedCreateCase{
-				name: "cluster", resource: clusterType, fields: fields,
-				collection: generatedProjectPath + accProject + "/compute/clusters",
-			}, mode, id)
-		})
+`, id, clusterTypeRef, accControlPlanePool, accWorkerPool),
 	}
 }
 
 func TestAccCluster_DeletesAnAdoptionThatStoppedWaiting(t *testing.T) {
 	fakeOnly(t, "it keeps the adopted cluster creating until destroy")
 	t.Parallel()
-	checkKeptClusterAdoption(t, "acc-adopted-cluster-timeout", neverSettles, "1s", "creating", false)
+	checkKeptClusterAdoption(t, "acc-adopted-cluster-timeout", neverSettles, "1s", false)
 }
 
-func TestAccCluster_RotatesTheReceiptOfAnAdoptedFailedCluster(t *testing.T) {
-	fakeOnly(t, "it keeps an adopted cluster the platform reports as failed")
+func TestAccCluster_DeletesAFailedCreateItTookOver(t *testing.T) {
+	fakeOnly(t, "it loses the state of a cluster whose create failed")
 	t.Parallel()
-	checkKeptClusterAdoption(t, "acc-adopted-cluster-failed", createFails, "10s", "failed", true)
+	checkKeptClusterAdoption(t, "acc-adopted-cluster-failed", createFails, "10s", true)
 }
 
 func TestAccCluster_RecoversFailedCreateAfterRunnerLoss(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, "the first create needs to stay in flight until the retry can watch it fail")
-	p := newPipelineRun(t, "lost-failed", false)
+	p := newPipelineRun(t, "lost-failed")
 	defer p.verifyBackend()
 	config, vars := p.failedInputs()
 	p.recorder.failFirstCreateWithName(p.name, createFails+" "+createsSlowly)
@@ -69,9 +87,8 @@ func TestAccCluster_RecoversFailedCreateAfterRunnerLoss(t *testing.T) {
 	p.requireNoManagedState()
 	p.reclaimBackendLock()
 	original := p.observe()
-	receipt := original.Tags[receiptTag]
-	if original.Tags[createTokenKey] != p.token || receipt == "" {
-		t.Fatal("the accepted create did not leave its token and receipt on the cluster")
+	if original.Tags[createTokenKey] != p.token {
+		t.Fatal("the accepted create did not leave its token on the cluster")
 	}
 
 	recovery := p.freshWorkingDirectory()
@@ -79,7 +96,7 @@ func TestAccCluster_RecoversFailedCreateAfterRunnerLoss(t *testing.T) {
 	start := p.recorder.mark()
 	_, plan := recovery.plan("recover", 0)
 	recovery.requireActions("empty-state recovery", plan, "create")
-	recovery.failedKeyedChange(plan)
+	recovery.onlyChange(plan)
 	sawOriginalRunning := false
 	recovery.editReads(func(row map[string]any) int {
 		readOriginal(row)
@@ -96,35 +113,36 @@ func TestAccCluster_RecoversFailedCreateAfterRunnerLoss(t *testing.T) {
 	if !sawOriginalRunning {
 		t.Fatal("the retry did not see the original create execution still running")
 	}
-	recovery.requireOnlyActivePostcondition("recovery", out)
-	mustSay(t, "recovery", out, "its create token matches")
+	want := []string{"Error: The cluster's create failed", "Error: Resource postcondition failed"}
+	if got := pipelineErrors.FindAllString(out, -1); !slices.Equal(got, want) {
+		t.Fatalf("recovery failed with %q, want %q:\n%s", got, want, out)
+	}
+	mustSay(t, "recovery", out, "its create token matches", "the next plan replaces it")
 	failed := recovery.originalTimedFailure(&initial)
-	held := recovery.checkState(failed.UID, "failed", true)
-	if claimed := failed.Tags[receiptTag]; failed.Tags[createTokenKey] != p.token || claimed == "" || claimed == receipt ||
-		held.attributes.ReceiptDigest != fmt.Sprintf("%x", sha256.Sum256([]byte(claimed))) {
-		t.Fatal("recovery did not record the rotated receipt for the original cluster and token")
+	rows := recovery.state()
+	if len(rows) != 1 || rows[0].status != "tainted" || rows[0].attributes.UID != failed.UID || rows[0].attributes.State != "failed" {
+		t.Fatalf("recovery recorded %+v, want one tainted row over the failed cluster %s", rows, failed.UID)
 	}
-	recovery.requireWrites(start, "recovery", pipelineRequest{method: http.MethodPatch, path: p.path, status: http.StatusOK})
+	recovery.requireNoWrites(start, "recovery")
 
-	// Keep the recovered UID and plan to wait for the failed cluster.
-	start = recovery.recorder.mark()
-	recovery.planTimedFailureWait("claimed-failure", failed.UID)
-	recovery.requireNoWrites(start, "plan after recovering the failed cluster")
-	recovery.requireCreates(1)
-	recovery.destroy(1, failed.UID)
-
+	// The same configuration and inputs replace it.
 	recovery.requireFailedInputs(config, vars)
-	uid := recovery.create(true)
-	if uid == failed.UID {
-		t.Fatal("the new create reused the destroyed cluster's UID")
-	}
+	start = recovery.recorder.mark()
+	_, plan = recovery.plan("replace", 0)
+	recovery.requireActions("plan after recovering the failed cluster", plan, "delete+create")
+	recovery.requireNoWrites(start, "plan after recovering the failed cluster")
+	recovery.applyExpect("replace", 0)
+	recovery.requireReplacementOrder(start)
+	created := recovery.observe()
+	uid := created.UID
+	recovery.requireNewCreate(failed.UID, created)
+	recovery.checkState(uid, "active")
 	recovery.requireCreateStatuses(0, http.StatusCreated, http.StatusCreated)
-	recovery.destroy(1, uid)
+	recovery.destroy(uid)
 }
 
-func checkKeptClusterAdoption(t *testing.T, id, behavior, timeout, state string, rotates bool) {
+func checkKeptClusterAdoption(t *testing.T, id, behavior, timeout string, failed bool) {
 	t.Helper()
-	const receiptTag = "terraform-provider-k0rdent/create-receipt"
 	path := clusterAPIPath(id)
 	t.Cleanup(func() { cancelAndRemoveFromFake(t, id) })
 	c := newCLIRun(t)
@@ -132,29 +150,27 @@ func checkKeptClusterAdoption(t *testing.T, id, behavior, timeout, state string,
 		fmt.Sprintf("  timeouts { create = %q }\n", timeout)))
 	c.must("apply", "-auto-approve")
 	uid := fakeUID(t, path)
-	oldReceipt := fakeTags(t, path)[receiptTag]
-	if oldReceipt == "" {
-		t.Fatal("the original create left no receipt")
-	}
+	tags := fakeTags(t, path)
 	c.must("state", "rm", clusterType+".test")
-	if rotates {
-		c.must("apply", "-auto-approve")
+	out, code := c.runCode("apply", "-auto-approve", "-no-color")
+	if code != 1 {
+		t.Fatalf("taking over the unfinished cluster exited %d, want 1:\n%s", code, out)
+	}
+	if failed {
+		mustSay(t, "failed takeover", out, "The cluster's create failed", "the next plan replaces it")
+		assertCreateOutcome(t, c, id, "failed", true)
 	} else {
-		out, code := c.runCode("apply", "-auto-approve", "-no-color")
-		if code != 1 {
-			t.Fatalf("unsettled claim exited %d, want refusal:\n%s", code, out)
-		}
-		mustSay(t, "unsettled claim", out, "No new state row was recorded", "Retry the same create after the cluster settles")
+		mustSay(t, "unsettled takeover", out, "Could not finish taking over the cluster", "No state was recorded and nothing was deleted", "Apply again with the same create token")
 		requireNoManagedState(t, c)
 		// Only an explicit import can authorize cleanup of this never-settling cluster.
 		c.must("import", clusterType+".test", accRegion+"/"+accProject+"/"+id)
+		assertCreateOutcome(t, c, id, "creating", false)
 	}
-	assertCreateOutcome(t, c, id, state, false)
 	if got := fakeUID(t, path); got != uid {
 		t.Fatalf("the adopting apply changed the cluster UID from %q to %q", uid, got)
 	}
-	if got := fakeTags(t, path)[receiptTag]; got == "" || (got != oldReceipt) != rotates {
-		t.Fatalf("receipt changed from %q to %q, expected rotation=%t", oldReceipt, got, rotates)
+	if got := fakeTags(t, path); !maps.Equal(got, tags) {
+		t.Fatalf("the adopting apply changed the tags from %v to %v", tags, got)
 	}
 	c.must("destroy", "-auto-approve")
 	if status, _, err := readFake(path); status != http.StatusNotFound || err != nil {

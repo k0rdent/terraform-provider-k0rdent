@@ -16,31 +16,30 @@ func poolChanges(want, have map[string]int) (k0rdent.ClusterScaleRequest, k0rden
 	return cluster.WireScaleRequests(want, have)
 }
 
-func (r *clusterResource) scaleEach(ctx context.Context, h heldCluster, requests ...k0rdent.ClusterScaleRequest) (*cluster.Observation, diag.Diagnostics) {
-	var diags diag.Diagnostics
+func (r *clusterResource) scaleEach(ctx context.Context, h heldCluster, requests ...k0rdent.ClusterScaleRequest) (failed *cluster.Observation, partial bool, diags diag.Diagnostics) {
+	completedWrite := false
 	// WireScaleRequests supplies growth first, even when that request is empty.
 	for i, body := range requests {
 		if len(body.NodePools) == 0 {
 			continue
 		}
 		check := scaleCheck{request: body, growing: i == 0, requirePositive: r.guardsEmptyPoolScale()}
-		failed, d := r.scaleOnce(context.WithValue(ctx, scaleRequestKey{}, check), h, body)
+		failed, accepted, d := r.scaleOnce(context.WithValue(ctx, scaleRequestKey{}, check), h, body)
 		diags.Append(d...)
 		if diags.HasError() {
-			return failed, diags
+			return failed, completedWrite, diags
 		}
+		completedWrite = completedWrite || accepted
 		if base := upgradePoolBaseFrom(ctx); base != nil {
 			for _, pool := range body.NodePools {
 				base.recordSize(pool.Id, int64(pool.NodeCount))
 			}
 		}
 	}
-	return nil, diags
+	return nil, false, diags
 }
 
-func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0rdent.ClusterScaleRequest) (*cluster.Observation, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
+func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0rdent.ClusterScaleRequest) (failed *cluster.Observation, accepted bool, diags diag.Diagnostics) {
 	if check, ok := ctx.Value(scaleRequestKey{}).(scaleCheck); ok && upgradePoolBaseFrom(ctx) != nil {
 		check.sent = new(bool)
 		ctx = context.WithValue(ctx, scaleRequestKey{}, check)
@@ -68,13 +67,14 @@ func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0r
 		})
 	var satisfied satisfiedScalePools
 	if errors.As(err, &satisfied) {
-		return nil, diags
+		return nil, false, diags
 	}
 	if err != nil {
 		addWaitError(&diags, "Could not scale the cluster", err)
-		return nil, diags
+		return nil, false, diags
 	}
-	return r.confirmScaleOutcome(ctx, h, body, scaled, refusalErr)
+	failed, diags = r.confirmScaleOutcome(ctx, h, body, scaled, refusalErr)
+	return failed, refusalErr == nil, diags
 }
 
 func (r *clusterResource) sendScale(ctx context.Context, h heldCluster, body *k0rdent.ClusterScaleRequest) (*cluster.Observation, *http.Response, []byte, error) {

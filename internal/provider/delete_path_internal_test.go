@@ -10,8 +10,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// A lost DELETE answer is matched by path, so the client has to send to the
-// spelling that the match uses.
+// TestDeletesAreSentToTheWatchedPath checks the exact request path because the
+// test matches a dropped DELETE response by path.
 func TestDeletesAreSentToTheWatchedPath(t *testing.T) {
 	t.Parallel()
 	sent := make(chan string, 1)
@@ -44,6 +44,40 @@ func TestDeletesAreSentToTheWatchedPath(t *testing.T) {
 		}
 		if got := <-sent; got != watched {
 			t.Errorf("endpoint path %q sent the delete to %s, but its lost answers are matched on %s", suffix, got, watched)
+		}
+	}
+}
+
+func TestNetworkReadsKeepTheConfiguredEndpoint(t *testing.T) {
+	t.Parallel()
+	for _, endpoint := range []string{
+		"https://api.example.test/",
+		"https://API.example.test:443",
+		"http://localhost:80/",
+		"https://api.example.test:8443/Base/",
+		"https://api.example.test/base//",
+		"https://api.example.test/a%2Fb//",
+	} {
+		meta, err := newMeta(Settings{Endpoint: endpoint,
+			Credential: CredentialSource{Kind: APIKeyCredential, APIKey: "k"}}, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, ok := meta.Client.ClientInterface.(*k0rdent.Client)
+		if !ok {
+			t.Fatalf("got client %T, want *k0rdent.Client", meta.Client.ClientInterface)
+		}
+		var got string
+		client.Client = doerFunc(func(req *http.Request) (*http.Response, error) {
+			got = req.URL.String()
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+		})
+		if _, err := meta.Client.GetNetworkWithResponse(t.Context(), "r", "p", "n"); err != nil {
+			t.Fatal(err)
+		}
+		want := strings.TrimSuffix(endpoint, "/") + "/v1/regions/r/projects/p/networking/networks/n"
+		if got != want {
+			t.Errorf("network read went to %q, want %q", got, want)
 		}
 	}
 }

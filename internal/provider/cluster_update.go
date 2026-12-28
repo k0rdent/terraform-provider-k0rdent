@@ -19,14 +19,14 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 	if !ok {
 		return nil, ctx
 	}
-	if createUnsettled(ctx, req.Private) && state.State.ValueString() == stateDeleting {
-		refuseCreateTeardown(&resp.Diagnostics)
-		return nil, ctx
-	}
 	held := cmp.Or(heldUID(ctx, req.Private), state.UID.ValueString())
 	h := heldCluster{r.meta.Client, target, state.ID.ValueString(), held}
 	if plan.AdoptOnly.ValueBool() {
 		h.confirmAdoption(ctx, req, resp, plan, state)
+		return nil, ctx
+	}
+	if createUnsettled(ctx, req.Private) && state.State.ValueString() == stateDeleting {
+		refuseCreateTeardown(&resp.Diagnostics)
 		return nil, ctx
 	}
 	if refuseUncheckedKeys(ctx, req.Private, &resp.Diagnostics) {
@@ -48,6 +48,7 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 	if intent.keeps(plan.ClusterType.ValueString(), state.ClusterTypeResolved.ValueString()) {
 		u.plan.ClusterType = state.ClusterTypeResolved
 	}
+	u.running = plannedOperation(ctx, req.Private, state)
 	u.groupsExecution, _ = clusterGroupsExecutionKey.get(ctx, req.Private)
 	u.resendGroups = repairsGroups(ctx, req.Private, state.State, plan.OnFailed)
 	u.mixed = u.mixed || u.resendGroups
@@ -63,16 +64,16 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 		resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 		return nil, ctx
 	}
-	p := clusterPin(ctx, req.Private, u.h, state)
+	p := heldPin(ctx, req.Private, u.h.target, u.h.id, u.h.uid)
 	ctx = u.permit(watchPin(ctx, p), p)
 	ctx = u.withResendCheck(ctx)
 	return u, ctx
 }
 
-// planTokenTag judges whether the update has to write its create token's tag,
-// and works out the tags that go with it.
+// planTokenTag determines whether the update must write the create token tag
+// and computes the accompanying tags.
 func (u *clusterUpdate) planTokenTag(ctx context.Context) bool {
-	u.token, u.retag = u.record.tokenTagStale(ctx, u.req.Config)
+	u.token, u.retag = u.record.withRow(u.prior.UID, u.prior.CreateTokenDigest).tokenTagStale(ctx, u.req.Config)
 	if !u.retag || !u.plan.TagsAll.IsUnknown() {
 		return true
 	}
@@ -95,13 +96,17 @@ func (u *clusterUpdate) preflight(ctx context.Context) bool {
 			return false
 		}
 		u.record.observeTag(u.observed.uid, u.remoteToken)
+		// The read proved the row's UID, which private data can have lost.
+		u.resp.Diagnostics.Append(restoreUID(ctx, u.h.uid, u.resp.Private)...)
 	}
-	u.retag = u.retag && u.h.uid != "" && u.remoteToken != u.token
 	u.recordObserved(ctx)
 	return true
 }
 
 func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	if refuseAdoptOnlyReplacement(ctx, req, resp) {
+		return // Keep the current row and ignore the planned values.
+	}
 	defer func() {
 		rememberClusterVersionIntent(ctx, req.Plan, req.Private, resp)
 	}()
@@ -129,6 +134,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	if deferred || (u.prior.UID.ValueString() == "" && heldUID(confirmCtx, req.Private) != "" && !explicitImport(confirmCtx, req.Private)) {
 		defer u.keepPoolMetadataOnRefusal(confirmCtx, deferred)
 	}
+	defer u.adviseUnwrittenToken(confirmCtx)
 	u.executeUpdate(confirmCtx)
 }
 
@@ -185,18 +191,11 @@ func (u *clusterUpdate) recoverThenUpdate(recoveryCtx context.Context) {
 }
 
 func (u *clusterUpdate) dispatchUpdate(ctx context.Context, resumed resumable[clusterModel]) {
-	resp := u.resp
 	if !u.checkRecoveryEdit(ctx) {
 		return
 	}
-	u.finishReceiptRotation(ctx, &u.state, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	u.observed.ownershipReceipt = u.state.ownershipReceipt
-
-	if u.write(ctx, resumed) {
-		u.readback(ctx)
+	if u.write(ctx, resumed) && u.readback(ctx) && u.retag && u.recoverBeforeToken(ctx, resumed) {
+		u.writeToken(ctx)
 	}
 }
 
@@ -210,8 +209,11 @@ func (u *clusterUpdate) write(ctx context.Context, resumed resumable[clusterMode
 		return false
 	}
 	if !u.queued && !u.metadataChanged {
-		u.sendNothing(ctx, resumed)
-		return false
+		if !u.retag {
+			u.sendNothing(ctx, resumed)
+			return false
+		}
+		u.leftFailed = u.state.State.ValueString() == failedState
 	}
 	return u.awaitWrites(ctx)
 }
@@ -240,7 +242,7 @@ func (u *clusterUpdate) sendNothing(ctx context.Context, resumed resumable[clust
 	}
 }
 
-func (u *clusterUpdate) readback(ctx context.Context) {
+func (u *clusterUpdate) readback(ctx context.Context) bool {
 	r, resp := u.r, u.resp
 	prior := recordedOver(ctx, u.plan, &resp.State)
 	states := u.updateStates()
@@ -260,17 +262,16 @@ func (u *clusterUpdate) readback(ctx context.Context) {
 		addClusterWaitError(&resp.Diagnostics, "The cluster did not settle after the change", changeKeepsRunning, err)
 	}
 	if resp.Diagnostics.HasError() {
-		return
+		return false
 	}
 	if !found {
 		resp.Diagnostics.AddError(
 			"The cluster disappeared during the update",
 			fmt.Sprintf("Reading %q after the change answered 404.", u.h.id),
 		)
-		return
+		return false
 	}
-	pinCreate(ctx, resp.Private, next.uid, next.createToken, next.ownershipReceipt, &resp.Diagnostics)
-	resp.Diagnostics.Append(nextTokenKey.clear(ctx, resp.Private)...)
+	resp.Diagnostics.Append(recordUID(ctx, resp.Private, next.uid)...)
 	u.record.observeTag(next.uid, next.createToken)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 	if !resp.Diagnostics.HasError() {
@@ -282,4 +283,6 @@ func (u *clusterUpdate) readback(ctx context.Context) {
 	if deferred, _ := deferredPoolMetadataKey.get(ctx, u.req.Private); deferred && !resp.Diagnostics.HasError() {
 		resp.Diagnostics.Append(deferredPoolMetadataKey.clear(ctx, resp.Private)...)
 	}
+	u.state, u.confirmation = next, answer.snapshot()
+	return !resp.Diagnostics.HasError()
 }

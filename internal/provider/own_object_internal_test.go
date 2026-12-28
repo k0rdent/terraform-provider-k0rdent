@@ -43,7 +43,9 @@ func clusterUnderID(t *testing.T, uid string) *httptest.Server {
 	return server
 }
 
-// Keep the old identity through refresh so Delete can report a reused ID.
+// A cluster's row belongs to one UID. A refresh that finds another one drops
+// the row, and never binds it to the other cluster. The models' mapping has the
+// test under this name.
 func TestARefreshKeepsTheOriginalClusterUID(t *testing.T) {
 	const ours, theirs = identityHeld, identityOther
 	for _, tc := range []struct {
@@ -79,8 +81,8 @@ func TestARefreshKeepsTheOriginalClusterUID(t *testing.T) {
 			}
 			if tc.held != "" && tc.answered == theirs {
 				containsAll(t, "a replaced cluster", diagText(resp.Diagnostics), "another cluster now", ours, theirs)
-				if !resp.State.Raw.Equal(st.Raw) || heldUID(t.Context(), resp.Private) != ours {
-					t.Errorf("refresh changed the original cluster or its private UID")
+				if !resp.State.Raw.IsNull() || heldUID(t.Context(), resp.Private) == theirs {
+					t.Errorf("the refresh kept a row over another cluster: %v", resp.State.Raw)
 				}
 				return
 			}
@@ -197,7 +199,7 @@ func TestEveryKindDropsAnObjectRecreatedUnderItsID(t *testing.T) {
 // object from one made later under the same id.
 func TestACreateRecordsTheUIDOfWhatItMade(t *testing.T) {
 	t.Run("cluster", func(t *testing.T) {
-		var g groupsServer
+		g := groupsServer{absent: true}
 		r := withMeta(&clusterResource{}, testClusterMeta(t, g.start(t).URL, time.Minute))
 		planRaw, s := testValue(t, r, existingCluster(nil))
 		resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}

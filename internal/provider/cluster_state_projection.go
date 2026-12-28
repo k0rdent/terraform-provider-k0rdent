@@ -73,6 +73,7 @@ func (r *clusterResource) model(ctx context.Context, observation clusterObservat
 func (r *clusterResource) heldClusterModel(ctx context.Context, c cluster.Observation, prior clusterModel, private privateWriter) (clusterModel, diag.Diagnostics) {
 	out, diags := clusterObservationStateFrom(ctx, c, prior, r.meta.defaultTags())
 	diags.Append(recordHostedControlPlane(ctx, private, c.ControlPlane)...)
+	diags.Append(recordRunningOperation(ctx, private, c)...)
 	out.KubernetesVersion = types.StringNull()
 	if resolved := out.ClusterTypeResolved.ValueString(); resolved != "" &&
 		prior.ClusterTypeResolved.ValueString() == resolved && !prior.KubernetesVersion.IsUnknown() && !prior.KubernetesVersion.IsNull() {
@@ -95,32 +96,32 @@ func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, pri
 		OnDestroyBusy:   prior.OnDestroyBusy,
 		OnFailed:        prior.OnFailed,
 		OnCreateTimeout: prior.OnCreateTimeout,
+		AdoptUID:        prior.AdoptUID,
 
-		ID:                  types.StringValue(c.Id),
-		Region:              prior.Region,
-		Timeouts:            prior.Timeouts,
-		SSHAccess:           clusterSSHAccessState(prior.SSHAccess),
-		SSHPublicKeysWO:     types.MapNull(types.ListType{ElemType: types.StringType}),
-		CreateToken:         types.StringNull(),
-		AdoptOnly:           prior.AdoptOnly,
-		Project:             prior.Project,
-		DisplayName:         md.DisplayName,
-		Description:         md.Description,
-		Tags:                md.Tags,
-		TagsAll:             md.TagsAll,
-		SelfLink:            stringOrNull(c.SelfLink),
-		UID:                 uidValue(c.Uid),
-		CreateReceiptDigest: prior.CreateReceiptDigest,
-		CreateTokenDigest:   knownOrNull(prior.CreateTokenDigest),
-		APIEndpoint:         apiEndpointOf(c.ControlPlane),
+		ID:                types.StringValue(c.Id),
+		Region:            prior.Region,
+		Timeouts:          prior.Timeouts,
+		SSHAccess:         clusterSSHAccessState(prior.SSHAccess),
+		SSHPublicKeysWO:   types.MapNull(types.ListType{ElemType: types.StringType}),
+		CreateToken:       types.StringNull(),
+		AdoptOnly:         prior.AdoptOnly,
+		Project:           prior.Project,
+		DisplayName:       md.DisplayName,
+		Description:       md.Description,
+		Tags:              md.Tags,
+		TagsAll:           md.TagsAll,
+		SelfLink:          stringOrNull(c.SelfLink),
+		UID:               uidValue(c.Uid),
+		CreateTokenDigest: knownOrNull(prior.CreateTokenDigest),
+		TakeoverShrink:    knownOrNull(prior.TakeoverShrink),
+		APIEndpoint:       apiEndpointOf(c.ControlPlane),
 
 		ClusterCACertificate: ca,
 
 		State:     enumOrNull(c.State),
 		NodeCount: types.Int64Null(),
 
-		createToken:      createTokenOf(presentMap(c.Tags)),
-		ownershipReceipt: ownershipReceipt(&c.Tags),
+		createToken: createTokenOf(presentMap(c.Tags)),
 	}
 	returned := deref(c.ClusterType)
 	out.ClusterTypeResolved = types.StringValue(returned)

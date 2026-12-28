@@ -163,6 +163,11 @@ func TestWarnHeldVPCWrite(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			for _, values := range []map[string]tftypes.Value{tc.prior, tc.planned} {
+				if _, peering := values["id"]; peering {
+					values["id"] = str(tc.name) // The cases share a run, which can't plan one ID twice.
+				}
+			}
 			got := goneVPCWarnings(t, heldVPCPlan(t, tc.r, tc.prior, tc.planned).Diagnostics)
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("warned on %v, want %v", got, tc.want)

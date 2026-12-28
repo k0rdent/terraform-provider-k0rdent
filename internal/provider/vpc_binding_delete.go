@@ -30,17 +30,8 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	defer release()
 
 	watch := r.bindingWatch(target, vpc, nil)
-	// A sparse read can refresh state, but a detach needs the live group list.
-	got, httpResp, raw, err := sdkHTTPReader(watch.Reader(true))(ctx)
-	switch {
-	case isNotFound(httpResp, raw):
-		return
-	case got == nil:
-		addAPIError(&resp.Diagnostics, "read the VPC before returning it to its default security group", httpResp, raw, err)
-		return
-	}
-	if moved := identity.check(vpcStates.name, uidOf(got.UID)); moved != nil {
-		addDeleteError(&resp.Diagnostics, "Could not read the VPC before returning it to its default security group", moved)
+	got := readBindingForDelete(ctx, watch, identity, &resp.Diagnostics)
+	if got == nil {
 		return
 	}
 	live := got.Groups
@@ -69,9 +60,11 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 		resp.Diagnostics.AddError("Cannot confirm the VPC binding", errMissingHeldUID(scopedImportID(target)("<vpc>"), "vpc").Error())
 		return
 	}
-	owned := vpcStates.deleteTarget(identity, r.bindingReader(target, vpc))
+	owned := vpcStates.deleteTarget(identity, r.bindingReader(target, vpc, true))
 	owned.same = sameBinding(live)
-	restored, restoreDiags := r.restoreDefaultBinding(ctx, bindingVPC{target: target, id: vpc}, live, watch, verifyBinding(owned))
+	verify := verifyBinding(owned)
+	restored, restoreDiags := r.restoreDefaultBinding(ctx, bindingVPC{target: target, id: vpc}, live, watch,
+		bindingCheck{write: verify, resend: verify})
 	resp.Diagnostics.Append(restoreDiags...)
 	if restored {
 		release()
@@ -79,6 +72,26 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 			addWaitError(&resp.Diagnostics, "The VPC did not settle after its groups were detached", err)
 		}
 	}
+}
+
+func readBindingForDelete(ctx context.Context, watch *vpcapi.BindingWatch, identity deleteIdentity, diags *diag.Diagnostics) *vpcapi.BindingObservation {
+	// A sparse read can refresh state, but a detach needs the live group list.
+	got, httpResp, raw, err := sdkHTTPReader(watch.Reader(true))(ctx)
+	switch {
+	case isNotFound(httpResp, raw):
+		return nil
+	case got == nil:
+		addAPIError(diags, "read the VPC before returning it to its default security group", httpResp, raw, err)
+		return nil
+	}
+	if moved := identity.check(vpcStates.name, uidOf(got.UID)); moved != nil {
+		addDeleteError(diags, "Could not read the VPC before returning it to its default security group", moved)
+		return nil
+	}
+	if phase, _ := got.LifecycleState(); goingAway(phase) {
+		return nil // Its groups go with it, and it takes no write any more.
+	}
+	return got
 }
 
 func leaveBindingInPlace(diags *diag.Diagnostics, verdict bindingVerdict, vpc string, live, lastRead []string) bool {
@@ -89,7 +102,7 @@ func leaveBindingInPlace(diags *diag.Diagnostics, verdict bindingVerdict, vpc st
 		diags.AddWarning(
 			"Left the VPC binding after a newer write",
 			redactDiagnosticText(fmt.Sprintf("The platform accepted a newer binding on %q earlier in this apply "+
-				"and returned a binding receipt it could not confirm. This destroy left the live binding in place.", vpc)),
+				"but the provider could not confirm it. This destroy left the live binding in place.", vpc)),
 		)
 		return true
 	case verdict == bindingNewer:
@@ -110,7 +123,7 @@ func leaveBindingInPlace(diags *diag.Diagnostics, verdict bindingVerdict, vpc st
 }
 
 func (r *vpcSecurityGroupsResource) restoreDefaultBinding(ctx context.Context, at bindingVPC,
-	live []string, watch *vpcapi.BindingWatch, verify func(context.Context) error) (bool, diag.Diagnostics) {
+	live []string, watch *vpcapi.BindingWatch, check bindingCheck) (bool, diag.Diagnostics) {
 	target, vpc := at.target, at.id
 	var diags diag.Diagnostics
 	const action = "return the VPC to its default security group"
@@ -124,7 +137,7 @@ func (r *vpcSecurityGroupsResource) restoreDefaultBinding(ctx context.Context, a
 	if r.beforeClear != nil {
 		r.beforeClear()
 	}
-	sent := r.sendBinding(ctx, at, nil, watch, verify)
+	sent := r.sendBinding(ctx, at, nil, watch, check)
 	switch {
 	case errors.Is(sent.answer.err, errDeleteTargetGone):
 		return false, diags

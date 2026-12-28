@@ -14,6 +14,10 @@ This covers the platform behavior the fake API in `internal/k0rdent/fake` copies
 - An instance of a deleted group is a 410, not a 404, since an id is never reused. Its record is listed only with `showDeleted` or `inStates=deleted`, and asking for `deleted` turns `showDeleted` on. A power action on one is also a 410, although the contract doesn't list it for that operation.
 - A webhook's delivery history for an id the caller's organization doesn't have is an empty page, not a 404.
 
+## Security groups
+
+- A group's `statusReason` is the reason of a failure, or else a warning about rules that mix IPv4 and IPv6 and so never match. An `active` group can have the warning (API v1.3.2).
+
 ## Deletes and teardown
 
 - An accepted delete moves a row to `deleting`. Reads advance it, and once its teardown reads are done the next read is a 404. The contract describes a short tombstone for some kinds and says "clients should treat a subsequent 404 as the canonical end state", so the fake skips the tombstone.

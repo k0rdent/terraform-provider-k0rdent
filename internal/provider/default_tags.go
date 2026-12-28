@@ -74,6 +74,26 @@ func (d defaultTags) supplies(k, v string) bool {
 	return !d.unknown && isPair(d.tags, k, v)
 }
 
+// onlyTheyDiffer checks that the stored tags include all resource tags and
+// that each additional tag key appears in the default tags.
+func (d defaultTags) onlyTheyDiffer(held, own map[string]string) bool {
+	if d.unknown {
+		return false
+	}
+	for k, v := range own {
+		if !isPair(held, k, v) {
+			return false
+		}
+	}
+	for k := range held {
+		_, configured := own[k]
+		if _, named := d.tags[k]; !configured && !named {
+			return false
+		}
+	}
+	return true
+}
+
 func isPair(m map[string]string, k, v string) bool {
 	got, ok := m[k]
 	return ok && got == v

@@ -36,7 +36,7 @@ func TestAccCluster_FailedClusterPlansAnUpdateThatWaitsForIt(t *testing.T) {
 		t.Run(tc.reason, func(t *testing.T) {
 			c := newCLIRun(t)
 			addr := clusterType + ".test"
-			failedOutside(t, tc.name, tc.markers)
+			failedWithoutProof(t, c, tc.name, tc.markers)
 			c.write(importedFailed(tc.name, tc.markers, ""))
 			t.Cleanup(func() {
 				if out, ok := c.run("destroy", "-auto-approve"); !ok {
@@ -112,7 +112,7 @@ func TestAccCluster_FailedClusterKeptPlansNothing(t *testing.T) {
 	const name = "acc-failed-kept"
 	c := newCLIRun(t)
 	addr := clusterType + ".test"
-	failedOutside(t, name, createFails)
+	failedWithoutProof(t, c, name, createFails)
 	c.write(importedFailed(name, createFails, "  on_failed = \"keep\"\n"))
 	t.Cleanup(func() {
 		if out, ok := c.run("destroy", "-auto-approve"); !ok {
@@ -142,6 +142,23 @@ func TestAccCluster_FailedClusterKeptPlansNothing(t *testing.T) {
 		t.Fatalf("the plan back to wait was refused:\n%s", out)
 	}
 	mustSay(t, "the plan back to wait", out, "can still bring it back to `active`", "1 to change")
+}
+
+// failedWithoutProof runs failedOutside with no operation stages, so the
+// provider can't confirm that creation failed. With that evidence, the first
+// plan after the recovery window would replace the cluster, making the result
+// depend on test timing.
+func failedWithoutProof(t *testing.T, c *cliRun, name, markers string) {
+	t.Helper()
+	failedOutside(t, name, markers)
+	proxyCluster(t, c, func(resp *http.Response) error {
+		return editClusterRead(resp, clusterAPIPath(name), func(row map[string]any) int {
+			if op, ok := row["operation"].(map[string]any); ok {
+				delete(op, "stages")
+			}
+			return http.StatusOK
+		})
+	})
 }
 
 // failedOutside creates a cluster past the provider and reads it until the
@@ -214,14 +231,14 @@ func TestAccCluster_FailedWhenItsWaitTimesOutIsReportedFailed(t *testing.T) {
 		reads    int
 	}{
 		{name: "acc-failed-create-wait", markers: createFails,
-			want: []string{"The cluster did not become active", "To keep the current row, run `terraform untaint <address>` before applying", "terraform destroy", "At the last read"}},
+			want: []string{"The cluster did not become active", "This cluster wasn't deleted", "To keep the cluster, set `on_failed = \"keep\"` and run `terraform untaint <address>` before applying", "terraform destroy", "At the last read"}},
 		// The window counts from the failure's completion, so a failure the
 		// import already found may be past it, or still inside it, when the
 		// apply's 1s timeout ends. Either way it's still failed.
 		{name: "acc-failed-before-wait", markers: createFails, imported: true,
-			want: []string{"The cluster is still failed", "terraform destroy"}},
+			want: []string{"The cluster is still failed", "Nothing was deleted", "terraform destroy"}},
 		{name: "acc-failed-during-wait", markers: createsSlowly + " " + createFails, imported: true, reads: 24,
-			want: []string{"The cluster's create failed", "At the last read"}},
+			want: []string{"The cluster's create failed", "Nothing was deleted", "At the last read"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -231,7 +248,7 @@ func TestAccCluster_FailedWhenItsWaitTimesOutIsReportedFailed(t *testing.T) {
 			switch {
 			case !tc.imported:
 			case tc.reads == 0:
-				failedOutside(t, tc.name, tc.markers)
+				failedWithoutProof(t, c, tc.name, tc.markers)
 			default:
 				creatingOutside(t, tc.name, tc.markers, tc.reads)
 			}
@@ -246,7 +263,7 @@ func TestAccCluster_FailedWhenItsWaitTimesOutIsReportedFailed(t *testing.T) {
 			if ok {
 				t.Fatalf("the apply passed on a cluster that's failed:\n%s", out)
 			}
-			mustSay(t, "the apply", out, append(tc.want, "reason RESERVATION_FAILED", "Nothing was deleted")...)
+			mustSay(t, "the apply", out, append(tc.want, "reason RESERVATION_FAILED")...)
 			if tc.imported {
 				mustSay(t, "the apply", out, replaceAdvice)
 			}
@@ -317,7 +334,7 @@ func TestAccCluster_NarrowedPoolOnAFailedClusterWaitsAsThePlanSays(t *testing.T)
 	c := newCLIRun(t)
 	addr := clusterType + ".test"
 	t.Cleanup(func() { removeFromFake(t, name) })
-	failedOutside(t, name, createFails)
+	failedWithoutProof(t, c, name, createFails)
 	c.write(fmt.Sprintf(`
 resource %q "test" {
   id           = %q
@@ -358,7 +375,7 @@ func TestAccCluster_ProviderSettingsOnlyOnAFailedClusterWaitsAsThePlanSays(t *te
 	c := newCLIRun(t)
 	addr := clusterType + ".test"
 	t.Cleanup(func() { removeFromFake(t, name) })
-	failedOutside(t, name, createFails)
+	failedWithoutProof(t, c, name, createFails)
 	c.write(fmt.Sprintf(`
 resource %q "test" {
   id           = %q

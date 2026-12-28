@@ -410,7 +410,7 @@ func addUnreportedPoolsError(diags *diag.Diagnostics, pools []string, when strin
 // keeps its own diagnostics, so the failure already reported doesn't stop
 // it, and its own minute, in case the failure was the update's timeout.
 func (u *clusterUpdate) recordAfterFailedPoolMetadata(ctx context.Context) {
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	readCtx, cancel := outliveOperation(ctx, time.Minute)
 	defer cancel()
 	reported := u.resp.Diagnostics
 	u.resp.Diagnostics = nil

@@ -17,7 +17,7 @@ const (
 )
 
 func pipelineFailedResumeIdentity(t *testing.T, drift bool) {
-	p := newPipelineRun(t, "resume-foreign", false)
+	p := newPipelineRun(t, "resume-foreign")
 	defer p.verifyBackend()
 	uid := p.keepMetadataResume()
 	p.requireForeignMetadataUID(uid)
@@ -49,7 +49,7 @@ func pipelineFailedResumeIdentity(t *testing.T, drift bool) {
 }
 
 func pipelineFailedResumeDrift(t *testing.T) {
-	p := newPipelineRun(t, "resume-drift", false)
+	p := newPipelineRun(t, "resume-drift")
 	defer p.verifyBackend()
 	uid := p.keepMetadataResume()
 	p.editReads(showMetadataDisplay(metadataDrift))
@@ -80,10 +80,10 @@ func pipelineFailedResumeDrift(t *testing.T) {
 }
 
 func pipelineUpdateTagIdentity(t *testing.T) {
-	p := newPipelineRun(t, "tag-identity", false)
+	p := newPipelineRun(t, "tag-identity")
 	defer p.verifyBackend()
 	p.configureMetadataTags()
-	uid := p.create(true)
+	uid := p.create()
 	p.requireForeignMetadataUID(uid)
 	p.editReads(func(row map[string]any) int {
 		tags := asObject(row["tags"])
@@ -118,9 +118,9 @@ func pipelineUpdateTagIdentity(t *testing.T) {
 }
 
 func pipelineUpdateReadError(t *testing.T, nth int) {
-	p := newPipelineRun(t, "metadata-403", false)
+	p := newPipelineRun(t, "metadata-403")
 	defer p.verifyBackend()
-	uid := p.create(true)
+	uid := p.create()
 	p.editReads(showMetadataDisplay(metadataDrift))
 	const label = "update-read-error"
 	p.planHeldMetadata(label, uid, metadataDrift, p.name, 1)
@@ -148,7 +148,7 @@ func pipelineUpdateReadError(t *testing.T, nth int) {
 }
 
 func pipelineResumeConfirmRefusal(t *testing.T, status int) {
-	p := newPipelineRun(t, "resume-confirm", false)
+	p := newPipelineRun(t, "resume-confirm")
 	defer p.verifyBackend()
 	uid := p.keepTimedOutPipelineCreate("resume-confirm-initial", "2s").UID
 	p.requireForeignMetadataUID(uid)
@@ -175,9 +175,9 @@ func pipelineResumeConfirmRefusal(t *testing.T, status int) {
 }
 
 func pipelineMetadataReadErrorAfterWrite(t *testing.T) {
-	p := newPipelineRun(t, "metadata-after-write", false)
+	p := newPipelineRun(t, "metadata-after-write")
 	defer p.verifyBackend()
-	uid := p.create(true)
+	uid := p.create()
 	p.editReads(showMetadataDisplay(metadataObserved))
 	const label = "metadata-read-error"
 	p.planHeldMetadata(label, uid, metadataObserved, p.name, 1)
@@ -257,7 +257,7 @@ func (p *pipelineRun) planHeldMetadata(label, uid, observed, configured string, 
 	start := p.recorder.mark()
 	_, plan := p.plan(label, 0)
 	p.requireActions(label, plan, "update")
-	change := p.failedKeyedChange(plan).Change
+	change := p.onlyChange(plan).Change
 	before = asObject(change.Before)
 	after = asObject(change.After)
 	if before["uid"] != uid || before["display_name"] != observed || after["display_name"] != configured {
@@ -299,7 +299,7 @@ func (p *pipelineRun) requireForeignMetadataUID(uid string) {
 
 func (p *pipelineRun) requireMetadataState(uid, lifecycle, observed string) pipelineStateRow {
 	p.t.Helper()
-	row := p.checkState(uid, lifecycle, true)
+	row := p.checkState(uid, lifecycle)
 	if got := row.attributes.DisplayName; got != observed {
 		p.t.Fatalf("state display name = %q, want %q for held UID %s", got, observed, uid)
 	}

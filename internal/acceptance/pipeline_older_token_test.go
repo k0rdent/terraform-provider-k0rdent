@@ -1,20 +1,19 @@
 package acceptance
 
 import (
-	"fmt"
 	"net/http"
 	"testing"
 )
 
 func TestAccPipeline_TokenToAnOlderCluster(t *testing.T) {
 	t.Parallel()
-	p := newPipelineRun(t, "older-token", false)
+	p := newPipelineRun(t, "older-token")
 	defer p.verifyBackend()
 	// The older token must be the one state actually holds. An external
 	// tag replacement would invalidate both the token and the receipt.
 	old := pipelineRandomHex(t, 32)
 	p.addEnv("TF_VAR_create_token", old)
-	uid := p.create(true)
+	uid := p.create()
 	p.addEnv("TF_VAR_create_token", p.token)
 	if got := p.observe().Tags[createTokenKey]; got != old {
 		t.Fatalf("the fixture token = %q, want the older token", got)
@@ -40,14 +39,13 @@ func TestAccPipeline_TokenToAnOlderCluster(t *testing.T) {
 	}
 	_, settled := p.plan("settled", 0)
 	p.requireActions("settled", settled)
-	p.expect(0, "state", "rm", fmt.Sprintf("%s.test[%q]", clusterType, p.name))
+	p.expect(0, "state", "rm", p.address())
 	p.requireNoManagedState()
-	p.addEnv("TF_VAR_adopt_only", "true")
 	start = p.recorder.mark()
-	p.plan("recover", 0)
+	p.planAdoption("recover", uid)
 	p.apply("recover")
 	p.requireNoWrites(start, "recovery adoption")
-	p.checkState(uid, "active", true)
-	p.destroy(1, uid)
+	p.checkState(uid, "active")
+	p.destroy(uid)
 	p.requireCreates(1)
 }

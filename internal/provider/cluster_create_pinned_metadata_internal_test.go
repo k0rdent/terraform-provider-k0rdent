@@ -68,10 +68,15 @@ func TestClusterCreatePoolMetadataRetriesAfter503(t *testing.T) {
 	if reads := fixture.pinReads.Load(); reads != 1 {
 		t.Errorf("first plan made %d catalog reads, want 1", reads)
 	}
-	second := run.plan(null, nil)
-	checkPlannedWorkerMetadata(t, second.state)
-	third := run.plan(null, nil)
-	checkPlannedWorkerMetadata(t, third.state)
+	// Two more clusters in the same plan share the catalog read that works.
+	for _, project := range []string{"second", "third"} {
+		run.config = withValues(t, run.config, map[string]tftypes.Value{"project": str(project)})
+		beside, errs := run.tryPlanBeside(null, nil)
+		if len(errs) != 0 {
+			t.Fatal(errs)
+		}
+		checkPlannedWorkerMetadata(t, beside.state)
+	}
 	if reads := fixture.pinReads.Load(); reads != 2 {
 		t.Errorf("plans made %d catalog reads, want 2 (one failed read and one cached success)", reads)
 	}

@@ -7,15 +7,15 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-func TestSecurityGroupWaitsForTransferredReceipt(t *testing.T) {
+func TestSecurityGroupTakeoverWaitsForItsChange(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		t.Run(map[bool]string{true: "replacement", false: "same"}[changed], func(t *testing.T) {
-			checkTransferredGroup(t, changed)
+			checkGroupTakeover(t, changed)
 		})
 	}
 }
 
-func checkTransferredGroup(t *testing.T, changed bool) {
+func checkGroupTakeover(t *testing.T, changed bool) {
 	p, _ := resumableRun(t, "security group")
 	p.createState = "active"
 	r := flipRun(t, "security group", p)
@@ -24,7 +24,8 @@ func checkTransferredGroup(t *testing.T, changed bool) {
 	if f.state.IsNull() {
 		t.Fatal(f.diags)
 	}
-	old, _ := platformReceipt(p)
+	p.setField("tags", map[string]any{createTokenTag(): "token", "team": "not in the configuration"})
+	r.config = withValues(t, r.config, map[string]tftypes.Value{"tags": tfTags(map[string]string{"team": "ml"})})
 	reads := 0
 	p.answer = func(req *http.Request, b map[string]any) {
 		if req.Method == http.MethodGet && p.sent("PATCH", "") > 0 {
@@ -37,8 +38,7 @@ func checkTransferredGroup(t *testing.T, changed bool) {
 		}
 	}
 	g := r.apply(t.Context(), null, r.plan(null, nil))
-	next, _ := platformReceipt(p)
-	if reads < 3 || next == old || p.sent("PATCH", "") != 1 || p.sent("DELETE", "") != 0 || g.state.IsNull() || (len(diagnosticErrors(g.diags)) > 0) != changed {
+	if reads < 3 || p.sent("PATCH", "") != 1 || p.sent("DELETE", "") != 0 || g.state.IsNull() != changed || (len(diagnosticErrors(g.diags)) > 0) != changed {
 		t.Fatalf("reads=%d writes=%v state=%v diagnostics=%v", reads, p.requests, g.state, g.diags)
 	}
 }

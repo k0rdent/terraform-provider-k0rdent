@@ -9,7 +9,7 @@ import (
 )
 
 func pipelineLaterExecutionFirstObserved(t *testing.T) {
-	p := newPipelineRun(t, "later-execution", false)
+	p := newPipelineRun(t, "later-execution")
 	defer p.verifyBackend()
 	defer p.recorder.setResponseEdit(nil)
 	var original, activeExecution string
@@ -30,6 +30,7 @@ func pipelineLaterExecutionFirstObserved(t *testing.T) {
 				activeExecution = pipelineString(op["executionId"])
 				row["state"], row["stateReason"], row["stateMessage"] = "failed", "RESERVATION_FAILED", "injected later operation failed"
 				op["executionId"], op["status"], op["completedAt"] = "later-operation", "failed", "2026-09-21T00:20:01Z"
+				delete(op, "stages") // Remove the create stages to simulate a later operation.
 			}
 			return http.StatusOK
 		})
@@ -38,8 +39,8 @@ func pipelineLaterExecutionFirstObserved(t *testing.T) {
 	out := p.applyExpect("later-execution-initial", 1)
 	p.requireOnlyActivePostcondition("later operation failure", out)
 	uid := p.observe().UID
-	p.owned[uid] = true
-	p.checkState(uid, "failed", true)
+	p.ownCreated(uid)
+	p.checkState(uid, "failed")
 	p.requireCreates(1)
 	if original == "" || activeExecution != original || original == "later-operation" {
 		t.Fatalf("the later operation fixture didn't reach fake active on the original execution: create=%q, active=%q", original, activeExecution)
@@ -54,11 +55,11 @@ func pipelineLaterExecutionFirstObserved(t *testing.T) {
 	p.requireActions("a later operation's failure", plan, "update")
 	p.recorder.setResponseEdit(nil)
 	p.adopt()
-	p.destroy(1, uid)
+	p.destroy(uid)
 }
 
 func pipelineUnprovenFirstUID(t *testing.T) {
-	p := newPipelineRun(t, "unproven-uid", false)
+	p := newPipelineRun(t, "unproven-uid")
 	defer p.verifyBackend()
 	defer p.recorder.setResponseEdit(nil)
 	start := p.recorder.mark()
@@ -89,7 +90,7 @@ func pipelineUnprovenFirstUID(t *testing.T) {
 	out := p.expect(1, "apply", "-input=false", "unproven-uid.tfplan")
 	p.recorder.setResponseEdit(nil)
 	original := p.observe().UID
-	p.owned[original] = true
+	p.ownCreated(original)
 	if !seen || createdUID != original || original == pipelineForeignUID {
 		t.Fatalf("first poll fixture didn't show another UID after creating %s: seen=%t, platform UID=%s", createdUID, seen, original)
 	}
@@ -104,13 +105,13 @@ func pipelineUnprovenFirstUID(t *testing.T) {
 	out = p.applyExpect("unproven-uid-again", 0)
 	mustSay(t, "same-configuration recovery", out, "matches the original create token")
 	p.requireCreateStatuses(start, http.StatusCreated)
-	p.checkHeldUID(original, true)
+	p.checkHeldUID(original)
 	p.adopt()
-	p.destroy(1, original)
+	p.destroy(original)
 }
 
 func pipelineResumeReadForbidden(t *testing.T) {
-	p := newPipelineRun(t, "resume-forbidden", false)
+	p := newPipelineRun(t, "resume-forbidden")
 	defer p.verifyBackend()
 	row := p.keepTimedOutPipelineCreate("resume-forbidden-initial", "2s")
 	uid, execution := row.UID, row.Operation.ExecutionID
@@ -147,12 +148,12 @@ func pipelineResumeReadForbidden(t *testing.T) {
 	}
 	mustSay(t, "403 on the resume poll", out, "Could not finish waiting for the cluster's create", "403")
 	mustNotSay(t, "403 on the resume poll", out, "create failed")
-	p.checkState(uid, "creating", true)
+	p.checkState(uid, "creating")
 	p.requireCreateProvenance(p.pipelineCreateRecord(), uid, execution)
 }
 
 func pipelineMissingCompletion(t *testing.T) {
-	p := newPipelineRun(t, "no-completion", false)
+	p := newPipelineRun(t, "no-completion")
 	defer p.verifyBackend()
 	p.addEnv("TF_VAR_create_timeout", "2s")
 	p.recorder.failFirstCreate(p.name)
@@ -168,11 +169,11 @@ func pipelineMissingCompletion(t *testing.T) {
 	p.recorder.setResponseEdit(fixture.edit(p.path))
 	row := p.wait("failed")
 	uid, execution := row.UID, fixture.execution
-	p.owned[uid] = true
+	p.ownCreated(uid)
 	if execution == "" || row.Operation.ExecutionID != execution || row.Operation.Status != "failed" || row.Operation.CompletedAt != "" {
 		t.Fatalf("the fixture didn't fail the original create without a completion time: create=%q, operation=%+v", execution, row.Operation)
 	}
-	p.checkState(uid, "creating", true)
+	p.checkState(uid, "creating")
 	p.requireCreateProvenance(p.pipelineCreateRecord(), uid, execution)
 	t.Logf("failed operation %q matches the original create and reports no completion", execution)
 	p.retryWithoutCompletion(uid, execution)
@@ -182,14 +183,14 @@ func (p *pipelineRun) retryWithoutCompletion(uid, execution string) {
 	p.t.Helper()
 	out, plan := p.plan("no-completion-retry", 0)
 	p.requireActions("plan without a completion time", plan, "update")
-	mustNotSay(p.t, "plan without a completion time", out, "The next normal plan can replace it")
+	mustNotSay(p.t, "plan without a completion time", out, "the next plan replaces the cluster")
 	out = p.applyExpect("no-completion-retry", 1)
 	mark := p.pipelineCreateRecord()
 	if !mark.CompletedAt.IsZero() {
 		p.t.Fatalf("the apply without a completion time recorded a failed create: execution=%q, completion=%v", mark.Execution, mark.CompletedAt)
 	}
 	p.requireCreateProvenance(mark, uid, execution)
-	mustNotSay(p.t, "apply without a completion time", out, "The next same-configuration plan replaces only while")
+	mustNotSay(p.t, "apply without a completion time", out, "the next plan replaces the cluster")
 	_, plan = p.plan("no-completion-again", 0)
 	p.requireActions("next plan without a completion time", plan, "update")
 	p.t.Log("no completion time: no replacement promised or recorded, pending create kept")

@@ -98,9 +98,10 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			nameRegion:               regionAttribute(),
 			nameProject:              projectAttribute(),
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("security group"),
-			createTokenAttribute:     withRecoveryText(durableCreateTokenAttribute("security group", true), securityGroupRecoveryText),
-			"id": generatedIDAttribute("Group name, unique in the project among live groups. Omit it to generate a `tf-` ID with " +
-				"16 hex digits. With `create_token` it is stable across retries.\n\nA group " +
+			adoptUIDAttribute:        adoptUIDSchemaAttribute(securityGroupKind, true),
+			createTokenAttribute:     withRecoveryText(durableCreateTokenAttribute("security group"), securityGroupRecoveryText),
+			"id": derivableIDAttribute("Group name, unique in the project among live groups. Set it, or set `create_token` and " +
+				"the provider derives it, the same on every retry.\n\nA group " +
 				"mid-teardown keeps its name: recreating one with the same `id` is refused with `409` until the " +
 				"old one has finished deleting."),
 			nameDisplayName: metadataStringAttribute("Human-friendly name. Free text, not unique."),
@@ -108,7 +109,8 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			"tags": schema.MapAttribute{
 				Optional:    true,
 				ElementType: types.StringType,
-				MarkdownDescription: "User-defined labels. The API accepts freeform JSON tag values. A Terraform map has one element " +
+				MarkdownDescription: "User-defined labels. Terraform owns the string tags, and the next apply removes one set another way. " +
+					"A tag whose value isn't a string stays, with a warning. The API accepts freeform JSON tag values. A Terraform map has one element " +
 					"type. This schema uses strings because every API value can round-trip through a string.",
 				Validators: tagValidators(),
 			},
@@ -122,11 +124,9 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			nameOwnerKind: computedStringUseStateForUnknown("Set to `vpc` when the platform owns this group rather than the " +
 				"tenant: a VPC's DEFAULT group. Such a group cannot be modified or deleted, " +
 				"so a value here means this resource cannot manage what it is pointed at."),
-			nameState:              computedResourceString(descLifecycleState),
-			"uid":                  uidAttribute(securityGroupStates.name),
-			receiptDigestAttribute: receiptDigestSchema(securityGroupStates.name),
-			tokenDigestAttribute:   tokenDigestSchema(securityGroupStates.name),
-			nameSelfLink:           computedStringUseStateForUnknown("Platform-defined reference to this group."),
+			nameState:    computedResourceString(descLifecycleState),
+			"uid":        uidAttribute(securityGroupStates.name),
+			nameSelfLink: computedStringUseStateForUnknown("Platform-defined reference to this group."),
 		},
 	}
 	describeReplacement(&resp.Schema, securityGroupKind, &resp.Diagnostics)

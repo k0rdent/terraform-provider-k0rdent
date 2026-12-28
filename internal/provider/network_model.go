@@ -21,32 +21,30 @@ type networkResource struct {
 }
 
 type networkModel struct {
-	settlement          createSettlement
-	ID                  types.String        `tfsdk:"id"`
-	UID                 types.String        `tfsdk:"uid"`
-	CreateReceiptDigest types.String        `tfsdk:"create_receipt_digest"`
-	CreateTokenDigest   types.String        `tfsdk:"create_token_digest"`
-	Region              types.String        `tfsdk:"region"`
-	Project             types.String        `tfsdk:"project"`
-	CreateToken         types.String        `tfsdk:"create_token"`
-	DisplayName         types.String        `tfsdk:"display_name"`
-	Description         types.String        `tfsdk:"description"`
-	Tags                types.Map           `tfsdk:"tags"`
-	TagsAll             types.Map           `tfsdk:"tags_all"`
-	EVPN                *networkEVPNModel   `tfsdk:"evpn"`
-	InfiniBand          *networkIBModel     `tfsdk:"infiniband"`
-	NVLink              *networkNVLinkModel `tfsdk:"nvlink"`
-	Type                types.String        `tfsdk:"type"`
-	State               types.String        `tfsdk:"state"`
-	SelfLink            types.String        `tfsdk:"self_link"`
-	VPC                 types.String        `tfsdk:"vpc"`
-	ClusterID           types.String        `tfsdk:"cluster_id"`
-	Timeouts            timeouts.Value      `tfsdk:"timeouts"`
-	OnCreateTimeout     types.String        `tfsdk:"on_create_timeout"`
-	AllowReplace        types.Bool          `tfsdk:"allow_replace"`
+	settlement      createSettlement
+	ID              types.String        `tfsdk:"id"`
+	UID             types.String        `tfsdk:"uid"`
+	Region          types.String        `tfsdk:"region"`
+	Project         types.String        `tfsdk:"project"`
+	CreateToken     types.String        `tfsdk:"create_token"`
+	AdoptUID        types.String        `tfsdk:"adopt_uid"`
+	DisplayName     types.String        `tfsdk:"display_name"`
+	Description     types.String        `tfsdk:"description"`
+	Tags            types.Map           `tfsdk:"tags"`
+	TagsAll         types.Map           `tfsdk:"tags_all"`
+	EVPN            *networkEVPNModel   `tfsdk:"evpn"`
+	InfiniBand      *networkIBModel     `tfsdk:"infiniband"`
+	NVLink          *networkNVLinkModel `tfsdk:"nvlink"`
+	Type            types.String        `tfsdk:"type"`
+	State           types.String        `tfsdk:"state"`
+	SelfLink        types.String        `tfsdk:"self_link"`
+	VPC             types.String        `tfsdk:"vpc"`
+	ClusterID       types.String        `tfsdk:"cluster_id"`
+	Timeouts        timeouts.Value      `tfsdk:"timeouts"`
+	OnCreateTimeout types.String        `tfsdk:"on_create_timeout"`
+	AllowReplace    types.Bool          `tfsdk:"allow_replace"`
 
 	createToken string
-	receipt     string
 }
 
 func (m networkModel) metadata() tenantMetadata {

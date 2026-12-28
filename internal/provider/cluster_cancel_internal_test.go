@@ -583,6 +583,10 @@ func TestATimedOutWaitSaysTheOperationKeepsRunning(t *testing.T) {
 			_, _ = fmt.Fprintf(w, `{"id":"c1","uid":%q,"state":"creating"}`, identityHeld)
 			return
 		}
+		if tags == nil {
+			writeTestError(t, w, http.StatusNotFound, "not created yet")
+			return
+		}
 		if reads.Add(1) == 2 {
 			ctx.expire()
 		}
@@ -833,6 +837,10 @@ func TestATimedOutCreateKeepsTheDestroySettings(t *testing.T) {
 		writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "creating", "tags": tags})
 	})
 	mux.HandleFunc("GET "+clusters+"/c1", func(w http.ResponseWriter, _ *http.Request) {
+		if tags == nil {
+			writeTestError(t, w, http.StatusNotFound, "not created yet")
+			return
+		}
 		if reads.Add(1) == 2 {
 			ctx.expire()
 		}
@@ -865,12 +873,18 @@ func TestATimeoutBeforeTheCreateAnswerRecordsNothing(t *testing.T) {
 	ctx := newTestDeadline(t)
 	release := make(chan struct{})
 	defer close(release)
+	var posted atomic.Bool
 	server := resettingServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && !posted.Load() {
+			writeTestError(t, w, http.StatusNotFound, "not created yet")
+			return
+		}
 		if r.Method != http.MethodPost {
 			t.Errorf("request after the unanswered POST: %s %s", r.Method, r.URL.Path)
 			writeJSON(w, map[string]any{"id": "c1", "state": "creating"})
 			return
 		}
+		posted.Store(true)
 		ctx.expire()
 		<-release
 	}))
@@ -888,7 +902,7 @@ func TestATimeoutBeforeTheCreateAnswerRecordsNothing(t *testing.T) {
 		t.Errorf("id in state = %q, want nothing recorded", stateAttr(t, resp.State, "id"))
 	}
 	text := diagText(resp.Diagnostics)
-	for _, want := range []string{"got no answer", "Nothing is recorded in state", "next run's create answers 409 and gives the import command"} {
+	for _, want := range []string{"got no answer", "Nothing is recorded in state", "The next plan reads it, and gives the `adopt_uid` line"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic does not say %q:\n%s", want, text)
 		}
@@ -1352,6 +1366,7 @@ func TestAScaleIsReportedCancelledOnlyWhenItsOperationWas(t *testing.T) {
 }
 
 func TestAClusterDestroyThatLostADeleteAnswerSaysSo(t *testing.T) {
+	t.Parallel()
 	for _, c := range []lostDeleteCase{
 		{name: "502,409 then failed read", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readFails},
 			want: lostDeleteWant{deleteMayHaveLanded, 2, ""}},
@@ -1432,6 +1447,7 @@ func TestAClusterDestroyThatLostADeleteAnswerSaysSo(t *testing.T) {
 	} {
 		for _, held := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/held UID %t", c.name, held), func(t *testing.T) {
+				t.Parallel()
 				s := newDeleteScript(c)
 				got, text := runScriptedClusterDestroy(t, c, s, held)
 				if !held && c.name != "preread deleting then timeout" {
@@ -1489,7 +1505,7 @@ func runScriptedClusterDestroy(t *testing.T, c lostDeleteCase, s *deleteScript, 
 	}
 	var diags diag.Diagnostics
 	h := heldTestCluster(r, uid)
-	ctx := clusterDeleteContext(t.Context(), h, clusterPin(t.Context(), nil, h, clusterModel{}), createRecord{})
+	ctx := clusterDeleteContext(t.Context(), h, heldPin(t.Context(), nil, h.target, h.id, h.uid), createRecord{})
 	(&clusterDelete{r: r, h: h, onBusy: cmp.Or(c.onBusy, destroyCancels), diags: &diags}).destroy(ctx)
 	return outcomeOf(diags, deleteAccepted), strings.ReplaceAll(diagText(diags), server.URL, "HOST")
 }

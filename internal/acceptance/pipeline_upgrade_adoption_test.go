@@ -66,7 +66,7 @@ func checkUpgradeImport(t *testing.T, cluster upgradedClusterRow, uid, path, poo
 	c.addEnv(provider.EnvVar("ENDPOINT"), p.recorder.endpoint)
 	p.backend.attach(c, "/"+p.name)
 	defer p.verifyBackend()
-	p.writeModule(false)
+	p.writeModule()
 	writeFile(t, filepath.Join(p.dir, "candidate_override.tf"), requirePrevious(candidateVersion))
 	for key, value := range map[string]string{
 		"TF_VAR_cluster_id":     cluster.id,
@@ -82,14 +82,7 @@ func checkUpgradeImport(t *testing.T, cluster upgradedClusterRow, uid, path, poo
 		p.addEnv(key, value)
 	}
 	p.expect(0, "init", "-input=false")
-	p.requireNoManagedState()
-	_, plan := p.plan("fresh-state-adopt", 0)
-	changes := pipelineManagedChanges(plan)
-	if len(changes) != 1 || changes[0].Address != p.keyedAddress() || changes[0].Change.Importing == nil {
-		t.Fatalf("fresh state did not plan to adopt %s", p.keyedAddress())
-	}
-	p.apply("fresh-state-adopt")
-	p.checkState(uid, "active", true)
+	p.adoptIntoEmptyState(uid)
 	p.planDestroy("destroy", uid)
 	if writes := p.recorder.writesSince(0); len(writes) != 0 {
 		t.Fatalf("fresh import sent cluster writes: %v", writes)

@@ -49,3 +49,43 @@ func TestSubnetCIDRComesFromItsPool(t *testing.T) {
 		}
 	}
 }
+
+func TestSubnetCreateRequiresPoolURI(t *testing.T) {
+	s := newState()
+	if code, out := in(t, s.createNetwork, http.MethodPost, "r", "p", nil,
+		`{"id":"n","type":"evpn","evpn":{"type":"l3vpn"}}`); code != http.StatusCreated {
+		t.Fatalf("network: %d %v", code, out)
+	}
+	const uri = "/v1/regions/r/networking/address-pools/tenant"
+	for _, tc := range []struct {
+		name, ref string
+		valid     bool
+	}{
+		{"networking", uri, true},
+		{"compute", "/v1/regions/r/compute/address-pools/tenant", true},
+		{"bare", "tenant", false},
+		{"empty", "", false},
+		{"trailing", uri + "/", false},
+		{"query", uri + "?q=tenant", false},
+		{"fragment", uri + "#tenant", false},
+		{"absolute", "https://example.test" + uri, false},
+		{"empty-region", "/v1/regions//networking/address-pools/tenant", false},
+		{"empty-id", "/v1/regions/r/networking/address-pools/", false},
+		{"extra", uri + "/extra", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"id":%q,"addressPool":%q,"prefixLength":24}`, tc.name, tc.ref)
+			code, out := in(t, s.createSubnet, http.MethodPost, "r", "p", map[string]string{"networkId": "n"}, body)
+			if tc.valid {
+				if code != http.StatusCreated {
+					t.Errorf("create answered %d %v, want 201", code, out)
+				}
+				return
+			}
+			fields, _ := out["error"].(map[string]any)
+			if code != http.StatusUnprocessableEntity || fields["reason"] != "INVALID_ARGUMENT" {
+				t.Errorf("create answered %d %v, want 422 INVALID_ARGUMENT", code, out)
+			}
+		})
+	}
+}

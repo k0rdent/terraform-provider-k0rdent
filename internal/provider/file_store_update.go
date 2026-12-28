@@ -29,7 +29,7 @@ func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 	if !sent {
-		state.Timeouts, state.OnCreateTimeout = plan.Timeouts, plan.OnCreateTimeout
+		state.Timeouts, state.OnCreateTimeout, state.AdoptUID = plan.Timeouts, plan.OnCreateTimeout, plan.AdoptUID
 		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 		return
 	}
@@ -62,12 +62,12 @@ func (r *fileStoreResource) writeFileStoreUpdate(update scopedUpdate[fileStoreMo
 	}
 	repairing := stoppedChange(ctx, priorPrivate)
 	to := plan.CapacityGiB.ValueInt64()
-	if !capacityChangeAllowed(ctx, priorPrivate, state, to, ds) {
+	id := state.ID.ValueString()
+	if fileStoreCapacityRefused(update, priorPrivate, to, ds) {
 		return false, false
 	}
-	id := state.ID.ValueString()
 	patch := fileStorePatch{
-		target: target, id: id, grants: grants, prior: state, private: nextPrivate,
+		target: target, id: id, grants: grants, prior: state, private: nextPrivate, takeover: update.takeover,
 		watch: r.meta.fileStoreScope().Client.WatchFileStore(target.region, target.project, id, heldUID(ctx, priorPrivate)),
 	}
 	if grants.sends() && !patch.grantsStillAllowed(ctx, ds) {
@@ -82,19 +82,29 @@ func (r *fileStoreResource) writeFileStoreUpdate(update scopedUpdate[fileStoreMo
 	if ds.HasError() {
 		return false, false
 	}
-	// The platform moves the etag whenever it settles something itself, such as
-	// a create or its own repair of a grant.
+	// The platform updates the etag when it completes an operation such as a
+	// create or an automatic grant repair.
 	patch.body.Etag = etagOver(ctx, update.observed, state, patch.body.Etag)
-	// Recorded first, so a lost answer still leaves the earlier size.
 	ds.Append(recordUndeliveredFrom(ctx, priorPrivate, nextPrivate, update.observed, to)...)
+	if ds.HasError() {
+		return false, false
+	}
 	applied := r.patch(ctx, &patch, ds)
 	// Grants and capacity changes still need a readiness check, even if
 	// the reply looks active. A metadata-only PATCH can finish synchronously.
 	return true, applied && (patch.body.Consumers != nil || capacityChanged || repairing || !patch.settled)
 }
 
-// capacityChangeAllowed refuses a smaller size unless it only takes back an
-// expansion that the platform failed.
+// fileStoreCapacityRefused keeps both the live and recorded size checks before a write.
+func fileStoreCapacityRefused(update scopedUpdate[fileStoreModel], private privateState, to int64, ds *diag.Diagnostics) bool {
+	id := update.prior.ID.ValueString()
+	observed := update.observed
+	holds := observed.CapacityGiB.ValueInt64()
+	return update.takeover && refuseShrinkingTakeover(holds, to, id, ds) ||
+		!capacityChangeAllowed(update.ctx, private, observed, to, ds) ||
+		refuseGrownStore(observed.settlement, holds, to, id, ds)
+}
+
 func capacityChangeAllowed(ctx context.Context, private privateState, state fileStoreModel, to int64, diags *diag.Diagnostics) bool {
 	from := state.CapacityGiB.ValueInt64()
 	earlier, known := expansionStoppedFrom(ctx, private, state, diags)

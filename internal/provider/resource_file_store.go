@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,13 +10,14 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
 const (
@@ -48,56 +50,6 @@ func (m fileStoreModel) metadata() tenantMetadata {
 	return textMetadata(m.DisplayName, m.Description)
 }
 
-func (r *fileStoreResource) createScoped(ctx context.Context, target clusterTarget, plan fileStoreModel, req resource.CreateRequest, resp *resource.CreateResponse) {
-	key, ok := scopedCreateKey(ctx, req.Config, plan.ID, scopedCreateTarget{meta: r.meta, target: target, resourceType: fileStoreResourceSuffix}, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-	body := k0rdent.FileStoreCreateRequest{
-		Id:          &key.id,
-		ShareType:   plan.ShareType.ValueString(),
-		CapacityGiB: plan.CapacityGiB.ValueInt64(),
-		Consumers:   plannedConsumers(consumersOf(ctx, plan.Consumers, &resp.Diagnostics)).Optional(),
-	}
-	md := plan.metadata().textFields()
-	body.DisplayName, body.Description = md.DisplayName, md.Description
-
-	held := &heldAnswer[filestore.FileStore]{}
-	create := fileStoreStates.newCreate("createFileStore", key, scopedImportID(target))
-	create.requireImport = true
-	create.send = func(ctx context.Context) createAnswer {
-		store, answer, err := managedExchange(ctx, func(ctx context.Context) (filestore.FileStore, behavior.Response, error) {
-			return r.meta.fileStoreScope().Client.CreateFileStore(ctx, target.region, target.project, body)
-		})
-		if filestore.IsWriteScopeMismatch(err) {
-			return createAnswer{rejected: err}
-		}
-		response, raw, err := sdkHTTPResult(answer, err)
-		held.answeredWith(&store, uidOf(store.Uid), err)
-		return createAnswer{id: store.Id, uid: uidOf(store.Uid), resp: response, body: raw, err: err}
-	}
-	create.lookup = func(ctx context.Context, id string) createLookup {
-		return held.lookup(ctx, r.reader(target, id), func(found *filestore.FileStore) createLookup {
-			// A generated ID is the store's only proof, so the body must name that ID.
-			return namedCreateLookup(found.Id, uidOf(found.Uid))
-		})
-	}
-	create.timeoutID = timeoutMetadataID("fileStoreId")
-	finish := newCreateFinish(target, plan, fileStoreProvisioning, func(ctx context.Context, target clusterTarget, id, what string) error {
-		return r.waitForSettled(ctx, target, id, what, held)
-	}, r.read)
-	finish.keepOnTimeout = keepsOnTimeout(plan.OnCreateTimeout)
-	finish.held = heldCreateOf(held, fileStoreStates, func(ctx context.Context, got filestore.FileStore) (fileStoreModel, diag.Diagnostics) {
-		return projectFileStore(ctx, got, plan)
-	})
-	state, ok := finish.run(ctx, create, createRecordingOf(req, resp))
-	if !ok {
-		resp.Diagnostics.Append(markUnprovenCreate(ctx, resp.State, resp.Private, create.importID)...)
-		return
-	}
-	warnOnConsumerFailures(ctx, state, &resp.Diagnostics)
-}
-
 func (r *fileStoreResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	state, kept := r.ops().Read(ctx, req, resp)
 	if kept {
@@ -126,7 +78,7 @@ func (r *fileStoreResource) ops() fileStoreOps {
 }
 
 func (m fileStoreModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, "", ""}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement}
 }
 
 func (r *fileStoreResource) read(ctx context.Context, target clusterTarget, id string, prior fileStoreModel) (fileStoreModel, bool, diag.Diagnostics) {
@@ -142,7 +94,7 @@ func (r *fileStoreResource) read(ctx context.Context, target clusterTarget, id s
 func projectFileStore(ctx context.Context, got filestore.FileStore, prior fileStoreModel) (fileStoreModel, diag.Diagnostics) {
 	out, diags := fileStoreState(ctx, got, prior)
 	out.settlement = observedSettlement(fileStoreStates, got)
-	out.undelivered = got.Undelivered()
+	out.undelivered, out.stopped = got.Undelivered(), got.ChangeStopped()
 	out.UID = uidValue(got.Uid)
 	return out, diags
 }
@@ -155,17 +107,83 @@ func (r *fileStoreResource) reader(target clusterTarget, id string) stateRead[fi
 	return checkedRead(target, id, sdkHTTPReader(r.meta.fileStoreScope().Client.FileStoreReader(target.region, target.project, id)))
 }
 
-func (r *fileStoreResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
-	found, ok := readPlanned(ctx, r.meta, plan, fileStoreKind, fileStoreResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
-		got, _, _, err := r.reader(target, id)(ctx)
-		if got == nil {
-			return "", false, err
-		}
-		return stateString(got.State), true, nil
-	})
-	if ok && !matchesDerivedPlanID(ctx, config, found.target, fileStoreResourceSuffix, found.id) {
-		found.warnImportRecovery(diags, scopedImportID(found.target)(found.id), false)
+func (r *fileStoreResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) (seen seenCreate) {
+	target, id, ok := plannedTarget(ctx, r.meta, plan)
+	if !ok {
+		return seen
 	}
+	got, _, _, err := r.reader(target, id)(ctx)
+	if err != nil || got == nil || goingAway(stateString(got.State)) {
+		return seen
+	}
+	live := namedCreateLookup(got.Id, uidOf(got.Uid))
+	live.found, live.state, live.object = true, stateString(got.State), got
+	derived := matchesDerivedPlanID(ctx, config, target, fileStoreResourceSuffix, id)
+	key, known := plannedKey(ctx, config, id, derived, false, diags)
+	seen = seenCreate{key: key, undecided: !known, live: live, importID: scopedImportID(target)(id)}
+	if known {
+		var capacity types.Int64
+		diags.Append(plan.GetAttribute(ctx, path.Root(nameCapacityGiB), &capacity)...)
+		warnShrinkingTakeover(got.CapacityGiB, capacity, id, diags)
+		foundObject{kind: fileStoreKind, key: key, live: live, importID: seen.importID,
+			takes: "Apply adopts the file store and updates its size, consumers, display name and description."}.warn(diags)
+	}
+	return seen
+}
+
+func (r *fileStoreResource) names() nameView {
+	v := viewNames(projectScoped(fileStoreResourceSuffix), r.meta, fileStoreStates, func(at plannedID) stateRead[filestore.FileStore] {
+		return r.reader(at.target(), at.id)
+	}, func(_ plannedID, fs *filestore.FileStore) createLookup {
+		l := namedCreateLookup(fs.Id, uidOf(fs.Uid))
+		l.state = stateString(fs.State)
+		return l
+	})
+	v.needs, v.unmet = r.replacementNeeds, r.unmetReplacement
+	v.warnRemovals = takeoverWarnings(warnFileStoreConsumerRemovals)
+	return comparing(v, fileStoreStates, comparison[filestore.FileStore]{refusesFileStoreTakeover, fileStoreTakeoverSettings})
+}
+
+func warnFileStoreConsumerRemovals(ctx context.Context, p *plannedCreate, got *filestore.FileStore, diags *diag.Diagnostics) {
+	at := path.Root(nameConsumers)
+	if !explicitTakeoverValue(ctx, p, at) {
+		return
+	}
+	var ds diag.Diagnostics
+	want := decodeModel[fileStoreModel](ctx, p.plan.Get, &ds)
+	have, more := projectFileStore(ctx, *got, want)
+	if !ds.HasError() && !more.HasError() {
+		want, _ = want.keepingConsumers(ctx, have)
+		warnTakeoverRemoval(diags, at, nameConsumers, fileStoreKind, got.Id,
+			removedTakeoverEntries(configuredRefs(have.Consumers), configuredRefs(want.Consumers)))
+	}
+}
+
+func refusesFileStoreTakeover(ctx context.Context, p *plannedCreate, _ plannedID, got *filestore.FileStore) (ds diag.Diagnostics) {
+	var plan fileStoreModel
+	for name, field := range map[string]any{nameShareType: &plan.ShareType, nameCapacityGiB: &plan.CapacityGiB, nameConsumers: &plan.Consumers} {
+		if p.plan.GetAttribute(ctx, path.Root(name), field).HasError() {
+			p.open = true
+			return nil
+		}
+	}
+	refuseDifferentSettings(&ds, fileStoreKind, p.decided(ctx,
+		fileStoreFixedSetting(plan, fileStoreModel{ShareType: types.StringValue(got.ShareType)}))...)
+	size, asked := path.Root(nameCapacityGiB), plan.CapacityGiB.ValueInt64()
+	if p.decides(ctx, size) && observedSettlement(fileStoreStates, *got).outcome == settled && got.CapacityGiB > asked {
+		ds.AddAttributeError(size, "A takeover can't shrink the file store", redactDiagnosticText(fmt.Sprintf(
+			"The file store %q has %d GiB, and `capacity_gib` is %d. The provider doesn't shrink a settled store. "+
+				"Set `capacity_gib` to %d or more.", got.Id, got.CapacityGiB, asked, got.CapacityGiB)))
+	}
+	if p.decides(ctx, path.Root(nameConsumers)) {
+		ds.Append(grantsRefusedBy(got, configuredRefs(plan.Consumers))...)
+	}
+	return ds
+}
+
+func fileStoreTakeoverSettings(_ context.Context, _ plannedID, got *filestore.FileStore, _ bool) (any, error) {
+	ungrantable := got.ConsumerStatus.UngrantableGroups(sortedKeys(got.ConsumerStatus.ByRef()))
+	return []any{got.ShareType, got.CapacityGiB, observedSettlement(fileStoreStates, *got).outcome, ungrantable}, nil
 }
 
 var fileStoreStates = stateKind[filestore.FileStore]{
@@ -254,7 +272,7 @@ func fileStoreState(ctx context.Context, fs filestore.FileStore, prior fileStore
 	out.Region = prior.Region
 	out.Project = prior.Project
 	out.CreateToken = types.StringNull()
-	out.Timeouts, out.OnCreateTimeout = prior.Timeouts, prior.OnCreateTimeout
+	out.Timeouts, out.OnCreateTimeout, out.AdoptUID = prior.Timeouts, prior.OnCreateTimeout, prior.AdoptUID
 	out.DisplayName = md.DisplayName
 	out.Description = md.Description
 	out.Etag = stringOrNull(fs.Etag)
@@ -358,10 +376,49 @@ func grantableIPv4(ref string) bool {
 }
 
 func settledStore(got filestore.FileStore) error {
-	// A failed change can keep reconciling true for good, and the detach's own
-	// PATCH is what starts the unfinished work again.
+	// After a failed change, reconciling can stay true indefinitely. The
+	// detach PATCH restarts the unfinished work.
 	if !got.ChangeStopped() && observedSettlement(fileStoreStates, got).outcome != settled {
 		return errors.New("the file store has not settled. Wait before detaching consumers")
 	}
 	return nil
+}
+
+func fileStoreFixedSetting(plan, have fileStoreModel) fixedSetting {
+	return fixedSetting{path.Root("share_type"), plan.ShareType.Equal(have.ShareType)}
+}
+
+func (r *fileStoreResource) replacementNeeds(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, next plannedID) string {
+	var consumers types.Map
+	ids := map[string]struct{}{}
+	if !config.GetAttribute(ctx, path.Root(nameConsumers), &consumers).HasError() {
+		for id, elem := range consumers.Elements() {
+			if entry, ok := elem.(types.Object); ok {
+				if kind, ok := entry.Attributes()["type"].(types.String); ok && kind.ValueString() == string(k0rdent.ConsumerTypeInstanceGroup) {
+					ids[id] = struct{}{}
+				}
+			}
+		}
+	}
+	return replacementReferences{plannedString(ctx, plan, nameShareType), r.meta.referenceGroups(next, instanceGroupResourceSuffix, ids)}.encode()
+}
+
+func (r *fileStoreResource) unmetReplacement(ctx context.Context, next plannedID, needs string) (createRefusal, error) {
+	var refs replacementReferences
+	if err := json.Unmarshal([]byte(needs), &refs); err != nil {
+		return createRefusal{}, err
+	}
+	if refs.Type != "" {
+		_, err := r.meta.shareTypeScope().Client.GetShareType(ctx, next.region, refs.Type)
+		if errors.Is(err, k0rdent.ErrNotFound) {
+			return missingCatalogReference("share type", refs.Type, next.region), nil
+		}
+		if err != nil {
+			return createRefusal{}, err
+		}
+	}
+	group := instanceGroupResource{resourceConfig: r.resourceConfig}
+	return unmetReferenceGroups(ctx, next.target(), instanceGroupKind, refs.Groups, func(id string) stateRead[instancegroup.Group] {
+		return group.reader(next.target(), id)
+	}, func(g *instancegroup.Group) string { return stateString(g.State) })
 }

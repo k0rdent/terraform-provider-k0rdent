@@ -19,7 +19,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/createrun"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
@@ -37,7 +36,8 @@ type aiProvider struct {
 
 	defaults     *providerDefaults
 	defaultsOnce sync.Once
-	derivedIDs   derivedCreateIDs
+
+	takeovers takeovers
 }
 
 func (p *aiProvider) sharedDefaults() *providerDefaults {
@@ -56,43 +56,6 @@ func New(version string) func() *aiProvider {
 	return func() *aiProvider {
 		return &aiProvider{version: version}
 	}
-}
-
-// NewForCLI shares derived create reservations among the providers started by
-// one Terraform or OpenTofu process.
-func NewForCLI(version string) (func() provider.Provider, func() error) {
-	return cliReservationStore(version, createrun.Open)
-}
-
-// Cache a successful open only. Derived creates stop if the shared store
-// is unavailable, and the next operation can retry.
-func cliReservationStore(version string, open func() (*createrun.Run, error)) (func() provider.Provider, func() error) {
-	var mu sync.Mutex
-	var store *createrun.Run
-	run := func() (*createrun.Run, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if store != nil {
-			return store, nil
-		}
-		r, err := open()
-		if err == nil && r != nil {
-			store = r
-		}
-		return r, err
-	}
-	return func() provider.Provider {
-			p := New(version)()
-			p.derivedIDs.run = run
-			return p
-		}, func() error {
-			mu.Lock()
-			defer mu.Unlock()
-			if store == nil {
-				return nil
-			}
-			return store.Close()
-		}
 }
 
 func (p *aiProvider) Metadata(_ context.Context, _ provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -117,9 +80,10 @@ func (p *aiProvider) Schema(ctx context.Context, _ provider.SchemaRequest, resp 
 		Attributes: map[string]schema.Attribute{
 			adoptOnlyAttribute: schema.BoolAttribute{
 				Optional: true,
-				MarkdownDescription: "Refuse creates, replacements and deletes for every resource using this provider configuration, " +
-					"including instances missing from configuration. Defaults to `false`. Use the same plan-time variable " +
-					"for this setting and the cluster's `adopt_only`. Set it to `false` for intentional destroy.",
+				MarkdownDescription: "Refuse a plan that creates, replaces or deletes a resource of this provider configuration, " +
+					"including instances missing from configuration. Defaults to `false`. A cluster with its own `adopt_only = true` " +
+					"passes, because that sends nothing. It doesn't stop an update in place. Apply only a plan that lists no update you didn't ask for. " +
+					"Set it to `false` for intentional destroy.",
 			},
 			"endpoint": schema.StringAttribute{
 				Optional: true,
@@ -160,7 +124,7 @@ func (p *aiProvider) Schema(ctx context.Context, _ provider.SchemaRequest, resp 
 					".\n\nWhen unset, cluster and instance group creates and deletes wait up to `" +
 					shortDuration(DefaultLongOperationTimeout) +
 					"`. Building or freeing hardware can take more than 2 hours. Set, it applies to those too.\n\nA " +
-					"wait that runs out stops nothing on the platform. An interrupted create with a verified UID keeps its row untainted by default, and the next apply waits for it. A create that times out taints a retained row by default. To keep a tainted row, verify its UID and run `terraform untaint <address>` before applying. A claim with no new row needs a retry with the original token. " +
+					"wait that runs out stops nothing on the platform. An interrupted create with a verified UID keeps its row untainted by default, and the next apply waits for it. A create that times out taints a retained row by default. To keep a tainted object that hasn't failed, verify its UID and run `terraform untaint <address>` before applying. A takeover that stopped leaves no row. Apply again with the same `create_token` or `adopt_uid`. " +
 					"With `on_create_timeout = \"keep\"`, an accepted create can also retain its UID and last observed lifecycle state, normally `creating`, after a timeout without taint. " +
 					"An empty plan does not prove readiness. A cancelled cluster or an ordinary update can have an empty plan. Create recovery ends when the object is ready and no ownership work remains, or when the create reaches a terminal state. An active store can still be reconciling grants. Use an active-state postcondition to require cluster readiness. After an accepted delete, the next `terraform destroy` waits for that deletion. A busy wait can expire before acceptance.",
 			},
@@ -243,8 +207,8 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 		return
 	}
 	p.sharedDefaults().store(meta.DefaultTags)
-	meta.derivedIDs = &p.derivedIDs
 	meta.adoptOnly = block.AdoptOnly.ValueBool()
+	meta.takeovers = &p.takeovers
 
 	resp.ResourceData = meta
 	resp.DataSourceData = meta
@@ -391,8 +355,7 @@ func (p *aiProvider) DataSources(_ context.Context) []func() datasource.DataSour
 
 func newMeta(s Settings, userAgent string) (*Meta, error) {
 	mismatch := &regionMismatchTransport{}
-	endpoint := canonicalEndpoint(s.Endpoint)
-	client, err := k0rdent.New(endpoint,
+	client, err := k0rdent.New(s.Endpoint,
 		k0rdent.WithCredential(s.Credential.build()),
 		// Keep rate limiting outside request logging so each retry is logged.
 		k0rdent.WithTransport(mismatch),
@@ -408,7 +371,7 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 	mismatch.next = retry
 	meta := &Meta{
 		Client:                 client,
-		Endpoint:               endpoint,
+		Endpoint:               s.Endpoint,
 		apiVersion:             s.apiVersion,
 		Region:                 s.Region,
 		Project:                s.Project,

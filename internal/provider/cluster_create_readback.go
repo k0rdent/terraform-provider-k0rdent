@@ -57,11 +57,15 @@ func (o *clusterCreateObservation) cutReadback(ctx context.Context, h heldCluste
 }
 
 func (c clusterCreate) readCreatedFrom(ctx context.Context, h heldCluster, answer clusterAnswer, prior createEvidence, intent createReadbackIntent) (clusterModel, createVerdict) {
-	claim, resp := c.observed, c.resp
+	claim := c.observed
 	if !claim.validFinalRead(h, answer, intent.created) {
-		v := createVerdict{clear: true}
+		v := createVerdict{clear: true, failedRead: answer.kind == clusterUnreadable}
 		if confirmClusterClaim(ctx, h, answer, claim.token, &v.diagnostics) {
-			v.diagnostics.AddError("The cluster create receipt changed", "No cluster was recorded. Verify ownership before retrying.")
+			addClusterIdentityError(ctx, &v.diagnostics)
+		}
+		if answer.kind == clusterAnother && claim.mayHaveLanded {
+			v = rejectedReadback(v.diagnostics, claim.durableToken)
+			v.clear = true
 		}
 		return clusterModel{}, v
 	}
@@ -69,15 +73,20 @@ func (c clusterCreate) readCreatedFrom(ctx context.Context, h heldCluster, answe
 		claim.createSucceeded = claim.createSucceeded || answer.snapshot().confirmsCreate(claim.uid, claim.firstExecution)
 		intent.succeeded = claim.createSucceeded
 	}
-	if intent.adopt || intent.created || !claim.durableToken {
+	if intent.created || !claim.durableToken {
 		return c.clusterCreateReadback(ctx, h, answer, prior, intent)
 	}
+	return c.readClaimed(ctx, h, answer, prior, intent)
+}
+
+func (c clusterCreate) readClaimed(ctx context.Context, h heldCluster, answer clusterAnswer, prior createEvidence, intent createReadbackIntent) (clusterModel, createVerdict) {
+	claim := c.observed
 	var ds diag.Diagnostics
 	if !confirmClusterClaim(ctx, h, answer, claim.token, &ds) || !c.claim(h).confirmInputs(ctx, *answer.cluster, &ds) {
-		return clusterModel{}, createVerdict{clear: true, diagnostics: ds}
+		return clusterModel{}, createVerdict{clear: true, diagnostics: ds, failedRead: answer.kind == clusterUnreadable}
 	}
 	if stateString(answer.cluster.State) == string(k0rdent.ClusterStateActive) {
-		answer, ds = c.claim(h).reconcile(ctx, answer, resp)
+		answer, ds = c.claim(h).reconcile(ctx, answer, c.resp)
 		if ds.HasError() || !c.claim(h).confirmInputs(ctx, *answer.cluster, &ds) {
 			return clusterModel{}, createVerdict{clear: true, diagnostics: ds}
 		}
@@ -87,13 +96,16 @@ func (c clusterCreate) readCreatedFrom(ctx context.Context, h heldCluster, answe
 	v.diagnostics.Append(ds...)
 	if v.diagnostics.HasError() && !v.project {
 		v.clear, v.state = true, ""
+		if state := stateString(answer.cluster.State); state != failedState && !goingAway(state) {
+			warnClaimRetry(&v.diagnostics) // Other errors give recovery steps.
+		}
 	}
 	return m, v
 }
 
 func (c clusterCreate) clusterCreateReadback(ctx context.Context, h heldCluster, answer clusterAnswer, prior createEvidence, intent createReadbackIntent) (clusterModel, createVerdict) {
 	r, plan, private := c.r, c.model, c.resp.Private
-	m, found, ds := r.projectAnswer(ctx, answer, plan, clusterAnswerProjection{phase: "readback", action: opReadCluster, waitVPC: !intent.adopt}, private)
+	m, found, ds := r.projectAnswer(ctx, answer, plan, clusterAnswerProjection{phase: "readback", action: opReadCluster, waitVPC: true}, private)
 	if found && !ds.HasError() {
 		var users types.Set
 		var reported bool
@@ -110,7 +122,7 @@ func (c clusterCreate) clusterCreateReadback(ctx context.Context, h heldCluster,
 		}
 		m.SSHAccess = sshAccessWithoutUnknownCredentials(ctx, m.SSHAccess, &ds)
 	}
-	event := confirmedCreateReadback{now: answer.snapshot(), tokenMatched: answer.kind == clusterSame && answer.cluster.Id == h.id && (!intent.adopt || matchesCreateToken(plan.CreateToken.ValueString(), m.createToken)),
+	event := confirmedCreateReadback{now: answer.snapshot(), tokenMatched: answer.kind == clusterSame && answer.cluster.Id == h.id,
 		another: answer.kind == clusterAnother || answer.refused}
 	advanced := advance(prior, event)
 	intent.state = cmp.Or(m.State.ValueString(), intent.state)

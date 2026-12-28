@@ -29,9 +29,9 @@ func TestAccNetwork_FailedClaimGivesImportAdvice(t *testing.T) {
 		t.Fatalf("claiming a failed network exited %d, want 1:\n%s", code, out)
 	}
 	name := api[strings.LastIndexByte(api, '/')+1:]
-	mustSay(t, "claiming a failed network", out, "The claimed network did not finish provisioning",
+	mustSay(t, "claiming a failed network", out, "The network this apply found has failed", "No state was recorded",
 		"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
-	mustNotSay(t, "claiming a failed network", out, "Apply again with the same create token.")
+	mustNotSay(t, "claiming a failed network", out, "Apply again with the same create token")
 	requireNoManagedState(t, c)
 	if got := fakeUID(t, api); got != uid {
 		t.Errorf("failed claim changed the platform UID from %q to %q", uid, got)
@@ -74,8 +74,8 @@ func checkDifferentPKeyRefusal(t *testing.T, name, config string) {
 	if code != 1 {
 		t.Fatalf("claiming a network with another PKey exited %d, want 1:\n%s", code, out)
 	}
-	mustSay(t, "claiming an InfiniBand network", out, "already exists", "its PKey reads back as",
-		"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
+	mustSay(t, "claiming an InfiniBand network", out, "Cannot confirm a create-only setting on the claimed network",
+		"The network has another `infiniband.pkey` than the configuration", "Nothing was changed or recorded in state")
 	requireNoManagedState(t, c)
 	if got := fakeUID(t, api); got != uid {
 		t.Errorf("refused claim changed the platform UID from %q to %q", uid, got)

@@ -12,7 +12,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/createrun"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
@@ -29,6 +28,8 @@ const exampleClusterTypeRef = "/v1/regions/us-texas-1/compute/cluster-types/gpu-
 
 const clusterTypeRefFormText = "/v1/regions/{region}/compute/cluster-types/{id}, " +
 	"with an optional /versions/{version_id} to pin a version"
+
+const addressPoolRefFormText = "A new subnet takes `/v1/regions/{region}/networking/address-pools/{id}` or `/v1/regions/{region}/compute/address-pools/{id}`. "
 
 // This prefix validates configured references. Requests use generated operation paths.
 const clusterTypeRefRegionsPrefix = "/v1/regions/"
@@ -430,12 +431,6 @@ func resolveCredential(env func(string) string) (CredentialSource, diag.Diagnost
 	}
 }
 
-type derivedCreateIDs struct {
-	prior, creating sync.Map
-	handoffs        sync.Map
-	run             func() (*createrun.Run, error)
-}
-
 type Meta struct {
 	Client     *k0rdent.ClientWithResponses
 	apiVersion string
@@ -458,10 +453,14 @@ type Meta struct {
 
 	poolCatalogs memo[string, template.ClusterType]
 
-	caches            familyCaches
-	derivedIDs        *derivedCreateIDs
-	plannedDerivedIDs sync.Map
-	heldPlans         heldPlans
+	listedLeftovers memo[string, []leftover]
+
+	caches     familyCaches
+	plannedIDs plannedIDs
+	takeovers  *takeovers
+	adoptions  adoptions
+
+	plannedShrinks plannedShrinks
 
 	DeleteNonemptyProjects bool
 }
@@ -502,8 +501,10 @@ func (m *Meta) RequireProject() (string, diag.Diagnostics) {
 }
 
 type familyCaches struct {
-	vpcTeardown      vpcTeardownMemo
-	pendingVPCOwners sync.Map // clusterTarget scopes with a planned owner create
+	vpcTeardown       vpcTeardownMemo
+	pendingVPCOwners  sync.Map // clusterTarget scopes with a planned owner create
+	missingRemoteVPCs sync.Map // remote VPC URIs missing at plan time
+	heldSizes         sync.Map // pools and sizes of the subnets in state, as subnetNeeds gives them
 
 	vpcBindings bindingLedger
 

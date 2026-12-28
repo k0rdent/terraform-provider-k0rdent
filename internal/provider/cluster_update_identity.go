@@ -18,6 +18,7 @@ import (
 func clusterUpdateSettings(plan, state clusterModel) clusterModel {
 	state.Timeouts = plan.Timeouts
 	state.OnCreateTimeout = plan.OnCreateTimeout
+	state.AdoptUID = plan.AdoptUID
 	state.OnFailed = plan.OnFailed
 	state.AdoptOnly = plan.AdoptOnly
 	return state
@@ -103,7 +104,7 @@ func (h heldCluster) classifyAnswer(a clusterAnswer) clusterAnswer {
 }
 
 func (a clusterAnswer) matchesClaim(h heldCluster, token string) bool {
-	return a.kind == clusterSame && a.cluster.Id == h.id && matchesCreateToken(token, createTokenOf(presentMap(a.cluster.Tags)))
+	return a.kind == clusterSame && a.cluster.Id == h.id && token == createTokenOf(presentMap(a.cluster.Tags))
 }
 
 const planAgain = " Plan again."

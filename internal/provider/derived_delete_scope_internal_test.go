@@ -55,10 +55,10 @@ func checkDerivedIDReuse(t *testing.T, scope derivedIDScope, collection string, 
 		t.Fatalf("create gave diagnostics %v and state %v", errs, created.state)
 	}
 
-	// Planning from the existing state records the ID as held in this provider.
+	// While a row in state has the ID, the same plan refuses a create of it.
 	run.plan(created.state, created.private)
-	if _, errs := run.tryPlan(null, nil); !strings.Contains(strings.Join(errs, "\n"), "already held in state") {
-		t.Fatalf("planning another create before deletion gave %v, want a held ID error", errs)
+	if _, errs := run.tryPlanBeside(null, nil); !strings.Contains(strings.Join(errs, "\n"), "Duplicate create token") {
+		t.Fatalf("planning another create before deletion gave %v, want a refusal", errs)
 	}
 	removed := run.destroy(created.state, created.private)
 	if errs := diagnosticErrors(removed.diags); len(errs) != 0 || !removed.state.IsNull() {

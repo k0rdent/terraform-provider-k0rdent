@@ -10,8 +10,9 @@ import (
 	"testing"
 )
 
-// The markers of internal/k0rdent/fake that fail one change. The object keeps
-// the change, isn't in force, and takes the next accepted write.
+// These internal/k0rdent/fake markers cause one change to fail. The object
+// records the change without applying it. The next accepted write retries the
+// change.
 const (
 	renderFailsOnce    = "fake-render-fails-once"
 	expansionFailsOnce = "fake-expansion-fails-once"
@@ -33,8 +34,8 @@ func (c *cliRun) step(what string, want int, says string, args ...string) {
 	}
 }
 
-// repairCase breaks one change, then repairs it with a plain apply, with another
-// change, or not at all, and destroys everything.
+// repairCase forces one change to fail. Each case tests a plain apply, a
+// different change, or no repair before destroying all resources.
 type repairCase struct {
 	before, broken string
 	other          string // a further change
@@ -159,8 +160,9 @@ func TestAccRepair_FileStoreRevoke(t *testing.T) {
 	}.run(t)
 }
 
-// The platform repairs a grown group's grant by itself, which holds the store
-// busy and then moves its etag.
+// TestAccRepair_FileStoreChangesWhileThePlatformRepairsAGrant checks a store
+// edit during grant repair after a group grows. The store stays busy until the
+// repair finishes and changes its etag.
 func TestAccRepair_FileStoreChangesWhileThePlatformRepairsAGrant(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, "only the fake fails a change on request")
@@ -177,8 +179,9 @@ func TestAccRepair_FileStoreChangesWhileThePlatformRepairsAGrant(t *testing.T) {
 	c.step("destroy while the grant is repaired", 0, "", "destroy", "-auto-approve", "-refresh=false")
 }
 
-// A saved plan holds the etag it read. The platform's own repair moves it, and
-// another tenant's edit still has to be refused.
+// TestAccRepair_SavedFileStorePlanOverAMovedEtag checks that apply
+// distinguishes an etag change caused by grant repair from a conflicting edit
+// after planning.
 func TestAccRepair_SavedFileStorePlanOverAMovedEtag(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, "only the fake repairs a grant within a few reads")
@@ -234,7 +237,7 @@ func fakeEtag(t *testing.T, path string) string {
 	return got.Etag
 }
 
-// busyObject edits what one object reads as, from the moment it's armed.
+// busyObject modifies read responses for one object after the test enables it.
 type busyObject struct {
 	path  string // the object, whose writes are counted too
 	armed atomic.Bool
@@ -311,8 +314,8 @@ func guardedWrites(t *testing.T, prefix string) []guardedWrite {
 	}}
 }
 
-// brokenRun leaves the object failed, with a saved plan that repairs it, and
-// a proxy ready to change what the object reads as.
+// brokenRun prepares an object with a failed change, a saved repair plan, and a
+// proxy that can alter subsequent read responses.
 func (g guardedWrite) brokenRun(t *testing.T, b *busyObject, args ...string) *cliRun {
 	t.Helper()
 	c := newCLIRun(t)

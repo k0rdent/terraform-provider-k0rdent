@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -62,11 +63,12 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			"Subnets created by a cluster are not managed here. They carry a `cluster_id`, "+
 			"and `DELETE` against one answers `409`.\n\n"+
 			"Requires `region` and `project` on the provider.",
-		"Subnet name. Omit it to generate an ID from `tf-` and 16 hex digits. With `create_token`, the same token and "+
-			"scope generate the same ID on a retry under the same `network`. Without it, each create uses a new random ID.",
+		"Subnet name. Set it, or set `create_token` and the provider derives it. The same token and "+
+			"scope derive the same ID on a retry under the same `network`.",
 		map[string]schema.Attribute{
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("subnet"),
-			createTokenAttribute:     durableCreateTokenAttribute(nameSubnet, false),
+			adoptUIDAttribute:        adoptUIDSchemaAttribute(nameSubnet, true),
+			createTokenAttribute:     durableCreateTokenAttribute(nameSubnet),
 			nameNetwork: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Id of the parent `" + ResourceName(networkResourceSuffix) +
@@ -76,8 +78,11 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			},
 			nameAddressPool: schema.StringAttribute{
 				Required: true,
-				MarkdownDescription: "URI of the regional AddressPool the CIDR is allocated from. " +
-					"Must resolve in the network's region.",
+				MarkdownDescription: "Path of the regional AddressPool the CIDR is allocated from. Use the `self_link` of the `" +
+					ResourceName(addressPoolDataSourceSuffix) + "` or `" + ResourceName(addressPoolsDataSourceSuffix) + "` data source. " +
+					addressPoolRefFormText +
+					"The plan refuses a full URL, a bare ID, a trailing slash, a query and a fragment. " +
+					"The pool has to be in the network's region.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(replaceSubnetPool, poolChange, poolChange)},
 			},
 			namePrefixLength: schema.Int64Attribute{
@@ -139,26 +144,16 @@ func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameIPVersion), string(k0rdent.SubnetIpVersionIPV4))...)
 	}
-	_, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, subnetResourceSuffix)
+	planFailedCreate(ctx, req, resp, r.meta, nameSubnet, subnetNeverReady(ctx, req.State))
+	target, derived := planScopedID(ctx, req, resp, r.meta, nestedUnder(nameNetwork, subnetResourceSuffix))
 	refusePlatformOwned(ctx, nameClusterID, "", nil, req, resp)
-	kind := ownedKind{kind: nameSubnet, resourceName: ResourceName(subnetResourceSuffix), attribute: nameClusterID,
-		derivedID: derived, requireImport: true}
-	refuseOwnedCreate(ctx, r.meta, kind, func(ctx context.Context, target clusterTarget, id string) ownedCreate {
-		var network types.String
-		if resp.Plan.GetAttribute(ctx, path.Root(nameNetwork), &network).HasError() || network.IsUnknown() {
-			return ownedCreate{}
-		}
-		got, _, _, err := r.reader(target, network.ValueString(), id)(ctx)
-		if err != nil || got == nil {
-			return ownedCreate{}
-		}
-		found := ownedCreate{found: true, importID: nestedScopedImportID(target, network.ValueString())(id),
-			state: stateString(got.State)}
-		if deref(got.ClusterId) != "" {
-			found.owner, found.platformOwned = *got.ClusterId, true
-		}
-		return found
-	}, req, resp)
+	kind := ownedKind{kind: nameSubnet, attribute: nameClusterID, derivedID: derived, takes: takesOverUnchanged(nameSubnet)}
+	names := r.names()
+	var seen seenCreate
+	if in, known := knownPlanString(ctx, resp.Plan, nameNetwork); known {
+		seen = warnOwnedCreate(ctx, r.meta, kind, names.under(in), req, resp)
+	}
+	names.plan(ctx, req, resp, seen)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -166,11 +161,95 @@ func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() {
+	if isCreatePlan(req, resp) {
+		var in types.String
+		resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(nameNetwork), &in)...)
+		r.createPlace(target, in).planLeftovers(ctx, req, resp)
 		planNewSubnet(ctx, req, resp)
 	}
 	planResume(ctx, req, resp)
 	planSettledState(ctx, subnetStates.settle, req, resp)
+	planStillFailed(ctx, nameSubnet, nameClusterID, req, resp)
+}
+
+// subnetNeverReady checks for a missing CIDR. Only a completed create sets the
+// CIDR, so its absence on a failed subnet identifies creation as
+// the failed operation.
+func subnetNeverReady(ctx context.Context, row tfsdk.State) bool {
+	if row.Raw.IsNull() {
+		return false
+	}
+	if _, platforms := platformOwner(ctx, nameClusterID, "", row); platforms {
+		return false // The tenant can't replace a cluster's own subnet.
+	}
+	var cidr types.String
+	return !row.GetAttribute(ctx, path.Root("cidr"), &cidr).HasError() && cidr.ValueString() == ""
+}
+
+func (r *subnetResource) names() nameView {
+	v := viewNames(nestedUnder(nameNetwork, subnetResourceSuffix), r.meta, subnetStates, func(at plannedID) stateRead[network.Subnet] {
+		return r.reader(at.target(), at.parent, at.id)
+	}, func(_ plannedID, s *network.Subnet) createLookup {
+		return createLookup{token: subnetCreateToken(s), uid: uidOf(s.Uid), state: stateString(s.State),
+			owner: deref(s.ClusterId), ownedBy: nameClusterID}
+	})
+	v.tagged, v.ownedBy = true, nameClusterID
+	v.needs = func(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, _ plannedID) string {
+		return subnetNeeds(ctx, plan)
+	}
+	v.unmet = r.poolWithoutTheSize
+	v.parentCheck = &replacementParent{
+		kind: nameNetwork, resourceType: networkResourceSuffix,
+		lookup: func(ctx context.Context, at plannedID) createLookup {
+			parent := networkResource{resourceConfig: r.resourceConfig}
+			return lookupCreate(ctx, parent.reader(at.target(), at.parent), func(n *networkView) createLookup {
+				return createLookup{state: n.State}
+			})
+		},
+	}
+	return comparing(v, subnetStates, comparison[network.Subnet]{refusesSubnetTakeover, subnetTakeoverSettings})
+}
+
+func refusesSubnetTakeover(ctx context.Context, p *plannedCreate, _ plannedID, got *network.Subnet) (ds diag.Diagnostics) {
+	var failed diag.Diagnostics
+	want := decodeModel[subnetModel](ctx, p.plan.Get, &failed)
+	ranges := decodeModel[types.List](ctx, func(ctx context.Context, to any) diag.Diagnostics {
+		return p.config.GetAttribute(ctx, path.Root(nameExcludeRanges), to)
+	}, &failed)
+	var excludes *[]string
+	if p.decides(ctx, path.Root(nameExcludeRanges)) {
+		var d diag.Diagnostics
+		excludes, d = optionalStringList(ctx, ranges)
+		failed.Append(d...)
+	}
+	if failed.HasError() {
+		p.open = true
+		return nil
+	}
+	refuseDifferentSettings(&ds, nameSubnet, p.decided(ctx, subnetFixedSettings(want, excludes, *got)...)...)
+	return ds
+}
+
+func subnetTakeoverSettings(_ context.Context, _ plannedID, got *network.Subnet, _ bool) (any, error) {
+	return []any{got.AddressPool, got.PrefixLength, got.Gateway, got.ExcludeRanges, got.DisplayName, got.Description}, nil
+}
+
+func (r *subnetResource) createPlace(target clusterTarget, in types.String) scopedCreateTarget {
+	place := scopedCreateTarget{
+		target: target, resourceType: subnetResourceSuffix, tagged: true, meta: r.meta, kind: nameSubnet, parent: in.ValueString(),
+	}
+	if place.parent == "" {
+		return place
+	}
+	place.list = leftoversIn(func(ctx context.Context, ds *diag.Diagnostics) ([]network.Subnet, bool) {
+		return listSubnets(ctx, r.meta, target, place.parent, ds)
+	}, func(s network.Subnet) leftover {
+		if deref(s.ClusterId) != "" {
+			return leftover{}
+		}
+		return leftover{id: deref(s.Id), uid: uidOf(s.Uid), token: subnetCreateToken(&s), state: stateString(s.State)}
+	})
+	return place
 }
 
 func planNewSubnet(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -204,7 +283,8 @@ func (r *subnetResource) createScoped(ctx context.Context, target clusterTarget,
 		return
 	}
 
-	key, ok := scopedCreateKey(ctx, req.Config, plan.ID, scopedCreateTarget{meta: r.meta, target: target, resourceType: subnetResourceSuffix}, &resp.Diagnostics)
+	place := r.createPlace(target, plan.Network)
+	key, ok := scopedCreateKey(ctx, req.Config, plan.ID, place, &resp.Diagnostics)
 	if !ok {
 		return
 	}
@@ -217,11 +297,15 @@ func (r *subnetResource) createScoped(ctx context.Context, target clusterTarget,
 		ExcludeRanges:   excludes,
 		DisplayName:     optionalString(plan.DisplayName),
 		Description:     optionalString(plan.Description),
+		Tags:            key.tagged(nil),
 	}
 	importID := nestedScopedImportID(target, networkID)
 	held := &heldAnswer[network.Subnet]{}
 	create := subnetStates.newCreate(operationCreateSubnet, key, importID)
-	create.requireImport = true
+	create.place = place
+	create.waitDeleting = func(ctx context.Context, id string) error {
+		return subnetStates.awaitNameFree(ctx, r.meta.Wait, r.reader(target, networkID, id))
+	}
 	create.send = func(ctx context.Context) createAnswer {
 		response, err := managedWrite(ctx, func(ctx context.Context) (network.Response[network.Subnet], error) {
 			return r.meta.networkScope().Client.CreateSubnet(ctx, target.region, target.project, networkID, body)
@@ -236,7 +320,8 @@ func (r *subnetResource) createScoped(ctx context.Context, target clusterTarget,
 	}
 	create.lookup = func(ctx context.Context, id string) createLookup {
 		return held.lookup(ctx, r.reader(target, networkID, id), func(found *network.Subnet) createLookup {
-			return createLookup{uid: uidOf(found.Uid)}
+			return createLookup{token: subnetCreateToken(found), uid: uidOf(found.Uid), state: stateString(found.State),
+				owner: deref(found.ClusterId), ownedBy: nameClusterID}
 		})
 	}
 	create.busy = newBusyRetry(create.operation, r.meta.Wait, r.dependencies(target.region, plan.AddressPool.ValueString())...)
@@ -247,13 +332,29 @@ func (r *subnetResource) createScoped(ctx context.Context, target clusterTarget,
 	finish.held = heldCreateOf(held, subnetStates, func(ctx context.Context, got network.Subnet) (subnetModel, diag.Diagnostics) {
 		return heldSubnet(ctx, got, networkID, plan)
 	})
-	if _, ready := finish.run(ctx, create, createRecordingOf(req, resp)); !ready && !resp.State.Raw.IsNull() {
+	// Only a create that finished sets the CIDR.
+	finish.createFailed = func(got subnetModel) bool { return got.CIDR.ValueString() == "" }
+	finish.claimWait = func(ctx context.Context, made createdAs) error {
+		return r.awaitSubnet(ctx, held.through(r.claimed(target, networkID, made, key)))
+	}
+	finish.claimed = func(ctx context.Context, made createdAs) (subnetModel, diag.Diagnostics, diag.Diagnostics) {
+		got, failed := readObject(ctx, nameSubnet, r.claimed(target, networkID, made, key))
+		if failed.HasError() {
+			return subnetModel{}, nil, failed
+		}
+		var differs diag.Diagnostics
+		refuseDifferentSettings(&differs, nameSubnet, subnetFixedSettings(plan, excludes, *got)...)
+		out, failed := r.projectSubnet(ctx, target, *got, networkID, plan)
+		return out, differs, failed
+	}
+	if _, ready := finish.run(ctx, create, createRecordingOf(r.meta, req, resp)); !ready && !resp.State.Raw.IsNull() {
 		// A retained create row cannot report an address family before allocation.
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(nameIPVersion), types.StringNull())...)
 	}
 }
 
 func (r *subnetResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	noteHeldSize(ctx, r.meta, tfsdk.Plan(req.State))
 	r.ops().Read(ctx, req, resp)
 }
 
@@ -261,7 +362,7 @@ func (r *subnetResource) Update(ctx context.Context, req resource.UpdateRequest,
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordUpdatedOwnership(ctx, resp)
 	defer recordUpdatedOptIn(ctx, r.meta, req, resp)
-	if onlyOptIn(req) {
+	if onlyOptIn(req) || onlyLocalWhileDeleting(ctx, req) {
 		return
 	}
 	r.ops().updateWithoutWrite(ctx, req, resp,
@@ -288,9 +389,9 @@ func (r *subnetResource) Delete(ctx context.Context, req resource.DeleteRequest,
 
 func (r *subnetResource) ops() scopedOps[subnetModel, network.Subnet] {
 	return scopedOps[subnetModel, network.Subnet]{
-		derivedDeletes: true,
-		meta:           r.meta, states: subnetStates, provisioning: "the subnet's CIDR to be allocated", ownedBy: nameClusterID,
-		parent: nameNetwork, example: "training-fabric/pods",
+		meta: r.meta, states: subnetStates, provisioning: "the subnet's CIDR to be allocated", ownedBy: nameClusterID,
+		parent: nameNetwork, example: "training-fabric/pods", stops: r.names().stops,
+		sameFailure: func(_ context.Context, _ privateState, got network.Subnet) bool { return deref(got.Cidr) == "" },
 		reader: func(t clusterTarget, at subnetModel) stateRead[network.Subnet] {
 			return r.reader(t, at.Network.ValueString(), at.ID.ValueString())
 		},
@@ -305,15 +406,20 @@ func (r *subnetResource) read(ctx context.Context, target clusterTarget, network
 	if got == nil {
 		return subnetModel{}, false, diags
 	}
-	out, d := heldSubnet(ctx, *got, networkID, prior)
+	out, d := r.projectSubnet(ctx, target, *got, networkID, prior)
 	diags.Append(d...)
-	if out.AllocateGateway.IsNull() && out.Gateway.ValueString() == "" && r.poolIsRoutable(ctx, target.region, got.AddressPool) {
-		out.AllocateGateway = types.BoolValue(false)
-	}
 	return out, true, diags
 }
 
-// heldSubnet projects a subnet reply without read's address pool read, for a
+func (r *subnetResource) projectSubnet(ctx context.Context, target clusterTarget, got network.Subnet, networkID string, prior subnetModel) (subnetModel, diag.Diagnostics) {
+	out, diags := heldSubnet(ctx, got, networkID, prior)
+	if out.AllocateGateway.IsNull() && out.Gateway.ValueString() == "" && r.poolIsRoutable(ctx, target.region, got.AddressPool) {
+		out.AllocateGateway = types.BoolValue(false)
+	}
+	return out, diags
+}
+
+// heldSubnet projects a subnet reply without projectSubnet's address pool read, for a
 // kept create that sends no request after its wait stops.
 func heldSubnet(ctx context.Context, got network.Subnet, networkID string, prior subnetModel) (subnetModel, diag.Diagnostics) {
 	out, diags := subnetState(ctx, got, networkID, prior)
@@ -332,9 +438,46 @@ func (r *subnetResource) poolIsRoutable(ctx context.Context, region string, ref 
 }
 
 func (r *subnetResource) waitForSettled(ctx context.Context, target clusterTarget, networkID, id string, held *heldAnswer[network.Subnet]) error {
+	return r.awaitSubnet(ctx, held.through(r.reader(target, networkID, id)))
+}
+
+func (r *subnetResource) awaitSubnet(ctx context.Context, read stateRead[network.Subnet]) error {
 	states := subnetStates
 	states.settle.missing = stateRule{verdict: keepWaiting}
-	return states.awaitSettled(ctx, r.meta.Wait, "the subnet's CIDR to be allocated", held.through(r.reader(target, networkID, id)))
+	return states.awaitSettled(ctx, r.meta.Wait, "the subnet's CIDR to be allocated", read)
+}
+
+func (r *subnetResource) claimed(target clusterTarget, networkID string, made createdAs, key createKey) stateRead[network.Subnet] {
+	return claimedCreateReader(r.reader(target, networkID, made.id), key, made, func(s *network.Subnet) (string, string, string) {
+		return deref(s.Id), uidOf(s.Uid), subnetCreateToken(s)
+	})
+}
+
+// subnetCreateToken is empty for a subnet a cluster made. Its tags can hold a
+// copied token, and the cluster owns it.
+func subnetCreateToken(s *network.Subnet) string {
+	if deref(s.ClusterId) != "" {
+		return ""
+	}
+	return createTokenOf(presentMap(s.Tags))
+}
+
+// subnetFixedSettings compares all subnet settings because the API can't
+// change any of them. If the pool isn't routable, it supplies no gateway. A
+// gateway difference is acceptable only if the configuration
+// omitted the gateway.
+func subnetFixedSettings(plan subnetModel, excludes *[]string, got network.Subnet) []fixedSetting {
+	wantRegion, wantPool, wantOK := addressPoolRef(plan.AddressPool.ValueString(), plan.Region)
+	region, pool, ok := addressPoolRef(deref(got.AddressPool), plan.Region)
+	return []fixedSetting{
+		{path.Root(nameAddressPool), plan.AddressPool.ValueString() == deref(got.AddressPool) ||
+			wantOK && ok && wantRegion == region && wantPool == pool},
+		{path.Root(namePrefixLength), plan.PrefixLength.ValueInt64() == got.PrefixLength},
+		{path.Root(subnetGatewayInput), plan.AllocateGateway.ValueBool() || deref(got.Gateway) == ""},
+		{path.Root(nameExcludeRanges), excludes == nil || sameAddresses(*excludes, got.ExcludeRanges)},
+		{path.Root(nameDisplayName), sameAsConfigured(plan.DisplayName, got.DisplayName)},
+		{path.Root(nameDescription), sameAsConfigured(plan.Description, got.Description)},
+	}
 }
 
 func (r *subnetResource) reader(target clusterTarget, networkID, id string) stateRead[network.Subnet] {

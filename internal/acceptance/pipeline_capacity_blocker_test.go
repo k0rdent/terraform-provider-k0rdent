@@ -73,7 +73,7 @@ func capacityClusterObject(raw []byte) (*pipelineCluster, error) {
 }
 
 func (b *capacityBlocker) create(ctx context.Context, payload any) error {
-	raw, err := b.api.request(ctx, b.now().Add(45*time.Second), http.MethodPost, clusterCollection, payload,
+	raw, err := b.api.request(ctx, b.now().Add(harnessCallLimit), http.MethodPost, clusterCollection, payload,
 		http.StatusOK, http.StatusCreated, http.StatusAccepted)
 	if err != nil {
 		return err

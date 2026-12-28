@@ -58,16 +58,16 @@ func updatePending(t *testing.T, p *identityAPI, changes map[string]tftypes.Valu
 // A resume that proved the cluster's own create failed doesn't wait out the
 // failure window again when the rest of the plan sends nothing: neither a plan
 // that respells `cluster_type`, which changes nothing the platform holds, nor
-// one whose `node_pool` stops naming a pool. The failure is recorded once, as a
-// warning, and the apply succeeds.
+// one whose `node_pool` stops naming a pool. The failure is recorded once, and
+// the apply fails with it.
 func TestAProvedFailureIsNotWaitedOutTwice(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		changes map[string]tftypes.Value
 		reads   int
 	}{
-		"cluster_type respelled":        {map[string]tftypes.Value{"cluster_type": str("/v1/regions/test/compute/cluster-types/test/")}, 2},
-		"node_pool stops naming a pool": {map[string]tftypes.Value{"node_pool": tftypes.NewValue(workersValue(1).Type(), nil)}, 3},
+		"cluster_type respelled":        {map[string]tftypes.Value{"cluster_type": str("/v1/regions/test/compute/cluster-types/test/")}, 1},
+		"node_pool stops naming a pool": {map[string]tftypes.Value{"node_pool": tftypes.NewValue(workersValue(1).Type(), nil)}, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -77,7 +77,7 @@ func TestAProvedFailureIsNotWaitedOutTwice(t *testing.T) {
 			}}
 			resp, record := updatePending(t, p, tc.changes)
 			text := diagText(resp.Diagnostics)
-			if resp.Diagnostics.HasError() || strings.Count(text, failedCreateSummary) != 1 || p.gets != tc.reads || len(p.writes()) != 0 {
+			if resp.Diagnostics.ErrorsCount() != 1 || strings.Count(text, failedCreateSummary) != 1 || p.gets != tc.reads || len(p.writes()) != 0 {
 				t.Fatalf("%d reads, want %d, writes %v, diagnostics:\n%s", p.gets, tc.reads, p.writes(), text)
 			}
 			if !record.failed() || !record.CompletedAt.Equal(pendingCompleted) {
@@ -91,25 +91,22 @@ func TestAProvedFailureIsNotWaitedOutTwice(t *testing.T) {
 }
 
 // A cluster whose own pending create was last read `failed` is resumed before
-// a mixed update: the failure is proved and recorded before the PATCH goes.
+// a mixed update. The failure is proved and recorded, and no PATCH goes to a
+// cluster that the next plan replaces.
 func TestAPendingFailedClusterIsResumedBeforeAMixedUpdate(t *testing.T) {
 	t.Parallel()
-	patched := -1
 	p := &identityAPI{groups: []any{}}
-	p.onGet = func(n int, body map[string]any) int {
+	p.onGet = func(_ int, body map[string]any) int {
 		failedUnderItsCreate(body)
-		if patched < 0 && len(p.calls) > 0 {
-			patched = n
-		}
 		return http.StatusOK
 	}
 	resp, record := updatePending(t, p, map[string]tftypes.Value{"display_name": str("new")})
 	text := diagText(resp.Diagnostics)
-	if calls := p.writes(); len(calls) != 1 || !strings.Contains(calls[0], `"displayName":"new"`) {
-		t.Fatalf("writes %v, want the one metadata PATCH:\n%s", calls, text)
+	if calls := p.writes(); len(calls) != 0 {
+		t.Fatalf("writes %v, want none to a cluster whose create failed:\n%s", calls, text)
 	}
-	if strings.Count(text, failedCreateSummary) != 1 || patched != 5 {
-		t.Errorf("the PATCH went after read %d, want after the preflight, the resume poll, its confirm and the write gate, diagnostics:\n%s", patched-1, text)
+	if resp.Diagnostics.ErrorsCount() != 1 || strings.Count(text, failedCreateSummary) != 1 {
+		t.Errorf("want the one create-failure error, diagnostics:\n%s", text)
 	}
 	if !record.failed() || !record.CompletedAt.Equal(pendingCompleted) {
 		t.Errorf("create record %+v, want the failure recorded", record)

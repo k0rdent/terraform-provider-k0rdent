@@ -648,7 +648,7 @@ func checkPreviousGroupScaleFailure(t *testing.T, retry bool, stateUID tftypes.V
 	if d := recordUID(t.Context(), req.Private, heldUpdateUID); d.HasError() {
 		t.Fatal(d)
 	}
-	resp := resource.UpdateResponse{State: state}
+	resp := resource.UpdateResponse{State: state, Private: req.Private}
 	r.Update(t.Context(), req, &resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("the settled scale was reported as failed: %s", diagText(resp.Diagnostics))
@@ -914,8 +914,9 @@ func TestInstanceGroupQuotaRefusalWithoutAScope(t *testing.T) {
 	}
 }
 
-// A quota refusal is reported at once, with the numbers needed to fit and what
-// to do when a delete or a shrink has just freed quota.
+// TestInstanceGroupQuotaRefusalNamesTheNumbers checks that the provider
+// reports a quota refusal immediately with the relevant figures and retry
+// advice for a recent delete or shrink.
 func TestInstanceGroupQuotaRefusalNamesTheNumbers(t *testing.T) {
 	server, posts := groupServer(t, "active", 100, http.StatusConflict, overQuotaBody)
 	diags := scaleGroup(t, server, time.Minute)

@@ -129,16 +129,18 @@ func TestAccReplacement_ClusterReplacementNeedsThePermission(t *testing.T) {
 	})
 }
 
-// With the id left to the platform it is computed, and Terraform marks it
-// unknown on any update before the plan modifiers put the prior value back.
-// The id's RequiresReplace sees that unknown first, so a guard that trusted it
-// would refuse every in-place change to such a network. A cluster and an
-// instance group take their id from configuration, so a network stands in.
+// TestAccReplacement_NetworkWithAGeneratedIDChangesInPlace checks an update
+// with a token-derived ID. The ID is computed, and Terraform marks it unknown
+// on any update before the plan modifiers put the prior value back. The id's
+// RequiresReplace sees that unknown first, so a guard that trusted it would
+// refuse every in-place change to such a network. A cluster and an instance
+// group take their id from configuration, so a network stands in.
 func TestAccReplacement_NetworkWithAGeneratedIDChangesInPlace(t *testing.T) {
 	t.Parallel()
 	config := func(displayName string) string {
 		return fmt.Sprintf(`
 resource %q "test" {
+  create_token = "acc-replacement-in-place"
   display_name = %q
   evpn = {
     service_type = "l3vpn"

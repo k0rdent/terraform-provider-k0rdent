@@ -106,11 +106,16 @@ func holdPost(t *testing.T, tc interruptedPostCase) interruptedPost {
 	return p
 }
 
-// start applies in a process group of its own. A terminal's Ctrl-C, timeout(1)
-// and systemd all signal the whole group, so the provider gets the signal too.
-func (p *interruptedPost) start(t *testing.T) {
+// start runs the apply in a separate process group. A terminal's Ctrl-C,
+// timeout(1), and systemd can signal the entire group, including the provider.
+// With a saved plan it applies that one.
+func (p *interruptedPost) start(t *testing.T, saved ...string) {
 	t.Helper()
-	cmd := p.c.command("apply", "-auto-approve", "-no-color")
+	args := []string{"apply", "-auto-approve", "-no-color"}
+	if len(saved) != 0 {
+		args = append([]string{"apply", "-input=false", "-no-color"}, saved...)
+	}
+	cmd := p.c.command(args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -154,9 +159,10 @@ func (p interruptedPost) rows(t *testing.T) []string {
 	return strings.Fields(p.c.must("state", "list"))
 }
 
-// One Ctrl-C or SIGTERM to the run while the platform's answer to a create is
-// on its way. The answer names the object's UID, so the row is kept and the
-// next apply finishes it.
+// TestAccCreate_InterruptedPostKeepsTheAnsweredObject sends Ctrl-C or SIGTERM
+// once while apply waits for a create response. The response includes the
+// object's UID, so Terraform keeps the row and the next apply completes the
+// create.
 func TestAccCreate_InterruptedPostKeepsTheAnsweredObject(t *testing.T) {
 	fakeOnly(t, "it holds the fake's answer to a create")
 	t.Parallel()
@@ -219,8 +225,9 @@ func TestAccCreate_SIGTERMKeepsEveryWaitingCreate(t *testing.T) {
 	p.requireRecovered(t, out, cases...)
 }
 
-// requireRecovered checks that the stopped apply recorded every object, that
-// the next one finishes them without another create, and that they destroy.
+// requireRecovered checks that the interrupted apply recorded every object,
+// that the next apply finishes without issuing another create, and that destroy
+// removes all the objects.
 func (p interruptedPost) requireRecovered(t *testing.T, out string, cases ...interruptedPostCase) {
 	t.Helper()
 	uids := map[string]string{}
@@ -252,8 +259,9 @@ func (p interruptedPost) requireRecovered(t *testing.T, out string, cases ...int
 	}
 }
 
-// A killed CLI can't end its provider, which has to end by itself, also after
-// a SIGTERM it ignored.
+// TestAccCreate_ProviderEndsWithAKilledCLI checks that the provider exits on
+// its own when the CLI is killed, even if the provider received SIGTERM
+// earlier.
 func TestAccCreate_ProviderEndsWithAKilledCLI(t *testing.T) {
 	fakeOnly(t, "it holds the fake's answer to a create")
 	t.Parallel()

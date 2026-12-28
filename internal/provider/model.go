@@ -337,6 +337,8 @@ func hasKnownValue(v attr.Value) bool {
 	return !v.IsNull() && !v.IsUnknown()
 }
 
+func leftOut(v attr.Value) bool { return v.IsNull() || v.IsUnknown() }
+
 func lowered(from, to types.Int64) bool {
 	return hasKnownValue(from) && hasKnownValue(to) && to.ValueInt64() < from.ValueInt64()
 }
@@ -365,5 +367,3 @@ func derefOrNil[S ~[]E, E any](p *S) S {
 	}
 	return *p
 }
-
-func leftOut(v attr.Value) bool { return v.IsNull() || v.IsUnknown() }

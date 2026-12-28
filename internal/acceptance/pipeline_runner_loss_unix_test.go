@@ -6,11 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os/exec"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
@@ -18,28 +20,35 @@ import (
 
 func TestAccPipeline_RecoverAfterRunnerLoss(t *testing.T) {
 	t.Parallel()
-	p := newPipelineRun(t, "runner-loss", false)
+	p := newPipelineRun(t, "runner-loss")
 	defer p.verifyBackend()
 	p.plan("killed", 0)
-	p.applyKilled("killed", http.MethodPost, clusterCollection)
-
-	uid := p.observe().UID
-	p.owned[uid] = true
+	heldUID := p.applyKilled("killed", http.MethodPost, clusterCollection)
+	uid := p.requireHeldCreate(heldUID)
 	p.requireNoManagedState()
 	p.reclaimBackendLock()
 
+	hold := p.holdCreating()
 	recovery := p.freshWorkingDirectory()
+	start := p.recorder.mark()
 	out, plan := recovery.plan("recover", 0)
 	recovery.requireActions("recovery", plan, "create")
 	mustSay(t, "recovery plan", out, "without sending a create request", "adopts the cluster")
+	hold.startApply()
 	applied := recovery.apply("recover")
-	mustSay(t, "recovery apply", applied, "before sending a create", "its create token matches")
+	hold.requireReleased(t)
+	recovery.requireNoWrites(start, "the recovery's plan and apply")
+	mustSay(t, "recovery apply", applied, "before create confirmed that its create token matches", "No create was sent.",
+		"This apply continues with that object.")
 	afterRecovery := p.recorder.mark()
 
-	recovery.checkState(uid, "active", true)
+	recovery.checkState(uid, "active")
 	observed := recovery.observe()
 	if observed.UID != uid {
 		t.Fatalf("recovery changed the platform UID from %s to %s", uid, observed.UID)
+	}
+	if observed.State != "active" {
+		t.Fatalf("the recovery recorded an active cluster, and the platform has %s %s", uid, observed.State)
 	}
 	if got := observed.Tags[createTokenKey]; got != p.token {
 		t.Fatalf("recovered cluster token = %q, want the original create token", got)
@@ -47,12 +56,40 @@ func TestAccPipeline_RecoverAfterRunnerLoss(t *testing.T) {
 	recovery.requireSingleLiveCluster(uid)
 	recovery.requireCreateResponses()
 	recovery.adopt()
-	recovery.destroy(1, uid)
+	recovery.destroy(uid)
 	for _, row := range p.recorder.writesSince(afterRecovery) {
 		if row.method == http.MethodPost && row.path == clusterCollection {
 			t.Fatalf("Terraform sent a create after recovery had adopted the cluster: %+v", row)
 		}
 	}
+}
+
+// requireHeldCreate takes the cluster for this run's own only if a read by name
+// shows the UID the held answer gave and the token the create sent. Another
+// cluster can have taken the name since, and cleanup leaves that one alone.
+func (p *pipelineRun) requireHeldCreate(uid string) string {
+	p.t.Helper()
+	if err := p.claimHeldCreate(uid); err != nil {
+		p.t.Fatal(err)
+	}
+	return uid
+}
+
+func (p *pipelineRun) claimHeldCreate(uid string) error {
+	p.t.Helper()
+	if uid == "" {
+		return errors.New("the held create response has no cluster UID")
+	}
+	p.cleanupOnlyUID = uid
+	row := p.observe()
+	if row.UID != uid {
+		return fmt.Errorf("the cluster read returned UID %q, want held UID %q", row.UID, uid)
+	}
+	if row.Tags[createTokenKey] != p.token {
+		return fmt.Errorf("cluster UID %q has a different create token", uid)
+	}
+	p.owned[uid] = true
+	return nil
 }
 
 // freshWorkingDirectory starts the next pipeline run without carrying any CLI
@@ -87,7 +124,7 @@ func (p *pipelineRun) reclaimBackendLock() {
 
 // applyKilled holds the accepted response until the runner process group is
 // dead, so neither the CLI nor its provider can consume that response.
-func (p *pipelineRun) applyKilled(label, method, path string) {
+func (p *pipelineRun) applyKilled(label, method, path string) string {
 	p.t.Helper()
 	gate := p.recorder.holdAcceptedWrite(p.t, method, path)
 	var releaseOnce sync.Once
@@ -127,6 +164,7 @@ func (p *pipelineRun) applyKilled(label, method, path string) {
 	}
 	p.requireNoManualRecovery("killed apply", out)
 	p.t.Logf("terraform apply %s killed with the accepted %s %s response held\n%s", label, method, path, out)
+	return gate.uid
 }
 
 // cmdPID retains the process ID after Wait has released os.Process's handle.
@@ -134,14 +172,17 @@ func cmdPID(exit *exec.ExitError) int {
 	return exit.Pid()
 }
 
+// signalAfterCoreFirst also ends an apply whose answer never comes, after
+// createAnswerWait.
 func (c *cliRun) signalAfterCoreFirst(accepted <-chan struct{}, signal func(*exec.Cmd, <-chan struct{})) func(*exec.Cmd, <-chan struct{}) {
+	limit := createAnswerWait(c.t)
 	return func(cmd *exec.Cmd, coreExited <-chan struct{}) {
 		select {
 		case <-accepted:
 			c.t.Logf("apply event=gate.held time=%s pid=%d process_group=%d", interruptedReplacementLogTime(), cmd.Process.Pid, cmd.Process.Pid)
 			signal(cmd, coreExited)
-		case <-time.After(time.Minute):
-			c.t.Error("never reached the expected request or response")
+		case <-time.After(limit):
+			c.t.Errorf("never reached the expected request or response in %s", limit)
 			if err := killInterruptedReplacementProcessGroup(cmd.Process.Pid); err != nil {
 				c.t.Error(err)
 			}
@@ -222,4 +263,35 @@ func (p *pipelineRun) requireCreateResponses() {
 		p.t.Fatalf("first cluster create response = %d, want an accepted response", statuses[0])
 	}
 	p.t.Logf("cluster create response codes: %v", statuses)
+}
+
+// The platform can take longer than a minute to answer a create. The runner is
+// killed once that answer comes, however late, up to a limit of its own.
+func TestCreateAnswerWaitOutlastsASlowPlatform(t *testing.T) {
+	if got := createAnswerWait(t); got != time.Minute {
+		t.Errorf("on the fake, a create's answer has %s, want one minute", got)
+	}
+	t.Setenv(realConfirm, "fixture")
+	runner := exec.Command("sleep", "60")
+	runner.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := runner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := errors.Join(runner.Process.Kill(), runner.Wait()); err != nil {
+			t.Log(err)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		accepted, killed := make(chan struct{}), false
+		time.AfterFunc(10*time.Minute, func() { close(accepted) })
+		wait := (&cliRun{t: t}).signalAfterCoreFirst(accepted, func(*exec.Cmd, <-chan struct{}) { killed = true })
+		if wait(runner, nil); !killed {
+			t.Error("the answer after ten minutes didn't end the runner")
+		}
+	})
+	t.Setenv("ACC_REAL_PIPELINE_ANSWER_WAIT", "40m")
+	if got := createAnswerWait(t); got != 40*time.Minute {
+		t.Errorf("a create's answer has %s, want the 40 minutes that are set", got)
+	}
 }

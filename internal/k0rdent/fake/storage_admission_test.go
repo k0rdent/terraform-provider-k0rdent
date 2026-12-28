@@ -101,3 +101,44 @@ func TestAStoreListRefusesAFilterValueItCannotMatch(t *testing.T) {
 		}
 	}
 }
+
+// TestFileStoreShrinkIsRefusedOnlyBelowMeasuredUsage checks the fake against
+// API v1.3.2's ValidateShrinkFloor. Without a usage measurement, this check
+// imposes no lower bound.
+func TestFileStoreShrinkIsRefusedOnlyBelowMeasuredUsage(t *testing.T) {
+	s := newState()
+	if code, out := call(t, s.createFileStore, http.MethodPost, "", `{"id":"fs","shareType":"general","capacityGiB":1024}`); code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	settled := func() map[string]any {
+		t.Helper()
+		var body map[string]any
+		for range 4 * (settleAfter + 2) {
+			_, body = call(t, s.getFileStore, http.MethodGet, "fs", "")
+		}
+		return body
+	}
+	resize := func(size, want int) map[string]any {
+		t.Helper()
+		settled()
+		code, out := call(t, s.updateFileStore, http.MethodPatch, "fs", fmt.Sprintf(`{"capacityGiB":%d}`, size))
+		if code != want {
+			t.Fatalf("resize to %d: %d %v, want %d", size, code, out, want)
+		}
+		return out
+	}
+	if out := resize(512, http.StatusOK); out["reconciling"] != true || storeOperation(t, out)["status"] != "running" {
+		t.Errorf("a shrink settled at once: %v", out)
+	}
+	if code, out := in(t, s.fileStoreUsageHarness, http.MethodPost, "r", "p", map[string]string{"id": "fs", "gib": "300"}, ""); code != http.StatusNoContent {
+		t.Fatalf("measuring the store: %d %v", code, out)
+	}
+	out := resize(299, http.StatusConflict)
+	if text := fmt.Sprint(out); !strings.Contains(text, "CONFLICT_CAPACITY_BELOW_USAGE") {
+		t.Errorf("the refusal reads %v", out)
+	}
+	resize(300, http.StatusOK)
+	if done := settled(); done["capacityGiB"] != float64(300) || done["reconciling"] != false {
+		t.Errorf("after the shrink: %v", done)
+	}
+}

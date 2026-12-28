@@ -15,7 +15,7 @@ This page lists the platform behaviors and design reasons a contributor needs be
 
 ## Create and settling
 
-- A file store has no tags, so it carries no create token. Only a generated id proves that a store found after a lost answer is this create's.
+- A file store has no tags, so it carries no create token. The id derived from `create_token` proves that a store is this configuration's. With an id of its own, only `adopt_uid` does.
 - A `504` can follow a committed create, and then names the store in `details[].metadata.fileStoreId`. The store is recorded and waited out, because a retry would answer `CONFLICT_DUPLICATE`.
 - A `failed` store keeps `reconciling: true`, so `fileStoreApplied` reads `reconciling` only on an `active` store.
 - An `active` store can still be applying a change. A grant shows as a consumer in `creating` or `deleting`, and an expansion only as `reconciling`. A change that failed leaves the store `active` with a reason, which the contract says to treat as terminal.

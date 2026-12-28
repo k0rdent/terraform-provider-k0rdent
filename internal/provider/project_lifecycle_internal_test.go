@@ -24,6 +24,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
 )
 
 // projectAPI answers the project operations from functions, and records what
@@ -275,6 +276,7 @@ func TestProjectUpdateClearsWhatConfigurationRemoved(t *testing.T) {
 	if d := recordUID(t.Context(), req.Private, heldUpdateUID); d.HasError() {
 		t.Fatal(d)
 	}
+	resp.Private = req.Private
 	r.Update(context.Background(), req, &resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("update: %v", resp.Diagnostics.Errors())
@@ -1685,6 +1687,10 @@ func checkProjectRefusesUnidentifiedReceipt(t *testing.T, contentType, body stri
 	t.Helper()
 	var posts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && posts.Load() == 0 {
+			writeTestError(t, w, http.StatusNotFound, "project not found")
+			return
+		}
 		if r.Method != http.MethodPost {
 			t.Errorf("unexpected method %s", r.Method)
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -1709,12 +1715,20 @@ func checkProjectRefusesUnidentifiedReceipt(t *testing.T, contentType, body stri
 	}
 }
 
-// With no id configured, the id the create sent is one it generated, which
-// proves the project read back under it is this one. An incomplete receipt is
-// then a lost answer. A first-read 404 resends under that fixed ID, so the
-// project is recovered in this apply. A failed read keeps the ID for the next
-// apply rather than dropping it and creating another project later.
-func TestProjectCreateWithAGeneratedIDRecoversAnUnidentifiedReceipt(t *testing.T) {
+const lostProjectToken = "run-1"
+
+// derivedProjectPlan leaves the ID out, so the token derives it.
+func derivedProjectPlan(t *testing.T) tfsdk.State {
+	return projectState(t, map[string]tftypes.Value{
+		"region": str("local"), "id": tftypes.NewValue(tftypes.String, nil), createTokenAttribute: str(lostProjectToken),
+	})
+}
+
+// TestProjectCreateWithADerivedIDRecoversAnUnidentifiedReceipt checks recovery
+// by the ID derived from the token. After an incomplete receipt and a 404, the
+// provider retries with the same ID. If the read fails, the next apply can
+// find the project by that ID.
+func TestProjectCreateWithADerivedIDRecoversAnUnidentifiedReceipt(t *testing.T) {
 	for _, receipt := range []struct{ name, contentType, body string }{
 		{"empty object", "application/json", `{}`},
 		{"malformed", "application/json", `{"id":`},
@@ -1723,7 +1737,7 @@ func TestProjectCreateWithAGeneratedIDRecoversAnUnidentifiedReceipt(t *testing.T
 	} {
 		for _, read := range []string{"found", "first read 404", "read fails", "found without UID"} {
 			t.Run(receipt.name+"/"+read, func(t *testing.T) {
-				checkProjectRecoversGeneratedID(t, receipt.contentType, receipt.body, read)
+				checkProjectRecoversDerivedID(t, receipt.contentType, receipt.body, read)
 			})
 		}
 	}
@@ -1745,6 +1759,15 @@ func (p *receiptProject) serve(w http.ResponseWriter, r *http.Request) {
 	defer p.mu.Unlock()
 	if r.Method == http.MethodPost {
 		p.create(w, r)
+		return
+	}
+	if len(p.sent) == 0 {
+		// The token's read before the create finds nothing.
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		if err := json.NewEncoder(w).Encode(projectError(http.StatusNotFound, "NOT_FOUND", "not found")); err != nil {
+			p.t.Errorf("write: %v", err)
+		}
 		return
 	}
 	p.reads++
@@ -1789,16 +1812,16 @@ func (p *receiptProject) create(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func checkProjectRecoversGeneratedID(t *testing.T, contentType, receipt, read string) {
+func checkProjectRecoversDerivedID(t *testing.T, contentType, receipt, read string) {
 	t.Helper()
 	platform := &receiptProject{t: t, contentType: contentType, receipt: receipt, read: read}
 	server := httptest.NewServer(http.HandlerFunc(platform.serve))
 	defer server.Close()
 
 	r := withMeta(&projectResource{}, testClusterMeta(t, server.URL, time.Minute))
-	plan := projectState(t, map[string]tftypes.Value{"region": str("local"), "id": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)})
+	plan := derivedProjectPlan(t)
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(plan.Raw.Type(), nil), Schema: plan.Schema}}
-	r.Create(t.Context(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
+	r.Create(t.Context(), resource.CreateRequest{Plan: tfsdk.Plan(plan), Config: tfsdk.Config(plan)}, &resp)
 	platform.mu.Lock()
 	defer platform.mu.Unlock()
 	sent := platform.sent
@@ -1809,26 +1832,25 @@ func checkProjectRecoversGeneratedID(t *testing.T, contentType, receipt, read st
 	if len(sent) != wantPosts || len(slices.Compact(slices.Clone(sent))) != 1 {
 		t.Fatalf("creates sent %v, want %d under one id: %v", sent, wantPosts, resp.Diagnostics)
 	}
-	if read == "found without UID" {
-		// The generated id proves the project is this create's, but without a UID it can't be bound.
+	if want := sdk.DeriveCreateID("org-ml", "local", projectResourceSuffix, lostProjectToken); sent[0] != want {
+		t.Fatalf("the create sent %q, want the derived %q", sent[0], want)
+	}
+	if read == "read fails" || read == "found without UID" {
+		// Without a read that shows the UID, the project can't be bound.
 		if !resp.Diagnostics.HasError() || !resp.State.Raw.IsNull() {
-			t.Fatalf("a project read back without a UID was adopted: state=%v, %v", resp.State.Raw, resp.Diagnostics)
+			t.Fatalf("a project without a proven UID was adopted: state=%v, %v", resp.State.Raw, resp.Diagnostics)
 		}
 		return
 	}
-	if got := stateID(t, resp.State); got != sent[0] || !strings.HasPrefix(got, generatedIDPrefix) {
-		t.Fatalf("id in state = %q, want the generated %q: %v", got, sent[0], resp.Diagnostics)
-	}
-	if failed := read == "read fails"; resp.Diagnostics.HasError() != failed {
-		t.Fatalf("errors=%t, want %t: %v", resp.Diagnostics.HasError(), failed, resp.Diagnostics)
+	if got := stateID(t, resp.State); got != sent[0] || resp.Diagnostics.HasError() {
+		t.Fatalf("id in state = %q, want %q: %v", got, sent[0], resp.Diagnostics)
 	}
 }
 
-// With no create token, the generated id is a project's only proof, and only a
-// body whose `id` names it carries that proof. A read back that names no id
-// might be any project, even when its self link names the generated id, so it
-// isn't adopted: the create stops with the import and writes nothing to state.
-func TestProjectCreateWithAGeneratedIDRefusesAReadBackThatNamesNoID(t *testing.T) {
+// TestProjectCreateWithADerivedIDRefusesAReadBackThatNamesNoID checks that the
+// response body names the derived ID. A self link alone can't identify the
+// project, so the provider saves no row and omits `adopt_uid` advice.
+func TestProjectCreateWithADerivedIDRefusesAReadBackThatNamesNoID(t *testing.T) {
 	for _, receipt := range []struct{ name, contentType, body, read string }{
 		{"empty object", "application/json", `{}`, "found without id or self link"},
 		{"missing UID", "application/json", `{"id":"%s"}`, "found without id or self link"},
@@ -1841,9 +1863,9 @@ func TestProjectCreateWithAGeneratedIDRefusesAReadBackThatNamesNoID(t *testing.T
 			defer server.Close()
 
 			r := withMeta(&projectResource{}, testClusterMeta(t, server.URL, time.Minute))
-			plan := projectState(t, map[string]tftypes.Value{"region": str("local"), "id": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)})
+			plan := derivedProjectPlan(t)
 			resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(plan.Raw.Type(), nil), Schema: plan.Schema}}
-			r.Create(t.Context(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
+			r.Create(t.Context(), resource.CreateRequest{Plan: tfsdk.Plan(plan), Config: tfsdk.Config(plan)}, &resp)
 			platform.mu.Lock()
 			defer platform.mu.Unlock()
 			if len(platform.sent) != 1 {
@@ -1852,8 +1874,8 @@ func TestProjectCreateWithAGeneratedIDRefusesAReadBackThatNamesNoID(t *testing.T
 			if !resp.Diagnostics.HasError() || !resp.State.Raw.IsNull() {
 				t.Fatalf("a project read back without its id was adopted: state=%v, %v", resp.State.Raw, resp.Diagnostics)
 			}
-			if want := "terraform import <address> org-ml/" + platform.sent[0]; !strings.Contains(diagText(resp.Diagnostics), want) {
-				t.Errorf("the error does not give %q: %v", want, resp.Diagnostics)
+			if text := diagText(resp.Diagnostics); !strings.Contains(text, unnamedReadAdvice) || strings.Contains(text, adoptUIDAttribute) {
+				t.Errorf("the error does not give the next step for such a read: %v", resp.Diagnostics)
 			}
 			if text := diagText(resp.Diagnostics); !strings.Contains(text, "since the read names no ID") || strings.Contains(text, `another ID, ""`) {
 				t.Errorf("the error doesn't say the read names no ID: %v", resp.Diagnostics)
@@ -1863,13 +1885,18 @@ func TestProjectCreateWithAGeneratedIDRefusesAReadBackThatNamesNoID(t *testing.T
 }
 
 // The platform answers 409 to a create under an id a project already holds.
-// The create reads that id back, finds the project, and says how to import
-// it, organization included, rather than report a bare conflict.
-func TestProjectCreateOn409NamesTheImportOfTheOneThatExists(t *testing.T) {
+// The create reads that id back, finds the project, and says how to take it
+// over, rather than report a bare conflict.
+func TestProjectCreateOn409SaysHowToTakeOverTheOneThatExists(t *testing.T) {
+	var posts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		status, body := http.StatusOK, projectBody("active", "", "")
-		if r.Method == http.MethodPost {
+		switch {
+		case r.Method == http.MethodPost:
+			posts.Add(1)
 			status, body = http.StatusConflict, projectError(http.StatusConflict, "CONFLICT", "conflict: the id is taken")
+		case posts.Load() == 0: // Another client creates it next.
+			status, body = http.StatusNotFound, projectError(http.StatusNotFound, "NOT_FOUND", "project not found")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -1882,10 +1909,8 @@ func TestProjectCreateOn409NamesTheImportOfTheOneThatExists(t *testing.T) {
 	plan := projectState(t, map[string]tftypes.Value{"region": str("local")})
 	resp := resource.CreateResponse{State: plan}
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
-	if !resp.Diagnostics.HasError() {
-		t.Fatal("a create the platform refused reported success")
-	}
-	if detail := resp.Diagnostics.Errors()[0].Detail(); !strings.Contains(detail, "terraform import <address> org-ml/cp-production") {
-		t.Errorf("the refusal doesn't give the import of the project that exists:\n%s", detail)
+	assertRefusedWithAdopt(t, resp.Diagnostics, heldUpdateUID)
+	if posts.Load() != 1 {
+		t.Errorf("sent %d creates, want the one that was refused", posts.Load())
 	}
 }

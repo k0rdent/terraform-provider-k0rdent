@@ -8,7 +8,7 @@ import (
 const pipelineForeignUID = "00000000-0000-4000-8000-000000000123"
 
 func pipelineIdentityRefresh(t *testing.T) {
-	p := newPipelineRun(t, "identity-refresh", false)
+	p := newPipelineRun(t, "identity-refresh")
 	defer p.verifyBackend()
 	uid := p.keepPipelineIdentity()
 	out := p.planIdentityRetry(uid, func(row map[string]any) int {
@@ -20,12 +20,12 @@ func pipelineIdentityRefresh(t *testing.T) {
 	start := p.recorder.mark()
 	p.apply("identity-retry")
 	p.requireNoWrites(start, "confirmed resume")
-	p.checkState(uid, "active", true)
+	p.checkState(uid, "active")
 	p.finishFailedIdentity(uid)
 }
 
 func pipelineIdentityApply(t *testing.T) {
-	p := newPipelineRun(t, "identity-apply", false)
+	p := newPipelineRun(t, "identity-apply")
 	defer p.verifyBackend()
 	uid := p.keepPipelineIdentity()
 	start := p.recorder.mark()
@@ -35,7 +35,7 @@ func pipelineIdentityApply(t *testing.T) {
 }
 
 func pipelineIdentityDrift(t *testing.T) {
-	p := newPipelineRun(t, "identity-drift", false)
+	p := newPipelineRun(t, "identity-drift")
 	defer p.verifyBackend()
 	uid := p.keepPipelineIdentity()
 	start := p.recorder.mark()
@@ -59,7 +59,7 @@ func (p *pipelineRun) keepPipelineIdentity() string {
 	p.t.Helper()
 	p.addEnv("TF_VAR_display_name", neverSettles)
 	uid := p.keepUnconfirmedCreate("identity-initial", forbidNthRead(1, ""))
-	p.checkState(uid, "creating", true)
+	p.checkState(uid, "creating")
 	return uid
 }
 
@@ -68,8 +68,8 @@ func (p *pipelineRun) planIdentityRetry(uid string, edit func(map[string]any) in
 	p.editReads(edit)
 	out, plan := p.plan("identity-retry", 0)
 	p.requireActions("unconfirmed identity resume", plan, "update")
-	p.failedKeyedChange(plan)
-	p.checkState(uid, "creating", true)
+	p.onlyChange(plan)
+	p.checkState(uid, "creating")
 	return out
 }
 
@@ -80,7 +80,7 @@ func (p *pipelineRun) refuseForeignIdentity(uid string, start int) {
 		return readyClusterRead(row)
 	})
 	p.refuseSavedResume("identity-retry", start)
-	p.checkState(uid, "creating", true)
+	p.checkState(uid, "creating")
 }
 
 func readyClusterRead(row map[string]any) int {

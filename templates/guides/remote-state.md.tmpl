@@ -13,10 +13,8 @@ and its credential.
 
 ## What a runner keeps
 
-- For derived IDs, the provider uses private lease and reservation files in
-  the `k0rdent-provider` subdirectory of the CLI data directory. Give each
-  runner a writable `TF_DATA_DIR`, which defaults to `.terraform` when unset.
-  See [data directory requirements](credential-reference.md#state-files-and-logs).
+- The provider keeps no files between runs. If a runner is lost, another one can
+  go on from the state and the configuration.
 - It reads settings only from the `provider` block and `K0RDENT_*` environment
   variables.
 - Run `terraform init` on a fresh runner to initialize the backend and install

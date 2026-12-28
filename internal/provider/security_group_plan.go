@@ -60,6 +60,19 @@ func validateSecurityRulePort(where path.Path, name string, value types.String, 
 	)
 }
 
+// planGroupRepair plans to resend the failed group's rules if state previously
+// recorded that the group was ready.
+func planGroupRepair(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, id string, keep ...string) {
+	if priorState(ctx, req.State) != failedState || !unfinishedFailure(ctx, req.Private) {
+		planRepair(ctx, req, resp, securityGroupKind, id, keep...)
+		return
+	}
+	if !resp.Plan.Raw.IsNull() && len(resp.RequiresReplace) == 0 {
+		warnUnprovenFailure(&resp.Diagnostics, securityGroupKind, id, ResourceName(securityGroupResourceSuffix))
+		planWaitOn(ctx, req, resp, failedState, keep...)
+	}
+}
+
 func warnPlannedRules(ctx context.Context, resp *resource.ModifyPlanResponse) {
 	if resp.Plan.Raw.IsNull() {
 		return
@@ -131,28 +144,40 @@ func allAddresses(value types.String) bool {
 	return err == nil && prefix.Bits() == 0
 }
 
+// warnKeptPlannedRules calls warnKeptRules for each known list of rules. If
+// the list is unknown, apply can warn once it knows the configuration
+// omitted those rules.
+func warnKeptPlannedRules(ctx context.Context, plan tfsdk.Plan, live securitygroup.Rules, diags *diag.Diagnostics) {
+	count := map[string]int{nameIngress: len(live.Ingress), nameEgress: len(live.Egress)}
+	for _, direction := range []string{nameIngress, nameEgress} {
+		var blocks types.List
+		if plan.GetAttribute(ctx, path.Root(direction), &blocks).HasError() || blocks.IsUnknown() {
+			continue
+		}
+		warnKeptRules(diags, direction, len(blocks.Elements()), count[direction])
+	}
+}
+
 func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
-	_, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, securityGroupResourceSuffix)
-	planExplicitID(ctx, req, resp, r.meta, securityGroupResourceSuffix)
+	target, derived := planScopedID(ctx, req, resp, r.meta, projectScoped(securityGroupResourceSuffix))
 	owned := string(k0rdent.SecurityGroupOwnerKindVpc)
 	planTagsAllOwned(ctx, r.meta, securityGroupKind, nameOwnerKind, owned, req, resp)
 	refusePlatformOwned(ctx, nameOwnerKind, owned,
 		[]string{nameDisplayName, nameDescription, "tags", nameIngress, nameEgress}, req, resp)
-	kind := ownedKind{kind: securityGroupKind, resourceName: ResourceName(securityGroupResourceSuffix), attribute: nameOwnerKind, configuredToken: true, derivedID: derived}
-	refuseOwnedCreate(ctx, r.meta, kind, func(ctx context.Context, target clusterTarget, id string) ownedCreate {
-		got, _, _, err := securityGroupReader(r.meta, target, id)(ctx)
-		if err != nil || got == nil {
-			return ownedCreate{}
-		}
-		found := ownedCreate{found: true, importID: scopedImportID(target)(id),
-			token: securityGroupCreateToken(got, id), state: stateString(got.State)}
-		if got.IsVPCDefault() {
-			found.owner, found.platformOwned = owned, true
+	kind := ownedKind{kind: securityGroupKind, attribute: nameOwnerKind, derivedID: derived,
+		takes: "Apply adopts the security group and updates the rules, display name, description and tags that the configuration sets."}
+	names := r.names()
+	look := names.under("")
+	names.plan(ctx, req, resp, warnOwnedCreate(ctx, r.meta, kind, func(ctx context.Context, target clusterTarget, id string) ownedCreate {
+		found := look(ctx, target, id)
+		if got, isGroup := found.object.(*securitygroup.Group); isGroup && got != nil {
+			found.taken = func(diags *diag.Diagnostics) { warnKeptPlannedRules(ctx, resp.Plan, got.Rules, diags) }
 		}
 		return found
-	}, req, resp)
+	}, req, resp))
+	r.createPlace(target).planLeftovers(ctx, req, resp)
 	warnPlannedRules(ctx, resp)
 	warnCrossDirectionRuleNames(ctx, resp)
 	if resp.Diagnostics.HasError() {
@@ -169,7 +194,7 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	planResume(ctx, req, resp, keep...)
 	if _, platform := platformOwner(ctx, nameOwnerKind, owned, req.State); !platform {
 		id, _ := knownPlanString(ctx, tfsdk.Plan(req.State), "id")
-		planRepair(ctx, req, resp, securityGroupKind, id, keep...)
+		planGroupRepair(ctx, req, resp, id, keep...)
 	}
 	planSettledState(ctx, securityGroupStates.settle, req, resp)
 }

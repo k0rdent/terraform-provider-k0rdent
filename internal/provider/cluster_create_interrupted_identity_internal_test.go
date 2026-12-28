@@ -145,7 +145,7 @@ func checkForeignClusterReadback(t *testing.T, durable, keep, interrupted bool) 
 			"It sends a create if the platform reports no cluster.",
 			"A `terraform destroy` before that apply finds no cluster in state.",
 			"To remove the cluster, run that apply first, then destroy.",
-			"With `adopt_only`, use an import block for this cluster.",
+			"With `adopt_only`, that apply records the cluster and sends nothing.",
 		}
 	}
 	run := newProtocolRunWithProvider(t, "http://127.0.0.1", clusterResourceSuffix, config, map[string]string{"create": "5s"}, p)

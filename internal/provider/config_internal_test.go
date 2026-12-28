@@ -378,7 +378,7 @@ func TestTheProviderRestatesNoAPIPath(t *testing.T) {
 	}
 	allowed := []string{
 		"regionsOperation =", "exampleClusterTypeRef =",
-		"clusterTypeRefFormText =", "clusterTypeRefRegionsPrefix =",
+		"clusterTypeRefFormText =", "clusterTypeRefRegionsPrefix =", "addressPoolRefFormText =",
 	}
 
 	scanned := 0

@@ -11,8 +11,8 @@ func TestAccExplicitToken_KeepsTheAdoptedObjectAcrossApplies(t *testing.T) {
 	fakeOnly(t, "it checks that deposed cleanup leaves an adopted object with an explicit ID")
 	t.Parallel()
 	for _, tc := range generatedCreateCases() {
-		if !tc.adoptsExisting {
-			continue
+		if tc.resource == fileStoreType || tc.resource == projectType {
+			continue // Only an ID that comes from the token proves these.
 		}
 		for _, mode := range []string{"apply", "saved-plan"} {
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {

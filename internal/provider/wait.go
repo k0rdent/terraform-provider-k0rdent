@@ -236,7 +236,7 @@ func unknownStateError(what, state string) error {
 }
 
 func withTimeout(ctx context.Context, get func(context.Context, time.Duration) (time.Duration, diag.Diagnostics), fallback time.Duration, diags *diag.Diagnostics) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, configuredTimeout(ctx, get, fallback, diags))
+	return context.WithTimeout(withRun(ctx), configuredTimeout(ctx, get, fallback, diags))
 }
 
 // configuredTimeout is also used when an operation saves the duration for a later retry.

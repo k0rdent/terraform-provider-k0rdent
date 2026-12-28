@@ -9,9 +9,9 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// NormalizePortRange returns the spelling the API answers for a port or range:
-// no leading zeros, and one port for a range with identical bounds. A value
-// that isn't a port or range is returned as supplied.
+// NormalizePortRange returns a port or range in the API's canonical form: no
+// leading zeros, and one port for a range with identical bounds. A value that
+// isn't a port or range is returned as supplied.
 func NormalizePortRange(value string) string {
 	low, high, isRange := strings.Cut(value, "-")
 	first, err := strconv.ParseUint(low, 10, 16)
@@ -30,9 +30,9 @@ func NormalizePortRange(value string) string {
 	return strconv.FormatUint(first, 10) + "-" + strconv.FormatUint(last, 10)
 }
 
-// NormalizePrefix returns the spelling the API answers for a CIDR prefix, such
-// as 2001:db8::/32 for 2001:DB8:0::/32. A value that isn't a prefix is
-// returned as supplied.
+// NormalizePrefix returns a CIDR prefix in the API's canonical form, such as
+// 2001:db8::/32 for 2001:DB8:0::/32. A value that isn't a prefix is returned as
+// supplied.
 func NormalizePrefix(value string) string {
 	prefix, err := netip.ParsePrefix(value)
 	if err != nil {

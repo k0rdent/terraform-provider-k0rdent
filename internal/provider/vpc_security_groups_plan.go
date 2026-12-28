@@ -8,6 +8,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 const defaultGroupFilters = "From the k0rdent API v1.3.0-rc.3, a new VPC's default group " +
@@ -70,14 +72,22 @@ func (r *vpcSecurityGroupsResource) ModifyPlan(ctx context.Context, req resource
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !destroying && r.refuseBindingWrite(ctx, planned, prior, creating, &resp.Diagnostics) {
-		return
+	var defaultGroup bindingPlanDefault
+	if !destroying {
+		var refused bool
+		defaultGroup, refused = r.refuseBindingWrite(ctx, planned, prior, creating, &resp.Diagnostics)
+		if refused {
+			return
+		}
 	}
 
 	if !creating && destroying {
 		oldDefault := r.scopedDefaultGroup(ctx, prior.VPC, prior.Region, prior.Project)
 		warnBindingDestroy(&resp.Diagnostics, prior.VPC.ValueString(), oldDefault)
 		return
+	}
+	if creating {
+		r.planVPC(ctx, planned, defaultGroup, req, resp)
 	}
 	replacing, known := plannedReplacements(ctx, req, resp)
 	if resp.Diagnostics.HasError() {
@@ -86,6 +96,7 @@ func (r *vpcSecurityGroupsResource) ModifyPlan(ctx context.Context, req resource
 	if !known || len(replacing) > 0 {
 		oldDefault := r.scopedDefaultGroup(ctx, prior.VPC, prior.Region, prior.Project)
 		warnBindingReplacement(&resp.Diagnostics, prior.VPC.ValueString(), oldDefault, replacing)
+		r.warnBindingDestination(ctx, planned, prior, defaultGroup, req, resp, known)
 	}
 	if pending, _ := bindingRenderKey.get(ctx, req.Private); pending {
 		switch priorState(ctx, req.State) {
@@ -100,23 +111,141 @@ func (r *vpcSecurityGroupsResource) ModifyPlan(ctx context.Context, req resource
 	planSettledState(ctx, vpcStates.settle, req, resp)
 }
 
+// planVPC plans the UID of the VPC that a new binding writes to. Terraform then
+// stops the apply before anything is sent if another VPC has the name by then.
+func (r *vpcSecurityGroupsResource) planVPC(ctx context.Context, planned vpcSecurityGroupsModel, fallback bindingPlanDefault,
+	req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	vpc, named := known(planned.VPC)
+	target, scoped := knownTarget(r.meta, planned.Region, planned.Project)
+	if !named || !scoped || r.meta.Client == nil {
+		return
+	}
+	got, _, _, err := sdkHTTPReader(r.bindingWatch(target, vpc, nil).Reader(false))(ctx)
+	if err != nil || got == nil || got.UID == nil {
+		return // Apply reads it again, and reports what it can't read.
+	}
+	if state, _ := got.LifecycleState(); goingAway(state) {
+		return
+	}
+	uid := uidOf(got.UID)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("uid"), uid)...)
+	if was, dropped := heldBefore(vpc, uid); dropped {
+		resp.Diagnostics.AddAttributeWarning(path.Root("vpc"), fmt.Sprintf("The VPC %q has a new uid", vpc),
+			redactDiagnosticText(fmt.Sprintf("This binding was on the VPC with UID %q. The VPC under that name has UID %q now, and holds %s. "+
+				"Applying this plan attaches `security_groups` to it, and the groups it holds come off.", was, uid, groupList(got.Groups))))
+		return
+	}
+	if fallback.uid != uid {
+		fallback = bindingPlanDefault{}
+	}
+	p := &plannedCreate{plan: resp.Plan, config: req.Config}
+	warnVPCBindingRemovals(ctx, p, vpc, got.Groups, fallback, planned.SecurityGroups, &resp.Diagnostics)
+}
+
+type bindingPlanDefault struct {
+	uid, id string
+	state   defaultGroupState
+	vpc     *k0rdent.VPC
+}
+
+// bindingDefault reads the same catalog used to refuse an empty binding on a
+// VPC with no default. For warning-only reads, skip the catalog if the VPC
+// already holds only groups that the replacement keeps.
+func (r *vpcSecurityGroupsResource) bindingDefault(ctx context.Context, planned vpcSecurityGroupsModel, keep []string) bindingPlanDefault {
+	vpc, named := known(planned.VPC)
+	target, scoped := knownTarget(r.meta, planned.Region, planned.Project)
+	if !named || !scoped || r.meta == nil || r.meta.Client == nil {
+		return bindingPlanDefault{}
+	}
+	watch := r.bindingWatch(target, vpc, nil)
+	observed, _, err := watch.Read(ctx, false)
+	if err != nil {
+		return bindingPlanDefault{}
+	}
+	if len(keep) > 0 && len(removedTakeoverEntries(observed.SecurityGroups, keep)) == 0 {
+		return bindingPlanDefault{}
+	}
+	pages := cappedPager(OffsetPageLimit)
+	id, err := watch.DefaultGroupID(ctx, pages.size, pages.maxPages)
+	return bindingPlanDefault{uid: uidOf(watch.UID()), id: id, state: defaultGroupStatus(id != "", err), vpc: observed}
+}
+
 func (r *vpcSecurityGroupsResource) refuseBindingWrite(ctx context.Context, planned, prior vpcSecurityGroupsModel,
-	creating bool, diags *diag.Diagnostics) bool {
+	creating bool, diags *diag.Diagnostics) (bindingPlanDefault, bool) {
 	empty := !planned.SecurityGroups.IsUnknown() && len(planned.SecurityGroups.Elements()) == 0
 	emptying := empty && (creating || !planned.SecurityGroups.Equal(prior.SecurityGroups) ||
 		!planned.VPC.Equal(prior.VPC))
 	if !creating && !emptying {
-		return false
+		return bindingPlanDefault{}, false
 	}
-	if r.scopedDefaultGroup(ctx, planned.VPC, planned.Region, planned.Project) != defaultGroupMissing {
-		return false
+	fallback := r.bindingDefault(ctx, planned, nil)
+	if fallback.state != defaultGroupMissing {
+		return fallback, false
 	}
 	if emptying {
 		refuseEmptyBinding(diags, planned.VPC.ValueString())
-		return true
+		return fallback, true
 	}
 	warnNoDefaultOnCreate(diags, planned.VPC.ValueString())
-	return false
+	return fallback, false
+}
+
+func (r *vpcSecurityGroupsResource) warnBindingDestination(ctx context.Context, planned, prior vpcSecurityGroupsModel,
+	fallback bindingPlanDefault, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, replacing bool) {
+	p := &plannedCreate{plan: resp.Plan, config: req.Config, first: true}
+	if !replacing || (planned.VPC.Equal(prior.VPC) && planned.Region.Equal(prior.Region) && planned.Project.Equal(prior.Project)) ||
+		!explicitTakeoverValue(ctx, p, path.Root(nameSecurityGroups)) {
+		return
+	}
+	// An empty list already read the destination and catalog to check whether
+	// apply can restore the default. A nonempty list hasn't read them yet.
+	if len(planned.SecurityGroups.Elements()) > 0 {
+		sent, ds := optionalStringList(ctx, planned.SecurityGroups)
+		if ds.HasError() {
+			return
+		}
+		fallback = r.bindingDefault(ctx, planned, derefOrNil(sent))
+	}
+	got := fallback.vpc
+	if got != nil && got.Uid != nil && !goingAway(stateString(got.State)) {
+		warnVPCBindingRemovals(ctx, p, got.Id, got.SecurityGroups, fallback, planned.SecurityGroups, &resp.Diagnostics)
+	}
+}
+
+func warnVPCBindingRemovals(ctx context.Context, p *plannedCreate, vpc string, have []string, fallback bindingPlanDefault,
+	planned types.List, diags *diag.Diagnostics) {
+	at := path.Root(nameSecurityGroups)
+	if !explicitTakeoverValue(ctx, p, at) {
+		return
+	}
+	sent, ds := optionalStringList(ctx, planned)
+	if ds.HasError() {
+		return
+	}
+	want := derefOrNil(sent)
+	if len(want) == 0 && fallback.state == defaultGroupPresent {
+		want = []string{fallback.id}
+	}
+	removed := removedTakeoverEntries(have, want)
+	if len(removed) == 0 || (len(removed) == 1 && removed[0] == fallback.id) {
+		return
+	}
+	detail := fmt.Sprintf("If this plan lists a create for `%s` on VPC %q, apply takes over the binding.",
+		ResourceName(vpcSecurityGroupsResourceSuffix), vpc)
+	if p.first {
+		detail = fmt.Sprintf("When apply creates the replacement `%s` on VPC %q, it takes over the binding.",
+			ResourceName(vpcSecurityGroupsResourceSuffix), vpc)
+	}
+	switch {
+	case fallback.state != defaultGroupUnknown:
+		detail += fmt.Sprintf(" It removes %s. Add those groups to the configuration to keep them.", quoteEach(removed))
+	case len(want) == 0:
+		detail += fmt.Sprintf(" The VPC holds %s. If it has a default group, apply keeps it and removes the other groups. "+
+			"This plan couldn't tell which group is the platform's default. If there isn't one, apply refuses the empty list.", quoteEach(removed))
+	default:
+		detail += fmt.Sprintf(" It removes %s. This plan couldn't tell which group is the platform's default.", quoteEach(removed))
+	}
+	diags.AddAttributeWarning(at, takeoverRemovalSummary+nameSecurityGroups, redactDiagnosticText(detail))
 }
 
 func bindingDefaultCaveat(oldDefault defaultGroupState) string {

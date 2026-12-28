@@ -2,10 +2,12 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -31,25 +33,35 @@ func newNetworkResource() resource.Resource {
 }
 
 const networkRecoveryText = "Recovering the network updates `display_name`, `description` and `tags` to the " +
-	"configuration. Recovery refuses a fabric that differs from the configuration or that this create couldn't have made. " +
-	"Recovery rejects unexpected EVPN `mtu` or `dns_servers` and requires the reported InfiniBand `partition` and `pkey` " +
-	"to match exactly. An unexpected NVLink `partition` also requires import."
+	"configuration. One that the configuration leaves out stays, and the next plan shows its removal. " +
+	"With a matching token, recovery checks the fabric type and the settings you specify. " +
+	"It keeps the platform's values for settings you omit, including EVPN `mtu` and `dns_servers`, " +
+	"InfiniBand `partition` and `pkey`, and NVLink `partition`."
 
 func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	r.ops().runCreate(ctx, req, resp, r.createScoped)
 }
 
+func (r *networkResource) createPlace(target clusterTarget) scopedCreateTarget {
+	return scopedCreateTarget{
+		target: target, resourceType: networkResourceSuffix, tagged: true, meta: r.meta, kind: nameNetwork,
+		list: leftoversIn(func(ctx context.Context, ds *diag.Diagnostics) ([]catalogNetwork, bool) {
+			return listNetworks(ctx, r.meta, target, ds)
+		}, func(n catalogNetwork) leftover {
+			if n.Err != nil || deref(n.ClusterID) != "" {
+				return leftover{}
+			}
+			return leftover{id: n.ID, uid: uidOf(n.UID), token: createTokenOf(n.Tags), state: n.State}
+		}),
+	}
+}
+
 func (r *networkResource) createScoped(ctx context.Context, target clusterTarget, plan networkModel, req resource.CreateRequest, resp *resource.CreateResponse) {
-	scope := scopedCreateTarget{meta: r.meta, target: target, resourceType: networkResourceSuffix, tagged: true}
+	scope := r.createPlace(target)
 	key, ok := scopedCreateKey(ctx, req.Config, plan.ID, scope, &resp.Diagnostics)
 	if !ok {
 		return
 	}
-	settle, ok := reserveExplicitCreate(ctx, scope, key, resp)
-	if !ok {
-		return
-	}
-	defer settle()
 	body := networkCreateRequest(ctx, plan, &key, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
@@ -57,8 +69,9 @@ func (r *networkResource) createScoped(ctx context.Context, target clusterTarget
 
 	held := &heldAnswer[networkView]{}
 	create := networkStates.newCreate(operationCreateNetwork, key, scopedImportID(target))
+	create.place = scope
 	create.waitDeleting = func(ctx context.Context, id string) error {
-		return waitForDeletion(ctx, r.meta.Wait, fmt.Sprintf("network %q to finish deleting before create", id), r.getNetwork(target, id))
+		return networkStates.awaitNameFree(ctx, r.meta.Wait, r.reader(target, id))
 	}
 	create.send = func(ctx context.Context) createAnswer {
 		result, sendErr := managedWrite(ctx, func(ctx context.Context) (behavior.Result[network.Network], error) {
@@ -91,7 +104,7 @@ func (r *networkResource) createScoped(ctx context.Context, target clusterTarget
 			holdNetworkAnswer(held, found, uidOf(view.UID), nil)
 			return createLookup{
 				token: view.createProof(key, id), uid: uidOf(view.UID),
-				state: view.State, receipt: ownershipReceipt(view.Tags),
+				state: view.State, owner: stateString(view.ClusterID), ownedBy: nameClusterID,
 			}
 		})
 	}
@@ -102,22 +115,23 @@ func (r *networkResource) createScoped(ctx context.Context, target clusterTarget
 	finish.held = heldCreateOf(held, networkStates, func(ctx context.Context, got networkView) (networkModel, diag.Diagnostics) {
 		return r.projectNetwork(ctx, got.Network, plan)
 	})
-	finish.claim = func(ctx context.Context, made createdAs) (networkModel, diag.Diagnostics) {
-		return r.finishNetworkClaim(ctx, target, made, key, plan)
+	finish.claimWait = func(ctx context.Context, made createdAs) error {
+		return r.waitForNetwork(ctx, networkProvisioning, held.through(networkReader(r.claimedNetwork(target, made, key))))
 	}
-	finish.ownership = func(got networkModel) (string, string) { return got.createToken, got.receipt }
-	finish.adoptReceipt = func(ctx context.Context, made createdAs, receipt string, ds *diag.Diagnostics) {
-		ctx = withHandoff(ctx, r.meta, derivedIDScope{target, networkResourceSuffix}, made.id)
-		tag := ownershipReceiptTag[network.Network, string]{tags: func(n *network.Network) *map[string]string { return networkIdentity(n).Tags }, value: receipt}
-		tag.rotate(ctx, nameNetwork, r.claimedNetwork(target, made, key),
-			func(ctx context.Context, tags *map[string]string) (*network.Network, *http.Response, []byte, error) {
-				return sdkResult(managedWrite(ctx, func(ctx context.Context) (behavior.Result[network.Network], error) {
-					return r.meta.networkScope().Client.UpdateNetwork(ctx, target.region, target.project, made.id,
-						k0rdent.NetworkUpdateRequest{Tags: tags})
-				}))
-			}, ds)
+	finish.claim = func(ctx context.Context, made createdAs) diag.Diagnostics {
+		_, ds := r.finishNetworkClaim(ctx, target, made, key, plan)
+		return ds
 	}
-	finish.run(ctx, create, createRecordingOf(req, resp))
+	finish.claimed = func(ctx context.Context, made createdAs) (networkModel, diag.Diagnostics, diag.Diagnostics) {
+		got, _, failed := r.readNetwork(ctx, r.claimedNetwork(target, made, key), plan)
+		var differs diag.Diagnostics
+		if !failed.HasError() {
+			refuseDifferentSettings(&differs, nameNetwork, networkFixedSettings(plan, got)...)
+			differs.Append(networkClaimDiffers(ctx, plan, got)...)
+		}
+		return got, differs, failed
+	}
+	finish.run(ctx, create, createRecordingOf(r.meta, req, resp))
 }
 
 func holdNetworkAnswer(held *heldAnswer[networkView], created *network.Network, uid string, err error) {
@@ -142,10 +156,7 @@ func (r *networkResource) Delete(ctx context.Context, req resource.DeleteRequest
 
 func (r *networkResource) ops() scopedOps[networkModel, networkView] {
 	return scopedOps[networkModel, networkView]{
-		derivedDeletes: true,
-		stateTags:      func(m networkModel) (string, string) { return m.createToken, m.receipt },
-		objectReceipt:  func(v networkView) string { return ownershipReceipt(v.Tags) },
-		meta:           r.meta, states: networkStates, provisioning: networkProvisioning, ownedBy: nameClusterID,
+		meta: r.meta, states: networkStates, provisioning: networkProvisioning, ownedBy: nameClusterID, stops: r.names().stops,
 		reader: func(t clusterTarget, at networkModel) stateRead[networkView] { return r.reader(t, at.ID.ValueString()) },
 		read: func(ctx context.Context, t clusterTarget, at, prior networkModel) (networkModel, bool, diag.Diagnostics) {
 			got, found, ds := r.read(ctx, t, at.ID.ValueString(), prior)
@@ -158,7 +169,7 @@ func (r *networkResource) ops() scopedOps[networkModel, networkView] {
 }
 
 func (m networkModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, m.CreateReceiptDigest.ValueString(), m.CreateTokenDigest.ValueString()}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement}
 }
 
 func (r *networkResource) read(ctx context.Context, target clusterTarget, id string, prior networkModel) (networkModel, bool, diag.Diagnostics) {
@@ -211,9 +222,6 @@ func networkCreateRequest(ctx context.Context, plan networkModel, key *createKey
 	}
 
 	options.Tags = key.tagged(options.Tags)
-	if receipt := key.ownershipReceipt(); receipt != "" {
-		options.Tags = withOwnershipReceipt(options.Tags, receipt)
-	}
 	body, err := build()
 	if err != nil {
 		diags.AddError("The "+kind+" network request could not be encoded", err.Error())
@@ -241,7 +249,7 @@ func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordUpdatedOwnership(ctx, resp)
 	defer recordUpdatedOptIn(ctx, r.meta, req, resp)
-	if onlyOptIn(req) {
+	if onlyOptIn(req) || onlyLocalWhileDeleting(ctx, req) {
 		return
 	}
 	o := r.ops()
@@ -276,4 +284,57 @@ func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 
 	o.readBack(ctx, target, plan, state, networkSettling, networkSettleChange, resp)
+}
+
+func (r *networkResource) names() nameView {
+	v := viewNames(projectScoped(networkResourceSuffix), r.meta, networkStates, func(at plannedID) stateRead[networkView] {
+		return r.reader(at.target(), at.id)
+	}, func(at plannedID, n *networkView) createLookup {
+		return createLookup{token: n.createProof(createKey{id: at.id, durableToken: true}, at.id), uid: uidOf(n.UID), state: n.State,
+			owner: stateString(n.ClusterID), ownedBy: nameClusterID}
+	})
+	v.tagged, v.ownedBy = true, nameClusterID
+	v.warnRemovals = takeoverWarnings(r.warnTakeoverTagRemovals)
+	return comparing(v, networkStates, comparison[networkView]{r.refusesTakeover, r.takeoverSettings})
+}
+
+func (r *networkResource) warnTakeoverTagRemovals(ctx context.Context, p *plannedCreate, got *networkView, diags *diag.Diagnostics) {
+	var ds diag.Diagnostics
+	want := decodeModel[networkModel](ctx, p.plan.Get, &ds)
+	have, more := r.projectNetwork(ctx, got.Network, want)
+	if !ds.HasError() && !more.HasError() {
+		warnTakeoverTags(ctx, p, nameNetwork, got.ID, want.metadata(), have.metadata(), diags)
+	}
+}
+
+func (r *networkResource) refusesTakeover(ctx context.Context, p *plannedCreate, _ plannedID, got *networkView) (ds diag.Diagnostics) {
+	var failed diag.Diagnostics
+	want := decodeModel[networkModel](ctx, p.plan.Get, &failed)
+	have, d := r.projectNetwork(ctx, got.Network, want)
+	if failed.Append(d...); failed.HasError() {
+		p.open = true // The plan doesn't know the fabric yet.
+		return nil
+	}
+	settings := networkFixedSettings(want, have)
+	if !settings[0].at.Equal(path.Root("type")) {
+		settings = p.decided(ctx, settings...)
+	}
+	refuseDifferentSettings(&ds, nameNetwork, settings...)
+	return ds
+}
+
+func (r *networkResource) takeoverSettings(ctx context.Context, _ plannedID, got *networkView, _ bool) (any, error) {
+	have, ds := r.projectNetwork(ctx, got.Network, networkModel{})
+	if ds.HasError() {
+		return nil, errors.New(ds.Errors()[0].Detail())
+	}
+	switch {
+	case have.EVPN != nil:
+		return fmt.Sprintf("%s %v", got.Type, *have.EVPN), nil
+	case have.InfiniBand != nil:
+		return fmt.Sprintf("%s %v", got.Type, *have.InfiniBand), nil
+	case have.NVLink != nil:
+		return fmt.Sprintf("%s %v", got.Type, *have.NVLink), nil
+	}
+	return got.Type, nil
 }

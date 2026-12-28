@@ -17,6 +17,7 @@ func (o *clusterCreateObservation) recordCreateAnswer(id string, result behavior
 	o.sentCreate, o.needsProof = true, true
 	created, response, raw, err := sdkResult(result, sendErr)
 	admitted := clusterCreateAdmitted(result.Answer.HTTP, sendErr)
+	o.admitted = o.admitted || admitted
 	// A resend can conflict with the original request if it arrived late.
 	// The conflict does not establish ownership. The lookup still must.
 	o.lostReply = !admitted && ((result.Answer.HTTP == nil && sendErr != nil) ||
@@ -57,13 +58,10 @@ func (o *clusterCreateObservation) observePost(created cluster.Observation, uid 
 		// create token that a later read has to show.
 		o.lifecycle = &created
 	}
-	if o.durableToken {
-		o.adoptedReceipt = ownershipReceipt(&created.Tags)
-		o.createdHere = o.proves(created) && o.adoptedReceipt == o.receipt
-	}
+	o.createdHere = uid == o.uid
 }
 
-func clusterCreateLookup(h heldCluster, observed *clusterCreateObservation) func(context.Context, string) createLookup {
+func clusterCreateLookup(h heldCluster, key createKey, observed *clusterCreateObservation) func(context.Context, string) createLookup {
 	return func(ctx context.Context, id string) createLookup {
 		lookup := h
 		lookup.id = id
@@ -76,6 +74,9 @@ func clusterCreateLookup(h heldCluster, observed *clusterCreateObservation) func
 				return createLookup{found: true}
 			}
 			token := createTokenOf(presentMap(a.cluster.Tags))
+			if !observed.sentCreate && token != key.token && key.adopts(a.uid, token) {
+				observed.adopt(token)
+			}
 			observed.lookupMatched = !observed.sentCreate && observed.proves(*a.cluster) && a.uid != ""
 			observed.seeObservation(*a.cluster)
 			observed.verifiedLookup = observed.lostReply && observed.createdHere && observed.uid == a.uid && observed.matchesCreateRead(id, *a.cluster)
@@ -86,10 +87,7 @@ func clusterCreateLookup(h heldCluster, observed *clusterCreateObservation) func
 	}
 }
 
-func (o *clusterCreateObservation) submit(ctx context.Context, create convergingCreate, adoptOnly bool) (createOutcome, createdAs, diag.Diagnostics) {
-	if adoptOnly {
-		return adoptCluster(ctx, create)
-	}
+func (o *clusterCreateObservation) submit(ctx context.Context, create convergingCreate) (createOutcome, createdAs, diag.Diagnostics) {
 	outcome, made, ds := create.run(ctx)
 	if o.createdHere {
 		noteSent(ctx, "create request")
@@ -98,4 +96,13 @@ func (o *clusterCreateObservation) submit(ctx context.Context, create converging
 			redactDiagnosticText(fmt.Sprintf("Reading cluster %q before sending a create found it, and its create token matches the configured token. This apply continues with that cluster.", made.id)))
 	}
 	return outcome, made, ds
+}
+
+// adopt goes by the token of a cluster whose UID is in `adopt_uid`. A
+// configured token that it doesn't carry is written once it's taken over.
+func (o *clusterCreateObservation) adopt(token string) {
+	if o.tokenConfigured {
+		o.missingToken = o.token
+	}
+	o.token, o.durableToken = token, true
 }

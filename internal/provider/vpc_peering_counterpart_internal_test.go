@@ -21,7 +21,7 @@ const (
 )
 
 // peeringServer answers a peering create on vpc-a pointing at vpc-b, the
-// reads of it, and the list of vpc-b's own peerings with status and back. A
+// reads of it from then on, and the list of vpc-b's own peerings with status and back. A
 // status other than 200 answers with refusal as the error's message.
 func peeringServer(t *testing.T, status int, back []map[string]any, refusal string) *httptest.Server {
 	t.Helper()
@@ -34,7 +34,7 @@ func peeringServerForRemote(t *testing.T, remote string, status int, back []map[
 		"id": "p1", "state": "active", "localVpc": peerLocal, "remoteVpc": remote,
 		"selfLink": peerLocal + "/peerings/p1", "uid": "00000000-0000-4000-8000-0000000000e1",
 	}
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return httptest.NewServer(absentUntilCreated(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var body any
 		switch {
@@ -58,7 +58,7 @@ func peeringServerForRemote(t *testing.T, remote string, status int, back []map[
 		if err := json.NewEncoder(w).Encode(body); err != nil {
 			t.Errorf("write: %v", err)
 		}
-	}))
+	})))
 }
 
 // createPeeringToward runs Create for p1 on vpc-a toward vpc-b and returns its

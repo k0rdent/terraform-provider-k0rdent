@@ -36,7 +36,7 @@ func (u *clusterUpdate) finishPending(ctx context.Context, editContext func() co
 		classify:        u.classifyClusterResume,
 		afterRead:       u.afterResumeRead,
 		resumeUnknown:   u.unconfirmed && u.state.State.IsNull(),
-		replace:         failedAdvice(u.record.recoversUnattended(plan.OnCreateTimeout)),
+		replace:         u.unknownFailureAdvice() + failedAdvice(u.record.recoversUnattended(plan.OnCreateTimeout)),
 		reportWait: func(err error) bool {
 			if failureWatch.state == stateDeleting {
 				resp.Diagnostics.Append(tearingDownCluster(failureWatch.state).diagnostics...)
@@ -46,7 +46,8 @@ func (u *clusterUpdate) finishPending(ctx context.Context, editContext func() co
 			advanced := advance(createEvidence(u.record), event)
 			classified = u.record.pending() && advanced.finding == createProvenFailed
 			u.record = advanced.record
-			v := resumedFailureVerdict(event, advanced, classified, writtenSoFar(ctx), r.meta.Wait.ProvisionalFailureWindow)
+			v := resumedFailureVerdict(event, advanced, classified, resumedFailure{sent: writtenSoFar(ctx),
+				window: r.meta.Wait.ProvisionalFailureWindow, kept: plan.OnFailed.ValueString() == failedKept})
 			resp.Diagnostics.Append(v.diagnostics...)
 			return len(v.diagnostics) != 0
 		},
@@ -61,7 +62,8 @@ func (u *clusterUpdate) finishPending(ctx context.Context, editContext func() co
 		done = u.stopAfterRecovery(ctx, editContext, &resumed, classified)
 		return resumed, done
 	}
-	return resumed, !u.mixed && resumed.finish(ctx, *u.req, resp)
+	// A new create token still has to be written, once the cluster is back.
+	return resumed, !u.mixed && !u.retag && resumed.finish(ctx, *u.req, resp)
 }
 
 func (u *clusterUpdate) classifyClusterResume(_ context.Context, got clusterModel) (string, bool, error) {
@@ -73,7 +75,7 @@ func (u *clusterUpdate) classifyClusterResume(_ context.Context, got clusterMode
 		return state, true, nil
 	case failedState:
 		if u.keepCancellation(got.failed.Reason) {
-			u.resp.Diagnostics.AddWarning("The cluster create was cancelled", "The cluster stays in state as failed with reason CANCELLED. The next plan keeps it as cancelled."+createFailurePostcondition)
+			u.resp.Diagnostics.AddWarning("The cluster create was cancelled", "`on_failed` is `keep`, so the cluster stays in state as failed with reason CANCELLED."+createFailurePostcondition)
 			return state, false, nil
 		}
 		err := fmt.Errorf("the cluster reads `failed`%s", got.failed.Detail)
@@ -87,12 +89,9 @@ func (u *clusterUpdate) classifyClusterResume(_ context.Context, got clusterMode
 
 func (u *clusterUpdate) afterResumeRead(ctx context.Context, got *clusterModel) diag.Diagnostics {
 	var diags diag.Diagnostics
-	u.finishReceiptRotation(ctx, got, &diags)
-	if !diags.HasError() {
-		u.observed = *got
-		if !u.mixed && !u.retag && got.State.ValueString() == settledState {
-			diags.Append(u.checkRecoveryEvidence(ctx, *got, false)...)
-		}
+	u.observed = *got
+	if !u.mixed && !u.retag && got.State.ValueString() == settledState {
+		diags.Append(u.checkRecoveryEvidence(ctx, *got, false)...)
 	}
 	return diags
 }
@@ -115,8 +114,10 @@ func (u *clusterUpdate) waitForCreateRecovery(ctx context.Context, watch *cluste
 	return err
 }
 
+// keepCancellation reports a cancelled create that `on_failed = "keep"` asks to
+// keep. Otherwise the apply fails, and the next plan replaces the cluster.
 func (u *clusterUpdate) keepCancellation(reason string) bool {
-	if reason != string(k0rdent.StateReasonCANCELLED) || u.plan.OnCreateTimeout.ValueString() != createTimeoutKeeps {
+	if reason != string(k0rdent.StateReasonCANCELLED) || u.plan.OnFailed.ValueString() != failedKept {
 		return false
 	}
 	return u.h.uid != "" && !u.retag && !u.mixed

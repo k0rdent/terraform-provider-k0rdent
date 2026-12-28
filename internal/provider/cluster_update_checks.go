@@ -38,7 +38,7 @@ func (u *clusterUpdate) admitSavedScale(ctx context.Context) bool {
 	unmanaged, present := clusterUnmanagedPoolCountsKey.get(ctx, u.req.Private)
 	u.unmanagedPoolCountsKnown = present && unmanaged != nil
 	u.recordSavedPoolMembership(want, prior, unmanaged)
-	if err := u.checkSavedPoolMembership(u.confirmedPoolCounts); err != nil {
+	if err := u.checkSavedPoolMembership(u.live); err != nil {
 		diags.AddError(staleSavedClusterScale, err.Error())
 		return false
 	}
@@ -48,13 +48,8 @@ func (u *clusterUpdate) admitSavedScale(ctx context.Context) bool {
 		}
 		return !diags.HasError()
 	}
-	for _, pool := range sortedKeys(want) {
-		before, recorded := prior[pool]
-		current, known := u.confirmedPoolCounts[pool]
-		if recorded && known && stalePoolBase(want[pool], before, current) {
-			err := staleClusterPool(pool)
-			diags.AddError(staleSavedClusterScale, err.Error())
-		}
+	if err := u.checkPlannedPools(ctx, u.live); err != nil {
+		diags.AddError(staleSavedClusterScale, err.Error())
 	}
 	return !diags.HasError()
 }

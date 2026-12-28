@@ -46,9 +46,14 @@ An interrupted wait for an accepted create with a verified UID keeps the row unt
 {{ end -}}
 If Terraform taints a retained create row, run `terraform untaint` before applying to keep it. Apply resumes while the create is unfinished.{{ " " -}}
 {{ if eq .Page "resources/kubernetes_cluster" -}}
-An unsettled claim fails without a new row before transfer. Retry the original token after settlement.{{ " " -}}
+If the cluster has failed, set `on_failed = "keep"` before you untaint it. Otherwise the next plan can still replace it.{{ " " -}}
+{{ else if or (eq .Page "resources/instance_group") (eq .Page "resources/subnet") (eq .Page "resources/file_store") -}}
+If the provider can verify that creation failed, the next plan replaces the object even after you untaint it.{{ " " -}}
+{{ end -}}
+{{ if eq .Page "resources/kubernetes_cluster" -}}
+An apply that finds the cluster of an earlier run and can't finish it saves no row unless the platform confirms that creation failed. Apply again with the same `create_token` or `adopt_uid`.{{ " " -}}
 {{ else if or (eq .Page "resources/network") (eq .Page "resources/security_group") -}}
-If a claim saved no row, retry with the original token.{{ " " -}}
+If the apply can't finish creating an object from an earlier run, it saves no state entry. Apply again with the same `create_token` or `adopt_uid`.{{ " " -}}
 {{ end -}}
 {{ end -}}
 A busy wait can expire before acceptance. After an accepted delete, the next `terraform destroy` waits for the same delete without sending another.
@@ -125,9 +130,9 @@ Durations vary with how long the hardware takes to provision.
 - Earlier production runs took about 60m to create a cluster and about 56m
   to destroy one.
 
-In other hardware runs, a control plane alone took 29 to 57 minutes. A
-cluster with one worker usually took just under 2 hours, and once 2h35m. Keep
-`timeouts.create` above the longest time you expect.
+In other hardware runs, creating the control plane alone took 29 to 57
+minutes. A cluster with one worker usually took just under 2 hours, and once
+2h35m. Keep `timeouts.create` above the longest time you expect.
 {{- end }}
 {{- if .Links }}
 {{ if .Timeouts }}
@@ -144,8 +149,8 @@ cluster with one worker usually took just under 2 hours, and once 2h35m. Keep
 {{- else if eq . "adopt-type" -}}manages one, and is what each result is adopted as.
 {{- else if eq . "manage" -}}manages one.
 {{- else if eq . "list" -}}lists every one.
-{{- else if eq . "recovery" -}}finds one by exact id, or none, for adopt-only recovery.
+{{- else if eq . "recovery" -}}finds one by exact id, or none.
 {{- else if eq . "read-id" -}}reads one by id.
-{{- else if eq . "adopt-only" -}}adopts what this finds, with `adopt_only`.
+{{- else if eq . "adopt-only" -}}manages one, or only records it, with `adopt_only`.
 {{- else -}}{{ . }}{{- end -}}
 {{ end -}}

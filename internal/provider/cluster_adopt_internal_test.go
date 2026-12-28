@@ -35,7 +35,7 @@ func TestTheAdoptPlanKeepsRefreshedValues(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Fatal(resp.Diagnostics.Errors())
 	}
-	containsAll(t, "adopt warnings", diagText(resp.Diagnostics), "keeps the platform value for `cluster_type`", "keeps the platform value for `storage_ceiling_gib`",
+	containsAll(t, "adopt warnings", diagText(resp.Diagnostics), "Adopt-only doesn't send `cluster_type`", "Adopt-only doesn't send `storage_ceiling_gib`",
 		"Adopt-only ignores configured SSH keys")
 	if strings.Contains(diagText(resp.Diagnostics), "`display_name`") {
 		t.Error("the plan warned about a field absent from configuration")
@@ -53,7 +53,10 @@ func TestTheAdoptPlanKeepsRefreshedValues(t *testing.T) {
 	}
 }
 
-func TestTheAdoptPlanRefusesAnUnrepresentableNull(t *testing.T) {
+// TestTheAdoptPlanKeepsAValueThePlatformDoesNotHave checks that the plan keeps
+// each configured value as Terraform requires and warns that apply won't send
+// the value to the cluster.
+func TestTheAdoptPlanKeepsAValueThePlatformDoesNotHave(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	prior := testClusterState(t, "c1", "/v1/regions/test/compute/cluster-types/test")
@@ -63,10 +66,14 @@ func TestTheAdoptPlanRefusesAnUnrepresentableNull(t *testing.T) {
 	}
 	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan(input)}
 	planAdoptedCluster(resource.ModifyPlanRequest{State: prior, Config: tfsdk.Config(input)}, &resp)
-	if !resp.Diagnostics.HasError() {
-		t.Fatal("the plan tried to return null for a non-null configured value without a non-null prior value")
+	var got types.String
+	if d := resp.Plan.GetAttribute(ctx, path.Root("description"), &got); d.HasError() || resp.Diagnostics.HasError() {
+		t.Fatal(d, resp.Diagnostics)
 	}
-	containsAll(t, "null refusal", diagText(resp.Diagnostics), "The platform doesn't report `description`", "Omit `description` for the adopt apply")
+	if got.ValueString() != "present only in configuration" {
+		t.Errorf("the plan has the description %s, which Terraform refuses", got)
+	}
+	containsAll(t, "the plan's warning", diagText(resp.Diagnostics), "Adopt-only doesn't send `description`", "leaves the cluster as it is")
 }
 
 func TestOnlyNormalPlansReplaceForADifferentClusterType(t *testing.T) {

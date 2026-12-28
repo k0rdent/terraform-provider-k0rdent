@@ -48,7 +48,8 @@ func TestSeedWaitsForADeletedClustersQuota(t *testing.T) {
 	if string(raw) != `{"uid":"one"}` || posts != 3 || p.recorder.refusedSeedCount() != 2 {
 		t.Fatalf("answer %s after %d creates with %d refused, want the third create's answer and 2 refused", raw, posts, p.recorder.refusedSeedCount())
 	}
-	// The quota's refusals made nothing, so a case's own create count leaves them out.
+	// Quota rejections create no clusters, so the test excludes those requests from
+	// its create count.
 	for range posts {
 		p.recorder.rows = append(p.recorder.rows, pipelineRequest{method: http.MethodPost, path: clusterCollection})
 	}
@@ -106,4 +107,16 @@ func failedChild(t *testing.T, name string, env ...string) string {
 		t.Fatalf("the child test ended with %v, want it failed:\n%s", err, out)
 	}
 	return string(out)
+}
+
+func TestQuotaWaitHasItsOwnSetting(t *testing.T) {
+	t.Setenv(realConfirm, "fixture")
+	t.Setenv("ACC_REAL_PIPELINE_WAIT_SECONDS", "60")
+	if got := quotaWait(t); got != seedQuotaWait {
+		t.Errorf("with a short operation limit, a create waits %s for quota, want %s", got, seedQuotaWait)
+	}
+	t.Setenv("ACC_REAL_PIPELINE_QUOTA_WAIT", "90m")
+	if got := quotaWait(t); got != 90*time.Minute {
+		t.Errorf("a create waits %s for quota, want the 90 minutes that are set", got)
+	}
 }

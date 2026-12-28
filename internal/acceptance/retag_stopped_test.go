@@ -7,8 +7,9 @@ import (
 	"testing"
 )
 
-// An update writes a new create token to a cluster, and then the apply fails.
-// The state still owns the cluster, and nobody else's token gets in.
+// TestAccCreateToken_ChangeThatStops simulates a lost token write response or a
+// failure before the write. Regardless of the current token, the row identifies
+// only the cluster with the recorded UID.
 func TestAccCreateToken_ChangeThatStops(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, markerOnly)
@@ -18,32 +19,49 @@ func TestAccCreateToken_ChangeThatStops(t *testing.T) {
 		name, groups string
 		lost         bool
 	}{{"lost", "[]", true}, {"groups", groupsBA, false}} {
-		for _, then := range []string{"apply", "destroy", "foreign"} {
+		for _, then := range []string{"apply", "destroy", "foreign", "foreign destroy", "another cluster"} {
 			t.Run(tc.name+"/"+then, func(t *testing.T) {
 				t.Parallel()
-				name := "retag-" + tc.name + "-" + then
+				name := "retag-" + tc.name + "-" + strings.ReplaceAll(then, " ", "-")
 				path := clusterAPIPath(name)
 				c := newCLIRun(t)
 				lose := loseAnswers(t, c, path)
 				c.write(markedCluster(name, "[]", ""))
 				c.must("apply", "-auto-approve")
+				held, says := token, ""
+				if !tc.lost {
+					says = "create token wasn't changed yet"
+					held = fakeTags(t, path)[createTokenKey]
+				}
 				c.write(markedCluster(name, tc.groups, line))
 				lose.Store(tc.lost)
-				c.step("the change that stops", 1, "", "apply", "-auto-approve")
-				if got := fakeTags(t, path)[createTokenKey]; got != token {
+				c.step("the change that stops", 1, says, "apply", "-auto-approve")
+				if got := fakeTags(t, path)[createTokenKey]; got != held {
 					t.Fatalf("the cluster holds token %q", got)
 				}
 				switch then {
 				case "apply":
 					c.step("apply again", 0, "", "apply", "-auto-approve")
 					c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
-				case "foreign":
-					mustSend(t, http.MethodPatch, path, strings.Replace(`{"tags":{"KEY":"another-deployment"}}`, "KEY", createTokenKey, 1))
-					c.step("another owner's token", 1, "create token changed", "apply", "-auto-approve")
-					c.step("another owner's cluster", 1, "create token changed", "destroy", "-auto-approve")
-					mustSend(t, http.MethodPatch, path, fmt.Sprintf(`{"tags":{%q:%q}}`, createTokenKey, token))
+				case "foreign", "foreign destroy":
+					uid := fakeUID(t, path)
+					mustSend(t, http.MethodPatch, path, fmt.Sprintf(`{"tags":{%q:"another-deployment"}}`, createTokenKey))
+					if then == "foreign destroy" {
+						break
+					}
+					c.step("write the configured token", 0, tokenRewritten, "apply", "-auto-approve")
+					if got := fakeTags(t, path)[createTokenKey]; got != token || fakeUID(t, path) != uid {
+						t.Errorf("the cluster holds token %q", got)
+					}
+					c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
+				case "another cluster":
+					uid := remadeOutside(t, clusterType, path, map[string]string{createTokenKey: "another-deployment"})
+					c.onlyDropsTheRow(clusterAddr, path, uid)
+					c.leaves(path, 1, setBackToken, "apply", "-auto-approve")
+					c.leaves(path, 0, "", "destroy", "-auto-approve")
+					return
 				}
-				c.must("destroy", "-auto-approve")
+				c.deletesOnce(path)
 			})
 		}
 	}
