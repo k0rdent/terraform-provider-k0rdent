@@ -98,3 +98,38 @@ func TestAProvisionedHostAnswersItsInventoryAndHealth(t *testing.T) {
 		}
 	}
 }
+
+// TestAWalkthroughClusterHasNoHostedControlPlane checks that each hardware
+// walkthrough cluster type returns an endpoint URL without a CA certificate or
+// a hosted control plane.
+func TestAWalkthroughClusterHasNoHostedControlPlane(t *testing.T) {
+	s := newState()
+	s.clusterAPI = &clusterAPI{caPEM: []byte("ca")}
+	for _, ct := range []fakeClusterType{walkthroughPoolType(), walkthroughOneWorkerType(), walkthroughControlPlaneType()} {
+		c := &cluster{id: ct.id, project: "p", ct: ct, version: ct.versions[0], state: "active"}
+		control := s.clusterControlPlane("r", c)
+		if control["hosted"] != nil {
+			t.Errorf("%s answers a hosted control plane: %v", ct.id, control)
+		}
+		if endpoint := object(t, control["endpoint"]); endpoint["url"] == nil || endpoint["caCertificate"] != nil {
+			t.Errorf("%s: endpoint %v, want the URL alone", ct.id, endpoint)
+		}
+	}
+}
+
+func TestACreatedTypeWithAControlPlanePoolHostsNone(t *testing.T) {
+	s := newState()
+	for id, pools := range map[string]string{
+		"own":    `{"id":"control-plane","role":"control-plane","nodeCountDefault":1,"machineType":"m"},{"id":"w","role":"worker","nodeCountDefault":1,"machineType":"m"}`,
+		"hosted": `{"id":"w","role":"worker","nodeCountDefault":1,"machineType":"m"}`,
+	} {
+		body := `{"id":"` + id + `","status":"available","displayName":"x","networkSchema":{"vpcs":[{"id":"fabric"}]},"k8s":{"k0sVersion":"v1.35.0+k0s.0"},"nodePools":[` + pools + `]}`
+		if code, out := in(t, s.createClusterType, http.MethodPost, "r", "p", nil, body); code != http.StatusCreated {
+			t.Fatalf("create type %s: %d %v", id, code, out)
+		}
+		ct, ok := s.findInCatalog(id)
+		if !ok || ct.ownControlPlane != (id == "own") {
+			t.Errorf("type %s brings its own control plane: %t", id, ct.ownControlPlane)
+		}
+	}
+}

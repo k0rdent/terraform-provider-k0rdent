@@ -84,6 +84,7 @@ func writeWorkloadNode(w http.ResponseWriter, node fakeWorkloadNode) {
 
 func walkthroughPoolType() fakeClusterType {
 	ct := boundsType("walkthrough-two-workers", "afafafaf", "Two worker pools for the release walkthrough.", fakeVersion{})
+	ct.ownControlPlane = true
 	ct.pools[1].min = i32(0)
 	ct.pools = append(ct.pools, fakePool{id: "system-workers", role: "worker", def: i32(0), min: i32(0), max: i32(1)})
 	ct.pools[1].id = "gpu-workers"
@@ -95,12 +96,14 @@ func walkthroughPoolType() fakeClusterType {
 
 func walkthroughOneWorkerType() fakeClusterType {
 	ct := boundsType("walkthrough-one-worker", "aeaeaeae", "One worker pool for the release walkthrough.", fakeVersion{})
+	ct.ownControlPlane = true
 	ct.pools[1].id, ct.pools[1].min, ct.pools[1].def = "gpu-workers", i32(0), i32(0)
 	return ct
 }
 
 func walkthroughControlPlaneType() fakeClusterType {
 	ct := boundsType("walkthrough-control-plane-only", "adadadad", "Control plane only for the release walkthrough.", fakeVersion{})
+	ct.ownControlPlane = true
 	ct.pools = ct.pools[:1]
 	return ct
 }
