@@ -3019,7 +3019,26 @@ func groupPoolBody(o *objects, g *instanceGroup, id string) map[string]any {
 	if g.rollback != "" && slices.Contains(g.unfired, id) {
 		pool["reservationPhase"] = g.rollback
 	}
+	acquiring := g.acquires(id)
+	if _, held := g.held[id]; held || acquiring {
+		pool["reservationId"] = g.reservation(o.scope, id)
+	}
+	if acquiring && g.rollback == "" {
+		pool["hostsFired"], pool["reservationPhase"] = g.pools[id], "reserved"
+		if g.reads == 1 {
+			pool["reservationPhase"] = "acquiring"
+		}
+	}
 	return pool
+}
+
+// acquires is whether the running operation has reported hosts for the pool.
+func (g *instanceGroup) acquires(pool string) bool {
+	return g.hasProgressUpdate() && g.pools[pool] > 0 && slices.Contains(g.provisioning, pool)
+}
+
+func (g *instanceGroup) reservation(where scope, pool string) string {
+	return uidFor(where, "group-reservation", g.uid+"/"+pool)
 }
 
 func groupProgress(body map[string]any, g *instanceGroup) {

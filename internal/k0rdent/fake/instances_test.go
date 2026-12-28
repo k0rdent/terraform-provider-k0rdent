@@ -716,8 +716,17 @@ func trainersInstancesPage(t *testing.T, s *state, token string) (ids []string, 
 func checkUnstartedPoolRelease(t *testing.T, reads []map[string]any) {
 	t.Helper()
 	var phases []string
-	for _, out := range reads {
+	for i, out := range reads {
 		pools := poolsOf(t, out)
+		if i == 0 {
+			// Both pools take hosts until the first one fails.
+			for _, pool := range []string{"control-plane", "gpu-workers"} {
+				if phase := pools[pool]["reservationPhase"]; phase != "acquiring" {
+					t.Errorf("before the failure, pool %s read phase %v", pool, phase)
+				}
+			}
+			continue
+		}
 		if phase, ok := pools["control-plane"]["reservationPhase"]; ok {
 			t.Errorf("the kept pool read phase %v", phase)
 		}
