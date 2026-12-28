@@ -204,7 +204,10 @@ func TestAccCluster_AbsoluteClusterTypeCreates(t *testing.T) {
 			t.Parallel()
 			name := "acc-ctref-absolute-" + strings.ReplaceAll(tc.name, " ", "-")
 			c := newCLIRun(t)
-			c.write(tc.config(name, endpoint+ref))
+			recordSweepName(t, tc.name, name)
+			recorder := newPipelineRecorder(t, endpoint)
+			c.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
+			c.write(tc.config(name, recorder.endpoint+ref))
 			if out, ok := c.run("apply", "-auto-approve"); !ok {
 				t.Fatalf("the create with an absolute cluster_type failed:\n%s", out)
 			}

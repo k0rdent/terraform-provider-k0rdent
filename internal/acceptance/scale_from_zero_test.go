@@ -1,7 +1,9 @@
 package acceptance
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -12,9 +14,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
 // A cluster created with an empty pool grows that pool, and shrinks it back
@@ -48,9 +52,7 @@ func TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero(t *testing.T) {
 	for _, n := range steps {
 		want = write(n)
 		plan := appliesSaved(t, c, fmt.Sprintf("scale %s to %d", grow, n), []string{"update"})
-		if strings.Contains(plan, "Cannot scale a cluster pool up from zero") || strings.Contains(plan, "Apply checks the live pool count") {
-			t.Fatalf("the saved plan warned about growth from zero:\n%s", plan)
-		}
+		requireNoEmptyPoolWarning(t, plan)
 		assertClusterInstance(t, c, uid, "active", false)
 		platformPoolsAre(t, path, want)
 		if n == 1 {
@@ -59,6 +61,13 @@ func TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero(t *testing.T) {
 	}
 
 	destroyEmptyPoolFixture(t, fixture)
+}
+
+func requireNoEmptyPoolWarning(t *testing.T, plan string) {
+	t.Helper()
+	if strings.Contains(plan, "Cannot scale a cluster pool up from zero") || strings.Contains(plan, "Apply checks the live pool count") {
+		t.Fatalf("the saved plan warned about growth from zero:\n%s", plan)
+	}
 }
 
 func destroyEmptyPoolFixture(t *testing.T, f emptyPoolCase) {
@@ -232,8 +241,55 @@ func emptyPoolFixtureFor(t *testing.T, name string) emptyPoolCase {
 			f.others[base] = 1
 		}
 	}
-	t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
+	recordSweepName(t, "cluster", name)
+	recorder := newPipelineRecorder(t, endpoint)
+	f.cli.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
+	noted := recordEmptyPoolCreate(recorder, realapi.SweepObject{Kind: "cluster", ID: name, Region: accRegion, Project: accProject})
+	t.Cleanup(func() {
+		if err := cleanupEmptyPoolCluster(t, name, noted.Load()); err != nil {
+			t.Error(err)
+		}
+	})
 	return f
+}
+
+func recordEmptyPoolCreate(recorder *pipelineRecorder, cluster realapi.SweepObject) *atomic.Pointer[realapi.SweepObject] {
+	var noted atomic.Pointer[realapi.SweepObject]
+	recorder.setResponseEdit(func(resp *http.Response) error {
+		made, err := realapi.CreatedObject(resp)
+		want := cluster
+		want.UID = made.UID
+		if err == nil && made == want && realapi.ValidSweepUID(made.UID) {
+			made.UID = strings.ToLower(made.UID)
+			noted.Store(&made)
+		}
+		return nil
+	})
+	return &noted
+}
+
+func cleanupEmptyPoolCluster(t *testing.T, name string, made *realapi.SweepObject) error {
+	t.Helper()
+	if made == nil {
+		t.Logf("cleanup of %s skipped because its create response recorded no UID. The sweep reports what's left", name)
+		return nil
+	}
+	ctx := context.WithoutCancel(t.Context())
+	meta, err := sweepMeta(ctx)
+	if err != nil {
+		return fmt.Errorf("configure cleanup of %s: %w", name, err)
+	}
+	run := &sweepRun{
+		meta: meta, region: made.Region,
+		names: map[string]bool{"cluster\t" + name: true},
+		made:  map[realapi.SweepObject]bool{*made: true},
+	}
+	err = run.sweepOne(ctx, *made)
+	if errors.Is(err, errNotOurs) {
+		t.Logf("cleanup of %s: %v. The sweep reports what's left", name, err)
+		return nil
+	}
+	return err
 }
 
 func (f emptyPoolCase) write(n int) map[string]int {

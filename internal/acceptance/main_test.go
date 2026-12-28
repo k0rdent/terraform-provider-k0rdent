@@ -78,6 +78,17 @@ func TestMain(m *testing.M) {
 	// TestMain does that and exits. See sweep_test.go.
 	flag.Parse()
 	if sweeping() {
+		if hardwareSweepPath() != "" {
+			if flag.Lookup("sweep-run").Value.String() != "" {
+				fmt.Fprintln(os.Stderr, "-sweep-run cannot be used with a recorded sweep list")
+				os.Exit(1)
+			}
+			if err := runSweepers(flag.Lookup("sweep").Value.String()); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
 		resource.TestMain(m)
 		return
 	}

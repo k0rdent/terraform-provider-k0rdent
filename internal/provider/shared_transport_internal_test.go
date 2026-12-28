@@ -158,6 +158,7 @@ func sameAsGoDefaults(t *testing.T, own, shared *http.Transport) {
 // The transport constructors use http.DefaultTransport to build their own pools.
 // These tests inspect or replace it to verify how those pools are built.
 var sharedTransportAllowed = map[string]bool{
+	"internal/acceptance/hardware_sweep_test.go:TestSweepRefusesRemoteEndpointWithoutNames":                    true,
 	"internal/k0rdent/client.go:ownPool":                                                                       true,
 	"internal/k0rdent/client_test.go:TestNew_SurvivesTheSharedPoolClosing":                                     true,
 	"internal/k0rdent/client_test.go:useWrappedDefaultTransport":                                               true,
