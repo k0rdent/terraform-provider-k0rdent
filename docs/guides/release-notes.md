@@ -43,8 +43,8 @@ ENHANCEMENTS:
 * resource/k0rdent_kubernetes_cluster: Read the cluster's `uid`, `api_endpoint` and `cluster_ca_certificate` when the platform reports them.
 * resource/k0rdent_kubernetes_cluster: Set a worker pool's `node_pool.labels` and `node_pool.taints` at create and change them in place. Leave them out to keep the platform's set. The new read-only `node_pool.effective_taints` reports the pool's whole set of taints, including ClusterType defaults. This needs API v1.3.2-rc.2 or later.
 * data-source/k0rdent_kubernetes_cluster: Read `uid`, `api_endpoint` and `cluster_ca_certificate`.
-* resource/k0rdent_instance_group: Read the group's `uid`. If a scale adds only some of its hosts, apply again. The provider sets the pool's desired size to the hosts it holds, then grows from there.
-* resource/k0rdent_instance_group: Set `release_instances` to release named hosts when reducing a pool's count. After a lost answer, an interrupted apply or a failed release, apply again. The provider waits for an operation that's still running, then sends only what's left.
+* resource/k0rdent_instance_group: Read the group's `uid`. If a scale adds only some of its hosts, apply again. The provider resets the pool's desired size to its current host count before retrying the increase.
+* resource/k0rdent_instance_group: Set `release_instances` to release named hosts when reducing a pool's count. After a lost answer, an interrupted apply, or a failed release, apply again. The provider waits for an operation that's still running, then sends only what's left.
 * data-source/k0rdent_instance: Expose the platform's hardware inventory in the singular and plural instance data sources.
 * data-source/k0rdent_instance_group: Read the group's `uid`.
 * data-source/k0rdent_instance: Read `last_power_action_error`, the reported reason the latest machine power operation failed. The plural instance data source also exposes it.

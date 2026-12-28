@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 const (
@@ -22,9 +24,9 @@ const (
 
 type resizeHost struct{ id, uid, pool, state string }
 
-// resizePlatform follows the v1.3.2 compute service for one group. A write to
-// the group's row moves updatedAt. A scale is refused unless the group is
-// active, and its admission reads what each pool holds.
+// resizePlatform simulates one group in the v1.3.2 compute service. Each write
+// to the group row updates updatedAt. The platform accepts scale requests only
+// for active groups and checks each pool's current host count first.
 type resizePlatform struct {
 	t  *testing.T
 	mu sync.Mutex
@@ -38,7 +40,7 @@ type resizePlatform struct {
 	gone               bool
 	finish             func()
 
-	outcome string // of the next admitted scale: "", "short", "short without a reason", "none" or "failed"
+	outcome string // next scale result ("", "short", "short without a reason", "none", or "failed")
 	leaving int    // hosts of the running release that the group's counts already leave out
 
 	uncounted string // a pool whose live counts the platform never reports
@@ -51,6 +53,7 @@ type resizePlatform struct {
 	kill        context.CancelFunc
 	admitted    []string
 	corrections int
+	renamed     bool
 	fewest      int // the fewest hosts the pool `hosts` ever held
 	most        int
 }
@@ -135,6 +138,9 @@ func (f *resizePlatform) group() map[string]any {
 		pools = append(pools, pool)
 	}
 	body["nodePools"] = pools
+	if f.renamed {
+		body["displayName"] = "renamed"
+	}
 	return body
 }
 
@@ -201,6 +207,9 @@ func (f *resizePlatform) serve(w *httptest.ResponseRecorder, req *http.Request) 
 		w.WriteHeader(http.StatusAccepted)
 	case req.Method == http.MethodPost && req.URL.Path == resizeGroupPath+"/scale":
 		f.scale(w, req)
+	case req.Method == http.MethodPatch && req.URL.Path == resizeGroupPath:
+		f.renamed = true
+		writeTestJSON(f.t, w, http.StatusOK, f.group())
 	default:
 		f.t.Errorf("unexpected request: %s %s", req.Method, req.URL)
 		w.WriteHeader(http.StatusTeapot)
@@ -322,6 +331,7 @@ type resizeCase struct {
 	at                int
 	interrupt, change string
 	savedPlan         bool
+	renamed           bool // The plan also changes the display name, which goes out first.
 }
 
 func (c resizeCase) name() string {
@@ -354,11 +364,14 @@ func (c resizeCase) begin(t *testing.T) (*resizeRun, protoPlan) {
 	state, private := initial.read(initial.config, nil)
 	r := &resizeRun{T: t, platform: f, want: c.goal, current: applied{state: state, private: private},
 		config: run(groupConfig{sizes: map[string]int{"hosts": c.goal}, release: names})}
+	if c.renamed {
+		r.config.config = withValues(t, r.config.config, map[string]tftypes.Value{nameDisplayName: str("renamed")})
+	}
 	return r, r.config.plan(state, private)
 }
 
-// interrupted applies plan and stops it at the chosen request. A killed run
-// saves nothing, so the state from before it stays.
+// interrupted applies plan and stops at the selected request. The test
+// simulates a kill before state is saved by retaining the previous state.
 func (r *resizeRun) interrupted(c resizeCase, plan protoPlan) applied {
 	r.Helper()
 	ctx, cancel := context.WithCancel(r.Context())
@@ -458,8 +471,9 @@ func runResizeCase(t *testing.T, c resizeCase) {
 	})
 }
 
-// Every request of a grow and of a release is lost, answered with its answer
-// lost, or the last thing a killed run did.
+// TestInstanceGroupResizeRecoversFromEveryInterruption interrupts each request
+// in a growth or release in three ways. It drops the request, drops its
+// response, or simulates a kill before Terraform saves state.
 func TestInstanceGroupResizeRecoversFromEveryInterruption(t *testing.T) {
 	t.Parallel()
 	for _, base := range []resizeCase{
@@ -512,9 +526,12 @@ func TestInstanceGroupResizeAgainstOthers(t *testing.T) {
 			f.record()
 		},
 	} {
-		for _, base := range []resizeCase{{start: 1, goal: 3}, {start: 4, goal: 2, release: []int{1, 3}}} {
+		for _, base := range []resizeCase{
+			{start: 1, goal: 3}, {start: 4, goal: 2, release: []int{1, 3}},
+			{start: 1, goal: 3, renamed: true}, {start: 4, goal: 2, release: []int{1, 3}, renamed: true},
+		} {
 			for at := 1; at <= 14; at++ {
-				t.Run(strings.ReplaceAll(fmt.Sprintf("%s/%d to %d/request %d", name, base.start, base.goal, at), " ", "-"), func(t *testing.T) {
+				t.Run(strings.ReplaceAll(fmt.Sprintf("%s/%d to %d renamed %t/request %d", name, base.start, base.goal, base.renamed, at), " ", "-"), func(t *testing.T) {
 					t.Parallel()
 					r, plan := base.begin(t)
 					f := r.platform
@@ -611,9 +628,10 @@ func TestInstanceGroupPlanDuringARelease(t *testing.T) {
 	}
 }
 
-// Another caller's growth ends just before the provider's request arrives. At
-// the target the platform's refusal is success. Short of it the apply fails,
-// and the next one grows from there.
+// TestInstanceGroupResizeAfterARefusedSend simulates another caller growing
+// the pool just before the request arrives. Apply succeeds if the pool reached
+// its target. Otherwise it fails and the next apply resumes
+// from the current size.
 func TestInstanceGroupResizeAfterARefusedSend(t *testing.T) {
 	t.Parallel()
 	for _, held := range []int{2, 3} {
@@ -687,8 +705,9 @@ func TestInstanceGroupResizeOfAPoolCreatedEmpty(t *testing.T) {
 	}
 }
 
-// A plan without a refresh can name a release for a group that's gone. It has
-// nothing to release and can't become a create, so it stops and says what does.
+// TestInstanceGroupNamedReleaseOfAGoneGroupIsRefused skips refresh so the plan
+// can request a release from a missing group. Planning must stop and explain
+// how to recover.
 func TestInstanceGroupNamedReleaseOfAGoneGroupIsRefused(t *testing.T) {
 	t.Parallel()
 	r, _ := resizeCase{start: 4, goal: 2, release: []int{1, 3}}.begin(t)
@@ -698,6 +717,23 @@ func TestInstanceGroupNamedReleaseOfAGoneGroupIsRefused(t *testing.T) {
 		t.Fatalf("errors %v, want one", errs)
 	}
 	containsAll(t, "the refusal", errs[0], `The instance group "pig" is gone`, "without `-refresh=false`", "plans a new instance group")
+	if len(r.platform.admitted) != 0 {
+		t.Errorf("the plan sent %v", r.platform.admitted)
+	}
+}
+
+// TestInstanceGroupNamedReleaseFromAnotherGroupIsRefused checks that the
+// provider verifies the group's UID before listing hosts. A different group
+// with the same ID must keep its hosts.
+func TestInstanceGroupNamedReleaseFromAnotherGroupIsRefused(t *testing.T) {
+	t.Parallel()
+	r, _ := resizeCase{start: 4, goal: 2, release: []int{1, 3}}.begin(t)
+	r.platform.uid = "00000000-0000-4000-8000-0000000000ff"
+	_, errs := r.config.tryPlan(r.current.state, r.current.private)
+	if len(errs) != 1 {
+		t.Fatalf("errors %v, want one", errs)
+	}
+	containsAll(t, "the refusal", errs[0], "Could not read the instance group to plan a named release", "under its ID and UID")
 	if len(r.platform.admitted) != 0 {
 		t.Errorf("the plan sent %v", r.platform.admitted)
 	}

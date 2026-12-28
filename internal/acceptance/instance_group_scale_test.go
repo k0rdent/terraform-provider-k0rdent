@@ -704,8 +704,9 @@ func checkGroupAcceptHeldCounts(t *testing.T) {
 	c.must("plan", "-detailed-exitcode")
 }
 
-// The group was created short, outside this configuration's applies. The
-// platform refuses to grow it until its desired size is the held count.
+// checkShortGroupGrowth checks a group created outside this configuration with
+// fewer hosts than requested. Before growing the pool, the provider must reset
+// its desired size to the current host count.
 func checkShortGroupGrowth(t *testing.T) {
 	const name, marker = "acc-group-short-growth", "fake-pool-short"
 	c := newCLIRun(t)

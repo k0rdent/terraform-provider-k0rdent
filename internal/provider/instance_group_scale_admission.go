@@ -29,8 +29,8 @@ func (g heldGroup) scaleOnce(ctx context.Context, body k0rdent.InstanceGroupScal
 	return diags
 }
 
-// sendScale sends body once the platform admits it. A lifecycle 409 is waited
-// out. A 503 is tolerated only for the provisional window, since some never clear.
+// sendScale sends body and waits to retry after a lifecycle 409. It retries a
+// 503 only during the provisional window because the error can persist.
 func (g heldGroup) sendScale(ctx context.Context, body k0rdent.InstanceGroupScaleRequest, scale *groupScaleAttempt) error {
 	ctx = k0rdent.WithRequestOperation(ctx, "scaleInstanceGroup")
 	ctx = withPermit(ctx, func(ctx context.Context) error { return g.permitScale(ctx, scale) })

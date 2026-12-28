@@ -16,10 +16,10 @@ import (
 
 const nameReleasePlan = "Could not plan the named instance release"
 
-// shrinksPool reports whether this configuration takes hosts out of a pool:
-// state asked for more, or the platform already accepted a release to this
-// size and still holds the hosts. A pool that another caller grew after the
-// plan is neither, so the apply of that plan releases nothing from it.
+// shrinksPool reports whether a release is consistent with the plan. The pool
+// must be absent from state, have a larger size in state, or already have a
+// desired count at or below the configured size. An increase in the live host
+// count alone doesn't authorize a release.
 func shrinksPool(before int64, managed bool, size, desired int64) bool {
 	return !managed || before > size || desired <= size
 }
@@ -56,9 +56,9 @@ func (r *instanceGroupResource) planGroupRelease(ctx context.Context, req resour
 	return false
 }
 
-// groupForPoolPlan reads the group, or returns nil when the plan can't use the
-// answer. Only a plan that names hosts fails then: it has to know that they're
-// this group's.
+// groupForPoolPlan reads the group and returns nil if the response is
+// unusable. Only plans that name hosts fail in that case because the provider
+// must verify group membership before release.
 func (g heldGroup) groupForPoolPlan(ctx context.Context, namesHosts bool, diags *diag.Diagnostics) *instancegroup.Group {
 	group, err := g.r.readGroupForScale(ctx, g.target, g.held.id)
 	if !namesHosts {
@@ -80,9 +80,10 @@ func (g heldGroup) groupForPoolPlan(ctx context.Context, namesHosts bool, diags 
 	return group
 }
 
-// planAfterOperation leaves the decision to the apply, which waits for the
-// operation first. A shrink that the operation isn't making still needs a
-// replacement when it names no hosts.
+// planAfterOperation defers the decision until apply can wait for the current
+// operation to finish. If that operation won't shrink the pool and the
+// configuration names no hosts to release, shrinking still
+// requires replacement.
 func planAfterOperation(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
 	group *instancegroup.Group, want map[string]int64, names map[string]string) bool {
 	resizing, surplus := false, map[string]bool{}
@@ -147,8 +148,9 @@ func (g heldGroup) planNamedRelease(ctx context.Context, req resource.ModifyPlan
 		planUnknownState(ctx, req, resp)
 	}
 	if len(release) != 0 {
-		// Terraform plans again during an apply, and refuses a value that
-		// turns unknown. So a plan without a release can't become one with it.
+		// Terraform plans again during apply and rejects previously known
+		// values that become unknown. A plan without a release can't
+		// add one at that point.
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameState), types.StringUnknown())...)
 		resp.Diagnostics.AddWarning("Instance group will release named hosts", "Instance IDs to release "+quoteEach(sortedKeys(release))+".")
 	}
@@ -157,11 +159,12 @@ func (g heldGroup) planNamedRelease(ctx context.Context, req resource.ModifyPlan
 	return len(release) != 0 || stays || shrinks
 }
 
-// namedHostMatch is what the named hosts and the configured pool sizes come to.
+// namedHostMatch records the result of comparing each pool's excess host count
+// with the hosts selected for release.
 type namedHostMatch struct {
 	release  releasedHosts
-	replaces bool // a pool shrinks by hosts that nothing names
-	stays    bool // a pool holds more than its size, and the names don't match the difference
+	replaces bool // too few hosts are named for the required decrease
+	stays    bool // the named hosts don't match the surplus
 	short    bool // a pool holds fewer hosts than its size
 }
 
@@ -189,7 +192,7 @@ func matchNamedHosts(group *instancegroup.Group, present releasedHosts, want, ha
 		case named == 0:
 			// The platform already accepted a release to this size. The refresh warned.
 		default:
-			// Only a warning: an error here would block a destroy too.
+			// Warn here because an error would also block destroy.
 			match.stays = true
 			diags.AddAttributeWarning(path.Root(nameNodePool).AtMapKey(id), "The named instances don't match the pool's size",
 				fmt.Sprintf("Pool %q holds %d hosts and is configured for %d, and `release_instances` names %d of them. The apply can't release them and fails. %s",
