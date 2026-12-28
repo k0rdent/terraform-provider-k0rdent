@@ -66,6 +66,8 @@ func runSingleCommand(ctx context.Context, o *output, repo string, args []string
 		return checkRun(ctx, o, repo)
 	case "hardware":
 		return hardware(ctx, o, repo)
+	case "fake-drift":
+		return judgeSavedRuns(ctx, o, repo, args[1:])
 	case string(verifyFake), string(verifyKindRelease), string(verifyRelease):
 		return verifyCLIRecord(repo, recordCheck(arg(0)), arg(1), o.out)
 	case "stack-check":
@@ -78,7 +80,7 @@ func runSingleCommand(ctx context.Context, o *output, repo string, args []string
 	case "hash":
 		return printHash(o.msg, arg(1), cmpOr(arg(2), repo))
 	default:
-		return errors.New("usage: realapi run|hardware|verify|verify-kind-release [TREE]|verify-release [TREE]|hash fake|code|fake-list|code-list|hashing [TREE]|stack-check|api-version|capture-live-fixtures|live preflight|live run|storage validate|storage run")
+		return errors.New("usage: realapi run|hardware|fake-drift [RUN]|verify|verify-kind-release [TREE]|verify-release [TREE]|hash fake|code|fake-list|code-list|hashing [TREE]|stack-check|api-version|capture-live-fixtures|live preflight|live run|storage validate|storage run")
 	}
 }
 

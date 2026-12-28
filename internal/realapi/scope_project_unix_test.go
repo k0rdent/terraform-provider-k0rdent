@@ -59,9 +59,39 @@ func TestScopeProjectDestroysAfterFailureAndCancellation(t *testing.T) {
 	}
 }
 
+func recordScopeProject(t *testing.T, project *ScopeProject, uid string) {
+	t.Helper()
+	path := newSweepTestList(t, sweepTestEndpoint)
+	project.environment = map[string]string{HardwareSweepNames: path, HardwareSweepRun: sweepTestRun, "K0RDENT_ENDPOINT": sweepTestEndpoint}
+	if uid != "" {
+		o := SweepObject{Kind: "project", Parent: project.org, ID: "acc-run-token-scope", UID: uid}
+		if err := RecordSweepUID(sweepTestList(path, sweepTestEndpoint), o); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestScopeProjectNeedsRecordedUID(t *testing.T) {
+	t.Parallel()
+	for _, uid := range []string{"", "00000000-0000-4000-8000-0000000000cd"} {
+		project, runner := scopeProjectTestFixture(t)
+		recordScopeProject(t, project, uid)
+		runner.env = append(runner.env, "LOSE_STATE=1")
+		err := project.runScopeProject(t.Context(), runner, "acc-run-token-scope", func(string) error {
+			t.Fatal("the scope case ran after a failed apply")
+			return nil
+		})
+		calls, readErr := os.ReadFile(filepath.Join(runner.dir, "calls"))
+		if err == nil || !strings.Contains(err.Error(), "refusing to clean up project acc-run-token-scope") || readErr != nil || string(calls) != "apply\n" {
+			t.Errorf("with recorded UID %q got %v and calls %q (%v), want refusal before import", uid, err, calls, readErr)
+		}
+	}
+}
+
 func TestScopeProjectRecoversApplyWithoutState(t *testing.T) {
 	t.Parallel()
 	project, runner := scopeProjectTestFixture(t)
+	recordScopeProject(t, project, sweepTestUID)
 	runner.env = append(runner.env, "LOSE_STATE=1")
 	err := project.runScopeProject(t.Context(), runner, "acc-run-token-scope", func(string) error {
 		t.Error("the scope case ran after Terraform apply failed")
@@ -156,6 +186,7 @@ func TestScopeProjectDestroysFromStateDespiteTransientRead(t *testing.T) {
 func TestScopeProjectRetriesReadBeforeLostStateImport(t *testing.T) {
 	t.Parallel()
 	project, runner := scopeProjectFixture(t, "acc-run-token-scope", 2)
+	recordScopeProject(t, project, sweepTestUID)
 	runner.env = append(runner.env, "LOSE_STATE=1")
 	err := project.runScopeProject(t.Context(), runner, "acc-run-token-scope", func(string) error {
 		t.Error("the scope case ran after Terraform apply failed")
@@ -185,6 +216,14 @@ func scopeProjectTestFixture(t *testing.T) (*ScopeProject, *tfRun) {
 	return scopeProjectFixture(t, "acc-run-token-scope", 0)
 }
 
+type scopeProjectTransport struct{ http.Handler }
+
+func (s scopeProjectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	return w.Result(), nil
+}
+
 func scopeProjectFixture(t *testing.T, description string, unavailableRead int32) (*ScopeProject, *tfRun) {
 	t.Helper()
 	dir := t.TempDir()
@@ -197,7 +236,7 @@ func scopeProjectFixture(t *testing.T, description string, unavailableRead int32
 		t.Fatal(err)
 	}
 	var reads atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/regions/global/organizations/test-org/projects/acc-run-token-scope" {
 			t.Errorf("unexpected project path %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -217,10 +256,9 @@ func scopeProjectFixture(t *testing.T, description string, unavailableRead int32
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"id":"acc-run-token-scope","description":%q}`, description)
-	}))
-	t.Cleanup(server.Close)
-	api, err := k0rdent.New(server.URL)
+		fmt.Fprintf(w, `{"id":"acc-run-token-scope","description":%q,"uid":%q}`, description, sweepTestUID)
+	})
+	api, err := k0rdent.New(sweepTestEndpoint, k0rdent.WithTransport(scopeProjectTransport{handler}))
 	if err != nil {
 		t.Fatal(err)
 	}

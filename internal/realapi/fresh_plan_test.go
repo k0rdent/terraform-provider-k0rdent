@@ -1,9 +1,7 @@
 package realapi
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,11 +17,16 @@ const plainConfig = `resource "terraform_data" "a" {
 output "a" {
   value = "one"
 }
+check "always" {
+  assert {
+    condition     = path.module != ""
+    error_message = "no module"
+  }
+}
 `
 
-// A plan step that's judged by its saved plan passes a clean one only,
-// whatever Terraform's exit code. These are Terraform's own plans.
-func TestJudgedPlanRefusesEveryChange(t *testing.T) {
+// Terraform's own plans: only a clean one has no faults.
+func TestPlanFaultsOnTerraformsOwnPlans(t *testing.T) {
 	bin, err := terraformBin()
 	if err != nil {
 		if os.Getenv("CI") != "" {
@@ -77,18 +80,21 @@ func TestJudgedPlanRefusesEveryChange(t *testing.T) {
 				}
 				write(t, filepath.Join(dir, "main.tf"), changed)
 			}
-			var out bytes.Buffer
-			var said string
-			r := &tfRun{o: newOutput(&out, &out), bin: bin, dir: run, results: filepath.Join(run, "results"), env: environment}
-			err := r.step(t.Context(), "replan", dir, tfAction{operation: tfPlan, detailed: true, file: workerReplanFile, judge: func(raw []byte) error {
-				faults, _ := planFaults(raw, false)
-				if said = strings.Join(faults, ", "); said != "" {
-					return errors.New(said)
-				}
-				return nil
-			}})
-			if (err == nil) != (tc.want == "") || !strings.Contains(said, tc.want) {
-				t.Errorf("error %v, faults %q, want %q", err, said, tc.want)
+			plan := exec.Command(bin.Path(), "plan", "-input=false", "-out=x.tfplan")
+			plan.Dir, plan.Env = dir, environment
+			if raw, err := plan.CombinedOutput(); err != nil {
+				t.Fatalf("plan: %v\n%s", err, raw)
+			}
+			show := exec.Command(bin.Path(), "show", "-json", "x.tfplan")
+			show.Dir, show.Env = dir, environment
+			raw, err := show.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			faults, _ := planFaults(raw, false)
+			said := strings.Join(faults, ", ")
+			if (said == "") != (tc.want == "") || !strings.Contains(said, tc.want) {
+				t.Errorf("faults %q, want %q", said, tc.want)
 			}
 		})
 	}
@@ -144,9 +150,12 @@ func TestPlanFaultsSeparatesTheClaim(t *testing.T) {
 	drift := func(address string, before, after map[string]any) map[string]any {
 		return map[string]any{"address": address, "mode": "managed", "change": map[string]any{"actions": []any{"update"}, "before": before, "after": after}}
 	}
-	pod := func(version string, node, finalizers any, containers ...any) map[string]any {
-		return map[string]any{"id": "x", "metadata": []any{map[string]any{"resource_version": version, "finalizers": finalizers}},
+	pod := func(version string, node, annotations any, containers ...any) map[string]any {
+		return map[string]any{"id": "x", "metadata": []any{map[string]any{"resource_version": version, "annotations": annotations}},
 			"spec": []any{map[string]any{"node_name": node, "container": containers}}}
+	}
+	podDrift := func(before, after map[string]any) func(map[string]any) {
+		return func(p map[string]any) { p["resource_drift"] = []any{drift(podAddress, before, after)} }
 	}
 	for _, tc := range []struct {
 		name        string
@@ -154,15 +163,14 @@ func TestPlanFaultsSeparatesTheClaim(t *testing.T) {
 		pool, claim string
 	}{
 		{name: "clean"},
-		{name: "pod settles", edit: func(p map[string]any) {
-			p["resource_drift"] = []any{drift(podAddress, pod("1", "", nil, "a"), pod("2", "node-1", []any{}, "a"))}
-		}},
-		{"pod moves", func(p map[string]any) {
-			p["resource_drift"] = []any{drift(podAddress, pod("1", "node-1", nil, "a"), pod("2", "node-2", nil, "a"))}
-		}, "", "drifted in metadata spec"},
-		{"pod gains a container", func(p map[string]any) {
-			p["resource_drift"] = []any{drift(podAddress, pod("1", "n", nil, "a"), pod("1", "n", nil, "a", "b"))}
-		}, "", "drifted in spec"},
+		{name: "pod settles", edit: podDrift(pod("1", "n", nil, "a"), pod("2", "n", map[string]any{}, "a"))},
+		{name: "pod gets its node", edit: podDrift(pod("1", "", nil, "a"), pod("2", "n", nil, "a"))},
+		{"pod moves", podDrift(pod("1", "n", nil, "a"), pod("2", "m", nil, "a")), "", "spec[0].node_name"},
+		{"pod loses its node", podDrift(pod("1", "n", nil, "a"), pod("2", "", nil, "a")), "", "spec[0].node_name"},
+		{"pod gains an empty annotation", podDrift(pod("1", "n", map[string]any{}, "a"), pod("1", "n", map[string]any{"on": ""}, "a")), "", "metadata[0].annotations.on (key)"},
+		{"annotations become a string", podDrift(pod("1", "n", nil, "a"), pod("1", "n", "", "a")), "", "metadata[0].annotations"},
+		{"an empty list elsewhere", podDrift(pod("1", "n", nil), map[string]any{"id": nil, "metadata": pod("1", "n", nil)["metadata"], "spec": pod("1", "n", nil)["spec"]}), "", "id"},
+		{"pod gains a container", podDrift(pod("1", "n", nil, "a"), pod("1", "n", nil, "a", "b")), "", "drifted in spec[0].container"},
 		{"claim deleted by hand", func(p map[string]any) {
 			gone := drift(claimAddress, pod("1", "n", nil), nil)
 			jsonObject(t, gone["change"])["actions"] = []any{"delete"}
@@ -183,7 +191,7 @@ func TestPlanFaultsSeparatesTheClaim(t *testing.T) {
 		}, "output claim changes", ""},
 		{"pod stopped", func(p map[string]any) { list(p, "checks", 1)["status"] = "fail" }, "", "check.pod_running is fail"},
 		{"another check unknown", func(p map[string]any) { list(p, "checks", 2)["status"] = "unknown" }, "is unknown", ""},
-		{"no check results", func(p map[string]any) { p["checks"] = nil }, "", "check.claim_bound isn't in the plan"},
+		{"no check results", func(p map[string]any) { p["checks"] = nil }, "has no check results", "check.claim_bound isn't in the plan"},
 		{"deferred", func(p map[string]any) { p["deferred_changes"] = []any{map[string]any{}} }, "isn't complete", ""},
 		{"incomplete", func(p map[string]any) { p["complete"] = false }, "isn't complete", ""},
 		{"errored", func(p map[string]any) { p["errored"] = true }, "isn't complete", ""},

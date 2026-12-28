@@ -133,7 +133,7 @@ func (w walkthroughRun) applyPoolChange(ctx context.Context, dir, phase string, 
 		w.runner.failStep(step+"-tfvars", err)
 		return err
 	}
-	return w.runner.applyAndReplan(ctx, step, dir)
+	return w.applyAndReplan(ctx, step, dir)
 }
 
 // fillFromShipped starts from the shipped file, so new values replace the last
@@ -364,6 +364,9 @@ func (w walkthroughRun) runHardwareMetadata(ctx context.Context) error {
 	}
 	w.prefix += "-pool"
 	f, layout := w.hardwarePoolConfig()
+	if err := w.pinClusterType(ctx, &f); err != nil {
+		return err
+	}
 	if w.mode == hwReal {
 		if err := RecordWalkthroughNames(sweepListFromEnv(os.Getenv), fullEverything, metadataOnly(f)); err != nil {
 			return err
@@ -372,8 +375,8 @@ func (w walkthroughRun) runHardwareMetadata(ctx context.Context) error {
 	return w.runMetadata(ctx, hardwareMetadataDir, dir, metadataOnly(f), layout)
 }
 
-// hardwarePoolConfig is the full example's input on this side, and the pools
-// its cluster has here. The fake's catalog has pools of its own.
+// hardwarePoolConfig records the full example's inputs and cluster pools for
+// this run. The fake catalog can define different pools.
 func (w walkthroughRun) hardwarePoolConfig() (walkthrough.Tfvars, PoolWalkthroughLayout) {
 	f := walkthrough.Reader(fullEverything, w.prefix, w.key, w.pick)
 	w.hw.switches(&f, w.mode)
@@ -401,11 +404,17 @@ func (w walkthroughRun) runMetadata(ctx context.Context, name, dir string, f wal
 	if err := writePoolConfig(dir); err != nil {
 		return err
 	}
+	if w.hardware() {
+		if err := raiseTimeouts(dir, getenv("OPERATION_TIMEOUT")); err != nil {
+			return err
+		}
+	}
 	if err := f.Fill(fullEverything, dir); err != nil {
 		w.runner.failStep(name+"-tfvars", err)
 		return err
 	}
-	err := w.runner.applyAndReplan(ctx, name, dir)
+	w.build = f.Build
+	err := w.applyAndReplan(ctx, name, dir)
 	if err == nil {
 		err = w.checkPoolMetadata(ctx, dir, f, check)
 	}

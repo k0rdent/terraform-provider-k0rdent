@@ -47,8 +47,8 @@ printf '{"items":[{"metadata":{"name":"worker","uid":"replacement","labels":{"`+
 	var reads atomic.Int32
 	nodes := workloadTestNodes(t, dir, &reads)
 	pools := map[string]*walkthroughPool{"workers": {Count: 1, Value: "worker-updated"}}
-	if err := nodes.check(t.Context(), "cluster", "update", pools); err != nil {
-		t.Fatal(err)
+	if err := nodes.check(t.Context(), "cluster", "update", pools); err == nil || !strings.Contains(err.Error(), poolUpdateUnobserved) {
+		t.Fatalf("timed-out update: %v", err)
 	}
 	if nodes.updated {
 		t.Fatal("a replacement worker was counted as an in-place update")
@@ -248,13 +248,22 @@ printf '{"metadata":{"name":"worker","uid":"worker-uid","resourceVersion":"2"},"
 
 func workloadTestNodes(t *testing.T, dir string, reads *atomic.Int32) walkthroughNodes {
 	t.Helper()
+	return workloadTestNodesWith(t, dir, func(w http.ResponseWriter) {
+		if _, err := fmt.Fprintf(w, "token-%d", reads.Add(1)); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func workloadTestNodesWith(t *testing.T, dir string, respond func(http.ResponseWriter)) walkthroughNodes {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/auth/token") {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprint(w, `{"access_token":"fixture","token_type":"Bearer","expires_in":900}`)
 			return
 		}
-		_, _ = fmt.Fprintf(w, "token-%d", reads.Add(1))
+		respond(w)
 	}))
 	t.Cleanup(server.Close)
 	return walkthroughNodes{dir: dir, worker: "worker", seen: map[string]string{"worker-uid": "worker"},
@@ -277,4 +286,79 @@ func kubectlScript(t *testing.T, body string) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestPoolNodesRefreshesCredentialsAfterReadFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("REAL_API_NODE_WAIT", "10")
+	kubectlScript(t, `
+config=${1#--kubeconfig=}
+case "$(cat "$config")" in
+  token-1) echo 'connection refused' >&2; exit 1 ;;
+  token-2) printf '{"items":[{"metadata":{"name":"worker","uid":"worker-uid","labels":{"`+walkthroughPoolKey+`":"worker"}},"spec":{"taints":[{"key":"`+walkthroughPoolKey+`","value":"worker","effect":"PreferNoSchedule"}]}}]}' ;;
+  *) exit 1 ;;
+esac
+`)
+	var reads atomic.Int32
+	nodes := workloadTestNodes(t, dir, &reads)
+	pools := map[string]*walkthroughPool{"workers": {Count: 1, Value: "worker"}}
+	if err := nodes.check(t.Context(), "cluster", "create", pools); err != nil {
+		t.Fatal(err)
+	}
+	if reads.Load() != 2 {
+		t.Errorf("downloaded %d configs, want two", reads.Load())
+	}
+	checkNoKubeconfigs(t, dir)
+}
+
+func TestPoolNodesRetriesCredentialsServer(t *testing.T) {
+	for _, status := range []int{404, 408, 429, 500, 401, 403} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			t.Setenv("REAL_API_NODE_WAIT", "7")
+			kubectlScript(t, `printf '{"items":[]}'`)
+			var reads atomic.Int32
+			nodes := workloadTestNodesWith(t, t.TempDir(), func(w http.ResponseWriter) {
+				if n := reads.Add(1); n == 1 || status == 403 {
+					w.Header().Set("Retry-After", "1")
+					w.WriteHeader(status)
+				}
+			})
+			err := nodes.check(t.Context(), "cluster", "create", nil)
+			if status == 403 {
+				if err == nil || !strings.Contains(err.Error(), fmt.Sprint(status)) || reads.Load() != 1 {
+					t.Errorf("authorization failure: got %v after %d downloads", err, reads.Load())
+				}
+			} else if err != nil || reads.Load() != 2 {
+				t.Errorf("temporary failure: got %v after %d downloads", err, reads.Load())
+			}
+		})
+	}
+}
+
+// TestPoolNodesWaitsForAccessOnlySoLong checks that a new cluster can reject
+// credentials briefly but fails the check if rejection continues until the
+// deadline.
+func TestPoolNodesWaitsForAccessOnlySoLong(t *testing.T) {
+	for _, tc := range []struct {
+		name, script string
+		pass         bool
+	}{
+		{"roles come late", `[ -f "$WORKLOAD_TEST_DIR/refused" ] || { touch "$WORKLOAD_TEST_DIR/refused"; echo 'Error from server (Forbidden)' >&2; exit 1; }
+printf '{"items":[]}'`, true},
+		{"refused for good", `echo 'Error from server (Unauthorized)' >&2; exit 1`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("WORKLOAD_TEST_DIR", t.TempDir())
+			t.Setenv("REAL_API_NODE_WAIT", "5")
+			kubectlScript(t, tc.script)
+			var reads atomic.Int32
+			nodes := workloadTestNodes(t, dir, &reads)
+			err := nodes.check(t.Context(), "cluster", "create", nil)
+			if (err == nil) != tc.pass || !tc.pass && !strings.Contains(err.Error(), "Unauthorized") || reads.Load() < 2 {
+				t.Errorf("got %v after %d downloads", err, reads.Load())
+			}
+			checkNoKubeconfigs(t, dir)
+		})
+	}
 }

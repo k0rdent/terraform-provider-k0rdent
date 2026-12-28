@@ -3,6 +3,7 @@ package realapi
 import (
 	"cmp"
 	"fmt"
+	"path"
 	"slices"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -17,6 +18,32 @@ type PoolWalkthroughLayout struct {
 }
 
 func (l PoolWalkthroughLayout) Peak() int64 { return max(l.Baseline, l.Create, l.Grow) }
+
+// MachineNeeds gives the most machines of each type the full walkthrough
+// needs in any one of its baseline, create and growth steps.
+func (l PoolWalkthroughLayout) MachineNeeds(pools []k0rdent.ClusterTypeNodePool) map[string]int64 {
+	pools = sortedPools(pools)
+	counts, host := baselinePools(pools)
+	peak, create, grow := map[string]int64{}, map[string]int64{}, map[string]int64{}
+	for _, p := range pools {
+		kind := path.Base(p.MachineType)
+		n := counts[p.Id]
+		peak[kind] += int64(n + hostPoolCount(p, host))
+		initial, grown := n, n
+		switch p.Id {
+		case l.Primary:
+			initial, grown = l.Initial, l.Grown
+		case l.Secondary:
+			initial = l.Second
+		}
+		create[kind] += int64(initial)
+		grow[kind] += int64(grown)
+	}
+	for kind := range peak {
+		peak[kind] = max(peak[kind], create[kind], grow[kind])
+	}
+	return peak
+}
 
 func poolMinimum(p k0rdent.ClusterTypeNodePool) int {
 	if p.NodeCountMin == nil {
@@ -106,7 +133,7 @@ func PlanPoolWalkthrough(pools []k0rdent.ClusterTypeNodePool, cluster, hosts boo
 		layout.Skip = "no worker-role pool can run a node within its bounds and project quota"
 		return layout
 	}
-	// Naming the control plane must not increase the catalog reservation.
+	// Naming the control plane mustn't increase the catalog reservation.
 	for _, p := range pools {
 		if p.Role == k0rdent.NodePoolRoleControlPlane && poolDefault(p) >= 1 && poolMinimum(p) <= 1 && poolFits(p, 1) {
 			layout.Control = p.Id

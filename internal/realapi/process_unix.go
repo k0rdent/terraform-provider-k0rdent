@@ -19,3 +19,12 @@ func checkDirectoryOwnership(dir string, st os.FileInfo) error {
 func setProcessGroup(cmd *exec.Cmd, ownGroup bool) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: ownGroup}
 }
+
+// killProcess stops the command. If the command has its own process group, it
+// also stops processes in that group.
+func killProcess(cmd *exec.Cmd) error {
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	return cmd.Process.Kill()
+}

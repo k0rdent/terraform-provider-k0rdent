@@ -2,6 +2,7 @@ package realapi
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -211,6 +212,10 @@ type tfRun struct {
 	heartbeat     time.Duration
 	inventory     *destroyInventory
 	sweepEndpoint string
+	hardware      bool
+	readRetry     retryWindow
+	lost          map[string]bool // directories a destroy found without a readable state
+	until         time.Time       // when set, no command goes on after it
 	// Two interrupts make Terraform exit at once and can lose state, so ctrl-C reaches only the runner.
 	ownGroup bool
 }
@@ -229,41 +234,62 @@ func (r *tfRun) sayAt(format string, args ...any) {
 }
 
 func (r *tfRun) step(ctx context.Context, name, sub string, action tfAction) error {
+	_, err := r.stepWithDetail(ctx, name, sub, action)
+	return err
+}
+
+func (r *tfRun) stepWithDetail(ctx context.Context, name, sub string, action tfAction) (string, error) {
 	if err := sleep(ctx, r.pace); err != nil {
-		return errStopped
+		return "", errStopped
 	}
+	start := time.Now()
+	if r.lost != nil && action.operation == tfDestroy && !stateReadable(sub) {
+		r.lost[sub] = true // a destroy passes without one, and leaves an empty one behind
+	}
+	result, retried := r.runStep(ctx, name, sub, action)
+	label, log := filepath.Base(r.dir)+"/"+name, filepath.Join(r.dir, name+".log")
+	code := exitCode(result.err)
+	appendLine(filepath.Join(r.dir, "steps"), fmt.Sprintf("%s %d", name, code))
+	if !result.started {
+		r.result("FAIL", label, result.err.Error()+retried)
+		return retried, result.err
+	}
+	return retried, r.reportStep(label, log, start, code, result.stopped, retried)
+}
+
+type stepAttempt struct {
+	started, stopped bool
+	err              error
+}
+
+func (r *tfRun) attemptStep(ctx context.Context, name, sub string, action tfAction) stepAttempt {
 	log := filepath.Join(r.dir, name+".log")
 	label := filepath.Base(r.dir) + "/" + name
 	f, err := openRunFile(r.dir, name+".log", os.O_CREATE|os.O_TRUNC|os.O_WRONLY)
 	if err != nil {
-		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
-		r.result("FAIL", label, err.Error())
-		return err
+		return stepAttempt{err: err}
 	}
-	defer func() { _ = f.Close() }()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			r.o.warn("could not close %s: %v", log, closeErr)
+		}
+	}()
 	args, err := action.args(true)
 	if err != nil {
-		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
-		r.result("FAIL", label, err.Error())
-		return err
+		return stepAttempt{err: err}
 	}
 	if err = r.bin.Check(); err != nil {
-		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
-		r.result("FAIL", label, err.Error())
-		return err
+		return stepAttempt{err: err}
 	}
 	// #nosec G204 -- TerraformCLI checks the selected file identity, size, modification time and mode. tfAction fixes the Terraform operations and validates variables, targets, import operands and plan filenames.
 	cmd := exec.Command(r.bin.Path(), args...)
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = sub, r.env, f, f
 	receipt, lost := context.WithCancelCause(context.Background())
 	defer lost(nil)
-	closeProxy, err := startSweepProxy(cmd, action, r.sweepEndpoint, lost, func(err error) {
-		r.o.warn("%s: %v", label, err)
-	})
+	warnStep := func(err error) { r.o.warn("%s: %v", label, err) }
+	closeProxy, err := startSweepProxy(cmd, action, r.sweepEndpoint, lost, warnStep)
 	if err != nil {
-		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
-		r.result("FAIL", label, err.Error())
-		return err
+		return stepAttempt{err: err}
 	}
 	setProcessGroup(cmd, r.ownGroup)
 	start := time.Now()
@@ -272,29 +298,24 @@ func (r *tfRun) step(ctx context.Context, name, sub string, action tfAction) err
 	}
 	if err = cmd.Start(); err != nil {
 		closeProxy()
-		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
-		r.result("FAIL", label, err.Error())
-		return err
+		return stepAttempt{err: err}
 	}
-	stopped, err := r.waitStep(ctx, receipt, cmd, label, log, start)
+	limit, err := r.stepLimit(action.operation, sub)
+	if err != nil {
+		warnStep(err)
+	}
+	stopped, err := r.waitStep(ctx, receipt.Done(), cmd, label, log, start, limit.before(r.until))
 	closeProxy()
 	if lostErr := context.Cause(receipt); lostErr != nil {
-		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
-		r.result("FAIL", label, lostErr.Error())
-		r.o.warn("%s: %v", label, lostErr)
-		return lostErr
+		warnStep(lostErr)
+		return stepAttempt{err: lostErr} // never repeated
 	}
-	code := exitCode(err)
-	if action.judge != nil && !stopped && (code == 0 || code == 2) {
-		code = r.judgePlan(sub, action, f)
-	}
-	appendLine(filepath.Join(r.dir, "steps"), fmt.Sprintf("%s %d", name, code))
-	return r.reportStep(label, log, start, code, stopped)
+	return stepAttempt{started: true, stopped: stopped, err: err}
 }
 
-func (r *tfRun) waitStep(ctx, receipt context.Context, cmd *exec.Cmd, label, log string, start time.Time) (bool, error) {
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+func (r *tfRun) waitStep(ctx context.Context, lost <-chan struct{}, cmd *exec.Cmd, label, log string, start time.Time, limit commandLimit) (bool, error) {
+	watch := supervise(cmd, limit, lost, func(format string, args ...any) { r.o.warn(label+": "+format, args...) })
+	defer watch.stop()
 	var tick <-chan time.Time
 	if r.heartbeat > 0 {
 		t := time.NewTicker(r.heartbeat)
@@ -302,61 +323,36 @@ func (r *tfRun) waitStep(ctx, receipt context.Context, cmd *exec.Cmd, label, log
 		tick = t.C
 	}
 	stopped := false
-	cancelled, failed := ctx.Done(), receipt.Done()
+	cancelled := ctx.Done()
 	for {
 		select {
-		case err := <-done:
+		case err := <-watch.done:
 			return stopped, err
 		case <-tick:
 			r.sayAt("  %s: %s so far, %s", label, took(time.Since(start)), stillDoing(log))
 		case <-cancelled:
 			r.o.say("stopping Terraform in %s before the cleanup. Ctrl-C again leaves everything in place.", label)
-			interruptTerraform(cmd, r.o)
-			stopped = true
-			cancelled, failed = nil, nil
-		case <-failed:
-			interruptTerraform(cmd, r.o)
-			cancelled, failed = nil, nil
+			watch.interrupt()
+			stopped, cancelled = true, nil
 		}
 	}
 }
 
-func interruptTerraform(cmd *exec.Cmd, o *output) {
-	if err := cmd.Process.Signal(os.Interrupt); err != nil {
-		o.warn("could not interrupt Terraform: %v", err)
-	}
-}
-
-// judgePlan decides by the saved plan, not by the exit code. Terraform exits 2
-// for the read of a check block's own data source, which every plan repeats,
-// and 0 with drift or a failed check.
-func (r *tfRun) judgePlan(dir string, action tfAction, log io.Writer) int {
-	raw, err := r.output(dir, tfAction{operation: tfShow, file: action.file})
-	if err == nil {
-		err = action.judge(raw)
-	}
-	if err != nil {
-		_, _ = fmt.Fprintf(log, "\nError: the plan isn't clean: %v\n", err)
-		return 2
-	}
-	return 0
-}
-
-func (r *tfRun) reportStep(label, log string, start time.Time, code int, stopped bool) error {
+func (r *tfRun) reportStep(label, log string, start time.Time, code int, stopped bool, retried string) error {
 	switch {
 	case stopped:
-		r.result("STOP", label, "interrupted")
+		r.result("STOP", label, "interrupted"+retried)
 		return errStopped
 	case r.results == "":
 	case code == 0:
 		r.sayAt("%s passed in %s", label, took(time.Since(start)))
-		r.result("PASS", label, took(time.Since(start)))
+		r.result("PASS", label, took(time.Since(start))+retried)
 	default:
 		r.sayAt("%s FAILED (exit %d) after %s. Log: %s", label, code, took(time.Since(start)), log)
 		for _, l := range firstErrors(log, 3) {
 			r.o.say("     %s", l)
 		}
-		r.result("FAIL", label, fmt.Sprintf("exit %d after %s, %s", code, took(time.Since(start)), log))
+		r.result("FAIL", label, fmt.Sprintf("exit %d after %s, %s", code, took(time.Since(start)), log)+retried)
 	}
 	if code != 0 {
 		return fail("%s exited %d. Log: %s", label, code, log)
@@ -369,19 +365,39 @@ func (r *tfRun) output(dir string, action tfAction) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := r.bin.Check(); err != nil {
+	if err = r.bin.Check(); err != nil {
 		return nil, err
 	}
 	// #nosec G204 -- TerraformCLI checks the selected file identity, size, modification time and mode. tfAction supplies fixed read and state operations with checked output names, state addresses and plan filenames.
 	cmd := exec.Command(r.bin.Path(), args...)
 	cmd.Dir, cmd.Env = dir, r.env
-	return cmd.Output()
+	limit, err := limitFor(action.operation)
+	if err != nil {
+		return nil, err
+	}
+	setProcessGroup(cmd, r.ownGroup)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err = cmd.Start(); err != nil {
+		return nil, err
+	}
+	watch := supervise(cmd, limit.before(r.until), nil, r.o.warn)
+	defer watch.stop()
+	err = <-watch.done
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+		exit.Stderr = stderr.Bytes() // as exec.Cmd.Output reports it
+	}
+	return stdout.Bytes(), err
 }
 
 func (r *tfRun) result(status, step, detail string) {
 	if r.results != "" {
-		appendLine(r.results, strings.TrimRight(fmt.Sprintf("%-5s %-40s %s", status, step, detail), " "))
+		appendLine(r.results, resultText(status, step, detail))
 	}
+}
+
+func resultText(status, step, detail string) string {
+	return strings.TrimRight(fmt.Sprintf("%-5s %-40s %s", status, step, detail), " ")
 }
 
 func exitCode(err error) int {
@@ -479,17 +495,9 @@ const maxResponseBytes = 16 << 20
 
 func get(ctx context.Context, call func(context.Context) (*http.Response, error)) ([]byte, error) {
 	for try := 1; ; try++ {
-		resp, err := call(ctx)
-		var body []byte
+		resp, body, err := readResponse(ctx, call)
 		if err == nil {
-			body, err = io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-			_ = resp.Body.Close()
-			if err == nil && len(body) > maxResponseBytes {
-				err = fail("API response body exceeds %d bytes", maxResponseBytes)
-			}
-			if err == nil {
-				err = k0rdent.CheckResponse(resp, body)
-			}
+			err = k0rdent.CheckResponse(resp, body)
 		}
 		var api *k0rdent.APIError
 		if try < 3 && errors.As(err, &api) && api.StatusCode == http.StatusTooManyRequests {
@@ -504,4 +512,20 @@ func get(ctx context.Context, call func(context.Context) (*http.Response, error)
 		}
 		return body, err
 	}
+}
+
+func readResponse(ctx context.Context, call func(context.Context) (*http.Response, error)) (*http.Response, []byte, error) {
+	resp, err := call(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	closeErr := resp.Body.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return resp, body, err
+	}
+	if len(body) > maxResponseBytes {
+		return resp, body, fail("API response body exceeds %d bytes", maxResponseBytes)
+	}
+	return resp, body, nil
 }

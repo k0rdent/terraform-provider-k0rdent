@@ -23,7 +23,16 @@ fake internal/realapi/check.go
 fake internal/realapi/capture.go
 fake internal/realapi/coverage.go
 fake internal/realapi/cli.go
+fake internal/realapi/fake_drift.go
 fake internal/realapi/hardware.go
+fake internal/realapi/hardware_expected.go
+fake internal/realapi/hardware_final.go
+fake internal/realapi/hardware_limits.go
+fake internal/realapi/hardware_outputs.go
+fake internal/realapi/hardware_planned.go
+fake internal/realapi/hardware_reads.go
+fake internal/realapi/hardware_retry.go
+fake internal/realapi/hardware_settle.go
 fake internal/realapi/hardware_names.go
 fake internal/realapi/hardware_sweep_records.go
 fake internal/realapi/hardware_walkthrough.go

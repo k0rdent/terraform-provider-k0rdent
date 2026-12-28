@@ -84,8 +84,9 @@ func TestClaimGoesBeforeTheCluster(t *testing.T) {
 	}
 }
 
-// The claim's part of the example has to arrive whole, on the full example's
-// cluster, and leave nothing behind when only the connection is kept.
+// TestStorageClaimConfigFollowsTheExample checks that the full example's
+// cluster gets all the claim resources and that keeping only the connection
+// removes those resources.
 func TestStorageClaimConfigFollowsTheExample(t *testing.T) {
 	example, err := readTreeFile(filepath.Join("../..", storageExample), "main.tf")
 	if err != nil {
@@ -122,6 +123,14 @@ func TestStorageClaimConfigFollowsTheExample(t *testing.T) {
 	if _, _, err := storageClaimConfig([]byte("locals {}\n"), false); err == nil {
 		t.Error("an example without the hand-off was accepted")
 	}
+	t.Run("pod sleep changed", func(t *testing.T) {
+		changed := strings.Replace(string(example), exampleSleep, "exec sleep 3601", 1)
+		config, override, err := storageClaimConfig([]byte(changed), false)
+		want := "the storage example's pod no longer runs " + exampleSleep
+		if err == nil || err.Error() != want || config != "" || override != "" {
+			t.Fatalf("got config %q, override %q, error %v, want empty outputs and %q", config, override, err, want)
+		}
+	})
 }
 
 func TestStorageClaimSwitch(t *testing.T) {
@@ -210,7 +219,10 @@ func wantResults(t *testing.T, results string, want ...string) {
 }
 
 func TestClusterIsMadeAloneWhenInitFails(t *testing.T) {
-	c, results := workerWithStub(t, `case "$1" in init|show) exit 1 ;; *) exit 0 ;; esac`)
+	c, results := workerWithStub(t, `case "$*" in
+show*planned.tfplan) echo '{"format_version":"1.2"}' ;;
+init*|show*) exit 1 ;;
+esac`)
 	c.create(t.Context())
 	wantResults(t, results(), "FAIL "+workerInit, "FAIL "+workerApply, "FAIL "+claimMade, "PASS "+workerAlone)
 	if !c.passed[workerReady] || hasStorageClaim(c.dir) {
@@ -222,7 +234,10 @@ func TestBoundVolumeCountsWithoutThePod(t *testing.T) {
 	const state = `{"format_version":"1.0","values":{"root_module":{"resources":[
 {"address":"` + claimAddress + `","mode":"managed","type":"kubernetes_persistent_volume_claim_v1","values":{"spec":[{"volume_name":"pv-1","storage_class_name":"standard"}]}},
 {"address":"` + podAddress + `","mode":"managed","type":"kubernetes_pod_v1","tainted":true,"values":{}}]}}}`
-	c, results := workerWithStub(t, `case "$1" in apply) exit 1 ;; show) cat <<'EOF'
+	c, results := workerWithStub(t, `case "$*" in
+show*planned.tfplan) echo '{"format_version":"1.2"}' ;;
+apply*) exit 1 ;;
+show*) cat <<'EOF'
 `+state+`
 EOF
 esac`)
@@ -230,44 +245,64 @@ esac`)
 	wantResults(t, results(), "FAIL "+workerApply, "FAIL "+claimMade, "PASS "+claimBound, "FAIL "+claimChecks)
 }
 
-// Growth that brings the updated labels along isn't the growth of a pool that
-// already had them.
+// TestGrowthNeedsUpdatedLabelsFirst checks that the pool already has the
+// updated labels when growth starts. Applying labels during growth wouldn't
+// test whether the pool keeps them.
 func TestGrowthNeedsUpdatedLabelsFirst(t *testing.T) {
-	c, results := workerWithStub(t, `exit 1`)
-	c.mode, c.passed[workerTargets] = hwFake, true
+	c, results := workerWithStub(t, `case "$*" in
+output*) echo '{"workers":{}}' ;;
+show*planned.tfplan) echo '{"format_version":"1.2"}' ;;
+show*) exit 1 ;;
+esac`)
+	c.mode, c.passed[workerReady] = hwFake, true
 	c.examples = "../../examples/walkthrough"
 	f := walkthrough.Reader(fullEverything, "test", "key", walkthrough.Picks{Region: "r", ClusterType: "t", Filtered: "t", Project: "p", Organization: "o"})
 	c.layout = newPoolCheck(f, PoolWalkthroughLayout{Primary: "workers", Control: "cp", Initial: 1, Grown: 2})
-	c.vars, c.pools = f, map[string]*walkthroughPool{"workers": {Count: 1}}
+	c.vars = f
 	c.checkLabels(t.Context())
-	c.passed[workerTargets] = true
 	c.grow(t.Context())
-	wantResults(t, results(), "FAIL "+poolStep+"grow-apply")
+	wantResults(t, results(), "PASS "+poolStep+"update-apply", "FAIL "+poolStep+"update-state", "FAIL "+poolStep+"grow-apply")
+	if _, checked := c.passed[poolStep+"update-state"]; !checked || c.passed[growServers] || c.passed[poolStep+"grow-apply"] {
+		t.Errorf("growth needs a successful label check:\n%s", results())
+	}
 	if !strings.Contains(results(), "needs "+labelsUpdated) {
 		t.Errorf("growth didn't wait for the labels:\n%s", results())
 	}
 }
 
 func TestClaimHasToHoldInEveryPlan(t *testing.T) {
-	c := &workerCluster{passed: map[string]bool{claimMade: true}}
-	if err := c.judge("first")(claimPlanJSON(t, nil)); err != nil {
-		t.Fatal(err)
-	}
+	c := &workerCluster{}
+	c.noteClaim("first-replan", nil)
 	if _, err := c.claimHeld("first"); err != nil {
 		t.Errorf("a clean plan failed the claim: %v", err)
 	}
 	if _, err := c.claimHeld("last"); err == nil {
 		t.Error("the claim passed without the last plan")
 	}
-	stopped := claimPlanJSON(t, func(plan map[string]any) {
-		plan["checks"] = []any{map[string]any{"address": map[string]any{"to_display": claimCheck}, "status": "pass"},
-			map[string]any{"address": map[string]any{"to_display": podCheck}, "status": "fail"}}
-	})
-	if err := c.judge("last")(stopped); err != nil {
-		t.Errorf("a stopped pod failed the pools' plan: %v", err)
-	}
+	c.noteClaim("last-replan", []string{"check.pod_running is fail"})
 	if _, err := c.claimHeld("last"); err == nil || !strings.Contains(err.Error(), "last: check.pod_running is fail") {
 		t.Errorf("a stopped pod passed the claim: %v", err)
+	}
+}
+
+// TestPlanTellsTheClaimApart checks that a stopped pod fails the claim check
+// while the pool check passes. Without the claim context, the same plan fails.
+func TestPlanTellsTheClaimApart(t *testing.T) {
+	plan := restPlan(t)
+	plan = strings.Replace(plan, `"checks":[`, `"checks":[{"address":{"to_display":"check.pod_running"},"status":"fail"},`, 1)
+	for _, claim := range []bool{true, false} {
+		dir := t.TempDir()
+		write(t, filepath.Join(dir, "plan.json"), plan)
+		r := &tfRun{dir: dir, bin: testTerraformCLI(t, stub(t, t.TempDir(), "tf", "cat plan.json"))}
+		w := walkthroughRun{runner: r, mode: hwReal, hw: &hwRun{land: lateLandscape()}}
+		if claim {
+			w.onClaim = func(string, []string) {}
+		}
+		judged := w.inspectPlan(t.Context(), r, dir, "x.tfplan", nil)
+		why, told := judged.why, judged.claim
+		if claim && (len(why) != 0 || len(told) != 1) || !claim && len(why) == 0 {
+			t.Errorf("claim %t: reasons %q, told %q", claim, why, told)
+		}
 	}
 }
 
@@ -332,5 +367,25 @@ func TestGrowthIsExactlyOneToTwo(t *testing.T) {
 		if _, err := growthShown(tc.layout); (err == nil) != tc.ok {
 			t.Errorf("%+v: error %v, want pass %t", tc.layout, err, tc.ok)
 		}
+	}
+}
+
+func TestWorkerClaimProofIncludesTerraformRetries(t *testing.T) {
+	cluster := resourceName("kubernetes_cluster") + ".this[0]"
+	state := fmt.Sprintf(`{"format_version":"1.0","values":{"root_module":{"resources":[{"address":%q},{"address":%q},{"address":%q}]}}}`, cluster, claimAddress, podAddress)
+	c, _ := workerWithStub(t, fmt.Sprintf(`case "$1" in
+show) printf '%%s\n' '%s' ;;
+destroy) printf '%%s\n' '%s: Destroying...' ;;
+esac`, state, cluster))
+	write(t, filepath.Join(c.runner.dir, workerApply+"-try-1.log"), cluster+": Creation complete\n"+claimAddress+": Creation complete\n")
+	write(t, filepath.Join(c.runner.dir, workerApply+".log"), podAddress+": Creation complete\n")
+	write(t, filepath.Join(c.runner.dir, workerDestroy+"-try-1.log"), podAddress+": Destruction complete\n"+claimAddress+": Destruction complete\n")
+	if _, err := c.checkClaimMade(); err != nil {
+		t.Error(err)
+	}
+	c.mode, c.passed[claimMade] = hwFake, true
+	c.destroy(t.Context())
+	if !c.passed[claimDestroyed] {
+		t.Error("the destroy didn't recognize the claim and pod deletions from its first try")
 	}
 }

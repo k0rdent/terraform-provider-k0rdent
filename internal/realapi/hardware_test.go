@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -134,6 +135,9 @@ func TestHardwareStepsPassedRequiresBothWalkthroughJournals(t *testing.T) {
 //
 //   - a run that passes writes ci/real-api/hardware-record.json, naming the
 //     resources it created, and prints a line while Terraform waits.
+//   - a run can pass when the landscape returns a field the fake omits. The
+//     record doesn't qualify as release evidence. Once the list accepts the
+//     field, recheck the recording only for the original provider.
 //   - runs with no share types record the other resources, with both worker minima.
 //   - a run with REAL_API_BUILD_OFF="cluster vpc_peering file_store" runs the
 //     instance group alone, grows it by one, and merges what it covers into a
@@ -174,6 +178,10 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 	t.Run("passes", func(t *testing.T) {
 		t.Parallel()
 		checkPassingHardwareRun(t, s("pass", "50ms", "5s"))
+	})
+	t.Run("fake drift alone", func(t *testing.T) {
+		t.Parallel()
+		checkDriftDoesNotFailTheRun(t, s("drift", "50ms", "1s"))
 	})
 	for _, minimum := range []int{0, 1} {
 		t.Run(fmt.Sprintf("zero-share-types/minimum-%d", minimum), func(t *testing.T) {
@@ -338,6 +346,9 @@ func checkHardwareRunWithoutShareTypes(t *testing.T, sc *scenario, minimum int) 
 	sc.clusterType = fmt.Sprintf("walkthrough-one-worker-minimum-%d", minimum)
 	seedHardwareClusterType(t, sc, minimum)
 	sc.withoutShareTypes(t)
+	sc.withLateEndpoint(t)
+	// Each of these would leave something out of the run or its plans.
+	sc.extra = map[string]string{"TF_VAR_subnets": "{}", "TF_VAR_quota_checks": "false", "TF_CLI_ARGS_plan": "-refresh=false", envVar("OPERATION_TIMEOUT"): "5h"}
 	sc.run(t)
 	if code := sc.wait(); code != 0 {
 		t.Fatalf("worker minimum %d: hardware mode exited %d:\n%s", minimum, code, sc.output())
@@ -345,6 +356,12 @@ func checkHardwareRunWithoutShareTypes(t *testing.T, sc *scenario, minimum int) 
 	sc.passed("preflight", "real/look", "real/full-everything-apply", "real/full-everything-replan",
 		"real/full-everything-destroy", "fake drift", "record")
 	checkHardwarePoolSteps(t, sc)
+	sc.says(`full-everything-replan: .*api_endpoint has (\S+), want https://`, "real/full-everything-replan: plan [0-9]+ is quiet and complete, after [1-9][0-9]* refreshes")
+	for _, dir := range []string{fullEverything, hardwareMetadataDir} {
+		if got := strings.Count(sc.read("real", filepath.Join(dir, "main.tf")), `create = "5h"`); got != 2 {
+			t.Errorf("%s gives %d resources the run's time limit, want 2", dir, got)
+		}
+	}
 	checkUnmodifiedHardwareLook(t, sc)
 	sc.says(regexp.QuoteMeta(UpgradeStorageSkip))
 	sc.leftNothing()
@@ -383,6 +400,71 @@ func (sc *scenario) withoutShareTypes(t *testing.T) {
 		}
 		proxy.ServeHTTP(w, r)
 	}))
+	t.Cleanup(land.Close)
+	sc.landURL, sc.host = land.URL, strings.TrimPrefix(land.URL, "http://")
+}
+
+// withLateEndpoint reports a cluster's API endpoint once the apply that created
+// the cluster has ended, so its state has none.
+func (sc *scenario) withLateEndpoint(t *testing.T) {
+	t.Helper()
+	upstream, err := url.Parse(sc.landURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream) }, ModifyResponse: func(resp *http.Response) error {
+		path := resp.Request.URL.Path
+		if resp.Request.Method != http.MethodGet || filepath.Base(filepath.Dir(path)) != "clusters" || resp.StatusCode != http.StatusOK {
+			return nil
+		}
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return err
+		}
+		var cluster map[string]any
+		if err = json.Unmarshal(raw, &cluster); err != nil {
+			return err
+		}
+		apply := fullEverything + "-apply.log"
+		if strings.HasSuffix(path, "-pool-walkthrough") {
+			apply = workerApply + ".log"
+		}
+		control, ok := cluster["controlPlane"].(map[string]any)
+		switch {
+		case !ok || cluster["state"] != "active":
+		case !strings.Contains(sc.read("real", apply), "Apply complete"):
+			delete(control, "endpoint")
+		default:
+			// The endpoint is the one the cluster's credentials name.
+			token := strings.TrimPrefix(resp.Request.Header.Get("Authorization"), "Bearer ")
+			var status int
+			var config []byte
+			for range 10 { // the fake answers 404 for the first reads
+				if status, config, err = call(token, http.MethodGet, upstream.String()+path+"/kubeconfig", nil); err != nil {
+					return err
+				}
+				if status != http.StatusNotFound {
+					break
+				}
+			}
+			if status == http.StatusOK {
+				server, _, accessErr := clusterAccess(config)
+				if accessErr != nil {
+					return accessErr
+				}
+				control["endpoint"] = map[string]any{"url": server}
+			} else {
+				delete(control, "endpoint") // not there yet either
+			}
+		}
+		if raw, err = json.Marshal(cluster); err != nil {
+			return err
+		}
+		resp.Body, resp.ContentLength = io.NopCloser(bytes.NewReader(raw)), int64(len(raw))
+		resp.Header.Set("Content-Length", strconv.Itoa(len(raw)))
+		return nil
+	}}
+	land := httptest.NewServer(proxy)
 	t.Cleanup(land.Close)
 	sc.landURL, sc.host = land.URL, strings.TrimPrefix(land.URL, "http://")
 }
@@ -586,6 +668,7 @@ func checkInterruptedHardwareRun(t *testing.T, sc *scenario) {
 
 func checkHardwareRunAfterLandscapeLoss(t *testing.T, sc *scenario) {
 	t.Helper()
+	sc.extra = map[string]string{readWaitVariable: "10"}
 	sc.start(t)
 	sc.midCreate()
 	sc.stopLand()
@@ -695,8 +778,8 @@ func TestHardwarePreflightAcceptsNullClusters(t *testing.T) {
 			if _, writeErr := w.Write([]byte(`{"clusters":null}`)); writeErr != nil {
 				t.Errorf("writing test response: %v", writeErr)
 			}
-		case "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions":
-			if _, writeErr := w.Write([]byte(`{"versions":[{"versionId":"v1","status":"available"}]}`)); writeErr != nil {
+		case "/v1/regions/us-texas-1/compute/cluster-types/gpu-training":
+			if _, writeErr := w.Write([]byte(`{"versionId":"11111111-1111-1111-1111-111111111111","status":"available"}`)); writeErr != nil {
 				t.Errorf("writing test response: %v", writeErr)
 			}
 		default:
@@ -851,7 +934,8 @@ type scenario struct {
 	work, tree, name, latency, poll       string
 	dir, repo, record, out, landURL, host string
 	off, clusterType                      string
-	rejectNodes                           bool
+	rejectNodes, surprise                 bool
+	poolDownloads                         atomic.Int32 // the plan check of the pool cluster comes first, the Node check second
 	extra                                 map[string]string
 	secrets                               map[string]string
 	cmd, land                             *exec.Cmd
@@ -896,12 +980,22 @@ func (sc *scenario) withQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream) }}
+	pool := func(r *http.Request) bool { return strings.HasSuffix(r.URL.Path, "-pool-walkthrough/kubeconfig") }
+	proxy.ModifyResponse = func(r *http.Response) error {
+		if r.StatusCode == http.StatusOK && pool(r.Request) {
+			sc.poolDownloads.Add(1)
+		}
+		if sc.surprise {
+			return addUnknownField(r)
+		}
+		return nil
+	}
 	land := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/v1/regions/global/organizations/org-demo/projects/demo/quota":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprint(w, `{"dimensions":[{"dimension":"node_count","unit":"count","enforced":true,"overLimit":false,"limit":12,"used":0,"headroom":12,"bindingScope":"tenant","scopes":[{"scope":"tenant","targetId":"org-demo","limit":12,"used":0,"headroom":12,"overLimit":false}]}]}`)
-		case sc.rejectNodes && strings.HasSuffix(r.URL.Path, "/kubeconfig"):
+		case sc.rejectNodes && pool(r) && sc.poolDownloads.Load() > 0:
 			http.Error(w, "Forbidden: do not leak this credential", http.StatusForbidden)
 		default:
 			proxy.ServeHTTP(w, r)
