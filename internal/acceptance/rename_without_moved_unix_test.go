@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
 
@@ -57,7 +59,7 @@ resource "terraform_data" "gate" {
 
 // applyWithTheDeleteDuringTheTakeover starts the delete at the old address
 // while the takeover update is pending. It delays the update response until
-// Terraform reports the outcome of the delete.
+// the delete has begun and had time to end by mistake.
 func (r unmovedRename) applyWithTheDeleteDuringTheTakeover() (ended string, out string, failed bool) {
 	r.t.Helper()
 	held := r.recorder.holdAcceptedWrite(r.t, http.MethodPatch, r.path)
@@ -80,6 +82,7 @@ func (r unmovedRename) applyWithTheDeleteDuringTheTakeover() (ended string, out 
 		r.t.Fatal(err)
 	}
 	var all strings.Builder
+	var released atomic.Bool
 	lines := bufio.NewScanner(stdout)
 	lines.Buffer(nil, 1<<22)
 	for lines.Scan() {
@@ -95,9 +98,14 @@ func (r unmovedRename) applyWithTheDeleteDuringTheTakeover() (ended string, out 
 		if json.Unmarshal(lines.Bytes(), &m) != nil || m.Hook.Resource.Addr != r.addr+oldAddressLabel || ended != "" {
 			continue
 		}
-		if m.Type == "apply_errored" || m.Type == "apply_complete" {
+		switch m.Type {
+		case "apply_start":
+			time.AfterFunc(waitsAtLeast, func() { released.Store(true); close(held.release) })
+		case "apply_errored", "apply_complete":
 			ended = m.Type
-			close(held.release)
+			if !released.Load() {
+				r.t.Errorf("the old address's delete didn't wait for the takeover: %s", ended)
+			}
 		}
 	}
 	err = cmd.Wait()
@@ -108,8 +116,8 @@ func (r unmovedRename) applyWithTheDeleteDuringTheTakeover() (ended string, out 
 }
 
 // TestAccRenameWithoutMoved_ADeleteDuringTheTakeoverKeepsTheObject checks that
-// a delete during takeover fails and leaves the old row in state. Once takeover
-// finishes, the next apply removes that row. Neither apply deletes the object.
+// a delete during takeover waits for its end and then drops the old row. No
+// apply deletes the object.
 func TestAccRenameWithoutMoved_ADeleteDuringTheTakeoverKeepsTheObject(t *testing.T) {
 	fakeOnly(t, "it holds an answer of the fake back")
 	t.Parallel()
@@ -134,14 +142,11 @@ func TestAccRenameWithoutMoved_ADeleteDuringTheTakeoverKeepsTheObject(t *testing
 			uid := fakeUID(t, r.path)
 			r.write(r.with(newAddressLabel, "after", ""))
 			ended, out, failed := r.applyWithTheDeleteDuringTheTakeover()
-			if ended != "apply_errored" || !failed {
+			if ended != "apply_complete" || failed {
 				t.Fatalf("the old address's delete ended with %s:\n%s", ended, out)
 			}
-			mustSay(t, "the apply", out, "is moving to another address", "Nothing was deleted", "`moved`")
-			for _, label := range []string{oldAddressLabel, newAddressLabel} {
-				if got := r.heldUID(r.addr + label); got != uid {
-					t.Errorf("the row of %s holds %q, want %s", label, got, uid)
-				}
+			if got := r.heldUID(r.addr + newAddressLabel); got != uid {
+				t.Errorf("the new address holds %q, want %s", got, uid)
 			}
 			r.must("apply", "-auto-approve")
 			if got := fakeUID(t, r.path); got != uid {

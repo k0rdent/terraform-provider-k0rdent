@@ -346,11 +346,12 @@ both addresses have the same `create_token`:
   The create makes a new one. If it had already found the old one, it fails and
   the next apply makes a new one.
 - **The takeover comes first.** The provider then never deletes the object for
-  the old address. While the takeover is under way, the delete fails with "is
-  moving to another address" and keeps its row, so the apply fails too. The next
-  apply normally drops that row and leaves the object alone, with the
-  exceptions in the next section. If the takeover has already finished, the
-  delete drops the row right away.
+  the old address. While the takeover is under way, the delete waits for it, for
+  up to its own `delete` timeout, and then drops the old row. If the takeover
+  fails or the wait runs out, the delete fails with "is moving to another
+  address" and keeps its row, so the apply fails too. The next apply normally
+  drops that row and leaves the object alone, with the exceptions in the next
+  section.
 
   Until that next apply, both rows are in state. A `terraform destroy` can then
   fail once with "Another address may hold the" object and leave the object.

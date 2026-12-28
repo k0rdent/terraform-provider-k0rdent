@@ -1,11 +1,13 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
@@ -26,6 +28,7 @@ type renameRun struct {
 	drops, creates protoPlan
 	// moments counts the points where the test can interrupt the last create.
 	moments int32
+	marks   *takeovers // The applying process's own record.
 }
 
 // neverUpdated are the kinds whose name the API can't change after the create.
@@ -56,9 +59,18 @@ func newRenameRun(t *testing.T, kind string) *renameRun {
 		t.Fatalf("the plan of the new address failed: %q", errs)
 	}
 	r.creates = created
-	r.p = w.core().start()
+	applying := w.provider()
+	r.p, r.marks = startAs(w, applying), &applying.takeovers
 	w.p.forget()
 	return r
+}
+
+// startAs starts a run in a provider process whose own records the test reads.
+func startAs(w *ownedWorld, p *quickProvider) *protocolRun {
+	run := newProtocolRunWithProviderWrapper(w.t, w.p.url, w.kind.suffix, nil, nil, p, nil)
+	run.config = tfValue(w.t, "", run.obj, w.configNow())
+	w.giveDefaults(run)
+	return run
 }
 
 // create runs the create at the new address. Each request has two test points,
@@ -82,7 +94,42 @@ func (r *renameRun) create(at int32, meanwhile func()) applied {
 }
 
 func (r *renameRun) delete() applied {
-	return r.p.apply(r.w.t.Context(), r.old.value, r.drops)
+	return r.deleteWithin(r.w.t.Context())
+}
+
+func (r *renameRun) deleteWithin(ctx context.Context) applied {
+	return r.p.apply(ctx, r.old.value, r.drops)
+}
+
+// deleteOutOfTime is a delete that has no time left to wait for a takeover.
+func (r *renameRun) deleteOutOfTime() applied {
+	ctx, cancel := context.WithCancel(r.w.t.Context())
+	defer cancel()
+	if r.takingOver() {
+		cancel()
+	}
+	return r.deleteWithin(ctx)
+}
+
+func (r *renameRun) takingOver() bool { return r.marks.underWay(r.uid) != nil }
+
+// deleteBeside starts the delete and lets the create go on if a takeover is
+// under way. Otherwise it runs the delete to its end. The function it returns
+// waits for the delete and says how it ended.
+func (r *renameRun) deleteBeside() func() applied {
+	if !r.takingOver() {
+		dropped := r.delete()
+		return func() applied { return dropped }
+	}
+	ended := make(chan applied, 1)
+	go func() { ended <- r.delete() }()
+	select {
+	case early := <-ended:
+		r.w.t.Errorf("the delete didn't wait for the takeover: %q", diagnosticErrors(early.diags))
+		ended <- early
+	case <-time.After(20 * time.Millisecond):
+	}
+	return func() applied { return <-ended }
 }
 
 // momentsOfATakeover counts the points at which the test can start a
@@ -117,16 +164,48 @@ func eachMoment(t *testing.T, run func(t *testing.T, kind string, at int32) bool
 	})
 }
 
+// TestADeleteWaitsForATakeover starts deletion at different points in a
+// takeover. Once the takeover holds the object, the delete waits for its end,
+// then drops the old row without sending a request. No second row is left for a
+// later run to misjudge.
+func TestADeleteWaitsForATakeover(t *testing.T) {
+	t.Parallel()
+	eachMoment(t, func(t *testing.T, kind string, at int32) bool {
+		t.Helper()
+		r := newRenameRun(t, kind)
+		var waited bool
+		var ended func() applied
+		created := r.create(at, func() { waited, ended = r.takingOver(), r.deleteBeside() })
+		dropped := ended()
+		if errs := diagnosticErrors(dropped.diags); len(errs) > 0 {
+			t.Fatalf("the delete failed: %q", errs)
+		}
+		if !waited {
+			r.deletedFirst(created)
+			return false
+		}
+		if errs := diagnosticErrors(created.diags); len(errs) > 0 || !dropped.state.IsNull() {
+			t.Fatalf("the takeover ended with %q, and the old row is %v", errs, dropped.state)
+		}
+		if strings.Contains(r.w.sent(), "delete") {
+			t.Errorf("sent %q", r.w.sent())
+		}
+		r.w.keeps(r.uid)
+		return true
+	}, anyMoment("a delete met a takeover"))
+}
+
 // TestADeleteDuringATakeover starts deletion at different points in a
-// takeover. Once the takeover holds the object, deletion must retain the old
-// row without sending a request. The next apply removes that row.
+// takeover, with no time left to wait. Once the takeover holds the object,
+// deletion must retain the old row without sending a request. The next apply
+// removes that row.
 func TestADeleteDuringATakeover(t *testing.T) {
 	t.Parallel()
 	eachMoment(t, func(t *testing.T, kind string, at int32) bool {
 		t.Helper()
 		r := newRenameRun(t, kind)
 		var dropped applied
-		created := r.create(at, func() { dropped = r.delete() })
+		created := r.create(at, func() { dropped = r.deleteOutOfTime() })
 		refused := strings.Join(diagnosticErrors(dropped.diags), "\n")
 		if refused == "" {
 			r.deletedFirst(created)
@@ -210,22 +289,28 @@ func TestADeleteDuringATakeoverThatFails(t *testing.T) {
 	eachMoment(t, func(t *testing.T, kind string, at int32) bool {
 		t.Helper()
 		r := newRenameRun(t, kind)
-		var dropped applied
+		var ended func() applied
 		created := r.create(at, func() {
-			dropped = r.delete()
+			ended = r.deleteBeside()
 			r.refuseReads()
 		})
+		dropped := ended()
 		r.w.p.allowReads()
 		if len(diagnosticErrors(dropped.diags)) == 0 && r.w.sent() == "delete" {
 			return false // The delete came first, and the object is gone.
 		}
 		r.w.keeps(r.uid)
+		if !created.state.IsNull() {
+			return false // The takeover had read all it needs.
+		}
 		if dropped.state.IsNull() {
 			t.Fatalf("the takeover ended with %q, and the delete dropped the row of %s: %q",
 				diagnosticErrors(created.diags), r.uid, warningsOf(dropped.diags))
 		}
-		if !created.state.IsNull() {
-			return false // The takeover had read all it needs.
+		// On a busy machine the delete can start after the takeover has failed.
+		// Its own read is then refused.
+		if refused := strings.Join(diagnosticErrors(dropped.diags), "\n"); strings.Contains(refused, "moving to another address") {
+			containsAll(t, "the refusal", refused, "that create failed", "Nothing was deleted", "stays in state")
 		}
 		r.goesOutNow()
 		return true

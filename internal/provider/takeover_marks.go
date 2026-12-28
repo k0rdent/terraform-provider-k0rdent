@@ -1,6 +1,9 @@
 package provider
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
 // takeovers tracks object ownership for the lifetime of this provider process
 // because each walk sees only its own plans. A create can adopt an object
@@ -8,16 +11,24 @@ import "sync"
 // replacement. The old row's delete must then preserve the
 // object for the new row.
 //
-// If a takeover is still in progress, the delete fails immediately and retains
-// its row because ownership is still uncertain.
+// If a takeover is still in progress, the delete waits for it to end. A delete
+// that failed at once would leave two rows for one object, and a later run may
+// refresh the old row before it knows of the new one. A create never waits for a
+// delete here, so the two can't wait for each other.
 type takeovers struct {
 	mu sync.Mutex
 	// marks has the mark of the last row that took each UID over and was saved.
 	marks map[string]string
-	// running has the UID of each takeover under way, by its mark.
-	running map[string]string
+	// running has each takeover under way, by its mark.
+	running map[string]runningTakeover
 	// deleting counts the deletes under way for each UID.
 	deleting map[string]int
+}
+
+type runningTakeover struct {
+	uid string
+	// ended closes once the create has saved its row or failed.
+	ended chan struct{}
 }
 
 // begin reports false while this process deletes the object for another row.
@@ -28,9 +39,9 @@ func (t *takeovers) begin(uid, mark string) bool {
 		return false
 	}
 	if t.running == nil {
-		t.running = map[string]string{}
+		t.running = map[string]runningTakeover{}
 	}
-	t.running[mark] = uid
+	t.running[mark] = runningTakeover{uid: uid, ended: make(chan struct{})}
 	return true
 }
 
@@ -39,18 +50,19 @@ func (t *takeovers) begin(uid, mark string) bool {
 func (t *takeovers) end(mark string, saved bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	uid, found := t.running[mark]
+	taken, found := t.running[mark]
 	if !found {
 		return
 	}
 	delete(t.running, mark)
+	defer close(taken.ended)
 	if !saved {
 		return
 	}
 	if t.marks == nil {
 		t.marks = map[string]string{}
 	}
-	t.marks[uid] = mark
+	t.marks[taken.uid] = mark
 }
 
 // heldElsewhere reports whether this process took uid over for a row other than
@@ -84,7 +96,7 @@ func (t *takeovers) startDelete(uid, mark string) (done func(), fate deleteFate)
 		return nothing, leavesObject
 	}
 	for _, taken := range t.running {
-		if taken == uid {
+		if taken.uid == uid {
 			return nothing, beingTaken
 		}
 	}
@@ -97,4 +109,37 @@ func (t *takeovers) startDelete(uid, mark string) (done func(), fate deleteFate)
 		defer t.mu.Unlock()
 		t.deleting[uid]--
 	}, goesOut
+}
+
+// settle waits until no takeover of uid is under way, and says what the delete
+// that met one does then. The old row leaves the object to a takeover that saved
+// its row. After one that failed, or a wait that ran out, the delete doesn't go
+// out, because this row may be the only one left with the object.
+func (t *takeovers) settle(ctx context.Context, uid, mark string) deleteFate {
+	for {
+		ended := t.underWay(uid)
+		if ended == nil {
+			break
+		}
+		select {
+		case <-ended:
+		case <-ctx.Done():
+			return beingTaken
+		}
+	}
+	if t.heldElsewhere(uid, mark) {
+		return leavesObject
+	}
+	return takeoverFailed
+}
+
+func (t *takeovers) underWay(uid string) <-chan struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, taken := range t.running {
+		if taken.uid == uid {
+			return taken.ended
+		}
+	}
+	return nil
 }

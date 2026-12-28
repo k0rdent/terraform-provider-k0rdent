@@ -54,6 +54,9 @@ type orderGates struct {
 	// delete. The proxy holds the request until the delete finishes or the wait
 	// expires.
 	claims func(*http.Request) bool
+	// deleteWaits holds the claim only until the delete has begun and had time to
+	// fail or to send its request. The delete mustn't end before the claim.
+	deleteWaits bool
 	// deleteFirst writes the file delete-started when the DELETE comes, and holds
 	// the DELETE until the claim has ended. The new address waits for the file.
 	deleteFirst bool
@@ -61,14 +64,16 @@ type orderGates struct {
 	// object.
 	goneFirst bool
 
-	dir                   string
-	deleteEnded, claimEnd <-chan struct{}
+	dir                                string
+	deleteBegan, deleteEnded, claimEnd <-chan struct{}
 }
 
 const (
 	claimStarted  = "claim-started"
 	deleteStarted = "delete-started"
 	gateLimit     = 20 * time.Second
+	// waitsAtLeast is how long a delete has to wait for a held claim.
+	waitsAtLeast = 500 * time.Millisecond
 )
 
 // orderInFrontOf puts the proxy in front of every later command of this run.
@@ -89,7 +94,16 @@ func (o *claimDeleteOrder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	gates, write, opens := o.arrives(r)
 	if opens && gates.claims != nil {
 		o.tell(gates.dir, claimStarted)
-		o.await(gates.deleteEnded, "the delete at the old address never ended")
+		if gates.deleteWaits {
+			o.await(gates.deleteBegan, "the delete at the old address never began")
+			select {
+			case <-gates.deleteEnded:
+				o.t.Error("the delete at the old address didn't wait for the claim")
+			case <-time.After(waitsAtLeast):
+			}
+		} else {
+			o.await(gates.deleteEnded, "the delete at the old address never ended")
+		}
 	}
 	if opens && gates.deleteFirst {
 		o.tell(gates.dir, deleteStarted)
@@ -196,9 +210,9 @@ func (o *claimDeleteOrder) await(ended <-chan struct{}, otherwise string) {
 type applyStream struct {
 	line []byte
 	text strings.Builder
-	// ended tracks one channel per address. Each channel closes when the change at
-	// that address finishes, whether it succeeds or fails.
-	ended map[string]chan struct{}
+	// began and ended track one channel per change, as an address and an action.
+	// Each closes when that change starts, or finishes in success or failure.
+	began, ended map[string]chan struct{}
 }
 
 func (s *applyStream) Write(p []byte) (int, error) {
@@ -218,15 +232,27 @@ func (s *applyStream) read(line []byte) {
 		Message    string `json:"@message"`
 		Type       string
 		Diagnostic struct{ Detail string }
-		Hook       struct{ Resource struct{ Addr string } }
+		Hook       struct {
+			Resource struct{ Addr string }
+			Action   string
+		}
 	}
 	if json.Unmarshal(line, &m) != nil {
 		m.Message = string(line)
 	}
 	s.text.WriteString(m.Message + "\n" + m.Diagnostic.Detail + "\n")
-	if ended := s.ended[m.Hook.Resource.Addr]; ended != nil && (m.Type == "apply_complete" || m.Type == "apply_errored") {
-		close(ended)
-		delete(s.ended, m.Hook.Resource.Addr)
+	switch change := m.Hook.Resource.Addr + " " + m.Hook.Action; m.Type {
+	case "apply_start":
+		closeOnce(s.began, change)
+	case "apply_complete", "apply_errored":
+		closeOnce(s.ended, change)
+	}
+}
+
+func closeOnce(all map[string]chan struct{}, change string) {
+	if c := all[change]; c != nil {
+		close(c)
+		delete(all, change)
 	}
 }
 
@@ -306,6 +332,11 @@ func (r rename) claims(edit string) []string {
 	return []string{http.MethodPatch + " " + r.object()}
 }
 
+// patches says whether a request is the write of a claim.
+func (r rename) patches(req *http.Request) bool {
+	return req.Method == http.MethodPatch && req.URL.Path == r.object()
+}
+
 // startRename makes the object at address a. blocks go beside it.
 func startRename(t *testing.T, c *cliRun, k adoptingKind, id, extra string, blocks ...string) rename {
 	t.Helper()
@@ -334,25 +365,36 @@ type renameEnd struct {
 // apply runs the rename in the order of these gates.
 func (r rename) apply(t *testing.T, gates orderGates, args ...string) renameEnd {
 	t.Helper()
-	a, b := make(chan struct{}), make(chan struct{})
-	stream := &applyStream{ended: map[string]chan struct{}{r.k.resource + ".a": a, r.k.resource + ".b": b}}
-	gates.dir, gates.deleteEnded, gates.claimEnd = r.c.dir, a, b
-	r.order.arrange(gates)
-	cmd := r.c.command(append([]string{"apply", "-json"}, args...)...)
-	cmd.Stdout, cmd.Stderr = stream, stream
-	err := cmd.Run()
-	if r.order.arrange(orderGates{}) {
-		t.Error("the request that the gate waits for never came")
-	}
-	var exited *exec.ExitError
-	if err != nil && !errors.As(err, &exited) {
-		t.Fatal(err)
-	}
-	end := renameEnd{rename: r, out: stream.text.String(), code: cmd.ProcessState.ExitCode(), rows: r.c.heldRows(), sent: r.order.take()}
+	out, code := r.order.apply(r.c, gates, r.k.resource+".a", r.k.resource+".b", args...)
+	end := renameEnd{rename: r, out: out, code: code, rows: r.c.heldRows(), sent: r.order.take()}
 	if r.k.object(t, r.id) != "" {
 		end.live = fakeUID(t, r.object())
 	}
 	return end
+}
+
+// apply runs an apply that deletes the object's row at one address and claims
+// the object at another, in the order of these gates.
+func (o *claimDeleteOrder) apply(c *cliRun, gates orderGates, deletes, claims string, args ...string) (out string, code int) {
+	o.t.Helper()
+	began, ended, claimed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	stream := &applyStream{
+		began: map[string]chan struct{}{deletes + " delete": began},
+		ended: map[string]chan struct{}{deletes + " delete": ended, claims + " create": claimed},
+	}
+	gates.dir, gates.deleteBegan, gates.deleteEnded, gates.claimEnd = c.dir, began, ended, claimed
+	o.arrange(gates)
+	cmd := c.command(append([]string{"apply", "-json"}, args...)...)
+	cmd.Stdout, cmd.Stderr = stream, stream
+	err := cmd.Run()
+	if o.arrange(orderGates{}) {
+		o.t.Error("the request that the gate waits for never came")
+	}
+	var exited *exec.ExitError
+	if err != nil && !errors.As(err, &exited) {
+		o.t.Fatal(err)
+	}
+	return stream.text.String(), cmd.ProcessState.ExitCode()
 }
 
 // wantedEnd records the expected exit code, state rows at both addresses,
@@ -393,8 +435,8 @@ func (r rename) claimWasFinished(claims []string) wantedEnd {
 	return wantedEnd{b: []heldRow{{uid: r.uid}}, live: r.uid, sent: claims, says: []string{"The replacement adopted the same"}}
 }
 
-// claimWasUnderWay returns the expected result of a delete during a claim.
-// Ownership at b is still uncertain, so the delete fails without sending a
+// claimWasUnderWay returns the expected result of a delete that ran out of time
+// during a claim. Ownership at b is still uncertain, so it fails without sending a
 // DELETE request. Both rows remain in state.
 func (r rename) claimWasUnderWay(claims []string) wantedEnd {
 	return wantedEnd{code: 1, a: []heldRow{{uid: r.uid}}, b: []heldRow{{uid: r.uid}}, live: r.uid, sent: claims, says: []string{
@@ -441,11 +483,8 @@ func (e renameEnd) deleteWasFinished(t *testing.T) wantedEnd {
 // began. The next apply must complete the rename.
 func (e renameEnd) inEitherOrder(t *testing.T, claims []string) {
 	t.Helper()
-	a, b := e.rows[e.k.resource+".a"], e.rows[e.k.resource+".b"]
+	b := e.rows[e.k.resource+".b"]
 	switch {
-	case len(a) != 0:
-		e.ended(t, e.claimWasUnderWay(claims))
-		e.recovers(t)
 	case len(b) == 0:
 		e.ended(t, e.claimWasRefused())
 		e.recovers(t, e.creates())
@@ -511,10 +550,11 @@ func TestAccExplicitCreate_RenameNeverDeletesAClaimedObject(t *testing.T) {
 	})
 }
 
-// TestAccExplicitCreate_RenameAfterTheClaimKeepsTheObject checks both delete
-// timings. If the delete starts before the claim's PATCH returns, it fails and
-// the next apply finishes the rename. After the claim completes, the provider
-// drops the old row without deleting the object.
+// TestAccExplicitCreate_RenameAfterTheClaimKeepsTheObject checks the delete
+// timings. If the delete starts before the claim's PATCH returns, it waits and
+// then drops the old row without deleting the object, as it does once the claim
+// is complete. If its own timeout ends first, it fails and the next apply
+// finishes the rename.
 func TestAccExplicitCreate_RenameAfterTheClaimKeepsTheObject(t *testing.T) {
 	fakeOnly(t, "it orders requests in front of the fake")
 	t.Parallel()
@@ -523,9 +563,16 @@ func TestAccExplicitCreate_RenameAfterTheClaimKeepsTheObject(t *testing.T) {
 			t.Parallel()
 			r := startRename(t, newCLIRun(t), k, "acc-order-claim-first-"+k.name, "", oldAddressWaits(k, 1))
 			writeAliased(r.c, k.block("b", r.id, renamedField), oldAddressWaits(k, 0))
-			end := r.apply(t, orderGates{claims: func(req *http.Request) bool {
-				return req.Method == http.MethodPatch && req.URL.Path == r.object()
-			}}, "-auto-approve")
+			end := r.apply(t, orderGates{claims: r.patches, deleteWaits: true}, "-auto-approve")
+			end.ended(t, r.claimWasFinished(r.claims(renamedField)))
+			end.recovers(t)
+			end.settled(t)
+		})
+		t.Run("out-of-time", func(t *testing.T) {
+			t.Parallel()
+			r := startRename(t, newCLIRun(t), k, "acc-order-claim-slow-"+k.name, "  timeouts { delete = \"1s\" }\n", oldAddressWaits(k, 1))
+			writeAliased(r.c, k.block("b", r.id, renamedField), oldAddressWaits(k, 0))
+			end := r.apply(t, orderGates{claims: r.patches}, "-auto-approve")
 			end.ended(t, r.claimWasUnderWay(r.claims(renamedField)))
 			end.recovers(t)
 			end.settled(t)
@@ -576,7 +623,7 @@ func TestAccExplicitCreate_RenameNeverDeletesAFailedClusterItClaimed(t *testing.
 				case order == "either":
 					end.inEitherOrder(t, nil)
 				default:
-					end.ended(t, end.claimWasUnderWay(nil))
+					end.ended(t, end.claimWasFinished(nil))
 					end.recovers(t)
 					end.settled(t)
 				}
@@ -612,7 +659,7 @@ func renameFailedCluster(t *testing.T, id string, claimFirst bool, more string) 
 	}
 	c.must("plan", "-out=rename.tfplan")
 	// The provider reads the events only while it waits for the cluster.
-	return r.apply(t, orderGates{claims: func(req *http.Request) bool {
+	return r.apply(t, orderGates{deleteWaits: true, claims: func(req *http.Request) bool {
 		return req.URL.Path == r.object()+"/runtime/events"
 	}}, "rename.tfplan")
 }
@@ -622,14 +669,11 @@ func renameFailedCluster(t *testing.T, id string, claimFirst bool, more string) 
 // cluster once and creates a replacement with the corrected display name.
 func (e renameEnd) refusedTheFailedCluster(t *testing.T, claimFirst bool) {
 	t.Helper()
-	a, b := e.rows[e.k.resource+".a"], e.rows[e.k.resource+".b"]
+	b := e.rows[e.k.resource+".b"]
 	next := []string{e.deletes(), e.creates()}
 	switch {
 	case claimFirst || len(b) != 0 && b[0].uid == e.uid:
-		want := e.claimWasUnderWay(nil)
-		if !claimFirst && len(a) == 0 {
-			want = e.claimWasFinished(nil)
-		}
+		want := e.claimWasFinished(nil)
 		want.code, want.b[0].tainted = 1, true
 		want.says = append(want.says, "Error: The cluster's create failed", "State records it, and the next plan replaces it. "+
 			"With `create_before_destroy` the create would only find it again, so remove that setting first. Nothing was changed or deleted.")

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"fmt"
@@ -49,13 +50,19 @@ func (m *Meta) endTakeover(ctx context.Context, resp *resource.CreateResponse) {
 
 // startDelete allows a delete when no other row has a claim on the object. If
 // another row owns it, Terraform drops this row without sending a request. A
-// pending takeover or an unconfirmed count of other rows blocks deletion and
-// keeps this row in state.
+// takeover under way is waited out, for as long as the delete's own timeout. One
+// that doesn't end or fails, or an unconfirmed count of other rows, blocks
+// deletion and keeps this row in state.
 func (m *Meta) startDelete(ctx context.Context, kind string, held deleteIdentity, req resource.DeleteRequest, resp *resource.DeleteResponse) (done func(), ours bool) {
 	mark, _ := takenOverKey.get(ctx, req.Private)
 	leave, _ := leaveObjectKey.get(ctx, req.Private)
 	old, _ := oldCountKey.get(ctx, req.Private)
 	done, fate := m.takeovers.startDelete(held.uid, mark)
+	if fate == beingTaken {
+		wait, cancel := m.takeoverWait(ctx)
+		fate = m.takeovers.settle(wait, held.uid, mark)
+		cancel()
+	}
 	if fate == goesOut {
 		fate = m.plannedIDs.deletes(held.uid, leave, old)
 	}
@@ -66,11 +73,11 @@ func (m *Meta) startDelete(ctx context.Context, kind string, held deleteIdentity
 	switch fate {
 	case cannotTell:
 		addOldCountError(kind, held.id, &resp.Diagnostics)
-	case beingTaken:
+	case beingTaken, takeoverFailed:
 		// A plan without a refresh couldn't tell that another row got the object.
 		resp.Diagnostics.Append(leaveObjectKey.set(ctx, resp.Private, max(leave, 1))...)
 		resp.Diagnostics.Append(oldCountKey.set(ctx, resp.Private, true)...)
-		addBeingTakenError(kind, held.id, &resp.Diagnostics)
+		addBeingTakenError(kind, held.id, fate == takeoverFailed, &resp.Diagnostics)
 	default:
 		resp.Diagnostics.AddWarning("The replacement adopted the same object", redactDiagnosticText(fmt.Sprintf(
 			"This run's replacement, or another address, now holds the %s %q. The provider dropped this copy from state and sent no delete. "+
@@ -81,11 +88,23 @@ func (m *Meta) startDelete(ctx context.Context, kind string, held deleteIdentity
 	}, false
 }
 
-func addBeingTakenError(kind, id string, diags *diag.Diagnostics) {
+// takeoverWait bounds the wait of a kind whose delete has no timeout.
+func (m *Meta) takeoverWait(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, bounded := ctx.Deadline(); bounded {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, cmp.Or(m.Wait.Timeout, DefaultOperationTimeout))
+}
+
+func addBeingTakenError(kind, id string, failed bool, diags *diag.Diagnostics) {
+	why := "that create is still taking it over"
+	if failed {
+		why = "that create failed while it was taking it over"
+	}
 	diags.AddError("The "+kind+" is moving to another address", redactDiagnosticText(fmt.Sprintf(
-		"This run also creates another address for the %s %q, and that create is still taking it over. "+
+		"This run also creates another address for the %s %q, and %s. "+
 			"Nothing was deleted, and the row stays in state until it's certain that the other address has the object. "+
-			"Apply again. If you renamed the resource, add a `moved` block first.", kind, id)))
+			"Apply again. If you renamed the resource, add a `moved` block first.", kind, id, why)))
 }
 
 func addOldCountError(kind, id string, diags *diag.Diagnostics) {
