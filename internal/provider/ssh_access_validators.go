@@ -17,10 +17,10 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// hideSSHKeys takes the keys out of what a diagnostic makes the CLI print.
-// The CLI quotes the source of the attribute a diagnostic points at, and a key
-// can be written there. ssh_access is also a set, so the framework's text for a
-// path inside it, such as a missing username, spells out the whole user.
+// hideSSHKeys removes SSH attribute paths that could expose keys. The CLI
+// quotes the source of the affected attribute. Since ssh_access is a set, the
+// framework can also include the entire user entry in a path, even for a
+// missing username.
 func hideSSHKeys(d *tfprotov6.Diagnostic) {
 	d.Detail = sshUserInPath.ReplaceAllLiteralString(d.Detail, nameSSHAccess)
 	if d.Attribute == nil || len(d.Attribute.Steps()) == 0 {
@@ -34,8 +34,8 @@ func hideSSHKeys(d *tfprotov6.Diagnostic) {
 
 var sshUserInPath = regexp.MustCompile(`(?s)` + nameSSHAccess + `\[Value\(.*\)\]`)
 
-// sshUserPath names an attribute of a user without the user. A path from the
-// framework has the user in it, keys included.
+// sshUserPath identifies a user attribute without including the full user
+// entry and its keys in the path.
 func sshUserPath(attribute string) path.Path {
 	return path.Root(nameSSHAccess).AtName(attribute)
 }
@@ -76,7 +76,8 @@ var sshUsername = sshUserString{stringCheck{
 		if sshUsernamePattern.MatchString(raw) {
 			return "", ""
 		}
-		// A key pasted here is longer than any username.
+		// A key pasted into the username field can be longer
+		// than a valid username.
 		got := fmt.Sprintf("a value of %d characters", len(raw))
 		if len(raw) <= 32 {
 			got = fmt.Sprintf("%q", raw)

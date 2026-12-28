@@ -99,8 +99,8 @@ BUG FIXES:
 * resource/k0rdent_vpc_security_groups: Remember the accepted security group list when a wait is interrupted. Verify the settled list before the next edit and report differences without resending the earlier write.
 * data-source/k0rdent_webhook_deliveries: Read past repeated deliveries and warn if repeated cursors or a lack of progress leave the result short.
 * provider: Keep an object in state when a cancelled pipeline sends SIGTERM to the whole process group during its create. The next apply takes the object over instead of failing because it already exists.
-* provider: Refuse a user name or password in `endpoint` or `K0RDENT_ENDPOINT`. An endpoint with an `@` in it is refused.
-* provider: Refuse a private key given where `ssh_access` or `ssh_public_keys_wo` takes a public key, and never print the refused key.
+* provider: Reject endpoints that contain `@` in `endpoint` or `K0RDENT_ENDPOINT` to prevent embedded usernames or passwords. Omit the rejected endpoint from the error.
+* provider: Reject private keys supplied as public keys in `ssh_access` or `ssh_public_keys_wo` and omit the rejected key from the diagnostic.
 * resource/k0rdent_kubernetes_cluster, resource/k0rdent_network and resource/k0rdent_security_group: Show other changes made outside Terraform after something replaces the object's tags. The plan hid them when the provider's own create token tag was gone.
 * resource/k0rdent_kubernetes_cluster, resource/k0rdent_network and resource/k0rdent_security_group: Refuse to replace a tainted object whose create token tag no longer matches the recorded one. The new computed `create_token_digest` holds a digest of that token. After an upgrade, a refresh fills it.
 * resource/k0rdent_vpc_security_groups: Change or destroy a binding whose last change failed to apply. Both were refused, so a destroy left the cluster running. The next plan now sends the binding again instead of showing no changes.

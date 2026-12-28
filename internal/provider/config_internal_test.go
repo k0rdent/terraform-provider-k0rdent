@@ -639,6 +639,32 @@ func TestEndpointRefusesAPasswordWithoutPrintingIt(t *testing.T) {
 	}
 }
 
+// Any part of a refused endpoint can hold a secret, so no message quotes it.
+func TestRefusedEndpointIsNotPrinted(t *testing.T) {
+	t.Parallel()
+
+	const secret = "made-up-pa55"
+	for _, endpoint := range []string{
+		"https://api.k0rdent.example?token=" + secret,
+		"https://api.k0rdent.example/#access_token=" + secret,
+		"http://api.k0rdent.example?token=" + secret,
+		"https://someone:" + secret + "%40api.k0rdent.example",
+		"https://someone:" + secret,
+		"someone:" + secret,
+		"https:/" + secret,
+		"https://api.k0rdent.example/" + secret + "%00",
+		"https://api.k0rdent.example/" + secret + "/v1",
+	} {
+		diags := validateEndpoint(endpoint)
+		if !diags.HasError() {
+			t.Errorf("validateEndpoint(%q) accepted it", endpoint)
+		}
+		if text := diagText(diags); strings.Contains(text, secret) || strings.Contains(text, "someone") {
+			t.Errorf("validateEndpoint(%q) prints it: %q", endpoint, text)
+		}
+	}
+}
+
 func TestEndpointRefusesControlCharacters(t *testing.T) {
 	t.Parallel()
 

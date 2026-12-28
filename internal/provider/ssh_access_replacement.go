@@ -66,8 +66,8 @@ func sameSSHUserForKeyMove(held, planned sshUserModel, checked bool) bool {
 		(blocked || !planned.Credentials.IsUnknown() && held.Credentials.Equal(planned.Credentials))
 }
 
-// sameText treats null and "" as one value, as the platform does: it stores
-// neither and answers without the field.
+// sameText treats null and "" as equivalent. The platform stores neither value
+// and omits the field from its response.
 func sameText(a, b types.String) bool {
 	return !a.IsUnknown() && !b.IsUnknown() && a.ValueString() == b.ValueString()
 }

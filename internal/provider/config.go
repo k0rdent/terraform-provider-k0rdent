@@ -228,21 +228,23 @@ func resolveBool(attr, envSuffix string, block *bool, raw string, diags *diag.Di
 func validateEndpoint(endpoint string) diag.Diagnostics {
 	var diags diag.Diagnostics
 
+	// No message here quotes the endpoint. Any part of a refused one can hold a
+	// secret, such as a token in the query.
 	invalid := func(problem string) {
 		diags.AddError(
 			"Invalid API endpoint",
 			fmt.Sprintf(
-				"%s Got %q.\n\n"+
+				"%s The value isn't shown here, because it can hold a secret.\n\n"+
 					"The endpoint is the API's base URL — scheme and host, for example %q. "+
 					"Set it with the `endpoint` attribute in the provider block or the %s "+
 					"environment variable.",
-				problem, endpoint, DefaultEndpoint, EnvVar(envEndpoint),
+				problem, DefaultEndpoint, EnvVar(envEndpoint),
 			),
 		)
 	}
 
-	// The other messages quote the endpoint. A malformed one can hold a password
-	// that url.Parse doesn't find, so any @ is refused before them.
+	// Reject any @ before parsing the endpoint. A malformed URL can contain a
+	// password that url.Parse misses.
 	if strings.Contains(endpoint, "@") {
 		diags.AddError(
 			"The API endpoint has a user name or password in it",
@@ -278,13 +280,10 @@ func validateEndpoint(endpoint string) diag.Diagnostics {
 	if u.Scheme == "http" && !k0rdent.IsLoopbackHost(u.Hostname()) {
 		diags.AddError(
 			"The API endpoint is not encrypted",
-			fmt.Sprintf(
-				"%q is http, and the credential is sent in the body of the token request, so it "+
-					"would go over the wire in cleartext.\n\n"+
-					"Use https. http is accepted only for a loopback address, which is what the "+
-					"local fake runs on.",
-				endpoint,
-			),
+			"The endpoint is http, and the credential is sent in the body of the token request, so it "+
+				"would go over the wire in cleartext.\n\n"+
+				"Use https. http is accepted only for a loopback address, which is what the "+
+				"local fake runs on.",
 		)
 		return diags
 	}
@@ -300,12 +299,12 @@ func validateEndpoint(endpoint string) diag.Diagnostics {
 		diags.AddError(
 			"API endpoint includes a version segment",
 			fmt.Sprintf(
-				"The endpoint %q contains the path segment %q, which looks like an API version.\n\n"+
+				"The endpoint contains the path segment %q, which looks like an API version.\n\n"+
 					"Give the base URL only, for example %q. Operation paths — including the "+
 					"version — come from the generated client, so a version here is sent twice and "+
 					"every request 404s.\n\n"+
 					"A base path that is not a version is fine, for a landscape served under one.",
-				endpoint, segment, DefaultEndpoint,
+				segment, DefaultEndpoint,
 			),
 		)
 		return diags
