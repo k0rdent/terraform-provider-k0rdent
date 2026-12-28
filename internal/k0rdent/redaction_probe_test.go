@@ -223,3 +223,19 @@ func probeUnquotedContains(value, decoded, secret string, start, end, depth int)
 	}
 	return probeDecodedContains(value[:start+1]+decoded+value[end-1:], secret, depth)
 }
+
+// A run can register many secrets, and every diagnostic goes through the
+// redaction. Normalizing each secret again per call made it slow.
+func TestRedactionDoesNotNormalizeSecretsAgain(t *testing.T) {
+	text := "the platform refused the request"
+	allocs := func() float64 { return testing.AllocsPerRun(20, func() { RedactDiagnosticText(text) }) }
+	few := allocs()
+	for i := range 500 {
+		secret := fmt.Sprintf("registered secret number %d", i)
+		RegisterDiagnosticSecret(secret)
+		t.Cleanup(func() { UnregisterDiagnosticSecret(secret) })
+	}
+	if many := allocs(); many > few+50 {
+		t.Errorf("redacting one text made %.0f allocations with 500 more secrets, and %.0f without them", many, few)
+	}
+}

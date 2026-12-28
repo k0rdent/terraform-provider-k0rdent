@@ -2,7 +2,6 @@ package provider
 
 import (
 	"cmp"
-	"context"
 	"fmt"
 	"maps"
 
@@ -97,19 +96,6 @@ func keepCreateToken(tags *map[string]string, token string) *map[string]string {
 		return tags
 	}
 	return copyWithCreateToken(tags, token, token)
-}
-
-func readTagUpdateTarget[B any](ctx context.Context, kind, id string, read stateRead[B], diags *diag.Diagnostics) *B {
-	current, readDiags := readObject(ctx, kind, read)
-	diags.Append(readDiags...)
-	if diags.HasError() {
-		return nil
-	}
-	if current == nil {
-		diags.AddError(fmt.Sprintf("The %s disappeared before the update", kind), fmt.Sprintf(
-			"Reading %q before updating its tags answered 404. No update was sent. Run a fresh plan to reconcile state.", id))
-	}
-	return current
 }
 
 func checkedCreateKey(id types.String, tags bool, kind string, diags *diag.Diagnostics) (createKey, bool) {

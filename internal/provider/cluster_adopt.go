@@ -127,14 +127,6 @@ func (r *clusterResource) ValidateConfig(ctx context.Context, req resource.Valid
 			"Terraform hides taint from the provider, so an adopt plan can tell Terraform to delete and create the cluster instead of adopting it.")
 }
 
-func isAdoptOnly(ctx context.Context, config tfsdk.Config) bool {
-	if config.Schema == nil || config.Raw.IsNull() {
-		return false
-	}
-	var value types.Bool
-	return !config.GetAttribute(ctx, path.Root(adoptOnlyAttribute), &value).HasError() && value.ValueBool()
-}
-
 var adoptInputs = []string{
 	nameClusterType, nameDescription, nameDisplayName, nameNodePool, nameSecurityGroups,
 	nameSSHAccess, nameStorageCeiling, "tags",

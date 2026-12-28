@@ -7,7 +7,6 @@ import (
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -139,8 +138,6 @@ func knownNetwork(observed network.Network) (networkView, error) {
 	}
 	return networkView{Network: observed}, nil
 }
-
-func leftOut(v attr.Value) bool { return v.IsNull() || v.IsUnknown() }
 
 func networkCatalogError(err error) error {
 	if kind, ok := errors.AsType[network.UnknownFabricError](err); ok {

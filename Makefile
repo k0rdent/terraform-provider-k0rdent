@@ -258,9 +258,10 @@ install: build ## Install into the local plugin mirror for dev_overrides
 
 TEST_PACKAGES ?= ./...
 
+# Many tests wait on timers, so run more of them at once than there are cores.
 .PHONY: test
 test: ## Unit tests
-	go test -tags=testmatrix -race -count=1 -timeout 15m $(TEST_PACKAGES)
+	go test -tags=testmatrix -race -count=1 -parallel 16 -timeout 15m $(TEST_PACKAGES)
 
 .PHONY: test-unit test-linear test-fake-lifecycle test-fake-pipeline test-fake-drift test-fake-configuration
 .PHONY: test-fake-walkthrough test-fake-walkthrough-api test-fake-plan-quality test-fake-upgrade test-fake-cbd-recovery
