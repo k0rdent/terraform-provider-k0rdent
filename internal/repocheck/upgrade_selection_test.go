@@ -7,7 +7,8 @@ import (
 
 func TestUpgradeSelection(t *testing.T) {
 	root := repoRoot(t)
-	const pipeline = "TestAccPipeline_UpgradeFromPreviousRelease"
+	const upgrade = "TestAccPipeline_UpgradeFromPreviousRelease"
+	const pipeline = upgrade + "|TestAccPipeline_ScaleAClusterFromThePreviousRelease"
 	const metadata = "TestAccCluster_UpgradeFromV010KeepsPoolMetadataWithoutRefresh"
 	const advance = "TestAccCluster_UpgradeFromV010AfterExternalAdvance"
 	for _, cli := range []string{"terraform", "tofu"} {
@@ -17,7 +18,7 @@ func TestUpgradeSelection(t *testing.T) {
 				args := []string{"-n", target, "UPGRADE_CLIS=" + cli, "TESTACC_HCL=1", "UPGRADE_TEST="}
 				if target == "test-fake-upgrade" {
 					args = append(args, "UPGRADE_REAL=1")
-					cases += "|" + metadata + "|" + advance + "|TestAccKubeconfig_UpgradeMetadata"
+					cases += "|" + metadata + "|" + advance + "|TestAccKubeconfig_UpgradeMetadata|TestAccOldCluster_AFailedCheckHidesNoOther"
 					mode = "upgrade-test ACC_REAL_CONFIRM= UPGRADE_REAL=\n"
 				}
 				code, out := runReleaseTool(t, root, "make", args...)
@@ -33,6 +34,21 @@ func TestUpgradeSelection(t *testing.T) {
 					t.Errorf("expected one acceptance command:\n%s", out)
 				}
 			})
+		}
+	}
+}
+
+// A hardware run's steps each name one test and the directories it applies.
+func TestRealUpgradeSelectsOneTestAndItsDirectories(t *testing.T) {
+	const scale = "TestAccPipeline_ScaleAClusterFromThePreviousRelease"
+	code, out := runReleaseTool(t, repoRoot(t), "make", "-n", "upgrade-test-real", "UPGRADE_CLIS=terraform",
+		"UPGRADE_RUN="+scale, "DIRS=cluster", "UPGRADE_EXCEPT=full")
+	if code != 0 {
+		t.Fatalf("dry run exited %d:\n%s", code, out)
+	}
+	for _, want := range []string{"-run '^(" + scale + ")$'", "DIRS='cluster'", "UPGRADE_EXCEPT='full'"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in dry run:\n%s", want, out)
 		}
 	}
 }

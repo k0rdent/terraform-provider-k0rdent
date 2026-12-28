@@ -496,19 +496,20 @@ walkthrough-api-test: ## Follow docs/guides/walkthrough-api.md against the fake,
 # State the previous release wrote has to plan empty under this build, under
 # each CLI in UPGRADE_CLIS. It downloads the previous release, which is why
 # make testacc leaves it off, and reads its walkthrough from its git tag.
-# PREVIOUS, DIRS and UPGRADE_KEEP are TESTING.md's. UPGRADE_KEEP runs go test
-# -v, so the kept directories it names are shown.
+# PREVIOUS, DIRS, UPGRADE_EXCEPT and UPGRADE_KEEP are TESTING.md's. UPGRADE_KEEP
+# runs go test -v, so the kept directories it names are shown. UPGRADE_RUN names
+# the one test to run.
 UPGRADE_CLIS ?= terraform tofu
-upgrade_cases := TestAccPipeline_UpgradeFromPreviousRelease
+upgrade_cases := TestAccPipeline_UpgradeFromPreviousRelease|TestAccPipeline_ScaleAClusterFromThePreviousRelease
 ifneq ($(UPGRADE_REAL),1)
-upgrade_cases := $(upgrade_cases)|TestAccCluster_UpgradeFromV010KeepsPoolMetadataWithoutRefresh|TestAccCluster_UpgradeFromV010AfterExternalAdvance|TestAccKubeconfig_UpgradeMetadata
+upgrade_cases := $(upgrade_cases)|TestAccCluster_UpgradeFromV010KeepsPoolMetadataWithoutRefresh|TestAccCluster_UpgradeFromV010AfterExternalAdvance|TestAccKubeconfig_UpgradeMetadata|TestAccOldCluster_AFailedCheckHidesNoOther
 endif
 .PHONY: upgrade-test
 upgrade-test: ## State from the previous release plans empty under this build, under terraform and tofu
 	@if [ -z "$(strip $(UPGRADE_CLIS))" ]; then echo "upgrade-test: UPGRADE_CLIS is empty" >&2; exit 1; fi
 	@for cli in $(UPGRADE_CLIS); do \
-	  PREVIOUS='$(PREVIOUS)' DIRS='$(DIRS)' UPGRADE_KEEP='$(UPGRADE_KEEP)' $(MAKE) --no-print-directory testacc \
-	    ACC_REAL_CONFIRM= TESTACC_HCL=0 UPGRADE_TEST=1 RUN='^($(upgrade_cases))$$$$' TF_BIN=$$cli $(if $(UPGRADE_KEEP),TESTACC_FLAGS='$(TESTACC_FLAGS) -v') || exit 1; \
+	  PREVIOUS='$(PREVIOUS)' DIRS='$(DIRS)' UPGRADE_EXCEPT='$(UPGRADE_EXCEPT)' UPGRADE_ONE_FULL='$(UPGRADE_ONE_FULL)' UPGRADE_KEEP='$(UPGRADE_KEEP)' $(MAKE) --no-print-directory testacc \
+	    ACC_REAL_CONFIRM= TESTACC_HCL=0 UPGRADE_TEST=1 RUN='^($(or $(UPGRADE_RUN),$(upgrade_cases)))$$$$' TF_BIN=$$cli $(if $(UPGRADE_KEEP),TESTACC_FLAGS='$(TESTACC_FLAGS) -v') || exit 1; \
 	done
 
 # The same run against an endpoint that already exists: the kind stack make
