@@ -186,6 +186,8 @@ func (u *lostCreate) finishes(t *testing.T, next string) {
 		u.requireNoRow(t)
 		u.configure("unanswered", "  "+adoptLine(u.uid)+"\n")
 		u.takesOver(t)
+		u.configure("unanswered", "")
+		u.c.leaves(u.object, 0, "0 added, 1 changed, 0 destroyed", "apply", "-auto-approve")
 	default:
 		t.Fatalf("no such run: %s", next)
 	}

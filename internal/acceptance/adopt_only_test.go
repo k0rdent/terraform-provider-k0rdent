@@ -374,7 +374,7 @@ func TestAccCluster_AdoptOnlyRefusesWrongProvenance(t *testing.T) { //nolint:par
 			uid := seedCluster(t, clusterCollection, name, "acceptance", tc.candidate, "active")
 			switch tc.name {
 			case "no-keep":
-				withoutKeep := strings.Replace(adoptOnlyConfig(), keepCreate, "", 1)
+				withoutKeep := formatHCL(strings.Replace(adoptOnlyConfig(), keepCreate, "", 1))
 				writeFile(t, filepath.Join(c.dir, "main.tf"), withoutKeep)
 			case "allow-replace":
 				c.write(importedFailed(name, "acceptance", keepCreate+"  adopt_only = true\n  allow_replace = true\n  create_token = \""+token+"\"\n"))

@@ -3,6 +3,8 @@
 # The check fails on an uncovered cell with no line here. Adding a test can
 # leave its gap line in place until the release matrix is regenerated.
 # Upgrades take no line: make upgrade-test gates them.
+# Names the object a create may take over. The platform can't return it, so an import leaves it null.
+k0rdent_file_store adopt_uid import
 k0rdent_file_store allow_replace import
 k0rdent_file_store consumer_status.state_reason import
 k0rdent_file_store consumers.access_level update
@@ -20,6 +22,7 @@ k0rdent_file_store timeouts.delete import
 k0rdent_file_store timeouts.delete update
 k0rdent_file_store timeouts.update import
 k0rdent_file_store timeouts.update update
+k0rdent_instance_group adopt_uid import
 k0rdent_instance_group allow_replace import
 k0rdent_instance_group description import
 k0rdent_instance_group on_create_timeout import
@@ -30,6 +33,7 @@ k0rdent_instance_group timeouts.delete import
 k0rdent_instance_group timeouts.delete update
 k0rdent_instance_group timeouts.update import
 k0rdent_instance_group timeouts.update update
+k0rdent_kubernetes_cluster adopt_uid import
 k0rdent_kubernetes_cluster allow_replace import
 k0rdent_kubernetes_cluster adopt_only import
 k0rdent_kubernetes_cluster description import
@@ -45,10 +49,13 @@ k0rdent_kubernetes_cluster ssh_access.ssh_public_key_refs update
 k0rdent_kubernetes_cluster ssh_access.ssh_public_keys import
 k0rdent_kubernetes_cluster ssh_access.sudo update
 k0rdent_kubernetes_cluster storage_ceiling_gib import
+# Only the plan of a takeover sets it.
+k0rdent_kubernetes_cluster takeover_shrink import
 # Terraform-only wait setting. The platform can't return it, so an import leaves it null.
 k0rdent_kubernetes_cluster timeouts.create import
 k0rdent_kubernetes_cluster timeouts.delete import
 k0rdent_kubernetes_cluster timeouts.update import
+k0rdent_network adopt_uid import
 k0rdent_network allow_replace import
 k0rdent_network cluster_id import
 k0rdent_network description import
@@ -68,12 +75,14 @@ k0rdent_network timeouts.delete update
 k0rdent_network timeouts.update import
 k0rdent_network timeouts.update update
 k0rdent_network vpc import
+k0rdent_project adopt_uid import
 k0rdent_project allow_replace import
 k0rdent_project create_token import
 k0rdent_project create_token update
 k0rdent_project timeouts.delete import
 k0rdent_project timeouts.delete update
 k0rdent_security_group create_token update
+k0rdent_security_group adopt_uid import
 k0rdent_security_group description import
 k0rdent_security_group egress.action update
 k0rdent_security_group egress.destination_port_range import
@@ -93,6 +102,7 @@ k0rdent_security_group timeouts.delete import
 k0rdent_security_group timeouts.delete update
 k0rdent_security_group timeouts.update import
 k0rdent_security_group timeouts.update update
+k0rdent_subnet adopt_uid import
 k0rdent_subnet allow_replace import
 k0rdent_subnet cluster_id import
 k0rdent_subnet create_token import
@@ -102,6 +112,7 @@ k0rdent_subnet on_create_timeout import
 k0rdent_subnet timeouts.create import
 k0rdent_subnet timeouts.delete import
 k0rdent_subnet timeouts.delete update
+k0rdent_vpc_peering adopt_uid import
 k0rdent_vpc_peering create_token import
 k0rdent_vpc_peering create_token update
 k0rdent_vpc_peering description import
@@ -117,4 +128,5 @@ k0rdent_vpc_security_groups timeouts.delete update
 k0rdent_vpc_security_groups timeouts.update import
 k0rdent_vpc_security_groups timeouts.update update
 # Configuration-only version for write-only secret_wo. The platform returns secret_version instead.
+k0rdent_webhook_subscription adopt_uid import
 k0rdent_webhook_subscription secret_wo_version import

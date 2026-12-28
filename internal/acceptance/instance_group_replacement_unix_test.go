@@ -150,6 +150,10 @@ resource %q "test" {
 	}
 	adopt = ""
 	write(2, 0, true)
+	c.step("remove adopt_uid", 0, "0 added, 1 changed, 0 destroyed", "apply", "-auto-approve")
+	if got := gate.mutations.Load(); got != mutations || gate.posts.Load() != posts {
+		t.Fatalf("removing adopt_uid sent %d writes and %d creates, want none", got-mutations, gate.posts.Load()-posts)
+	}
 	c.must("state", "rm", address)
 	c.must("import", address, importID)
 	c.destroyOnCleanup()

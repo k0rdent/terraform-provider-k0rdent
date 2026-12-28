@@ -101,6 +101,11 @@ func TestAccCreateToken_ClusterClaimAfterRunnerLossAppliesEdits(t *testing.T) {
 				requireClaimPlatform(t, name, uid, tc.workers, "edited")
 				requireClaimPosts(t, recorder, http.StatusCreated)
 				c.must("plan", "-detailed-exitcode")
+
+				c.write(claimClusterConfig("test", name, createsSlowly, tc.workers, tc.editTags))
+				unchanged := clusterWrites(t, clusterAPIPath(name))
+				c.step("remove adopt_uid", 0, "0 added, 1 changed, 0 destroyed", "apply", "-auto-approve")
+				unchanged("removing adopt_uid")
 			}
 		})
 	}

@@ -121,11 +121,12 @@ func formatHCL(config string) string {
 	return string(hclwrite.Format([]byte(config)))
 }
 
+// write formats the config, because tests add and remove lines in it.
 func (c *cliRun) write(config string) {
 	c.t.Helper()
 	writeFile(c.t, filepath.Join(c.dir, "main.tf"), fmt.Sprintf(
 		"terraform {\n  required_providers {\n    %s = { source = %q }\n  }\n}\n%s",
-		provider.ProviderTypeName, provider.RegistryNamespace+"/"+provider.ProviderTypeName, config))
+		provider.ProviderTypeName, provider.RegistryNamespace+"/"+provider.ProviderTypeName, formatHCL(config)))
 }
 
 // addEnv sets one variable for commands in this run alone.
