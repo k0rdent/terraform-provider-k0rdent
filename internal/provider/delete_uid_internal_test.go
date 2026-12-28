@@ -12,8 +12,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 
@@ -89,6 +91,12 @@ type deleteUIDAPI struct {
 }
 
 func (a *deleteUIDAPI) serve() *httptest.Server {
+	api := httptest.NewServer(a.handler())
+	a.t.Cleanup(api.Close)
+	return api
+}
+
+func (a *deleteUIDAPI) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/regions/global/auth/token", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"access_token": "t", "token_type": "Bearer", "expires_in": 900})
@@ -111,9 +119,7 @@ func (a *deleteUIDAPI) serve() *httptest.Server {
 		}
 		writeTestError(a.t, w, http.StatusBadRequest, "this test serves only the object")
 	})
-	api := httptest.NewServer(mux)
-	a.t.Cleanup(api.Close)
-	return api
+	return mux
 }
 
 func (a *deleteUIDAPI) serveRead(w http.ResponseWriter, _ *http.Request) {
@@ -206,6 +212,27 @@ func (c deleteUIDCase) destroy(t *testing.T, read func(writes, reads int) delete
 	t.Helper()
 	api := &deleteUIDAPI{t: t, c: c, read: read, answer: answer}
 	server, schemas := deleteUIDServer(t, api.serve().URL, cmp.Or(c.timeout, "3s"))
+	return c.destroyThrough(t, api, server, schemas)
+}
+
+// destroyInBubble is destroy for a synctest bubble. The API answers in
+// process, behind the provider's own retry layer, so the backoffs between
+// deletes run on the bubble's clock and a slow machine can't use up the
+// destroy's timeout.
+func (c deleteUIDCase) destroyInBubble(t *testing.T, read func(writes, reads int) deleteView, answer func(int) int) deleteRun {
+	t.Helper()
+	api := &deleteUIDAPI{t: t, c: c, read: read, answer: answer}
+	configured := &protocolHandlerProvider{t: t, handler: api.handler(), resends: true,
+		aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}}
+	// The two backoffs can add up to 3s.
+	server, schemas := configuredDeleteServer(t, configured, "http://127.0.0.1", cmp.Or(c.timeout, "1m"))
+	return c.destroyThrough(t, api, server, schemas)
+}
+
+func (c deleteUIDCase) destroyThrough(t *testing.T, api *deleteUIDAPI, server tfprotov6.ProviderServer,
+	schemas *tfprotov6.GetProviderSchemaResponse,
+) deleteRun {
+	t.Helper()
 	private, err := json.Marshal(map[string][]byte{"uid": []byte(`"` + heldDeleteUID + `"`)})
 	if err != nil {
 		t.Fatal(err)
@@ -227,7 +254,12 @@ func (c deleteUIDCase) destroy(t *testing.T, read func(writes, reads int) delete
 
 func deleteUIDServer(t *testing.T, api, timeout string) (tfprotov6.ProviderServer, *tfprotov6.GetProviderSchemaResponse) {
 	t.Helper()
-	server, err := providerserver.NewProtocol6WithError(&aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))})()
+	return configuredDeleteServer(t, &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}, api, timeout)
+}
+
+func configuredDeleteServer(t *testing.T, p provider.Provider, api, timeout string) (tfprotov6.ProviderServer, *tfprotov6.GetProviderSchemaResponse) {
+	t.Helper()
+	server, err := providerserver.NewProtocol6WithError(p)()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,11 +650,13 @@ func TestADestroyKeepsEarlierLostAnswerBefore429(t *testing.T) {
 		}
 		return deleteView{uid: heldDeleteUID, state: "active"}
 	}
-	run := c.destroy(t, read, firstThen(http.StatusBadGateway, http.StatusTooManyRequests))
-	run.checkKeptSaying(t, 2, "502 Bad Gateway", "429 Too Many Requests", "the read failed")
-	if text := strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n"); strings.Contains(text, "so nothing was deleted") {
-		t.Errorf("an earlier lost 502 was erased by the later 429: %s", text)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		run := c.destroyInBubble(t, read, firstThen(http.StatusBadGateway, http.StatusTooManyRequests))
+		run.checkKeptSaying(t, 2, "502 Bad Gateway", "429 Too Many Requests", "the read failed")
+		if text := strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n"); strings.Contains(text, "so nothing was deleted") {
+			t.Errorf("an earlier lost 502 was erased by the later 429: %s", text)
+		}
+	})
 }
 
 func TestADestroyReports429WhenConfirmationIsCancelled(t *testing.T) {
@@ -663,11 +697,13 @@ func TestADestroyStoppedAfterA429KeepsEarlierGatewayUncertainty(t *testing.T) {
 				}
 				return http.StatusTooManyRequests
 			}
-			run := c.destroy(t, read, answer)
-			run.checkKeptSaying(t, 2, "cannot say whether anything was deleted", "the read failed")
-			if strings.Contains(strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n"), "so nothing was deleted") {
-				t.Error("the final 429 erased the earlier 504's uncertainty")
-			}
+			synctest.Test(t, func(t *testing.T) {
+				run := c.destroyInBubble(t, read, answer)
+				run.checkKeptSaying(t, 2, "cannot say whether anything was deleted", "the read failed")
+				if strings.Contains(strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n"), "so nothing was deleted") {
+					t.Error("the final 429 erased the earlier 504's uncertainty")
+				}
+			})
 		})
 	}
 }

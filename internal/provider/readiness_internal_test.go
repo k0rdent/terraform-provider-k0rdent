@@ -191,11 +191,31 @@ func testTransport(t *testing.T) *http.Transport {
 
 func testHandlerClient(t *testing.T, handler http.Handler) *k0rdent.ClientWithResponses {
 	t.Helper()
-	client, err := k0rdent.NewClientWithResponses("http://127.0.0.1", k0rdent.WithHTTPClient(doerFunc(func(req *http.Request) (*http.Response, error) {
+	client, err := k0rdent.NewClientWithResponses("http://127.0.0.1", k0rdent.WithHTTPClient(doerFunc(answerInProcess(handler))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func resendingHandlerClient(t *testing.T, handler http.Handler) *k0rdent.ClientWithResponses {
+	t.Helper()
+	client, err := k0rdent.New("http://127.0.0.1",
+		k0rdent.WithTransport(newRateLimitTransport(retryTransportFunc(answerInProcess(handler)))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func answerInProcess(handler http.Handler) func(*http.Request) (*http.Response, error) {
+	return func(req *http.Request) (*http.Response, error) {
 		if err := req.Context().Err(); err != nil {
 			return nil, err
 		}
 		if req.Body == nil {
+			// On a copy: the retry layer won't resend a body it can't rewind.
+			req = req.WithContext(req.Context())
 			req.Body = http.NoBody
 		}
 		rec := httptest.NewRecorder()
@@ -204,11 +224,7 @@ func testHandlerClient(t *testing.T, handler http.Handler) *k0rdent.ClientWithRe
 			return nil, err
 		}
 		return rec.Result(), nil
-	})))
-	if err != nil {
-		t.Fatal(err)
 	}
-	return client
 }
 
 func testClusterMeta(t *testing.T, endpoint string, timeout time.Duration) *Meta {

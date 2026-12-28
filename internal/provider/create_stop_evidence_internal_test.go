@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -133,30 +134,42 @@ func checkFailedAnswerVerdict(t *testing.T, got applied, keep bool) {
 // The warn and error event lookup that explains a kept cluster failure runs
 // inside `timeouts.create`, with the create's cancellation. With a 120ms
 // budget and that lookup held for 500ms, the create still returns its kept
-// failure well before the held answer would arrive.
+// failure when the budget ends, before the held answer would arrive. The
+// budget runs on the bubble's clock, so a slow machine can't use it up before
+// the lookup.
 func TestAKeptClusterFailureLookupStaysInsideTheCreateTimeout(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, checkKeptFailureLookupBudget)
+}
+
+func checkKeptFailureLookupBudget(t *testing.T) {
 	p := hardwarePlatform(t, "cluster")
 	p.createState = failedState
-	var answered atomic.Bool
+	var answered, cut atomic.Bool
 	p.answer = func(req *http.Request, _ map[string]any) {
 		if strings.HasSuffix(req.URL.Path, "/runtime/events") && req.URL.Query().Has("level") {
 			select {
 			case <-time.After(500 * time.Millisecond):
 				answered.Store(true)
 			case <-req.Context().Done():
+				cut.Store(true)
 			}
 		}
 	}
-	run := hardwareRun(t, "cluster", p, map[string]tftypes.Value{onCreateTimeoutAttribute: str(createTimeoutKeeps)}, map[string]string{"create": "120ms"})
+	k := pendingKinds()["cluster"]
+	set := k.plan(t, k.build(&Meta{}))
+	set[onCreateTimeoutAttribute] = str(createTimeoutKeeps)
+	run := newProtocolRunWithProvider(t, "http://127.0.0.1", clusterResourceSuffix, set, map[string]string{"create": "120ms"},
+		&protocolHandlerProvider{t: t, handler: p.handler(), aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}})
 	null := tftypes.NewValue(run.obj, nil)
 	plan := run.plan(null, nil)
 	start := time.Now()
 	got := run.apply(context.Background(), null, plan)
 	elapsed := time.Since(start)
 	text := protoDiagText(got.diags)
-	if elapsed >= 500*time.Millisecond || answered.Load() {
-		t.Errorf("the create took %s and the held event lookup answered = %t, want the lookup cut at the 120ms budget", elapsed, answered.Load())
+	if elapsed != 120*time.Millisecond || answered.Load() || !cut.Load() {
+		t.Errorf("the create took %s, the held event lookup answered = %t and was cut = %t, want it cut at the 120ms budget",
+			elapsed, answered.Load(), cut.Load())
 	}
 	if len(diagnosticErrors(got.diags)) != 0 || protoStateOf(t, got.state) != failedState || !strings.Contains(text, failedCreateSummary) {
 		t.Errorf("want the kept failure, got state %q:\n%s", protoStateOf(t, got.state), text)
