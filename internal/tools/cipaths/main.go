@@ -32,7 +32,11 @@ const releaseValidation = "release-validation"
 const scorecard = "openssf-scorecard"
 const formalJob = "formal"
 const release = "release"
-const hardwareTurnDir = "internal/hardwareturn/"
+
+const (
+	hardwareTurnDir = "internal/hardwareturn/"
+	poolCapacityDir = "internal/poolcapacity/"
+)
 
 // Recovery checks run for changes that can affect provider behavior.
 const cbdRecovery = "cbd-recovery cbd-recovery-opentofu"
@@ -82,9 +86,9 @@ var rules = []rule{
 	{name: "sdk-generator", matches: paths("internal/openapi/", "internal/tools/clientspec/", "internal/tools/clientlimits/", "internal/tools/linediff/"),
 		jobs: "build"},
 	{name: "behavior", matches: paths("internal/acceptance/", "internal/realapi/", "internal/walkthrough/", "internal/cliout/",
-		"internal/testutil/", "internal/kindtarget/", hardwareTurnDir, "internal/tools/releasenotes/"), jobs: behavior + " docs " + releaseValidation},
+		"internal/testutil/", "internal/kindtarget/", hardwareTurnDir, poolCapacityDir, "internal/tools/releasenotes/"), jobs: behavior + " docs " + releaseValidation},
 	{name: "record", matches: paths("internal/realapi/", "internal/tools/realapi/", "internal/tools/demo/", "internal/quiet/",
-		"internal/cliout/", "internal/testutil/", "internal/walkthrough/", hardwareTurnDir),
+		"internal/cliout/", "internal/testutil/", "internal/walkthrough/", hardwareTurnDir, poolCapacityDir),
 		jobs: "real-api-record"},
 	{name: "attribute-proof", matches: paths("internal/tools/attributeproof/"), jobs: acceptance},
 	{name: "docs-generator", matches: paths("internal/tools/docsections/", "internal/tools/schemadocs/"), jobs: "docs"},
@@ -93,7 +97,7 @@ var rules = []rule{
 	{name: "lint-suppressions", matches: paths("internal/tools/lintsuppressions/"), jobs: "gosec-budget"},
 	{name: release, matches: paths(".goreleaser.yaml", ".syft.yaml", ".syft.yml", "terraform-registry-manifest.json"),
 		jobs: releaseValidation + " code-size", release: true},
-	{name: "release-tools", matches: paths("internal/tools/release/", "internal/kindtarget/", hardwareTurnDir, "internal/publictext/"),
+	{name: "release-tools", matches: paths("internal/tools/release/", "internal/kindtarget/", hardwareTurnDir, poolCapacityDir, "internal/publictext/"),
 		jobs: releaseValidation, release: true},
 	{name: "release-checks", matches: paths("internal/tools/doctor/", "internal/quiet/"), jobs: releaseValidation},
 	{name: "lint-config", matches: paths(".golangci.yml"), jobs: "lint gosec-budget"},

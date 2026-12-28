@@ -202,14 +202,15 @@ func privateDir(dir string) error {
 }
 
 type tfRun struct {
-	o         *output
-	bin       execpath.TerraformCLI
-	dir       string
-	env       []string
-	pace      time.Duration
-	results   string
-	heartbeat time.Duration
-	inventory *destroyInventory
+	o             *output
+	bin           execpath.TerraformCLI
+	dir           string
+	env           []string
+	pace          time.Duration
+	results       string
+	heartbeat     time.Duration
+	inventory     *destroyInventory
+	sweepEndpoint string
 	// Two interrupts make Terraform exit at once and can lose state, so ctrl-C reaches only the runner.
 	ownGroup bool
 }
@@ -254,16 +255,44 @@ func (r *tfRun) step(ctx context.Context, name, sub string, action tfAction) err
 	// #nosec G204 -- TerraformCLI checks the selected file identity, size, modification time and mode. tfAction fixes the Terraform operations and validates variables, targets, import operands and plan filenames.
 	cmd := exec.Command(r.bin.Path(), args...)
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = sub, r.env, f, f
+	receipt, lost := context.WithCancelCause(context.Background())
+	defer lost(nil)
+	closeProxy, err := startSweepProxy(cmd, action, r.sweepEndpoint, lost, func(err error) {
+		r.o.warn("%s: %v", label, err)
+	})
+	if err != nil {
+		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
+		r.result("FAIL", label, err.Error())
+		return err
+	}
 	setProcessGroup(cmd, r.ownGroup)
 	start := time.Now()
 	if r.results != "" {
 		r.sayAt("%s started. Log: %s", label, log)
 	}
 	if err = cmd.Start(); err != nil {
+		closeProxy()
 		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
 		r.result("FAIL", label, err.Error())
 		return err
 	}
+	stopped, err := r.waitStep(ctx, receipt, cmd, label, log, start)
+	closeProxy()
+	if lostErr := context.Cause(receipt); lostErr != nil {
+		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
+		r.result("FAIL", label, lostErr.Error())
+		r.o.warn("%s: %v", label, lostErr)
+		return lostErr
+	}
+	code := exitCode(err)
+	if action.judge != nil && !stopped && (code == 0 || code == 2) {
+		code = r.judgePlan(sub, action, f)
+	}
+	appendLine(filepath.Join(r.dir, "steps"), fmt.Sprintf("%s %d", name, code))
+	return r.reportStep(label, log, start, code, stopped)
+}
+
+func (r *tfRun) waitStep(ctx, receipt context.Context, cmd *exec.Cmd, label, log string, start time.Time) (bool, error) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	var tick <-chan time.Time
@@ -273,28 +302,44 @@ func (r *tfRun) step(ctx context.Context, name, sub string, action tfAction) err
 		tick = t.C
 	}
 	stopped := false
+	cancelled, failed := ctx.Done(), receipt.Done()
 	for {
 		select {
-		case err = <-done:
+		case err := <-done:
+			return stopped, err
 		case <-tick:
 			r.sayAt("  %s: %s so far, %s", label, took(time.Since(start)), stillDoing(log))
-			continue
-		case <-ctx.Done():
-			if !stopped {
-				r.o.say("stopping Terraform in %s before the cleanup. Ctrl-C again leaves everything in place.", label)
-				if serr := cmd.Process.Signal(os.Interrupt); serr != nil {
-					r.o.warn("could not interrupt Terraform: %v", serr)
-				}
-				stopped = true
-			}
-			ctx = context.WithoutCancel(ctx)
-			continue
+		case <-cancelled:
+			r.o.say("stopping Terraform in %s before the cleanup. Ctrl-C again leaves everything in place.", label)
+			interruptTerraform(cmd, r.o)
+			stopped = true
+			cancelled, failed = nil, nil
+		case <-failed:
+			interruptTerraform(cmd, r.o)
+			cancelled, failed = nil, nil
 		}
-		break
 	}
-	code := exitCode(err)
-	appendLine(filepath.Join(r.dir, "steps"), fmt.Sprintf("%s %d", name, code))
-	return r.reportStep(label, log, start, code, stopped)
+}
+
+func interruptTerraform(cmd *exec.Cmd, o *output) {
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		o.warn("could not interrupt Terraform: %v", err)
+	}
+}
+
+// judgePlan decides by the saved plan, not by the exit code. Terraform exits 2
+// for the read of a check block's own data source, which every plan repeats,
+// and 0 with drift or a failed check.
+func (r *tfRun) judgePlan(dir string, action tfAction, log io.Writer) int {
+	raw, err := r.output(dir, tfAction{operation: tfShow, file: action.file})
+	if err == nil {
+		err = action.judge(raw)
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(log, "\nError: the plan isn't clean: %v\n", err)
+		return 2
+	}
+	return 0
 }
 
 func (r *tfRun) reportStep(label, log string, start time.Time, code int, stopped bool) error {

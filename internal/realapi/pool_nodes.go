@@ -29,6 +29,7 @@ type walkthroughNodes struct {
 	observation string
 	worker      string // one observed worker's name
 	updated     bool   // a previously seen worker now has both updated pool sets
+	judge       func(plan []byte) error
 }
 
 type walkthroughNode struct {
@@ -283,7 +284,7 @@ func (w walkthroughRun) checkNodeLocalTaint(ctx context.Context, dir, worker str
 	defer os.Remove(filepath.Join(dir, plan))
 	if err == nil {
 		err = n.withNodeLocalTaint(ctx, cluster.ID, func() error {
-			return r.step(ctx, nodeLocalStep+"-replan", dir, tfAction{operation: tfPlan, detailed: true, file: plan})
+			return r.step(ctx, nodeLocalStep+"-replan", dir, tfAction{operation: tfPlan, detailed: true, file: plan, judge: n.judge})
 		})
 	}
 	if err == nil {

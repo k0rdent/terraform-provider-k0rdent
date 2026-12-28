@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"maps"
@@ -13,7 +14,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -243,10 +246,6 @@ func TestSweepProxyRefusesBrowserRequestsAndWrongHosts(t *testing.T) {
 			t.Errorf("request for host %q with header %q got %d", tc.host, tc.header, w.Code)
 		}
 	}
-}
-
-func sweepTestClient() *http.Client {
-	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 }
 
 // Terraform is killed while the platform still works on its create.
@@ -511,7 +510,232 @@ func TestParseSweepObjectRejectsInvalidScope(t *testing.T) {
 	}
 }
 
+const sweepTerraformHelper = "TEST_SWEEP_TERRAFORM"
 const sweepForeignUID = "00000000-0000-4000-8000-000000000099"
+const sweepHelperState = `{"format_version":"1.0","values":{"root_module":{"resources":[
+{"address":"k0rdent_kubernetes_cluster.this","mode":"managed","type":"k0rdent_kubernetes_cluster","values":{"id":"ours","uid":"` + sweepForeignUID + `","region":"east","project":"example"}}]}}}`
+const sweepHelperDone = "the fake Terraform made its creates"
+
+type sweepApplyCreate struct {
+	collection string
+	object     SweepObject
+}
+
+var sweepApplyCreates = []sweepApplyCreate{
+	{sweepTestScope + "/compute/clusters", SweepObject{Kind: "cluster", ID: "ours", UID: sweepTestUID, Region: "east", Project: "example"}},
+	{sweepTestScope + "/networking/security-groups", SweepObject{Kind: "security group", ID: "ours", UID: "00000000-0000-4000-8000-000000000002", Region: "east", Project: "example"}},
+	{sweepTestScope + "/networking/networks/ours/subnets", SweepObject{Kind: "subnet", ID: "ours-nodes", UID: "00000000-0000-4000-8000-000000000003", Region: "east", Project: "example", Parent: "ours"}},
+	{"/v1/regions/global/organizations/org/projects", SweepObject{Kind: "project", ID: "ours-scope", UID: "00000000-0000-4000-8000-000000000004", Parent: "org"}},
+}
+
+func sweepApplyUpstream(t *testing.T, onCreate func()) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		for _, create := range sweepApplyCreates {
+			if req.Method == http.MethodPost && req.URL.Path == create.collection {
+				onCreate()
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"id":%q,"uid":%q}`, create.object.ID, create.object.UID)
+				return
+			}
+		}
+		http.NotFound(w, req)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+func TestAnApplyTellsTheSweepWhatItMade(t *testing.T) {
+	t.Parallel()
+	upstream := sweepApplyUpstream(t, func() {})
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, endpoint := range []string{sweepTestEndpoint, ""} {
+		t.Run("sweep="+endpoint, func(t *testing.T) {
+			dir := t.TempDir()
+			names := newSweepTestList(t, sweepTestEndpoint)
+			r := tfRun{o: newOutput(io.Discard, io.Discard), bin: testTerraformCLI(t, bin), dir: dir, sweepEndpoint: endpoint,
+				env: []string{sweepTerraformHelper + "=1", HardwareSweepNames + "=" + names, HardwareSweepRun + "=" + sweepTestRun, envVar("ENDPOINT") + "=" + upstream}}
+			if err := r.step(t.Context(), "half", dir, tfAction{operation: tfApply}); err == nil {
+				t.Fatal("the failed apply passed")
+			}
+			checkSweepHelperRan(t, dir, "half.log")
+			var want []SweepObject
+			if endpoint != "" {
+				for _, create := range sweepApplyCreates {
+					want = append(want, create.object)
+				}
+			}
+			checkSweepCreates(t, names, sweepTestEndpoint, want...)
+		})
+	}
+}
+
+func TestStorageApplyTellsTheSweepWhatItMade(t *testing.T) {
+	upstream := sweepApplyUpstream(t, func() {})
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(sweepTerraformHelper, "storage")
+	t.Setenv(HardwareSweepRun, sweepTestRun)
+	t.Setenv(envVar("ENDPOINT"), upstream)
+	for _, recording := range []bool{true, false} {
+		t.Run(fmt.Sprint(recording), func(t *testing.T) {
+			dir := t.TempDir()
+			names := newSweepTestList(t, upstream)
+			var want []SweepObject
+			if recording {
+				t.Setenv(HardwareSweepNames, names)
+				want = append(want, sweepApplyCreates[0].object)
+			} else {
+				t.Setenv(HardwareSweepNames, "")
+			}
+			s := storage{o: newOutput(io.Discard, io.Discard), bin: testTerraformCLI(t, bin), dir: dir, run: dir}
+			if _, err := s.applyAndRecord(); err == nil {
+				t.Fatal("the failed storage apply passed")
+			}
+			checkSweepHelperRan(t, dir, "apply.txt")
+			checkSweepCreates(t, names, upstream, want...)
+		})
+	}
+}
+
+func TestLostSweepReceiptFailsApply(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Process.Signal does not send os.Interrupt on Windows")
+	}
+	// The list can't be written any more once Terraform's create arrives.
+	var names string
+	upstream := sweepApplyUpstream(t, func() {
+		if err := os.Rename(names, names+".gone"); err != nil {
+			t.Error(err)
+		}
+	})
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := testTerraformCLI(t, bin)
+	for _, mode := range []string{"lost-step", "lost-storage"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			names = newSweepTestList(t, upstream)
+			t.Setenv(sweepTerraformHelper, mode)
+			t.Setenv(HardwareSweepNames, names)
+			t.Setenv(HardwareSweepRun, sweepTestRun)
+			t.Setenv(envVar("ENDPOINT"), upstream)
+			o := newOutput(io.Discard, io.Discard)
+			if mode == "lost-step" {
+				r := tfRun{o: o, bin: cli, dir: dir, results: filepath.Join(dir, "results"), sweepEndpoint: upstream}
+				err := r.step(t.Context(), "apply", dir, tfAction{operation: tfApply})
+				checkLostSweepApply(t, err, dir, "apply.log", "results", names, sweepApplyCreates[2].object)
+				if got := readText(filepath.Join(dir, "steps")); got != "apply 1\n" {
+					t.Errorf("steps contain %q, want a failed apply", got)
+				}
+			} else {
+				s := storage{o: o, bin: cli, dir: dir, run: dir}
+				_, err := s.applyAndRecord()
+				checkLostSweepApply(t, err, dir, "apply.txt", storageResultsFile, names, sweepApplyCreates[0].object)
+			}
+		})
+	}
+}
+
+func checkLostSweepApply(t *testing.T, err error, dir, log, results, names string, o SweepObject) {
+	t.Helper()
+	checkSweepHelperRan(t, dir, log)
+	if got := readText(filepath.Join(dir, log)); !strings.Contains(got, "the fake Terraform got an interrupt") {
+		t.Errorf("Terraform never received an interrupt: %s", got)
+	}
+	var pathErr *os.PathError
+	if errors.Is(err, errStopped) || !errors.As(err, &pathErr) || pathErr.Path != names {
+		t.Fatalf("apply returned %v, want the error opening %s", err, names)
+	}
+	want := fmt.Sprintf("%s %q in region %q, project %q, parent %q with UID %q", o.Kind, o.ID, o.Region, o.Project, o.Parent, o.UID)
+	if got := readText(filepath.Join(dir, results)); !strings.HasPrefix(got, "FAIL") || !strings.Contains(got, err.Error()) || !strings.Contains(err.Error(), want) {
+		t.Errorf("apply returned %v and recorded %q, want failure containing %q", err, got, want)
+	}
+}
+
+func checkSweepHelperRan(t *testing.T, dir, log string) {
+	t.Helper()
+	if raw := readText(filepath.Join(dir, log)); !strings.Contains(raw, sweepHelperDone) {
+		t.Fatalf("the helper did not finish its creates: %s", raw)
+	}
+	if state := readText(filepath.Join(dir, "terraform.tfstate")); state != sweepHelperState {
+		t.Fatalf("the helper state is %q, want state with UID %s", state, sweepForeignUID)
+	}
+}
+
+func TestSweepTerraformHelper(t *testing.T) {
+	mode := os.Getenv(sweepTerraformHelper)
+	if mode == "" {
+		t.Skip("only run by the fake Terraform CLI")
+	}
+	switch flag.Arg(0) {
+	case "apply":
+		creates := sweepApplyCreates
+		interrupted := make(chan os.Signal, 2)
+		if strings.HasPrefix(mode, "lost-") {
+			signal.Notify(interrupted, os.Interrupt)
+		}
+		switch mode {
+		case "storage", "lost-storage":
+			creates = creates[:1]
+		case "lost-step":
+			creates = creates[2:3]
+		}
+		for _, create := range creates {
+			postSweepHelperCreate(t, create)
+		}
+		if err := os.WriteFile("terraform.tfstate", []byte(sweepHelperState), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println(sweepHelperDone)
+		if strings.HasPrefix(mode, "lost-") {
+			select {
+			case <-interrupted:
+				fmt.Println("the fake Terraform got an interrupt")
+				os.Exit(0)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the fake Terraform did not receive an interrupt")
+			}
+		}
+		os.Exit(1)
+	case "show":
+		raw, err := os.ReadFile("terraform.tfstate")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Print(string(raw))
+		os.Exit(0)
+	default:
+		t.Fatalf("unexpected Terraform arguments %v", flag.Args())
+	}
+}
+
+// sweepTestClient has a connection pool of its own.
+func sweepTestClient() *http.Client {
+	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+}
+
+func postSweepHelperCreate(t *testing.T, create sweepApplyCreate) {
+	t.Helper()
+	client := sweepTestClient()
+	resp, err := client.Post(os.Getenv(envVar("ENDPOINT"))+create.collection, "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	want := fmt.Sprintf(`{"id":%q,"uid":%q}`, create.object.ID, create.object.UID)
+	if err != nil || resp.StatusCode != http.StatusCreated || string(body) != want {
+		t.Fatalf("POST %s returned %d and %q, want %q: %v", create.collection, resp.StatusCode, body, want, err)
+	}
+}
 
 // Terraform doesn't start if its creates would go to another API than the one the
 // list is for.

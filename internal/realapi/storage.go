@@ -5,15 +5,22 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 )
@@ -58,26 +65,68 @@ func (s *storage) tf(w io.Writer, action tfAction) int {
 }
 
 func (s *storage) tfStreams(stdout, stderr io.Writer, action tfAction) int {
-	var unset []string
-	for _, kv := range os.Environ() {
-		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "KUBE_") || k == "KUBECONFIG" {
-			unset = append(unset, k)
-		}
+	code, err := s.runTerraform(stdout, stderr, action)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
 	}
+	return code
+}
+
+func (s *storage) runTerraform(stdout, stderr io.Writer, action tfAction) (int, error) {
 	args, err := action.args(true)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
-		return 1
+		return 1, nil
 	}
-	if err := s.bin.Check(); err != nil {
+	if err = s.bin.Check(); err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
-		return 1
+		return 1, nil
 	}
 	// #nosec G204 -- The storage harness pins the selected Terraform executable and checks the file is unchanged. tfAction fixes the operations and validates output, worker, cluster and resource operands.
 	cmd := exec.Command(s.bin.Path(), args...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = s.dir, stdout, stderr
-	cmd.Env = env(map[string]string{"TF_CLI_CONFIG_FILE": s.rc, "TF_DATA_DIR": filepath.Join(s.run, "tfdata"), "TF_IN_AUTOMATION": "1"}, unset...)
-	return exitCode(cmd.Run())
+	cmd.Env = env(map[string]string{"TF_CLI_CONFIG_FILE": s.rc, "TF_DATA_DIR": filepath.Join(s.run, "tfdata"), "TF_IN_AUTOMATION": "1"}, kubeVariables()...)
+	receipt, lost := context.WithCancelCause(context.Background())
+	defer lost(nil)
+	closeProxy, err := startSweepProxy(cmd, action, getenv("ENDPOINT"), lost, func(err error) {
+		s.o.warn("storage apply: %v", err)
+	})
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1, nil
+	}
+	err = s.waitTerraform(cmd, receipt.Done())
+	closeProxy()
+	if lostErr := context.Cause(receipt); lostErr != nil {
+		return 1, lostErr
+	}
+	return exitCode(err), nil
+}
+
+func (s *storage) waitTerraform(cmd *exec.Cmd, lost <-chan struct{}) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-lost:
+		interruptTerraform(cmd, s.o)
+		return <-done
+	}
+}
+
+// kubeVariables names this shell's settings the kubernetes provider would use.
+func kubeVariables() []string {
+	var names []string
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "KUBE_") || k == "KUBECONFIG" {
+			names = append(names, k)
+		}
+	}
+	return names
 }
 
 func (s *storage) output(name string) (string, error) {
@@ -191,6 +240,9 @@ func storageRun(ctx context.Context, o *output, repo string) (err error) {
 	workers := cmp.Or(os.Getenv("LIVE_WORKERS"), "1")
 	if n, aerr := strconv.Atoi(workers); aerr != nil || n < 1 {
 		return fail("LIVE_WORKERS is %q. The pod needs a node, so it has to be 1 or more", workers)
+	}
+	if err = RecordHardwareName(sweepListFromEnv(os.Getenv), "cluster", cluster); err != nil {
+		return err
 	}
 	s.vars = tfVariables{clusterName: cluster, workers: workers}
 	if err = requireNoState(s.dir); err != nil {
@@ -355,8 +407,16 @@ func (s *storage) applyAndRecord() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	code := s.tf(io.MultiWriter(o.out, f), tfAction{operation: tfApply, vars: s.vars})
+	out := io.MultiWriter(o.out, f)
+	code, lost := s.runTerraform(out, out, tfAction{operation: tfApply, vars: s.vars})
+	if lost != nil {
+		_, _ = fmt.Fprintln(out, lost)
+	}
 	_ = f.Close()
+	if lost != nil {
+		s.record("FAIL", "apply", lost.Error())
+		return "", lost
+	}
 	if code != 0 {
 		s.explain(applyOut)
 		return "", s.failed("apply", fmt.Sprintf("terraform apply exit %d, see %s", code, applyOut), "terraform apply failed")
@@ -397,7 +457,21 @@ func (s *storage) checkBoundClaim(applyOut string) error {
 
 func (s *storage) checkStorageReplan() error {
 	o := s.o
-	code, plan := s.toFile("replan.txt", tfAction{operation: tfPlan, detailed: true, vars: s.vars})
+	const file = "replan.tfplan"
+	code, plan := s.toFile("replan.txt", tfAction{operation: tfPlan, detailed: true, file: file, vars: s.vars})
+	defer func() { _ = os.Remove(filepath.Join(s.dir, file)) }()
+	if code == 0 || code == 2 {
+		var saved bytes.Buffer
+		if shown := s.tfStreams(&saved, io.Discard, tfAction{operation: tfShow, file: file}); shown != 0 {
+			return s.failed("replan", "the saved plan can't be read, see "+plan, "terraform show failed with exit %d on the saved plan", shown)
+		}
+		faults, claimFaults := planFaults(saved.Bytes(), true)
+		if faults = append(faults, claimFaults...); len(faults) > 0 {
+			said := strings.Join(faults, ", ")
+			return s.failed("replan", "the plan isn't clean: "+said+", see "+plan, "the plan proposes changes after an apply that changed nothing: %s. Full output: %s", said, plan)
+		}
+		code = 0
+	}
 	if raw := []byte(readText(plan)); bytes.Contains(raw, []byte("Check block assertion failed")) {
 		return s.failed("replan", "a check block failed on a fresh read, see "+plan, "a check block failed on the re-plan. Full output: %s", plan)
 	}
@@ -405,8 +479,6 @@ func (s *storage) checkStorageReplan() error {
 	case 0:
 		o.good("exit 0, no changes, the claim still names its volume and the pod still runs")
 		s.record("PASS", "replan", "exit 0, no changes, claim_bound and pod_running hold")
-	case 2:
-		return s.failed("replan", "exit 2, plan proposes changes after a no-op apply, see "+plan, "the plan proposes changes after an apply that changed nothing. Full output: %s", plan)
 	default:
 		s.explain(plan)
 		return s.failed("replan", fmt.Sprintf("terraform plan exit %d, see %s", code, plan), "terraform plan failed with exit %d. Full output: %s", code, plan)
@@ -450,5 +522,325 @@ func (s *storage) explain(log string) {
 	if unsettled.Match(raw) {
 		s.o.warn("something didn't settle in time. A claim stuck Pending usually means no default")
 		s.o.warn("StorageClass (set TF_VAR_storage_class_name) or no CSI provisioner behind it.")
+	}
+}
+
+const (
+	storageExample       = "examples/live/storage"
+	storageClaimFile     = "storage_claim.tf"
+	storageClaimOverride = "storage_claim_override.tf"
+	terraformLockFile    = ".terraform.lock.hcl"
+	claimAddress         = "kubernetes_persistent_volume_claim_v1.probe"
+	podAddress           = "kubernetes_pod_v1.probe"
+	claimCheck           = "check.claim_bound"
+	podCheck             = "check.pod_running"
+	exampleSleep         = "exec sleep 3600"
+	workerSleep          = "exec sleep 172800"
+)
+
+// storageClaimConfig takes the claim, the pod, their checks and the kubeconfig
+// hand-off out of the storage example, and points them at the full example's
+// cluster. With connectionOnly it leaves the claim and the pod out, so the next
+// apply deletes them.
+func storageClaimConfig(example []byte, connectionOnly bool) (config, override string, err error) {
+	file, diags := hclsyntax.ParseConfig(example, "main.tf", hcl.InitialPos)
+	if diags.HasErrors() {
+		return "", "", diags
+	}
+	body, ok := file.Body.(*hclsyntax.Body)
+	if !ok {
+		return "", "", errors.New("the storage example is not native HCL syntax")
+	}
+	text := func(r hcl.Range) string { return string(example[r.Start.Byte:r.End.Byte]) }
+	cluster := resourceName("kubernetes_cluster")
+	var out []string
+	for _, block := range body.Blocks {
+		if block.Type == "terraform" {
+			for _, inner := range block.Body.Blocks {
+				if attr := inner.Body.Attributes["kubernetes"]; attr != nil {
+					override = "terraform {\n  required_providers {\n    " + text(attr.SrcRange) + "\n  }\n}\n"
+				}
+			}
+			continue
+		}
+		if !keepStorageBlock(block, connectionOnly) {
+			continue
+		}
+		source := text(block.Range())
+		if strings.HasPrefix(source, `resource "kubernetes_pod_v1"`) {
+			// Growing a pool takes longer than the example's hour, and a pod
+			// that finished isn't Running any more.
+			longer := strings.Replace(source, exampleSleep, workerSleep, 1)
+			if longer == source {
+				return "", "", errors.New("the storage example's pod no longer runs " + exampleSleep)
+			}
+			source = longer
+		}
+		if block.Type == "ephemeral" {
+			// The full example names its project, and its provider has no default one.
+			source = strings.Replace(source, " {\n", " {\n  project = local.project\n", 1)
+		}
+		out = append(out, strings.ReplaceAll(source, cluster+".storage", cluster+".this[0]"))
+	}
+	config = strings.Join(out, "\n\n") + "\n"
+	if override == "" || !strings.Contains(config, "project = local.project") || !strings.Contains(config, cluster+".this[0]") {
+		return "", "", errors.New("the storage example changed shape. Update storageClaimConfig with it")
+	}
+	return config, override, nil
+}
+
+func keepStorageBlock(block *hclsyntax.Block, connectionOnly bool) bool {
+	label := strings.Join(block.Labels, ".")
+	switch block.Type {
+	case "ephemeral":
+		return true
+	case "provider":
+		return label == "kubernetes"
+	case "variable":
+		return !slices.Contains([]string{"cluster_type_id", "worker_nodes"}, label)
+	case "resource":
+		return !connectionOnly && strings.HasPrefix(label, "kubernetes_")
+	case "check":
+		return !connectionOnly
+	case "locals":
+		return !connectionOnly && block.Body.Attributes["claim_name"] != nil
+	default:
+		return false
+	}
+}
+
+func writeStorageClaim(repo, dir string, connectionOnly bool) error {
+	example := filepath.Join(repo, filepath.FromSlash(storageExample))
+	raw, err := readTreeFile(example, "main.tf")
+	if err != nil {
+		return err
+	}
+	config, override, err := storageClaimConfig(raw, connectionOnly)
+	if err != nil {
+		return err
+	}
+	lock, err := readTreeFile(example, terraformLockFile)
+	if err != nil {
+		return err
+	}
+	return errors.Join(
+		os.WriteFile(filepath.Join(dir, storageClaimFile), []byte(config), 0o600),
+		os.WriteFile(filepath.Join(dir, storageClaimOverride), []byte(override), 0o600),
+		os.WriteFile(filepath.Join(dir, terraformLockFile), lock, 0o600),
+	)
+}
+
+// dropStorageClaim takes the claim and the pod out of state and configuration.
+// They go with the cluster, whose destroy then needs no kubeconfig.
+func (r *tfRun) dropStorageClaim(dir string) error {
+	if !hasStorageClaim(dir) {
+		return nil
+	}
+	kube, err := r.claimInState(dir)
+	if err != nil {
+		return err
+	}
+	if len(kube) > 0 {
+		if _, err := r.output(dir, tfAction{operation: tfStateRM, addresses: kube}); err != nil {
+			return err
+		}
+	}
+	return errors.Join(os.Remove(filepath.Join(dir, storageClaimFile)), os.Remove(filepath.Join(dir, storageClaimOverride)))
+}
+
+func (r *tfRun) claimInState(dir string) ([]string, error) {
+	if _, err := os.Stat(filepath.Join(dir, "terraform.tfstate")); os.IsNotExist(err) {
+		return nil, nil
+	}
+	list, err := r.output(dir, tfAction{operation: tfStateLS})
+	if err != nil {
+		return nil, err
+	}
+	var kube []string
+	for address := range strings.FieldsSeq(string(list)) {
+		if strings.HasPrefix(address, "kubernetes_") {
+			kube = append(kube, address)
+		}
+	}
+	return kube, nil
+}
+
+func hasStorageClaim(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, storageClaimFile))
+	return err == nil
+}
+
+type savedPlan struct {
+	Errored   bool
+	Complete  *bool
+	Resources []plannedResource                     `json:"resource_changes"`
+	Drift     []plannedResource                     `json:"resource_drift"`
+	Outputs   map[string]struct{ Actions []string } `json:"output_changes"`
+	Checks    []struct {
+		Address struct {
+			Name string `json:"to_display"`
+		}
+		Status string
+	}
+	Deferred        []json.RawMessage `json:"deferred_changes"`
+	Actions         []json.RawMessage `json:"action_invocations"`
+	DeferredActions []json.RawMessage `json:"deferred_action_invocations"`
+}
+
+type plannedResource struct {
+	Address  string
+	Previous string `json:"previous_address"`
+	Reason   string `json:"action_reason"`
+	Change   struct {
+		Actions       []string
+		Before, After map[string]any
+		Importing     json.RawMessage
+	}
+}
+
+func (r plannedResource) does(action string) bool {
+	return slices.Equal(r.Change.Actions, []string{action})
+}
+
+// planFaults lists what keeps a saved plan from being clean. What belongs to
+// the volume claim and its pod comes apart from the rest. With claim set, both
+// have to be in the plan with their checks passing.
+func planFaults(raw []byte, claim bool) (faults, claimFaults []string) {
+	var plan savedPlan
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		return []string{"the saved plan can't be read: " + err.Error()}, nil
+	}
+	add := func(address, said string) {
+		if ofClaim(address) {
+			claimFaults = append(claimFaults, address+" "+said)
+		} else {
+			faults = append(faults, address+" "+said)
+		}
+	}
+	if plan.Errored || plan.Complete != nil && !*plan.Complete || len(plan.Deferred)+len(plan.DeferredActions) > 0 {
+		add("the plan", "isn't complete")
+	}
+	if len(plan.Actions) > 0 {
+		add("the plan", "invokes actions")
+	}
+	seen := map[string]bool{}
+	for _, r := range plan.Resources {
+		seen[r.Address] = true
+		if !r.clean() {
+			add(r.Address, "plans "+strings.Join(r.Change.Actions, " and ")+r.moved())
+		}
+	}
+	for _, r := range plan.Drift {
+		if !settled(r) {
+			add(r.Address, "drifted in "+strings.Join(r.changed(), " "))
+		}
+	}
+	for name, change := range plan.Outputs {
+		if !slices.Equal(change.Actions, []string{"no-op"}) {
+			add("output "+name, "changes")
+		}
+	}
+	plan.checkResults(seen, claim, add)
+	slices.Sort(faults)
+	slices.Sort(claimFaults)
+	return faults, claimFaults
+}
+
+func (plan savedPlan) checkResults(seen map[string]bool, claim bool, add func(address, said string)) {
+	for _, check := range plan.Checks {
+		seen[check.Address.Name] = true
+		if check.Status != "pass" {
+			add(check.Address.Name, "is "+check.Status)
+		}
+	}
+	if claim {
+		for _, address := range []string{claimAddress, podAddress, claimCheck, podCheck} {
+			if !seen[address] {
+				add(address, "isn't in the plan")
+			}
+		}
+	}
+}
+
+func ofClaim(address string) bool {
+	return slices.Contains([]string{claimAddress, podAddress, "data." + claimAddress, "data." + podAddress, claimCheck, podCheck}, address)
+}
+
+func (r plannedResource) imports() bool {
+	return len(r.Change.Importing) > 0 && string(r.Change.Importing) != "null"
+}
+
+// clean allows one thing beside no-op: the read of the data source inside one
+// of the claim's two check blocks.
+func (r plannedResource) clean() bool {
+	if r.Previous != "" || r.imports() {
+		return false
+	}
+	probe := r.Address == "data."+claimAddress || r.Address == "data."+podAddress
+	return r.does("no-op") || probe && r.Reason == "read_because_check_nested" && r.does("read")
+}
+
+func (r plannedResource) moved() string {
+	switch {
+	case r.Previous != "":
+		return ", moved from " + r.Previous
+	case r.imports():
+		return ", with an import"
+	default:
+		return ""
+	}
+}
+
+func (r plannedResource) changed() []string {
+	names := map[string]bool{}
+	for _, side := range []map[string]any{r.Change.Before, r.Change.After} {
+		for name := range side {
+			if !reflect.DeepEqual(r.Change.Before[name], r.Change.After[name]) {
+				names[name] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(names))
+}
+
+// settled tells whether a claim or pod kept every value it had. A refresh of
+// one always reports drift: Kubernetes raises the resource version on every
+// status update, and fills in fields the create's answer left empty.
+func settled(r plannedResource) bool {
+	return (r.Address == claimAddress || r.Address == podAddress) && slices.Equal(r.Change.Actions, []string{"update"}) &&
+		keeps(r.Change.Before, r.Change.After)
+}
+
+func keeps(before, after any) bool {
+	switch was := before.(type) {
+	case nil:
+		return true
+	case map[string]any:
+		is, ok := after.(map[string]any)
+		if !ok {
+			return len(was) == 0
+		}
+		for name, value := range was {
+			if name != "resource_version" && !keeps(value, is[name]) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		is, ok := after.([]any)
+		if len(was) == 0 {
+			return true
+		}
+		if !ok || len(is) != len(was) {
+			return false
+		}
+		for i := range was {
+			if !keeps(was[i], is[i]) {
+				return false
+			}
+		}
+		return true
+	default:
+		return before == "" || before == after
 	}
 }

@@ -27,6 +27,10 @@ type inventoryRow struct {
 	SecurityGroups []string               `json:"securityGroups"`
 	Consumers      []struct{ Ref string } `json:"consumers"`
 	ConsumerStatus []struct{ Ref string } `json:"consumerStatus"`
+	NodePools      []struct {
+		NodeCount    int64 `json:"nodeCount"`
+		DesiredCount int64 `json:"desiredCount"`
+	} `json:"nodePools"`
 }
 
 type inventoryQuery struct {

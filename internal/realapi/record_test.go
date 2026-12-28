@@ -15,6 +15,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv(sweepTerraformHelper) != "" {
+		os.Args = append([]string{os.Args[0], "-test.run=^TestSweepTerraformHelper$", "--"}, os.Args[1:]...)
+	}
 	testutil.IsolateGitEnv()
 	os.Exit(m.Run())
 }
