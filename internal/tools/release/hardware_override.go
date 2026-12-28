@@ -1,15 +1,13 @@
 package main
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"slices"
 	"strings"
-	"unicode"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/publictext"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 const hardwareOverrideFile = "HARDWARE_OVERRIDE_FILE"
@@ -22,6 +20,31 @@ type hardwareOverride struct {
 type hardwareOverrideStep struct {
 	releaseStep
 	Reason string `json:"reason"`
+	// Checks are the ones the step holds. The runner fills them in.
+	Checks []string `json:"checks,omitempty"`
+}
+
+// waivedChecks names every check that an override of step leaves unproven.
+func waivedChecks(step releaseStep, clis []string) []string {
+	var checks []string
+	for _, test := range hardwarePipelineGroups[step.Step] {
+		if test == testmatrix.PipelineNewClusterTest {
+			var labels []string
+			for _, cli := range clis {
+				if cli != step.CLI {
+					labels = append(labels, strings.Replace(cli, "/", "_", 1))
+				}
+			}
+			checks = append(checks, testmatrix.NewClusterChecks(labels)...)
+			continue
+		}
+		checks = append(checks, requiredPipelineChecks(test, nil)...)
+	}
+	checks = append(checks, upgradeReleaseCases[step.Step]...)
+	if step.Step == stepRest {
+		checks = append(checks, testmatrix.HardwarePoolGrowth)
+	}
+	return checks
 }
 
 func (approval *hardwareOverride) requiredSteps(tag, rulesRoot string, scheduled []releaseStep) ([]releaseStep, error) {
@@ -34,24 +57,23 @@ func (approval *hardwareOverride) requiredSteps(tag, rulesRoot string, scheduled
 	if len(approval.Steps) == 0 {
 		return nil, errors.New("hardware override needs at least one step and reason")
 	}
-	rules, err := publictext.Load(os.DirFS(cmp.Or(rulesRoot, ".")))
-	if err != nil {
-		return nil, fmt.Errorf("load release notes public text rules: %w", err)
-	}
 	overridden := make(map[releaseStep]bool, len(approval.Steps))
 	for _, gap := range approval.Steps {
 		step := gap.releaseStep
 		switch {
 		case step.Step == stepSweep:
 			return nil, errors.New("the hardware sweep cannot be overridden")
+		case upgradeStage(step.Step) == stepUpgrade:
+			return nil, errors.New("the hardware upgrade cannot be overridden")
+		case holdsRequestedTest(step.Step):
+			return nil, fmt.Errorf("%s holds a requested check and cannot be overridden", step.Step)
 		case !slices.Contains(scheduled, step):
 			return nil, fmt.Errorf("hardware override has unknown step %s %s", step.CLI, step.Step)
 		case overridden[step]:
 			return nil, fmt.Errorf("hardware override repeats step %s %s", step.CLI, step.Step)
-		case strings.TrimSpace(gap.Reason) == "" || strings.ContainsFunc(gap.Reason, func(r rune) bool { return !unicode.IsPrint(r) }):
-			return nil, fmt.Errorf("hardware override step %s %s needs a single-line public reason", step.CLI, step.Step)
-		case rules.HasMatch("release-notes", gap.Reason):
-			return nil, fmt.Errorf("hardware override step %s %s has a reason that fails the public text check", step.CLI, step.Step)
+		}
+		if err := checkPublicReason(rulesRoot, fmt.Sprintf("hardware override step %s %s", step.CLI, step.Step), gap.Reason); err != nil {
+			return nil, err
 		}
 		overridden[step] = true
 	}
@@ -68,6 +90,10 @@ func verifyHardwareReceipt(receipt releaseReceipt, scheduled []releaseStep, tag,
 		}
 		acceptWait = false
 	}
+	required, err := withUpgradeStorage(receipt.Steps, required)
+	if err != nil {
+		return err
+	}
 	if err := verifyReceiptSteps(proofHardware, receipt.Steps, required, acceptWait); err != nil {
 		return err
 	}
@@ -82,6 +108,9 @@ func (approval *hardwareOverride) releaseNotes() string {
 	fmt.Fprintf(&notes, "## Hardware checks overridden for %s\n\n", approval.Release)
 	for _, gap := range approval.Steps {
 		fmt.Fprintf(&notes, "    %s %s - %s\n", gap.CLI, gap.Step, gap.Reason)
+		for _, check := range gap.Checks {
+			fmt.Fprintf(&notes, "      not checked: %s\n", check)
+		}
 	}
 	return notes.String()
 }
@@ -101,7 +130,18 @@ func (d *hardwareReleaseDriver) finalizeOverride() error {
 	if err := decodeProofJSON(raw, &approval); err != nil {
 		return fmt.Errorf("decode hardware override: %w", err)
 	}
+	for i := range approval.Steps {
+		approval.Steps[i].Checks = waivedChecks(approval.Steps[i].releaseStep, d.clis)
+	}
 	receipt := d.progress.Receipt
+	if err := d.checkSource(); err != nil {
+		return err
+	}
+	for _, row := range receipt.Steps {
+		if row.Status == proofNotProven {
+			return fmt.Errorf("%s is not proven and cannot be overridden", row.Step)
+		}
+	}
 	receipt.Override = &approval
 	receipt.Steps = slices.DeleteFunc(slices.Clone(receipt.Steps), func(row releaseProofRow) bool {
 		return row.Status != proofPassed

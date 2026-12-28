@@ -59,9 +59,13 @@ func (v proofCommitVerification) verify(commit, proof, release string) (string, 
 	if err != nil {
 		return "", err
 	}
-	return verifyReleaseProof(commit, v.dir, release, clis, func(environment string) ([]byte, error) {
+	hardware, err := verifyReleaseProof(commit, v.dir, release, clis, func(environment string) ([]byte, error) {
 		return proofBlob(v.dir, proof, proofDirectory+environment+".json")
 	}, v.acceptWait)
+	if err != nil {
+		return "", err
+	}
+	return hardware.releaseNotes(), nil
 }
 
 func writeHardwareNotesOutput(e env, notes string) error {

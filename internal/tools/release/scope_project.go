@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 type scopeProjectRunner interface {
@@ -35,8 +36,14 @@ func (d *hardwareReleaseDriver) prepareScopeProject(ctx context.Context, kind bo
 	return nil
 }
 
+// needsScopeProject is whether a case looks for a cluster in a second project.
+func needsScopeProject(name string) bool {
+	return name == pipelineTokenScope+"/project" ||
+		name == testmatrix.PipelineSharedClusterTest+"/"+testmatrix.SharedScopeProject
+}
+
 func (d *hardwareReleaseDriver) withScopeProject(ctx context.Context, step releaseStep, cases []string, kind bool, run func(*hardwareReleaseDriver) error) error {
-	if d.scopeProject == nil || !slices.Contains(cases, pipelineTokenScope+"/project") {
+	if d.scopeProject == nil || !slices.ContainsFunc(cases, needsScopeProject) {
 		return run(d)
 	}
 	return d.scopeProject.Run(ctx, d.directory, d.binary(step.CLI), d.report, func(id string) error {

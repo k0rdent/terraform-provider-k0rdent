@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,62 +25,186 @@ import (
 
 const (
 	hardwareInterruptGrace  = 45 * time.Second
+	targetSmokeReal         = "testacc-real"
+	targetPipelineReal      = "testacc-pipeline-real"
+	targetPipelineKind      = "test-kind-pipeline"
+	targetKindRecord        = "real-api-record-kind-release-check"
 	releaseUpgradeTestFlags = "TESTACC_FLAGS=-count=1 -timeout 24h -parallel 8 -v"
 )
 
-func (d *hardwareReleaseDriver) run(ctx context.Context, step releaseStep) error {
-	d.current = step
-	d.upgradeNote = ""
-	d.started = time.Now().UTC()
-	if err := ctx.Err(); err != nil {
+// cases lists what a step still has to run and the nodes each case holds at its
+// peak, read from the live cluster type. A case runs on its own copy of the
+// driver, since others run beside it.
+func (d *hardwareReleaseDriver) cases(ctx context.Context, step releaseStep) ([]hardwareCase, error) {
+	if tests := hardwareStepTests(step.Step); len(tests) != 0 {
+		return d.pipelineCases(ctx, step, tests)
+	}
+	if step.Step == stepNetworks {
+		return d.networkCases(step), nil
+	}
+	machines := machineCounts{}
+	nodes, err := d.stepNodes(ctx, step.Step, machines)
+	if err != nil {
+		return nil, err
+	}
+	job := *d
+	job.do = maps.Clone(d.do)
+	if step.Step == stepRest {
+		// The lifecycle run plans its own pools within the server budget assigned at
+		// admission.
+		job.do[hardwareNodeBudget] = strconv.FormatInt(nodes, 10)
+	}
+	name := step.Step
+	if name == stepPreflight {
+		// The preflight checks the largest need of the steps after it.
+		name = stepRest
+	}
+	peak := nodes
+	c := hardwareCase{name: name, nodes: nodes, machines: machines, cluster: hardwareClusterName(step), run: func(ctx context.Context) (string, error) {
+		if fitErr := d.stillFits(ctx, step.Step, peak); fitErr != nil {
+			return "", fitErr
+		}
+		stepErr := job.runStep(ctx, step)
+		return job.caseNote, stepErr
+	}}
+	if isUpgradeStep(step.Step) {
+		c.machines, c.growth = machineCounts{}, machineCounts{}
+		if c.nodes, c.peak, err = d.upgradePhases(ctx, step.Step, c.machines, c.growth); err != nil {
+			return nil, err
+		}
+		peak = c.most()
+	}
+	if err := job.openDesk(&c); err != nil {
+		return nil, err
+	}
+	return []hardwareCase{c}, nil
+}
+
+// networkCases creates networks, subnets, and security groups with this build
+// and checks those created by the previous release. These checks can run
+// without waiting for servers.
+func (d *hardwareReleaseDriver) networkCases(step releaseStep) []hardwareCase {
+	upgrade, fresh := *d, *d
+	return slices.DeleteFunc([]hardwareCase{
+		{name: networksOfTheUpgrade, cluster: upgradeClusterName(step), run: func(ctx context.Context) (string, error) {
+			return "", upgrade.runHardwareUpgrade(ctx, step)
+		}},
+		{name: networksOfThisBuild, run: func(ctx context.Context) (string, error) {
+			return "", fresh.runMake(ctx, step, []string{targetRestReal, "REAL_API_KEEP=0", "REAL_API_BUILD_OFF=" + buildNeedsServers,
+				"TF_VAR_worker_counts={}", terraformBinaryArgument + fresh.binary(step.CLI)}, nil)
+		}},
+	}, func(c hardwareCase) bool { return slices.Contains(d.progress.Cases[stageName(step)], c.name) })
+}
+
+const (
+	networksOfTheUpgrade = "networks-from-the-previous-release"
+	networksOfThisBuild  = "networks-from-this-build"
+	targetRestReal       = "real-api-check-hardware"
+
+	// buildNeedsServers are the parts of the full example that hold a server, or
+	// that belong to one that does.
+	buildNeedsServers = "cluster vpc_security_groups instance_group file_store vpc_peering"
+)
+
+func (d *hardwareReleaseDriver) capacity(ctx context.Context, busy bool) (hardwareCapacity, error) {
+	var capacity hardwareCapacity
+	var err error
+	if d.measured != nil {
+		capacity, err = *d.measured, d.shortage
+		d.measured = nil
+	} else {
+		capacity, err = d.readCapacity(ctx)
+	}
+	if busy || err != nil {
+		return capacity, err
+	}
+	fmt.Fprintf(d.report, "Quota headroom: %d nodes, by the %s's quota. Release budget: %d nodes. Checked %d capacity pool(s).\n",
+		*capacity.QuotaHeadroom, capacity.QuotaScope, capacity.Budget, len(capacity.Pools))
+	return capacity, nil
+}
+
+func (d *hardwareReleaseDriver) passed(step releaseStep, name string) error {
+	if err := d.checkSource(); err != nil {
 		return err
 	}
-	if step.Step == stepStorage {
-		if err := checkHardwareStorage(ctx, d.do); err != nil {
-			return err
-		}
+	if d.progressMu != nil {
+		d.progressMu.Lock()
+		defer d.progressMu.Unlock()
 	}
-	if checksHardwareCapacity(step) {
-		if err := d.checkStepCapacity(ctx, step); err != nil {
-			return err
-		}
+	stage := stageName(step)
+	if d.progress.Cases == nil {
+		d.progress.Cases = map[string][]string{}
 	}
-	if isHardwarePipeline(step.Step) {
-		return d.runPipeline(ctx, step)
+	d.progress.Cases[stage] = append(d.progress.Cases[stage], name)
+	return writeHardwareJSON(filepath.Join(d.directory, hardwareProgressFile), d.progress)
+}
+
+func (d *hardwareReleaseDriver) sweep(ctx context.Context, step releaseStep) error {
+	return d.runMake(ctx, step, []string{stepSweep, "SWEEP_CONFIRM=" + d.do["REAL_API_CONFIRM"],
+		"SWEEP_REGION=" + d.do["K0RDENT_REGION"], terraformBinaryArgument + d.binary(step.CLI)}, nil)
+}
+
+// recordWhatIsThere names the objects that already have a test's name, so the
+// sweep at the end leaves them alone.
+func (d *hardwareReleaseDriver) recordWhatIsThere(ctx context.Context) error {
+	step := releaseStep{hardwareTerraform, stepSweep}
+	err := d.runMake(ctx, step, []string{stepSweep, "SWEEP_CONFIRM=" + d.do["REAL_API_CONFIRM"],
+		"SWEEP_REGION=" + d.do["K0RDENT_REGION"], "SWEEP_SNAPSHOT=1", terraformBinaryArgument + d.binary(step.CLI)}, nil)
+	if err != nil {
+		return fmt.Errorf("list what's there before the run: %w", err)
+	}
+	return nil
+}
+
+func (d *hardwareReleaseDriver) runStep(ctx context.Context, step releaseStep) error {
+	if isUpgradeStep(step.Step) {
+		return d.runHardwareUpgrade(ctx, step)
 	}
 	var command []string
 	switch step.Step {
 	case stepPreflight:
 		command = []string{"live-preflight", "LIVE_CONFIRM=" + d.do["REAL_API_CONFIRM"]}
-	case stepUpgrade:
-		command = []string{"upgrade-test-real", "UPGRADE_CLIS=" + d.binary(step.CLI),
-			"UPGRADE_REAL_CONFIRM=" + d.do["REAL_API_CONFIRM"], "UPGRADE_KEEP=1", "DIRS=", releaseUpgradeTestFlags, "TF_VAR_worker_counts={}"}
 	case stepSmoke:
-		command = []string{"testacc-real", "ACC_REAL_CONFIRM=" + d.do["REAL_API_CONFIRM"],
+		command = []string{targetSmokeReal, "ACC_REAL_CONFIRM=" + d.do["REAL_API_CONFIRM"],
 			"TESTACC_REAL_PARALLEL=1", releaseSmokeFilter}
 	case stepStorage:
+		if err := d.checkStorage(ctx); err != nil {
+			return err
+		}
 		command = []string{"live-storage", "LIVE_CONFIRM=" + d.do["REAL_API_CONFIRM"], "LIVE_KEEP=0",
 			"TF_VAR_cluster_type_id=" + hardwareStorageType(d.do)}
 	case stepRest:
-		command = []string{"real-api-check-hardware", "REAL_API_KEEP=0", "REAL_API_BUILD_OFF=", "TF_VAR_worker_counts={}"}
-	case stepSweep:
-		command = []string{stepSweep, "SWEEP_CONFIRM=" + d.do["REAL_API_CONFIRM"],
-			"SWEEP_REGION=" + d.do["K0RDENT_REGION"]}
+		command = []string{targetRestReal, "REAL_API_KEEP=0", "REAL_API_BUILD_OFF=", "TF_VAR_worker_counts={}"}
 	default:
 		return fmt.Errorf("no hardware command for %s", step.Step)
 	}
-	return d.runMake(ctx, step, append(command, "TF_BIN="+d.binary(step.CLI)), nil)
+	return d.runMake(ctx, step, append(command, terraformBinaryArgument+d.binary(step.CLI)), nil)
 }
 
-func checksHardwareCapacity(step releaseStep) bool {
-	return step.Step != stepSweep
+// hardwareClusterName is what a step calls its cluster when it always uses the
+// same name. The upgrade tests name theirs after the CLI, without its version.
+func hardwareClusterName(step releaseStep) string {
+	switch {
+	case isUpgradeStep(step.Step):
+		return upgradeClusterName(step)
+	case step.Step == stepSmoke:
+		return stepSmoke
+	default:
+		return ""
+	}
+}
+
+func upgradeClusterName(step releaseStep) string {
+	engine, _, _ := strings.Cut(step.CLI, "/")
+	return "upgrade-" + engine
 }
 
 func hardwareLogPrefix(step releaseStep) string {
-	return step.Step + "-" + strings.ReplaceAll(step.CLI, "/", "-")
+	return strings.ReplaceAll(step.Step+"-"+step.CLI, "/", "-")
 }
 
 var (
+	releaseFlags       = regexp.MustCompile(`^-count=1 -timeout [1-9][0-9]*h -parallel 8 -v$`)
 	releaseCLIPath     = regexp.MustCompile(`^/[A-Za-z0-9_./+-]+$`)
 	releaseMakeAtom    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.:/+-]*$`)
 	releaseRunPattern  = regexp.MustCompile(`^\^(TestAcc[A-Za-z0-9_]+\\z(/\^[A-Za-z0-9_-]+\\z)?|\(TestAcc[A-Za-z0-9_]+(\|TestAcc[A-Za-z0-9_]+)*\)\\z)$`)
@@ -87,19 +212,22 @@ var (
 	releaseWaitSeconds = regexp.MustCompile(`^[0-9]+$`)
 )
 
+const terraformBinary = "TF_BIN"
+
 const releaseSmokeFilter = "RUN=^TestAccCluster_AbsoluteClusterTypeCreates$$/^cluster$$"
 
 var releaseMakeVariables = map[string]string{
-	"live-preflight":                     "LIVE_CONFIRM TF_BIN",
-	"upgrade-test-real":                  "UPGRADE_CLIS UPGRADE_REAL_CONFIRM UPGRADE_KEEP DIRS TESTACC_FLAGS TF_VAR_worker_counts TF_BIN",
-	"testacc-real":                       "ACC_REAL_CONFIRM TESTACC_REAL_PARALLEL RUN TF_BIN",
-	"live-storage":                       "LIVE_CONFIRM LIVE_KEEP TF_VAR_cluster_type_id TF_BIN",
-	"real-api-check-hardware":            "REAL_API_KEEP REAL_API_BUILD_OFF TF_VAR_worker_counts TF_BIN",
-	"testacc-pipeline-real":              "ACC_REAL_CONFIRM K0RDENT_API_VERSION ACC_REAL_PIPELINE_SCALE_PROBE ACC_REAL_PIPELINE_TIMING ACC_REAL_PIPELINE_CREATE_TIMEOUT ACC_REAL_PIPELINE_WAIT_SECONDS TESTACC_REAL_PARALLEL TESTACC_REAL_TIMEOUT TF_BIN RUN",
-	"sweep":                              "SWEEP_CONFIRM SWEEP_REGION TF_BIN",
-	"test-kind-upgrade":                  "UPGRADE_CLIS UPGRADE_KEEP DIRS TESTACC_FLAGS TF_BIN",
-	"test-kind-pipeline":                 "RUN ACC_REAL_CONFIRM TF_BIN",
-	"real-api-record-kind-release-check": "TF_BIN",
+	"live-preflight":          "LIVE_CONFIRM TF_BIN",
+	targetUpgradeReal:         "UPGRADE_CLIS UPGRADE_REAL_CONFIRM UPGRADE_KEEP UPGRADE_RUN DIRS UPGRADE_EXCEPT UPGRADE_ONE_FULL PREVIOUS TESTACC_FLAGS TF_VAR_worker_counts TF_BIN",
+	targetSmokeReal:           "ACC_REAL_CONFIRM TESTACC_REAL_PARALLEL RUN TF_BIN",
+	"live-storage":            "LIVE_CONFIRM LIVE_KEEP TF_VAR_cluster_type_id TF_BIN",
+	targetFakeDrift:           "TF_BIN RUN_ID",
+	"real-api-check-hardware": "REAL_API_KEEP REAL_API_BUILD_OFF TF_VAR_worker_counts TF_BIN",
+	targetPipelineReal:        "ACC_REAL_CONFIRM K0RDENT_API_VERSION ACC_REAL_PIPELINE_SCALE_PROBE ACC_REAL_PIPELINE_TIMING ACC_REAL_PIPELINE_CREATE_TIMEOUT ACC_REAL_PIPELINE_WAIT_SECONDS ACC_REAL_PIPELINE_QUOTA_WAIT ACC_REAL_PIPELINE_ANSWER_WAIT ACC_REAL_PIPELINE_REFUSAL_WAIT TESTACC_REAL_PARALLEL TESTACC_REAL_TIMEOUT TF_BIN RUN",
+	"sweep":                   "SWEEP_CONFIRM SWEEP_REGION SWEEP_SNAPSHOT TF_BIN",
+	targetUpgradeKind:         "UPGRADE_CLIS UPGRADE_KEEP UPGRADE_RUN DIRS UPGRADE_EXCEPT TESTACC_FLAGS TF_BIN",
+	targetPipelineKind:        "RUN ACC_REAL_CONFIRM TF_BIN",
+	targetKindRecord:          terraformBinary,
 }
 
 func releaseMakeArgs(args []string) ([]string, error) {
@@ -120,34 +248,48 @@ func releaseMakeArgs(args []string) ([]string, error) {
 	return append([]string{"-j1"}, args...), nil
 }
 
+// releaseMakeLiterals lists the allowed values for each variable with a fixed
+// set of choices.
+var releaseMakeLiterals = map[string][]string{
+	"UPGRADE_KEEP":                  {"1"},
+	"TESTACC_REAL_PARALLEL":         {"1"},
+	"ACC_REAL_PIPELINE_TIMING":      {"1"},
+	"LIVE_KEEP":                     {"0"},
+	"REAL_API_KEEP":                 {"0"},
+	"ACC_REAL_PIPELINE_SCALE_PROBE": {"0"},
+	"REAL_API_BUILD_OFF":            {"", buildNeedsServers},
+	"DIRS":                          {"", upgradeCluster, upgradeNetwork},
+	"UPGRADE_EXCEPT":                {"", upgradeCluster, upgradeElsewhere},
+	"UPGRADE_ONE_FULL":              {"", "1"},
+	"SWEEP_SNAPSHOT":                {"1"},
+	"UPGRADE_RUN":                   {"", testmatrix.PipelineUpgradeTest, testmatrix.PipelineUpgradeScaleTest, testmatrix.PipelineOldClusterTest},
+	"TF_VAR_worker_counts":          {"{}"},
+}
+
 func releaseMakeValue(name, value string) bool {
 	switch name {
-	case "TF_BIN", "UPGRADE_CLIS":
+	case terraformBinary, "UPGRADE_CLIS":
 		return releaseCLIPath.MatchString(value)
 	case "LIVE_CONFIRM", "UPGRADE_REAL_CONFIRM", "ACC_REAL_CONFIRM", "SWEEP_CONFIRM":
 		// IPv6 hosts can contain brackets, including a port after the closing bracket.
 		return value == "" || releaseConfirmHost.MatchString(value)
 	case "SWEEP_REGION", "K0RDENT_API_VERSION", "TF_VAR_cluster_type_id":
 		return releaseMakeAtom.MatchString(strings.TrimPrefix(value, "/"))
-	case "ACC_REAL_PIPELINE_CREATE_TIMEOUT", "TESTACC_REAL_TIMEOUT":
+	case "ACC_REAL_PIPELINE_CREATE_TIMEOUT", "TESTACC_REAL_TIMEOUT", pipelineQuotaWait, pipelineAnswerWait, pipelineRefusalWait:
 		duration, err := time.ParseDuration(value)
 		return err == nil && duration > 0
 	case "ACC_REAL_PIPELINE_WAIT_SECONDS":
 		return releaseWaitSeconds.MatchString(value)
 	case "RUN":
 		return name+"="+value == releaseSmokeFilter || releaseRunPattern.MatchString(value)
-	case "UPGRADE_KEEP", "TESTACC_REAL_PARALLEL", "ACC_REAL_PIPELINE_TIMING":
-		return value == "1"
-	case "LIVE_KEEP", "REAL_API_KEEP", "ACC_REAL_PIPELINE_SCALE_PROBE":
-		return value == "0"
-	case "DIRS", "REAL_API_BUILD_OFF":
-		return value == ""
+	case "RUN_ID":
+		return realapi.ValidHardwareRunID(value)
+	case "PREVIOUS":
+		return semver.MatchString(value)
 	case "TESTACC_FLAGS":
-		return name+"="+value == releaseUpgradeTestFlags
-	case "TF_VAR_worker_counts":
-		return value == "{}"
+		return releaseFlags.MatchString(value)
 	default:
-		return false
+		return slices.Contains(releaseMakeLiterals[name], value)
 	}
 }
 
@@ -176,20 +318,31 @@ func (d *hardwareReleaseDriver) runMake(ctx context.Context, step releaseStep, a
 	defer func() { err = errors.Join(err, file.Close()) }()
 	fmt.Fprintf(d.report, "%s on %s. Log %s\n", args[0], step.CLI, file.Name())
 	makeEnv := maps.Clone(d.do)
-	for _, name := range []string{"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"} {
+	for _, name := range []string{"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "SWEEP_SNAPSHOT"} {
 		delete(makeEnv, name)
+	}
+	if args[0] != targetUpgradeKind && args[0] != targetPipelineKind && args[0] != targetKindRecord {
+		if err := applyHardwareTimeout(makeEnv); err != nil {
+			return err
+		}
 	}
 	cmd.Env = makeEnv.List()
 	cmd.Stdout, cmd.Stderr = file, file
-	if err := runHardwareProcess(ctx, cmd, hardwareInterruptGrace); err != nil {
+	runErr := d.runChild(ctx, cmd, step, file.Name())
+	if err := d.checkSource(); err != nil {
 		return err
 	}
-	switch step.Step {
-	case stepUpgrade, stepSmoke:
-		return d.verifyReleaseTestFile(step.Step, file, pipeline)
+	if runErr != nil {
+		return errors.Join(previousReleaseFailure(ctx, step, file, runErr), quotaRefusalIn(file))
 	}
-	if isHardwarePipeline(step.Step) {
-		return d.verifyReleaseTestFile(stepPipeline, file, pipeline)
+	if args[0] == targetFakeDrift {
+		return nil
+	}
+	if step.Step == stepRest {
+		return d.verifyRest(file)
+	}
+	if stage := releaseLogStage(step, args[0]); stage != "" {
+		return d.verifyReleaseTestFile(stage, file, pipeline)
 	}
 	return nil
 }
@@ -208,7 +361,7 @@ type hardwareEvents struct {
 	Error       string            `json:"error,omitempty"`
 }
 
-func (d *hardwareReleaseDriver) recordEvents(step releaseStep) string {
+func (d *hardwareReleaseDriver) recordEvents(step releaseStep, started time.Time) string {
 	file, err := os.CreateTemp(d.directory, hardwareLogPrefix(step)+"-events-*.json")
 	if err != nil {
 		return "event file unavailable"
@@ -216,8 +369,8 @@ func (d *hardwareReleaseDriver) recordEvents(step releaseStep) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	now := time.Now().UTC()
-	events := hardwareEvents{CollectedAt: now, Since: d.started}
-	if events.Since.IsZero() || d.current != step {
+	events := hardwareEvents{CollectedAt: now, Since: started.UTC()}
+	if started.IsZero() {
 		events.Since = now
 	}
 	items, err := realapi.KubernetesEvents(ctx, d.do.List(), d.do["REAL_API_KUBE_CONTEXT"])
@@ -257,41 +410,55 @@ func recentHardwareEvents(items []json.RawMessage, since, until time.Time) ([]js
 	return found, nil
 }
 
-func (d *hardwareReleaseDriver) tierDecision(step releaseStep) string {
-	tier := hardwareTier(step)
-	index := slices.Index(d.steps, step)
-	if tier == 0 || index < 0 || (index+1 < len(d.steps) && hardwareTier(d.steps[index+1]) == tier) {
+// tierDecision records the tier results determined by row. Because steps can
+// finish out of order, the last passing step can complete two consecutive
+// tiers.
+func (d *hardwareReleaseDriver) tierDecision(row releaseProofRow) string {
+	tier := hardwareTier(row.releaseStep)
+	switch {
+	case tier == 0 || row.Step == stepPreflight || row.Status == proofSkipped:
+		return ""
+	case row.Status != proofPassed && !qualifiesForHardwareWait(row):
+		return fmt.Sprintf("Tier %d is incomplete. The journal shows which checks did not pass.", tier)
+	}
+	var settled []string
+	for _, next := range []int{1, 3} {
+		if decision := d.completedTier(next); next >= tier && decision != "" {
+			settled = append(settled, decision)
+		}
+	}
+	return strings.Join(settled, " ")
+}
+
+// completedTier says how tier ended, or "" while a step up to it has no result
+// that lets a release go on.
+func (d *hardwareReleaseDriver) completedTier(tier int) string {
+	var waiting []string
+	requiredSteps, err := withUpgradeStorage(d.progress.Receipt.Steps, d.steps)
+	if err != nil {
 		return ""
 	}
-	var waiting []string
-	for _, required := range d.steps {
+	for _, required := range requiredSteps {
 		if t := hardwareTier(required); t == 0 || t > tier {
 			continue
 		}
 		i := slices.IndexFunc(d.progress.Receipt.Steps, func(row releaseProofRow) bool { return row.releaseStep == required })
-		if i < 0 {
-			return fmt.Sprintf("Tier %d is incomplete. The journal shows which checks did not pass.", tier)
-		}
-		row := d.progress.Receipt.Steps[i]
 		switch {
-		case qualifiesForHardwareWait(row):
+		case i < 0 || required.Step == stepRest && !d.progress.Receipt.Steps[i].restProven():
+			return ""
+		case qualifiesForHardwareWait(d.progress.Receipt.Steps[i]):
 			waiting = append(waiting, stageName(required))
-		case row.Status != proofPassed:
-			return fmt.Sprintf("Tier %d is incomplete. The journal shows which checks did not pass.", tier)
+		case d.progress.Receipt.Steps[i].Status != proofPassed:
+			return ""
 		}
 	}
-	if len(waiting) > 0 {
+	switch {
+	case len(waiting) > 0:
 		return "Tier 3 is waiting on hardware for " + strings.Join(waiting, ", ") + ". Use passing kind proof only after a release decision."
-	}
-	switch tier {
-	case 1:
-		return "The required pipeline and state upgrade passed on its pinned Terraform."
-	case 2:
-		return "Every required CLI passed hardware coverage."
-	case 3:
-		return "All hardware scenarios in the release roster passed. Cleanup is recorded separately."
+	case tier == 1:
+		return "The required pipeline and state upgrade passed."
 	default:
-		return ""
+		return "Every required hardware step passed. Cleanup is recorded separately."
 	}
 }
 
@@ -308,10 +475,14 @@ func releasePipelineCases() ([]string, error) {
 		return nil, err
 	}
 	cases = slices.DeleteFunc(cases, func(name string) bool {
-		return name == testmatrix.PipelineUpgradeTest || name == testmatrix.PipelineEmptyStateRecoveryTest ||
-			name == testmatrix.PipelineSharedClusterTest
+		return name == testmatrix.PipelineUpgradeTest || name == testmatrix.PipelineUpgradeScaleTest ||
+			name == testmatrix.PipelineEmptyStateRecoveryTest ||
+			// Kind runs separate tests for the scenarios combined here.
+			name == testmatrix.PipelineNewClusterTest || name == testmatrix.PipelineOldClusterTest
 	})
 	cases = append(cases, failedCreateCases...)
+	cases = append(cases, testmatrix.SharedClusterChecks()...)
+	cases = append(cases, testmatrix.ReusedNameChecks()...)
 	return append(cases, tokenScopeCases...), nil
 }
 
@@ -322,11 +493,13 @@ const (
 )
 
 func (d *hardwareReleaseDriver) verifyReleaseTestLog(stage string, log io.Reader, pipeline []string) error {
-	required := map[string][]string{
-		stepPipeline: pipeline,
-		stepSmoke:    {"TestAccCluster_AbsoluteClusterTypeCreates/cluster"},
-		stepUpgrade:  {testmatrix.PipelineUpgradeTest + "/walkthrough/cluster"},
-	}[stage]
+	required := upgradeReleaseCases[upgradeStage(stage)]
+	switch stage {
+	case stepPipeline:
+		required = pipeline
+	case stepSmoke:
+		required = []string{"TestAccCluster_AbsoluteClusterTypeCreates/cluster"}
+	}
 	if len(required) == 0 {
 		return fmt.Errorf("no acceptance cases are defined for %s", stage)
 	}
@@ -335,16 +508,8 @@ func (d *hardwareReleaseDriver) verifyReleaseTestLog(stage string, log io.Reader
 	lines.Buffer(make([]byte, 64<<10), 4<<20)
 	for lines.Scan() {
 		line := strings.TrimSpace(lines.Text())
-		if err := d.checkReleaseStageLine(stage, line); err != nil {
+		if err := d.checkReleaseTestLine(stage, line, required, passed); err != nil {
 			return err
-		}
-		outcome, nameAndTime, ok := strings.Cut(line, ": ")
-		name, _, _ := strings.Cut(nameAndTime, " ")
-		switch {
-		case ok && outcome == "--- SKIP" && requiredReleaseCase(name, required):
-			return fmt.Errorf("required release case %s was skipped", name)
-		case ok && outcome == "--- PASS":
-			passed[name] = true
 		}
 	}
 	if err := lines.Err(); err != nil {
@@ -358,23 +523,100 @@ func (d *hardwareReleaseDriver) verifyReleaseTestLog(stage string, log io.Reader
 	return nil
 }
 
+func (d *hardwareReleaseDriver) checkReleaseTestLine(stage, line string, required []string, passed map[string]bool) error {
+	if err := d.checkReleaseStageLine(stage, line); err != nil {
+		return err
+	}
+	if slices.Contains(required, testmatrix.PipelineScaleFromZeroTest) && len(required) == 1 && strings.Contains(line, testmatrix.EmptyPoolGuardOnly) {
+		return fmt.Errorf("%s only saw the refusal of an API that can't grow an empty pool. The growth wasn't checked", testmatrix.PipelineScaleFromZeroTest)
+	}
+	outcome, nameAndTime, ok := strings.Cut(line, ": ")
+	name, _, _ := strings.Cut(nameAndTime, " ")
+	switch {
+	case ok && outcome == "--- SKIP" && requiredStageCase(stage, name, required):
+		return fmt.Errorf("required release case %s was skipped", name)
+	case ok && outcome == "--- PASS":
+		passed[name] = true
+	}
+	return nil
+}
+
 func (d *hardwareReleaseDriver) checkReleaseStageLine(stage, line string) error {
 	if stage == stepPipeline && strings.Contains(line, "landscape gap no-hosts: the scale back to zero is left out") {
 		return errors.New("pipeline reported that scaling back to zero was left out")
 	}
-	if stage == stepUpgrade {
-		if strings.Contains(line, "coverage not checked: DIRS runs only some directories") {
-			return errors.New("upgrade ran only part of the walkthrough")
-		}
-		if strings.HasSuffix(line, realapi.UpgradeStorageSkip) {
-			d.upgradeNote = realapi.UpgradeStorageSkip
-		}
+	if stage != stepUpgradeWalkthroughs && stage != stageKindUpgrade {
+		return nil
+	}
+	// The steps that run one directory leave the coverage check to these.
+	if strings.Contains(line, testmatrix.UpgradePartialRun) {
+		return errors.New("upgrade ran only part of the walkthrough")
+	}
+	if strings.HasSuffix(line, realapi.UpgradeStorageSkip) {
+		d.caseNote = realapi.UpgradeStorageSkip
 	}
 	return nil
+}
+
+func requiredStageCase(stage, name string, required []string) bool {
+	return requiredReleaseCase(name, required) || stage == stepUpgradeWalkthroughs && strings.HasPrefix(name, testmatrix.PipelineUpgradeTest+"/walkthrough/")
 }
 
 func requiredReleaseCase(name string, required []string) bool {
 	return slices.ContainsFunc(required, func(test string) bool {
 		return test == name || strings.HasPrefix(name, test+"/") || strings.HasPrefix(test, name+"/")
 	})
+}
+
+const restPoolPrefix = "real/full-everything-pool-"
+
+func (d *hardwareReleaseDriver) verifyRest(file *os.File) error {
+	growth := proofFailed
+	drift, runID, driftErr := restComparison(file)
+	defer func() { d.caseNote = growth + " " + drift + " " + runID }()
+	if driftErr != nil {
+		return driftErr
+	}
+	if drift != proofPassed {
+		fmt.Fprintf(d.report, "rest: %v. The recordings are kept, and rest itself doesn't need to run again.\n", errFakeDriftUnproven)
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	required := map[string]bool{"create-state": true, "create-nodes": true, "update-apply": true,
+		"update-replan": true, "update-state": true, "update-nodes": true, "grow-apply": true,
+		"grow-replan": true, "grow-state": true, "grow-nodes": true, strings.TrimPrefix(testmatrix.HardwarePoolGrowth, restPoolPrefix): true, "node-local": true}
+	if err := readPoolResults(file, required); err != nil {
+		return err
+	}
+	if len(required) == 0 || len(required) == 1 && required["node-local"] {
+		growth = proofPassed
+	}
+	if len(required) != 0 {
+		return fmt.Errorf("%w: rest lacks hardware pool results for %v", errHardwareCapacityInsufficient, slices.Sorted(maps.Keys(required)))
+	}
+	return nil
+}
+
+func readPoolResults(file io.Reader, required map[string]bool) error {
+	lines := bufio.NewScanner(file)
+	lines.Buffer(make([]byte, 64<<10), 4<<20)
+	for lines.Scan() {
+		fields := strings.Fields(lines.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		if fields[0] == "SKIP" && fields[1] == "pool" {
+			return fmt.Errorf("%w: %s", errHardwareCapacityInsufficient, strings.TrimSpace(lines.Text()))
+		}
+		if step, ok := strings.CutPrefix(fields[1], restPoolPrefix); ok {
+			switch fields[0] {
+			case "PASS":
+				delete(required, step)
+			case "SKIP", "FAIL":
+				return fmt.Errorf("rest did not pass %s", fields[1])
+			}
+		}
+	}
+	return lines.Err()
 }

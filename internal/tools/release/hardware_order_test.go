@@ -12,42 +12,37 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 func TestPriorityHardwareScheduleProducesOrderedReceipt(t *testing.T) {
 	t.Parallel()
-	const otherCLI = "tofu/1.13.11"
+	const second, tofu = "terraform/1.17.2", "tofu/1.13.11"
 	want := []releaseStep{
-		{hardwareTerraform, "preflight"}, {hardwareTerraform, "pipeline-core"},
-		{hardwareTerraform, "upgrade"}, {hardwareTerraform, "pipeline-recovery"},
-		{hardwareTerraform, "pipeline-scale"}, {hardwareTerraform, "pipeline-tokens"},
-		{otherCLI, "smoke"}, {otherCLI, "pipeline"},
-		{hardwareTerraform, "storage"}, {hardwareTerraform, "rest"}, {hardwareTerraform, "sweep"},
+		{hardwareTerraform, "preflight"}, {hardwareTerraform, "upgrade"}, {second, "networks"},
+		{hardwareTerraform, "pipeline-core"}, {hardwareTerraform, "pipeline-shared"},
+		{hardwareTerraform, "pipeline-recovery"}, {hardwareTerraform, "pipeline-tokens"},
+		{hardwareTerraform, "pipeline-scale"}, {tofu, "upgrade-walkthroughs"}, {second, "storage"}, {tofu, "rest"},
+		{hardwareTerraform, "sweep"},
 	}
-	steps := hardwareReleaseSteps([]string{hardwareTerraform, otherCLI})
-	var rows []releaseProofRow
-	err := runHardwareRelease(t.Context(), steps, nil, "", func(context.Context, releaseStep) error {
-		return nil
-	}, func(row releaseProofRow, _ error) error {
-		rows = append(rows, row)
-		return nil
-	})
-	if err != nil {
+	run := &scriptedRun{}
+	if err := run.start(t, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	var got []releaseStep
-	for _, row := range rows {
+	for _, row := range run.rows {
 		got = append(got, row.releaseStep)
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("receipt steps = %v, want %v", got, want)
 	}
-	if err := verifyHardwareReceiptOrder(rows, steps); err != nil {
+	if err := verifyHardwareReceiptOrder(run.rows, want); err != nil {
 		t.Fatal(err)
 	}
-	rows[1], rows[2] = rows[2], rows[1]
-	if err := verifyHardwareReceiptOrder(rows, steps); err == nil {
-		t.Fatal("accepted upgrade before the core workflow")
+	run.rows[1], run.rows[3] = run.rows[3], run.rows[1]
+	if err := verifyHardwareReceiptOrder(run.rows, want); err == nil {
+		t.Fatal("accepted the core workflow before the upgrade")
 	}
 }
 
@@ -90,18 +85,64 @@ func TestHardwarePipelineRejectsAnUngroupedCase(t *testing.T) {
 	}
 }
 
-func TestHardwareRecoveryRunsItsCaseListInOrder(t *testing.T) {
+// TestRequestedWorkflowStaysOnOneVersionAndTheOthersCreateClusters checks that
+// hardwareTerraform runs the full workflow. Each other CLI version tests the
+// shared cluster and creates and destroys a separate cluster.
+func TestRequestedWorkflowStaysOnOneVersionAndTheOthersCreateClusters(t *testing.T) {
+	t.Parallel()
+	clis, err := parseReleaseCLIs(proofWorkflowFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	on := map[string]string{}
+	for _, step := range hardwareReleaseSteps(clis) {
+		on[step.Step] = step.CLI
+		for _, test := range hardwareStepTests(step.Step) {
+			on[test] = step.CLI
+		}
+	}
+	for _, name := range append(testmatrix.RequestedTests(), stepUpgrade, pipelineTestPrefix+"AdoptBeforeDestroy", testmatrix.PipelineNewClusterTest) {
+		if on[name] != hardwareTerraform {
+			t.Errorf("%s runs on %q, want %s", name, on[name], hardwareTerraform)
+		}
+	}
+	for _, check := range []string{testmatrix.SharedRefusedVersion, testmatrix.SharedWrongToken, testmatrix.SharedMissingToken, testmatrix.SharedAbsoluteType} {
+		if !slices.Contains(testmatrix.NewClusterChecks(nil), testmatrix.PipelineNewClusterTest+"/"+check) {
+			t.Errorf("the shared cluster no longer checks %s", check)
+		}
+	}
+	d := hardwareReleaseDriver{clis: clis, cliDir: "/clis"}
+	checks := requiredPipelineChecks(testmatrix.PipelineNewClusterTest, env{testmatrix.OtherCLIsEnv: strings.Join(d.otherCLIs(hardwareTerraform), " ")})
+	for _, cli := range clis {
+		label := strings.Replace(cli, "/", "_", 1)
+		for _, check := range []string{"existing-cluster-on-", "create-and-destroy-on-"} {
+			if want := cli != hardwareTerraform; slices.Contains(checks, testmatrix.PipelineNewClusterTest+"/"+check+label) != want {
+				t.Errorf("the release requires %s%s = %t, want %t", check, label, !want, want)
+			}
+		}
+	}
+	if got := hardwareReleaseSteps([]string{hardwareTerraform}); got[len(got)-2] != (releaseStep{hardwareTerraform, stepRest}) {
+		t.Errorf("with one version, rest is %v", got[len(got)-2])
+	}
+}
+
+func TestHardwareStepRunsEachOfItsCases(t *testing.T) {
+	for step, names := range map[string][]string{
+		stepPipelineRecovery: {"RecoverAfterRunnerLoss", "RetryWhileCreating", "RetryAfterCreationSettles"},
+	} {
+		t.Run(step, func(t *testing.T) { checkStepSelectors(t, step, names) })
+	}
+}
+
+func checkStepSelectors(t *testing.T, name string, names []string) {
+	t.Helper()
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "selectors")
-	names := []string{
-		"RecoverAfterRunnerLoss", "RetryWhileCreating", "RetryAfterCreationSettles",
-		"KilledUpdate", "UnansweredWrite", "DeleteWhileCreating",
-	}
 	var passLog strings.Builder
 	var selectors []string
 	for _, name := range names {
 		fmt.Fprintf(&passLog, "--- PASS: TestAccPipeline_%s (0.1s)\n", name)
-		selectors = append(selectors, "RUN=^TestAccPipeline_"+name+`\z`)
+		selectors = append(selectors, "RUN=^TestAccPipeline_"+strings.Replace(name, "/", `\z/^`, 1)+`\z`)
 	}
 	stub := "#!/bin/sh\nfor arg do\n  case \"$arg\" in RUN=*) printf '%s\\n' \"$arg\" >> \"$RECORD_ARGS\";; esac\ndone\nprintf '%s' \"$PASS_LOG\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "make"), []byte(stub), 0o700); err != nil {
@@ -116,25 +157,30 @@ func TestHardwareRecoveryRunsItsCaseListInOrder(t *testing.T) {
 	driver.do["REAL_API_CONFIRM"] = "hardware.invalid"
 	driver.do["RECORD_ARGS"] = argsFile
 	driver.do["PASS_LOG"] = passLog.String()
-	step := releaseStep{CLI: hardwareTerraform, Step: "pipeline-recovery"}
+	step := releaseStep{CLI: hardwareTerraform, Step: name}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := driver.run(ctx, step); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled recovery pipeline returned %v, want context.Canceled", err)
+	if _, err := runHardwareStep(ctx, driver, step); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled pipeline returned %v, want context.Canceled", err)
 	}
 	if _, err := os.Stat(argsFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cancelled pipeline should leave no selectors, stat returned %v", err)
 	}
 
-	if err := driver.run(t.Context(), step); err != nil {
+	if _, err := runHardwareStep(t.Context(), driver, step); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Split(strings.TrimSpace(string(readFile(t, argsFile))), "\n"); !slices.Equal(got, selectors) {
-		t.Errorf("recovery selectors = %v, want %v", got, selectors)
+	got := strings.Split(strings.TrimSpace(string(readFile(t, argsFile))), "\n")
+	slices.Sort(got)
+	slices.Sort(selectors)
+	if !slices.Equal(got, selectors) {
+		t.Errorf("%s selectors = %v, want %v", name, got, selectors)
 	}
-	driver.do["PASS_LOG"] = strings.TrimPrefix(passLog.String(), "--- PASS: TestAccPipeline_RecoverAfterRunnerLoss (0.1s)\n")
-	err := driver.run(t.Context(), step)
-	if err == nil || !strings.Contains(err.Error(), "did not report a passing result for TestAccPipeline_RecoverAfterRunnerLoss") {
-		t.Fatalf("recovery passed without its first required case: %v", err)
+	driver.progress.Cases = nil
+	first := "TestAccPipeline_" + names[0]
+	driver.do["PASS_LOG"] = strings.TrimPrefix(passLog.String(), "--- PASS: "+first+" (0.1s)\n")
+	_, err := runHardwareStep(t.Context(), driver, step)
+	if err == nil || !strings.Contains(err.Error(), "did not report a passing result for "+first) {
+		t.Fatalf("%s passed without its first required case: %v", name, err)
 	}
 }

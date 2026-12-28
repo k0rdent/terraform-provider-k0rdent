@@ -24,7 +24,7 @@ See [CI path selection](#ci-path-selection) for how PRs select jobs.
 | `make check` | Local and CI | Formatting, lint, provider checks and repository gates pass | Varies by local caches | No platform credential | PRs that select it, and every push and nightly run |
 | `make vulncheck-binary` | Local, CI and release | Release binaries contain no reachable known vulnerabilities | Varies by local caches | No platform credential | PRs that select it, and every push and nightly run, plus before release signing |
 | `make test-unit` | Local and CI | Unit tests pass with the race detector | 4.1 in CI | No platform credential | PRs that select the affected packages, and every full run |
-| `make test-case-tables` | Local and CI | Every possible ownership cell ends as expected on the fake API | CI timing pending | No platform credential | With the provider suite, including every release run |
+| `make test-case-tables` | Local and CI | Every possible ownership cell and every recovery with a changed configuration ends as expected on the fake API | CI timing pending | No platform credential | With the provider suite, including every release run |
 | `make test-fake-lifecycle` | Loopback fake API | Resource lifecycles and the testing matrix agree | 10.9 to 16.2 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |
 | `make test-fake-plan-quality` | Loopback fake API | No refresh-only changes and unknown values stay inside the budget | 1.4 to 1.6 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |
 | `make test-fake-walkthrough`, `make test-fake-walkthrough-api`, `make test-fake-configuration` | Loopback fake API | Terraform and API examples, authentication and error paths work | 1.7 for the combined CI job | No platform credential | PRs that select it, and every push and nightly run |
@@ -39,17 +39,18 @@ See [CI path selection](#ci-path-selection) for how PRs select jobs.
 | `make test-fake-cbd-recovery` | Loopback fake API | A stopped `create_before_destroy` replacement with a fixed `create_token` keeps its object | CI timing pending | No platform credential | PRs that select it, and every push and nightly run. The release runs the same cases itself |
 | `make test-kind-stack` | Local kind | The pinned API is available in mock mode | 6 on a cold stack, 1 on a warm stack | Package-read credentials to pull private images | Release candidate setup |
 | `make test-kind-release` | Local kind | API parity, empty upgrade plans and pipeline recovery | Whole-run time pending. One prior-state upgrade took 2.2 minutes on Terraform 1.15.5 | Local stack credentials | Release candidate |
-| `make test-hardware-release` | Confirmed landscape | Pipeline, upgrades and lifecycle across the ordered hardware tiers | Historical minimum 3,168 total | Service-account credentials and explicit host confirmation | Before release |
+| `make test-hardware-release` | Confirmed landscape | Pipeline, upgrades and lifecycle. Each step runs on one of the five CLI versions, and `EXTRA_CLI_TESTS=1` repeats the tests on the others | Estimated at 1,970 on three servers and 1,200 on six. The extra tests add 2,790 and 1,440 | Service-account credentials and explicit host confirmation | Before release |
 
 CodeQL runs independently of the aggregate `CI` check.
 
 CI timings are wall time for one passing run. Local times vary with caches,
 image availability and landscape capacity.
 
-Runs on a previous release measured about 10.6 hours of Tier 1, 7.7 hours
-of Tier 2, and 34.5 hours of Tier 3. The estimates cover the previously
-timed pipeline, upgrade and smoke cases. Add storage, the remaining cases,
-capacity waits and the sweep.
+On hardware, a cluster without workers holds one server. It takes 47 to 59
+minutes to create and 36 to 47 to delete. One worker makes it two servers,
+about 115 minutes to create and 63 to delete. The hardware runner starts tests
+side by side while their servers fit the budget, so a higher node quota
+shortens the run.
 
 ## Release checks
 
@@ -88,62 +89,231 @@ under `RELEASE_PROOF_DIR`.
 - Configure the hardware API credential and confirm the endpoint using
   `REAL_API_CONFIRM`. Set the read-only Prometheus query endpoint, project
   organization and capacity pools with `REAL_API_PROMETHEUS_URL`,
-  `REAL_API_ORGANIZATION_ID` and `REAL_API_CAPACITY_POOLS`. Use values such
-  as `provider/machine_type=3` for the pools and set
-  `REAL_API_KUBE_CONTEXT` to the corresponding platform's observation context.
-  The preflight needs `curl` for the read-only capacity query. The release
-  uses the project's enforced `node_count` headroom as its budget before each
-  step. Set `REAL_API_NODE_BUDGET` to lower that budget. If the project has no
-  enforced node quota, set `REAL_API_NODE_BUDGET` to the node count the project
-  owner agreed to. The minimum budget is two nodes.
-  The declared capacity pool counts must together cover each step's peak,
-  and each named pool must have its declared count free. For a walkthrough
-  that needs four nodes in one pool, use `provider/machine_type=4`.
-  Set `ACC_REAL_PIPELINE_NODE_POOL` to the requested worker counts for the
-  pipeline's cluster type, for example `{"workers":{"node_count":1}}` for a
-  one-node minimum. The tests run serially, unless `REAL_API_PIPELINE_LANES`
-  names how many one-cluster tests may run at once. The release defaults are two
-  hours to create and two hours to wait for a cluster to settle.
-  `make test-hardware-release` checks quota and free capacity first. On
-  Terraform 1.15.5 it then runs these stages in order:
+  `REAL_API_ORGANIZATION_ID` and `REAL_API_CAPACITY_POOLS`. Use values such as
+  `provider/machine_type=3` for the pools and set `REAL_API_KUBE_CONTEXT` to
+  the corresponding platform's observation context. The preflight needs `curl`
+  for the read-only capacity query. The release needs an enforced `node_count`
+  quota on the project or on its organization. The lower one counts, and the
+  platform refuses any server above it. On an organization's quota the servers
+  of its other projects count too, and tests wait for them. Set
+  `REAL_API_NODE_BUDGET` to `3`, or to `2` if the project owner agreed to two
+  nodes. The run refuses to start without it, with more, or when that quota is
+  higher. `go run ./internal/tools/release hardware-quota` checks that alone
+  and creates nothing. The run stops starting tests if the quota is raised or
+  removed while it runs. A resumed run first deletes what the earlier attempt
+  left. The declared capacity pool counts must together cover each step's
+  peak, and each named pool must have its declared count free. For a
+  walkthrough that needs four nodes in one pool, use
+  `provider/machine_type=4`. Set `ACC_REAL_PIPELINE_NODE_POOL` to
+  the requested worker counts for the pipeline's cluster type, for example
+  `{"workers":{"node_count":1}}` for a one-node minimum. Run only one hardware
+  release at a time per project. Set `K0RDENT_OPERATION_TIMEOUT` to change the
+  five-hour default for long operations. The runner derives
+  `ACC_REAL_PIPELINE_CREATE_TIMEOUT` and `ACC_REAL_PIPELINE_WAIT_SECONDS` from
+  that duration. Seeds and cleanup use the same limit, and so do the copies of
+  the walkthroughs that `upgrade-walkthroughs` and `rest` apply. A create that
+  waits for a deleted cluster's quota has its own limit of two hours, which
+  `ACC_REAL_PIPELINE_QUOTA_WAIT` changes. The outer Go tests
+  allow at least eight operations and at least 24 hours.
 
-  1. Core workflow (`pipeline-core`) exercises init, plan, apply, adoption
-     and destroy.
-  2. State upgrade (`upgrade`) uses state written by v0.1.0.
-  3. Recovery and interruption (`pipeline-recovery`) exercises runner loss,
-     retries, an interrupted update, unanswered writes and delete during create.
-  4. Scale (`pipeline-scale`) grows an empty pool to one node and scales it back to zero.
-     The worker pool named by `ACC_REAL_WORKER_POOL` must allow zero nodes.
-     The runner checks its minimum before starting the acceptance test.
-     On API v1.3.2-rc.1 and later 1.3.x builds the test requires growth without
-     an empty-pool warning. On affected APIs it checks the warning and verifies
-     that apply refuses before writing to the cluster.
-  5. Tokens and refusals (`pipeline-tokens`) checks token scope, state moves,
-     reused names and safe refusals.
+  Three waits say something about the platform and not about an operation, so
+  each has a setting of its own. They take a duration such as `90m`.
+  `ACC_REAL_PIPELINE_QUOTA_WAIT` is how long a create waits for the quota of a
+  deleted cluster. The runner always sets it to its own limit of three hours,
+  and a test alone waits two. `ACC_REAL_PIPELINE_ANSWER_WAIT` is how long the
+  platform may take to answer a create, 15 minutes by default.
+  `ACC_REAL_PIPELINE_REFUSAL_WAIT` is how long it may go on refusing a delete,
+  two hours by default. The runner passes the last two on.
 
-  The journal and receipt record each stage separately. The runner then
-  smokes the other CLIs, runs their pipelines, and checks storage and the
-  remaining landscape workflows. If the region reports zero share types,
-  `storage` waits for hardware and `rest` runs full-everything with file
-  stores off. The copied hardware inventory walkthrough uses the preflight's
-  empty catalog for that region. The upgrade omits file stores when its counted catalog
-  reports zero share types. If a Tier 3 step needs more nodes than the
-  budget, its journal row records the need and waits for hardware.
-  Failed-create adoption and replacement are proven with the seeded hosts
-  on kind and recorded in `kind.json`.
-  The runner sweeps on success and after a failed step. Preflight checks
-  the rest walkthrough's baseline and metadata peak against node headroom.
-  The rest walkthrough creates and destroys its regular cluster, instance group,
-  peering and file store before it starts its separate pool metadata check.
+  Preflight requires two or more `available` versions of
+  `ACC_REAL_CLUSTER_TYPE` for the refused version check. It stops before the
+  first cluster if there are fewer.
+
+  The runner checks HEAD, the tree and clean status before each step and
+  before accepting results. It chooses the previous release from local tags,
+  ignores ambient `PREVIOUS` and records the version and tag commit in
+  progress and the receipt. Resume with the same checkout and tags. Wait
+  for any surviving process group from the interrupted run to exit.
+
+  `make test-hardware-release` checks quota and free capacity first. It then
+  runs the required set, which is all the release proof needs. Each step runs
+  on one CLI version. Terraform 1.15.5 runs the upgrade, the requested checks
+  and the shared cluster, so one version covers the whole workflow. The other
+  versions in the CI workflow take turns with the rest. Each of them also works
+  on the shared cluster, and creates and destroys a cluster of its own there:
+
+  1. Upgrade (`upgrade`) creates a cluster with the previous release. This
+     build then has to plan it clean, set a create token, move it to a keyed
+     address and adopt it with the state gone. That opens the gate for the other
+     steps. Then a copy of the original state sets the token, moves the cluster
+     and saves a destroy plan. The original state scales the cluster without a
+     token, then sets the token and moves it too. A new state destroys the
+     cluster from a saved plan.
+  2. Networks (`networks`) needs no server and runs beside the upgrade. It makes
+     a network, subnets and a security group with this build, and checks the
+     previous release's.
+  3. Core workflow (`pipeline-core`) creates a cluster with this build, plans it
+     clean, adopts it, adopts it with the state gone and destroys it from a saved
+     plan. It holds the gate if the previous release can't create its cluster.
+  4. Shared cluster (`pipeline-shared`) runs the other checks of a new cluster
+     on one cluster: an absolute cluster type, the move, a new token on an older
+     cluster, tag changes, an unanswered rename, token scope, a wrong or missing
+     token, a refused version, a recovery into an empty state, a taken ID, an
+     update that's killed while it grows an empty pool, the way back to zero, and
+     a destroy whose first two answers get lost. If the platform then refuses the
+     third request with a 409 or 504, a second destroy has to succeed. One small
+     cluster is destroyed while it's still creating. Another loses its runner
+     during the create, and a new state adopts it while it's creating and destroys
+     it. Each check reports on its own, and the step fails if any does.
+     The worker pool named by `ACC_REAL_WORKER_POOL` must allow zero nodes. On
+     API v1.3.2-rc.1 and later 1.3.x builds the test requires growth without an
+     empty-pool warning. On affected APIs the killed update grows a pool that
+     has a server, which takes one more node.
+  5. Recovery (`pipeline-recovery`) exercises runner loss, a retry while the
+     cluster is still creating and a retry after the create settled.
+  6. Names and versions (`pipeline-tokens`) checks a reused name, a destroy with
+     a refused version and a destroy with no cluster.
+  7. Scale (`pipeline-scale`) grows an empty pool and empties it again on a
+     cluster this build created without a create token.
+  8. Full example from the previous release (`upgrade-walkthroughs`) checks it
+     with the optional parts off, switches them on, checks it again and destroys
+     it without a create token.
+  9. Storage (`storage`) binds a volume claim through a cluster's kubeconfig
+     and runs a pod that mounts it.
+  10. The rest (`rest`) runs the remaining landscape workflows. It also grows
+      a worker pool that has a server already.
+
+  Until the upgrade has passed its gate, nothing else that needs a server
+  starts. After that, the runner starts tests of any step side by side while
+  their servers fit the budget. It counts each test's servers from the live
+  cluster type, and holds them until the landscape reports them free. A test
+  that adds servers later asks for them first, and waits until they're free. If
+  no other test holds them and the landscape doesn't free them within three
+  hours, the runner refuses. The test then fails its scale checks and goes on
+  to its destroy. A test starts only if every running test can still reach its
+  peak. A failure
+  past the gate fails the run, but the other tests go on. Larger tests start
+  first and smaller ones fill the space beside them. A test that needs the
+  whole budget goes
+  last. The runner refuses a test that can't fit. If the landscape hasn't
+  freed a server yet and nothing is running, the runner reports the shortage
+  and waits up to three hours, because a returned server can take two to be
+  wiped. ReusedName waits up to three hours for the quota between its clusters.
+
+  A finished test's servers count against the budget until the project's quota
+  usage shows that they're off it, whatever the capacity pools have free.
+  Without a reported usage, they stay counted. The run stops if the quota still counts them two hours
+  after their cluster is gone, if a finished test's cluster is still there after
+  six hours, or if the usage can't be read for an hour while something waits
+  for it.
+  If the upgrade fails before its gate, nothing new starts, and the
+  tests in flight finish and delete their clusters.
+
+  Creating a cluster with the previous release can fail for reasons that say
+  nothing about this build. When it does, `upgrade` creates
+  it again, up to three times, and only once the platform answers 404 for the
+  leftover. The report and the journal name each try and its error. Nothing
+  this build does is tried again.
+
+  If all three tries fail, the step is recorded as `not proven`, never as
+  passed. The run goes on with `pipeline-core`, and stops there if that fails.
+  Once every other step has passed, the runner tries the unproven step again.
+  Until it passes, the run fails and writes no receipt. An override can't
+  excuse any `not proven` result, including `upgrade`. A killed
+  child or a failure after creation never qualifies for a create retry.
+
+  The journal and receipt record each step separately. `storage` and `rest`
+  are Tier 3, which may wait for hardware. The other steps are Tier 1, which
+  may not. If the region reports zero share types, `storage` waits for
+  hardware and `rest` runs full-everything with file stores off. The copied
+  hardware inventory walkthrough uses the preflight's empty catalog for that
+  region. With zero share types the report and receipt also list
+  `upgrade-file-stores` as a separate Tier 3 wait. Skipping a whole
+  walkthrough directory fails the upgrade. Without servers for growth and Node
+  checks, `rest` waits for hardware. If a Tier 3 step needs more nodes than
+  the budget, its journal row records the need and waits for hardware. A run
+  with a step that waits for hardware saves its receipt and exits with an error.
+  Set `ACCEPT_TIER_3_HARDWARE_WAIT=1` once a release may go without that step.
+  Failed-create adoption and replacement are proven with the seeded hosts on
+  kind and recorded in `kind.json`. The runner sweeps on success and after a
+  failed step. Even an override needs a sweep after the last test. The runner
+  records exact names in the proof directory and takes UIDs only from create
+  responses. The records include the region, project and parent. The sweep
+  uses those records for cleanup, including objects absent from lists. A read
+  right before each write must match the recorded UID. The sweep lists objects
+  after cleanup and reports any other `acc-`, `up-terraform-`, `up-tofu-`,
+  `tf-live-storage-` or `rapi-hw-` object it finds. It leaves it alone and fails.
+  That includes an object of this run whose create was cut off before its UID
+  was known. Check who owns it and delete it by hand. The final check asks for
+  every recorded object by its exact scope. A 403 fails the check even if the
+  project is gone. A damaged list line fails the sweep.
+  Preflight checks the rest walkthrough's baseline and metadata peak against
+  node headroom. The rest walkthrough creates and destroys its regular
+  cluster, instance group, peering and file store before it starts its
+  separate pool metadata check.
 - The hardware results journal records the outcome and tier for each step.
-  Set `FROM` to the failed step to resume with the same Git tree and landscape.
-  Pipeline cases that passed before the failure aren't run again.
-  For a step on another CLI, qualify it as `smoke:tofu/1.13.11` or
-  `pipeline:terraform/1.17.2`. The journal names measured Tier 3 hardware
-  failures and the checks waiting to be rerun. Tiers 1 and 2 and the final
-  sweep must pass on hardware. A provider failure blocks release. An explicit
-  override entry can excuse an individual step only if the release notes name
-  it. The sweep always has to pass.
+  Set `FROM` to the failed step, such as `FROM=pipeline-recovery`, to resume
+  with the same Git tree and landscape. If several steps failed or didn't
+  start, name the first one in the order above. A resumed run starts with the
+  preflight and the upgrade, even if the upgrade passed before. It runs the
+  named step and every step without a pass. Tests that passed before the
+  failure aren't run again, except `pipeline-core` when the upgrade isn't
+  proven in this run. The journal names measured Tier 3 hardware failures and
+  the checks waiting to be rerun. Tier 1 and the final sweep must pass on
+  hardware. A provider failure blocks release. An explicit override entry can
+  excuse an individual step only if the release notes name it. The sweep
+  always has to pass.
+- Every release runs every step of the required set. The runner also compares
+  the checkout with the previous release's tag and names the type of release
+  before it starts:
+
+  | Type | What changed since the previous release |
+  | --- | --- |
+  | Security | Only Go, dependencies, workflows and the changelog |
+  | Patch | Other files, but no schema and no saved state |
+  | Minor | A schema, saved state or the minor version |
+  | Major | The major version |
+
+  Only a major release changes the steps. It adds an upgrade from each other
+  release that still gets fixes. `RELEASE_TYPE` can name a stricter type, and
+  the runner refuses a weaker one. The version comes from `RELEASE_TAG`, or else
+  from the newest dated heading in `CHANGELOG.md`. Without `RELEASE_TAG`, a
+  release candidate counts as minor.
+  - The release proof works out the steps again from the tag. It refuses a
+    receipt that leaves out a step, whatever type the receipt names.
+  - `internal/hardwareset/paths.go` has rules for which steps test which
+    provider files. They can't leave out a step while `smallerSets` in
+    `internal/hardwareset/hardwareset.go` is `false`. No environment variable or
+    make option changes that.
+- The extra set repeats the hardware pipeline tests, and the create with an
+  absolute cluster type, on each CLI version the required set didn't run them
+  on. The release proof doesn't need it. Start it with
+  `make test-hardware-release EXTRA_CLI_TESTS=1`. In a new proof directory that
+  runs the required set first. Once `hardware.json` says the required set
+  passed, the same command runs only the extra tests. They start only after
+  every required step passed on hardware.
+  - Stop the run whenever you like and start the same command again. Each test
+    that passed is saved, and the run goes on with the others.
+  - Results go into `hardware.json` beside the required steps, which the extra
+    tests never change. The run ends with a list of every extra test as
+    `passed`, `failed` or `not run`.
+  - An extra test that wasn't run doesn't block the release. One that failed
+    does, until someone records what it was, even if it passed when it was run
+    again. Write the reasons as a JSON list and run
+    `make test-hardware-release EXTRA_FAILURE_NOTES=/path/to/notes.json`.
+    That saves them without running a test. The release notes include them, so
+    keep names and logins out. A new failure of the same test needs a new
+    reason.
+
+    ```json
+    [
+      {
+        "cli": "tofu/1.13.11",
+        "step": "TestAccPipeline_RetryWhileCreating",
+        "reason": "The region had no free server. The test passed the next day."
+      }
+    ]
+    ```
 
 To supply the release dispatcher with proof, add the two generated receipts
 under `ci/real-api/release-proof/` in a signed commit whose only parent is
@@ -170,10 +340,9 @@ so they cover only the exact tree they tested. The dispatcher also runs
 `verify-release` on the tag, which checks the records' own hash of the
 provider code.
 
-Each receipt records the Go toolchain used for the provider
-builds. The dispatcher compares it with the tagged `.go-release-version`
-and verifies the required CLI versions and steps before
-building release artifacts.
+Each receipt records the Go toolchain used for the provider builds. The
+dispatcher compares it with the tagged `.go-release-version` and verifies the
+required CLI versions and steps before building release artifacts.
 
 The dispatcher also runs the CBD recovery test itself. Nothing is signed or
 published unless its five gate cases pass. The jobs come from `main`, so the
@@ -215,8 +384,8 @@ give a public reason for each. Keep names and logins out of the entry.
   "release": "v0.2.0",
   "steps": [
     {
-      "cli": "terraform/1.15.5",
-      "step": "pipeline-scale",
+      "cli": "terraform/1.16.7",
+      "step": "pipeline-shared",
       "reason": "The lab window closed before the scale check."
     }
   ]
@@ -329,9 +498,9 @@ None of these prove the real API behaves like the fake.
 On a pull request, CI compares the target base with GitHub's merge commit.
 Ordinary documentation changes run docs and basic repository checks. Examples
 and documents used as test inputs also select the jobs that use them. Provider
-changes run provider and demo unit tests, the case tables and acceptance. SDK changes also run
-the SDK unit suite. Files at the repository root that build the provider also
-select its checks and both unsigned release builds.
+changes run provider and demo unit tests, the case tables and acceptance.
+SDK changes also run the SDK unit suite. Files at the repository root that
+build the provider also select its checks and both unsigned release builds.
 
 Changes to workflows, shared test inputs or Go module files select every
 pull request job. Unclassified paths take the same route. Pull request jobs
@@ -857,6 +1026,32 @@ Both refuse a record from a run that failed, ran only some tests or stopped
 early, or one where a test skipped, which the check names. A test here skips
 only through `skipTest`, which notes the skip in the record.
 
+### The ownership table
+
+`internal/ownership` lists what each command does to an object, for every
+resource, for what state holds, what the platform has under the name, and what
+proves that the two belong together. `ends.go` has the expected ends, and each
+names its rule. `impossible.go` has the cases that can't happen, with the
+reason. [ADR 4](docs/adr/0004-create-ownership.md) explains the rules.
+
+`TestOwnershipTable` in `internal/provider` runs every possible cell against
+the fake, with the steps that Terraform's core takes. Run it with
+`make test-case-tables`, which `make check` and CI also run. Race builds
+skip this test because the independent cells take too long under the race
+detector. `TestRecoveryWithChangedConfiguration` runs the same way. A cell without an expected end fails, and so does one that ends
+differently.
+`TestAccOwnership_CellsOnTheCLI` runs a part of the cells with the real CLI, so
+that the steps in the table test stay true. `make testacc` runs it before the
+acceptance tests, unless `RUN` or OpenTofu narrows them.
+
+```sh
+make test-case-tables
+make testacc
+```
+
+If you change who may write or delete an object, change the table first and see
+the cell fail.
+
 ### `make demo`
 
 Builds the provider, starts the fake, then applies, re-plans, scales, imports
@@ -948,19 +1143,20 @@ process on loopback with basic auth.
 
 | Workflow step | Acceptance test |
 | --- | --- |
-| Run init, create from a saved plan, adopt without a platform write, then apply a saved destroy plan | `TestAccPipeline_AdoptBeforeDestroy` |
+| Run init, create from a saved plan, plan clean, adopt without a platform write, adopt again with the state gone, then apply a saved destroy plan | `TestAccPipeline_AdoptBeforeDestroy` |
 | Pull the same HTTP state in a fresh working directory after reclaiming the dead runner's lock | `TestAccPipeline_RecoverAfterRunnerLoss` |
 | Set the token before the initial apply, reuse it on recovery, and keep it out of the saved plan and state | `TestAccPipeline_RecoverAfterRunnerLoss` |
 | Keep the untainted cluster in state when the active-state postcondition fails after a create timeout | `TestAccPipeline_RetryWhileCreating` |
 | Retry while the cluster is still creating. The plan waits on an update and the apply keeps the UID | `TestAccPipeline_RetryWhileCreating` |
 | Retry after the cluster is active and get an empty plan for the same UID | `TestAccPipeline_RetryAfterCreationSettles` |
 | Lose the runner after the create is accepted. Recover with the original token and record the same UID without a second accepted create | `TestAccPipeline_RecoverAfterRunnerLoss` |
-| Refuse adoption with a missing or different token and tell the operator how to proceed | `TestAccPipeline_RefuseAMissingOrWrongToken` |
+| Record nothing over a cluster with a missing or different token, tell the operator how to proceed, and leave the cluster alone in the destroy | `TestAccPipeline_RefuseAMissingOrWrongToken` |
 | Keep token recovery scoped to the configured cluster ID, project and region | `TestAccPipeline_CreateTokenChecksProjectAndRegion` |
 | Leave a cluster that reused the old name alone | `TestAccPipeline_LeaveAReusedNameAlone` |
 | Apply a saved destroy after the name is reused, clear state and leave the replacement alone | `TestAccPipeline_SavedDestroyLeavesAReusedName` |
+| Meet a cluster that reused the name in the state that created the original, and with a destroy saved from a second state. On hardware it's the release proof for both separate cases | `TestAccPipeline_ReusedName` |
 | Destroy the recorded cluster when its configured version would be refused on upgrade | `TestAccPipeline_DeleteWithARefusedVersion` |
-| Apply a no-op saved destroy when adopt-only finds no cluster | `TestAccPipeline_SkipDestroyWhenNoClusterExists` |
+| Record an empty row when adopt-only finds no cluster, and apply a no-op saved destroy | `TestAccPipeline_SkipDestroyWhenNoClusterExists` |
 | Adopt and destroy a cluster that is still creating | `TestAccPipeline_DeleteWhileCreating` |
 | Adopt and destroy a failed cluster, or retry with identical inputs before adopting and destroying the replacement | `TestAccPipeline_CreateFails` |
 | From empty HTTP state, run the import guide's module to adopt a failed or still-creating cluster without a platform write, then destroy the same UID through a saved plan | `TestAccPipeline_RecoverFailedClusterFromEmptyState` |
@@ -969,14 +1165,13 @@ process on loopback with basic auth.
 | Set and clear ordinary tags through saved plans, preserve the create token and UID, and get an empty re-plan after each change | `TestAccPipeline_TagChangesKeepTheCreateToken` |
 | Scale a GPU pool from zero to one and back through saved plans while preserving the CPU pool count and cluster UID. The fake success case sets `K0RDENT_API_VERSION=v1.3.2-rc.2`. The reserved kind fixture requires growth from API v1.3.2-rc.1 on the 1.3 line. On affected versions it requires the plan warning and pre-write apply refusal and records the separate platform failure probe. | `TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero` |
 | Finish a saved rename and scale update after runner loss without resending the accepted rename | `TestAccPipeline_KilledUpdate` |
+| Kill the update that renames a cluster and grows its empty pool, finish it from a fresh directory, then scale the pool back to zero. On hardware it's the release proof for the two cases above | `TestAccPipeline_KilledScaleFromZero` |
 | Replay the same saved apply when a DELETE or PATCH did not reach the platform | `TestAccPipeline_UnansweredWrite` |
 | Set the configured token on an existing cluster, then adopt the same UID from fresh state | `TestAccPipeline_TokenToAnOlderCluster` |
-| Run the checks that leave a cluster alone on one shared cluster, to find bugs early on hardware. It isn't release proof | `TestAccPipeline_SharedCluster` |
-| Upgrade state written by the previous release, check scaling and set its create token, then move the singleton to its keyed address and destroy the same UID in the original state | `TestAccPipeline_UpgradeFromPreviousRelease` |
-| Kill the update that renames a cluster and grows its empty pool, finish it from a fresh directory, then scale the pool back to zero. On hardware it's the release proof for the two cases above | `TestAccPipeline_KilledScaleFromZero` |
+| Run the checks that only refuse something, or change nothing on a server, on one shared cluster. On hardware it's the release proof for the separate cases | `TestAccPipeline_SharedCluster` |
 | Run every check of a new cluster on one cluster, apart from the five that keep their own, and the same workflow on each other pinned CLI. Only a hardware run needs it | `TestAccPipeline_NewReleaseCluster` |
 | Run the two upgrade cases below on one cluster the previous release created. Only a hardware run needs it | `TestAccPipeline_PreviousReleaseCluster` |
-| Meet a cluster that reused the name in the state that created the original, and with a destroy saved from a second state. On hardware it's the release proof for both separate cases | `TestAccPipeline_ReusedName` |
+| Upgrade state written by the previous release, plan it clean, set its create token, adopt it with the state gone and destroy the same UID from a saved plan | `TestAccPipeline_UpgradeFromPreviousRelease` |
 | Scale a cluster the previous release created, then set its create token, move the singleton to its keyed address and destroy the same UID in the original state | `TestAccPipeline_ScaleAClusterFromThePreviousRelease` |
 
 On Unix, `make testacc` runs
@@ -992,7 +1187,22 @@ and the next plan must show no changes.
 
 - The repository check requires a named pipeline acceptance test for each
   step and a row for every pipeline acceptance test.
-- The previous-release workflow runs in the separate upgrade stage under
+- A hardware run leaves out the separate cases whose assertions another test
+  holds on a cluster it has anyway. The fake and kind run both. `MergedCases`
+  in `internal/testmatrix` names, for each of those cases, the checks that hold
+  its assertions. Most are checks of `TestAccPipeline_NewReleaseCluster`.
+- Five tests always keep clusters of their own on hardware. `RequestedTests` in
+  `internal/testmatrix` lists them: a retry while the cluster is creating, a
+  retry after the create settled, recovery after runner loss, a destroy with a
+  refused version, and a reused name. No other check counts for them. A skip
+  fails the release run, and a hardware override can't excuse them.
+- A failed check on the shared cluster doesn't stop the others. The next check
+  that needs the state adopts the cluster again first. If the shared cluster
+  itself can't be created, no check runs and the step fails.
+- The shared cluster's one destroy loses two answers, a 504 and a dropped
+  connection, so it holds both `delete-504` and `delete-drop` of
+  `TestAccPipeline_UnansweredWrite`.
+- The previous-release workflow runs in the separate upgrade stages under
   [`make upgrade-test`](#make-upgrade-test) or
   [`make upgrade-test-real`](#make-upgrade-test-real).
 - The kind and hardware release runners check the indexed pipeline cases
@@ -1041,7 +1251,12 @@ pool's metadata.
   picks from `look/`, and with the commands the removed script ran: the
   previous release applies and plans, then this build runs `show -json` on
   the old state, plans and destroys.
-- After an empty plan in `cluster/`, this build requests one more worker.
+- After an empty plan in `cluster/`, this build sets a create token and moves
+  the cluster to its keyed address in the same state. It then adopts the
+  cluster again from an empty directory and an empty backend, and destroys it
+  from that state with a saved plan.
+- `TestAccPipeline_ScaleAClusterFromThePreviousRelease` upgrades a `cluster/`
+  of its own and requests one more worker.
   For a pool at zero on the API 1.3 line before v1.3.2-rc.1,
   on affected v1.4.0 development builds, or with a missing or invalid API
   version, the plan must warn and the saved apply must refuse. The 1.3 line
@@ -1066,6 +1281,9 @@ pool's metadata.
   aren't read, so read such a run, don't gate on it.
 - `DIRS="look cluster"` runs only those walkthrough directories, without the
   acceptance configurations, and skips the coverage check.
+  `UPGRADE_EXCEPT="cluster"` leaves those directories out instead and keeps
+  the coverage check. Set one or the other. `UPGRADE_RUN` names one test to
+  run in place of all of them.
   `UPGRADE_KEEP=1` keeps each case's working directory and says where.
 - Every `init`, including mirror verification, gets three attempts with a
   90-second deadline each. `UPGRADE_INIT_TIMEOUT` changes that per-attempt
@@ -1147,7 +1365,8 @@ The test adds any file store exception for this run to a copy of the
 landscape's `notUpgraded` list. A landscape's credential gets ten token
 mints a minute, so the run waits `UPGRADE_PACE` seconds, 7 by default, before each
 Terraform command that signs in. A run takes hours. `UPGRADE_CLIS`,
-`PREVIOUS`, `DIRS` and `UPGRADE_KEEP` work as in `make upgrade-test`.
+`PREVIOUS`, `DIRS`, `UPGRADE_EXCEPT`, `UPGRADE_RUN` and `UPGRADE_KEEP` work as
+in `make upgrade-test`.
 
 ## Live tests
 
@@ -1179,7 +1398,7 @@ read -rs K0RDENT_CLIENT_SECRET && export K0RDENT_CLIENT_SECRET && echo >&2
 | `make live` | a cluster, then destroys it | Apply, re-plan, scale, upgrade, import and destroy work against the real API |
 | `make live-storage` | a cluster, a volume claim and a pod | A volume claim binds through the kubeconfig the provider hands over |
 | `make testacc-real` | what each acceptance test makes, then destroys it | The acceptance suite passes against the real API, less the tests that need the fake |
-| `make sweep` | nothing, it deletes | No `acc-` test object from a killed run is left |
+| `make sweep` | nothing, it deletes | Cleanup of the recorded run passed |
 
 Run the preflight first. `LIVE_CONFIRM` has to name the endpoint's host:
 
@@ -1399,6 +1618,12 @@ checks that new Nodes register with the new metadata. A Node-local taint
 survives an empty plan and stays out of the platform pool's
 `effective_taints`. The check removes the taint and its temporary plan.
 
+The runner needs `kubectl`, workload API network access and permission to
+read and update Nodes. `REAL_API_NODE_WAIT` sets the convergence window
+in seconds. Without it, Nodes get as long as other late values. The kind fixture uses two worker pools
+backed by mock reservations and checks the platform pool values. The
+hardware stand-in also exercises Kubernetes Node reads and writes.
+
 After each apply, the check reruns the plan until it's clean, evaluating each
 plan's saved JSON. Some values can come late: a state, a count, the
 API endpoint, a VPC, a host's addresses, a peering. While one of them isn't
@@ -1428,6 +1653,8 @@ limit, the command is interrupted, then killed with its children after
 
 The hardware run polls every 10 seconds. The loopback stand-in can set
 `K0RDENT_POLL_INTERVAL` with `REAL_API_HARDWARE_TEST_LOOPBACK=1`.
+The release driver pins 10 seconds for every step and includes it in the
+scope checked on resume.
 
 A plan, plain apply, or destroy retries temporary read failures for up to
 30 minutes, or `REAL_API_READ_WAIT` seconds. Earlier attempts are kept as
@@ -1442,14 +1669,6 @@ Neither target forwards `TF_VAR_*`, `TF_CLI_ARGS*`, `TF_WORKSPACE`,
 out what the record says a run covered. `make live-storage` keeps the cluster
 type and the inputs of its claim, and its results name the ones that were set.
 
-Before growth, the walkthrough verifies the updated labels in state and on the Nodes. It checks whether the project quota and the free server inventory can accommodate the worker, including servers that a previous destroy is still releasing. When the pool can't grow, it still checks its existing workers.
-
-The runner needs `kubectl`, workload API network access and permission to
-read and update Nodes. `REAL_API_NODE_WAIT` sets the convergence window
-in seconds, with a default of 300. The kind fixture uses two worker pools
-backed by mock reservations and checks the platform pool values. The
-hardware stand-in also exercises Kubernetes Node reads and writes.
-
 Preflight reads the project's enforced node quota using the project's
 organization. Set `REAL_API_ORGANIZATION_ID` if the credential cannot
 discover it. `REAL_API_NODE_BUDGET` can lower the quota or supply a limit
@@ -1461,8 +1680,11 @@ Node-local checks. The regular walkthrough keeps its build switches.
 It refuses to start unless `REAL_API_CONFIRM` names the endpoint's host, and it
 refuses localhost, where `make real-api-check` runs. Before it creates
 anything, a preflight reads the landscape: the credential's token, the region,
-the project, the cluster type and its versions, the address pool and, with
-file stores on, a share type. A missing piece fails there, in seconds.
+the project, the current cluster type version, the address pool and, with
+file stores on, a share type. Each read retries temporary failures for up
+to 10 minutes. The results name the available version pinned for the
+landscape, and preflight sizes the run from that version's pools. The
+fake pins the current version of its own type.
 
 | Build switch in `full/` | Here | Why |
 | --- | --- | --- |
@@ -1492,7 +1714,24 @@ When a destroy fails, the summary lists what each directory's state still holds
 and the command that removes it. Every name starts with the run's id,
 `rapi-hw-<number>`, so what a killed run left is easy to find.
 
-When every step passes, it writes `ci/real-api/hardware-record.json`: the
+The runner reports the result of comparing the fake with the landscape
+separately. The walkthroughs decide whether the run passes. A difference
+between the two recordings, or a comparison that didn't run, leaves the record
+with `"fake drift": "FAIL"`, and such a record is no release evidence. Both
+recordings stay in `.real-api/hardware/<run>`. Fix the fake or
+`ci/fake-drift-accepted.json`, then judge the saved recording again:
+
+```sh
+make real-api-fake-drift RUN_ID=rapi-hw-42
+```
+
+It needs no landscape or credential. It runs the walkthroughs against this
+tree's fake, compares them with the saved recording and changes only that
+verdict, in `results.txt` and in the record. Without `RUN_ID` it takes every
+run in the record that has no comparison that passed. It refuses a recording
+once the provider, the walkthrough or the harness has changed since the run.
+
+When every walkthrough passes, it writes `ci/real-api/hardware-record.json`: the
 landscape's label, the API version and where it came from, the code hash, the
 build switches and the resources covered. A record names each run that wrote it
 and what that run covered. Runs on the same code and API merge only under an
@@ -1608,8 +1847,6 @@ ACC_REAL_CONFIRM=api.example.com ACC_REAL_CLUSTER_TYPE="<cluster type id>" \
   visibility audit reads the fake's log, so it doesn't run.
 - The API allows a credential ten token mints a minute, and each Terraform
   command mints one, so a whole run takes hours. `RUN=<regexp>` narrows it.
-- Every test's object has an `acc-` id, so `make sweep` removes what a
-  killed run left.
 
 ### `make sweep`
 
@@ -1636,7 +1873,6 @@ that doesn't exit 0 is a finding.
   upgrade pinned. Without the version, every plan moves the cluster back to
   the unversioned reference. Without the type, it lands on whichever type
   sorts first in the catalog.
-- Use the `acc-` prefix, so `make sweep` can clean up a killed run.
 
 ```sh
 LIVE_KEEP=1 LIVE_CONFIRM=api.example.com LIVE_CLUSTER=acc-live-drift make live

@@ -1,27 +1,41 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"fmt"
+	"maps"
+	"os"
 	"slices"
 	"strings"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareset"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 const (
-	stepPipelineCore     = "pipeline-core"
-	stepPipelineRecovery = "pipeline-recovery"
-	stepPipelineScale    = "pipeline-scale"
-	stepPipelineTokens   = "pipeline-tokens"
+	stepPipelineCore     = hardwareset.Core
+	stepPipelineShared   = hardwareset.Shared
+	stepPipelineRecovery = hardwareset.Recovery
+	stepPipelineTokens   = hardwareset.Tokens
+	stepNetworks         = hardwareset.Networks
+	stepPipelineScale    = hardwareset.Scale
 	pipelineTestPrefix   = testmatrix.PipelineTestPrefix
 )
 
+// tierOneHardwareStages lists the upgrade and recovery checks that need servers
+// and the network checks that can run alongside them. The upgrade gets the
+// first server reservation.
 var tierOneHardwareStages = []string{
-	stepPreflight, stepPipelineCore, stepUpgrade, stepPipelineRecovery, stepPipelineScale, stepPipelineTokens,
+	stepPreflight, stepUpgrade, stepNetworks, stepPipelineCore, stepPipelineShared, stepPipelineRecovery, stepPipelineTokens,
+	stepPipelineScale, stepUpgradeWalkthroughs,
 }
+
+// turnStages runs these stages in order across the other CLI versions. The
+// remaining workflow steps run on hardwareTerraform.
+var turnStages = []string{stepStorage, stepRest, stepNetworks, stepUpgradeWalkthroughs}
 
 var hardwarePipelineGroups = map[string][]string{
 	stepPipelineCore: {pipelineTestPrefix + "AdoptBeforeDestroy"},
@@ -29,48 +43,56 @@ var hardwarePipelineGroups = map[string][]string{
 		pipelineTestPrefix + "RecoverAfterRunnerLoss",
 		pipelineTestPrefix + "RetryWhileCreating",
 		pipelineTestPrefix + "RetryAfterCreationSettles",
-		pipelineTestPrefix + "KilledUpdate",
-		pipelineTestPrefix + "UnansweredWrite",
-		pipelineTestPrefix + "DeleteWhileCreating",
 	},
-	stepPipelineScale: {pipelineTestPrefix + "ScalesAnEmptyPoolUpAndBackToZero"},
+	stepPipelineShared: {testmatrix.PipelineNewClusterTest},
+	// This is the only cluster in this group that starts without a create token.
+	stepPipelineScale: {testmatrix.PipelineScaleFromZeroTest},
 	stepPipelineTokens: {
-		pipelineTestPrefix + "TagChangesKeepTheCreateToken",
-		pipelineTestPrefix + "MoveToTheKeyedAddress",
-		pipelineTestPrefix + "LeaveAReusedNameAlone",
-		pipelineTestPrefix + "SavedDestroyLeavesAReusedName",
-		pipelineTestPrefix + "TakenIDSecondState",
-		pipelineTestPrefix + "TokenToAnOlderCluster",
-		pipelineTestPrefix + "RefuseAMissingOrWrongToken",
 		pipelineTestPrefix + "DeleteWithARefusedVersion",
+		testmatrix.PipelineReusedNameTest,
 		pipelineTestPrefix + "SkipDestroyWhenNoClusterExists",
-		pipelineTokenScope,
 	},
+}
+
+// extraPipelineTests are the separate tests that the extra set repeats on the
+// other CLI versions.
+var extraPipelineTests = []string{
+	pipelineTestPrefix + "AdoptBeforeDestroy",
+	testmatrix.PipelineSharedClusterTest,
+	pipelineTestPrefix + "RecoverAfterRunnerLoss",
+	pipelineTestPrefix + "RetryWhileCreating",
+	pipelineTestPrefix + "RetryAfterCreationSettles",
+	pipelineTestPrefix + "DeleteWithARefusedVersion",
+	testmatrix.PipelineReusedNameTest,
+	pipelineTestPrefix + "SkipDestroyWhenNoClusterExists",
+	testmatrix.PipelineKilledScaleTest,
+	testmatrix.PipelineScaleFromZeroTest,
+	testmatrix.PipelineDroppedDeleteTest,
+	pipelineTestPrefix + "DeleteWhileCreating",
 }
 
 var tokenScopeCases = []string{pipelineTokenScope + "/id", pipelineTokenScope + "/project", pipelineTokenScope + "/region"}
 var failedCreateCases = []string{pipelineFailedCreate + "/adopt-destroy", pipelineFailedCreate + "/replace-destroy"}
 
-const earlyHardwareRun = "early hardware bug finding"
-
 func validatePipelineGroups(index []string) error {
 	groups := map[string]string{
-		testmatrix.PipelineUpgradeTest:            stepUpgrade,
+		testmatrix.PipelineUpgradeTest:            stepUpgradeWalkthroughs,
+		testmatrix.PipelineOldClusterTest:         stepUpgrade,
 		pipelineFailedCreate:                      "kind failed-create recovery",
 		testmatrix.PipelineEmptyStateRecoveryTest: "local fake empty-state recovery",
-		testmatrix.PipelineSharedClusterTest:      earlyHardwareRun,
-		testmatrix.PipelineKilledScaleTest:        earlyHardwareRun,
-		testmatrix.PipelineReusedNameTest:         earlyHardwareRun,
-		testmatrix.PipelineNewClusterTest:         earlyHardwareRun,
-		testmatrix.PipelineOldClusterTest:         stepUpgrade,
-		testmatrix.PipelineUpgradeScaleTest:       stepUpgrade,
+	}
+	for name := range testmatrix.MergedCases {
+		test, _, _ := strings.Cut(name, "/")
+		groups[test] = "a merged test on hardware"
 	}
 	for _, stage := range tierOneHardwareStages {
 		for _, name := range hardwarePipelineGroups[stage] {
-			if existing, ok := groups[name]; ok {
-				return fmt.Errorf("pipeline case %s is assigned to both %s and %s", name, existing, stage)
+			// The index names whole tests, and hardware can run one part of them.
+			test, _, _ := strings.Cut(name, "/")
+			if existing, ok := groups[test]; ok {
+				return fmt.Errorf("pipeline case %s is assigned to both %s and %s", test, existing, stage)
 			}
-			groups[name] = stage
+			groups[test] = stage
 		}
 	}
 	for _, name := range index {
@@ -85,57 +107,148 @@ func validatePipelineGroups(index []string) error {
 	return nil
 }
 
-func isHardwarePipeline(stage string) bool {
-	return stage == stepPipeline || len(hardwarePipelineGroups[stage]) != 0
+// holdsRequestedTest is whether step runs one of the checks that a release has
+// to show on real servers whatever else it leaves out.
+func holdsRequestedTest(step string) bool {
+	return slices.ContainsFunc(hardwarePipelineGroups[step], func(test string) bool {
+		return slices.Contains(testmatrix.RequestedTests(), test)
+	})
 }
 
-func hardwarePipelineCases(stage string) []string {
-	var cases []string
-	for _, group := range tierOneHardwareStages {
-		if stage != stepPipeline && stage != group {
+// hardwareStepTests is what a step runs of the pipeline suite: a required
+// step's group, or the one test an extra step is named after.
+func hardwareStepTests(step string) []string {
+	if strings.HasPrefix(step, pipelineTestPrefix) {
+		return []string{step}
+	}
+	return hardwarePipelineGroups[step]
+}
+
+func (d *hardwareReleaseDriver) pipelineCases(ctx context.Context, step releaseStep, tests []string) ([]hardwareCase, error) {
+	pools, err := d.clusterPools(ctx, d.do["ACC_REAL_CLUSTER_TYPE"])
+	if err != nil {
+		return nil, err
+	}
+	var cases []hardwareCase
+	for _, test := range tests {
+		if slices.Contains(d.progress.Cases[stageName(step)], test) {
+			fmt.Fprintf(d.report, "%s already passed on %s in this run.\n", test, step.CLI)
 			continue
 		}
-		for _, name := range hardwarePipelineGroups[group] {
-			if name == pipelineTokenScope {
-				cases = append(cases, tokenScopeCases...)
-			} else {
-				cases = append(cases, name)
+		c, err := d.pipelineCase(ctx, step, test, pools)
+		if err != nil {
+			return nil, err
+		}
+		cases = append(cases, c)
+	}
+	return cases, nil
+}
+
+func (d *hardwareReleaseDriver) pipelineCase(ctx context.Context, step releaseStep, test string, pools []k0rdent.ClusterTypeNodePool) (hardwareCase, error) {
+	machines := machineCounts{}
+	nodes, err := pipelineMachines(pools, d.do, test, machines)
+	base := nodes
+	if err == nil && (test == testmatrix.PipelineKilledScaleTest || test == testmatrix.PipelineNewClusterTest) {
+		nodes, err = growingPoolNodes(ctx, nodes)
+	}
+	if err != nil {
+		return hardwareCase{}, err
+	}
+	job := *d
+	c := hardwareCase{name: test, nodes: nodes, machines: machines,
+		run: func(ctx context.Context) (string, error) { return "", job.runPipelineTest(ctx, step, test) }}
+	if test == testmatrix.PipelineNewClusterTest {
+		// It starts without the server that its scale adds.
+		c.nodes, c.peak = nodes-1, nodes
+	}
+	if c.nodes != base || c.peak > c.nodes {
+		c.growth = machineCounts{}
+		for _, pool := range pools {
+			if pool.Id == d.do["ACC_REAL_WORKER_POOL"] {
+				c.machines.add(pool, c.nodes-base)
+				c.growth.add(pool, c.most()-c.nodes)
 			}
 		}
 	}
-	return cases
+	if err := job.openDesk(&c); err != nil {
+		return hardwareCase{}, err
+	}
+	if test == testmatrix.PipelineNewClusterTest {
+		job.do[testmatrix.OtherCLIsEnv] = strings.Join(job.otherCLIs(step.CLI), " ")
+	}
+	return c, nil
 }
 
-func (d *hardwareReleaseDriver) runPipeline(ctx context.Context, step releaseStep) error {
+// openDesk makes the directory where a case asks for servers and says which
+// clusters are its own.
+func (d *hardwareReleaseDriver) openDesk(c *hardwareCase) error {
+	dir, err := os.MkdirTemp(d.directory, "servers-")
+	if err != nil {
+		return err
+	}
+	c.desk = &hardwareturn.Desk{Dir: dir}
+	c.made = c.desk.Made
+	if d.do = maps.Clone(d.do); d.do == nil {
+		d.do = env{}
+	}
+	d.do[hardwareturn.DirEnv] = dir
+	return nil
+}
+
+func (d *hardwareReleaseDriver) otherCLIs(own string) []string {
+	var paths []string
+	for _, cli := range d.clis {
+		if cli != own {
+			paths = append(paths, d.binary(cli))
+		}
+	}
+	return paths
+}
+
+func (d *hardwareReleaseDriver) runPipelineTest(ctx context.Context, step releaseStep, test string) error {
 	version, _, err := realapi.LandscapeAPIVersion(ctx)
 	if err != nil {
 		return err
 	}
-	args := []string{"testacc-pipeline-real", "ACC_REAL_CONFIRM=" + d.do["REAL_API_CONFIRM"],
-		"K0RDENT_API_VERSION=" + version, "ACC_REAL_PIPELINE_SCALE_PROBE=0",
-		"ACC_REAL_PIPELINE_TIMING=1",
-		"ACC_REAL_PIPELINE_CREATE_TIMEOUT=" + cmp.Or(d.do["ACC_REAL_PIPELINE_CREATE_TIMEOUT"], "2h"),
-		"ACC_REAL_PIPELINE_WAIT_SECONDS=" + cmp.Or(d.do["ACC_REAL_PIPELINE_WAIT_SECONDS"], "7200"),
-		"TESTACC_REAL_PARALLEL=1", "TESTACC_REAL_TIMEOUT=24h", "TF_BIN=" + d.binary(step.CLI)}
-	cases := hardwarePipelineCases(step.Step)
-	return d.withScopeProject(ctx, step, cases, false, func(d *hardwareReleaseDriver) error {
-		return d.runHardwarePipelineCases(ctx, step, args, cases)
-	})
-}
-
-func (d *hardwareReleaseDriver) runHardwarePipelineCases(ctx context.Context, step releaseStep, args, cases []string) error {
-	if step.Step == stepPipeline {
-		return d.runMake(ctx, step, append(args, pipelineAcceptanceSelector(cases)), cases)
-	}
-	lanes, err := d.pipelineLanes(ctx)
+	duration, seconds, outer, err := hardwareTimeout(d.do)
 	if err != nil {
 		return err
 	}
-	shared := *d
-	shared.report = &lockedWriter{w: d.report}
-	return shared.runCases(ctx, step, cases, lanes, func(name string) error {
-		return shared.runMake(ctx, step, append(slices.Clone(args), pipelineCaseSelector(name)), []string{name})
+	args := []string{targetPipelineReal, "ACC_REAL_CONFIRM=" + d.do["REAL_API_CONFIRM"],
+		"K0RDENT_API_VERSION=" + version, "ACC_REAL_PIPELINE_SCALE_PROBE=0",
+		"ACC_REAL_PIPELINE_TIMING=1",
+		pipelineCreateLimit + "=" + duration,
+		pipelineWaitLimit + "=" + seconds,
+		pipelineQuotaWait + "=" + serverWait.String(),
+		"TESTACC_REAL_PARALLEL=1", "TESTACC_REAL_TIMEOUT=" + outer, terraformBinaryArgument + d.binary(step.CLI),
+		pipelineCaseSelector(test)}
+	for _, name := range []string{pipelineAnswerWait, pipelineRefusalWait} {
+		if limit := d.do[name]; limit != "" { // the tests have a default
+			args = append(args, name+"="+limit)
+		}
+	}
+	required := requiredPipelineChecks(test, d.do)
+	return d.withScopeProject(ctx, step, required, false, func(d *hardwareReleaseDriver) error {
+		return d.runMake(ctx, step, args, required)
 	})
+}
+
+// Checks that share a fixture run and resume as one case, but must each pass.
+func requiredPipelineChecks(test string, e env) []string {
+	switch test {
+	case testmatrix.PipelineNewClusterTest:
+		var labels []string
+		for _, path := range strings.Fields(e[testmatrix.OtherCLIsEnv]) {
+			labels = append(labels, testmatrix.CLILabel(path))
+		}
+		return append([]string{test}, testmatrix.NewClusterChecks(labels)...)
+	case testmatrix.PipelineSharedClusterTest:
+		return append([]string{test}, testmatrix.SharedClusterChecks()...)
+	case testmatrix.PipelineReusedNameTest:
+		return append([]string{test}, testmatrix.ReusedNameChecks()...)
+	default:
+		return []string{test}
+	}
 }
 
 func pipelineCaseSelector(name string) string {

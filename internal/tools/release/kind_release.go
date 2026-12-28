@@ -21,6 +21,7 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 const (
@@ -28,7 +29,7 @@ const (
 	kindFixtureCleanupTimeout = 5 * time.Minute
 	kindFixtureRun            = "run"
 	kindFixtureKilledUpdate   = "killed-update"
-	pipelineKilledUpdate      = pipelineTestPrefix + "KilledUpdate"
+	pipelineKilledUpdate      = testmatrix.PipelineKilledUpdateTest
 )
 
 func startKindRelease(ctx context.Context, e env, report io.Writer) error {
@@ -139,7 +140,7 @@ func runKindReleaseStep(ctx context.Context, driver *hardwareReleaseDriver, host
 	case "verify":
 		return false, runKindVerify(ctx, driver, step, binary)
 	case stepUpgrade:
-		args = []string{"test-kind-upgrade", "UPGRADE_CLIS=" + binary, "UPGRADE_KEEP=1", "DIRS=", releaseUpgradeTestFlags}
+		args = []string{targetUpgradeKind, "UPGRADE_CLIS=" + binary, "UPGRADE_KEEP=1", releaseUpgradeRun, "DIRS=", "UPGRADE_EXCEPT=", releaseUpgradeTestFlags}
 	case stepPipeline:
 		return runKindPipeline(ctx, driver, host, step, binary)
 	default:
@@ -202,7 +203,7 @@ func runKindPipeline(ctx context.Context, driver *hardwareReleaseDriver, host st
 }
 
 func runKindOrdinaryPipeline(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep, binary string, cases []string) error {
-	args := []string{"test-kind-pipeline", pipelineAcceptanceSelector(cases), "ACC_REAL_CONFIRM=" + host, terraformBinaryArgument + binary}
+	args := []string{targetPipelineKind, pipelineAcceptanceSelector(cases), "ACC_REAL_CONFIRM=" + host, terraformBinaryArgument + binary}
 	return driver.withScopeProject(ctx, step, cases, true, func(d *hardwareReleaseDriver) error {
 		return d.runMake(ctx, step, args, cases)
 	})
@@ -278,9 +279,9 @@ func kindEmptyPoolEvidence(log io.Reader) (bool, error) {
 func kindPipelineFixtureMode(name string) string {
 	test, _, _ := strings.Cut(name, "/")
 	switch test {
-	case pipelineKilledUpdate:
+	case pipelineKilledUpdate, testmatrix.PipelineKilledScaleTest:
 		return kindFixtureKilledUpdate
-	case pipelineFailedCreate, pipelineTestPrefix + "ScalesAnEmptyPoolUpAndBackToZero":
+	case pipelineFailedCreate, testmatrix.PipelineScaleFromZeroTest:
 		return kindFixtureRun
 	default:
 		return ""

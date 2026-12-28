@@ -61,9 +61,8 @@ func TestHardwareStorageRequiresCompleteEvidenceOfUnavailableStorage(t *testing.
 			t.Cleanup(api.Close)
 			step := releaseStep{CLI: hardwareTerraform, Step: stepStorage}
 			settings := hardwarePreflightEnv(api.URL, api.URL)
-			row, err := performHardwareStep(t.Context(), step, func(ctx context.Context, _ releaseStep) error {
-				return checkHardwareStorage(ctx, settings)
-			})
+			err := checkHardwareStorage(t.Context(), settings)
+			row := failedHardwareRow(step, err)
 			if tc.reason == "" {
 				if err != nil {
 					t.Fatalf("unexpected storage wait: %v", err)
@@ -179,20 +178,33 @@ const hardwareEmptyQuotaView = `{"dimensions":[]}`
 
 func TestHardwareCapacityBudgetFromProjectQuota(t *testing.T) {
 	const noMeasuredHeadroom = "project quota has no unambiguous measured node_count headroom"
+	const none = "the platform doesn't keep this project at the run's servers: neither project project-a nor its organization has an enforced node quota. Set one of at most REAL_API_NODE_BUDGET=3"
+	const tenant = `{"scope":"tenant","targetId":"org-a","limit":3,"used":0,"headroom":3}`
 	for _, tc := range []struct {
 		name, quotaView, cap, wantErr string
 		wantBudget                    int64
 	}{
-		{name: "empty dimensions with budget", quotaView: hardwareEmptyQuotaView, cap: "3", wantBudget: 3},
-		{name: "empty dimensions without budget", quotaView: hardwareEmptyQuotaView,
-			wantErr: "set REAL_API_NODE_BUDGET to the node count the project owner agreed to"},
-		{name: "empty dimensions with two-node budget", quotaView: hardwareEmptyQuotaView, cap: "2", wantBudget: 2},
-		{name: "only other dimensions", cap: "3", wantBudget: 3,
+		{name: "no quota at all", quotaView: hardwareEmptyQuotaView, cap: "3", wantErr: none},
+		{name: "only other dimensions", cap: "3", wantErr: none,
 			quotaView: `{"dimensions":[{"dimension":"storage","enforced":true,"headroom":1,"scopes":[{"scope":"tenant","targetId":"org-a","headroom":1}]}]}`},
-		{name: "unenforced node quota", cap: "3", wantBudget: 3,
-			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":false,"scopes":[{"scope":"tenant","targetId":"org-a"}]}]}`},
-		{name: "enforced quota caps budget", cap: "5", wantBudget: 3,
-			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":3,"scopes":[{"scope":"tenant","targetId":"org-a","headroom":3}]}]}`},
+		{name: "a limit that isn't enforced", cap: "3", wantErr: none,
+			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":false,"scopes":[{"scope":"tenant","targetId":"org-a"},{"scope":"project","targetId":"project-a","limit":3}]}]}`},
+		{name: "no limit at any scope", cap: "3", wantErr: none,
+			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":3,"scopes":[{"scope":"tenant","targetId":"org-a","used":0},{"scope":"project","targetId":"project-a","used":0}]}]}`},
+		{name: "only the organization's quota", cap: "3", wantBudget: 3, quotaView: organizationQuotaView(3, 3)},
+		{name: "the organization's quota beside a project without a limit", cap: "3", wantBudget: 3,
+			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":3,"scopes":[` + tenant + `,{"scope":"project","targetId":"project-a","used":0}]}]}`},
+		{name: "an organization's quota above the cap", cap: "3", quotaView: organizationQuotaView(4, 1),
+			wantErr: "the platform doesn't keep this project at the run's servers: the lowest node quota of project project-a and its organization is 4, above REAL_API_NODE_BUDGET=3"},
+		{name: "the project's lower quota", cap: "3", wantBudget: 3, quotaView: bothQuotasView(8, 7, 3, 1)},
+		{name: "the organization's lower quota", cap: "3", wantBudget: 2, quotaView: bothQuotasView(2, 1, 3, 1)},
+		{name: "a quota above the cap", cap: "3",
+			wantErr:   "the platform doesn't keep this project at the run's servers: the lowest node quota of project project-a and its organization is 4, above REAL_API_NODE_BUDGET=3",
+			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":3,"scopes":[{"scope":"tenant","targetId":"org-a"},{"scope":"project","targetId":"project-a","limit":4,"used":1,"headroom":3}]}]}`},
+		{name: "a quota below the cap", cap: "3", wantBudget: 2,
+			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":2,"scopes":[{"scope":"tenant","targetId":"org-a"},{"scope":"project","targetId":"project-a","limit":2,"used":0,"headroom":2}]}]}`},
+		{name: "a server of somebody else", cap: "3", wantBudget: 3,
+			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":1,"scopes":[{"scope":"tenant","targetId":"org-a"},{"scope":"project","targetId":"project-a","limit":3,"used":2,"headroom":1}]}]}`},
 		{name: "enforced quota with nil headroom", cap: "3", wantErr: noMeasuredHeadroom,
 			quotaView: `{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":null,"scopes":[{"scope":"tenant","targetId":"org-a"}]}]}`},
 		{name: "over-limit quota with nonzero headroom", cap: "3", wantErr: noMeasuredHeadroom,
@@ -259,9 +271,9 @@ func TestHardwareQuotaHeadroomRejectsContradictoryScopes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := hardwareQuotaHeadroom(t.Context(), api, "org-a", "project-a")
-			if got != nil || err == nil || !strings.Contains(err.Error(), tc.wantErr) || errors.Is(err, errHardwareCapacityInsufficient) {
-				t.Fatalf("hardwareQuotaHeadroom = (%v, %v), want invalid quota response containing %q", got, err, tc.wantErr)
+			got, err := cappedQuota(t.Context(), api, "org-a", "project-a", mostServers)
+			if got.Limit != nil || err == nil || !strings.Contains(err.Error(), tc.wantErr) || errors.Is(err, errHardwareCapacityInsufficient) {
+				t.Fatalf("cappedQuota = (%v, %v), want invalid quota response containing %q", got, err, tc.wantErr)
 			}
 		})
 	}
@@ -364,15 +376,42 @@ func hardwarePreflightEnv(apiURL, prometheusURL string) env {
 
 func hardwareQuotaHTTP(t *testing.T, headroom string) http.Handler {
 	t.Helper()
-	binding := `"tenant"`
+	binding := `"project"`
 	if headroom == "" {
 		headroom = "null"
 		binding = "null"
 	}
 	body := fmt.Sprintf(`{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":%s,"bindingScope":%s,"remaining":99,
-		"scopes":[{"scope":"tenant","targetId":"org-a","limit":%s,"used":0,"headroom":%s}]}]}`, headroom, binding, headroom, headroom)
+		"scopes":[{"scope":"tenant","targetId":"org-a"},{"scope":"project","targetId":"project-a","limit":%s,"used":0,"headroom":%s}]}]}`, headroom, binding, headroom, headroom)
 	return hardwareQuotaViewHTTP(t, body)
 }
+
+// projectQuotaView is a project whose own quota is enforced.
+func projectQuotaView(limit, used int) string {
+	return fmt.Sprintf(`{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":%[3]d,"bindingScope":"project",
+		"scopes":[{"scope":"tenant","targetId":"org-a"},{"scope":"project","targetId":"project-a","limit":%[1]d,"used":%[2]d,"headroom":%[3]d}]}]}`, limit, used, max(0, limit-used))
+}
+
+// organizationQuotaView is the answer of 2026-12-27 for a project that only its
+// organization's quota bounds.
+func organizationQuotaView(limit, used int) string {
+	return fmt.Sprintf(`{"dimensions":[{"bindingScope":"tenant","dimension":"node_count","enforced":true,"headroom":%[3]d,"limit":%[1]d,"remaining":%[3]d,
+		"scopes":[{"headroom":%[3]d,"limit":%[1]d,"scope":"tenant","targetId":"org-a","used":%[2]d}],"used":%[2]d}]}`, limit, used, max(0, limit-used))
+}
+
+// bothQuotasView is a project with a limit of its own in an organization with one.
+func bothQuotasView(orgLimit, orgUsed, limit, used int) string {
+	org, own := max(0, orgLimit-orgUsed), max(0, limit-used)
+	binding := "project"
+	if org < own {
+		binding = "tenant"
+	}
+	return fmt.Sprintf(`{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":%d,"bindingScope":%q,"scopes":[
+		{"scope":"tenant","targetId":"org-a","limit":%d,"used":%d,"headroom":%d},
+		{"scope":"project","targetId":"project-a","limit":%d,"used":%d,"headroom":%d}]}]}`, min(org, own), binding, orgLimit, orgUsed, org, limit, used, own)
+}
+
+const platformClusterList = "/v1/regions/region-a/projects/project-a/compute/clusters"
 
 func hardwareQuotaViewHTTP(t *testing.T, body string) http.Handler {
 	t.Helper()
@@ -399,6 +438,8 @@ func hardwareQuotaViewHTTP(t *testing.T, body string) http.Handler {
 				return
 			}
 			_, _ = fmt.Fprint(w, body)
+		case "GET " + platformClusterList:
+			_, _ = fmt.Fprint(w, `{"clusters":[],"offset":0,"totalCount":0}`)
 		default:
 			t.Errorf("unexpected quota request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)

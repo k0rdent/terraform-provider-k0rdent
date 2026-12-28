@@ -3,6 +3,7 @@ package main
 import (
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
@@ -43,10 +44,10 @@ func TestLedger(t *testing.T) {
 			{minute: 1, used: count(1), listed: []projectCluster{theirs}, running: []claimant{runs("it", 1)}, held: 1},
 		},
 		"a reading from before the end confirms nothing": {
-			{minute: 5, used: count(0)},
-			{minute: 5, used: count(0), back: 2, held: 2},
-			{minute: 4, used: count(0), held: 2},
-			{minute: 6, used: count(0), held: 0},
+			{minute: 4, used: count(0)},
+			{minute: 5, used: count(0), back: 2, held: 2, left: 1},
+			{minute: 5, used: count(2), held: 2, left: 1},
+			{minute: 6, used: count(0), left: none},
 		},
 		"the quota still counts it": {
 			{minute: 0, used: count(0)},
@@ -113,7 +114,6 @@ func TestLedger(t *testing.T) {
 				l.update(projectUsage{at: at(s.minute), used: s.used, clusters: s.listed}, s.running)
 				if s.back > 0 {
 					l.giveBack("ended", "ended", s.back)
-					l.pending[len(l.pending)-1].since = at(s.minute + 1).Add(-time.Second)
 				}
 				if got := l.held(); got != s.held {
 					t.Fatalf("reading %d holds %d beyond the running cases, want %d", i, got, s.held)
@@ -124,6 +124,19 @@ func TestLedger(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReadingTakenAfterReleaseAtTheSameTimeCanConfirmIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &usageLedger{}
+		l.giveBack("the earlier attempt", "", 1)
+		if got := l.held(); got != 1 {
+			t.Fatalf("before the first reading, held %d, want one", got)
+		}
+		if names := l.update(nothingUsed(), nil); !slices.Equal(names, []string{"the earlier attempt"}) || l.held() != 0 {
+			t.Errorf("the first reading confirmed %v and held %d, want the release confirmed and none held", names, l.held())
+		}
+	})
 }
 
 // TestAReleaseIsTimedFromItsClustersAbsence allows up to six hours for

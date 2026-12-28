@@ -83,6 +83,24 @@ func proofTree(dir, tree string) ([]byte, error) {
 	return io.ReadAll(body)
 }
 
+// releaseTags lists the short names of every tag.
+func releaseTags(dir string) ([]string, error) {
+	repo, err := gitread.OpenDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	refs, err := repo.Tags()
+	if err != nil {
+		return nil, err
+	}
+	var tags []string
+	err = refs.ForEach(func(ref *plumbing.Reference) error {
+		tags = append(tags, ref.Name().Short())
+		return nil
+	})
+	return tags, err
+}
+
 func proofHasOnlyParent(dir, revision, parent string) (bool, error) {
 	repo, err := gitread.OpenDir(dir)
 	if err != nil {

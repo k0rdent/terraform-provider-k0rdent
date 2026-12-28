@@ -25,6 +25,7 @@ const proofWorkflowFixture = `jobs:
 `
 
 type proofRecordFixture struct {
+	Set         *hardwareSet       `json:"set,omitempty"`
 	GoVersion   string             `json:"go_version,omitempty"`
 	Version     int                `json:"version"`
 	Environment string             `json:"environment"`
@@ -33,6 +34,7 @@ type proofRecordFixture struct {
 	Record      string             `json:"record,omitempty"`
 	Steps       []proofStepFixture `json:"steps"`
 	Override    json.RawMessage    `json:"override,omitempty"`
+	Extra       []extraProofRow    `json:"extra,omitempty"`
 }
 
 type proofStepFixture struct {
@@ -40,6 +42,8 @@ type proofStepFixture struct {
 	Step               string `json:"step"`
 	Status             string `json:"status"`
 	Reason             string `json:"reason,omitempty"`
+	PoolGrowth         string `json:"pool_growth,omitempty"`
+	FakeDrift          string `json:"fake_drift,omitempty"`
 	WaitingForHardware bool   `json:"waiting_for_hardware,omitempty"`
 	WaitingForPlatform int    `json:"waiting_for_platform,omitempty"`
 }
@@ -47,22 +51,20 @@ type proofStepFixture struct {
 func proofFixtures() (proofRecordFixture, proofRecordFixture) {
 	kind := proofRecordFixture{Version: 1, Environment: "kind", Commit: proofCommitFixture}
 	hardware := proofRecordFixture{Version: 1, Environment: "hardware", Commit: proofCommitFixture}
-	for _, step := range []string{"preflight", "pipeline-core", "upgrade", "pipeline-recovery", "pipeline-scale", "pipeline-tokens"} {
-		hardware.Steps = append(hardware.Steps, proofStepFixture{CLI: "terraform/1.15.5", Step: step, Status: "passed"})
+	for _, step := range [][2]string{
+		{"terraform/1.15.5", "preflight"}, {"terraform/1.15.5", "upgrade"}, {"tofu/1.12.13", "networks"},
+		{"terraform/1.15.5", "pipeline-core"}, {"terraform/1.15.5", "pipeline-shared"},
+		{"terraform/1.15.5", "pipeline-recovery"}, {"terraform/1.15.5", "pipeline-tokens"},
+		{"terraform/1.15.5", "pipeline-scale"}, {"tofu/1.13.11", "upgrade-walkthroughs"},
+		{"terraform/1.16.7", "storage"}, {"terraform/1.17.2", "rest"},
+		{"terraform/1.15.5", "sweep"},
+	} {
+		hardware.Steps = append(hardware.Steps, proofStepFixture{CLI: step[0], Step: step[1], Status: "passed", PoolGrowth: fixtureGrowth(step[1]), FakeDrift: fixtureGrowth(step[1])})
 	}
 	for _, cli := range []string{"terraform/1.15.5", "terraform/1.16.7", "terraform/1.17.2", "tofu/1.12.13", "tofu/1.13.11"} {
 		for _, step := range []string{"verify", "upgrade", "pipeline", "TestAccPipeline_CreateFails/adopt-destroy", "TestAccPipeline_CreateFails/replace-destroy"} {
 			kind.Steps = append(kind.Steps, proofStepFixture{CLI: cli, Step: step, Status: "passed"})
 		}
-		if cli != "terraform/1.15.5" {
-			hardware.Steps = append(hardware.Steps, proofStepFixture{CLI: cli, Step: "smoke", Status: "passed"})
-		}
-	}
-	for _, cli := range []string{"terraform/1.16.7", "terraform/1.17.2", "tofu/1.12.13", "tofu/1.13.11"} {
-		hardware.Steps = append(hardware.Steps, proofStepFixture{CLI: cli, Step: "pipeline", Status: "passed"})
-	}
-	for _, step := range []string{"storage", "rest", "sweep"} {
-		hardware.Steps = append(hardware.Steps, proofStepFixture{CLI: "terraform/1.15.5", Step: step, Status: "passed"})
 	}
 	return kind, hardware
 }
@@ -92,6 +94,11 @@ func proveReleaseWithEnv(t *testing.T, workflow string, kind, hardware proofReco
 		return data
 	}
 	commit := testGit(t, ".", "rev-parse", "HEAD")
+	set, err := planHardwareSet("", commit, releasedVersion("", commit, e["RELEASE_TAG"]), "minor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hardware.Set = &set
 	pin := "go" + testGit(t, ".", "show", commit+":.go-release-version")
 	for _, r := range []*proofRecordFixture{&kind, &hardware} {
 		if r.Commit == proofCommitFixture {
@@ -121,7 +128,7 @@ func TestReleaseProofRequiresKindAndAnExplicitHardwareDecision(t *testing.T) {
 		{"waiting without approval", stepRest, "failed", true, false, env{}, "requires a release decision", ""},
 		{"kind still required", stepRest, "failed", true, true, approved, "kind receipt is missing required step", ""},
 		{"provider failure", stepRest, "failed", false, false, approved, "has status", ""},
-		{"Tier 2 must pass", stepSmoke, "failed", true, false, approved, "cannot defer", ""},
+		{"Tier 1 must pass", stepPipelineCore, "failed", true, false, approved, "cannot defer", ""},
 		{"sweep must pass", stepSweep, "failed", true, false, approved, "cannot defer", ""},
 		{"skipping is not a hardware observation", stepRest, "skipped", true, false, approved, "cannot defer", ""},
 	} {
@@ -190,19 +197,24 @@ func TestReleaseProofRefusesInvalidReceipts(t *testing.T) {
 				}
 			}
 		}, `hardware receipt step terraform/1.15.5 upgrade has status "skipped"`},
-		{"required smoke skipped for capacity", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
-			firstSmoke := slices.IndexFunc(hardware.Steps, func(row proofStepFixture) bool { return row.Step == "smoke" })
-			hardware.Steps[firstSmoke].Status = "skipped"
-			hardware.Steps[firstSmoke].Reason = "capacity"
-		}, `hardware receipt step terraform/1.16.7 smoke has status "skipped"`},
+		{"upgrade not proven", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
+			hardware.Steps[1].Status = "not proven"
+			hardware.Steps[1].Reason = "The previous release didn't create its cluster, so this build wasn't tested."
+		}, `hardware receipt step terraform/1.15.5 upgrade has status "not proven"`},
+		{"required workflow skipped for capacity", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
+			hardware.Steps[3].Status = "skipped"
+			hardware.Steps[3].Reason = "capacity"
+		}, `hardware receipt step terraform/1.15.5 pipeline-core has status "skipped"`},
+		{"required step on another CLI version", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
+			hardware.Steps[3].CLI = "terraform/1.16.7"
+		}, `hardware receipt has unexpected step "terraform/1.16.7" "pipeline-core"`},
 		{"third tier storage failed", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
 			hardware.Steps[len(hardware.Steps)-3].Status = "failed"
-		}, `hardware receipt step terraform/1.15.5 storage has status "failed"`},
-		{"second tier started before first tier passed", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
-			firstSmoke := slices.IndexFunc(hardware.Steps, func(row proofStepFixture) bool { return row.Step == "smoke" })
-			hardware.Steps[firstSmoke-1], hardware.Steps[firstSmoke] = hardware.Steps[firstSmoke], hardware.Steps[firstSmoke-1]
-		}, "hardware receipt has terraform/1.16.7 smoke before terraform/1.15.5 pipeline-tokens"},
-		{"sweep ran before the final smoke", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
+		}, `hardware receipt step terraform/1.16.7 storage has status "failed"`},
+		{"workflow recorded before the upgrade", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
+			hardware.Steps[1], hardware.Steps[3] = hardware.Steps[3], hardware.Steps[1]
+		}, "hardware receipt has terraform/1.15.5 pipeline-core before terraform/1.15.5 upgrade"},
+		{"sweep ran before the last step", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
 			last := len(hardware.Steps) - 1
 			hardware.Steps[last-1], hardware.Steps[last] = hardware.Steps[last], hardware.Steps[last-1]
 		}, "hardware receipt must record the sweep after all other steps"},

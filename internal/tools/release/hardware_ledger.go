@@ -12,8 +12,8 @@ import (
 // for deletes that take more than two hours.
 const goneLimit = 6 * time.Hour
 
-// projectUsage is what the platform counts for the project. Everything that
-// happened before at is in it.
+// projectUsage is what the platform counts for the project. at is when the
+// reading began.
 type projectUsage struct {
 	at       time.Time
 	used     *int64 // nodes on the quota, nil if the platform doesn't say
@@ -41,6 +41,7 @@ type usageLedger struct {
 	listed, missing map[string]int64
 	// unclaimed is how many counted nodes no running case accounts for.
 	unclaimed int64
+	givenBack int64     // nodes cases gave back since the last successful reading
 	foreign   int64     // nodes of the project's clusters that the run didn't make
 	others    int64     // nodes on a shared quota that must be another project's
 	foreignAt time.Time // the last reading that can have had either
@@ -81,6 +82,7 @@ type claimant struct {
 
 func (l *usageLedger) giveBack(name, maker string, nodes int64) {
 	if nodes > 0 {
+		l.givenBack += nodes
 		l.pending = append(l.pending, &pendingRelease{name: name, maker: maker, nodes: nodes, since: time.Now()})
 	}
 }
@@ -97,9 +99,10 @@ func (l *usageLedger) own(maker string, made []string) {
 }
 
 // update records the latest quota usage and identifies cases whose servers no
-// longer count.
+// longer count. The pool takes the reading and updates the ledger synchronously
+// between calls to giveBack, so this reading covers every pending release.
 func (l *usageLedger) update(u projectUsage, running []claimant) []string {
-	l.last, l.foreign = &u, 0
+	l.last, l.foreign, l.givenBack = &u, 0, 0
 	spare := map[string]int64{}
 	for _, c := range running {
 		l.own(c.name, c.made)
@@ -163,6 +166,20 @@ func (l *usageLedger) noteOthers(spare map[string]int64) {
 	l.others = min(max(l.others, sure), late)
 }
 
+// disown stops attributing shared quota usage to a deleted cluster after the
+// release timeout. Another project could account for that usage, so it doesn't
+// prove cleanup failed. Cases still wait for capacity.
+func (l *usageLedger) disown() (disowned []*pendingRelease) {
+	l.pending = slices.DeleteFunc(l.pending, func(p *pendingRelease) bool {
+		if !l.last.shared || p.gone.IsZero() || l.last.at.Sub(p.gone) < hardwareturn.ReleaseLimit {
+			return false
+		}
+		disowned = append(disowned, p)
+		return true
+	})
+	return disowned
+}
+
 // noteDeleted records a pending release when two consecutive readings omit a
 // running case's cluster. The case can create another cluster while the first
 // still counts against quota. Tracking each release separately avoids
@@ -192,9 +209,6 @@ func (l *usageLedger) noteDeleted(listed map[string]int64, running []claimant) {
 // cluster that shows up again sets the clock back.
 func (l *usageLedger) noteGone(left []projectCluster) {
 	for _, p := range l.pending {
-		if p.since.After(l.last.at) {
-			continue
-		}
 		listed := slices.ContainsFunc(left, func(c projectCluster) bool {
 			return l.owners[c.uid] == p.maker || l.owners[c.uid] == ""
 		})
@@ -215,12 +229,9 @@ func (l *usageLedger) noteGone(left []projectCluster) {
 // releases the latest plausible start time.
 func (l *usageLedger) confirm() (names []string) {
 	over := -max(0, l.late()-l.others)
-	var due []*pendingRelease
-	for _, p := range l.pending {
-		if !p.since.After(l.last.at) {
-			over += p.nodes
-			due = append(due, p)
-		}
+	due := slices.Clone(l.pending)
+	for _, p := range due {
+		over += p.nodes
 	}
 	slices.SortStableFunc(due, func(a, b *pendingRelease) int {
 		return cmp.Or(cmp.Compare(a.stage(), b.stage()), a.gone.Compare(b.gone))
@@ -238,15 +249,7 @@ func (l *usageLedger) confirm() (names []string) {
 
 // held is how many nodes count although no running case holds them. The last
 // reading still gave a later release's servers to its case.
-func (l *usageLedger) held() int64 {
-	held := l.unclaimed
-	for _, p := range l.pending {
-		if l.last == nil || p.since.After(l.last.at) {
-			held += p.nodes
-		}
-	}
-	return held
-}
+func (l *usageLedger) held() int64 { return l.unclaimed + l.givenBack }
 
 // overdue returns the first release still counted past its deadline at the last
 // reading and reports whether the cluster is gone. A gap in readings doesn't
