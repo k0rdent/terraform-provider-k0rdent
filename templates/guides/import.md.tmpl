@@ -267,6 +267,8 @@ These cases require additional steps beyond setting `adopt_uid`:
   Confirm ownership and import it by UUID.
 - A VPC peering in the same direction has another `id`. The message gives both
   the `id` and the `adopt_uid` line.
+- v0.1.0 made the object without an `id`. See
+  [state that v0.1.0 left without a UID](known-limitations.md#state-that-v010-left-without-a-uid).
 
 `adopt_uid` is a proof for an object that the apply finds. It doesn't stop a
 create. If nothing has the `id`, the apply creates a new object, also with

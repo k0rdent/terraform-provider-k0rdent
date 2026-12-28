@@ -57,9 +57,34 @@ terraform plan
 
 ### Roll back to v0.1.0 with create tokens
 
-v0.1.0 can't find an object by its token. Before changing the version, check
-that the objects in state still belong to this workspace. If a run with
-v0.1.0 loses its state, import the objects it held.
+v0.1.0 has no check for a state entry without a UID. Its next refresh records
+whatever object has the ID, without a warning, and a destroy then deletes that
+object. An `adopt_only` apply can leave such an entry for a cluster that belongs
+to somebody else. So clean up the state with v0.2.0 first:
+
+1. Run `terraform apply -refresh-only` with v0.2.0, and keep the refresh on. It
+   drops each entry that an `adopt_only` apply saved without a cluster. If a
+   stopped v0.1.0 run lost the UID of an object, it compares the object with state
+   and records the UID or warns.
+2. Read the warnings. "Took the object under this ID for the one in state" is fine
+   if the object is yours. If it isn't, or if the warning is "Could not recover a
+   row from v0.1.0", run `terraform state rm <address>`. Import the object with
+   v0.1.0 later if it's yours.
+3. Run `terraform state list`. Go on when it lists only objects that you want
+   v0.1.0 to manage.
+
+v0.1.0 doesn't know `create_token`, `adopt_uid`, `adopt_only` or
+`on_create_timeout`. Take them out of the configuration, then change the version
+and run `terraform init -upgrade`. Run `terraform plan` before you apply or
+destroy anything. An object whose UID is in state keeps its entry. You can return
+to v0.2.0 later without importing anything.
+
+A state backup from before the upgrade can hold entries without a UID too. Before
+you use one with v0.1.0, check that each object in it still belongs to this
+workspace.
+
+v0.1.0 can't find an object by its token. If a run with v0.1.0 loses its state,
+import the objects it held.
 
 Pinning an older provider cannot restore an operation the platform has
 retired. Check the deployed API version when deciding whether to downgrade.

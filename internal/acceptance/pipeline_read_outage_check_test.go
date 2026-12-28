@@ -85,7 +85,7 @@ func TestPipelineReadsLastAsLongAsAnOperation(t *testing.T) {
 		"observe":                {false, func(p *pipelineRun) { p.observe() }},
 		"wait":                   {false, func(p *pipelineRun) { p.wait("active") }},
 		"tags":                   {true, func(p *pipelineRun) { (&sharedCluster{pipelineRun: p, uid: "one"}).setTags(tags) }},
-		"tags of an old cluster": {true, func(p *pipelineRun) { p.replaceTags("one", tags, 2*time.Second) }},
+		"tags of an old cluster": {true, func(p *pipelineRun) { p.replaceTags("one", tags, landscapePause) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

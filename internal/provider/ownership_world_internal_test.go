@@ -7,10 +7,13 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/fake"
@@ -218,10 +221,80 @@ func (w *ownedWorld) planned() {
 	}
 }
 
+type ownershipSchemas struct {
+	response      *tfprotov6.GetProviderSchemaResponse
+	resourceTypes map[string]tftypes.Type
+}
+
+// The provider and resource schemas are independent of the cell's
+// configuration. Share the response and its types read-only.
+var loadOwnershipSchemas = sync.OnceValues(func() (ownershipSchemas, error) {
+	server, err := providerserver.NewProtocol6WithError(New("test")())()
+	if err != nil {
+		return ownershipSchemas{}, err
+	}
+	response, err := server.GetProviderSchema(context.Background(), &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		return ownershipSchemas{}, err
+	}
+	if errs := diagnosticErrors(response.Diagnostics); len(errs) > 0 {
+		return ownershipSchemas{}, fmt.Errorf("get provider schema: %v", errs)
+	}
+	types := make(map[string]tftypes.Type, len(response.ResourceSchemas))
+	for name, schema := range response.ResourceSchemas {
+		types[name] = schema.ValueType()
+	}
+	return ownershipSchemas{response: response, resourceTypes: types}, nil
+})
+
+func ownershipSchema(t *testing.T) ownershipSchemas {
+	t.Helper()
+	schemas, err := loadOwnershipSchemas()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return schemas
+}
+
+// legacyRowsServer uses the released server's recovery logic for v0.1.0 rows.
+// It skips redaction because the cost grows with each secret the process has
+// seen. CLI tests use the full server.
+type legacyRowsServer struct {
+	tfprotov6.ProviderServer
+	schema *tfprotov6.GetProviderSchemaResponse
+	rows   *legacyRows
+}
+
+func (w *ownedWorld) withLegacyRows(s tfprotov6.ProviderServer) tfprotov6.ProviderServer {
+	schemas := ownershipSchema(w.t)
+	// Each server still tracks its own legacy warnings.
+	return legacyRowsServer{
+		ProviderServer: s,
+		schema:         schemas.response,
+		rows:           &legacyRows{types: schemas.resourceTypes},
+	}
+}
+
+func (s legacyRowsServer) GetProviderSchema(context.Context, *tfprotov6.GetProviderSchemaRequest) (*tfprotov6.GetProviderSchemaResponse, error) {
+	return s.schema, nil
+}
+
+func (s legacyRowsServer) ReadResource(ctx context.Context, req *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
+	return s.rows.read(ctx, s.ProviderServer, req)
+}
+
+func (s legacyRowsServer) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
+	return s.rows.plan(ctx, s.ProviderServer, req)
+}
+
+func (s legacyRowsServer) ApplyResourceChange(ctx context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
+	return s.rows.apply(ctx, s.ProviderServer, req)
+}
+
 // core is Terraform with the world's configuration as it is now.
 func (w *ownedWorld) core() ownershipCore {
 	return ownershipCore{t: w.t, between: w.planned, skipRefresh: w.skipRefresh, force: w.replace, start: func() *protocolRun {
-		run := newProtocolRunWithProviderWrapper(w.t, w.p.url, w.kind.suffix, nil, nil, w.provider(), nil)
+		run := newProtocolRunWithProviderWrapper(w.t, w.p.url, w.kind.suffix, nil, nil, w.provider(), w.withLegacyRows)
 		run.config = tfValue(w.t, "", run.obj, w.configNow())
 		w.giveDefaults(run)
 		return run

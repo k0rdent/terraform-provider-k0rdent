@@ -472,6 +472,41 @@ provider compares the other object with the configuration. These cases remain:
   refuses, also if the object would still fit. It deletes nothing and asks for a
   new plan.
 
+## State that v0.1.0 left without a UID
+
+v0.2.0 [recovers this state by
+itself](upgrade-to-0-2.md#recover-a-missing-uid-after-an-interrupted-v010-change),
+except in these cases:
+
+- **An interrupted create in v0.1.0** leaves no state for that resource. The
+  next apply says that the object already exists. If the object is yours, add
+  the `adopt_uid` line that the message gives.
+- **A create without an `id`** left an object whose ID is `tf-` and 16 hex
+  digits. The plan of a new network, subnet, security group, file store or
+  project warns "A stopped create may have left" one, and gives the `id` and
+  `adopt_uid` lines for up to five of them. If one belongs to this resource, set
+  both lines and leave `create_token` out. Leave the object alone if another
+  state holds it. The provider can't see other states. For file stores and
+  projects, it can also name an object whose ID was derived from another
+  configuration's `create_token`.
+- **A cancelled v0.1.0 run that emptied the state.** With OpenTofu, a run
+  stopped by SIGTERM can save a state without the resource. SIGKILL can leave a
+  local state file empty with either CLI. The next apply says that the object
+  already exists. Restore the previous state, such as
+  `terraform.tfstate.backup` or your backend's last version, or add the
+  `adopt_uid` line if the object is yours.
+- **A file store update with `-refresh=false`** can fail with HTTP 409 and "The
+  file store was changed by something else". The stopped change had already
+  moved the store to a new revision. Apply again without `-refresh=false`.
+- **A tainted or replaced resource with `-refresh=false`** can fail with "This
+  resource needs a refresh before it's replaced", because Terraform doesn't tell the provider
+  which UID state recorded. Run the command again without `-refresh=false`.
+- **An object that v0.2.0 created and v0.1.0 changed after a downgrade** can
+  keep a create token that only v0.2.0 writes. v0.1.0 doesn't save the token in state, so
+  nothing shows that the object is yours, and the provider refuses it. Check
+  that it is. Then run `terraform state rm <address>` and
+  [import](import.md) it.
+
 ## A run cancelled while the platform is slow to answer
 
 When you cancel a run during a cluster change, the provider gives each read that
