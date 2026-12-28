@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
@@ -311,49 +312,69 @@ func deletesByTheOldCount(c *cliRun, k adoptingKind, id string, destroy []string
 
 // TestAccExplicitCreate_SwapDuringATakeoverKeepsBothObjects swaps the IDs of
 // two counted rows with create_before_destroy. The old copy's delete starts
-// while the other row is still taking the same object over. If that left the old
-// copy in state, the next apply could refresh it before the row that has the
-// object, and delete what the configuration keeps. With -parallelism=1 it does.
+// while the other row is still looking for the same object or taking it over. It
+// mustn't delete the object. If it left the old copy in state, the next apply
+// could refresh it before the row that has the object, and delete what the
+// configuration keeps. With -parallelism=1 it does.
 func TestAccExplicitCreate_SwapDuringATakeoverKeepsBothObjects(t *testing.T) {
 	fakeOnly(t, "it orders requests in front of the fake")
 	t.Parallel()
 	eachAdoptingKind(t, func(t *testing.T, k adoptingKind) {
-		c := newCLIRun(t)
-		x, y := "acc-swap-held-"+k.name+"-x", "acc-swap-held-"+k.name+"-y"
-		order := orderInFrontOf(t, c, k.collection+"/"+x)
-		c.destroyOnCleanup() // It runs before the proxy closes.
-		body := func(display string, ids ...string) string {
-			return fmt.Sprintf("locals {\n  ids = [%q, %q]\n}\nresource %q \"test\" {\n  count = 2\n  id = local.ids[count.index]\n"+
-				"  display_name = %q\n  create_token = \"token-${local.ids[count.index]}\"\n%s  lifecycle {\n    create_before_destroy = true\n  }\n}\n",
-				ids[0], ids[1], k.resource, display, k.fields)
+		// The apply of a saved plan reads the object once when it plans the create
+		// again. The create's own search is the second read.
+		for name, held := range map[string]struct {
+			method string
+			nth    int32
+		}{"looking": {http.MethodGet, 2}, "taking": {http.MethodPatch, 1}} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				swapsDuringATakeover(t, k, name, held.method, held.nth)
+			})
 		}
-		writeAliased(c, body("before", x, y))
-		c.must("apply", "-auto-approve")
-		uids := map[string]string{x: fakeUID(t, k.collection+"/"+x), y: fakeUID(t, k.collection+"/"+y)}
-		order.take()
-
-		writeAliased(c, body("after", y, x))
-		out, code := order.apply(c, orderGates{deleteWaits: true, claims: func(r *http.Request) bool {
-			return r.Method == http.MethodPatch && r.URL.Path == order.object
-		}}, k.resource+".test[0]", k.resource+".test[1]", "-auto-approve")
-		if code != 0 {
-			t.Errorf("the swap exited %d:\n%s", code, out)
-		}
-		c.must("apply", "-auto-approve", "-parallelism=1")
-		for _, write := range order.take() {
-			if !strings.HasPrefix(write, http.MethodPatch+" ") {
-				t.Errorf("the swap sent %q, want no delete and no create", write)
-			}
-		}
-		for id, uid := range uids {
-			if k.object(t, id) == "" {
-				t.Errorf("the swap deleted %s", id)
-			} else if live := fakeUID(t, k.collection+"/"+id); live != uid {
-				t.Errorf("%s went from uid %s to %s", id, uid, live)
-			}
-		}
-		c.must("plan", "-detailed-exitcode")
 	})
+}
+
+// swapsDuringATakeover holds the nth request of this method for x until the
+// delete of the old copy of x has begun.
+func swapsDuringATakeover(t *testing.T, k adoptingKind, name, method string, nth int32) {
+	t.Helper()
+	c := newCLIRun(t)
+	x, y := "acc-swap-"+name+"-"+k.name+"-x", "acc-swap-"+name+"-"+k.name+"-y"
+	order := orderInFrontOf(t, c, k.collection+"/"+x)
+	c.destroyOnCleanup() // It runs before the proxy closes.
+	body := func(display string, ids ...string) string {
+		return fmt.Sprintf("locals {\n  ids = [%q, %q]\n}\nresource %q \"test\" {\n  count = 2\n  id = local.ids[count.index]\n"+
+			"  display_name = %q\n  create_token = \"token-${local.ids[count.index]}\"\n%s  lifecycle {\n    create_before_destroy = true\n  }\n}\n",
+			ids[0], ids[1], k.resource, display, k.fields)
+	}
+	writeAliased(c, body("before", x, y))
+	c.must("apply", "-auto-approve")
+	uids := map[string]string{x: fakeUID(t, k.collection+"/"+x), y: fakeUID(t, k.collection+"/"+y)}
+	order.take()
+
+	writeAliased(c, body("after", y, x))
+	c.must("plan", "-out=swap.tfplan")
+	var seen atomic.Int32
+	out, code := order.apply(c, orderGates{deleteWaits: true, claims: func(r *http.Request) bool {
+		return r.Method == method && r.URL.Path == order.object && seen.Add(1) == nth
+	}}, k.resource+".test[0]", k.resource+".test[1]", "swap.tfplan")
+	if code != 0 {
+		t.Errorf("the swap exited %d:\n%s", code, out)
+	}
+	c.must("apply", "-auto-approve", "-parallelism=1")
+	for _, write := range order.take() {
+		if !strings.HasPrefix(write, http.MethodPatch+" ") {
+			t.Errorf("the swap sent %q, want no delete and no create", write)
+		}
+	}
+	for id, uid := range uids {
+		if k.object(t, id) == "" {
+			t.Errorf("the swap deleted %s", id)
+		} else if live := fakeUID(t, k.collection+"/"+id); live != uid {
+			t.Errorf("%s went from uid %s to %s", id, uid, live)
+		}
+	}
+	c.must("plan", "-detailed-exitcode")
 }
 
 // TestAccExplicitCreate_RefusesOneIDAtTwoNewAddresses checks two new addresses

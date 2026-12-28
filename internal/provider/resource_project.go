@@ -185,7 +185,7 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 		addAPIError(&resp.Diagnostics, "delete the project", nil, nil, err)
 		return
 	}
-	identity := deleteIdentity{id: id, uid: heldUID(ctx, req.Private)}
+	identity := deleteIdentity{id: id, uid: heldUID(ctx, req.Private), at: placeOf(nameProject, clusterTarget{region: region, project: org}, "", id)}
 	done, ours := r.meta.startDelete(ctx, nameProject, identity, req, resp)
 	defer done()
 	if !ours {

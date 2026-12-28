@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
@@ -17,7 +18,8 @@ import (
 
 func (o scopedOps[M, B]) runCreate(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse,
 	create func(context.Context, clusterTarget, M, resource.CreateRequest, *resource.CreateResponse)) {
-	defer o.meta.endTakeover(ctx, resp)
+	var looks *search
+	defer func() { o.meta.endCreate(ctx, looks, resp) }()
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordOwnership(ctx, resp.Private, &resp.State, &resp.Diagnostics)
 	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
@@ -28,7 +30,18 @@ func (o scopedOps[M, B]) runCreate(ctx context.Context, req resource.CreateReque
 		return
 	}
 	defer cancel()
-	create(ctx, target, plan, req, resp)
+	at := o.placeIn(ctx, target, plan, req.Plan.GetAttribute, &resp.Diagnostics)
+	looks = o.meta.takeovers.lookFor(at)
+	create(withSearch(ctx, looks), target, plan, req, resp)
+}
+
+// placeIn is the place of the object in a plan or in state.
+func (o scopedOps[M, B]) placeIn(ctx context.Context, target clusterTarget, at M, get readsAttribute, diags *diag.Diagnostics) string {
+	var parent types.String
+	if o.parent != "" {
+		diags.Append(get(ctx, path.Root(o.parent), &parent)...)
+	}
+	return placeOf(o.states.name, target, parent.ValueString(), at.scoped().id)
 }
 
 // scopedOperation is the Terraform operation a scoped call begins: where its
@@ -206,7 +219,8 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 		addAPIError(&resp.Diagnostics, apiCall("delete the "+o.states.name), nil, nil, err)
 		return
 	}
-	identity := deleteIdentity{id: s.id, uid: cmp.Or(heldUID(ctx, req.Private), s.uid)}
+	identity := deleteIdentity{id: s.id, uid: cmp.Or(heldUID(ctx, req.Private), s.uid),
+		at: o.placeIn(ctx, target, state, req.State.GetAttribute, &resp.Diagnostics)}
 	owned := o.states.deleteTarget(identity, o.reader(target, state))
 	done, ours := o.meta.startDelete(ctx, o.states.name, identity, req, resp)
 	defer done()

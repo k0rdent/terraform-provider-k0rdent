@@ -179,8 +179,10 @@ const (
 	cannotTell
 	// beingTaken is a delete during a takeover of its object for another row.
 	beingTaken
-	// takeoverFailed is a delete that waited for a takeover that saved no row.
+	// takeoverFailed is a delete that waited for a create that failed.
 	takeoverFailed
+	// nothingTaken is a delete that waited for creates that took nothing over.
+	nothingTaken
 )
 
 // deletes determines the outcome of a row deletion and counts it. others is

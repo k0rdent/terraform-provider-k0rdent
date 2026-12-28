@@ -36,7 +36,7 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 		return
 	}
 	ctx = watchDeleteAnswers(ctx, path)
-	identity := deleteIdentity{id: id, uid: heldUID(ctx, req.Private)}
+	identity := deleteIdentity{id: id, uid: heldUID(ctx, req.Private), at: placeOf(fileStoreStates.name, target, "", id)}
 	done, ours := r.meta.startDelete(ctx, fileStoreStates.name, identity, req, resp)
 	defer done()
 	if !ours {

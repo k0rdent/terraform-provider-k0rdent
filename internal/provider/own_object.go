@@ -46,6 +46,9 @@ func heldUID(ctx context.Context, private privateState) string {
 type deleteIdentity struct {
 	id, uid string
 	binding bool
+	// at is the object's place, as placeOf names it. Only a delete that a create
+	// can meet has one.
+	at string
 }
 
 func (d deleteIdentity) identifies(id, uid string) bool {

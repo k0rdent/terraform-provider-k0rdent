@@ -48,20 +48,31 @@ func (m *Meta) endTakeover(ctx context.Context, resp *resource.CreateResponse) {
 	}
 }
 
+// endCreate ends a create's takeover and then its search, so a delete that waits
+// always sees one or the other.
+func (m *Meta) endCreate(ctx context.Context, looks *search, resp *resource.CreateResponse) {
+	m.endTakeover(ctx, resp)
+	looks.end(resp.Diagnostics.HasError())
+}
+
 // startDelete allows a delete when no other row has a claim on the object. If
 // another row owns it, Terraform drops this row without sending a request. A
-// takeover under way is waited out, for as long as the delete's own timeout. One
-// that doesn't end or fails, or an unconfirmed count of other rows, blocks
+// create that takes the object over, or that is still looking for it, is waited
+// out, for as long as the delete's own timeout. One that doesn't end or fails, or an unconfirmed count of other rows, blocks
 // deletion and keeps this row in state.
 func (m *Meta) startDelete(ctx context.Context, kind string, held deleteIdentity, req resource.DeleteRequest, resp *resource.DeleteResponse) (done func(), ours bool) {
 	mark, _ := takenOverKey.get(ctx, req.Private)
 	leave, _ := leaveObjectKey.get(ctx, req.Private)
 	old, _ := oldCountKey.get(ctx, req.Private)
-	done, fate := m.takeovers.startDelete(held.uid, mark)
-	if fate == beingTaken {
-		wait, cancel := m.takeoverWait(ctx)
-		fate = m.takeovers.settle(wait, held.uid, mark)
-		cancel()
+	wait, cancel := m.takeoverWait(ctx)
+	defer cancel()
+	object := deletedObject{uid: held.uid, at: held.at}
+	done, fate := m.takeovers.startDelete(object, mark)
+	for fate == beingTaken {
+		if fate = m.takeovers.settle(wait, object, mark); fate != nothingTaken {
+			break
+		}
+		done, fate = m.takeovers.startDelete(object, mark)
 	}
 	if fate == goesOut {
 		fate = m.plannedIDs.deletes(held.uid, leave, old)
@@ -97,9 +108,9 @@ func (m *Meta) takeoverWait(ctx context.Context) (context.Context, context.Cance
 }
 
 func addBeingTakenError(kind, id string, failed bool, diags *diag.Diagnostics) {
-	why := "that create is still taking it over"
+	why := "that create is still looking for it or taking it over"
 	if failed {
-		why = "that create failed while it was taking it over"
+		why = "that create failed before it had taken it over"
 	}
 	diags.AddError("The "+kind+" is moving to another address", redactDiagnosticText(fmt.Sprintf(
 		"This run also creates another address for the %s %q, and %s. "+

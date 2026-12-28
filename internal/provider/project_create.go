@@ -29,7 +29,8 @@ func (r *projectResource) createPlace(target clusterTarget) scopedCreateTarget {
 }
 
 func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	defer r.meta.endTakeover(ctx, resp)
+	var looks *search
+	defer func() { r.meta.endCreate(ctx, looks, resp) }()
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordOwnership(ctx, resp.Private, &resp.State, &resp.Diagnostics)
@@ -53,6 +54,8 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 		Description: optionalString(plan.Description),
 	}
 
+	looks = r.meta.takeovers.lookFor(placeOf(nameProject, target, "", key.id))
+	ctx = withSearch(ctx, looks)
 	importID := func(id string) string { return org + "/" + id }
 	var got *k0rdent.Project
 	create := projectStates.newCreate(operationCreateProjectInOrg, key, importID)

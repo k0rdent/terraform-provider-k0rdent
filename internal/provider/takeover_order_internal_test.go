@@ -111,7 +111,13 @@ func (r *renameRun) deleteOutOfTime() applied {
 	return r.deleteWithin(ctx)
 }
 
-func (r *renameRun) takingOver() bool { return r.marks.underWay(r.uid) != nil }
+// takingOver says whether the create is taking the object over or still looking
+// for it. The run has one create, so any search is its own.
+func (r *renameRun) takingOver() bool {
+	r.marks.mu.Lock()
+	defer r.marks.mu.Unlock()
+	return len(r.marks.searches)+len(r.marks.running) > 0
+}
 
 // deleteBeside starts the delete and lets the create go on if a takeover is
 // under way. Otherwise it runs the delete to its end. The function it returns
@@ -181,8 +187,7 @@ func TestADeleteWaitsForATakeover(t *testing.T) {
 			t.Fatalf("the delete failed: %q", errs)
 		}
 		if !waited {
-			r.deletedFirst(created)
-			return false
+			t.Fatal("the create wasn't looking for the object yet")
 		}
 		if errs := diagnosticErrors(created.diags); len(errs) > 0 || !dropped.state.IsNull() {
 			t.Fatalf("the takeover ended with %q, and the old row is %v", errs, dropped.state)
@@ -208,7 +213,6 @@ func TestADeleteDuringATakeover(t *testing.T) {
 		created := r.create(at, func() { dropped = r.deleteOutOfTime() })
 		refused := strings.Join(diagnosticErrors(dropped.diags), "\n")
 		if refused == "" {
-			r.deletedFirst(created)
 			return false
 		}
 		containsAll(t, "the refusal", refused, "taking it over", "another address", "Nothing was deleted", "stays in state", "Apply again", "`moved`")
@@ -223,33 +227,11 @@ func TestADeleteDuringATakeover(t *testing.T) {
 		return true
 	}, func(t *testing.T, refused []bool) {
 		t.Helper()
-		// The provider can still send the delete until the create finds and
-		// holds the object. It rejects deletes for the rest of the takeover.
-		begun := slices.Index(refused, true)
-		if begun < 1 || slices.Contains(refused[begun:], false) {
-			t.Errorf("want deletes that go out first and are refused from one moment on, got %v", refused)
+		// The create looks for the object from its first request on.
+		if slices.Contains(refused, false) {
+			t.Errorf("want every delete refused, got %v", refused)
 		}
 	})
-}
-
-// deletedFirst checks a create that found nothing to take over any more. It
-// makes a new object, or it fails without a row and the next apply makes one.
-func (r *renameRun) deletedFirst(created applied) {
-	t := r.w.t
-	t.Helper()
-	r.w.row = nil
-	if errs := diagnosticErrors(created.diags); len(errs) == 0 {
-		r.w.row = &coreRow{value: created.state, private: created.private}
-	} else if got := r.w.sent(); got != "delete" || !created.state.IsNull() {
-		t.Fatalf("a create that failed with %q sent %q and left %v", errs, got, created.state)
-	}
-	if got := r.w.liveUID(); got == r.uid {
-		t.Fatalf("the delete left %s", got)
-	}
-	if r.w.row == nil {
-		r.w.createsAnother()
-	}
-	r.w.settled()
 }
 
 // nextApplyDropsTheOldRow checks that a delete without refresh fails safely
