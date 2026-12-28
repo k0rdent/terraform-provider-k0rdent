@@ -90,7 +90,8 @@ func orderedRowKinds(prefix string) []generatedCreateCase {
 	return append(kinds,
 		generatedCreateCase{name: "instance-group", resource: instanceGroupType,
 			collection: generatedProjectPath + accProject + "/compute/instance-groups",
-			fields:     fmt.Sprintf("  cluster_type = %q\n  node_pool = { %q = { size = 1 } }\n", clusterTypeRef, accWorkerPool)})
+			fields:     fmt.Sprintf("  cluster_type = %q\n  node_pool = { %q = { size = 1 } }\n", clusterTypeRef, accWorkerPool)},
+		generatedCreateCase{name: "webhook", resource: webhookType, collection: generatedWebhooks})
 }
 
 func testsOrderedDestroy(resource string) bool {
@@ -119,6 +120,9 @@ func orderedRowBlock(tc generatedCreateCase, label, name string) string {
 	proof, fields := orderedRowProof(tc.resource, label, name), tc.fields
 	if label == "a" {
 		fields = waitForRowGate(fields)
+	}
+	if tc.resource == webhookType {
+		return webhookAdoptions(name, proof+fields, label)
 	}
 	return fmt.Sprintf("resource %q %q {\n  display_name = %q\n%s%s}\n", tc.resource, label, name, proof, fields)
 }

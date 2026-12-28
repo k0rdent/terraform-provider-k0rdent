@@ -221,6 +221,15 @@ func (w *ownedWorld) planned() {
 	}
 }
 
+// skipCaseTableUnderRace skips tests with hundreds of independent cases. The
+// race detector makes them take longer than the unit test limit.
+func skipCaseTableUnderRace(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("make test-case-tables runs this test without the race detector")
+	}
+}
+
 type ownershipSchemas struct {
 	response      *tfprotov6.GetProviderSchemaResponse
 	resourceTypes map[string]tftypes.Type

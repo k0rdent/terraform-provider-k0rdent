@@ -656,10 +656,6 @@ func TestRootRecovery(t *testing.T) {
 
 func checkRootRecovery(t *testing.T, a *rootCase) {
 	t.Helper()
-	if a.suffix == webhookSubscriptionResourceSuffix {
-		checkRootImportRecovery(t, a)
-		return
-	}
 	s := a.seed()
 	a.fault(rootFault{})
 	null := tftypes.NewValue(a.obj, nil)
@@ -693,43 +689,6 @@ func checkRootRecovery(t *testing.T, a *rootCase) {
 		t.Fatal("created a second object")
 	}
 	conforms(t, p.state, got.state)
-}
-
-func checkRootImportRecovery(t *testing.T, a *rootCase) {
-	t.Helper()
-	s := a.seed()
-	a.fault(rootFault{})
-	null := tftypes.NewValue(a.obj, nil)
-	p, errs := a.tryPlan(null, nil)
-	if len(errs) > 0 {
-		if !strings.Contains(strings.ToLower(strings.Join(errs, " ")), "import") {
-			t.Errorf("no recovery route: %v", errs)
-		}
-		return
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	got := a.apply(ctx, null, p)
-	a.mu.Lock()
-	accepted := a.accepted
-	a.mu.Unlock()
-
-	if accepted > 1 || accepted > 0 && a.suffix != vpcSecurityGroupsResourceSuffix {
-		t.Error("accepted a second write")
-	}
-	if errs := diagnosticErrors(got.diags); len(errs) > 0 {
-		if !strings.Contains(strings.ToLower(strings.Join(errs, " ")), "import") {
-			t.Errorf("no recovery route: %v", errs)
-		}
-		if !got.state.IsNull() {
-			t.Error("refusal bound the existing object")
-		}
-	} else {
-		if a.importID(got) != a.importID(s) {
-			t.Fatal("created a second object")
-		}
-		conforms(t, p.state, got.state)
-	}
 }
 
 // An identity change may be refused, or planned as a replacement.

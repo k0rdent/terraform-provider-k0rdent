@@ -28,6 +28,7 @@ type webhookSubscriptionModel struct {
 
 	ID              types.String `tfsdk:"id"`
 	SecretWO        types.String `tfsdk:"secret_wo"`
+	AdoptUID        types.String `tfsdk:"adopt_uid"`
 	SecretWOVersion types.Int64  `tfsdk:"secret_wo_version"`
 	RotationOverlap types.Bool   `tfsdk:"rotation_overlap"`
 }
@@ -66,6 +67,7 @@ func observedWebhookSubscriptionState(ctx context.Context, row webhook.Subscript
 		ID:                        types.StringValue(row.ID()),
 		SecretWO:                  types.StringNull(),
 		SecretWOVersion:           prior.SecretWOVersion,
+		AdoptUID:                  prior.AdoptUID,
 		RotationOverlap:           prior.RotationOverlap,
 		webhookSubscriptionFields: fields,
 	}

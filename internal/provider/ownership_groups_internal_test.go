@@ -348,7 +348,7 @@ func TestOwnershipGroup_EmptyState(t *testing.T) {
 // `adopt_uid` assignment when the configuration can't establish ownership.
 func TestOwnershipGroup_AdoptUID(t *testing.T) {
 	t.Parallel()
-	kinds := append([]string{ownership.InstanceGroup, ownership.Cluster}, unnamedKinds...)
+	kinds := append([]string{ownership.InstanceGroup, ownership.Webhook, ownership.Cluster}, unnamedKinds...)
 	each(t, kinds, func(t *testing.T, kind string) {
 		w := start(t, kind, ownership.NoRow, ownership.Ready, ownership.NoProof)
 		uid := w.uid

@@ -24,6 +24,7 @@ See [CI path selection](#ci-path-selection) for how PRs select jobs.
 | `make check` | Local and CI | Formatting, lint, provider checks and repository gates pass | Varies by local caches | No platform credential | PRs that select it, and every push and nightly run |
 | `make vulncheck-binary` | Local, CI and release | Release binaries contain no reachable known vulnerabilities | Varies by local caches | No platform credential | PRs that select it, and every push and nightly run, plus before release signing |
 | `make test-unit` | Local and CI | Unit tests pass with the race detector | 4.1 in CI | No platform credential | PRs that select the affected packages, and every full run |
+| `make test-case-tables` | Local and CI | Every possible ownership cell ends as expected on the fake API | CI timing pending | No platform credential | With the provider suite, including every release run |
 | `make test-fake-lifecycle` | Loopback fake API | Resource lifecycles and the testing matrix agree | 10.9 to 16.2 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |
 | `make test-fake-plan-quality` | Loopback fake API | No refresh-only changes and unknown values stay inside the budget | 1.4 to 1.6 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |
 | `make test-fake-walkthrough`, `make test-fake-walkthrough-api`, `make test-fake-configuration` | Loopback fake API | Terraform and API examples, authentication and error paths work | 1.7 for the combined CI job | No platform credential | PRs that select it, and every push and nightly run |
@@ -328,7 +329,7 @@ None of these prove the real API behaves like the fake.
 On a pull request, CI compares the target base with GitHub's merge commit.
 Ordinary documentation changes run docs and basic repository checks. Examples
 and documents used as test inputs also select the jobs that use them. Provider
-changes run provider and demo unit tests and acceptance. SDK changes also run
+changes run provider and demo unit tests, the case tables and acceptance. SDK changes also run
 the SDK unit suite. Files at the repository root that build the provider also
 select its checks and both unsigned release builds.
 

@@ -145,7 +145,8 @@ func TestCIPathSelectorFullRunAndReleaseGuards(t *testing.T) {
 		{job: "code-size", run: "make provider-file-size-check", want: 1},
 		{job: "formal", run: "go test ./formal/...", want: 1},
 		{job: "test", run: "make test-unit", want: 1},
-		{job: "test-slow", run: "make test-unit", want: 1},
+		{job: "test-slow", run: "make test-unit", ifCondition: "matrix.suite != 'case-tables'", want: 1},
+		{job: "test-slow", run: "make test-case-tables", ifCondition: "matrix.suite == 'case-tables'", want: 1},
 		{job: "test-sdk", run: "make test-unit", want: 1},
 		{job: "testacc", run: "make test-fake-lifecycle TF_BIN=terraform", want: 1},
 		{job: "testacc-opentofu", run: "make test-fake-lifecycle TF_BIN=tofu", want: 1},
@@ -192,7 +193,6 @@ func TestCIPathSelectorFullRunAndReleaseGuards(t *testing.T) {
 		}
 	}
 	t.Errorf("make test-unit must run go test with -race, got %s", dryRun)
-
 }
 
 var (

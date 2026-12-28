@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -18,6 +16,7 @@ import (
 )
 
 func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	defer r.meta.endTakeover(ctx, resp)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	plan := decodeModel[webhookSubscriptionModel](ctx, req.Plan.Get, &resp.Diagnostics)
 	// A write-only value is null in the plan. Only the configuration has it.
@@ -44,11 +43,18 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 			"No create request was sent. Read access to the webhook subscriptions is required to check for duplicates. Apply again when the list can be read.")
 		return
 	}
-	twins := slices.DeleteFunc(before.Matching(body.Url, events), func(row webhook.Subscription) bool {
-		return row.IsActive != nil && !*row.IsActive
-	})
-	if len(twins) > 0 {
+	if want := (webhookWant{plan.AdoptUID.ValueString(), body.Url, events}); want.id != "" && !r.deletedHere(want.id) {
+		live, why := webhookToAdopt(before, want)
+		if why == "" {
+			r.takeOver(ctx, plan, live, secret, resp)
+			return
+		}
+		refuseWebhookAdoption(why, &resp.Diagnostics)
+	}
+	if twins := webhookTwins(before, body.Url, events); len(twins) > 0 {
 		refuseMatchingWebhook(twins, &resp.Diagnostics)
+	}
+	if resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -74,6 +80,7 @@ func (r *webhookSubscriptionResource) recordAcceptedCreate(ctx context.Context, 
 	plan = webhookSubscriptionModel{
 		ID:              types.StringValue(id),
 		SecretWOVersion: plan.SecretWOVersion,
+		AdoptUID:        plan.AdoptUID,
 		RotationOverlap: plan.RotationOverlap,
 		webhookSubscriptionFields: webhookSubscriptionFields{
 			URL: plan.URL, EventTypes: plan.EventTypes, CreatedAt: createdAt,
@@ -108,36 +115,13 @@ func (r *webhookSubscriptionResource) webhookDeadline() time.Time {
 	return webhookListOf(r.meta).clock().Add(webhookVisibilityWindow)
 }
 
-func refuseMatchingWebhook(rows webhook.Subscriptions, diags *diag.Diagnostics) {
-	var ids []string
-	for _, row := range rows {
-		if row.Id != nil {
-			ids = append(ids, row.Id.String())
-		}
-	}
-	matches := "The subscription list omitted the matching UUID. Ask the platform operator for it."
-	if len(ids) > 0 {
-		slices.Sort(ids)
-		matches = "Matching subscription IDs: " + strings.Join(ids, ", ") + "."
-	}
-	diags.AddAttributeError(path.Root("url"), "A webhook subscription already has this URL and event types",
-		"No create request was sent. "+matches+"\n\n"+
-			"Terraform sends the create request without the replaced ID, so the provider cannot tell a "+
-			"`create_before_destroy` replacement from a leftover subscription. If you are replacing "+
-			"a subscription Terraform already manages, remove `create_before_destroy` to delete it first. "+
-			"Expect deliveries to pause for a few seconds. To overlap both subscriptions, make `url` "+
-			"distinct, for example by adding `?rev=2`.\n\n"+
-			"If the matching subscription is outside Terraform state, confirm it belongs to this "+
-			"configuration before using `terraform import <address> <subscription-id>`. "+
-			"To create a second subscription, change `url` or `event_types`.")
-}
-
 func addLostCreateAdvice(diags *diag.Diagnostics) {
 	diags.AddWarning("The subscription may have been created anyway",
 		fmt.Sprintf("When a create fails this way the platform may still have made the subscription, and "+
 			"there's no id to look it up by. Before applying again, read the `%s` data source with this `url`. "+
 			"Compare `created_at`, `is_active`, and `event_types` with the interrupted create, "+
-			"even if only one entry matches. Import only an entry you can confirm was created by that attempt. "+
+			"even if only one entry matches. If you can confirm that an entry was created by that attempt, "+
+			"take it over with `adopt_uid` set to its `id`, and apply again. "+
 			"The next apply checks for the same URL and event types before it sends another create request.",
 			ResourceName(webhookSubscriptionsDataSourceSuffix)))
 }

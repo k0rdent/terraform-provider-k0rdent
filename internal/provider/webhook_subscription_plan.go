@@ -26,10 +26,23 @@ const (
 // delete can stop before it removes a subscription the create can't remake.
 var webhookWithoutSecretKey = privateKey[bool]{"create_without_secret", "the missing signing secret"}
 
-func planNewWebhook(ctx context.Context, secret types.String, resp *resource.ModifyPlanResponse) {
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("secret_version"), initialWebhookSecretVersion)...)
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("rotated_at"), types.StringNull())...)
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("previous_secret_expires_at"), types.StringNull())...)
+// webhookNotAdoptedKey does the same for a create that can't take over the
+// subscription in `adopt_uid`, and says why.
+var webhookNotAdoptedKey = privateKey[string]{"adoption_refused", "why the takeover is refused"}
+
+func clearWebhookMarks(ctx context.Context, resp *resource.ModifyPlanResponse) {
+	resp.Diagnostics.Append(webhookWithoutSecretKey.clear(ctx, resp.Private)...)
+	resp.Diagnostics.Append(webhookNotAdoptedKey.clear(ctx, resp.Private)...)
+}
+
+func planNewWebhook(ctx context.Context, adoptUID, secret types.String, resp *resource.ModifyPlanResponse) {
+	// A subscription adopted with `adopt_uid` may already have a rotation
+	// history. Adoption rotates its secret again.
+	if adoptUID.IsNull() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("secret_version"), initialWebhookSecretVersion)...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("rotated_at"), types.StringNull())...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("previous_secret_expires_at"), types.StringNull())...)
+	}
 	if secret.IsNull() {
 		// The plan `terraform destroy` makes first plans a tainted
 		// subscription as a create, so an error here would stop it.
@@ -42,7 +55,8 @@ func planNewWebhook(ctx context.Context, secret types.String, resp *resource.Mod
 func (r *webhookSubscriptionResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	if req.Plan.Raw.IsNull() {
-		resp.Diagnostics.Append(webhookWithoutSecretKey.clear(ctx, resp.Private)...)
+		clearWebhookMarks(ctx, resp)
+		r.planWebhookRow(ctx, req, resp)
 		return
 	}
 	var plan, state webhookSubscriptionModel
@@ -68,18 +82,45 @@ func (r *webhookSubscriptionResource) ModifyPlan(ctx context.Context, req resour
 		return
 	}
 	if !inState {
-		planNewWebhook(ctx, secret, resp)
+		r.planWebhookWithoutRow(ctx, req, resp, plan, secret)
 		return
 	}
-	resp.Diagnostics.Append(webhookWithoutSecretKey.clear(ctx, resp.Private)...)
+	clearWebhookMarks(ctx, resp)
+	r.planWebhookRow(ctx, req, resp)
+	r.planWebhookChange(ctx, plan, state, secret, resp)
+}
+
+// planWebhookWithoutRow plans a subscription that state doesn't hold: a new one
+// or an adoption.
+func (r *webhookSubscriptionResource) planWebhookWithoutRow(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
+	plan webhookSubscriptionModel, secret types.String) {
+	planNewWebhook(ctx, plan.AdoptUID, secret, resp)
+	adopted, blocked := r.planWebhookCreate(ctx, plan, heldUID(ctx, req.Private), &resp.Diagnostics)
+	if adopted != "" && hasKnownValue(secret) {
+		warnWebhookCurrentSecret(adopted, plan.RotationOverlap, &resp.Diagnostics)
+	}
+	if blocked != "" {
+		resp.Diagnostics.Append(webhookNotAdoptedKey.set(ctx, resp.Private, blocked)...)
+	}
+	r.planNewWebhookAddress(ctx, req.Private, adopted, &resp.Diagnostics)
+}
+
+// planWebhookChange plans what a changed destination, a subscription the
+// platform turned off, or a new secret version does to the subscription in state.
+func (r *webhookSubscriptionResource) planWebhookChange(ctx context.Context, plan, state webhookSubscriptionModel, secret types.String, resp *resource.ModifyPlanResponse) {
 	if !plan.URL.Equal(state.URL) || !plan.EventTypes.Equal(state.EventTypes) {
 		if secret.IsNull() {
 			resp.Diagnostics.AddAttributeError(path.Root(nameSecretWO), webhookUnsignedSummary, webhookUnsignedAdvice+"\n\n"+refusedDestroyAdvice)
+		} else if hasKnownValue(secret) {
+			r.warnWebhookDestination(ctx, plan, state.ID.ValueString(), &resp.Diagnostics)
 		}
 		return
 	}
 	if state.IsActive.Equal(types.BoolValue(false)) {
 		r.replaceDisabled(ctx, state, secret, resp)
+		if hasKnownValue(secret) {
+			r.warnWebhookDestination(ctx, plan, state.ID.ValueString(), &resp.Diagnostics)
+		}
 		return
 	}
 	if !rotates(state.SecretWOVersion, plan.SecretWOVersion) {

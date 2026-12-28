@@ -176,7 +176,7 @@ var stateHistories = map[string]stateHistory{
 		steps: []stateStep{{
 			why: versionDeclared.why,
 
-			addedLater: map[string]string{nameDisabledAt: stateTypeString},
+			addedLater: map[string]string{nameDisabledAt: stateTypeString, adoptUIDAttribute: stateTypeString},
 		}},
 		firstVersion: 1,
 	},

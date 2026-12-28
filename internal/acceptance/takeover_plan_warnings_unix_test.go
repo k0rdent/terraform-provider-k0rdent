@@ -63,6 +63,24 @@ func TestAccTakeoverPlan_ReplacementNamesRemovedEntries(t *testing.T) {
 	}
 }
 
+func TestAccTakeoverPlan_WebhookRenameAdvisesMoved(t *testing.T) {
+	fakeOnly(t, "it stages a subscription on the local fake")
+	t.Parallel()
+	r := newCLIRun(t)
+	config := webhookConfigFixedSecret(webhookURL("takeover-rename"), nil, "takeover-rename")
+	writeAliased(r, config)
+	r.must("apply", "-auto-approve")
+	r.destroyOnCleanup()
+	t.Cleanup(func() { writeAliased(r, config) })
+	id := r.cliInstance(webhookAddr).Attributes.ID
+	next := strings.Replace(config, `"test" {`, fmt.Sprintf("\"renamed\" {\n%s  adopt_uid = %q\n", inAlias, id), 1)
+	writeAliased(r, next)
+	plan := r.must("plan")
+	mustSay(t, "the plan", plan, webhookAddr+" will be destroyed", webhookType+".renamed will be created",
+		"The webhook subscription is the one in `adopt_uid`",
+		"at another address, don't apply it. Add a `moved` block", "Between two provider aliases")
+}
+
 func TestAccTakeoverPlan_BindingReplacementNamesRemovedGroups(t *testing.T) {
 	fakeOnly(t, "it stages a binding outside Terraform")
 	t.Parallel()
@@ -86,4 +104,35 @@ func TestAccTakeoverPlan_BindingReplacementNamesRemovedGroups(t *testing.T) {
 	plan := r.must("plan")
 	mustSay(t, "the replacement plan", plan, vpcBindingAddr+" must be replaced",
 		"Taking over removes entries from security_groups", `removes "`+extra+`"`)
+}
+
+func TestAccTakeoverPlan_WebhookReplacementNamesDroppedSecret(t *testing.T) {
+	fakeOnly(t, "it stages both subscriptions on the local fake")
+	t.Parallel()
+	destination := newCLIRun(t)
+	next := webhookConfigFixedSecret(webhookURL("replacement-next"), nil, "replacement-next")
+	destination.write(next)
+	destination.must("apply", "-auto-approve")
+	destination.destroyOnCleanup()
+	id := destination.cliInstance(webhookAddr).Attributes.ID
+
+	current := newCLIRun(t)
+	before := webhookConfigFixedSecret(webhookURL("replacement-old"), nil, "replacement-old")
+	current.write(before)
+	current.must("apply", "-auto-approve")
+	current.destroyOnCleanup()
+	t.Cleanup(func() { current.write(before) })
+	for _, overlap := range []bool{true, false} {
+		config := strings.Replace(next, "  url ", fmt.Sprintf("  adopt_uid = %q\n  rotation_overlap = %t\n  url ", id, overlap), 1)
+		current.write(config)
+		plan := current.must("plan")
+		mustSay(t, "the replacement plan", plan, webhookAddr+" must be replaced")
+		const warning = "Taking over drops the current signing secret"
+		if overlap && strings.Contains(plan, warning) {
+			t.Fatalf("a takeover with overlap warns about the current secret:\n%s", plan)
+		}
+		if !overlap && strings.Count(plan, warning) != 1 {
+			t.Errorf("want one warning about dropping the current secret:\n%s", plan)
+		}
+	}
 }

@@ -15,8 +15,8 @@ import (
 
 const adoptUIDAttribute = "adopt_uid"
 
-// adoptUIDSchemaAttribute is `adopt_uid`, the proof of last resort: the user
-// names the one object that a create may take over.
+// adoptUIDSchemaAttribute defines `adopt_uid`, the UID of the existing object
+// a create may adopt.
 func adoptUIDSchemaAttribute(kind string, tagged bool) schema.StringAttribute {
 	token, unless := "", "."
 	if kind != instanceGroupKind {
@@ -56,8 +56,8 @@ func adoptLine(uid string) string {
 	return fmt.Sprintf("    %s = %q", adoptUIDAttribute, uid)
 }
 
-// adopts reports whether `adopt_uid` names the object. It doesn't help against
-// a create token that says the object is somebody else's.
+// adopts reports whether `adopt_uid` matches the object. A matching UID
+// doesn't override a conflicting create token.
 func (k createKey) adopts(uid, observedToken string) bool {
 	return k.adoptUID != "" && uid == k.adoptUID && !k.contradicts(observedToken)
 }
@@ -65,4 +65,16 @@ func (k createKey) adopts(uid, observedToken string) bool {
 // contradicts reports an object with another create token than the configured one.
 func (k createKey) contradicts(observedToken string) bool {
 	return k.durableToken && k.token != "" && observedToken != "" && observedToken != k.token
+}
+
+// webhookAdoptUIDAttribute takes the subscription's ID, the UUID that the
+// platform assigns. A subscription has no other UID.
+func webhookAdoptUIDAttribute() schema.StringAttribute {
+	return adoptUIDAttributeWith("The `id` of an existing subscription that this resource takes over instead of creating one. " +
+		"Set it when a subscription with the same `url` and `event_types` exists and it belongs to this configuration, " +
+		"for example after a lost state. The plan and the refused apply give the line to add. " +
+		"If that subscription is gone or turned off, or has another `url` or `event_types`, apply refuses and creates nothing. " +
+		"The platform never shows a secret, so apply rotates the subscription to `secret_wo` before it records it. That needs `secret_wo` and `secret_wo_version`. " +
+		"If an apply stops after the rotation, the next one rotates again, and the secret from before the first rotation stops working at once. " +
+		"Give the receivers `secret_wo` before you apply again.")
 }
