@@ -63,7 +63,7 @@ func (r *fileStoreResource) writeFileStoreUpdate(update scopedUpdate[fileStoreMo
 	repairing := stoppedChange(ctx, priorPrivate)
 	to := plan.CapacityGiB.ValueInt64()
 	id := state.ID.ValueString()
-	if fileStoreCapacityRefused(update, priorPrivate, to, ds) {
+	if refusesSmallerStore(update, to, id, ds) {
 		return false, false
 	}
 	patch := fileStorePatch{
@@ -85,34 +85,17 @@ func (r *fileStoreResource) writeFileStoreUpdate(update scopedUpdate[fileStoreMo
 	// The platform updates the etag when it completes an operation such as a
 	// create or an automatic grant repair.
 	patch.body.Etag = etagOver(ctx, update.observed, state, patch.body.Etag)
-	ds.Append(recordUndeliveredFrom(ctx, priorPrivate, nextPrivate, update.observed, to)...)
-	if ds.HasError() {
-		return false, false
-	}
 	applied := r.patch(ctx, &patch, ds)
 	// Grants and capacity changes still need a readiness check, even if
 	// the reply looks active. A metadata-only PATCH can finish synchronously.
 	return true, applied && (patch.body.Consumers != nil || capacityChanged || repairing || !patch.settled)
 }
 
-// fileStoreCapacityRefused keeps both the live and recorded size checks before a write.
-func fileStoreCapacityRefused(update scopedUpdate[fileStoreModel], private privateState, to int64, ds *diag.Diagnostics) bool {
-	id := update.prior.ID.ValueString()
-	observed := update.observed
-	holds := observed.CapacityGiB.ValueInt64()
-	return update.takeover && refuseShrinkingTakeover(holds, to, id, ds) ||
-		!capacityChangeAllowed(update.ctx, private, observed, to, ds) ||
-		refuseGrownStore(observed.settlement, holds, to, id, ds)
-}
-
-func capacityChangeAllowed(ctx context.Context, private privateState, state fileStoreModel, to int64, diags *diag.Diagnostics) bool {
-	from := state.CapacityGiB.ValueInt64()
-	earlier, known := expansionStoppedFrom(ctx, private, state, diags)
-	if to < from && (!known || to < earlier) {
-		addUnknownExpansion(diags, state.ID.ValueString(), from, to)
-		return false
-	}
-	return true
+// refusesSmallerStore refuses a size below the one the store has now.
+func refusesSmallerStore(update scopedUpdate[fileStoreModel], to int64, id string, diags *diag.Diagnostics) bool {
+	have := update.observed.CapacityGiB.ValueInt64()
+	return update.takeover && refuseShrinkingTakeover(have, to, id, diags) ||
+		refuseGrownStore(update.observed.settlement, have, to, id, diags)
 }
 
 func updateRequest(ctx context.Context, plan, state fileStoreModel, md metadataFields, sendConsumers bool, diags *diag.Diagnostics) k0rdent.FileStoreUpdateRequest {
