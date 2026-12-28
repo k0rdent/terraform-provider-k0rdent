@@ -6,9 +6,10 @@
 exit 1
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 404
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 404
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-never-settles","id":"lc-interrupt-without-token","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token/runtime/events?limit=500 -> held
@@ -22,12 +23,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = null
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -62,13 +63,13 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = null
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private create_unsettled = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -87,16 +88,16 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count security_groups self_link state storage_ceiling_gib vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count security_groups self_link state storage_ceiling_gib takeover_shrink vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = null
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -131,13 +132,13 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = null
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private create_unsettled = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"

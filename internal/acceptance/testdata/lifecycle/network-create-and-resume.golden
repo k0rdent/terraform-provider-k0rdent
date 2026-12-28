@@ -7,7 +7,9 @@ exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume-fresh -> 404
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks?offset=0&limit=500 -> 200
   (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume-fresh -> 404
   POST /v1/regions/us-texas-1/projects/demo/networking/networks -> 201 {"dhcpEnabled":false,"displayName":"fresh","evpn":{"type":"l3vpn"},"id":"lc-network-create-and-resume-fresh","mtu":9000,"tags":{"team":"ml","terraform-provider-k0rdent/create-token":"<token-1>"},"type":"evpn","vlan":{"id":"auto"}}
   GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume-fresh -> 200
   (repeated)
@@ -17,10 +19,9 @@ output:
   Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
 state:
   k0rdent_network.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_id = null
-    create_receipt_digest = null
-    create_token_digest = "<digest-1>"
     description = null
     display_name = "fresh"
     evpn.dhcp_enabled = false
@@ -45,7 +46,6 @@ state:
     type = "evpn"
     uid = "<uid-1>"
     vpc = null
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private uid = "<uid-1>"
     identity {"id":"lc-network-create-and-resume-fresh","project":"demo","region":"us-texas-1"}
 
@@ -71,7 +71,9 @@ exit 1
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 404
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks?offset=0&limit=500 -> 200
   (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 404
   POST /v1/regions/us-texas-1/projects/demo/networking/networks -> 201 {"dhcpEnabled":false,"displayName":"fake-creates-slowly","evpn":{"type":"l3vpn"},"id":"lc-network-create-and-resume","mtu":9000,"tags":{"team":"ml","terraform-provider-k0rdent/create-token":"<token-2>"},"type":"evpn","vlan":{"id":"auto"}}
   GET /v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume -> 200
   (repeated)
@@ -91,10 +93,9 @@ output:
     | Don't run `terraform apply` first. Terraform plans to replace a tainted resource. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy network delete waits and can time out. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
 state:
   k0rdent_network.test status="tainted"
+    adopt_uid = null
     allow_replace = null
     cluster_id = null
-    create_receipt_digest = null
-    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -120,7 +121,6 @@ state:
     uid = "<uid-2>"
     vpc = null
     private create_unsettled = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -130,10 +130,9 @@ requests:
 output:
 state:
   k0rdent_network.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_id = null
-    create_receipt_digest = null
-    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -159,7 +158,6 @@ state:
     uid = "<uid-2>"
     vpc = null
     private create_unsettled = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -173,13 +171,12 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_network.test [update]  replace=null
-    unknown: cluster_id create_receipt_digest create_token_digest evpn.vlan_id_resolved state vpc
+    unknown: cluster_id evpn.vlan_id_resolved state vpc
 state:
   k0rdent_network.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_id = null
-    create_receipt_digest = null
-    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -205,7 +202,6 @@ state:
     uid = "<uid-2>"
     vpc = null
     private create_unsettled = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -222,10 +218,9 @@ output:
     | Nothing was cancelled or deleted, and the network stays in state. Next, run `terraform apply` again to keep waiting for it. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
 state:
   k0rdent_network.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_id = null
-    create_receipt_digest = null
-    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -251,7 +246,6 @@ state:
     uid = "<uid-2>"
     vpc = null
     private create_unsettled = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -266,13 +260,12 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_network.test [update]  replace=null
-    unknown: cluster_id create_receipt_digest create_token_digest evpn.vlan_id_resolved state vpc
+    unknown: cluster_id evpn.vlan_id_resolved state vpc
 state:
   k0rdent_network.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_id = null
-    create_receipt_digest = null
-    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -298,7 +291,6 @@ state:
     uid = "<uid-2>"
     vpc = null
     private create_unsettled = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -312,10 +304,9 @@ output:
   Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
 state:
   k0rdent_network.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_id = null
-    create_receipt_digest = null
-    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -340,7 +331,6 @@ state:
     type = "evpn"
     uid = "<uid-2>"
     vpc = null
-    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -355,10 +345,9 @@ plan:
     unknown:
 state:
   k0rdent_network.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_id = null
-    create_receipt_digest = null
-    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -383,7 +372,6 @@ state:
     type = "evpn"
     uid = "<uid-2>"
     vpc = null
-    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 

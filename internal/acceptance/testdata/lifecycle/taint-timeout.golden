@@ -6,9 +6,10 @@
 exit 1
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-taint-timeout -> 404
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-taint-timeout -> 404
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-creates-slowly","id":"lc-taint-timeout","nodePools":[{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-taint-timeout -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-taint-timeout/runtime/events?limit=500 -> 200
@@ -39,12 +40,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = null
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = null
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -75,13 +76,14 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts.create = "2s"
     timeouts.delete = null
     timeouts.update = null
     uid = "<uid-1>"
     vpc = null
+    private cluster_create = {"uid":"<uid-1>","tagDigest":"<digest-1>"}
     private create_unsettled = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-1>"
@@ -95,8 +97,8 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-taint-timeout/ssh-access -> 200
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-taint-timeout -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
 output:
   resource_drift k0rdent_kubernetes_cluster.test update
   planned_change k0rdent_kubernetes_cluster.test replace tainted
@@ -109,21 +111,21 @@ output:
     |
     | The next apply waits only when the recorded create remains unsettled.
     |
-    | If this state doesn't hold it, applying replaces nothing: the create fails with "already exists" and nothing is deleted. If another configuration or workspace manages it, choose another `id` for this one. If none does, import it, replacing <address> with this resource's address, such as k0rdent_kubernetes_cluster.example:
+    | If this state doesn't hold it, applying replaces nothing: the create fails with "already exists" and nothing is deleted. If another configuration or workspace manages it, choose another `id` for this one. If none does, take it over with this line in the resource, and apply again:
     |
-    |     terraform import <address> us-texas-1/demo/lc-taint-timeout
+    |     adopt_uid = "<uid-1>"
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_tainted replace=null
     unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels self_link state uid vpc
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = null
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = null
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -154,13 +156,14 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts.create = "2s"
     timeouts.delete = null
     timeouts.update = null
     uid = "<uid-1>"
     vpc = null
+    private cluster_create = {"uid":"<uid-1>","tagDigest":"<digest-1>"}
     private create_unsettled = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-1>"
@@ -174,6 +177,7 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-taint-timeout/ssh-access -> 200
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-taint-timeout -> 200
   GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-taint-timeout -> 200
   (repeated)

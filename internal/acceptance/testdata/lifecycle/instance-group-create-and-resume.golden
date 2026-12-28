@@ -9,6 +9,7 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 404
   GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 404
   POST /v1/regions/us-texas-1/projects/demo/compute/instance-groups -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fresh","id":"lc-instance-group-create-and-resume-fresh","nodePools":[{"nodePool":"gpu-workers","size":1}]}
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 200
   (repeated)
@@ -19,6 +20,7 @@ output:
   Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
 state:
   k0rdent_instance_group.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
@@ -39,7 +41,6 @@ state:
     timeouts.update = null
     uid = "<uid-1>"
     vpc = "vpc-lc-instance-group-create-and-resume-fresh"
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_key_fingerprints = {}
     private uid = "<uid-1>"
     identity {"id":"lc-instance-group-create-and-resume-fresh","project":"demo","region":"us-texas-1"}
@@ -70,6 +71,7 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 404
   GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 404
   POST /v1/regions/us-texas-1/projects/demo/compute/instance-groups -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-creates-slowly","id":"lc-instance-group-create-and-resume","nodePools":[{"nodePool":"gpu-workers","size":1}]}
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
   (repeated)
@@ -89,6 +91,7 @@ output:
     | Don't run `terraform apply` first. Terraform plans to replace a tainted resource. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
 state:
   k0rdent_instance_group.test status="tainted"
+    adopt_uid = null
     allow_replace = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = null
@@ -110,7 +113,7 @@ state:
     uid = "<uid-3>"
     vpc = null
     private create_unsettled = true
-    private ownership_digests = {"Token":"","Receipt":""}
+    private group_create = {"uid":"<uid-3>","execution":"<execution-1>"}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -121,6 +124,7 @@ requests:
 output:
 state:
   k0rdent_instance_group.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = null
@@ -142,7 +146,7 @@ state:
     uid = "<uid-3>"
     vpc = null
     private create_unsettled = true
-    private ownership_digests = {"Token":"","Receipt":""}
+    private group_create = {"uid":"<uid-3>","execution":"<execution-1>"}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -161,6 +165,7 @@ plan:
     unknown: state vpc
 state:
   k0rdent_instance_group.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = null
@@ -182,7 +187,7 @@ state:
     uid = "<uid-3>"
     vpc = null
     private create_unsettled = true
-    private ownership_digests = {"Token":"","Receipt":""}
+    private group_create = {"uid":"<uid-3>","execution":"<execution-1>"}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -200,6 +205,7 @@ output:
     | Nothing was cancelled or deleted, and the instance group stays in state. Next, run `terraform apply` again to keep waiting for it. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
 state:
   k0rdent_instance_group.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
@@ -221,7 +227,7 @@ state:
     uid = "<uid-3>"
     vpc = "vpc-lc-instance-group-create-and-resume"
     private create_unsettled = true
-    private ownership_digests = {"Token":"","Receipt":""}
+    private group_create = {"uid":"<uid-3>","execution":"<execution-1>"}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -241,6 +247,7 @@ plan:
     unknown: state vpc
 state:
   k0rdent_instance_group.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
@@ -262,7 +269,7 @@ state:
     uid = "<uid-3>"
     vpc = "vpc-lc-instance-group-create-and-resume"
     private create_unsettled = true
-    private ownership_digests = {"Token":"","Receipt":""}
+    private group_create = {"uid":"<uid-3>","execution":"<execution-1>"}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -278,6 +285,7 @@ output:
   Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
 state:
   k0rdent_instance_group.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
@@ -298,7 +306,6 @@ state:
     timeouts.update = null
     uid = "<uid-3>"
     vpc = "vpc-lc-instance-group-create-and-resume"
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -315,6 +322,7 @@ plan:
     unknown:
 state:
   k0rdent_instance_group.test status=""
+    adopt_uid = null
     allow_replace = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
@@ -335,7 +343,6 @@ state:
     timeouts.update = null
     uid = "<uid-3>"
     vpc = "vpc-lc-instance-group-create-and-resume"
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}

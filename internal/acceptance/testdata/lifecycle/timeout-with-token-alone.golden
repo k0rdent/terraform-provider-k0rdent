@@ -6,10 +6,11 @@
 exit 1
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 404
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   (repeated)
-  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-never-settles","id":"lc-token-timeout","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-receipt":"<token-1>","terraform-provider-k0rdent/create-token":"trace-timeout-token"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 404
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-never-settles","id":"lc-token-timeout","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"trace-timeout-token"}}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout/runtime/events?limit=500 -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 200
@@ -30,14 +31,14 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = null
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = null
-    create_receipt_digest = "<digest-1>"
     create_token = null
-    create_token_digest = "<digest-2>"
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-never-settles"
     id = "lc-token-timeout"
@@ -62,7 +63,7 @@ state:
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = []
+    security_groups = null
     self_link = null
     ssh_access = null
     ssh_public_keys_wo = null
@@ -70,15 +71,14 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
     uid = "<uid-1>"
     vpc = null
-    private cluster_create = {"uid":"<uid-1>","tokenSent":true}
+    private cluster_create = {"uid":"<uid-1>","tokenSent":true,"tagDigest":"<digest-1>"}
     private create_unsettled = true
-    private derived_ownership_receipt = "<token-1>"
-    private ownership_digests = {"Token":"<digest-2>","Receipt":"<digest-1>"}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-1>"
@@ -92,28 +92,28 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout/ssh-access -> 200
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
 output:
   resource_drift k0rdent_kubernetes_cluster.test update
   planned_change k0rdent_kubernetes_cluster.test replace tainted
   Plan: 1 to add, 0 to change, 1 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The cluster "lc-token-timeout" matches the configured create token
-    | The platform reports cluster "lc-token-timeout" as `creating`. Its create token equals the `create_token` this configuration supplied. If this plan lists a create for it and the token still matches, the provider adopts the cluster without sending a create request, records its UID and waits for it. A settled claim transfers its receipt before success and applies planned changes in place. An unsettled claim fails retryably with no new state row. Applying refuses a different ClusterType or changed `ssh_access` before any update. It refuses, with import advice when available, unexpected security groups, SSH users, or storage. A platform without the SSH access listing needs import instead. The usual update refusals still apply. An already failed cluster requires `on_create_timeout = "keep"`. If it lists a replace, check the order. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy cluster delete can request cancellation or wait under `on_destroy_busy`. Either can time out. If this state holds a tainted row you want to keep, verify its UID and untaint it before applying. Changing the timeout policy does not clear an earlier taint.
+    | The platform reports cluster "lc-token-timeout" as `creating`. Its create token equals the `create_token` this configuration supplied. If this plan lists a create for it and the token still matches, the provider adopts the cluster without sending a create request. It waits for the cluster, applies planned changes in place and only then records its UID. A takeover that doesn't finish fails, saves no state and can be retried. Applying refuses a different ClusterType or changed `ssh_access` before any update. Security groups, storage and node pools that the configuration leaves out stay as they are. A display name, a description and tags it leaves out stay too, and the plan after that shows their removal. The usual update refusals still apply. If the cluster has already failed, the apply fails and changes nothing. A failed create is recorded, so that the next plan replaces it. `on_failed = "keep"` records any failed cluster as it is. If it lists a replace, check the order. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy cluster delete can request cancellation or wait under `on_destroy_busy`. Either can time out. If this state holds a tainted row you want to keep, verify its UID and untaint it before applying. Changing the timeout policy does not clear an earlier taint. If this plan also destroys the cluster at another address, don't apply it. Add a `moved` block and plan again. Otherwise the apply can delete the cluster. Between two provider aliases, it can do so even after the takeover.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_tainted replace=null
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_receipt_digest create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels self_link state uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link state storage_ceiling_gib uid vpc
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = null
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = null
-    create_receipt_digest = "<digest-1>"
     create_token = null
-    create_token_digest = "<digest-2>"
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-never-settles"
     id = "lc-token-timeout"
@@ -138,7 +138,7 @@ state:
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = []
+    security_groups = null
     self_link = null
     ssh_access = null
     ssh_public_keys_wo = null
@@ -146,15 +146,14 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
     uid = "<uid-1>"
     vpc = null
-    private cluster_create = {"uid":"<uid-1>","tokenSent":true}
+    private cluster_create = {"uid":"<uid-1>","tokenSent":true,"tagDigest":"<digest-1>"}
     private create_unsettled = true
-    private derived_ownership_receipt = "<token-1>"
-    private ownership_digests = {"Token":"<digest-2>","Receipt":"<digest-1>"}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-1>"
@@ -168,6 +167,7 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout/ssh-access -> 200
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 200
   GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 200
   (repeated)

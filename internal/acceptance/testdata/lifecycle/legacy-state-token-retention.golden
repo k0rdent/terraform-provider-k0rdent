@@ -15,12 +15,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -55,13 +55,13 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-legacy"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_unmanaged_pool_counts = {}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
@@ -69,12 +69,12 @@ state:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -109,6 +109,7 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-legacy"
@@ -126,12 +127,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -166,13 +167,13 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-legacy"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_unmanaged_pool_counts = {}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
@@ -180,12 +181,12 @@ state:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -220,6 +221,7 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-legacy"
@@ -241,19 +243,19 @@ output:
   planned_change k0rdent_kubernetes_cluster.test update
   Plan: 0 to add, 1 to change, 0 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The cluster's create token tag will be written
-    | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
+    | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, after every other change, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
     unknown: create_token_digest node_count tags_all
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -288,6 +290,7 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-legacy"
@@ -303,27 +306,29 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
-  PATCH /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200 {"displayName":"legacy","tags":{"owner":"team-a","terraform-provider-k0rdent/create-token":"trace-legacy-token-fixture"}}
+  PATCH /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200 {"tags":{"owner":"team-a"}}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/runtime/events?limit=500 -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  PATCH /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200 {"tags":{"owner":"team-a","terraform-provider-k0rdent/create-token":"trace-legacy-token-fixture"}}
 output:
   planned_change k0rdent_kubernetes_cluster.test update
   warning [k0rdent_kubernetes_cluster.test] The cluster's create token tag will be written
-    | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
+    | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, after every other change, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
   Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-2>"
     description = null
@@ -354,6 +359,7 @@ state:
     storage_ceiling_gib = null
     tags.owner = "team-a"
     tags_all.owner = "team-a"
+    takeover_shrink = null
     timeouts.create = "2m"
     timeouts.delete = null
     timeouts.update = null
@@ -363,7 +369,6 @@ state:
     private cluster_unmanaged_pool_counts = {"control-plane":1}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
@@ -393,12 +398,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-2>"
     description = null
@@ -429,6 +434,7 @@ state:
     storage_ceiling_gib = null
     tags.owner = "team-b"
     tags_all.owner = "team-b"
+    takeover_shrink = null
     timeouts.create = "2m"
     timeouts.delete = null
     timeouts.update = null
@@ -438,7 +444,6 @@ state:
     private cluster_unmanaged_pool_counts = {"control-plane":1}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
@@ -468,12 +473,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-legacy.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-2>"
     description = null
@@ -504,6 +509,7 @@ state:
     storage_ceiling_gib = null
     tags.owner = "team-c"
     tags_all.owner = "team-c"
+    takeover_shrink = null
     timeouts.create = "2m"
     timeouts.delete = null
     timeouts.update = null
@@ -513,7 +519,6 @@ state:
     private cluster_unmanaged_pool_counts = {"control-plane":1}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-legacy","project":"demo","region":"us-texas-1"}
