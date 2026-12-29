@@ -903,7 +903,7 @@ and fails on one the inventory neither classified nor refused.
   version have separate lookup keys and release records, so only the tool
   takes a later GitHub release time.
 - A version on several lines of one file is judged by the earliest pin.
-  Two versions taken up early, before this check, are listed in
+  A version taken up early, before this check, is listed in
   `earlyDependencyAdoptions` with why. An entry nothing pins any more fails
   the check, so the bump that moves past it deletes the entry too.
 - A Go module in `go.mod` or a pinned Go toolchain may use a security
