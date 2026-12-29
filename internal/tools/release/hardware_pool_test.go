@@ -298,8 +298,15 @@ func TestAFailurePastTheGateFailsTheRunAndStopsNothing(t *testing.T) {
 			t.Errorf("ended with %s, want the sweep", sweep.name)
 		}
 		for _, row := range l.rows {
-			if want := row.Step != stepPipelineRecovery; (row.Status == proofPassed) != want {
-				t.Errorf("%s is recorded as %s", row.Step, row.Status)
+			want := proofPassed
+			switch row.Step {
+			case stepPipelineRecovery:
+				want = proofFailed
+			case stepEarlyDeletes: // the resumed run has them after what failed
+				want = proofSkipped
+			}
+			if row.Status != want {
+				t.Errorf("%s is recorded as %s, want %s", row.Step, row.Status, want)
 			}
 		}
 		if err := verifyHardwareReceipt(releaseReceipt{Steps: l.rows}, fixtureHardwareSteps(), "", "", true); err == nil {

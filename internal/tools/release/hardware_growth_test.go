@@ -174,7 +174,7 @@ func requiredPhases(slow bool) map[string][]clusterPhase {
 		stepUpgrade:   {{create + 0.25, 1, true}, {add, 2, false}, {drop, 1, false}, {0.15 + remove, 1, false}},
 		stepNetworks:  {{0.2, 0, false}},
 		pipelineTestPrefix + "AdoptBeforeDestroy":             one,
-		testmatrix.PipelineNewClusterTest:                     {{create + 1.3, 1, false}, {add, 2, false}, {drop, 1, false}, {remove + 6*short, 1, false}},
+		testmatrix.PipelineNewClusterTest:                     {{create + 1.3, 1, false}, {add, 2, false}, {drop, 1, false}, {remove, 1, false}},
 		pipelineTestPrefix + "RecoverAfterRunnerLoss":         one,
 		pipelineTestPrefix + "RetryWhileCreating":             one,
 		pipelineTestPrefix + "RetryAfterCreationSettles":      one,
@@ -184,6 +184,7 @@ func requiredPhases(slow bool) map[string][]clusterPhase {
 		testmatrix.PipelineScaleFromZeroTest:                  {{create + add + drop + remove, 2, false}},
 		stepUpgradeWalkthroughs:                               {{create + 0.1, 1, false}, {create + 0.1 + remove, 3, false}},
 		stepStorage:                                           {{worker + 0.2 + remove + 0.4, 2, false}},
+		testmatrix.PipelineEarlyDeleteTest:                    {{6 * short, 1, false}},
 		stepRest:                                              {{create + remove + worker + add + remove + 0.4, 3, false}},
 	}
 }

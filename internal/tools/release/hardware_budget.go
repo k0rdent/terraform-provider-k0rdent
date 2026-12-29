@@ -324,7 +324,7 @@ func pipelineMachines(pools []k0rdent.ClusterTypeNodePool, e env, test string, m
 		return 0, nil
 	case testmatrix.PipelineKilledScaleTest, testmatrix.PipelineScaleFromZeroTest, testmatrix.PipelineNewClusterTest:
 		return hardwareScaleNodes(pools, e, machines)
-	case testmatrix.PipelineDroppedDeleteTest:
+	case testmatrix.PipelineDroppedDeleteTest, testmatrix.PipelineEarlyDeleteTest:
 		return hardwarePinnedNodes(pools, map[string]int64{worker: 0}, machines)
 	}
 	counts, err := hardwarePipelineCounts(e["ACC_REAL_PIPELINE_NODE_POOL"], worker)

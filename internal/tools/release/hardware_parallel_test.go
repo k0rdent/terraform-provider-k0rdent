@@ -5,6 +5,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 // freeAt is how many of the three servers the quota had left at a time, in a run
@@ -25,14 +27,15 @@ func (l *phasedLandscape) freeAt(at time.Time) int64 {
 }
 
 // oneServerCasesAt counts the cases that never need more than one server and run
-// or still wait at a time.
+// or still wait at a time. The early deletes wait on purpose until nothing else is
+// left, so they don't count.
 func (l *phasedLandscape) oneServerCasesAt(at time.Time) (running, waiting int) {
 	for name, phases := range l.phases {
 		peak := int64(0)
 		for _, phase := range phases {
 			peak = max(peak, phase.nodes)
 		}
-		if peak != 1 {
+		if peak != 1 || name == testmatrix.PipelineEarlyDeleteTest {
 			continue
 		}
 		start, end := l.phaseEnd(name, 0).Add(-hours(phases[0].hours)), l.phaseEnd(name, len(phases)-1)

@@ -65,12 +65,16 @@ func TestAnOverrideNamesEveryCheckItWaives(t *testing.T) {
 				}
 			}
 		}
-		if step.Step != stepPipelineShared {
+		want := map[string]int{
+			stepPipelineShared: len(testmatrix.NewClusterChecks(nil)) + len(clis) - 1,
+			stepEarlyDeletes:   len(testmatrix.EarlyDeleteChecks(nil)) + len(clis) - 1,
+		}[step.Step]
+		if want == 0 {
 			continue
 		}
 		approval := hardwareOverride{Release: "v0.2.0", Steps: []hardwareOverrideStep{{releaseStep: step, Reason: "Lab outage.", Checks: waived}}}
-		if len(waived) != len(testmatrix.NewClusterChecks(nil))+2*(len(clis)-1) {
-			t.Errorf("the shared cluster's override waives %d checks", len(waived))
+		if len(waived) != want {
+			t.Errorf("an override of %s waives %d checks, want %d", step.Step, len(waived), want)
 		}
 		for _, check := range waived {
 			if !strings.Contains(approval.releaseNotes(), "not checked: "+check+"\n") {

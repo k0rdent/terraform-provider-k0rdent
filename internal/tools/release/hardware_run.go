@@ -28,7 +28,7 @@ func hardwareTier(step releaseStep) int {
 	switch {
 	case step.Step == stepSweep:
 		return 0
-	case slices.Contains(tierOneHardwareStages, upgradeStage(step.Step)):
+	case step.Step == stepEarlyDeletes || slices.Contains(tierOneHardwareStages, upgradeStage(step.Step)):
 		return 1
 	default:
 		return 3
@@ -90,7 +90,8 @@ type hardwareRun struct {
 }
 
 // schedule runs preflight, then runs steps in parallel as their gates and
-// server requirements allow. It retries unproven steps and runs the sweep last.
+// server requirements allow. It retries unproven steps, and the early deletes
+// follow once nothing else needs a server. The sweep runs last.
 func (r *hardwareRun) schedule(ctx context.Context, steps []releaseStep, from string) error {
 	start, err := hardwareResumeIndex(steps, from, r.previous)
 	if err != nil {
@@ -98,17 +99,20 @@ func (r *hardwareRun) schedule(ctx context.Context, steps []releaseStep, from st
 	}
 	r.start = start
 	r.confirmReleases(ctx)
-	var together []releaseStep
+	var together, early []releaseStep
 	for index, step := range steps {
 		switch {
 		case step.Step == stepSweep:
 			r.performGated(ctx, together)
 			r.retryUnproven(ctx)
+			r.performEarlyDeletes(ctx, early)
 			r.confirmReleases(ctx)
 			return r.sweep(ctx, step)
 		case r.alreadyDone(index, step):
 		case step.Step == stepPreflight:
 			r.perform(ctx, []releaseStep{step}, "")
+		case deletesWhileCreating(step):
+			early = append(early, step)
 		default:
 			together = append(together, step)
 		}
@@ -169,6 +173,18 @@ func (r *hardwareRun) perform(ctx context.Context, steps []releaseStep, passNote
 	pool.run(ctx, steps)
 	r.stopped = pool.stopped
 	r.unproven = append(r.unproven, pool.unproven...)
+}
+
+// performEarlyDeletes runs the steps that delete a cluster while it's creating,
+// one at a time. A failure, of them or of anything before them, skips the rest.
+// They would otherwise come before the work that a resumed run still has, and
+// each could cost another server.
+func (r *hardwareRun) performEarlyDeletes(ctx context.Context, steps []releaseStep) {
+	r.stopped, r.failed = errors.Join(r.stopped, r.failed), nil
+	for _, step := range steps {
+		r.confirmReleases(ctx)
+		r.perform(ctx, []releaseStep{step}, "")
+	}
 }
 
 // retryUnproven retries unproven steps after all other steps pass. Any step

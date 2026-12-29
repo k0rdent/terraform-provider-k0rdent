@@ -115,11 +115,11 @@ var MergedCases = map[string][]string{
 	pipelineUnansweredWrite + "/patch-503":                   newCluster(SharedRename, NewClusterDestroy),
 	pipelineUnansweredWrite + "/delete-504":                  newCluster(NewClusterDestroy),
 	PipelineDroppedDeleteTest:                                newCluster(NewClusterDestroy),
-	PipelineTestPrefix + "DeleteWhileCreating":               newCluster(NewClusterOwnDestroy),
+	PipelineTestPrefix + "DeleteWhileCreating":               namedChecks(PipelineEarlyDeleteTest, []string{EarlyDeleteOwn}),
 	PipelineTestPrefix + "LeaveAReusedNameAlone":             reusedChecks(ReusedLeaveAlone),
 	PipelineTestPrefix + "SavedDestroyLeavesAReusedName":     reusedChecks(ReusedSaveDestroy, ReusedApplyDestroy),
 	PipelineKilledUpdateTest:                                 append(newCluster(NewClusterKilledScale), HardwarePoolGrowth),
-	PipelineKilledScaleTest:                                  append(newCluster(NewClusterKilledScale, NewClusterEmptyPool, NewClusterOwnDestroy), oldCluster(OldClusterDestroy)...),
+	PipelineKilledScaleTest:                                  slices.Concat(newCluster(NewClusterKilledScale, NewClusterEmptyPool), namedChecks(PipelineEarlyDeleteTest, []string{EarlyDeleteOwn}), oldCluster(OldClusterDestroy)),
 	PipelineUpgradeScaleTest:                                 OldClusterChecks(),
 }
 

@@ -20,13 +20,15 @@ const (
 	Rest                = "rest"
 	Networks            = "networks"
 	Scale               = "pipeline-scale"
+	EarlyDeletes        = "pipeline-early-deletes"
 	Sweep               = "sweep"
 )
 
 // always is what the smallest release runs once smallerSets is on. The upgrade
 // is the first step of every run. The shared cluster is one real create,
-// adoption, and destroy by this build.
-var always = []string{Preflight, Upgrade, Shared, Sweep}
+// adoption, and destroy by this build, and the early deletes are the destroys
+// that a cluster can't show once it's active.
+var always = []string{Preflight, Upgrade, Shared, EarlyDeletes, Sweep}
 
 const providerDirectory = "internal/provider/"
 

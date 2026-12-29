@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,94 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
+
+func TestUpgradeNothingLeftWaitsForCreate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		skipTest(t, "the CLI stub uses /bin/sh")
+	}
+	t.Setenv("UPGRADE_REAL", "1")
+	t.Setenv("ACC_REAL_PIPELINE_WAIT_SECONDS", "1")
+	const child = "K0RDENT_TEST_UPGRADE_CREATE_BOUND"
+	if os.Getenv(child) != "" {
+		upgradeNothingLeftWithCreate(t, landscapeHardware, "creating", time.Second, 1)
+		return
+	}
+	for _, state := range []string{"active", "absent"} {
+		t.Run(state, func(t *testing.T) {
+			upgradeNothingLeftWithCreate(t, landscapeHardware, state, time.Millisecond, 2)
+		})
+	}
+	t.Run("a refused read still destroys it", func(t *testing.T) {
+		upgradeNothingLeftWithCreate(t, landscapeHardware, "forbidden", time.Millisecond, 1+refusedReadLimit)
+	})
+	for _, landscape := range []string{landscapeFake, landscapeKind} {
+		t.Run(landscape, func(t *testing.T) {
+			upgradeNothingLeftWithCreate(t, landscape, "creating", time.Millisecond, 0)
+		})
+	}
+	requireCleanupWarning(t, child, "up-walkthrough (UID fixture, project demo, region east)", 1)
+}
+
+func upgradeNothingLeftWithCreate(t *testing.T, landscape, state string, pause time.Duration, wantReads int) {
+	t.Helper()
+	root := t.TempDir()
+	stub := filepath.Join(root, "terraform")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nset -eu\ntest \"$1\" = destroy\nprintf 'destroy\\n' >> calls\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TF_ACC_TERRAFORM_PATH", stub)
+	t.Setenv(provider.EnvVar("ENDPOINT"), "https://upgrade.example")
+	oldHTTP, oldPause := harnessHTTP, landscapePause
+	t.Cleanup(func() { harnessHTTP, landscapePause = oldHTTP, oldPause })
+	landscapePause = pause
+	up := upgradeRun{landscape: landscape, vars: func(string) tfvars {
+		return tfvars{Values: map[string]any{"prefix": "up", "region": "east", "project": "demo"}}
+	}}
+	calls := filepath.Join(root, "calls")
+	reads := 0
+	start := time.Now()
+	harnessHTTP = &http.Client{Transport: capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, `{"access_token":"fixture","expires_in":900,"token_type":"Bearer"}`
+		switch r.Method + " " + r.URL.Path {
+		case "POST /v1/regions/global/auth/token":
+		case "GET " + up.clusterPath():
+			status, body = upgradeCreatingResponse(t, calls, state, wantReads, &reads, start)
+		default:
+			t.Fatalf("unexpected upgrade request: %s %s", r.Method, r.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": {"application/json"}}}, nil
+	})}
+	if err := up.confirmNothingLeft(t, walkthroughDir{t: t, dir: root, madeUID: new(string)}, errors.New("create failed")); err != nil {
+		t.Fatal(err)
+	}
+	trace, err := os.ReadFile(calls)
+	if err != nil || string(trace) != "destroy\n" || reads != wantReads {
+		t.Errorf("got %q, %v and %d reads before destroy, want one destroy and %d reads", trace, err, reads, wantReads)
+	}
+}
+
+func upgradeCreatingResponse(t *testing.T, calls, state string, wantReads int, reads *int, start time.Time) (int, string) {
+	t.Helper()
+	if _, err := os.Stat(calls); err == nil {
+		if *reads != wantReads || (wantReads == 1 && time.Since(start) < 500*time.Millisecond) {
+			t.Errorf("destroy ran after %d reads at %s, want %d reads and the create settled or the wait expired", *reads, time.Since(start), wantReads)
+		}
+		return http.StatusNotFound, pipelineNotFound
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	(*reads)++
+	switch {
+	case *reads == 1 || state == "creating":
+		return http.StatusOK, cleanupCreating.body
+	case state == "forbidden":
+		return http.StatusForbidden, `{"error":{"code":"FORBIDDEN","message":"no"}}`
+	case state == "absent":
+		return http.StatusNotFound, pipelineNotFound
+	default:
+		return http.StatusOK, `{"uid":"fixture","state":"active"}`
+	}
+}
 
 const (
 	leftoverChild    = "UPGRADE_LEFTOVER_FAIL"
@@ -42,7 +132,9 @@ func TestUpgradeNamesAFailedCreateOnlyWithNothingLeft(t *testing.T) {
 		named      bool
 		want       string
 		destroys   int
+		creating   int32 // reads that find the cluster creating, before any destroy
 	}{
+		{name: "still creating after another failure", fail: "apply configure", cluster: http.StatusNotFound, want: "failed to configure", destroys: 1, creating: 2},
 		{name: "before create", fail: "apply configure", cluster: http.StatusNotFound, want: "failed to configure", destroys: 1},
 		{name: "killed CLI", fail: "apply killed", cluster: http.StatusNotFound, want: "killed", destroys: 1},
 		{name: "failure after create", fail: "apply created", cluster: http.StatusNotFound, want: "Creation complete", destroys: 1},
@@ -55,6 +147,8 @@ func TestUpgradeNamesAFailedCreateOnlyWithNothingLeft(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			calls := filepath.Join(t.TempDir(), "calls")
+			var reads atomic.Int32
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.Method + " " + r.URL.Path {
@@ -63,9 +157,15 @@ func TestUpgradeNamesAFailedCreateOnlyWithNothingLeft(t *testing.T) {
 						t.Error(err)
 					}
 				case "GET /v1/regions/east/projects/demo/compute/clusters/up-walkthrough":
-					if tc.cluster == http.StatusNotFound {
+					switch {
+					case reads.Add(1) <= tc.creating:
+						if trace, err := os.ReadFile(calls); err == nil && strings.Contains(string(trace), "destroy\n") {
+							t.Error("the destroy didn't wait for the create")
+						}
+						answerCluster(t, w, "held", "creating")
+					case tc.cluster == http.StatusNotFound:
 						answerCluster(t, w, "", "")
-					} else {
+					default:
 						w.WriteHeader(tc.cluster)
 					}
 				default:
@@ -73,7 +173,6 @@ func TestUpgradeNamesAFailedCreateOnlyWithNothingLeft(t *testing.T) {
 				}
 			}))
 			defer api.Close()
-			calls := filepath.Join(t.TempDir(), "calls")
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestUpgradeNamesAFailedCreateOnlyWithNothingLeft$", "-test.v")
 			cmd.Env = append(quietEnviron(), "TF_ACC=", leftoverChild+"="+tc.fail, leftoverEndpoint+"="+api.URL, leftoverCalls+"="+calls)
 			out, err := cmd.CombinedOutput()
@@ -91,6 +190,9 @@ func TestUpgradeNamesAFailedCreateOnlyWithNothingLeft(t *testing.T) {
 			}
 			if !strings.Contains(said, tc.want) {
 				t.Errorf("missing %q in %q\n%s", tc.want, said, out)
+			}
+			if reads.Load() < tc.creating {
+				t.Errorf("read the cluster %d times, want at least %d", reads.Load(), tc.creating)
 			}
 			trace, err := os.ReadFile(calls)
 			if err != nil {

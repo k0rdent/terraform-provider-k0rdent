@@ -28,14 +28,14 @@ type hardwareOverrideStep struct {
 func waivedChecks(step releaseStep, clis []string) []string {
 	var checks []string
 	for _, test := range hardwarePipelineGroups[step.Step] {
-		if test == testmatrix.PipelineNewClusterTest {
+		if usesOtherCLIs(test) {
 			var labels []string
 			for _, cli := range clis {
 				if cli != step.CLI {
 					labels = append(labels, strings.Replace(cli, "/", "_", 1))
 				}
 			}
-			checks = append(checks, testmatrix.NewClusterChecks(labels)...)
+			checks = append(checks, checksOnEveryCLI(test, labels)...)
 			continue
 		}
 		checks = append(checks, requiredPipelineChecks(test, nil)...)

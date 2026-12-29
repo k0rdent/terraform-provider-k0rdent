@@ -22,6 +22,7 @@ const (
 	stepPipelineTokens   = hardwareset.Tokens
 	stepNetworks         = hardwareset.Networks
 	stepPipelineScale    = hardwareset.Scale
+	stepEarlyDeletes     = hardwareset.EarlyDeletes
 	pipelineTestPrefix   = testmatrix.PipelineTestPrefix
 )
 
@@ -32,6 +33,10 @@ var tierOneHardwareStages = []string{
 	stepPreflight, stepUpgrade, stepNetworks, stepPipelineCore, stepPipelineShared, stepPipelineRecovery, stepPipelineTokens,
 	stepPipelineScale, stepUpgradeWalkthroughs,
 }
+
+// hardwareStages lists every required stage but the sweep. The early deletes can
+// cost the pool a server, so they come after all other cluster work.
+var hardwareStages = slices.Concat(tierOneHardwareStages, []string{stepStorage, stepRest, stepEarlyDeletes})
 
 // turnStages runs these stages in order across the other CLI versions. The
 // remaining workflow steps run on hardwareTerraform.
@@ -45,6 +50,7 @@ var hardwarePipelineGroups = map[string][]string{
 		pipelineTestPrefix + "RetryAfterCreationSettles",
 	},
 	stepPipelineShared: {testmatrix.PipelineNewClusterTest},
+	stepEarlyDeletes:   {testmatrix.PipelineEarlyDeleteTest},
 	// This is the only cluster in this group that starts without a create token.
 	stepPipelineScale: {testmatrix.PipelineScaleFromZeroTest},
 	stepPipelineTokens: {
@@ -85,7 +91,7 @@ func validatePipelineGroups(index []string) error {
 		test, _, _ := strings.Cut(name, "/")
 		groups[test] = "a merged test on hardware"
 	}
-	for _, stage := range tierOneHardwareStages {
+	for _, stage := range hardwareStages {
 		for _, name := range hardwarePipelineGroups[stage] {
 			// The index names whole tests, and hardware can run one part of them.
 			test, _, _ := strings.Cut(name, "/")
@@ -122,6 +128,13 @@ func hardwareStepTests(step string) []string {
 		return []string{step}
 	}
 	return hardwarePipelineGroups[step]
+}
+
+// deletesWhileCreating is whether a step deletes clusters while they're creating.
+func deletesWhileCreating(step releaseStep) bool {
+	return slices.ContainsFunc(hardwareStepTests(step.Step), func(test string) bool {
+		return slices.Contains(testmatrix.EarlyDeleteTests(), test)
+	})
 }
 
 func (d *hardwareReleaseDriver) pipelineCases(ctx context.Context, step releaseStep, tests []string) ([]hardwareCase, error) {
@@ -173,7 +186,7 @@ func (d *hardwareReleaseDriver) pipelineCase(ctx context.Context, step releaseSt
 	if err := job.openDesk(&c); err != nil {
 		return hardwareCase{}, err
 	}
-	if test == testmatrix.PipelineNewClusterTest {
+	if usesOtherCLIs(test) {
 		job.do[testmatrix.OtherCLIsEnv] = strings.Join(job.otherCLIs(step.CLI), " ")
 	}
 	return c, nil
@@ -193,6 +206,11 @@ func (d *hardwareReleaseDriver) openDesk(c *hardwareCase) error {
 	}
 	d.do[hardwareturn.DirEnv] = dir
 	return nil
+}
+
+// usesOtherCLIs is whether a test has checks for each of the other CLIs.
+func usesOtherCLIs(test string) bool {
+	return test == testmatrix.PipelineNewClusterTest || test == testmatrix.PipelineEarlyDeleteTest
 }
 
 func (d *hardwareReleaseDriver) otherCLIs(own string) []string {
@@ -236,12 +254,12 @@ func (d *hardwareReleaseDriver) runPipelineTest(ctx context.Context, step releas
 // Checks that share a fixture run and resume as one case, but must each pass.
 func requiredPipelineChecks(test string, e env) []string {
 	switch test {
-	case testmatrix.PipelineNewClusterTest:
+	case testmatrix.PipelineNewClusterTest, testmatrix.PipelineEarlyDeleteTest:
 		var labels []string
 		for _, path := range strings.Fields(e[testmatrix.OtherCLIsEnv]) {
 			labels = append(labels, testmatrix.CLILabel(path))
 		}
-		return append([]string{test}, testmatrix.NewClusterChecks(labels)...)
+		return append([]string{test}, checksOnEveryCLI(test, labels)...)
 	case testmatrix.PipelineSharedClusterTest:
 		return append([]string{test}, testmatrix.SharedClusterChecks()...)
 	case testmatrix.PipelineReusedNameTest:
@@ -249,6 +267,14 @@ func requiredPipelineChecks(test string, e env) []string {
 	default:
 		return []string{test}
 	}
+}
+
+// checksOnEveryCLI lists the subtests of a test that usesOtherCLIs.
+func checksOnEveryCLI(test string, labels []string) []string {
+	if test == testmatrix.PipelineEarlyDeleteTest {
+		return testmatrix.EarlyDeleteChecks(labels)
+	}
+	return testmatrix.NewClusterChecks(labels)
 }
 
 func pipelineCaseSelector(name string) string {

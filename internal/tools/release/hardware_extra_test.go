@@ -185,8 +185,9 @@ func TestExtraTestsRunAloneAfterAFinishedProofAndResume(t *testing.T) {
 	proof := f.receipt()
 	extra := fixtureExtraSteps(t)
 	// This is one of the first tests to start. It's also the last to start
-	// when only tests of its size are left, since it has failed.
-	broken := releaseStep{"terraform/1.16.7", pipelineTestPrefix + "DeleteWhileCreating"}
+	// when only tests of its size are left, since it has failed. Only the early
+	// deletes come after it.
+	broken := releaseStep{"terraform/1.16.7", pipelineTestPrefix + "AdoptBeforeDestroy"}
 	f.fail(broken)
 	if err := f.start(true); err == nil || !strings.Contains(err.Error(), stageName(broken)) {
 		t.Fatalf("the failed extra test was lost: %v", err)
@@ -217,6 +218,7 @@ func TestExtraTestsRunAloneAfterAFinishedProofAndResume(t *testing.T) {
 			t.Errorf("%s: passed before = %t, ran again = %t", stageName(step), passed, slices.Contains(second, step))
 		}
 	}
+	second = slices.DeleteFunc(second, deletesWhileCreating)
 	if last := second[len(second)-2]; last != broken {
 		t.Errorf("the failed test ran before %v, so failing again would have held it up", last)
 	}
@@ -432,7 +434,7 @@ func TestBothSetsCoverEveryTestOnEveryCLI(t *testing.T) {
 		want := append(slices.Clone(extraPipelineTests), stepSmoke)
 		for _, tests := range hardwarePipelineGroups {
 			for _, test := range tests {
-				if test != testmatrix.PipelineNewClusterTest && !slices.Contains(want, test) {
+				if !usesOtherCLIs(test) && !slices.Contains(want, test) {
 					t.Errorf("the extra set leaves out %s", test)
 				}
 			}

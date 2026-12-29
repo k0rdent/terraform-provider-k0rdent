@@ -24,8 +24,9 @@ import (
 )
 
 // TestAccPipeline_NewReleaseCluster shares one cluster created by this build
-// across checks. Tests in testmatrix.RequestedTests each use a separate
-// cluster. Checks report results independently and continue after a failure.
+// across checks. Tests in testmatrix.RequestedTests and
+// testmatrix.EarlyDeleteTests use separate clusters. Checks report results
+// independently and continue after a failure.
 func TestAccPipeline_NewReleaseCluster(t *testing.T) { //nolint:paralleltest // real cases take turns holding capacity
 	if !realAPI {
 		t.Parallel()
@@ -42,7 +43,6 @@ type newCluster struct {
 	pools        map[string]map[string]int
 	start, grown int
 	recovered    *pipelineRun // the state the cluster gets destroyed from, nil if its recovery failed
-	short        *pipelineRun // the short cluster the current check made
 	ran          []string
 	// broken fails a check on purpose, after it ran.
 	broken map[string]func(*newCluster)
@@ -62,30 +62,7 @@ func runNewCluster(t *testing.T, broken map[string]func(*newCluster)) {
 	n.onOneServer(t)
 	n.recoverApart(t)
 	n.onTwoServers(t)
-	left := ""
-	if !n.destroyIt(t) {
-		left = "the shared cluster " + describeCluster(n.path, n.uid)
-	}
-	// The checks share one server. Each cluster must be gone before the next check
-	// starts.
-	short := func(name string, run func(*testing.T)) {
-		n.short = nil
-		n.sub(t, name, func(t *testing.T) {
-			if left != "" {
-				t.Fatalf("blocked, %s wasn't confirmed gone, so its server may still be in use", left)
-			}
-			run(t)
-		})
-		if n.short != nil && !n.short.confirmedGone {
-			left = "the short cluster " + n.short.describeOwned()
-		}
-	}
-	short(testmatrix.NewClusterOwnDestroy, n.destroyCreating)
-	short(testmatrix.NewClusterLostCreate, n.loseTheCreate)
-	for _, cli := range otherCLIs(t) {
-		_, name := testmatrix.NewClusterCLIChecks(testmatrix.CLILabel(cli))
-		short(name, func(t *testing.T) { n.createAndDestroyOn(t, cli) })
-	}
+	n.destroyIt(t)
 	if want := newClusterCheckNames(t); !slices.Equal(n.ran, want) {
 		t.Errorf("ran %v, want every named check in this order: %v", n.ran, want)
 	}
@@ -93,12 +70,22 @@ func runNewCluster(t *testing.T, broken map[string]func(*newCluster)) {
 
 func newClusterCheckNames(t *testing.T) []string {
 	t.Helper()
-	var labels, names []string
+	return subtestNames(testmatrix.PipelineNewClusterTest, testmatrix.NewClusterChecks(otherCLILabels(t)))
+}
+
+func otherCLILabels(t *testing.T) []string {
+	t.Helper()
+	var labels []string
 	for _, cli := range otherCLIs(t) {
 		labels = append(labels, testmatrix.CLILabel(cli))
 	}
-	for _, name := range testmatrix.NewClusterChecks(labels) {
-		names = append(names, strings.TrimPrefix(name, testmatrix.PipelineNewClusterTest+"/"))
+	return labels
+}
+
+func subtestNames(test string, checks []string) []string {
+	var names []string
+	for _, check := range checks {
+		names = append(names, strings.TrimPrefix(check, test+"/"))
 	}
 	return names
 }
@@ -211,7 +198,7 @@ func (n *newCluster) onOneServer(t *testing.T) {
 		testmatrix.SharedRename, testmatrix.SharedRefusedVersion, testmatrix.SharedScopeID, testmatrix.SharedScopeProject,
 		testmatrix.SharedScopeRegion, testmatrix.SharedWrongToken, testmatrix.SharedMissingToken)
 	for _, cli := range otherCLIs(t) {
-		name, _ := testmatrix.NewClusterCLIChecks(testmatrix.CLILabel(cli))
+		name := testmatrix.NewClusterCLICheck(testmatrix.CLILabel(cli))
 		n.on(t, sharedCheck{name, false, func(*sharedCluster) { n.existingOn(cli) }})
 	}
 }
@@ -313,8 +300,8 @@ func (n *newCluster) pinBoundVersion() {
 }
 
 // destroyIt destroys the cluster from the recovered state while the platform's
-// first two answers get lost. It returns whether the cluster is gone.
-func (n *newCluster) destroyIt(t *testing.T) bool {
+// first two answers get lost, and makes sure that it's gone.
+func (n *newCluster) destroyIt(t *testing.T) {
 	t.Helper()
 	// Wait before repairing tags or adopting into an empty state.
 	n.sub(t, testmatrix.NewClusterDestroy, func(t *testing.T) {
@@ -351,7 +338,7 @@ func (n *newCluster) destroyIt(t *testing.T) bool {
 		p.destroyAfterLostAnswers(n.uid, unansweredDelete, unansweredDropped)
 		p.requireCreates(1 + n.refused)
 	})
-	return n.cleanup()
+	n.cleanup()
 }
 
 // destroyAfterLostAnswers loses the first answers and returns the first apply's
@@ -557,106 +544,6 @@ func (d destroyTrace) checkLiveReadsAfter(last int, uid string) error {
 	return nil
 }
 
-// destroyCreating destroys a cluster while it's creating, from the state whose
-// create timed out. The create has no tags of its own and a pinned version.
-func (n *newCluster) destroyCreating(t *testing.T) {
-	p := newPipelineRun(t, "own")
-	n.short = p
-	defer p.verifyBackend()
-	p.stopWhileCreating()
-	p.askForNoWorker()
-	writeFile(t, filepath.Join(p.dir, "tags_override.tf"), fmt.Sprintf("resource %q %q { tags = {} }\n", clusterType, "test"))
-	p.adoptAndDestroyCreating(p.createStillCreating())
-}
-
-// loseTheCreate kills the runner that sent the create, then adopts the cluster
-// into an empty state while it's still creating, and destroys it from there.
-func (n *newCluster) loseTheCreate(t *testing.T) {
-	p := newPipelineRun(t, "lost")
-	n.short = p
-	defer p.verifyBackend()
-	p.stopWhileCreating()
-	p.askForNoWorker()
-	_, plan := p.plan("killed", 0)
-	p.requireActions("create", plan, "create")
-	heldUID := p.applyKilled("killed", http.MethodPost, clusterCollection)
-	uid := p.requireHeldCreate(heldUID)
-	p.requireNoManagedState()
-	p.reclaimBackendLock()
-
-	fresh := p.freshWorkingDirectory()
-	fresh.addEnv("TF_VAR_adopt_only", "true")
-	fresh.adoptStateIntoEmptyState(uid, "creating")
-	// The test infers from the current creating status that the cluster was still
-	// being created during adoption.
-	if got := fresh.observe(); got.UID != uid || got.State != "creating" {
-		t.Fatalf("the cluster is %s %s after the adoption, want %s creating, or this shows nothing", got.UID, got.State, uid)
-	}
-	start := fresh.recorder.mark()
-	fresh.destroy(uid)
-	// The platform may require cancellation before deletion, so assert only the
-	// final state.
-	sent := fresh.recorder.writesSince(start)
-	t.Logf("destroy write sequence: %v", sent)
-	if accepted := (pipelineRequest{method: http.MethodDelete, path: p.path, status: http.StatusNoContent}); len(sent) == 0 || sent[len(sent)-1] != accepted {
-		t.Fatalf("the destroy sent %v, want an accepted delete last", sent)
-	}
-	fresh.requireCreates(1)
-}
-
-// askForNoWorker configures the smallest cluster, on a pinned version.
-func (p *pipelineRun) askForNoWorker() {
-	p.t.Helper()
-	if realAPI {
-		p.pinPipelineWorkerCounts(0, 0)
-		return
-	}
-	p.pinClusterTypeVersion(clusterTypeRef)
-	p.setInterruptedWritePools(map[string]map[string]int{accControlPlanePool: {"node_count": 1}, accWorkerPool: {"node_count": 0}})
-}
-
-func (p *pipelineRun) stopWhileCreating() {
-	if !realAPI {
-		p.addEnv("TF_VAR_display_name", neverSettles)
-	}
-	p.addEnv("TF_VAR_create_timeout", realOr("ACC_REAL_PIPELINE_SHORT_TIMEOUT", "1s"))
-}
-
-func (p *pipelineRun) createStillCreating() string {
-	p.t.Helper()
-	_, plan := p.plan("timeout", 0)
-	p.requireActions("create", plan, "create")
-	pipelineRequireWaitFailure(p.t, "timed-out create", p.applyExpect("timeout", 1))
-	row := p.observe()
-	p.ownCreated(row.UID)
-	if row.State != "creating" || row.Tags[createTokenKey] != p.token {
-		p.t.Fatalf("the timed-out create left the cluster %s, with its token = %t", row.State, row.Tags[createTokenKey] == p.token)
-	}
-	if !strings.HasSuffix(row.ClusterType, p.pinnedVersion) {
-		p.t.Fatalf("the platform bound cluster type %q, want the pinned version %q", row.ClusterType, p.pinnedVersion)
-	}
-	p.checkState(row.UID, "creating")
-	p.requireCreates(1)
-	return row.UID
-}
-
-func (p *pipelineRun) adoptAndDestroyCreating(uid string) {
-	p.t.Helper()
-	start := p.recorder.mark()
-	p.adopt()
-	p.checkState(uid, "creating")
-	if got := p.observe().State; got != "creating" {
-		p.t.Fatalf("cluster state = %q before the destroy plan, want creating", got)
-	}
-	for _, request := range p.recorder.snapshot()[start:] {
-		if request.path == p.path+"/runtime/events" {
-			p.t.Fatalf("adoption polled the create operation: %+v", request)
-		}
-	}
-	p.destroy(uid)
-	p.requireCreates(1)
-}
-
 // The other CLIs' mirrors, by the registry each engine reads.
 var pipelineEngineMirrors = map[string]*pipelineProviderMirror{
 	"terraform": {name: "pipeline-terraform-mirror", host: "registry.terraform.io", build: buildProviderBinary},
@@ -714,19 +601,4 @@ func (n *newCluster) existingOn(cli string) {
 	}
 	p.planDestroy("destroy", n.uid)
 	n.requireUnchanged("the checks on " + testmatrix.CLILabel(cli))
-}
-
-// createAndDestroyOn creates a cluster with another CLI and destroys it while
-// it's creating.
-func (n *newCluster) createAndDestroyOn(t *testing.T, cli string) {
-	t.Helper()
-	p := preparePipelineRun(t, "cli", pipelineEngineMirrors[filepath.Base(cli)])
-	n.short = p
-	defer p.verifyBackend()
-	p.writeModule()
-	p.useCLI(cli)
-	p.init()
-	p.stopWhileCreating()
-	p.askForNoWorker()
-	p.adoptAndDestroyCreating(p.createStillCreating())
 }

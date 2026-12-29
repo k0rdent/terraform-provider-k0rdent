@@ -57,6 +57,7 @@ func proofFixtures() (proofRecordFixture, proofRecordFixture) {
 		{"terraform/1.15.5", "pipeline-recovery"}, {"terraform/1.15.5", "pipeline-tokens"},
 		{"terraform/1.15.5", "pipeline-scale"}, {"tofu/1.13.11", "upgrade-walkthroughs"},
 		{"terraform/1.16.7", "storage"}, {"terraform/1.17.2", "rest"},
+		{"terraform/1.15.5", "pipeline-early-deletes"},
 		{"terraform/1.15.5", "sweep"},
 	} {
 		hardware.Steps = append(hardware.Steps, proofStepFixture{CLI: step[0], Step: step[1], Status: "passed", PoolGrowth: fixtureGrowth(step[1]), FakeDrift: fixtureGrowth(step[1])})
@@ -209,7 +210,7 @@ func TestReleaseProofRefusesInvalidReceipts(t *testing.T) {
 			hardware.Steps[3].CLI = "terraform/1.16.7"
 		}, `hardware receipt has unexpected step "terraform/1.16.7" "pipeline-core"`},
 		{"third tier storage failed", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
-			hardware.Steps[len(hardware.Steps)-3].Status = "failed"
+			hardware.Steps[len(hardware.Steps)-4].Status = "failed"
 		}, `hardware receipt step terraform/1.16.7 storage has status "failed"`},
 		{"workflow recorded before the upgrade", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
 			hardware.Steps[1], hardware.Steps[3] = hardware.Steps[3], hardware.Steps[1]

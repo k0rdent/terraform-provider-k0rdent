@@ -22,8 +22,9 @@ import (
 
 const requestTimeout = 15 * time.Second
 
-// The pinned infrastructure service uses the OTel default of one minute.
-const maxAge = 2 * time.Minute
+// MaxAge is how old a count from Free can be. The pinned infrastructure service
+// uses the OTel default of one minute.
+const MaxAge = 2 * time.Minute
 
 var poolLabel = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
@@ -119,7 +120,7 @@ func (p Prometheus) Free(ctx context.Context, pool Pool, now int64) (int64, erro
 		if !ok {
 			return 0, errors.New("free capacity series is missing its source timestamp")
 		}
-		if source <= float64(now)-maxAge.Seconds() || source > float64(now) {
+		if source <= float64(now)-MaxAge.Seconds() || source > float64(now) {
 			return 0, errors.New("free capacity has a stale or future source timestamp")
 		}
 		if count < 0 || count > math.MaxInt32 || math.Trunc(count) != count {

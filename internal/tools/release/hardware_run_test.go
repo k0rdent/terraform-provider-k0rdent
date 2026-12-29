@@ -318,7 +318,7 @@ func TestHardwareReleaseDecisionOrder(t *testing.T) {
 		}
 		tiers = append(tiers, hardwareTier(step))
 	}
-	if want := []int{1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 0}; !slices.Equal(tiers, want) {
+	if want := []int{1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 1, 0}; !slices.Equal(tiers, want) {
 		t.Fatalf("tiers %v, want %v", tiers, want)
 	}
 }
@@ -633,7 +633,7 @@ func TestTierDecisionsAreWrittenOnceATierIsComplete(t *testing.T) {
 		return last
 	}
 	late := stepUpgradeWalkthroughs
-	early := slices.DeleteFunc(append(slices.Clone(tierOneHardwareStages), stepStorage, stepRest), func(name string) bool { return name == late })
+	early := slices.DeleteFunc(slices.Clone(hardwareStages), func(name string) bool { return name == late })
 	if decision := driver.tierDecision(keep(early...)); decision != "" {
 		t.Fatalf("a tier was settled without %s: %s", late, decision)
 	}

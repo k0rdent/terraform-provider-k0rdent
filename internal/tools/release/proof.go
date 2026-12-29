@@ -296,11 +296,11 @@ func kindReleaseSteps(clis []string) []releaseStep {
 // hardwareReleaseSteps lists the required steps. Each runs once.
 // hardwareTerraform runs the recovery workflow and sweep. The other CLI
 // versions split the remaining steps. Each of the four versions also tests the
-// shared cluster and creates and destroys a separate cluster.
+// shared cluster and destroys a cluster of its own while it's creating.
 func hardwareReleaseSteps(clis []string) []releaseStep {
 	turns := slices.DeleteFunc(slices.Clone(clis), func(cli string) bool { return cli == hardwareTerraform })
 	var steps []releaseStep
-	for _, name := range slices.Concat(tierOneHardwareStages, []string{stepStorage, stepRest, stepSweep}) {
+	for _, name := range slices.Concat(hardwareStages, []string{stepSweep}) {
 		step := releaseStep{hardwareTerraform, name}
 		if turn := slices.Index(turnStages, name); len(turns) != 0 && turn >= 0 {
 			step.CLI = turns[turn%len(turns)]

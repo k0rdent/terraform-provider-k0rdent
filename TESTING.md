@@ -140,7 +140,7 @@ under `RELEASE_PROOF_DIR`.
   on one CLI version. Terraform 1.15.5 runs the upgrade, the requested checks
   and the shared cluster, so one version covers the whole workflow. The other
   versions in the CI workflow take turns with the rest. Each of them also works
-  on the shared cluster, and creates and destroys a cluster of its own there:
+  on the shared cluster, and destroys a cluster of its own in the last step:
 
   1. Upgrade (`upgrade`) creates a cluster with the previous release. This
      build then has to plan it clean, set a create token, move it to a keyed
@@ -161,10 +161,8 @@ under `RELEASE_PROOF_DIR`.
      token, a refused version, a recovery into an empty state, a taken ID, an
      update that's killed while it grows an empty pool, the way back to zero, and
      a destroy whose first two answers get lost. If the platform then refuses the
-     third request with a 409 or 504, a second destroy has to succeed. One small
-     cluster is destroyed while it's still creating. Another loses its runner
-     during the create, and a new state adopts it while it's creating and destroys
-     it. Each check reports on its own, and the step fails if any does.
+     third request with a 409 or 504, a second destroy has to succeed. Each
+     check reports on its own, and the step fails if any does.
      The worker pool named by `ACC_REAL_WORKER_POOL` must allow zero nodes. On
      API v1.3.2-rc.1 and later 1.3.x builds the test requires growth without an
      empty-pool warning. On affected APIs the killed update grows a pool that
@@ -182,6 +180,28 @@ under `RELEASE_PROOF_DIR`.
      and runs a pod that mounts it.
   10. The rest (`rest`) runs the remaining landscape workflows. It also grows
       a worker pool that has a server already.
+  11. Early deletes (`pipeline-early-deletes`) destroys clusters while they're
+      still creating, each in a check of its own. One is destroyed by the state
+      that timed out creating it. Another loses its runner during the create,
+      and a new state adopts it while it's creating and destroys it. Each other
+      CLI version creates and destroys one too.
+
+  The early deletes run alone, after all other cluster work, because the
+  platform can answer 404 for such a cluster and still keep its server. Each
+  check counts the free servers of every pool in `REAL_API_CAPACITY_POOLS`
+  before its create. After the cluster is gone it waits three minutes for the
+  count to settle, and then up to 30 for every pool to have as many free servers
+  as before. If one doesn't, or the count can't be read, the check fails with
+  both counts, and no later check starts. Other people use the same pools, so
+  the failure can't say whose servers are missing. A server that somebody else
+  returns meanwhile can also hide a missing one. If any other step failed, the
+  early deletes are skipped, and the resumed run does them last.
+  `TestAccPipeline_DeleteWhileCreating` in the extra set does the same check and
+  comes after the other extra tests, on one CLI version at a time.
+  On hardware, the cleanup after a failed pipeline or upgrade test waits up to
+  three hours for a cluster that's still creating. After that it deletes the
+  cluster anyway and logs that its server may stay reserved. The early deletes
+  don't wait.
 
   Until the upgrade has passed its gate, nothing else that needs a server
   starts. After that, the runner starts tests of any step side by side while
@@ -1169,7 +1189,8 @@ process on loopback with basic auth.
 | Replay the same saved apply when a DELETE or PATCH did not reach the platform | `TestAccPipeline_UnansweredWrite` |
 | Set the configured token on an existing cluster, then adopt the same UID from fresh state | `TestAccPipeline_TokenToAnOlderCluster` |
 | Run the checks that only refuse something, or change nothing on a server, on one shared cluster. On hardware it's the release proof for the separate cases | `TestAccPipeline_SharedCluster` |
-| Run every check of a new cluster on one cluster, apart from the five that keep their own, and the same workflow on each other pinned CLI. Only a hardware run needs it | `TestAccPipeline_NewReleaseCluster` |
+| Destroy clusters that are still creating, one after the other, and stop if the pool doesn't get a server back. Only a hardware run needs it | `TestAccPipeline_EarlyDeletes` |
+| Run every check of a new cluster on one cluster, apart from the five that keep their own and the early deletes, and the same workflow on each other pinned CLI. Only a hardware run needs it | `TestAccPipeline_NewReleaseCluster` |
 | Run the two upgrade cases below on one cluster the previous release created. Only a hardware run needs it | `TestAccPipeline_PreviousReleaseCluster` |
 | Upgrade state written by the previous release, plan it clean, set its create token, adopt it with the state gone and destroy the same UID from a saved plan | `TestAccPipeline_UpgradeFromPreviousRelease` |
 | Scale a cluster the previous release created, then set its create token, move the singleton to its keyed address and destroy the same UID in the original state | `TestAccPipeline_ScaleAClusterFromThePreviousRelease` |

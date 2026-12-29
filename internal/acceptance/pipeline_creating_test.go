@@ -11,7 +11,11 @@ func TestAccPipeline_DeleteWhileCreating(t *testing.T) { //nolint:paralleltest /
 	if !kindRealAPI {
 		t.Parallel()
 	}
+	servers := poolServers()
+	servers.follow(t)
 	p := newPipelineRun(t, "creating")
+	p.deleteWhileCreating = true
+	servers.cluster = p
 	defer p.verifyBackend()
 	if !realAPI {
 		p.addEnv("TF_VAR_display_name", neverSettles)
