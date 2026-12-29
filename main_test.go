@@ -72,7 +72,7 @@ func TestRunServesProtocolWrapperAndValidatesOptions(t *testing.T) {
 	if factory == nil {
 		t.Fatal("the serve function didn't receive a provider factory")
 	}
-	if got := fmt.Sprintf("%T", factory()); got != "*provider.redactingProtocolServer" {
+	if got := fmt.Sprintf("%T", factory()); got != "*provider.registeringServer" {
 		t.Fatalf("the provider factory installed %s, want the diagnostic boundary", got)
 	}
 
