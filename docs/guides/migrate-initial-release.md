@@ -22,9 +22,19 @@ Check that the cluster plan shows no change.
 
 Read accounts with `k0rdent_service_account` or `k0rdent_service_accounts`.
 Before upgrading, take managed service accounts out of state without deleting them.
-Replace each resource block with
-`removed { from = k0rdent_service_account.<name> lifecycle { destroy = false } }`
-and apply with Terraform 1.7 or later. You can also run `terraform state rm`.
+Replace each resource block with a `removed` block that names its address:
+
+```hcl
+removed {
+  from = k0rdent_service_account.example
+
+  lifecycle {
+    destroy = false
+  }
+}
+```
+
+Apply with Terraform 1.7 or later. You can also run `terraform state rm`.
 
 Use `k0rdent_service_account_credentials` to read credentials and when they expire.
 Detach a managed credential with a `removed` block and `destroy = false` so it keeps working.

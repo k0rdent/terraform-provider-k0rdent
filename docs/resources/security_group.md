@@ -7,6 +7,7 @@ description: |-
   This is the platform's nearest thing to an address allowlist. It filters node interfaces, not the Kubernetes API endpoint, and there is no allowlist for that endpoint on the public API today.
   Rules are evaluated first-match in list order, and ingress and egress are independent. Only a VPC on the nico fabric backend can carry security groups.
   The platform adds no rules to a group. On the nico fabric, traffic that no rule permits is denied, in both directions. Rules the operator sets for the site are checked before the group's, so a site permit or deny wins over the group. Replies to a connection a node opened through a stateful egress rule are let back in. A change can take up to a few minutes to reach the nodes, and the cluster's Kubernetes API address isn't filtered at all.
+  The platform refuses to delete a group that is still attached, for example through a cluster's security_groups. Terraform deletes the group before it updates the cluster, so removing both in one apply fails with 409. Detach the group in one apply and delete it in the next. Or set create_before_destroy = true in the group's lifecycle block and apply that before you remove the group and its reference together.
   Requires region and project on the provider.
   What replaces it. Changing id or project cannot be done in place and replaces the security group. Some changes to region replace it too. To change region, set project to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. Everything else changes in place.
 ---
@@ -20,6 +21,8 @@ This is the platform's nearest thing to an address allowlist. It filters node in
 Rules are evaluated first-match in list order, and ingress and egress are independent. Only a VPC on the `nico` fabric backend can carry security groups.
 
 The platform adds no rules to a group. On the `nico` fabric, traffic that no rule permits is denied, in both directions. Rules the operator sets for the site are checked before the group's, so a site permit or deny wins over the group. Replies to a connection a node opened through a stateful egress rule are let back in. A change can take up to a few minutes to reach the nodes, and the cluster's Kubernetes API address isn't filtered at all.
+
+The platform refuses to delete a group that is still attached, for example through a cluster's `security_groups`. Terraform deletes the group before it updates the cluster, so removing both in one apply fails with `409`. Detach the group in one apply and delete it in the next. Or set `create_before_destroy = true` in the group's `lifecycle` block and apply that before you remove the group and its reference together.
 
 Requires `region` and `project` on the provider.
 
@@ -204,9 +207,9 @@ resource "k0rdent_security_group" "example" {
   id = "office-access"
 
   timeouts {
-    create = "45m"
-    update = "45m"
-    delete = "45m"
+    create = "2h"
+    update = "2h"
+    delete = "2h"
   }
 }
 ```

@@ -36,10 +36,6 @@ resource "k0rdent_kubernetes_cluster" "training" {
   ssh_public_keys_wo = {
     ops = [trimspace(var.ops_public_key)]
   }
-
-  timeouts {
-    create = "45m"
-  }
 }
 
 # Pinned to a version. Change `version_id` to a later one to upgrade in place.

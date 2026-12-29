@@ -39,14 +39,6 @@ locals {
     if var.worker_pools[id].node_count < coalesce(pool.node_count_min, 0) ||
     (pool.node_count_max == null ? false : var.worker_pools[id].node_count > pool.node_count_max)
   ]
-  mismatched_labels = [
-    for id, pool in local.named_workers : id
-    if tomap(coalesce(pool.labels, {})) != var.worker_pools[id].labels
-  ]
-  mismatched_taints = [
-    for id, pool in local.named_workers : id
-    if toset(coalesce(pool.taints, [])) != var.worker_pools[id].taints
-  ]
 }
 
 resource "k0rdent_kubernetes_cluster" "pipeline" {
@@ -54,7 +46,12 @@ resource "k0rdent_kubernetes_cluster" "pipeline" {
   cluster_type = data.k0rdent_cluster_type_version.pinned.self_link
 
   node_pool = {
-    for id, pool in var.worker_pools : id => { node_count = pool.node_count }
+    for id, pool in var.worker_pools : id => {
+      node_count = pool.node_count
+      # Null keeps the ClusterType's defaults. The provider checks the rest.
+      labels = pool.labels
+      taints = pool.taints
+    }
   }
 
   lifecycle {
@@ -73,14 +70,6 @@ resource "k0rdent_kubernetes_cluster" "pipeline" {
     precondition {
       condition     = length(local.out_of_bounds) == 0
       error_message = "Use counts within the pinned ClusterType version's bounds. Check pools: ${join(", ", local.out_of_bounds)}."
-    }
-    precondition {
-      condition     = length(local.mismatched_labels) == 0
-      error_message = "Expected labels must match the platform presets. Check pools: ${join(", ", local.mismatched_labels)}."
-    }
-    precondition {
-      condition     = length(local.mismatched_taints) == 0
-      error_message = "Expected taints must match the platform presets. Check pools: ${join(", ", local.mismatched_taints)}."
     }
   }
 }

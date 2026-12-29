@@ -405,8 +405,9 @@ output "scorecard" {
       "yes. pool %s at %d nodes, up from its floor of %d; make live raises it again and re-plans",
       local.worker_pool.id, local.worker_nodes, local.worker_floor,
       ) : format(
-      "not exercised: the pool is at its floor of %d. Apply again with -var worker_nodes=%d to scale it",
+      "not exercised: the pool is at its floor of %d. Apply again with -var worker_nodes=%d to scale it%s",
       local.worker_floor, local.worker_floor + 1,
+      local.worker_floor == 0 ? ". Set K0RDENT_API_VERSION to the platform's API version first, since growing an empty pool needs it" : "",
     )
 
     # An output can't hold an ephemeral value, so a successful apply is the

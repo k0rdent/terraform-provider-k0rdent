@@ -48,6 +48,8 @@ ENHANCEMENTS:
 * data-source/k0rdent_instance_group: Read the group's `uid`.
 * provider: Networks, security groups, subnets, VPC peerings, file stores and projects derive a repeatable ID from an optional `create_token` when `id` is unset. Use a fresh token when replacing a resource whose ID was derived this way.
 * resource/k0rdent_webhook_subscription: Read `disabled_at` when the platform turns off a subscription after delivery failures. The singular and plural webhook subscription data sources also expose it.
+* resource/k0rdent_security_group: Warn on every plan when a rule permits all protocols from any source to any destination.
+* provider: Warn at plan when a new network, subnet, security group, VPC peering, file store or project sets neither `id` nor `create_token`. A retry after an interrupted create can then create a second object.
 * ephemeral-resource/k0rdent_cluster_kubeconfig: Add an opt-in local relay that renews the platform token during the run.
 
 BUG FIXES:
@@ -100,7 +102,7 @@ BREAKING CHANGES:
 * list-resource/k0rdent_service_account_credential: Removed with the resource it adopted into
 * resource/k0rdent_instance_group: `id` is required for the same reason as on a cluster. Add `id = "<the id in state>"`. Read the ID from `terraform state show k0rdent_instance_group.<name>`. See [how to pin instance group IDs](docs/guides/migrate-initial-release.md#pin-cluster-and-instance-group-ids).
 * resource/k0rdent_kubernetes_cluster: `id` is required. The provider no longer generates a `tf-` ID so the plan can look it up before create. If the configuration left it out, add `id = "<the id in state>"`. Read the ID from `terraform state show k0rdent_kubernetes_cluster.<name>`. The plan then shows no change. See [how to pin cluster IDs](docs/guides/migrate-initial-release.md#pin-cluster-and-instance-group-ids).
-* resource/k0rdent_service_account: Removed. Only a person can create a service account, so the resource could never apply with the provider's credentials. Read accounts with `k0rdent_service_account` or `k0rdent_service_accounts`. Before upgrading, take managed accounts out of state without deleting them. Replace each block with `removed { from = k0rdent_service_account.<name> lifecycle { destroy = false } }` and apply on Terraform 1.7 or later. You can also run `terraform state rm`. See [migration steps for service accounts](docs/guides/migrate-initial-release.md#detach-managed-service-accounts).
+* resource/k0rdent_service_account: Removed. Only a person can create a service account, so the resource could never apply with the provider's credentials. Read accounts with `k0rdent_service_account` or `k0rdent_service_accounts`. Before upgrading, take managed accounts out of state without deleting them. Replace each block with a `removed` block that sets `destroy = false` and apply on Terraform 1.7 or later. You can also run `terraform state rm`. See [migration steps for service accounts](docs/guides/migrate-initial-release.md#detach-managed-service-accounts).
 * resource/k0rdent_service_account_credential: Removed for the same reason as the service account resource. Read credentials and their expiry with `k0rdent_service_account_credentials`. Take a managed credential out of state with a `removed` block and `destroy = false` so it keeps working. See [how to detach managed credentials](docs/guides/migrate-initial-release.md#detach-managed-service-accounts).
 
 NOTES:
