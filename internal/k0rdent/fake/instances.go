@@ -29,6 +29,7 @@ type fakeInstance struct {
 	deleted       bool // the record of an instance whose owner was deleted
 	degraded      bool
 	powerError    string
+	hostState     string // set while nothing runs on the host
 }
 
 type instanceOwner struct {
@@ -37,6 +38,7 @@ type instanceOwner struct {
 	displayName *string
 	kept        string
 	poolSlots   map[string]poolAllocation
+	hosts       map[string]string
 }
 
 func (c *cluster) instanceOwner() instanceOwner {
@@ -44,7 +46,7 @@ func (c *cluster) instanceOwner() instanceOwner {
 }
 
 func (g *instanceGroup) instanceOwner() instanceOwner {
-	return instanceOwner{id: g.id, uid: g.uid, displayName: g.displayName, kept: g.kept}
+	return instanceOwner{id: g.id, uid: g.uid, displayName: g.displayName, kept: g.kept, poolSlots: g.poolSlots, hosts: g.hosts}
 }
 
 func (owner instanceOwner) slug() string {
@@ -93,6 +95,7 @@ func instancesFor[N int | int32](o *objects, owner instanceOwner, pools map[stri
 				degraded: pool == owner.kept,
 			})
 			last := &out[len(out)-1]
+			last.hostState = owner.hosts[last.id]
 			if _, sent := o.power[last.id]; sent && owner.displayName != nil && strings.Contains(*owner.displayName, powerFails) {
 				last.powerError = powerFailure
 			}
@@ -145,6 +148,8 @@ func (in fakeInstance) state() string {
 	switch {
 	case in.deleted:
 		return "deleted"
+	case in.hostState != "":
+		return in.hostState
 	case in.degraded:
 		return "degraded"
 	}

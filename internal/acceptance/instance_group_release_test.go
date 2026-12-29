@@ -1,0 +1,238 @@
+package acceptance
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+// releaseRun drives one group with three workers through named releases, and
+// counts the scale requests that Terraform sends.
+type releaseRun struct {
+	*cliRun
+	name, path string
+	scales     atomic.Int32
+	loseAnswer atomic.Bool // the next release is accepted, and its answer is lost
+}
+
+func newReleaseRun(t *testing.T, name string) (*releaseRun, []string) {
+	t.Helper()
+	fakeOnly(t, "it deprovisions hosts and releases them")
+	r := &releaseRun{
+		cliRun: newCLIRun(t), name: name,
+		path: instanceGroupPath(map[string]string{"region": accRegion, "project": accProject, "id": name}),
+	}
+	proxyClusterRequests(t, r.cliRun, nil, func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method != http.MethodPost || req.URL.Path != r.path+"/scale" {
+			return false
+		}
+		r.scales.Add(1)
+		if !r.loseAnswer.CompareAndSwap(true, false) {
+			return false
+		}
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Errorf("read the release: %v", err)
+		}
+		if code, raw := sendFake(t, http.MethodPost, r.path+"/scale", string(body)); code != http.StatusOK {
+			t.Errorf("release: %d %s", code, raw)
+		}
+		w.WriteHeader(http.StatusGatewayTimeout)
+		return true
+	})
+	r.configure(3)
+	r.destroyOnCleanup()
+	r.must("apply", "-auto-approve")
+	workers := r.workers()
+	if len(workers) != 3 {
+		t.Fatalf("want three workers, got %v", workers)
+	}
+	return r, workers
+}
+
+func (r *releaseRun) configure(size int, release ...string) {
+	r.t.Helper()
+	named := "{}"
+	if len(release) > 0 {
+		named = fmt.Sprintf(`{ %q = ["%s"] }`, accWorkerPool, strings.Join(release, `", "`))
+	}
+	r.write(fmt.Sprintf(`
+resource %q "test" {
+  id                = %q
+  cluster_type      = %q
+  node_pool         = { %q = { size = %d } }
+  release_instances = %s
+}
+`, instanceGroupType, r.name, clusterTypeRef, accWorkerPool, size, named))
+}
+
+func (r *releaseRun) workers() []string {
+	r.t.Helper()
+	code, raw := sendFake(r.t, http.MethodGet, strings.TrimSuffix(r.path, "/instance-groups/"+r.name)+
+		"/instances?instanceGroupId="+r.name+"&nodePool="+accWorkerPool+"&limit=200", "")
+	var page struct{ Instances []struct{ ID string } }
+	if code != http.StatusOK || json.Unmarshal(raw, &page) != nil {
+		r.t.Fatalf("list the workers: %d %s", code, raw)
+	}
+	ids := make([]string, 0, len(page.Instances))
+	for _, host := range page.Instances {
+		ids = append(ids, host.ID)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// outside changes the group without Terraform and waits until it settles.
+func (r *releaseRun) outside(verb, field string, ids ...string) {
+	r.t.Helper()
+	body, err := json.Marshal(map[string][]string{field: ids})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if code, raw := sendFake(r.t, http.MethodPost, r.path+"/"+verb, string(body)); code/100 != 2 {
+		r.t.Fatalf("%s %v: %d %s", verb, ids, code, raw)
+	}
+	// Each read moves the fake on, so the group settles in a few of them.
+	for range 50 {
+		var group struct{ State string }
+		if code, raw := sendFake(r.t, http.MethodGet, r.path, ""); code != http.StatusOK || json.Unmarshal(raw, &group) != nil {
+			r.t.Fatalf("read the group: %d %s", code, raw)
+		}
+		if group.State == "active" {
+			return
+		}
+	}
+	r.t.Fatalf("the group did not settle after %s", verb)
+}
+
+func (r *releaseRun) deprovision(ids ...string) {
+	r.t.Helper()
+	r.outside("deprovision", "instances", ids...)
+}
+
+// refuse applies a release of a host that still runs, which must send nothing.
+func (r *releaseRun) refuse(host string) {
+	r.t.Helper()
+	r.configure(2, host)
+	out, code := r.runCode("apply", "-auto-approve")
+	if code != 1 || r.scales.Load() != 0 {
+		r.t.Fatalf("a running host must fail with nothing sent, got exit %d and %d scale requests:\n%s", code, r.scales.Load(), out)
+	}
+	mustSay(r.t, "running host", out, "not_provisioned")
+}
+
+func (r *releaseRun) settled(scales int32, want ...string) {
+	r.t.Helper()
+	if got := r.workers(); !slices.Equal(got, want) || r.scales.Load() != scales {
+		r.t.Fatalf("workers %v after %d scale requests, want %v after %d", got, r.scales.Load(), want, scales)
+	}
+	r.must("plan", "-detailed-exitcode")
+}
+
+func TestAccInstanceGroup_ReleaseAfterALateDeprovision(t *testing.T) {
+	t.Parallel()
+	r, workers := newReleaseRun(t, "acc-group-release-late")
+	r.refuse(workers[1])
+	r.deprovision(workers[1])
+	r.must("apply", "-auto-approve")
+	r.settled(1, workers[0], workers[2])
+}
+
+func TestAccInstanceGroup_ReleaseSavedPlanAfterADeprovision(t *testing.T) {
+	t.Parallel()
+	r, workers := newReleaseRun(t, "acc-group-release-saved")
+	r.configure(2, workers[1])
+	r.must("plan", "-out=release.tfplan")
+	// A second host's deprovision moves the group too, and keeps that host.
+	r.deprovision(workers[1])
+	r.deprovision(workers[0])
+	r.must("apply", "release.tfplan")
+	r.settled(1, workers[0], workers[2])
+}
+
+// A killed apply saves no state. Putting the earlier state file back leaves
+// what it leaves: the release at the platform, and no word of it in state.
+func TestAccInstanceGroup_ReleaseIsSentOnce(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ refusedBefore, loseAnswer, killed bool }{
+		"answer lost":                                 {loseAnswer: true},
+		"killed after the request":                    {loseAnswer: true, killed: true},
+		"killed after the release":                    {killed: true},
+		"refused, then killed after the request":      {refusedBefore: true, loseAnswer: true, killed: true},
+		"refused, then the answer to a retry is lost": {refusedBefore: true, loseAnswer: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, workers := newReleaseRun(t, "acc-group-release-"+strings.NewReplacer(" ", "-", ",", "").Replace(name))
+			if tc.refusedBefore {
+				r.refuse(workers[1])
+			}
+			r.deprovision(workers[1])
+			r.configure(2, workers[1])
+			r.must("plan", "-out=release.tfplan")
+			statePath := filepath.Join(r.dir, "terraform.tfstate")
+			before, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.loseAnswer.Store(tc.loseAnswer)
+			if out, ok := r.run("apply", "release.tfplan"); ok == tc.loseAnswer {
+				t.Fatalf("apply with a lost answer %t succeeded %t:\n%s", tc.loseAnswer, ok, out)
+			}
+			if tc.killed {
+				writeFile(t, statePath, string(before))
+				again, _ := r.run("apply", "release.tfplan")
+				t.Logf("the same saved plan again:\n%s", again)
+			}
+			r.must("apply", "-auto-approve")
+			r.settled(1, workers[0], workers[2])
+		})
+	}
+}
+
+func TestAccInstanceGroup_ReleaseAfterRestoringTheConfiguration(t *testing.T) {
+	t.Parallel()
+	r, workers := newReleaseRun(t, "acc-group-release-restored")
+	r.refuse(workers[1])
+	r.configure(3)
+	r.must("apply", "-auto-approve")
+	r.settled(0, workers...)
+	r.deprovision(workers[1], workers[2])
+	r.configure(2, workers[1])
+	r.must("apply", "-auto-approve")
+	r.settled(1, workers[0], workers[2])
+	r.configure(1, workers[2])
+	r.must("apply", "-auto-approve")
+	r.settled(2, workers[0])
+}
+
+func TestAccInstanceGroup_ReleaseAfterAnotherHostLeft(t *testing.T) {
+	t.Parallel()
+	r, workers := newReleaseRun(t, "acc-group-release-other")
+	r.refuse(workers[1])
+	r.deprovision(workers[0])
+	r.outside("scale", "instancesToDelete", workers[0])
+	// The group already has the planned size, so the named host stays.
+	r.must("apply", "-auto-approve")
+	r.settled(0, workers[1], workers[2])
+	r.deprovision(workers[1])
+	r.configure(1, workers[1])
+	r.must("apply", "-auto-approve")
+	r.settled(1, workers[2])
+}
+
+func TestAccInstanceGroup_ReleaseEmptiesAPool(t *testing.T) {
+	t.Parallel()
+	r, workers := newReleaseRun(t, "acc-group-release-all")
+	r.deprovision(workers...)
+	r.configure(0, workers...)
+	r.must("apply", "-auto-approve")
+	r.settled(1)
+}

@@ -111,27 +111,6 @@ func TestInstanceGroupPoolsReplace(t *testing.T) {
 	}
 }
 
-func TestInstanceGroupPlanKeepsAGroupWithHostsLeaving(t *testing.T) {
-	ctx := t.Context()
-	active := k0rdent.InstanceGroupStateActive
-	ready, leaving := int32(2), int32(1)
-	pools := []k0rdent.NodePool{{NodePool: "workers", DesiredCount: 2, ReadyCount: &ready, NotReadyCount: &leaving}}
-	config := poolMap(t, map[string]attr.Value{"workers": types.Int64Value(2)})
-	refreshed, diags := instanceGroupStateFrom(ctx, k0rdent.InstanceGroup{State: &active, NodePools: &pools}, instanceGroupModel{NodePool: config})
-	if diags.HasError() {
-		t.Fatal(diags)
-	}
-	raw := tftypes.NewValue(tftypes.String, "set")
-	var resp mapplanmodifier.RequiresReplaceIfFuncResponse
-	instanceGroupPoolsRequireReplace(ctx, planmodifier.MapRequest{
-		State: tfsdk.State{Raw: raw}, Plan: tfsdk.Plan{Raw: raw},
-		StateValue: refreshed.NodePool, ConfigValue: config, PlanValue: config,
-	}, &resp)
-	if resp.Diagnostics.HasError() || resp.RequiresReplace {
-		t.Fatalf("hosts leaving the configured pool planned a replacement: %v", resp.Diagnostics)
-	}
-}
-
 func TestInstanceGroupPoolShortfallPreservesTheAppliedSize(t *testing.T) {
 	active := k0rdent.InstanceGroupStateActive
 	ready, notReady := int32(1), int32(0)

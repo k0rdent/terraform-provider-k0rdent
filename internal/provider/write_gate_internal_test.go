@@ -2,7 +2,6 @@ package provider
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -31,43 +30,38 @@ func decodeAs[T any](t *testing.T, body map[string]any) *T {
 	return out
 }
 
-// While the named hosts are being released, a pool that no longer shows the
-// requested size means someone else changed the group, so the wait stops.
-func TestAReleaseStopsWhenAPoolChanges(t *testing.T) {
+// A release waits its turn, and another caller can resize the pool meanwhile.
+// It's sent only while it leaves the pool at its configured size.
+func TestAReleaseIsSentOnlyWhileItFits(t *testing.T) {
 	t.Parallel()
-	group := func(state, execution string, gpuDesired, gpuReady, cpuDesired, cpuReady int) *instancegroup.Group {
-		body := deletingGroupBody(state)
+	release := releasedHosts{"inst-1": {pool: "gpu"}}
+	want := map[string]int64{"gpu": 2, "cpu": 1}
+	group := func(gpu, cpu int) map[string]any {
+		body := deletingGroupBody("active")
 		body["nodePools"] = []any{
-			map[string]any{"nodePool": "gpu", "desiredCount": gpuDesired, "readyCount": gpuReady, "notReadyCount": 0},
-			map[string]any{"nodePool": "cpu", "desiredCount": cpuDesired, "readyCount": cpuReady, "notReadyCount": 0},
+			map[string]any{"nodePool": "gpu", "desiredCount": 3, "readyCount": gpu, "notReadyCount": 0},
+			map[string]any{"nodePool": "cpu", "desiredCount": 1, "readyCount": cpu, "notReadyCount": 0},
 		}
-		if execution != "" {
-			body["executionId"] = execution
-		}
-		return decodeAs[instancegroup.Group](t, body)
+		return body
 	}
-	before, ok := observeGroupScale(group("active", "", 3, 3, 1, 1))
-	if !ok {
-		t.Fatal("the settled group was refused")
-	}
-	receipt := groupShrinkReceipt{Stage: scaleReleaseRequested, Snapshot: before, Expected: map[string]int64{"gpu": 2, "cpu": 1}}
-	held := deleteIdentity{id: "pig", uid: identityHeld}
+	uncounted := deletingGroupBody("active")
+	uncounted["nodePools"] = []any{map[string]any{"nodePool": "gpu", "desiredCount": 3}}
 	for name, tc := range map[string]struct {
-		live *instancegroup.Group
-		want error
+		live map[string]any
+		want string
 	}{
-		"not started":                 {group("updating", "release", 2, 3, 1, 1), nil},
-		"released":                    {group("updating", "release", 2, 2, 1, 1), nil},
-		"resized below the request":   {group("updating", "release", 1, 3, 1, 1), errGroupScaleChanged},
-		"back at the old size":        {group("updating", "release", 3, 3, 1, 1), errGroupScaleChanged},
-		"another pool resized":        {group("updating", "release", 2, 3, 2, 1), errGroupScaleChanged},
-		"more hosts than before":      {group("updating", "release", 2, 4, 1, 1), errGroupScaleChanged},
-		"fewer hosts than were asked": {group("updating", "release", 2, 1, 1, 1), errGroupScaleChanged},
+		"unchanged":              {group(3, 1), ""},
+		"another pool resized":   {group(3, 4), ""},
+		"already released":       {group(2, 1), errReleaseReached.Error()},
+		"grown by another":       {group(4, 1), "now holds 4 hosts"},
+		"shrunk below by others": {group(1, 1), "now holds 1 hosts"},
+		"no live counts":         {uncounted, errGroupCountsMissing.Error()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			if _, err := receipt.inspect(held, tc.live); !errors.Is(err, tc.want) {
-				t.Errorf("inspect = %v, want %v", err, tc.want)
+			err := release.fits(decodeAs[instancegroup.Group](t, tc.live), want)
+			if (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("fits = %v, want %q", err, tc.want)
 			}
 		})
 	}
