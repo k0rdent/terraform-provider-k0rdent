@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -375,10 +376,40 @@ func TestCheckedInNotesNameOneCurrentAPIContract(t *testing.T) {
 			contracts = append(contracts, note.Body)
 		}
 	}
+	// A release moves its notes into the published source. Until a newer
+	// contract adds a note, its section names the contract.
+	if len(contracts) == 0 {
+		published, err := renderPublished("../../../.changelog", notes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		section := newestVersionSection(t, published)
+		if target := "* provider: Target API " + source.Contract.ReleaseTag + " "; strings.Count(section, target) != 1 {
+			t.Fatalf("no numbered note names the API contract, and the newest version section has no single line beginning %q", target)
+		}
+		return
+	}
 	want := prefix + source.Contract.ReleaseTag + "."
 	if len(contracts) != 1 || contracts[0] != want {
 		t.Fatalf("API contract notes = %v, want one equal to %q", contracts, want)
 	}
+}
+
+func newestVersionSection(t *testing.T, published string) string {
+	t.Helper()
+	headings := regexp.MustCompile(`(?m)^## .*$`).FindAllStringIndex(published, -1)
+	for i, heading := range headings {
+		if strings.HasPrefix(published[heading[0]:heading[1]], "## [Unreleased]") {
+			continue
+		}
+		end := len(published)
+		if i+1 < len(headings) {
+			end = headings[i+1][0]
+		}
+		return published[heading[0]:end]
+	}
+	t.Fatal("the published changelog has no version section")
+	return ""
 }
 
 func TestRenderSaysWhenThereIsNothing(t *testing.T) {

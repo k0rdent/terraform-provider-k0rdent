@@ -1,3 +1,0 @@
-```release-note:enhancement
-ephemeral-resource/k0rdent_cluster_kubeconfig: Add `relay`, which keeps the kubeconfig working after its token expires, until the run ends
-```
