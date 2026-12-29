@@ -71,7 +71,7 @@ func (w Writer) RotateWebhookSubscriptionSecret(ctx context.Context, id uuid.UUI
 	const operation = "rotateWebhookSubscriptionSecret"
 	answer, err := behavior.Exchange(ctx, w.policy, http.MethodPost, operation, func(ctx context.Context) (*http.Response, error) {
 		if body == nil {
-			return w.wire.RotateWebhookSubscriptionSecretWithBody(ctx, id, "application/json", nil, edits...)
+			return w.wire.RotateWebhookSubscriptionSecretWithBody(ctx, id, "application/json", nil, behavior.WithoutBody(edits)...)
 		}
 		return w.wire.RotateWebhookSubscriptionSecret(ctx, id, *body, edits...)
 	})

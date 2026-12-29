@@ -984,7 +984,7 @@ func (c *Client) UpdateSecurityGroup(ctx context.Context, region string, project
 func (c *Client) UpgradeCluster(ctx context.Context, region string, project string, id string, body *k0rdent.UpgradeClusterRequest, reqEditors ...k0rdent.RequestEditorFn) (Cluster, error) {
 	return behavior.Call[Cluster](ctx, c.policy, "POST", "upgradeCluster", func(attempt context.Context) (*http.Response, error) {
 		if body == nil {
-			return c.wire.UpgradeClusterWithBody(attempt, region, project, id, "application/json", nil, reqEditors...)
+			return c.wire.UpgradeClusterWithBody(attempt, region, project, id, "application/json", nil, behavior.WithoutBody(reqEditors)...)
 		}
 		return c.wire.UpgradeCluster(attempt, region, project, id, *body, reqEditors...)
 	}, 200)
