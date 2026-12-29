@@ -35,6 +35,8 @@ type tfAction struct {
 	addresses         []string
 	id, file, name    string
 	format            tfOutputFormat
+	// judge, on a plan with a file, says whether the saved plan is clean.
+	judge func(plan []byte) error
 }
 
 type tfOutputFormat string

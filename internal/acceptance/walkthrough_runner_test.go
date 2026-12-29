@@ -140,6 +140,9 @@ type walkthroughDir struct {
 	name, dir   string
 	env         []string
 	initAttempt func(context.Context)
+	// madeUID stores the cluster UID from the create response. All copies of this
+	// value share it.
+	madeUID *string
 }
 
 // copyWalkthrough copies root's directory name, or full/ for full-everything,
@@ -150,7 +153,7 @@ func copyWalkthrough(t *testing.T, root, name, work string, env []string) walkth
 	if err := os.CopyFS(dir, os.DirFS(filepath.Join(root, strings.TrimSuffix(name, "-everything")))); err != nil {
 		t.Fatal(err)
 	}
-	return walkthroughDir{t: t, name: name, dir: dir, env: env}
+	return walkthroughDir{t: t, name: name, dir: dir, env: env, madeUID: new(string)}
 }
 
 // try runs the CLI with -no-color and returns everything it printed.

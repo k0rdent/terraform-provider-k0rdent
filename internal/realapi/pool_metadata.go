@@ -61,6 +61,9 @@ type poolCheck struct {
 func newPoolCheck(f walkthrough.Tfvars, l PoolWalkthroughLayout) poolCheck {
 	counts := map[string]int{l.Primary: l.Initial}
 	labels := map[string]string{l.Primary: "worker"}
+	if l.Control != "" {
+		counts[l.Control] = 1
+	}
 	if l.Secondary != "" {
 		counts[l.Secondary], labels[l.Secondary] = l.Second, "system"
 	}
@@ -115,26 +118,36 @@ func (w walkthroughRun) growMetadata(ctx context.Context, dir string, f walkthro
 	if err := w.applyPoolChange(ctx, dir, "grow", f); err != nil {
 		return err
 	}
-	return w.checkPools(ctx, dir, "grow", pools, nodes)
+	if err := w.checkPools(ctx, dir, "grow", pools, nodes); err != nil {
+		return err
+	}
+	if w.mode == hwReal && l.Control != "" && l.Initial > 0 && l.Grown > l.Initial {
+		w.runner.passPoolStep(fullEverything+"-pool-grow-worker", fmt.Sprintf("worker %s grew from %d to %d with %s at one", l.Primary, l.Initial, l.Grown, l.Control))
+	}
+	return nil
 }
 
 func (w walkthroughRun) applyPoolChange(ctx context.Context, dir, phase string, f walkthrough.Tfvars) error {
 	step := fullEverything + "-pool-" + phase
-	// Fill from the shipped file so the new count and stage replace the last
-	// values instead of appending duplicate tfvars assignments.
-	shipped, err := readTreeFile(filepath.Join(w.examples, "full"), "terraform.tfvars")
-	if err == nil {
-		var filled string
-		filled, err = f.Into(fullEverything, string(shipped))
-		if err == nil {
-			err = os.WriteFile(filepath.Join(dir, "terraform.tfvars"), []byte(filled), 0o600)
-		}
-	}
-	if err != nil {
+	if err := w.fillFromShipped(dir, f); err != nil {
 		w.runner.failStep(step+"-tfvars", err)
 		return err
 	}
 	return w.runner.applyAndReplan(ctx, step, dir)
+}
+
+// fillFromShipped starts from the shipped file, so new values replace the last
+// ones instead of appending duplicate tfvars assignments.
+func (w walkthroughRun) fillFromShipped(dir string, f walkthrough.Tfvars) error {
+	shipped, err := readTreeFile(filepath.Join(w.examples, "full"), "terraform.tfvars")
+	if err != nil {
+		return err
+	}
+	filled, err := f.Into(fullEverything, string(shipped))
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "terraform.tfvars"), []byte(filled), 0o600)
 }
 
 func (w walkthroughRun) poolTargets(dir string, check poolCheck) (map[string]*walkthroughPool, error) {
@@ -159,23 +172,35 @@ func (w walkthroughRun) poolTargets(dir string, check poolCheck) (map[string]*wa
 
 func (w walkthroughRun) checkPools(ctx context.Context, dir, phase string, pools map[string]*walkthroughPool, nodes *walkthroughNodes) error {
 	step := fullEverything + "-pool-" + phase
-	cluster, err := readWalkthroughCluster(w.runner, dir, "")
-	if err == nil {
-		err = cluster.check(pools)
-	}
+	id, detail, err := w.poolState(dir, pools)
 	if err != nil {
 		w.runner.failStep(step+"-state", err)
 		return err
 	}
-	w.runner.passPoolStep(step+"-state", fmt.Sprintf("labels and effective_taints verified for %v", slices.Sorted(maps.Keys(pools))))
+	w.runner.passPoolStep(step+"-state", detail)
 	if nodes == nil {
 		return nil
 	}
-	if err := nodes.check(ctx, cluster.ID, phase, pools); err != nil {
+	if err := nodes.check(ctx, id, phase, pools); err != nil {
 		w.runner.failStep(step+"-nodes", err)
 		return err
 	}
 	return w.recordPoolNodes(step+"-nodes", phase, nodes)
+}
+
+// poolState compares the cluster's pools in state with what was asked for,
+// and returns the cluster's ID.
+func (w walkthroughRun) poolState(dir string, pools map[string]*walkthroughPool) (id, detail string, err error) {
+	cluster, err := readWalkthroughCluster(w.runner, dir, "")
+	if err == nil {
+		err = cluster.check(pools)
+	}
+	if w.mode == hwReal && err == nil {
+		if control := w.hw.layout.Control; control != "" && cluster.Pools[control].Count != 1 {
+			err = fail("control-plane pool %s must be configured with one node", control)
+		}
+	}
+	return cluster.ID, fmt.Sprintf("labels and effective_taints verified for %v", slices.Sorted(maps.Keys(pools))), err
 }
 
 const poolUpdateUnobserved = "no existing worker Node was observed with both the updated label and taint"
@@ -338,17 +363,30 @@ func (w walkthroughRun) runHardwareMetadata(ctx context.Context) error {
 		return err
 	}
 	w.prefix += "-pool"
+	f, layout := w.hardwarePoolConfig()
+	if w.mode == hwReal {
+		if err := RecordWalkthroughNames(sweepListFromEnv(os.Getenv), fullEverything, metadataOnly(f)); err != nil {
+			return err
+		}
+	}
+	return w.runMetadata(ctx, hardwareMetadataDir, dir, metadataOnly(f), layout)
+}
+
+// hardwarePoolConfig is the full example's input on this side, and the pools
+// its cluster has here. The fake's catalog has pools of its own.
+func (w walkthroughRun) hardwarePoolConfig() (walkthrough.Tfvars, PoolWalkthroughLayout) {
 	f := walkthrough.Reader(fullEverything, w.prefix, w.key, w.pick)
 	w.hw.switches(&f, w.mode)
 	layout := w.hw.layout
 	if w.mode == hwFake {
 		f.Values["cluster_type"] = hardwareFakeType(layout)
+		layout.Control = "" // the comparison catalog has its own pools
 		layout.Primary = "gpu-workers"
 		if layout.Secondary != "" {
 			layout.Secondary = "system-workers"
 		}
 	}
-	return w.runMetadata(ctx, hardwareMetadataDir, dir, metadataOnly(f), layout)
+	return f, layout
 }
 
 func writePoolConfig(dir string) error {

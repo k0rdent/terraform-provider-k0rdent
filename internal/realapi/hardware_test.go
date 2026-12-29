@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -137,6 +138,9 @@ func TestHardwareStepsPassedRequiresBothWalkthroughJournals(t *testing.T) {
 //   - a run with REAL_API_BUILD_OFF="cluster vpc_peering file_store" runs the
 //     instance group alone, grows it by one, and merges what it covers into a
 //     record an earlier run on the same code wrote.
+//   - a run with REAL_API_STORAGE_CLAIM=1 adds the volume claim to the worker
+//     cluster, reports every named check, and never holds more than 3 servers.
+//     When the claim is refused, the checks that don't need it still run.
 //   - a run killed while it creates stops Terraform, destroys what it made,
 //     and leaves results.txt saying so.
 //   - a run stopped with ctrl-C does the same, with one interrupt to
@@ -185,9 +189,29 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 		t.Parallel()
 		checkControlPlaneOnlyHardwareRun(t, s("control-plane-only", "0s", "1s"))
 	})
+	t.Run("storage claim", func(t *testing.T) {
+		t.Parallel()
+		checkWorkerClusterRun(t, s("storage-claim", "50ms", "1s"))
+	})
+	t.Run("storage claim refused", func(t *testing.T) {
+		t.Parallel()
+		checkRefusedClaimKeepsPoolChecks(t, s("storage-claim-refused", "50ms", "1s"))
+	})
+	t.Run("storage claim after refusals", func(t *testing.T) {
+		t.Parallel()
+		checkRefusalsKeepLaterChecks(t, s("storage-claim-refusals", "50ms", "1s"))
+	})
+	t.Run("separate storage", func(t *testing.T) {
+		t.Parallel()
+		checkSeparateStorageRun(t, s("separate-storage", "50ms", "1s"))
+	})
 	t.Run("group-only", func(t *testing.T) {
 		t.Parallel()
 		checkGroupOnlyHardwareRun(t, s("group-only", "50ms", "1s"))
+	})
+	t.Run("networks only", func(t *testing.T) {
+		t.Parallel()
+		checkNetworksOnlyHardwareRun(t, s("networks-only", "50ms", "1s"))
 	})
 	t.Run("killed", func(t *testing.T) {
 		t.Parallel()
@@ -281,6 +305,9 @@ func checkPassingHardwareRun(t *testing.T, sc *scenario) {
 
 func checkHardwarePoolSteps(t *testing.T, sc *scenario) {
 	t.Helper()
+	if sc.clusterType != "" {
+		sc.passed("real/full-everything-pool-grow-worker")
+	}
 	steps := []string{"create-state", "create-nodes", "update-apply", "update-replan", "update-state", "update-nodes",
 		"grow-apply", "grow-replan", "grow-state", "grow-nodes", "node-local-replan", "node-local"}
 	if sc.clusterType == "" {
@@ -435,6 +462,21 @@ func seedHardwareClusterType(t *testing.T, sc *scenario, minimum int) {
 	for version := 2; version <= 5; version++ {
 		post(path+"/"+sc.clusterType+"/versions", map[string]string{"status": "available"})
 	}
+}
+
+// checkNetworksOnlyHardwareRun is what a release runs beside its first cluster.
+func checkNetworksOnlyHardwareRun(t *testing.T, sc *scenario) {
+	t.Helper()
+	sc.prepare(t)
+	sc.off = "cluster vpc_security_groups instance_group file_store vpc_peering"
+	sc.run(t)
+	if code := sc.wait(); code != 0 {
+		t.Fatalf("a run of the networks alone exited %d:\n%s", code, sc.output())
+	}
+	sc.passed("preflight", "build", "real/look", "real/full-everything-apply", "real/full-everything-replan",
+		"real/full-everything-destroy", "real/look-destroy", "fake drift", "record")
+	sc.says("this run creates: k0rdent_network k0rdent_security_group k0rdent_subnet", "nothing left on "+sc.host+" from this run")
+	sc.leftNothing()
 }
 
 func checkGroupOnlyHardwareRun(t *testing.T, sc *scenario) {
@@ -810,6 +852,7 @@ type scenario struct {
 	dir, repo, record, out, landURL, host string
 	off, clusterType                      string
 	rejectNodes                           bool
+	extra                                 map[string]string
 	secrets                               map[string]string
 	cmd, land                             *exec.Cmd
 	done                                  chan int
@@ -887,11 +930,13 @@ func (sc *scenario) run(t *testing.T) {
 	if err := os.Mkdir(tfdata, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sc.cmd.Env = env(map[string]string{"TF_DATA_DIR": tfdata, envVar("ENDPOINT"): sc.landURL, "REAL_API_CONFIRM": sc.host, "REAL_API_HARDWARE_TEST_LOOPBACK": "1",
+	values := map[string]string{"TF_DATA_DIR": tfdata, envVar("ENDPOINT"): sc.landURL, "REAL_API_CONFIRM": sc.host, "REAL_API_HARDWARE_TEST_LOOPBACK": "1",
 		envVar("REGION"): "us-texas-1", envVar("PROJECT"): "demo", envVar("CLIENT_ID"): sc.secrets["FAKE_CLIENT_ID"],
 		envVar("CLIENT_SECRET"): sc.secrets["FAKE_CLIENT_SECRET"], envVar("POLL_INTERVAL"): sc.poll, "REAL_API_CLUSTER_TYPE": cmp.Or(sc.clusterType, fakePoolMetadataType),
 		"REAL_API_VERSION": "v1.3.0-rc.5", "REAL_API_LANDSCAPE": "stand-in", "REAL_API_HEARTBEAT": "5", "REAL_API_MINT_PACE": "0",
-		"REAL_API_BUILD_OFF": sc.off, "REAL_API_ORGANIZATION_ID": "org-demo"}, envVar("API_KEY"), "REAL_API_KUBE_CONTEXT", "REAL_API_ADDRESS_POOL", "REAL_API_KEEP")
+		"REAL_API_BUILD_OFF": sc.off, "REAL_API_ORGANIZATION_ID": "org-demo"}
+	maps.Copy(values, sc.extra)
+	sc.cmd.Env = env(values, envVar("API_KEY"), "REAL_API_KUBE_CONTEXT", "REAL_API_ADDRESS_POOL", "REAL_API_KEEP")
 	if err := sc.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

@@ -146,7 +146,10 @@ func regionMismatch() (asked, project, home string) {
 // realOr is the variable name's value in a real-API run that sets it, and
 // fake otherwise.
 func realOr(name, fake string) string {
-	if v := os.Getenv(name); realAPIRequested() && v != "" {
+	// upgrade-test-real clears ACC_REAL_CONFIRM to isolate its target.
+	// Its pipeline operations still share the runner's deadlines.
+	upgradeLimit := os.Getenv("UPGRADE_REAL") == "1" && (name == "ACC_REAL_PIPELINE_CREATE_TIMEOUT" || name == "ACC_REAL_PIPELINE_WAIT_SECONDS")
+	if v := os.Getenv(name); (realAPIRequested() || upgradeLimit) && v != "" {
 		return v
 	}
 	return fake

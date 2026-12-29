@@ -40,7 +40,9 @@ type hwRun struct {
 	region, project, clusterType               string
 	label, api, apiSource, want, fake, code    string
 	off, onSwitches                            []string
-	noShareTypes                               bool
+	noShareTypes, claim                        bool
+	made                                       []madeObject
+	reads                                      *k0rdent.ClientWithResponses
 	start                                      time.Time
 	recordSays                                 string
 	poolUpdateFailure                          string
@@ -66,6 +68,10 @@ func (hw *hwRun) switches(f *walkthrough.Tfvars, sd side) {
 	}
 	if pool := os.Getenv("REAL_API_ADDRESS_POOL"); sd == hwReal && pool != "" {
 		f.Settings["address_pool"] = pool
+	}
+	if hw.claim {
+		// Terraform would take TF_VAR_worker_counts from the caller otherwise.
+		f.Settings["worker_counts"] = map[string]int{}
 	}
 	f.Settings["test_purpose"] = "Terraform provider automated test"
 }
@@ -206,6 +212,14 @@ func (hw *hwRun) readSwitches() error {
 			hw.onSwitches = append(hw.onSwitches, s)
 		}
 	}
+	switch claim := os.Getenv(StorageClaimVariable); {
+	case claim != "" && claim != "0" && claim != "1":
+		return fail("%s is %q, want 0 or 1", StorageClaimVariable, claim)
+	case claim == "1" && (len(hw.off) > 0 || os.Getenv("REAL_API_KEEP") == "1"):
+		return fail("%s=1 runs every check, so REAL_API_BUILD_OFF has to be empty and REAL_API_KEEP can't be 1", StorageClaimVariable)
+	default:
+		hw.claim = claim == "1"
+	}
 	if !hw.on("cluster") && hw.on("vpc_peering") {
 		return errors.New("REAL_API_BUILD_OFF names cluster but not vpc_peering, and a peering needs the cluster's VPC. Turn vpc_peering off too")
 	}
@@ -296,8 +310,12 @@ func (hw *hwRun) execute(ctx context.Context, repo string, bin execpath.Terrafor
 		return err
 	}
 	hw.r.result("PASS", "build", "")
+	unset := []string{envVar("REGION"), envVar("PROJECT"), envVar("API_KEY")}
+	if hw.claim {
+		unset = append(unset, kubeVariables()...)
+	}
 	hw.r.env = env(map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", envVar("ENDPOINT"): hw.endpoint,
-		envVar("CLIENT_ID"): hw.clientID, envVar("CLIENT_SECRET"): hw.secret}, envVar("REGION"), envVar("PROJECT"), envVar("API_KEY"))
+		envVar("CLIENT_ID"): hw.clientID, envVar("CLIENT_SECRET"): hw.secret}, unset...)
 
 	o.step("The fake: look/ and full-everything")
 	fake, err := startFake(ctx, t.fake, filepath.Join(hw.dir, "fake.log"), fakeServerConfig{
@@ -316,7 +334,6 @@ func (hw *hwRun) execute(ctx context.Context, repo string, bin execpath.Terrafor
 		return err
 	}
 	servers = append(servers, rec)
-	unset := []string{envVar("REGION"), envVar("PROJECT"), envVar("API_KEY")}
 	side := func(name, endpoint, id, secret string, pace time.Duration) *tfRun {
 		r := *hw.r
 		r.dir, r.pace = filepath.Join(hw.dir, name), pace
@@ -334,7 +351,9 @@ func (hw *hwRun) execute(ctx context.Context, repo string, bin execpath.Terrafor
 		return errors.Join(fakeErr, err)
 	}
 	servers = append(servers, land)
-	realErr := walkthroughs(ctx, side("real", land.url, hw.clientID, hw.secret, pace), repo, hwReal, hw)
+	realRunner := side("real", land.url, hw.clientID, hw.secret, pace)
+	realRunner.sweepEndpoint = land.upstream
+	realErr := walkthroughs(ctx, realRunner, repo, hwReal, hw)
 	if err := errors.Join(fakeErr, realErr); err != nil {
 		return err
 	}
@@ -384,6 +403,10 @@ func (hw *hwRun) compareAndRecord(ctx context.Context, repo string, drift builtT
 		hw.recordSays = "no record written: " + reason + ". " + hwRecordFile + " is unchanged"
 		return errors.New(hw.recordSays)
 	}
+	if missing := hw.missingChecks(); len(missing) > 0 {
+		hw.recordSays = "no record written: no PASS for " + strings.Join(missing, ", ") + ". " + hwRecordFile + " is unchanged"
+		return errors.New(hw.recordSays)
+	}
 	return hw.writeRecord(repo, bin)
 }
 
@@ -423,6 +446,21 @@ func (hw *hwRun) writeRecord(repo string, bin execpath.TerraformCLI) error {
 	hw.recordSays = "wrote " + hwRecordFile + ". Commit it."
 	hw.r.result("PASS", "record", "covers: "+strings.Join(covered, " "))
 	return nil
+}
+
+// missingChecks names the checks of a run with the storage claim that have no
+// PASS. A check that was skipped has none.
+func (hw *hwRun) missingChecks() []string {
+	if !hw.claim {
+		return nil
+	}
+	passed := map[string]bool{}
+	for line := range strings.Lines(readText(hw.results)) {
+		if fields := strings.Fields(line); len(fields) > 1 && fields[0] == "PASS" {
+			passed[fields[1]] = true
+		}
+	}
+	return slices.DeleteFunc(WorkerClusterChecks(), func(name string) bool { return passed[name] })
 }
 
 func hardwareStepsPassed(o *output, dir, results string) bool {
@@ -569,6 +607,10 @@ func (hw *hwRun) preflightShareTypes(ctx context.Context, api *k0rdent.ClientWit
 		return fail("could not read the storage share types in %s", hw.region)
 	}
 	page := *types.JSON200
+	if EmptyShareTypeCatalog(page) && hw.claim {
+		hw.r.result("SKIP", StorageClaimSkip, "the region reports zero share types")
+		return fail("%s=1 needs storage, and %s reports zero share types. Nothing was created and nothing was proven", StorageClaimVariable, hw.region)
+	}
 	if EmptyShareTypeCatalog(page) {
 		hw.noShareTypes = true
 		hw.onSwitches = slices.DeleteFunc(hw.onSwitches, func(name string) bool { return name == "file_store" })
@@ -618,32 +660,67 @@ func (hw *hwRun) cleanup(ctx context.Context) {
 	if os.Getenv("REAL_API_KEEP") == "1" || hw.r == nil {
 		return
 	}
+	for _, d := range hw.sides() {
+		if hw.holds(d) {
+			hw.cleanupDir(ctx, d)
+		}
+	}
+}
+
+func (hw *hwRun) cleanupDir(ctx context.Context, d string) {
 	r := *hw.r
 	r.pace, r.heartbeat = 0, 0
-	for _, d := range hw.sides() {
-		if !hw.holds(d) {
-			continue
+	rel := strings.TrimPrefix(d, hw.dir+"/")
+	resultName := "cleanup " + rel
+	hw.o.say("%s[%s]%s cleanup: destroying what %s still holds. Log: %s-cleanup.log", hw.o.dim, time.Now().Format("15:04:05"), hw.o.rset, rel, d)
+	r.dir, r.results = filepath.Dir(d), ""
+	cleanup := context.WithoutCancel(ctx)
+	hw.dropUnmadeClaim(&r, d)
+	name := filepath.Base(d) + "-cleanup"
+	err := r.step(cleanup, name, d, tfAction{operation: tfDestroy})
+	log := d + "-cleanup.log"
+	if err != nil && transientDestroyConflict(readText(log)) && hw.holds(d) {
+		retry, cancel := cleanupRetry(cleanup)
+		if sleep(retry, 5*time.Second) == nil {
+			log = d + "-cleanup-retry.log"
+			err = r.step(retry, name+"-retry", d, tfAction{operation: tfDestroy})
 		}
-		rel := strings.TrimPrefix(d, hw.dir+"/")
-		hw.o.say("%s[%s]%s cleanup: destroying what %s still holds. Log: %s-cleanup.log", hw.o.dim, time.Now().Format("15:04:05"), hw.o.rset, rel, d)
-		r.dir, r.results = filepath.Dir(d), ""
-		cleanup := context.WithoutCancel(ctx)
-		name := filepath.Base(d) + "-cleanup"
-		err := r.step(cleanup, name, d, tfAction{operation: tfDestroy})
-		log := d + "-cleanup.log"
-		if err != nil && transientDestroyConflict(readText(log)) && hw.holds(d) {
-			retry, cancel := context.WithTimeout(cleanup, 10*time.Minute)
-			if sleep(retry, 5*time.Second) == nil {
-				log = d + "-cleanup-retry.log"
-				err = r.step(retry, name+"-retry", d, tfAction{operation: tfDestroy})
-			}
-			cancel()
+		cancel()
+	}
+	if err != nil && hasStorageClaim(d) {
+		hw.o.warn("dropping the claim and the pod from state, and destroying the cluster without them")
+		hw.r.result("FAIL", resultName+" volume", "the claim wasn't deleted, so its volume may be left on the storage backend")
+		log = d + "-cleanup-cluster.log"
+		if err = r.dropStorageClaim(d); err == nil {
+			err = r.step(cleanup, name+"-cluster", d, tfAction{operation: tfDestroy})
 		}
-		if err == nil && !hw.holds(d) {
-			hw.r.result("PASS", "cleanup "+rel, "")
-		} else {
-			hw.r.result("FAIL", "cleanup "+rel, log)
-		}
+	}
+	if err == nil && !hw.holds(d) {
+		hw.r.result("PASS", resultName, "")
+	} else {
+		hw.r.result("FAIL", resultName, log)
+	}
+}
+
+// operationWindow is how long the full example lets one create, update or
+// delete take. A retried destroy may need all of it.
+const operationWindow = 3 * time.Hour
+
+func cleanupRetry(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, operationWindow)
+}
+
+// dropUnmadeClaim spares the destroy of a half-made cluster from opening
+// credentials nothing needs. A failure here shows up in the destroy after it.
+func (hw *hwRun) dropUnmadeClaim(r *tfRun, dir string) {
+	if !hasStorageClaim(dir) {
+		return
+	}
+	if kube, err := r.claimInState(dir); err != nil || len(kube) > 0 {
+		return
+	}
+	if err := r.dropStorageClaim(dir); err != nil {
+		hw.o.warn("could not take the claim out of %s: %v", dir, err)
 	}
 }
 
@@ -740,8 +817,21 @@ func (hw *hwRun) held(m jsonModule) {
 	}
 }
 
-func (hw *hwRun) landscapeLeft() (left, unread []string) {
+// reader is one client for every read outside Terraform. The waits read every
+// few seconds, and a client each time would mint a token each time.
+func (hw *hwRun) reader() (*k0rdent.ClientWithResponses, error) {
+	if hw.reads != nil {
+		return hw.reads, nil
+	}
 	api, err := client(hw.endpoint, k0rdent.NewServiceAccountCredential(hw.clientID, hw.secret, nil))
+	if err == nil {
+		hw.reads = api
+	}
+	return api, err
+}
+
+func (hw *hwRun) landscapeLeft() (left, unread []string) {
+	api, err := hw.reader()
 	if err != nil {
 		return nil, []string{"could not read the landscape: no client"}
 	}

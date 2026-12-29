@@ -1393,6 +1393,8 @@ checks that new Nodes register with the new metadata. A Node-local taint
 survives an empty plan and stays out of the platform pool's
 `effective_taints`. The check removes the taint and its temporary plan.
 
+Before growth, the walkthrough verifies the updated labels in state and on the Nodes. It checks whether the project quota and the free server inventory can accommodate the worker, including servers that a previous destroy is still releasing. When the pool can't grow, it still checks its existing workers.
+
 The runner needs `kubectl`, workload API network access and permission to
 read and update Nodes. `REAL_API_NODE_WAIT` sets the convergence window
 in seconds, with a default of 300. The kind fixture uses two worker pools

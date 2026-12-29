@@ -1,5 +1,7 @@
 resource "k0rdent_kubernetes_cluster" "this" {
   node_pool = merge(local.cluster_node_pool, {
+    for id, count in var.pool_check_counts : id => { node_count = count }
+  }, {
     for id, value in var.pool_check_labels : id => {
       node_count = var.pool_check_counts[id]
       labels     = merge(local.pool_check_defaults[id].labels, { "walkthrough.example.com/pool" = value })

@@ -39,6 +39,8 @@ const (
 type server struct {
 	cmd *exec.Cmd
 	url string
+	// upstream is where a recorder sends its requests.
+	upstream string
 }
 
 type fakeServerConfig struct {
@@ -75,7 +77,11 @@ func startRecorder(ctx context.Context, bin builtTool, log, upstream, capture st
 	}
 	// #nosec G204 -- The harness builds the drift recorder and CheckBuilt checks the absolute path and mode. The upstream URL and capture path are values of fixed record flags.
 	cmd := exec.CommandContext(context.Background(), bin.path, "record", "-upstream", upstream, "-out", capture)
-	return superviseServer(ctx, log, cmd)
+	s, err := superviseServer(ctx, log, cmd)
+	if err == nil {
+		s.upstream = upstream
+	}
+	return s, err
 }
 
 func superviseServer(ctx context.Context, log string, cmd *exec.Cmd) (*server, error) {
@@ -348,11 +354,18 @@ func walkthroughs(ctx context.Context, r *tfRun, repo string, sd side, hw *hwRun
 			continue
 		}
 		if err := job.run(ctx, name); err != nil {
-			return err
+			if hw == nil || !hw.claim || errors.Is(err, errStopped) {
+				return err
+			}
+			r.failStep(name+"-result", err)
 		}
 	}
 	var poolErr error
-	if job.hardware() {
+	switch {
+	case !job.hardware():
+	case hw.claim:
+		poolErr = job.runWorkerCluster(ctx, repo)
+	default:
 		poolErr = job.runHardwareMetadata(ctx)
 	}
 	if job.keep || errors.Is(poolErr, errStopped) {
@@ -425,7 +438,7 @@ func (w walkthroughRun) run(ctx context.Context, name string) error {
 	f := walkthrough.Reader(name, w.prefix, w.key, w.pick)
 	if w.hardware() {
 		w.hw.switches(&f, w.mode)
-		if err := w.configureHardwareBaseline(dir, &f); err != nil {
+		if err := errors.Join(w.configureHardwareBaseline(dir, &f), raiseTimeouts(dir, getenv("OPERATION_TIMEOUT"))); err != nil {
 			return err
 		}
 	} else if err := kindGaps(&f, dir, name, w.mode); err != nil {
@@ -435,6 +448,11 @@ func (w walkthroughRun) run(ctx context.Context, name string) error {
 	if name == fullEverything && !w.hardware() {
 		return w.runKindMetadata(ctx, dir, f)
 	}
+	if w.mode == hwReal {
+		if err := RecordWalkthroughNames(sweepListFromEnv(os.Getenv), name, f); err != nil {
+			return err
+		}
+	}
 	if err := f.Fill(name, dir); err != nil {
 		r.failStep(name+"-tfvars", err)
 		return nil
@@ -443,6 +461,7 @@ func (w walkthroughRun) run(ctx context.Context, name string) error {
 	if err == nil && w.hw != nil && !w.hw.on("cluster") && w.hw.on("instance_group") && w.hw.groupGrows {
 		err = r.growAndReplan(ctx, name, dir, w.hw)
 	}
+	w.remember(name, dir, f)
 	return w.finishWalkthrough(ctx, name, dir, err)
 }
 

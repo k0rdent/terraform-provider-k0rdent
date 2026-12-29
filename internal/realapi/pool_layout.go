@@ -9,7 +9,7 @@ import (
 )
 
 type PoolWalkthroughLayout struct {
-	Primary, Secondary             string
+	Primary, Secondary, Control    string
 	Initial, Second, SecondMinimum int
 	Grown                          int
 	Baseline, Create, Grow         int64
@@ -105,6 +105,12 @@ func PlanPoolWalkthrough(pools []k0rdent.ClusterTypeNodePool, cluster, hosts boo
 	if layout.Primary == "" {
 		layout.Skip = "no worker-role pool can run a node within its bounds and project quota"
 		return layout
+	}
+	// Naming the control plane must not increase the catalog reservation.
+	for _, p := range pools {
+		if p.Role == k0rdent.NodePoolRoleControlPlane && poolDefault(p) >= 1 && poolMinimum(p) <= 1 && poolFits(p, 1) {
+			layout.Control = p.Id
+		}
 	}
 	chooseSecondary(&layout, pools, counts, budget)
 	return layout

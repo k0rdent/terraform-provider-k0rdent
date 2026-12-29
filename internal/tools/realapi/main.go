@@ -7,5 +7,6 @@ import (
 )
 
 func main() {
+	realapi.FreeServers = freeServers()
 	os.Exit(realapi.Main(os.Args[1:], os.Stdout, os.Stderr))
 }

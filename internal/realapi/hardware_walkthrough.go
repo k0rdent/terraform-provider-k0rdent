@@ -3,15 +3,21 @@ package realapi
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	tfjson "github.com/hashicorp/terraform-json"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/quota"
@@ -50,6 +56,39 @@ locals {
 	return root.WriteFile(name, []byte(cfg), 0o600)
 }
 
+var walkthroughTimeout = regexp.MustCompile(`(?m)^(\s+(?:create|update|delete)\s+= )"([0-9a-z]+)"$`)
+
+// raiseTimeouts gives a hardware run's copy of a walkthrough the run's own time
+// limit where the example has a shorter one. On hardware a create or an added
+// server can take longer than the 3 hours full/ allows.
+func raiseTimeouts(dir, limit string) error {
+	if limit == "" {
+		return nil
+	}
+	long, err := time.ParseDuration(limit)
+	if err != nil {
+		return fmt.Errorf("%s is no duration: %w", envVar("OPERATION_TIMEOUT"), err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	const name = "main.tf"
+	raw, err := root.ReadFile(name)
+	if err != nil {
+		return err
+	}
+	raised := walkthroughTimeout.ReplaceAllStringFunc(string(raw), func(line string) string {
+		parts := walkthroughTimeout.FindStringSubmatch(line)
+		if own, err := time.ParseDuration(parts[2]); err != nil || own >= long {
+			return line
+		}
+		return parts[1] + strconv.Quote(limit)
+	})
+	return root.WriteFile(name, []byte(raised), 0o600)
+}
+
 func (hw *hwRun) fakeBaselineType() string {
 	switch {
 	case hw.noWorkerPool:
@@ -68,7 +107,10 @@ func ProjectNodeHeadroom(ctx context.Context, api *k0rdent.ClientWithResponses, 
 	if err != nil {
 		return nil, projectQuotaReadError(ctx, err)
 	}
+	return nodeHeadroom(view)
+}
 
+func nodeHeadroom(view k0rdent.TenantQuotaView) (*int64, error) {
 	for _, dimension := range view.Dimensions {
 		if dimension.Dimension != "node_count" {
 			continue
@@ -82,6 +124,77 @@ func ProjectNodeHeadroom(ctx context.Context, api *k0rdent.ClientWithResponses, 
 		}
 	}
 	return nil, nil
+}
+
+// NodeQuota is what the platform enforces for the nodes of one project. A project
+// can have a limit of its own, share its organization's, or have both. All of it
+// is nil if nothing is enforced.
+type NodeQuota struct {
+	// Limit is the lowest limit. The project never has more nodes than that.
+	Limit *int64
+	// Headroom is what every scope leaves.
+	Headroom *int64
+	// Scope is the one that leaves the least, with its own limit and usage. An
+	// organization's usage includes its other projects.
+	Scope k0rdent.QuotaViewScope
+	// Used is the scope's usage as a part of Limit, nil if the platform doesn't
+	// say. A scope with a higher limit counts by what it leaves.
+	Used *int64
+}
+
+// Shared is whether the usage includes other projects.
+func (q NodeQuota) Shared() bool { return q.Scope.Scope == k0rdent.QuotaViewScopeScopeTenant }
+
+// Where names the scope for a report.
+func (q NodeQuota) Where() string {
+	if q.Shared() {
+		return "organization"
+	}
+	return "project"
+}
+
+// ProjectNodeQuota reads the node quota that is enforced for a project.
+func ProjectNodeQuota(ctx context.Context, api *k0rdent.ClientWithResponses, org, project string) (NodeQuota, error) {
+	view, err := quota.Catalog{Wire: api.ClientInterface}.GetProjectQuota(ctx, org, project)
+	if err != nil {
+		return NodeQuota{}, projectQuotaReadError(ctx, err)
+	}
+	headroom, err := nodeHeadroom(view)
+	if err != nil || headroom == nil {
+		return NodeQuota{}, err
+	}
+	for _, dimension := range view.Dimensions {
+		if dimension.Dimension == "node_count" {
+			return nodeQuota(*headroom, dimension.Scopes), nil
+		}
+	}
+	return NodeQuota{}, nil
+}
+
+func nodeQuota(headroom int64, scopes []k0rdent.QuotaViewScope) NodeQuota {
+	q := NodeQuota{Headroom: &headroom}
+	least := int64(math.MaxInt64)
+	for _, scope := range scopes {
+		if scope.Limit == nil {
+			continue
+		}
+		if q.Limit == nil || *scope.Limit < *q.Limit {
+			q.Limit = scope.Limit
+		}
+		// A scope without its usage comes first, so nobody takes the other one's
+		// for the whole.
+		leaves := int64(-1)
+		if scope.Used != nil {
+			leaves = *cmp.Or(scope.Headroom, new(max(0, *scope.Limit-*scope.Used)))
+		}
+		if leaves < least || leaves == least && scope.Scope == k0rdent.QuotaViewScopeScopeProject {
+			least, q.Scope = leaves, scope
+		}
+	}
+	if q.Limit != nil && q.Scope.Used != nil {
+		q.Used = new(max(0, *q.Scope.Used-(*q.Scope.Limit-*q.Limit)))
+	}
+	return q
 }
 
 func projectQuotaReadError(ctx context.Context, err error) error {
@@ -172,9 +285,15 @@ func (hw *hwRun) planWalkthrough(pools []k0rdent.ClusterTypeNodePool, budget int
 	_, hw.hostPool = baselinePools(pools)
 	hw.baselineFallback = baselineNeedsFallback(pools, hw.hostPool)
 	hw.groupGrows = groupCanGrow(pools, hw.hostPool)
+	if hw.claim {
+		budget = min(budget, maxClaimServers)
+	}
 	hw.layout = PlanPoolWalkthrough(pools, hw.on("cluster"), hw.on("instance_group"), budget)
 	if hw.layout.Baseline > budget {
 		return fail("hardware walkthrough needs %d nodes, above the %d-node project budget", hw.layout.Baseline, budget)
+	}
+	if why := cmp.Or(hw.layout.Skip, hw.layout.GrowSkip); hw.claim && (why != "" || hw.layout.Control == "") {
+		return fail("%s=1 has to grow a worker beside one control-plane node: %s", StorageClaimVariable, cmp.Or(why, "no control-plane pool runs one node by default"))
 	}
 	hw.o.good("hardware walkthrough needs up to %d nodes within the %d-node project budget", hw.layout.Peak(), budget)
 	if hw.layout.Skip != "" {
@@ -185,4 +304,623 @@ func (hw *hwRun) planWalkthrough(pools []k0rdent.ClusterTypeNodePool, budget int
 		hw.r.result("SKIP", "pool metadata growth", hw.layout.GrowSkip)
 	}
 	return need("kubectl")
+}
+
+// StorageClaimVariable set to 1 makes the worker cluster of the hardware run
+// carry the checks of make live-storage too.
+const StorageClaimVariable = "REAL_API_STORAGE_CLAIM"
+
+// StorageClaimSkip starts the SKIP line of a run whose region has no storage.
+const StorageClaimSkip = "storage claim"
+
+// maxClaimServers is the most servers a run with the storage claim holds at
+// once, whatever budget or quota it's given.
+const maxClaimServers = 3
+
+// FreeServers, when set, reads how many servers the landscape can give now.
+// Without it the run relies on the project's quota and on its own count.
+var FreeServers func(context.Context) (int64, error)
+
+const (
+	applyStepSuffix  = "-apply"
+	replanStepSuffix = "-replan"
+	poolStep         = fullEverything + "-pool-"
+	poolCreateNodes  = poolStep + "create-nodes"
+	poolUpdateApply  = poolStep + "update-apply"
+	poolGrowApply    = poolStep + "grow-apply"
+	workerServers    = hardwareMetadataDir + "-servers"
+	growServers      = poolStep + "grow-servers"
+	updateRetry      = poolStep + "update-retry-apply"
+	labelsUpdated    = "the updated labels"
+	claimRunning     = "storage-claim-still-running"
+	workerInit       = hardwareMetadataDir + "-init"
+	workerApply      = hardwareMetadataDir + applyStepSuffix
+	workerReplan     = hardwareMetadataDir + replanStepSuffix
+	workerRetry      = hardwareMetadataDir + "-retry-apply"
+	workerAlone      = hardwareMetadataDir + "-retry-alone-apply"
+	workerDestroy    = hardwareMetadataDir + "-destroy"
+	workerGone       = hardwareMetadataDir + "-nothing-left"
+	workerTargets    = poolStep + "targets"
+	claimMade        = "storage-claim-create"
+	claimBound       = "storage-claim-bound"
+	claimChecks      = "storage-claim-checks"
+	claimReplan      = "storage-claim-replan"
+	claimDestroyed   = "storage-claim-destroy"
+	workerReady      = "a working cluster"
+	workerReplanFile = "replan.tfplan"
+)
+
+// WorkerClusterChecks names every result a run with REAL_API_STORAGE_CLAIM=1
+// has to report as PASS. The full example's own cluster comes first, then the
+// worker cluster.
+func WorkerClusterChecks() []string {
+	var names []string
+	for _, step := range []string{
+		"look", fullEverything + applyStepSuffix, fullEverything + replanStepSuffix, fullEverything + "-destroy",
+		workerServers, workerInit, workerApply, workerReplan, claimMade, claimBound, claimChecks, claimReplan, workerTargets,
+		poolStep + "create-state", poolCreateNodes,
+		poolUpdateApply, poolStep + "update-replan", poolStep + "update-state", poolStep + "update-nodes",
+		growServers, poolGrowApply, poolStep + "grow-replan", poolStep + "grow-state", poolStep + "grow-nodes", poolStep + "grow-worker",
+		nodeLocalStep + replanStepSuffix, nodeLocalStep, claimRunning,
+		workerDestroy, claimDestroyed, workerGone, "look-destroy",
+	} {
+		names = append(names, "real/"+step)
+	}
+	return names
+}
+
+// workerCluster is one cluster with a labeled worker. It runs the checks of
+// the pool metadata cluster and of make live-storage. A failed check doesn't
+// stop the ones that don't need it.
+type workerCluster struct {
+	walkthroughRun
+	repo, dir string
+	vars      walkthrough.Tfvars
+	layout    poolCheck
+	pools     map[string]*walkthroughPool
+	nodes     *walkthroughNodes
+	claim     bool
+	passed    map[string]bool
+	stopped   bool
+	// claimPlans holds what each judged plan said about the claim and its pod.
+	claimPlans []claimPlan
+}
+
+type claimPlan struct {
+	step   string
+	faults []string
+}
+
+// plan runs a fresh plan that has to be clean. What it says about the claim
+// goes to the claim's own checks, so a broken claim doesn't fail the pools'.
+func (c *workerCluster) plan(ctx context.Context, name string, needs []string) {
+	c.step(ctx, name, needs, tfAction{operation: tfPlan, detailed: true, file: workerReplanFile, judge: c.judge(name)})
+	_ = os.Remove(filepath.Join(c.dir, workerReplanFile))
+}
+
+func (c *workerCluster) judge(step string) func([]byte) error {
+	return func(raw []byte) error {
+		faults, claimFaults := planFaults(raw, c.passed[claimMade])
+		c.claimPlans = append(c.claimPlans, claimPlan{step, claimFaults})
+		if len(faults) > 0 {
+			return errors.New(strings.Join(faults, ", "))
+		}
+		return nil
+	}
+}
+
+// claimHeld says whether every plan so far left the claim and its pod alone,
+// with both checks passing. The named step has to be the last one judged.
+func (c *workerCluster) claimHeld(last string) (string, error) {
+	var faults []string
+	for _, p := range c.claimPlans {
+		for _, fault := range p.faults {
+			faults = append(faults, p.step+": "+fault)
+		}
+	}
+	if len(faults) > 0 {
+		return "", errors.New(strings.Join(faults, ", "))
+	}
+	if n := len(c.claimPlans); n == 0 || c.claimPlans[n-1].step != last {
+		return "", fail("no plan of %s to read", last)
+	}
+	return "claim_bound and pod_running hold in the plan of " + last + ", which changes neither the claim nor the pod", nil
+}
+
+// record runs one check that writes its own result, once every check it needs
+// has passed. One that can't run fails and names what it was waiting for.
+func (c *workerCluster) record(ctx context.Context, name string, needs []string, check func() error) {
+	if c.stopped {
+		return
+	}
+	for _, need := range needs {
+		if !c.passed[need] {
+			c.runner.failStep(name, fail("not checked, because it needs %s, which didn't pass", need))
+			return
+		}
+	}
+	err := check()
+	c.stopped = errors.Is(err, errStopped) || ctx.Err() != nil
+	c.passed[name] = err == nil
+}
+
+func (c *workerCluster) step(ctx context.Context, name string, needs []string, action tfAction) {
+	c.record(ctx, name, needs, func() error { return c.runner.step(ctx, name, c.dir, action) })
+}
+
+func (c *workerCluster) verify(ctx context.Context, name string, needs []string, check func() (string, error)) {
+	c.record(ctx, name, needs, func() error {
+		detail, err := check()
+		if err == nil {
+			c.runner.passPoolStep(name, detail)
+		} else if ctx.Err() == nil {
+			c.runner.failStep(name, err)
+		}
+		return err
+	})
+}
+
+func (w walkthroughRun) runWorkerCluster(ctx context.Context, repo string) error {
+	c := &workerCluster{walkthroughRun: w, repo: repo, dir: filepath.Join(w.runner.dir, hardwareMetadataDir), passed: map[string]bool{}}
+	c.nodes = &walkthroughNodes{dir: c.dir, runner: c.runner, pick: c.pick, judge: c.judge(nodeLocalStep)}
+	c.verify(ctx, workerServers, nil, func() (string, error) { return c.takeOver(ctx) })
+	if c.stopped {
+		return errStopped
+	}
+	if !c.passed[workerServers] {
+		c.runner.failStep(workerApply, fail("not created, because %s didn't pass", workerServers))
+		return nil
+	}
+	if err := c.prepareFiles(); err != nil {
+		c.runner.failStep(workerApply, err)
+		return nil
+	}
+	c.create(ctx)
+	c.checkLabels(ctx)
+	c.grow(ctx)
+	c.record(ctx, nodeLocalStep, []string{poolGrowApply, workerTargets}, func() error {
+		if c.nodes.worker == "" {
+			missing := fail("not checked, because no worker Node was seen")
+			c.runner.failStep(nodeLocalStep, missing)
+			return missing
+		}
+		return c.checkNodeLocalTaint(ctx, c.dir, c.layout.Primary, c.pools[c.layout.Primary], c.nodes)
+	})
+	if c.claim {
+		c.verify(ctx, claimRunning, []string{claimMade}, func() (string, error) { return c.claimHeld(nodeLocalStep) })
+	}
+	c.remember(fullEverything, c.dir, c.vars)
+	c.destroy(ctx)
+	if c.stopped || ctx.Err() != nil {
+		return errStopped
+	}
+	return nil
+}
+
+// takeOver makes sure the full example's servers are free before this cluster
+// asks for any. Both at once would need more than the run may hold.
+func (c *workerCluster) takeOver(ctx context.Context) (string, error) {
+	full := filepath.Join(c.runner.dir, fullEverything)
+	if c.mode != hwReal {
+		if c.hw.holds(full) {
+			return "", fail("%s still holds servers", fullEverything)
+		}
+		return "the full example is gone", nil
+	}
+	if c.hw.holds(full) {
+		c.hw.cleanupDir(ctx, full)
+	}
+	return c.waitForRoom(ctx, c.hw.layout.Create)
+}
+
+// waitForRoom waits until the platform can give this many more servers: under
+// the run's own limit, within the project's quota, and free on the landscape.
+// An object that's gone from the lists can still hold its quota.
+func (c *workerCluster) waitForRoom(ctx context.Context, need int64) (string, error) {
+	if c.mode != hwReal {
+		return "the fake has room", nil
+	}
+	wait, err := seconds("REAL_API_CAPACITY_WAIT", 3600)
+	if err != nil {
+		return "", err
+	}
+	deadline, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for {
+		detail, short := c.hw.room(deadline, need)
+		if short == nil {
+			return detail, nil
+		}
+		if sleep(deadline, 5*time.Second) != nil {
+			if ctx.Err() != nil {
+				return "", errStopped
+			}
+			return "", fail("no room for %d more servers after %s: %v", need, took(wait), short)
+		}
+	}
+}
+
+func (hw *hwRun) room(ctx context.Context, need int64) (string, error) {
+	api, err := hw.reader()
+	if err != nil {
+		return "", err
+	}
+	held, err := hw.serversHeld(ctx, api)
+	if err != nil {
+		return "", err
+	}
+	if held+need > maxClaimServers {
+		return "", fail("this run still holds %d servers of its %d", held, maxClaimServers)
+	}
+	org, err := hw.quotaOrganization(ctx, api)
+	if err != nil {
+		return "", err
+	}
+	headroom, err := ProjectNodeHeadroom(ctx, api, org, hw.project)
+	if err != nil {
+		return "", err
+	}
+	quota := "no node quota on the project"
+	if headroom != nil {
+		if *headroom < need {
+			return "", fail("the project's quota has room for %d", *headroom)
+		}
+		quota = fmt.Sprintf("quota for %d", *headroom)
+	}
+	free := "free servers not read"
+	if FreeServers != nil {
+		n, err := FreeServers(ctx)
+		if err != nil {
+			return "", err
+		}
+		if n < need {
+			return "", fail("the landscape has %d free servers", n)
+		}
+		free = fmt.Sprintf("%d free servers", n)
+	}
+	return fmt.Sprintf("needs %d more, holds %d, %s, %s", need, held, quota, free), nil
+}
+
+// serversHeld adds up the servers of every cluster and host group the platform
+// lists for this run, the ones being deleted too.
+func (hw *hwRun) serversHeld(ctx context.Context, api *k0rdent.ClientWithResponses) (int64, error) {
+	var held int64
+	for _, collection := range (projectInventory{c: api, region: hw.region, project: hw.project}).collections() {
+		if collection.label != "clusters" && collection.label != "instance-groups" {
+			continue
+		}
+		rows, err := collection.inventoryList.rows(ctx)
+		if err != nil {
+			return 0, err
+		}
+		for _, row := range rows {
+			if !strings.HasPrefix(row.ID, hw.id) {
+				continue
+			}
+			for _, pool := range row.NodePools {
+				// A cluster's pool has nodeCount, a host group's desiredCount.
+				held += pool.NodeCount + pool.DesiredCount
+			}
+		}
+	}
+	return held, nil
+}
+
+// nothingLeft gives the platform a few minutes to drop what a destroy removed.
+func (c *workerCluster) nothingLeft(ctx context.Context) error {
+	wait, err := seconds("REAL_API_LEFTOVER_WAIT", 1800)
+	if err != nil {
+		return err
+	}
+	deadline, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for {
+		left, unread := c.hw.landscapeLeft()
+		exact, unreadExact := c.hw.stillThere(deadline)
+		left, unread = append(left, exact...), append(unread, unreadExact...)
+		if len(left)+len(unread) == 0 {
+			return nil
+		}
+		if sleep(deadline, 5*time.Second) != nil {
+			if ctx.Err() != nil {
+				return errStopped
+			}
+			return fail("the landscape still has %s", strings.Join(append(left, unread...), ", "))
+		}
+	}
+}
+
+func (c *workerCluster) prepareFiles() error {
+	if err := os.CopyFS(c.dir, os.DirFS(filepath.Join(c.examples, "full"))); err != nil {
+		return err
+	}
+	c.prefix += "-pool"
+	f, layout := c.hardwarePoolConfig()
+	c.claim = c.mode == hwReal && !c.hw.noShareTypes
+	if c.claim {
+		f.Settings["cluster_name"] = c.prefix + "-walkthrough"
+		if err := writeStorageClaim(c.repo, c.dir, false); err != nil {
+			return err
+		}
+	}
+	c.layout = newPoolCheck(f, layout)
+	c.vars = metadataOnly(f)
+	if c.mode == hwReal {
+		if err := RecordWalkthroughNames(sweepListFromEnv(os.Getenv), fullEverything, c.vars); err != nil {
+			return err
+		}
+	}
+	if err := writePoolConfig(c.dir); err != nil {
+		return err
+	}
+	return c.fillFromShipped(c.dir, c.vars)
+}
+
+func (c *workerCluster) create(ctx context.Context) {
+	var needs []string
+	if c.claim {
+		c.step(ctx, workerInit, nil, tfAction{operation: tfInit})
+		needs = []string{workerInit}
+	}
+	c.step(ctx, workerApply, needs, tfAction{operation: tfApply})
+	c.passed[workerReady] = c.passed[workerApply]
+	if c.claim {
+		c.verify(ctx, claimMade, nil, c.checkClaimMade)
+		c.verify(ctx, claimBound, nil, func() (string, error) {
+			state, err := c.state()
+			if err != nil {
+				return "", err
+			}
+			if !made(state, claimAddress) {
+				return "", errors.New("no claim in state that its create finished")
+			}
+			return boundClaim(stateResource(state, claimAddress))
+		})
+		c.verify(ctx, claimChecks, []string{claimMade}, func() (string, error) {
+			state, err := c.state()
+			if err != nil {
+				return "", err
+			}
+			return claimChecksHold(state.Checks)
+		})
+	}
+	c.plan(ctx, workerReplan, []string{workerApply})
+	if c.claim {
+		c.verify(ctx, claimReplan, []string{workerApply, claimMade}, func() (string, error) { return c.claimHeld(workerReplan) })
+	}
+	if !c.passed[workerApply] {
+		c.keepCluster(ctx)
+	}
+}
+
+// keepCluster saves a cluster whose create apply failed on something else, most
+// likely the claim, so the pool checks still run. The failed apply stays failed.
+func (c *workerCluster) keepCluster(ctx context.Context) {
+	if c.claim && !c.stopped && !c.passed[workerInit] {
+		// Without the kubernetes provider the cluster can still be made alone.
+		if err := c.runner.dropStorageClaim(c.dir); err != nil {
+			c.runner.failStep(workerAlone, err)
+			return
+		}
+		c.step(ctx, workerAlone, nil, tfAction{operation: tfApply})
+		c.passed[workerReady] = c.passed[workerAlone]
+		return
+	}
+	state, err := c.state()
+	if c.stopped || err != nil || !made(state, resourceName("kubernetes_cluster")+".this[0]") {
+		return
+	}
+	noClaim := c.claim && !c.passed[claimMade]
+	if noClaim {
+		if err = writeStorageClaim(c.repo, c.dir, true); err != nil {
+			c.runner.failStep(workerRetry, err)
+			return
+		}
+	}
+	c.step(ctx, workerRetry, nil, tfAction{operation: tfApply})
+	c.passed[workerReady] = c.passed[workerRetry]
+	if c.stopped || c.passed[workerRetry] || !noClaim {
+		return
+	}
+	if err = c.runner.dropStorageClaim(c.dir); err != nil {
+		c.runner.failStep(workerAlone, err)
+		return
+	}
+	c.step(ctx, workerAlone, nil, tfAction{operation: tfApply})
+	c.passed[workerReady] = c.passed[workerAlone]
+}
+
+func (c *workerCluster) checkLabels(ctx context.Context) {
+	c.verify(ctx, workerTargets, []string{workerReady}, func() (string, error) {
+		pools, err := c.poolTargets(c.dir, c.layout)
+		c.pools = pools
+		return "read the ClusterType's own labels and taints for the comparison", err
+	})
+	c.checkPhase(ctx, "create", []string{workerTargets}, nil)
+	c.layout.labels[c.layout.Primary] = updatedWorkerPool
+	if c.passed[workerTargets] {
+		c.pools[c.layout.Primary].Value = updatedWorkerPool
+	}
+	c.change(ctx, "update", []string{workerTargets})
+	c.checkPhase(ctx, "update", []string{poolUpdateApply}, []string{poolCreateNodes})
+	if !c.passed[poolUpdateApply] && c.passed[workerTargets] {
+		c.step(ctx, updateRetry, nil, tfAction{operation: tfApply})
+		if c.passed[updateRetry] {
+			c.checkPhase(ctx, "update", []string{updateRetry}, []string{poolCreateNodes})
+		}
+	}
+	// Growth has to start with the updated labels in state and on the Nodes.
+	c.passed[labelsUpdated] = c.passed[poolStep+"update-state"] && c.passed[poolStep+"update-nodes"]
+}
+
+func (c *workerCluster) grow(ctx context.Context) {
+	l, needs := c.layout, []string{workerTargets, labelsUpdated}
+	if l.Secondary != "" && l.SecondMinimum < l.Second {
+		c.resize(l.Secondary, l.SecondMinimum)
+		c.change(ctx, "drain-system", needs)
+		needs = append(needs, poolStep+"drain-system-apply")
+	}
+	c.verify(ctx, growServers, needs, func() (string, error) { return c.waitForRoom(ctx, int64(l.Grown-l.Initial)) })
+	needs = append(needs, growServers)
+	c.resize(l.Primary, l.Grown)
+	c.change(ctx, "grow", needs)
+	c.checkPhase(ctx, "grow", []string{poolGrowApply}, nil)
+	if c.mode != hwReal {
+		return
+	}
+	c.verify(ctx, poolStep+"grow-worker", []string{poolStep + "grow-state", poolStep + "grow-nodes"}, func() (string, error) {
+		return growthShown(l.PoolWalkthroughLayout)
+	})
+}
+
+func growthShown(l PoolWalkthroughLayout) (string, error) {
+	if l.Control == "" || l.Initial != 1 || l.Grown != 2 {
+		return "", fail("worker %s from %d to %d beside control plane %q isn't the growth this run has to show", l.Primary, l.Initial, l.Grown, l.Control)
+	}
+	return fmt.Sprintf("worker %s grew from %d to %d with %s at one", l.Primary, l.Initial, l.Grown, l.Control), nil
+}
+
+func (c *workerCluster) resize(pool string, count int) {
+	c.layout.counts[pool] = count
+	if c.passed[workerTargets] {
+		c.pools[pool].Count = count
+	}
+}
+
+func (c *workerCluster) change(ctx context.Context, phase string, needs []string) {
+	apply := poolStep + phase + applyStepSuffix
+	c.record(ctx, apply, needs, func() error {
+		if err := c.fillFromShipped(c.dir, c.vars); err != nil {
+			c.runner.failStep(apply, err)
+			return err
+		}
+		return c.runner.step(ctx, apply, c.dir, tfAction{operation: tfApply})
+	})
+	c.plan(ctx, poolStep+phase+replanStepSuffix, []string{apply})
+}
+
+func (c *workerCluster) checkPhase(ctx context.Context, phase string, needs, nodeNeeds []string) {
+	c.verify(ctx, poolStep+phase+"-state", needs, func() (string, error) {
+		_, detail, err := c.poolState(c.dir, c.pools)
+		return detail, err
+	})
+	name := poolStep + phase + "-nodes"
+	c.record(ctx, name, append(slices.Clone(needs), nodeNeeds...), func() error {
+		cluster, err := readWalkthroughCluster(c.runner, c.dir, "")
+		if err == nil {
+			err = c.nodes.check(ctx, cluster.ID, phase, c.pools)
+		}
+		if err != nil {
+			c.runner.failStep(name, err)
+			return err
+		}
+		return c.recordPoolNodes(name, phase, c.nodes)
+	})
+}
+
+func (c *workerCluster) destroy(ctx context.Context) {
+	c.step(ctx, workerDestroy, nil, tfAction{operation: tfDestroy})
+	if c.claim {
+		c.verify(ctx, claimDestroyed, []string{claimMade, workerDestroy}, func() (string, error) {
+			return claimWentFirst(readText(filepath.Join(c.runner.dir, workerDestroy+".log")))
+		})
+	}
+	if c.mode == hwReal {
+		c.verify(ctx, workerGone, []string{workerDestroy}, func() (string, error) {
+			return "the landscape lists nothing named for this run", c.nothingLeft(ctx)
+		})
+	}
+}
+
+func (c *workerCluster) state() (tfjson.State, error) {
+	var state tfjson.State
+	raw, err := c.runner.output(c.dir, tfAction{operation: tfShow})
+	if err == nil {
+		err = json.Unmarshal(raw, &state)
+	}
+	return state, err
+}
+
+func stateResource(state tfjson.State, address string) *tfjson.StateResource {
+	if state.Values == nil || state.Values.RootModule == nil {
+		return nil
+	}
+	for _, r := range state.Values.RootModule.Resources {
+		if r.Address == address {
+			return r
+		}
+	}
+	return nil
+}
+
+func made(state tfjson.State, address string) bool {
+	r := stateResource(state, address)
+	return r != nil && !r.Tainted
+}
+
+// checkClaimMade proves the cluster's credentials opened in the apply that
+// created it: the claim and the pod came out of the same apply.
+func (c *workerCluster) checkClaimMade() (string, error) {
+	state, err := c.state()
+	if err != nil {
+		return "", err
+	}
+	log := readText(filepath.Join(c.runner.dir, workerApply+".log"))
+	for _, address := range []string{resourceName("kubernetes_cluster") + ".this[0]", claimAddress, podAddress} {
+		if !made(state, address) || !strings.Contains(log, address+": Creation complete") {
+			return "", fail("the apply that created the cluster didn't create %s", address)
+		}
+	}
+	return "the claim and the pod came from the apply that created the cluster", nil
+}
+
+func boundClaim(claim *tfjson.StateResource) (string, error) {
+	if claim == nil {
+		return "", errors.New("no claim in state")
+	}
+	raw, err := json.Marshal(claim.AttributeValues)
+	if err != nil {
+		return "", err
+	}
+	var values struct {
+		Spec []struct {
+			Volume string `json:"volume_name"`
+			Class  string `json:"storage_class_name"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return "", err
+	}
+	if len(values.Spec) != 1 || values.Spec[0].Volume == "" || values.Spec[0].Class == "" {
+		return "", fail("the claim isn't bound to a volume with a storage class: %+v", values.Spec)
+	}
+	return fmt.Sprintf("bound to %s through class %s", values.Spec[0].Volume, values.Spec[0].Class), nil
+}
+
+func claimChecksHold(results []tfjson.CheckResultStatic) (string, error) {
+	want := map[string]bool{claimCheck: true, podCheck: true}
+	for _, result := range results {
+		if result.Status == tfjson.CheckStatusPass {
+			delete(want, result.Address.ToDisplay)
+		}
+	}
+	if len(want) > 0 {
+		return "", fail("%s didn't hold", strings.Join(slices.Sorted(maps.Keys(want)), " and "))
+	}
+	return "claim_bound and pod_running hold", nil
+}
+
+var clusterDestroying = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(resourceName("kubernetes_cluster")) + `\.this\[0\]: Destroying\.\.\.`)
+
+func claimWentFirst(log string) (string, error) {
+	cluster := clusterDestroying.FindStringIndex(log)
+	if cluster == nil {
+		return "", errors.New("the destroy didn't delete the cluster")
+	}
+	for _, address := range []string{podAddress, claimAddress} {
+		if gone := strings.Index(log, address+": Destruction complete"); gone < 0 || gone > cluster[0] {
+			return "", fail("%s wasn't gone before the cluster's delete started", address)
+		}
+	}
+	return "the pod and the claim were gone before the cluster's delete started", nil
 }
