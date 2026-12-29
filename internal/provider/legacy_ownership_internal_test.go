@@ -19,6 +19,11 @@ func legacyUID(t *testing.T, uid string) []byte {
 	return b
 }
 
+func withoutTokenDigest(t *testing.T, state tftypes.Value) tftypes.Value {
+	t.Helper()
+	return withValues(t, state.Copy(), map[string]tftypes.Value{tokenDigestAttribute: tftypes.NewValue(tftypes.String, nil)})
+}
+
 func TestLegacyOwnership(t *testing.T) {
 	for _, kind := range []string{"cluster", "instance group", "network"} {
 		for _, scenario := range []string{"match", "another", "no UID", "foreign scope", "refresh and edit", "refresh another"} {
@@ -39,6 +44,9 @@ func legacyFixture(t *testing.T, kind, scenario string) (*slowPlatform, *protoco
 		t.Fatal(f.diags)
 	}
 	state, private := f.state, legacyUID(t, identityHeld)
+	if kind != "instance group" {
+		state = withoutTokenDigest(t, state) // v0.1.0 recorded none.
+	}
 	if kind == "network" {
 		p.body["tags"] = map[string]any{createTokenTag(): "earlier"}
 	} else {

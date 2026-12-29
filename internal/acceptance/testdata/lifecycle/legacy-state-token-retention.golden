@@ -22,6 +22,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "legacy"
     id = "lc-legacy"
@@ -75,6 +76,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "legacy"
     id = "lc-legacy"
@@ -131,6 +133,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "legacy"
     id = "lc-legacy"
@@ -184,6 +187,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "legacy"
     id = "lc-legacy"
@@ -240,7 +244,7 @@ output:
     | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: node_count tags_all
+    unknown: create_token_digest node_count tags_all
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
@@ -251,6 +255,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "legacy"
     id = "lc-legacy"
@@ -320,6 +325,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-2>"
     description = null
     display_name = "legacy"
     id = "lc-legacy"
@@ -394,6 +400,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-2>"
     description = null
     display_name = "legacy"
     id = "lc-legacy"
@@ -468,6 +475,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-2>"
     description = null
     display_name = "legacy"
     id = "lc-legacy"

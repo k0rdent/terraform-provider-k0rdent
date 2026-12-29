@@ -378,6 +378,12 @@ func receiptDigestSchema(kind string) schema.StringAttribute {
 		"The provider checks it before it deletes a tainted %s.", kind, kind))
 }
 
+func tokenDigestSchema(kind string) schema.StringAttribute {
+	return computedStringUseStateForUnknown(fmt.Sprintf("Digest of the create token recorded for the %s, never the token itself. "+
+		"It's null in state from an earlier version until a refresh fills it. "+
+		"The provider checks it before it deletes a tainted %s.", kind, kind))
+}
+
 func uidDataSourceAttribute(kind string) dsschema.StringAttribute {
 	return computedString(uidDescription(kind))
 }

@@ -175,6 +175,7 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			nameState:              computedResourceString(descLifecycleState),
 			"uid":                  uidAttribute(nameNetwork),
 			receiptDigestAttribute: receiptDigestSchema(nameNetwork),
+			tokenDigestAttribute:   tokenDigestSchema(nameNetwork),
 			nameSelfLink:           computedStringUseStateForUnknown("Platform-defined reference to this network."),
 			"vpc": computedStringUseStateForUnknown("The fabric VPC this network attaches to. Reported only for " +
 				"cluster-provisioned networks."),

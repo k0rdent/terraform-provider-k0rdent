@@ -31,6 +31,9 @@ func CredentialViolations(surface SchemaSurface, schema any) []string {
 		switch {
 		case surface == PersistedSurface && a.writeOnly && !a.computed:
 			// Write-only inputs stay out of state and saved plans. See ADR 7.
+		case surface == PersistedSurface && path == tokenDigestAttribute && a.computed && !a.configurable:
+			// A SHA-256 digest of the create token. The token itself isn't a
+			// secret, since the platform returns its tag on every read.
 		case surface == PersistedSurface && credential:
 			out = append(out, fmt.Sprintf("%s is named like a credential, and this surface is written to state or a plan", path))
 		case surface == PersistedSurface && a.sensitive && !a.field:

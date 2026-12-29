@@ -34,6 +34,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-creates-slowly"
     id = "lc-mixed-resume-confirm-fails"
@@ -89,7 +90,7 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved kubernetes_version node_count security_groups self_link state storage_ceiling_gib vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count security_groups self_link state storage_ceiling_gib vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
@@ -100,6 +101,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-creates-slowly"
     id = "lc-mixed-resume-confirm-fails"
@@ -173,6 +175,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-creates-slowly"
     id = "lc-mixed-resume-confirm-fails"
