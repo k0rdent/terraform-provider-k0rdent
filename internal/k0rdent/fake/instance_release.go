@@ -13,9 +13,9 @@ const (
 	hostNotProvisioned = "not_provisioned"
 )
 
-// deprovisionInstances destroys what runs on the named hosts and keeps the
-// hosts in their pools. The group carries the operation, so its updatedAt
-// moves when it starts and when it settles.
+// deprovisionInstances removes the workloads from the named hosts but keeps the
+// hosts in their pools. The group's updatedAt changes when the operation starts
+// and when it finishes.
 func (s *state) deprovisionInstances(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Instances []string `json:"instances"`
@@ -87,8 +87,8 @@ func (o *objects) groupMembers(w http.ResponseWriter, g *instanceGroup, ids []st
 	return named, true
 }
 
-// releaseInstances hands the named hosts back. Each pool's desired size drops
-// at once, and the hosts leave when the group settles.
+// releaseInstances reduces the desired size of each affected pool immediately.
+// The named hosts leave their pools when the operation finishes.
 func (g *instanceGroup) releaseInstances(w http.ResponseWriter, o *objects, ids []string) bool {
 	named, ok := o.groupMembers(w, g, ids)
 	if !ok {

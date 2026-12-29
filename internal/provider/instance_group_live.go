@@ -103,10 +103,21 @@ func (r *instanceGroupResource) readGroupForScale(ctx context.Context, target cl
 	}
 }
 
-// surplusAdvice is the way out for a pool that holds more hosts than configured.
+// surplusAdvice gives recovery steps for a pool with more
+// hosts than configured.
 func surplusAdvice(held int64) string {
 	return fmt.Sprintf("To release the extra hosts, deprovision them and name exactly those in `release_instances`. "+
 		"To keep them, or if the platform can't release them yet, set the pool's size to %d and remove their names.", held)
+}
+
+// unsettledPoolAdvice gives recovery steps when a plan can't reach the
+// configured pool size. A shortfall requires a new plan that
+// reads the group again.
+func unsettledPoolAdvice(held, size int64) string {
+	if held < size {
+		return "To grow the pool, run `terraform apply` again, without `-refresh=false`."
+	}
+	return "Plan again. " + surplusAdvice(held)
 }
 
 // warnSurplusHosts reports managed pools that hold more hosts than they ask

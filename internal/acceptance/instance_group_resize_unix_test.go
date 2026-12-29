@@ -25,10 +25,10 @@ type serverPool struct {
 	hosts   []serverHost
 }
 
-// serverGroup answers for one group as the v1.3.2 compute service does: every
-// write to the group's row moves updatedAt, desiredCount changes only on a
-// scale or a correction, and the counts come from the hosts. The fake still
-// creates and deletes the group.
+// serverGroup simulates one group in the v1.3.2 compute service. Each write to
+// the group row updates updatedAt. Only a scale or correction changes
+// desiredCount. Counts come from the hosts. The fake still creates and deletes
+// the group.
 type serverGroup struct {
 	t                   *testing.T
 	mu                  sync.Mutex
@@ -41,8 +41,9 @@ type serverGroup struct {
 	onScale             func(*serverGroup) // outcome of the next admitted scale
 	preScale            func(*serverGroup, http.ResponseWriter) bool
 	display             string
-	touchAfter          int // active reads until the row is written once more
-	omit                int // active reads that answer without live counts
+	hold                bool // the operation in flight doesn't end
+	touchAfter          int  // active reads until the row is written once more
+	omit                int  // active reads that answer without live counts
 	writes              []string
 	path, hosts, gUID   string
 	poolUIDs            map[string]string
@@ -152,7 +153,7 @@ func (g *serverGroup) serve(w http.ResponseWriter, r *http.Request) bool {
 		g.on = false
 		return false
 	case r.Method == http.MethodGet && r.URL.Path == g.path:
-		if g.state == "updating" {
+		if g.state == "updating" && !g.hold {
 			if g.reads++; g.reads > 3 {
 				g.finish()
 			}
@@ -373,7 +374,8 @@ func releaseNames(ids ...string) string {
 	return fmt.Sprintf("  release_instances = { %q = [\"%s\"] }", accWorkerPool, strings.Join(ids, `", "`))
 }
 
-// fails applies the configuration, which must fail and say every text.
+// fails applies the configuration and checks that the command fails with all
+// the expected messages.
 func (r *groupRun) fails(texts ...string) {
 	r.t.Helper()
 	out, code := r.runCode("apply", "-auto-approve")
@@ -513,13 +515,41 @@ func TestAccInstanceGroup_GrowsAfterTheGroupChanged(t *testing.T) {
 	}
 }
 
+// TestAccInstanceGroup_ShortGrowthNamesTheApplyThatFinishesIt checks the advice
+// after refresh records the target size while the pool is growing. If the pool
+// falls short, the error directs the user to apply with refresh enabled.
+func TestAccInstanceGroup_ShortGrowthNamesTheApplyThatFinishesIt(t *testing.T) {
+	t.Parallel()
+	r := newGroupRun(t, "acc-short-norefresh")
+	r.next(fallShort)
+	r.edit(func() { r.hold = true })
+	r.size(3, "  timeouts {\n    update = \"2s\"\n  }")
+	r.fails("updating")
+	r.must("apply", "-refresh-only", "-auto-approve")
+	r.edit(func() { r.hold = false })
+	r.size(3)
+	r.edit(func() { r.finish(); r.writes = nil })
+	out, code := r.runCode("apply", "-auto-approve", "-refresh=false")
+	if code != 1 || strings.Contains(out, "extra hosts") {
+		t.Errorf("the apply without a refresh exited %d:\n%s", code, out)
+	}
+	mustSay(t, "the apply without a refresh", out, "holds 2 hosts and is configured for 3", "apply` again, without `-refresh=false`")
+	r.edit(func() {
+		if len(r.writes) != 0 {
+			t.Errorf("it sent %v", r.writes)
+		}
+	})
+	r.apply()
+	r.ends(3)
+}
+
 func groupTestID(name string) string {
 	id := strings.NewReplacer(" ", "-", ",", "").Replace(name)
 	return strings.Trim(id[:min(len(id), 40)], "-")
 }
 
-// The platform answers 409 while something else holds the group, and what the
-// provider waits for writes the group's row.
+// TestAccInstanceGroup_ScaleWaitsWhileTheGroupChanges checks that a scale waits
+// through a 409 response while another operation updates the group.
 func TestAccInstanceGroup_ScaleWaitsWhileTheGroupChanges(t *testing.T) {
 	t.Parallel()
 	busy := map[string]func(*serverGroup, http.ResponseWriter) bool{
@@ -569,8 +599,8 @@ func newReleasableGroup(t *testing.T, name string, outcome func(*serverGroup)) (
 	return r, victim
 }
 
-// An edit that replaces nothing by itself must not turn a named release beside
-// it into a replacement of the group.
+// TestAccInstanceGroup_ReleaseBesideAnEditInPlace checks that combining a named
+// release with an in-place edit doesn't trigger group replacement.
 func TestAccInstanceGroup_ReleaseBesideAnEditInPlace(t *testing.T) {
 	t.Parallel()
 	pinned := clusterTypeRef + "/versions/33333333-3333-3333-3333-333333333333"
@@ -751,8 +781,9 @@ func TestAccInstanceGroup_NamesAPoolThatFellShort(t *testing.T) {
 	}
 }
 
-// The approved plan says that the named host stays. Another caller grows the
-// pool before the apply, which must not release it.
+// TestAccInstanceGroup_ReleasesNothingThePlanKept checks that apply doesn't
+// release a host the approved plan kept, even if another caller grows the pool
+// after planning.
 func TestAccInstanceGroup_ReleasesNothingThePlanKept(t *testing.T) {
 	t.Parallel()
 	r, named := newReleasableGroup(t, "acc-plan-kept", nil)
@@ -814,8 +845,10 @@ func TestAccInstanceGroup_UpdatesBesideASurplusHost(t *testing.T) {
 	})
 }
 
-// The pool has to lose one host and two are named, because another caller took
-// a third. Neither a plan nor a destroy is blocked, and nothing is released.
+// TestAccInstanceGroup_NamesMoreHostsThanThePoolLoses names two hosts for
+// release after another caller has reduced the pool to three hosts. Only one
+// more host needs to leave. Planning warns, apply fails without writing, and
+// destroy can proceed.
 func TestAccInstanceGroup_NamesMoreHostsThanThePoolLoses(t *testing.T) {
 	t.Parallel()
 	r := newGroupRun(t, "acc-names-too-many")
@@ -874,8 +907,9 @@ func TestAccInstanceGroup_WaitsForAHostThatIsLeaving(t *testing.T) {
 	r.must("destroy", "-auto-approve")
 }
 
-// A drained pool's reservation is released, and stays so when its first growth
-// finds no hosts. The platform then takes a growth, and refuses a correction to 0.
+// TestAccInstanceGroup_GrowsADrainedPoolAgain tests growth after the first
+// attempt finds no hosts. The empty pool's reservation stays released. The
+// platform accepts another growth request but rejects a correction to zero.
 func TestAccInstanceGroup_GrowsADrainedPoolAgain(t *testing.T) {
 	t.Parallel()
 	r := newGroupRun(t, "acc-regrow")

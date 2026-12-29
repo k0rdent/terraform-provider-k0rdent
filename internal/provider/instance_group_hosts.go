@@ -97,8 +97,8 @@ func (h releasedHosts) checkIdle() error {
 	return nil
 }
 
-// presentHosts returns the named hosts that the group holds, and refuses one
-// that's in another pool than its name says.
+// presentHosts returns the named hosts in the group. It rejects a host if its
+// actual pool differs from the pool specified for it.
 func (g heldGroup) presentHosts(ctx context.Context, group *instancegroup.Group, names map[string]string) (releasedHosts, error) {
 	if len(names) == 0 {
 		return nil, nil

@@ -117,7 +117,8 @@ func (r *releaseRun) deprovision(ids ...string) {
 	r.outside("deprovision", "instances", ids...)
 }
 
-// refuse applies a release of a host that still runs, which must send nothing.
+// refuse attempts to release a host that still has a running workload. The
+// provider must reject the release without sending a scale request.
 func (r *releaseRun) refuse(host string) {
 	r.t.Helper()
 	r.configure(2, host)
@@ -150,15 +151,17 @@ func TestAccInstanceGroup_ReleaseSavedPlanAfterADeprovision(t *testing.T) {
 	r, workers := newReleaseRun(t, "acc-group-release-saved")
 	r.configure(2, workers[1])
 	r.must("plan", "-out=release.tfplan")
-	// A second host's deprovision moves the group too, and keeps that host.
+	// Deprovisioning a second host changes the group but leaves that host in the
+	// pool.
 	r.deprovision(workers[1])
 	r.deprovision(workers[0])
 	r.must("apply", "release.tfplan")
 	r.settled(1, workers[0], workers[2])
 }
 
-// A killed apply saves no state. Putting the earlier state file back leaves
-// what it leaves: the release at the platform, and no word of it in state.
+// TestAccInstanceGroup_ReleaseIsSentOnce simulates a run killed after the
+// platform accepted a release but before Terraform saved it. Restoring the
+// earlier state file removes the record of the release.
 func TestAccInstanceGroup_ReleaseIsSentOnce(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct{ refusedBefore, loseAnswer, killed bool }{

@@ -11,12 +11,13 @@ import (
 
 // A resize keeps no record between applies. Each apply waits until the group
 // is settled, then compares the hosts each pool holds with the configuration.
-// An earlier request whose answer was lost shows up there: the platform moves
-// the group to `updating` before it answers.
+// If the response is lost, the next apply can check the result after the group
+// settles. The platform moves the group to `updating` before responding.
 //
-// Sending again is safe after any interruption. A grow names an absolute size,
-// which the platform refuses unless it's above what the pool holds. A release
-// names host IDs, which are never reused.
+// Before retrying, the provider checks the live group. A growth request
+// specifies an absolute size and the platform rejects it unless it exceeds the
+// current host count. A release identifies hosts by IDs that the
+// platform doesn't reuse.
 
 // groupResize is what one apply sends to move a settled group to its configured sizes.
 type groupResize struct {
@@ -58,7 +59,8 @@ func (u groupUpdate) sawOperation() bool {
 		groupIs(u.observed.observedGroup, k0rdent.InstanceGroupStateUpdating)
 }
 
-// poolChange is one pool's size in the configuration, in state and on the platform.
+// poolChange is one pool's size in the configuration, in state,
+// and on the platform.
 type poolChange struct {
 	id                   string
 	size, before         int64
@@ -76,9 +78,9 @@ func (c poolChange) releasesNamed() bool {
 	return c.held > c.size && c.named == c.held-c.size && shrinksPool(c.before, c.managed, c.size, c.desired)
 }
 
-// holdsItsSize reports whether the pool needs no hosts added or released. A
-// planned decrease whose named hosts are still in the pool lost other hosts
-// instead, so it isn't settled.
+// holdsItsSize reports whether the pool can stay at its current size without
+// adding or releasing hosts. A pool can reach its target size by losing other
+// hosts while the named hosts remain. That release is still pending.
 func (c poolChange) holdsItsSize() bool {
 	return c.held == c.size && (c.before <= c.size || !c.managed || c.named == 0)
 }
@@ -89,17 +91,18 @@ type poolSteps struct {
 	release       releasedHosts
 }
 
-// correctDesired asks for the number of hosts held. The platform grows an
-// emptied pool from its target alone, and refuses a correction to 0 once its
-// reservation is released.
+// correctDesired requests a desired size equal to the current host count. For
+// an empty pool with a released reservation, the platform uses the growth
+// target directly and rejects a correction to 0.
 func (s *poolSteps) correctDesired(c poolChange) {
 	if c.held != c.desired && c.held != 0 {
 		s.correct[c.id] = c.held
 	}
 }
 
-// add reports whether the plan can settle the pool. A sawOperation update may
-// have to finish a size that the plan didn't change.
+// add reports whether the plan can bring the pool to its configured size. With
+// sawOperation set, the update may need to finish a resize even if the planned
+// size hasn't changed.
 func (s *poolSteps) add(c poolChange, hosts releasedHosts, sawOperation bool) bool {
 	unchanged := c.managed && c.before == c.size
 	switch {
@@ -150,7 +153,7 @@ func (u groupUpdate) planResize(group *instancegroup.Group, want, prior map[stri
 		change := poolChange{id: id, size: size, before: before, managed: managed, held: held, desired: pool.DesiredCount, named: named}
 		if !steps.add(change, hosts, u.sawOperation()) {
 			diags.AddAttributeError(path.Root(nameNodePool).AtMapKey(id), summary, redactDiagnosticText(fmt.Sprintf("Pool %q holds %d hosts and is configured for %d, and `release_instances` names %d of them%s. "+
-				"This plan can't settle that, so no pool was changed. Plan again. %s", id, held, size, named, lastFailure(group), surplusAdvice(held))))
+				"This plan can't settle that, so no pool was changed. %s", id, held, size, named, lastFailure(group), unsettledPoolAdvice(held, size))))
 			return resize
 		}
 	}
@@ -233,8 +236,8 @@ func (u groupUpdate) updateGroupSizeAndMetadata() (synchronous, leftFailed bool)
 			return false, false
 		}
 	}
-	// The metadata doesn't depend on the sizes, so a pool that can't get its
-	// size doesn't hold it back.
+	// Metadata updates can proceed even if a pool can't reach
+	// its configured size.
 	synchronous, leftFailed = u.patchGroupMetadata(diags)
 	if diags.HasError() {
 		return synchronous, leftFailed
