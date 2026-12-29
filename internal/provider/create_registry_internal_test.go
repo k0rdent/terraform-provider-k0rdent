@@ -98,6 +98,19 @@ func TestEveryCreateWithAnAdoptUIDIsRegistered(t *testing.T) {
 	}
 }
 
+// Without this the server registers no create, and deletes don't wait for one.
+func TestConfiguringTheProviderStartsTheCreateRegistry(t *testing.T) {
+	t.Parallel()
+	server, _ := deprecationHeaderProtocol(t, "http://127.0.0.1", "id", "secret")
+	wrapped, ok := server.(*registeringServer)
+	if !ok {
+		t.Fatal("the server isn't wrapped")
+	}
+	if meta := wrapped.creates.configured(); meta == nil || meta.takeovers == nil {
+		t.Error("the registry doesn't follow the configured provider")
+	}
+}
+
 func dynamic(t *testing.T, at tftypes.Type, v tftypes.Value) *tfprotov6.DynamicValue {
 	t.Helper()
 	d, err := tfprotov6.NewDynamicValue(at, v)
