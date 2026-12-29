@@ -48,7 +48,7 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 			"window.\n\nBefore creating a subscription, the provider checks the organization's subscriptions " +
 			"for an active subscription with the same `url` and set of `event_types`. If it finds a match, " +
 			"the apply stops before sending a create request. If the matching subscription is outside " +
-			"Terraform state, confirm it belongs to this configuration before importing it by UUID. " +
+			"Terraform state, confirm it belongs to this configuration before you take it over with `adopt_uid`. " +
 			"For an intentional second subscription, change `url` or `event_types`.\n\n" +
 			"**Replacing an active subscription with the same URL and event types.** Terraform sends " +
 			"the create request without the replaced ID, so the provider cannot distinguish a " +
@@ -57,7 +57,7 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 			"pause for a few seconds. To overlap both subscriptions, make `url` distinct, for example " +
 			"by adding `?rev=2`.\n\n" +
 			"Recovery uses the UUID returned by the accepted create. If the response omitted it, " +
-			"verify the subscription and import it by UUID before applying again.\n\n" +
+			"verify the subscription and set `adopt_uid` to its UUID before applying again.\n\n" +
 			"**A subscription the platform turned off is replaced.** When deliveries to your `url` " +
 			"keep failing, the platform turns the subscription off for good, and `is_active` reads `false`. " +
 			"The next plan replaces it, under a new id. Fix the server that receives the events first, or " +
@@ -67,7 +67,8 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 			"` data source reports the last successful delivery and consecutive failures. These values " +
 			"change as deliveries run.",
 		Attributes: map[string]schema.Attribute{
-			"id": computedStringUseStateForUnknown("The subscription's id, a UUID the platform assigns. It's what an import names."),
+			"id":              computedStringUseStateForUnknown("The subscription's id, a UUID the platform assigns. It's what an import names."),
+			adoptUIDAttribute: webhookAdoptUIDAttribute(),
 			"url": schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Absolute `http` or `https` URL the platform POSTs events to. Plain " +

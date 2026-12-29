@@ -507,6 +507,9 @@ type familyCaches struct {
 	pendingVPCOwners  sync.Map // clusterTarget scopes with a planned owner create
 	missingRemoteVPCs sync.Map // remote VPC URIs missing at plan time
 	heldSizes         sync.Map // pools and sizes of the subnets in state, as subnetNeeds gives them
+	adoptedWebhooks   sync.Map // the IDs of the subscriptions a create took over
+	deletedWebhooks   sync.Map // the IDs of the subscriptions a delete removed
+	droppedWebhooks   sync.Map // the IDs of the rows a refresh dropped
 
 	vpcBindings bindingLedger
 

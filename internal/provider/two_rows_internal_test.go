@@ -23,7 +23,7 @@ var takenOverKinds = map[string]ownership.Proof{
 	ownership.Cluster: ownership.TokenProof, ownership.Network: ownership.TokenProof, ownership.Subnet: ownership.TokenProof,
 	ownership.SecurityGroup: ownership.TokenProof, ownership.VPCPeering: ownership.TokenProof,
 	ownership.FileStore: ownership.DerivedProof, ownership.Project: ownership.DerivedProof,
-	ownership.InstanceGroup: ownership.UIDProof,
+	ownership.InstanceGroup: ownership.UIDProof, ownership.Webhook: ownership.UIDProof,
 }
 
 // createsAnother runs apply after the object has been deleted. A webhook

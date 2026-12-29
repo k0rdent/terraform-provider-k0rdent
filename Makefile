@@ -61,7 +61,7 @@ help: ## List targets
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: check
-check: hygiene pin-age-check dependency-age-check public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check sdk-godoc-check vet lint nolint-check test-provider-gosec deadcode test client-check docs-check docs-hcl-check test-hcl-ratchet provider-lint examples-fmt-check examples-lint vulncheck vulncheck-binary security-exceptions-check osv-check changelog-check actionlint zizmor provider-file-size-check build shellcheck install-syft-test signing-key-check-test repo-advisories examples-python-check ## The default local verification suite
+check: hygiene pin-age-check dependency-age-check public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check sdk-godoc-check vet lint nolint-check test-provider-gosec deadcode test test-case-tables client-check docs-check docs-hcl-check test-hcl-ratchet provider-lint examples-fmt-check examples-lint vulncheck vulncheck-binary security-exceptions-check osv-check changelog-check actionlint zizmor provider-file-size-check build shellcheck install-syft-test signing-key-check-test repo-advisories examples-python-check ## The default local verification suite
 
 # List the split SDK release checks for one resolved commit. Each machine uses
 # a detached worktree at that commit and records its results with the full SHA.
@@ -262,6 +262,18 @@ TEST_PACKAGES ?= ./...
 .PHONY: test
 test: ## Unit tests
 	go test -tags=testmatrix -race -count=1 -parallel 16 -timeout 15m $(TEST_PACKAGES)
+
+.PHONY: test-case-tables
+test-case-tables: ## Run the ownership table and the recovery cases without the race detector
+	@output=$$(go test -p 3 -parallel 4 -tags=testmatrix -race=false -count=1 -timeout 15m -v -run '^(TestOwnershipTable|TestRecoveryWithChangedConfiguration)$$' ./internal/provider/ 2>&1); \
+	status=$$?; \
+	if [ "$$status" -ne 0 ]; then printf '%s\n' "$$output"; exit "$$status"; fi; \
+	for name in TestOwnershipTable TestRecoveryWithChangedConfiguration; do \
+		if ! printf '%s\n' "$$output" | grep "^--- PASS: $$name ("; then \
+			printf '%s\n' "$$output" "test-case-tables: $$name did not pass" >&2; \
+			exit 1; \
+		fi; \
+	done
 
 .PHONY: test-unit test-linear test-fake-lifecycle test-fake-pipeline test-fake-drift test-fake-configuration
 .PHONY: test-fake-walkthrough test-fake-walkthrough-api test-fake-plan-quality test-fake-upgrade test-fake-cbd-recovery
@@ -834,7 +846,7 @@ docs-check: $(TFPLUGINDOCS) ## Fail when generated provider documentation or its
 		git status --short -- docs templates; \
 		exit 1; \
 	fi
-	go test ./internal/repocheck/ -count=1 -run '^(TestTheAdoptOnlyGuideUsesTheTestedModule|TestAPIWalkthroughPaths|TestWalkthroughPageMatchesExamples|TestRegistryDeprecationPolicy|TestRegistryDeprecationsMatchSchema|TestRegistryReleaseNotesMatchChangelog|TestRegistryReadersCanFindProviderGuides|TestPublishedExamplesPinProviderMinor|TestRegistryWalkthroughFilesMatchExamples|TestRegistryMinorUpgradeCoversBreakingChanges|TestRegistrySupportAndVerification|TestRegistryReservationDirectory|TestRegistryGuideSourcesAreCanonical|TestRegistryGuidesHaveCategoriesAndEntryPoints|TestRegistryDocsOnlyLinkToAllowedGitHubDestinations|TestReleaseChecksBothRegisteredDocumentationSites)$$'
+	go test ./internal/repocheck/ -count=1 -run '^(TestTheAdoptOnlyGuideUsesTheTestedModule|TestAPIWalkthroughPaths|TestWalkthroughPageMatchesExamples|TestRegistryDeprecationPolicy|TestRegistryDeprecationsMatchSchema|TestRegistryReleaseNotesMatchChangelog|TestRegistryReadersCanFindProviderGuides|TestPublishedExamplesPinProviderMinor|TestRegistryWalkthroughFilesMatchExamples|TestRegistryMinorUpgradeCoversBreakingChanges|TestRegistrySupportAndVerification|TestRegistryAsksForNoReservationDirectory|TestRegistryGuideSourcesAreCanonical|TestRegistryGuidesHaveCategoriesAndEntryPoints|TestRegistryDocsOnlyLinkToAllowedGitHubDestinations|TestReleaseChecksBothRegisteredDocumentationSites)$$'
 	TF_ACC= go test ./internal/acceptance/ -tags=testmatrix -count=1 -run '^(TestEveryUnimportableSurfaceIsNamed|TestReplacementRulesNameEveryDocumentedAttribute)$$'
 
 .PHONY: docs-hcl-check

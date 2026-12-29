@@ -410,6 +410,7 @@ type workflow struct {
 				Include []struct {
 					Suite   string `yaml:"suite"`
 					Package string `yaml:"package"`
+					Minutes int    `yaml:"minutes"`
 				} `yaml:"include"`
 			} `yaml:"matrix"`
 		} `yaml:"strategy"`
@@ -466,6 +467,7 @@ func TestUnitLegsPartitionPackages(t *testing.T) {
 	}
 
 	assigned := make(map[string][]string)
+	tableLegs := 0
 	jobs := readWorkflow(t).Jobs
 	for _, id := range []string{"test", "test-slow", "test-sdk"} {
 		job := jobs[id]
@@ -481,6 +483,13 @@ func TestUnitLegsPartitionPackages(t *testing.T) {
 		})
 		for _, leg := range job.Strategy.Matrix.Include {
 			label := id + "/" + leg.Suite
+			if leg.Suite == "case-tables" {
+				if id != "test-slow" || leg.Package != "" || leg.Minutes <= 0 {
+					t.Fatalf("%s must run beside the provider suite with its own timeout and no package selector", label)
+				}
+				tableLegs++
+				continue
+			}
 			packages := leg.Package
 			if selector >= 0 {
 				step := job.Steps[selector]
@@ -515,6 +524,15 @@ func TestUnitLegsPartitionPackages(t *testing.T) {
 				assigned[pkg] = append(assigned[pkg], label)
 			}
 		}
+	}
+	if tableLegs != 1 {
+		t.Errorf("test-slow must include one case-tables leg, got %d", tableLegs)
+	}
+	cmd := exec.CommandContext(t.Context(), "make", "--no-print-directory", "-n", "test-case-tables")
+	cmd.Dir = repo
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "go test ") {
+		t.Errorf("make -n test-case-tables must show a go test recipe: %v\n%s", err, out)
 	}
 
 	all := list("./...")

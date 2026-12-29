@@ -82,8 +82,7 @@ func TestTakeoverBindingPlanWithUnreadableCatalog(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			kind := ownership.VPCSecurityGroups
-			w := start(t, kind, ownership.NoRow, ownership.Ready, ownership.NoProof)
-			w.securityGroup("extra")
+			w, _ := recoveryFixture(t, 1, kind, ownership.NoProof, recoveryReady, recoverySettings()[kind])
 			w.p.must(http.MethodPost, w.path(), map[string]any{"securityGroups": tc.have})
 			w.p.await(w.path(), settledState)
 			w.config[nameSecurityGroups] = tc.want

@@ -544,6 +544,8 @@ jobs:
           - suite: provider
             package: ./internal/provider
             minutes: 18
+          - suite: case-tables
+            minutes: 20
           - suite: demo
             package: ./internal/tools/demo
             minutes: 15
@@ -566,13 +568,18 @@ jobs:
           key: *go-cache-key
           restore-keys: *go-cache-prefix
       - name: Install the pinned Terraform
+        if: matrix.suite != 'case-tables'
         env:
           TERRAFORM_VERSION: "1.17.3"
         run: make install-cli
       - name: go test
+        if: matrix.suite != 'case-tables'
         env:
           TEST_PACKAGES: ${{ matrix.package }}
         run: make test-unit
+      - name: Run the ownership table and the recovery cases
+        if: matrix.suite == 'case-tables'
+        run: make test-case-tables
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:

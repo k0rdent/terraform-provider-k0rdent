@@ -47,6 +47,10 @@ func ruleKinds() []ruleKind {
 			fixed: map[string]any{"share_type": "another"},
 		},
 		{
+			kind: ownership.Webhook, proof: ownership.UIDProof,
+			open: map[string]any{"secret_wo_version": 2}, writes: "rotate",
+		},
+		{
 			kind: ownership.Project, proof: ownership.DerivedProof, open: renamed, writes: updates,
 			moved: map[string]any{nameRegion: "us-other-1"},
 		},
@@ -157,11 +161,7 @@ func TestOwnershipRule_ACreateLeavesALaterObjectAlone(t *testing.T) {
 			t.Errorf("want an error of the apply and no row, got %q %q %+v", done.planErrs, done.applyErrs, done.row)
 		}
 		uid := w.liveUID()
-		if k.kind == ownership.Webhook {
-			containsAll(t, "the error", strings.Join(done.applyErrs, "\n"), "Matching subscription IDs: "+uid, "terraform import <address> <subscription-id>")
-		} else {
-			containsAll(t, "the error", strings.Join(done.applyErrs, "\n"), adoptLine(uid))
-		}
+		containsAll(t, "the error", strings.Join(done.applyErrs, "\n"), adoptLine(uid))
 		w.sendsNothing(uid)
 	})
 }

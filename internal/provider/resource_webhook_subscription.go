@@ -6,7 +6,6 @@ import (
 	"net/http"
 
 	"github.com/google/uuid"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/identityschema"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/webhook"
 )
 
 var (
@@ -44,6 +42,7 @@ func (r *webhookSubscriptionResource) Read(ctx context.Context, req resource.Rea
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	defer r.meta.countRefresh(ctx, prior.ID.ValueString(), req, resp)()
 	memo := webhookListOf(r.meta)
 	pending, marked := webhookPendingCreateKey.get(ctx, req.Private)
 	until, timed := webhookPendingUntilKey.get(ctx, req.Private)
@@ -63,6 +62,7 @@ func (r *webhookSubscriptionResource) Read(ctx context.Context, req resource.Rea
 		case !pendingMatch || expired:
 			clearPendingWebhook(ctx, resp.Private, &resp.Diagnostics)
 			resp.State.RemoveResource(ctx)
+			r.meta.caches.droppedWebhooks.Store(prior.ID.ValueString(), struct{}{})
 		}
 		return
 	}
@@ -88,51 +88,24 @@ func (r *webhookSubscriptionResource) Update(ctx context.Context, req resource.U
 	}
 	id := state.ID.ValueString()
 	rotate := rotates(state.SecretWOVersion, plan.SecretWOVersion)
-	state.SecretWOVersion, state.RotationOverlap = plan.SecretWOVersion, plan.RotationOverlap
+	state.SecretWOVersion, state.RotationOverlap, state.AdoptUID = plan.SecretWOVersion, plan.RotationOverlap, plan.AdoptUID
 
 	if rotate {
-		subscription, err := uuid.Parse(id)
-		if err != nil {
-			resp.Diagnostics.AddError("The subscription's id isn't a UUID",
-				fmt.Sprintf("State holds %q, and the platform names a subscription by UUID.", id))
-			return
-		}
-		overlap := state.RotationOverlap.ValueBool()
-		body := k0rdent.RotateWebhookSubscriptionSecretJSONRequestBody{Secret: optionalString(secret), Overlap: &overlap}
-		ctx = r.webhookPermit(ctx, state)
-		rotated, err := managedWrite(ctx, func(ctx context.Context) (webhook.RotationReceipt, error) {
-			return r.meta.webhookScope().Client.RotateWebhookSubscriptionSecret(ctx, subscription, &body)
-		})
-		webhookListOf(r.meta).forget()
-		answer := rotated.Answer
-		switch {
-		case rotated.IdentityMismatch:
-			detail := "The platform returned a reply for a different subscription. Check the intended subscription before applying again." +
-				errorRequestIDs(err)
-			addDiagnosticHiding(&resp.Diagnostics, secret.ValueString(), "Could not rotate the webhook subscription's secret", detail, diag.SeverityError)
-			return
-		case err != nil && (answer.HTTP == nil || answer.HTTP.StatusCode/100 != 2):
-			addWebhookWriteError(&resp.Diagnostics, secret.ValueString(), "rotate the webhook subscription's secret", answer, err)
+		var ok bool
+		if state, ok = r.rotateSecret(r.webhookPermit(ctx, state), state, secret, &resp.Diagnostics); !ok {
 			return
 		}
 		// Recorded before the read: a second rotation would push the receivers' secret out of the overlap.
-		// An undecoded answer leaves secret_version null, or the next refresh reads a rotation made elsewhere.
-		if err == nil {
-			state.SecretVersion = types.Int64Value(rotated.Value.SecretVersion)
-			state.RotatedAt = timeOrNull(&rotated.Value.RotatedAt)
-			state.PreviousSecretExpiresAt = timeOrNull(rotated.Value.PreviousSecretExpiresAt)
-		} else {
-			state.SecretVersion, state.RotatedAt, state.PreviousSecretExpiresAt =
-				types.Int64Null(), types.StringNull(), types.StringNull()
-			resp.Diagnostics.AddWarning("The rotation's answer couldn't be read",
-				fmt.Sprintf("The platform accepted the rotation with %d, and its body didn't decode, so the "+
-					"new secret_version is read back from the subscription list instead.", answer.HTTP.StatusCode))
-		}
 		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	}
 	// Store what the list holds after the write.
 	out, found := r.read(ctx, state, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !found && !rotate && r.awaitsListing(ctx, req.Private, id) {
+		// Only local settings changed, and the accepted create may not be listed yet.
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 		return
 	}
 	if !found {
@@ -158,6 +131,11 @@ func (r *webhookSubscriptionResource) Delete(ctx context.Context, req resource.D
 			"No delete was sent. "+webhookUnsignedAdvice+" To delete the subscription, run `terraform destroy`.")
 		return
 	}
+	if why, blocked := webhookNotAdoptedKey.get(ctx, req.Private); blocked && why != "" {
+		resp.Diagnostics.AddAttributeError(path.Root(adoptUIDAttribute), webhookNotAdopted,
+			"This replacement would delete the subscription, and then its create would be refused. No delete was sent. "+why)
+		return
+	}
 	subscription, err := uuid.Parse(state.ID.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("The subscription's id isn't a UUID",
@@ -169,13 +147,20 @@ func (r *webhookSubscriptionResource) Delete(ctx context.Context, req resource.D
 		addAPIError(&resp.Diagnostics, "delete the webhook subscription", nil, nil, err)
 		return
 	}
+	held := deleteIdentity{id: state.ID.ValueString(), uid: state.ID.ValueString()}
+	done, ours := r.meta.startDelete(ctx, "webhook subscription", held, req, resp)
+	if !ours {
+		return
+	}
+	defer done()
 	ctx = watchDeleteAnswers(ctx, path)
-	ctx = r.webhookPermit(ctx, state)
+	ctx = r.webhookDeletePermit(ctx, state)
 	answer, err := managedWrite(ctx, func(ctx context.Context) (behavior.Response, error) {
 		return r.meta.webhookScope().Client.DeleteWebhookSubscription(ctx, subscription)
 	})
 	webhookListOf(r.meta).forget()
 	if answer.HTTP != nil && (answer.HTTP.StatusCode == http.StatusNoContent || isNotFound(answer.HTTP, answer.Body)) {
+		r.meta.caches.deletedWebhooks.Store(held.id, struct{}{})
 		return
 	}
 	httpResp, body, deleteErr := sdkHTTPResult(answer, err)

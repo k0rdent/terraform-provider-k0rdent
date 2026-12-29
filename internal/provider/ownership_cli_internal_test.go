@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
@@ -21,8 +22,58 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6/tf6server"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/fake"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/ownership"
 )
 
+// TestAccOwnership_CellsOnTheCLI compares selected ownership table cases on
+// ownershipCore and the Terraform CLI to check the model
+// used for the full table.
+func TestAccOwnership_CellsOnTheCLI(t *testing.T) {
+	cli := os.Getenv("TF_ACC_TERRAFORM_PATH")
+	if os.Getenv("TF_ACC") == "" || cli == "" {
+		t.Skip("set TF_ACC and TF_ACC_TERRAFORM_PATH to run cells on the CLI")
+	}
+	// The plugin server logs every request to stderr otherwise.
+	t.Setenv("TF_LOG_SDK_PROTO", "off")
+	t.Setenv("TF_LOG_SDK_FRAMEWORK", "off")
+	api, err := fake.New(fake.Options{TokenLifetime: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n, cell := range cellsForTheCLI() {
+		t.Run(cell.Name(), func(t *testing.T) {
+			t.Parallel()
+			model := newOwnedWorld(t, cell, 2*n, api)
+			model.seed()
+			want := model.observe()
+			onCLI := newOwnedWorld(t, cell, 2*n+1, api)
+			onCLI.seed()
+			onCLI.cli = cli
+			got := onCLI.observe()
+			if got.End != want.End || got.state != want.state {
+				t.Errorf("the CLI ended with %+v, the model with %+v", got, want)
+			}
+		})
+	}
+}
+
+// cellsForTheCLI selects possible cases from the ownership table for a cluster
+// with token proof and a network with a derived ID.
+func cellsForTheCLI() []ownership.Cell {
+	proof := map[string]ownership.Proof{ownership.Cluster: ownership.TokenProof, ownership.Network: ownership.DerivedProof}
+	var out []ownership.Cell
+	for _, cell := range ownership.Cells() {
+		if cell.Impossible() == "" && cell.Proof == proof[cell.Kind.Name] {
+			out = append(out, cell)
+		}
+	}
+	return out
+}
+
+// terraformCLI runs commands on the real CLI, each on a provider of its own
+// that the test serves.
 type terraformCLI struct {
 	w   *ownedWorld
 	dir string
@@ -38,7 +89,7 @@ func (w *ownedWorld) onTheCLI() terraformCLI {
 	return c
 }
 
-// configure writes the configuration that the world has now.
+// configure writes the current configuration for the test case.
 func (c terraformCLI) configure() {
 	w := c.w
 	w.t.Helper()
@@ -82,11 +133,7 @@ func (c terraformCLI) server() tfprotov6.ProviderServer {
 
 func (c terraformCLI) schema() *tfprotov6.Schema {
 	c.w.t.Helper()
-	schemas, err := c.server().GetProviderSchema(c.w.t.Context(), &tfprotov6.GetProviderSchemaRequest{})
-	if err != nil {
-		c.w.t.Fatal(err)
-	}
-	return schemas.ResourceSchemas[ResourceName(c.w.kind.suffix)]
+	return ownershipSchema(c.w.t).response.ResourceSchemas[ResourceName(c.w.kind.suffix)]
 }
 
 type stateInstance struct {
@@ -268,8 +315,8 @@ type cliMessage struct {
 	} `json:"change"`
 }
 
-// run runs one command and returns its errors, its warnings and the action it
-// planned.
+// run executes one command and returns its errors,
+// warnings, and planned action.
 func (c terraformCLI) run(ctx context.Context, args ...string) (errs, warns []string, action string) {
 	c.w.t.Helper()
 	serving, stop := context.WithCancel(c.w.t.Context())

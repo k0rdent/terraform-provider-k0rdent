@@ -213,10 +213,12 @@ It takes the object over if one of these shows that it's yours:
 | --- | --- |
 | The object's create token tag equals `create_token` | Clusters, networks, subnets, security groups and VPC peerings |
 | The `id` is the one derived from `create_token` | File stores and projects that leave out `id`. They have no tags |
-| The object's UID equals `adopt_uid` | Resources that create objects with UIDs |
+| The object's UID equals `adopt_uid` | Every resource that creates an object. A webhook subscription takes its `id` there |
 
 One proof is enough. `adopt_uid` counts only for an object that the provider
 finds. If the name is free, the apply sends a create, also with `adopt_uid` set.
+A webhook subscription is different. If the one in `adopt_uid` is gone, turned
+off, or has another `url` or `event_types`, the apply refuses and creates nothing.
 
 Without one of these, the plan warns and the apply fails with "already exists".
 The provider sends no write request and saves no state entry. If no other
@@ -269,7 +271,8 @@ saves the row last.
   before it sends anything. Plan again and check the counts.
 - If the takeover stops before the provider records the object, the error says
   that no row was saved. Nothing is tainted and nothing is deleted. Apply
-  again with the same configuration.
+  again with the same configuration. A webhook subscription's secret is
+  [rotated again](import.md#take-over-a-webhook-subscription) then.
 - If the object's create failed, the apply records the object and fails. See
   [When the object has failed](#when-the-object-has-failed).
 
@@ -287,8 +290,8 @@ peering, file store, or project can leave out `id` when it has a
 retry. With neither of the two, the plan warns and the apply sends nothing,
 because a later run couldn't find the object again.
 
-An instance group has no `create_token`. After a lost state, it needs
-`adopt_uid`. Verify and import a webhook subscription by UUID.
+An instance group and a webhook subscription have no `create_token`. After a
+lost state, they need `adopt_uid`.
 
 An API client that replaces an object's tags can remove the create token tag or
 write another one. State still holds the UID, so updates and deletes go on

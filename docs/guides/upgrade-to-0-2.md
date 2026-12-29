@@ -473,3 +473,8 @@ replacement records the new subscription ID at the same Terraform address
 and deletes the old subscription. During overlap, a receiver can see a
 delivery from both subscriptions. Check which endpoint receives deliveries
 before retiring the old receiver.
+
+If the subscription belongs to this configuration and state lost it, set
+`adopt_uid` instead. The apply then rotates its secret, and a retry rotates it
+again. See
+[take over a webhook subscription](import.md#take-over-a-webhook-subscription).

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -109,7 +110,7 @@ func checkWebhookLostCreateWarning(t *testing.T, endpoint, older, after string, 
 	warning := diagText(created.Diagnostics.Warnings())
 	for _, want := range []string{
 		"k0rdent_webhook_subscriptions", "`url`", "created_at", "is_active", "event_types",
-		"even if only one entry matches", "Import only an entry you can confirm",
+		"even if only one entry matches", "If you can confirm that an entry was created by that attempt", "`adopt_uid`",
 	} {
 		if !strings.Contains(warning, want) {
 			t.Errorf("recovery warning must require confirmation using the lookup fields, got:\n%s", warning)
@@ -349,7 +350,7 @@ func TestWebhookCreateWithNoAcceptedIDRefusesTheMatchingListAddition(t *testing.
 	empty, _ := testValue(t, r, nil)
 	warnings := resp.Diagnostics.Warnings()
 	if !resp.State.Raw.Equal(empty) || !resp.Diagnostics.HasError() ||
-		len(warnings) != 1 || !strings.Contains(warnings[0].Detail(), "Import only an entry") {
+		len(warnings) != 1 || !strings.Contains(warnings[0].Detail(), "take it over with `adopt_uid`") {
 		t.Fatalf("state ID = %q, diagnostics = %v", stateID(t, resp.State), resp.Diagnostics)
 	}
 }
@@ -1096,7 +1097,7 @@ func TestWebhookCreateRefusesAMatchWithReorderedEvents(t *testing.T) {
 		t.Fatal("the duplicate subscription was accepted")
 	}
 	containsAll(t, "duplicate advice", diagText(resp.Diagnostics), "No create request was sent.", testSubscriptionID,
-		"If the matching subscription is outside Terraform state", "terraform import <address> <subscription-id>", "change `url` or `event_types`")
+		"If the matching subscription belongs to this configuration", adoptLine(testSubscriptionID), "change `url` or `event_types`")
 }
 
 func TestWebhookDestroyAfterExternalRemoval(t *testing.T) {
@@ -1132,4 +1133,49 @@ func TestWebhookDestroyAfterExternalRemoval(t *testing.T) {
 
 func webhookSubscriptionViewFrom(ctx context.Context, row k0rdent.WebhookSubscription) (webhookSubscriptionView, diag.Diagnostics) {
 	return observedWebhookSubscriptionView(ctx, webhook.FromWire(row))
+}
+
+// An accepted create can be missing from the list for a while. Its row stays
+// known by its UUID, so the delete is sent. A row that a list has filled in is
+// gone once the list lacks it, and nothing is sent.
+func TestAWebhookThatIsNotListedYetIsDeleted(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		listed  bool
+		answer  int
+		deletes int32
+	}{
+		{"accepted and not listed yet", false, http.StatusNoContent, 1},
+		{"accepted and gone since", false, http.StatusNotFound, 1},
+		{"listed before", true, http.StatusNoContent, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var deletes atomic.Int32
+			client := testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method != http.MethodDelete:
+					writeJSON(w, map[string]any{"subscriptions": []any{}})
+				case tc.answer == http.StatusNotFound:
+					deletes.Add(1)
+					writeTestError(t, w, tc.answer, "not found")
+				default:
+					deletes.Add(1)
+					w.WriteHeader(tc.answer)
+				}
+			}))
+			r := withMeta(&webhookSubscriptionResource{}, &Meta{Client: client})
+			row := map[string]tftypes.Value{"id": str(testSubscriptionID), "url": str("https://hooks.example.test/x"),
+				"secret_version": tftypes.NewValue(tftypes.Number, 1)}
+			if tc.listed {
+				row[nameIsActive] = tftypes.NewValue(tftypes.Bool, true)
+			}
+			raw, s := testValue(t, r, row)
+			state := tfsdk.State{Raw: raw, Schema: s.Schema}
+			resp := resource.DeleteResponse{State: state}
+			r.Delete(t.Context(), resource.DeleteRequest{State: state}, &resp)
+			if resp.Diagnostics.HasError() || deletes.Load() != tc.deletes {
+				t.Fatalf("sent %d deletes, want %d: %s", deletes.Load(), tc.deletes, diagText(resp.Diagnostics))
+			}
+		})
+	}
 }

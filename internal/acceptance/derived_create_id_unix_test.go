@@ -243,14 +243,22 @@ func TestAccGeneratedCreate_RefusesAnIdenticalWebhookBeforePOST(t *testing.T) {
 	}
 	t.Cleanup(func() { removeGeneratedCreateFixture(t, generatedWebhooks+"/"+existing.ID) })
 	recorder, _ := recordGeneratedCreates(t, c, generatedWebhooks)
-	c.write(webhookConfigFixedSecret(url, []string{ready, deleted}, name))
+	config := webhookConfigFixedSecret(url, []string{ready, deleted}, name)
+	c.write(config)
 	out, code := c.runCode("apply", "-auto-approve")
 	if code != 1 {
 		t.Fatalf("apply with an identical webhook exited %d, want 1:\n%s", code, out)
 	}
-	mustSay(t, "apply with an identical webhook", out, existing.ID, "If the matching subscription is outside Terraform state",
-		"terraform import <address> <subscription-id>", "change `url` or `event_types`")
+	mustSay(t, "apply with an identical webhook", out, "Error: A webhook subscription already has this URL and event types",
+		"No create request was sent", "If the matching subscription belongs to this configuration", adoptLine(existing.ID),
+		"make `url` distinct")
 	requireNoManagedState(t, c)
+	requireGeneratedCreatePosts(t, recorder, generatedWebhooks)
+
+	c.write(inLast(config, "  "+adoptLine(existing.ID)+"\n"))
+	c.must("apply", "-auto-approve")
+	mustSay(t, "state after the takeover", c.must("state", "show", "-no-color", webhookType+".test"), existing.ID)
+	c.step("plan after the takeover", 0, "No changes", "plan", "-detailed-exitcode")
 	requireGeneratedCreatePosts(t, recorder, generatedWebhooks)
 }
 

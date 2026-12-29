@@ -6,14 +6,16 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/ownership"
 )
 
-// Without a row and without a token, `adopt_uid` is what takes an object over.
-// An import would be a second way with other checks, so no text names it.
+// saysAdopt checks that recovery advice suggests `adopt_uid` when there's no
+// row or token. Import uses different checks, so the advice omits it.
 func saysAdopt(t *testing.T, text string, wants ...string) {
 	t.Helper()
 	containsAll(t, "the advice", text, append(wants, "adopt_uid")...)
@@ -49,7 +51,7 @@ func TestAProjectCreateWithoutAUIDSaysHowToTakeItOver(t *testing.T) {
 	}
 	saysAdopt(t, strings.Join(done.applyErrs, "\n"), "Check whether project \"org-demo/"+w.id+"\" exists")
 
-	// What the text says works.
+	// Verify that the recovery steps in the diagnostic succeed.
 	w.set(map[string]any{adoptUIDAttribute: w.liveUID()})
 	w.applies()
 	w.settled()
@@ -86,10 +88,31 @@ func TestAReusedNameSaysThatTheRowIsGone(t *testing.T) {
 	}
 }
 
+func TestALostWebhookCreateSaysHowToTakeItOver(t *testing.T) {
+	t.Parallel()
+	w := start(t, ownership.Webhook, ownership.NoRow, ownership.Absent, ownership.NoProof)
+	w.p.lose = func(answer http.ResponseWriter) { answer.WriteHeader(http.StatusBadGateway) }
+	done := w.apply()
+	if len(done.applyErrs) == 0 || done.row != nil {
+		t.Fatalf("want an error and no row, got %q and %+v", done.applyErrs, done.row)
+	}
+	saysAdopt(t, strings.Join(done.applyWarn, "\n"), "created_at", "even if only one entry matches")
+
+	w.set(map[string]any{adoptUIDAttribute: w.liveUID()})
+	w.applies()
+	w.settled()
+}
+
+// TestDescriptionsSendALostCreateToAdoptUID checks that descriptions and
+// errors recommend the same recovery steps.
 func TestDescriptionsSendALostCreateToAdoptUID(t *testing.T) {
 	t.Parallel()
+	var list datasource.SchemaResponse
+	(&webhookSubscriptionsDataSource{}).Schema(t.Context(), datasource.SchemaRequest{}, &list)
 	for name, text := range map[string]string{
 		"instance group": schemaOf(t, &instanceGroupResource{}).MarkdownDescription,
+		"webhook":        schemaOf(t, &webhookSubscriptionResource{}).MarkdownDescription,
+		"webhook list":   list.Schema.MarkdownDescription,
 	} {
 		containsAll(t, "the description of the "+name, text, "`adopt_uid`")
 		for _, old := range []string{"shows import instructions", "before importing", "import it by UUID", "Import only an entry"} {
@@ -100,8 +123,9 @@ func TestDescriptionsSendALostCreateToAdoptUID(t *testing.T) {
 	}
 }
 
-// An instance group and a webhook have no `create_token`, so a stopped takeover
-// can't send their reader to one.
+// TestAStoppedTakeoverNamesTheProofItUsed checks that recovery advice for
+// instance groups and webhooks omits `create_token`, which
+// neither resource supports.
 func TestAStoppedTakeoverNamesTheProofItUsed(t *testing.T) {
 	t.Parallel()
 	for _, k := range ruleKinds() {
@@ -128,8 +152,8 @@ func TestARetryAfterATakeoverNamesBothProofs(t *testing.T) {
 	}
 }
 
-// Whoever reads an error that offers `adopt_uid` has to find the object it is
-// about, so the error has the object's ID and its scope.
+// TestEveryAdoptErrorNamesTheObjectAndItsPlace checks that each error
+// suggesting `adopt_uid` includes the object's ID and scope.
 func TestEveryAdoptErrorNamesTheObjectAndItsPlace(t *testing.T) {
 	t.Parallel()
 	place := func(w *ownedWorld) string {
@@ -208,5 +232,7 @@ func TestAdoptErrorsOfAnUnprovenCreateNameItsPlace(t *testing.T) {
 	for name, ds := range errs {
 		containsAll(t, name, diagText(ds), "`adopt_uid`", `file store "region/project/mine"`)
 	}
-
+	var webhook diag.Diagnostics
+	stopWebhookTakeover(otherDeleteUID, types.StringNull(), &webhook)
+	containsAll(t, "a webhook", diagText(webhook), otherDeleteUID)
 }

@@ -264,7 +264,7 @@ These cases require additional steps beyond setting `adopt_uid`:
   with more nodes needs no extra step. The plan shows the nodes that the
   takeover removes.
 - A webhook subscription with the same URL and event types exists.
-  Confirm ownership and import it by UUID.
+  [Take it over](#take-over-a-webhook-subscription) with its `id` and a secret.
 - A VPC peering in the same direction has another `id`. The message gives both
   the `id` and the `adopt_uid` line.
 - v0.1.0 made the object without an `id`. See
@@ -273,12 +273,37 @@ These cases require additional steps beyond setting `adopt_uid`:
 `adopt_uid` is a proof for an object that the apply finds. It doesn't stop a
 create. If nothing has the `id`, the apply creates a new object, also with
 `adopt_uid` set. If the object has another UID, but `create_token` shows that
-it's yours, the apply takes it over.
+it's yours, the apply takes it over. A webhook subscription is the exception. If
+the one you name is gone, turned off, or has another `url` or `event_types`, the
+apply refuses and creates nothing.
 
 If two instances in one configuration get the same ID, the plan is refused and
 names the resource type and the ID. Give each instance its own token, for
 example by including `each.key` or `count.index`. The provider can't see this
 [across two provider aliases](known-limitations.md#two-addresses-for-one-object).
+
+## Take over a webhook subscription
+
+The platform never shows a signing secret, so the takeover rotates the
+subscription to the one you configure. Set `secret_wo` and `secret_wo_version`
+together:
+
+```hcl
+resource "k0rdent_webhook_subscription" "events" {
+  url               = "https://hooks.example.com/events"
+  secret_wo         = var.webhook_signing_secret
+  secret_wo_version = 1
+  adopt_uid         = "5068ed1b-5ade-4838-b7f7-7eace37c69ad"
+}
+```
+
+With the default `rotation_overlap`, the secret from before the rotation keeps
+working for 24 hours. The platform keeps only one previous secret, and every
+apply that takes the subscription over rotates again. If an apply stops before it
+saves state, give the receivers the secret in `secret_wo` before you apply
+again. You can also wait until the overlap has ended. The plan warns with that
+time. Otherwise, receivers that still use the old secret refuse deliveries as
+soon as you apply.
 
 ## Recover a cluster after a lost runner
 

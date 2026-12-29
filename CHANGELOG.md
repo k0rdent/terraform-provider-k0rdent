@@ -28,10 +28,11 @@ BREAKING CHANGES:
 
 NOTES:
 
+* provider: Before you go back to v0.1.0, run `terraform apply -refresh-only` with v0.2.0. v0.1.0 has no check for an entry that `adopt_only` saved without a cluster. v0.1.0 could manage an unrelated cluster with the same ID. See [how to roll back](docs/guides/upgrade-to-1-0.md#roll-back-to-v010-with-create-tokens).
 * provider: Require TLS 1.2 or later for platform API and cluster relay connections. The provider rejects server certificates with RSA keys below 2048 bits or ECDSA keys below 256 bits.
 * provider: Warn when a platform API operation advertises a deprecation or sunset date in its HTTP response.
 * provider: Document pre-1.0 version constraints and publish the [0.2 upgrade guide](docs/guides/upgrade-to-0-2.md), examples, support and release verification on the registries.
-* provider: Check the live object's identity and ownership before writes and write retries. If the provider can't verify ownership, check the object and explicitly import it before retrying.
+* provider: Check the live object's UID before each write, delete, and write retry. If the UID has changed, skip the write or delete.
 * provider: Target API v1.3.2 and build the client from its OpenAPI spec. API v1.3.1 remains supported. Building the provider from source requires Go 1.26.12 or later.
 * data-source/k0rdent_cluster_kubeconfig: Deprecated. API 1.4 removes kubeconfig records, and provider v1.0.0 removes this data source. Read `raw` from the `k0rdent_cluster_kubeconfig` ephemeral resource and use the cluster's `state` to check readiness.
 * action/k0rdent_cluster_cancel_operation: On API v1.3.1, a scale cancelled before it changes the cluster can leave it `active` at its old size. A cancelled create or upgrade leaves it `failed`.
@@ -41,32 +42,38 @@ FEATURES:
 * **New Action:** `k0rdent_instance_power`
 * **New Data Source:** `k0rdent_kubernetes_clusters`
 * **New Data Source:** `k0rdent_webhook_deliveries`
-* resource/k0rdent_kubernetes_cluster: Add `adopt_only` for recovery before destroy. When an active, failed or still-creating cluster has no state entry, use the [recovery module](docs/guides/import.md#recover-a-cluster-after-a-lost-runner) to import the verified cluster in an unattended apply.
+* resource/k0rdent_kubernetes_cluster: Add `adopt_only` for recovery before destroy. If the cluster has no state entry and the provider can verify ownership, the apply records the cluster without modifying it. The cluster can be active, failed, or still being created. The [recovery module](docs/guides/import.md#recover-a-cluster-after-a-lost-runner) shows an unattended teardown. It needs no import.
+* provider: Add `adopt_only` to the provider block. It refuses a plan that creates, replaces, or deletes a resource of that provider configuration, except a cluster with its own `adopt_only`. It doesn't stop an update in place.
 
 ENHANCEMENTS:
 
 * provider: Set `api_version` per provider alias, with `K0RDENT_API_VERSION` as the fallback.
-* resource/k0rdent_kubernetes_cluster: Add an optional write-only `create_token` for recovering an interrupted create. A retry can recover a settled cluster when the original ID, token and create inputs match. Add `on_create_timeout = "keep"` to retain a verified create in state without taint when the wait times out.
-* resource/k0rdent_kubernetes_cluster: Read the cluster's `uid`, `api_endpoint` and `cluster_ca_certificate` when the platform reports them.
+* resource/k0rdent_kubernetes_cluster: Add an optional write-only `create_token`. If a run is lost after the platform accepted the create, the next apply with the same `id` and token finds the cluster, finishes it, and records it. It needs no import.
+* resource/k0rdent_kubernetes_cluster: Add `on_create_timeout = "keep"` to retain a create in state without taint when its wait times out. The next apply waits for the same cluster.
+* resource/k0rdent_kubernetes_cluster: Add the computed `takeover_shrink` attribute. During takeover, the provider removes nodes only if the plan showed the reduction. The warning lists each affected pool and its old and new node counts.
+* provider: Add `adopt_uid` for recovery after state loss. If a create fails because the object already exists, check the object's UID and confirm that no other configuration or workspace manages it before adding the line from the error. It works on every resource except `k0rdent_vpc_security_groups`. An import isn't needed. See [recovering a create](docs/guides/import.md#recover-a-create-after-a-lost-runner).
+* resource/k0rdent_kubernetes_cluster: Read the cluster's `uid`, `api_endpoint`, and `cluster_ca_certificate` when the platform reports them.
 * resource/k0rdent_kubernetes_cluster: Set a worker pool's `node_pool.labels` and `node_pool.taints` at create and change them in place. Leave them out to keep the platform's set. The new read-only `node_pool.effective_taints` reports the pool's whole set of taints, including ClusterType defaults. This needs API v1.3.2-rc.2 or later.
-* data-source/k0rdent_kubernetes_cluster: Read `uid`, `api_endpoint` and `cluster_ca_certificate`.
+* data-source/k0rdent_kubernetes_cluster: Read `uid`, `api_endpoint`, and `cluster_ca_certificate`.
 * resource/k0rdent_instance_group: Read the group's `uid`. If a scale adds only some of its hosts, apply again. The provider resets the pool's desired size to its current host count before retrying the increase.
 * resource/k0rdent_instance_group: Set `release_instances` to release named hosts when reducing a pool's count. After a lost answer, an interrupted apply, or a failed release, apply again. The provider waits for an operation that's still running, then sends only what's left.
 * data-source/k0rdent_instance: Expose the platform's hardware inventory in the singular and plural instance data sources.
 * data-source/k0rdent_instance_group: Read the group's `uid`.
 * data-source/k0rdent_instance: Read `last_power_action_error`, the reported reason the latest machine power operation failed. The plural instance data source also exposes it.
-* provider: Read `uid` on networks, subnets, security groups, VPC peerings, file stores, projects and VPC security group bindings.
-* provider: Set `on_create_timeout = "keep"` on instance groups, networks, subnets, security groups, VPC peerings and file stores to keep a timed-out create in state without taint. The next apply waits for the same object. The default stays `taint`.
-* provider: Networks, security groups, subnets, VPC peerings, file stores and projects derive a repeatable ID from an optional `create_token` when `id` is unset. Use a fresh token when replacing a resource whose ID was derived this way.
+* provider: Read `uid` on networks, subnets, security groups, VPC peerings, file stores, projects, and VPC security group bindings.
+* provider: Set `on_create_timeout = "keep"` on instance groups, networks, subnets, security groups, VPC peerings, and file stores to keep a timed-out create in state without taint. The next apply waits for the same object. The default stays `taint`.
+* provider: Networks, security groups, subnets, VPC peerings, file stores, and projects take an optional write-only `create_token`. Without an `id`, they derive a repeatable ID from it. After state loss, retry with the same token, scope, and parent so the provider can find and record the object. Use a fresh token when replacing a resource whose ID was derived this way.
 * resource/k0rdent_webhook_subscription: Read `disabled_at` when the platform turns off a subscription after delivery failures. The singular and plural webhook subscription data sources also expose it.
 * resource/k0rdent_security_group: Warn on every plan when a rule permits all protocols from any source to any destination.
-* provider: Warn at plan when a new network, subnet, security group, VPC peering, file store or project sets neither `id` nor `create_token`. A retry after an interrupted create can then create a second object.
+* provider: Warn during planning if the requested ID is in use and include the planned action in the warning. If a changed `id` belongs to another object, the apply now fails before it deletes this configuration's object. If this configuration also owns the object with the new `id`, the plan compares all of its settings first. While it's still changing, the apply refuses and deletes nothing.
+* provider: List objects that an interrupted v0.1.0 create may have left with a generated ID. Include the `id` and `adopt_uid` lines for recovering networks, subnets, security groups, file stores, and projects.
+* provider: The plan warns about what taking over an existing object removes, such as tags, node pool labels and taints, security groups and their rules, and file store consumers. If the same plan destroys the object at another address, the warning asks for a `moved` block.
+* resource/k0rdent_kubernetes_cluster: Replace a cluster whose create failed or was cancelled with the next normal plan, unless `on_failed` is `keep`. The provider requires evidence that cluster creation failed or was cancelled. Without it, apply fails with recovery instructions. After a lost state, the apply that finds such a cluster records it and fails, and the next plan replaces it. With `create_before_destroy`, remove that setting first.
 * ephemeral-resource/k0rdent_cluster_kubeconfig: Add an opt-in local relay that renews the platform token during the run.
 
 BUG FIXES:
 
-* resource/k0rdent_network: Refuse recovery by create token when EVPN DNS servers or MTU appear unexpectedly or the InfiniBand partition or PKey differs. The apply gives the import command and leaves state empty.
-* resource/k0rdent_kubernetes_cluster: Refuse recovery by create token when any node pool ID or count differs. The apply gives the import command and leaves state empty.
+* provider: Drop a row from state when a refresh finds another object under its ID. The plan lists both UIDs in a warning. The provider doesn't modify the replacement.
 * release tooling: Fail the release check when hardware coverage is missing for any resource kind the kind run omitted.
 * test tooling: Restrict the drift recorder to loopback Host values, require a new output file, and escape control characters in field diagnostics.
 * CI tooling: Quote paths and escape control characters in the lifecycle golden commit check.
@@ -76,45 +83,54 @@ BUG FIXES:
 * provider: Refresh a rejected cached access token and retry a read once after a 401. A write returns its 401.
 * provider: Fix Ctrl-C missing a read or plan that starts at the same moment. While the token endpoint gave no answer, the run could keep retrying for minutes and then blame the endpoint.
 * provider: Retry a token request after a 502, 503, 504, dropped connection, timeout or cut-off answer. One of these while a create waited used to fail the create and taint its object. If no token can be had, the create's error now says how to keep the object.
-* resource/k0rdent_kubernetes_cluster: Fix a retry with `create_token` refusing the cluster its own interrupted create made when `node_pool` leaves out a pool. A pool left out is accepted at the default count of the ClusterType version the cluster is bound to, and stays unmanaged.
-* provider: Fix the advice after a read fails while a create, a claim or a VPC security group binding waits, for example on an HTTP 500. The error said to apply again, which replaced the tainted object. It now gives the `terraform untaint` steps that keep it.
+* provider: Include `terraform untaint` steps in the error if a read fails while the provider waits for a create or a VPC security group binding, for example on HTTP 500. Applying again without untainting can replace the object.
 * provider: Fix `terraform destroy` failing at plan when an earlier destroy of an unfinished create was interrupted or timed out. It now waits for the delete already under way. An apply still refuses without a write.
-* resource/k0rdent_kubernetes_cluster, resource/k0rdent_network and resource/k0rdent_security_group: Fix a second address with the same `id` and `create_token` adopting the object another address in state holds. Removing the second address then deleted the object. The provider now refuses the second address before it sends a write.
-* resource/k0rdent_kubernetes_cluster, resource/k0rdent_network and resource/k0rdent_security_group: Fix renaming an object that has a `create_token` without a `moved` block sometimes deleting it. The old address's delete and the new address's claim now take turns, and a delete that waited for a claim removes its old address from state and sends nothing.
+* provider: Refuse a plan that would put one object at two addresses of a provider configuration. Removing either address would delete the object for both.
 * provider: Keep one operation's short deadline or cancellation from failing other operations that wait on the same token request or webhook subscription list.
-* resource/k0rdent_webhook_subscription: Recover an interrupted create only by the UUID from its accepted response. Verify and import the subscription when the response didn't identify it.
+* resource/k0rdent_webhook_subscription: Refuse a create that finds a subscription with the same URL and event types, and give the `adopt_uid` line that takes it over. After you set `adopt_uid`, the next apply rotates the signing secret to `secret_wo`. If it stops before it saves state, the next apply rotates again and ends the earlier secret at once. The plan and the error warn about that. See [taking over a webhook subscription](docs/guides/import.md#take-over-a-webhook-subscription).
 * provider: Keep the last verified identity and progress of an interrupted create so a later apply can resume it. Stop if the live object has a different UID, and report when the object has entered teardown.
 * provider: Preserve explicit import IDs when a refresh omits them. Finish a delete retry when a fresh ownership check confirms the object is gone.
 * provider: Finish offset-paged catalog reads when the final page is full and the API omits `totalCount`.
+* resource/k0rdent_kubernetes_cluster: Record the node counts after a scale that grew some pools and was then refused for others. If the provider can't read them, it warns that the counts in state can be stale.
 * resource/k0rdent_kubernetes_cluster: Report a failed or cancelled scale even if the cluster returns to `active`. Keep the node counts the platform reports.
-* resource/k0rdent_kubernetes_cluster: On saved-plan retry, skip an upgrade that already reached its target. Ask for a fresh plan when the live binding or pool counts no longer match the saved evidence.
+* resource/k0rdent_kubernetes_cluster: On saved-plan retry, skip an upgrade that already reached its target. Ask for a fresh plan when the live binding or pool counts no longer match the saved evidence. An operation that still ran at the plan, such as a step of a stopped upgrade or a stopped scale, may finish on the way to the configured version and counts.
+* resource/k0rdent_kubernetes_cluster: Stop the apply and request a new plan if changing a pool's size along with another setting would scale the pool differently from the plan or undo a resize made after planning.
+* resource/k0rdent_kubernetes_cluster: Wait for the interrupted apply's operation to finish before changing `display_name`, `description`, `tags`, `security_groups`, or `storage_ceiling_gib` along with other settings. Previously, the first attempt could fail while that operation was still running.
 * resource/k0rdent_kubernetes_cluster: Keep an unchanged version pin after a verified platform advance within the same ClusterType, and warn about the observed version.
-* resource/k0rdent_kubernetes_cluster: Keep polling through an HTTP 403 with no reason for up to 60 seconds. This applies while waiting on a create, scale, update, upgrade or delete the provider sent. `k0rdent_instance_group` does the same for its create and scale.
+* resource/k0rdent_kubernetes_cluster: Continue polling for up to 60s after an HTTP 403 response with no reason. This applies while waiting for a create, scale, update, upgrade, or delete requested by the provider. `k0rdent_instance_group` does the same for its create and scale.
 * resource/k0rdent_kubernetes_cluster: Reject invalid or cross-region `cluster_type` references at plan time. Send the path when the configuration uses a full URL. The same checks apply to `k0rdent_instance_group`.
 * resource/k0rdent_kubernetes_cluster: Wait for the VPC when the bound ClusterType version declares one. Keep the VPC ID in state during teardown so a destroy can resume after the VPC is gone. `k0rdent_instance_group` handles VPCs the same way.
 * resource/k0rdent_instance_group: Keep only configured pools in `node_pool`. Leaving a pool out stops managing it, and adding an existing pool can scale it in place. After a failed scale, record managed pool sizes using the counts the platform reports.
 * resource/k0rdent_file_store: Wait for provisioning to settle before editing a store. Retry consumer detach when a capacity change is still settling during destroy.
 * resource/k0rdent_network: Accept `"auto"` or VLAN IDs from `1` to `4094` at plan time. Let the fabric choose InfiniBand defaults when `index0` or `ip_over_ib` is unset.
 * resource/k0rdent_security_group: Warn when ingress and egress rules share a name.
+* resource/k0rdent_subnet: Reject an `address_pool` that isn't a pool path when planning a create or replacement. Full URLs and bare IDs aren't valid paths. Use the `self_link` of the `k0rdent_address_pool` data source. An existing subnet that names the same pool another way plans no change. See [subnet address pools](docs/guides/upgrade-to-0-2.md#subnet-address-pools).
 * resource/k0rdent_vpc_peering: Expose the observed peering state and warn about failed peerings in the resource and singular data source.
+* resource/k0rdent_vpc_peering: Take over a peering whose tags differ only in the provider's `default_tags`. The peering keeps its tags, because the API sets them only at create, and the plan warns.
+* resource/k0rdent_vpc_security_groups: Skip the write if the VPC read returns no UID or a UID that differs from the one in the plan.
 * resource/k0rdent_vpc_security_groups: Remember the accepted security group list when a wait is interrupted. Verify the settled list before the next edit and report differences without resending the earlier write.
 * data-source/k0rdent_webhook_deliveries: Read past repeated deliveries and warn if repeated cursors or a lack of progress leave the result short.
 * provider: Keep an object in state when a cancelled pipeline sends SIGTERM to the whole process group during its create. The next apply takes the object over instead of failing because it already exists.
+* resource/k0rdent_kubernetes_cluster: Reduce the cancellation delay when the platform stops responding during a version upgrade or after a failed operation. A delay of one to two minutes can let the pipeline kill the run before Terraform saves state.
 * provider: Reject endpoints that contain `@` in `endpoint` or `K0RDENT_ENDPOINT` to prevent embedded usernames or passwords. Omit the rejected endpoint from the error.
 * provider: Reject private keys supplied as public keys in `ssh_access` or `ssh_public_keys_wo` and omit the rejected key from the diagnostic.
-* resource/k0rdent_kubernetes_cluster, resource/k0rdent_network and resource/k0rdent_security_group: Show other changes made outside Terraform after something replaces the object's tags. The plan hid them when the provider's own create token tag was gone.
-* resource/k0rdent_kubernetes_cluster, resource/k0rdent_network and resource/k0rdent_security_group: Refuse to replace a tainted object whose create token tag no longer matches the recorded one. The new computed `create_token_digest` holds a digest of that token. After an upgrade, a refresh fills it.
-* resource/k0rdent_vpc_security_groups: Change or destroy a binding whose last change failed to apply. Both were refused, so a destroy left the cluster running. The next plan now sends the binding again instead of showing no changes.
-* resource/k0rdent_security_group: Change a group whose last rule change failed to apply. The next plan now sends the rules again instead of showing no changes.
-* resource/k0rdent_file_store: Change a store after a failed expansion or a failed consumer removal, and destroy it after a failed removal. After a failed expansion, `capacity_gib` can go back to the size before it. The next plan now sends the change again. A change or destroy sent while the platform repairs a grant by itself waits for it.
-* resource/k0rdent_kubernetes_cluster: Change `security_groups` on a cluster whose last group change, sent by Terraform, failed. The next plan now sends the groups again, unless `on_failed` is `keep` or the change was cancelled. If state has no record of that change, for example after a killed apply, an import or a change made outside Terraform, the apply refuses and gives the API request that finishes it.
-* resource/k0rdent_security_group: Fix the create failing with "Provider produced inconsistent result after apply" when a rule's `name` is empty, a prefix isn't in canonical form, such as `2001:DB8::/32`, or a port has leading zeros.
-* resource/k0rdent_kubernetes_cluster and resource/k0rdent_instance_group: Fix the create failing with "Provider produced inconsistent result after apply" when `sudo` or `display_name` in `ssh_access` is empty.
+* resource/k0rdent_kubernetes_cluster, resource/k0rdent_network, and resource/k0rdent_security_group: Show other changes made outside Terraform when the object's UID still matches but its create token tag is missing or has changed.
+* resource/k0rdent_kubernetes_cluster: Add the computed `create_token_digest`, a digest of the create token that the cluster carries. After an upgrade, a refresh fills it.
+* provider: Keep the existing object if its replacement refers to something that doesn't exist. This covers a subnet's `network`, a peering's `vpc`, a cluster's or instance group's `cluster_type`, a file store's `share_type` and consumers, and a cluster's `security_groups`. Before, apply deleted the object first and then couldn't create the new one. Now apply checks before the delete, sends nothing and keeps the row. Apply can check only what the plan already knows. It also skips a network, security group or file store consumer that the same plan creates and the configuration refers to by expression, since Terraform can create it after the delete.
+* resource/k0rdent_vpc_security_groups: Change or destroy a binding whose last change failed to apply. Both were refused, so a destroy left the cluster running. The next plan shows the pending repair. Apply resends the binding.
+* resource/k0rdent_security_group: Change a group whose last rule change failed to apply. The next plan shows the pending repair. Apply resends the rules.
+* resource/k0rdent_file_store: Change a store after a failed expansion or a failed consumer removal, and destroy it after a failed removal. The next apply retries the change in the plan. While the platform reports the last change as failed, `capacity_gib` can also go down, for example back to the size before an expansion that can't land. The plan warns about it. API v1.3.2 may accept any smaller size, because it doesn't record how much a store holds, so check what the store holds before you apply. A store whose last change worked still can't shrink. Taking over a store never lowers its size, so import the store first to lower it. A change or destroy sent while the platform repairs a grant by itself waits for it.
+* resource/k0rdent_kubernetes_cluster: Change `security_groups` on a cluster whose last group change, sent by Terraform, failed. Unless `on_failed` is `keep` or the change was cancelled, the next plan includes a retry and the provider resends the groups during apply. A version change in the same configuration follows once the cluster is `active`. If state has no record of that change, for example after a killed apply, an import or a change made outside Terraform, the apply fails without sending the groups and gives the API request that finishes the change. Send it only if you know that the group change is what failed. If the list is unchanged, and `on_failed` is `keep` or that change was cancelled, the apply sends nothing, exits 0 and warns without giving the request.
+* resource/k0rdent_kubernetes_cluster: Write the new `create_token` in the same apply if the cluster recovers from `failed`. If it stays `failed`, the error gives the platform's reason and the next step.
+* provider: Recover a missing UID after a cancelled v0.1.0 change. During the next plan, apply, or destroy, a refresh compares the live object with the saved fields. If they match, the provider can record the live UID and warn without an import. A match doesn't rule out a replacement with the same settings. The [0.2 upgrade guide](docs/guides/upgrade-to-0-2.md#recover-a-missing-uid-after-an-interrupted-v010-change) explains what it checks.
+* resource/k0rdent_kubernetes_cluster: Warn when `create_token` is set and a plan with `-refresh=false` over v0.1.0 state can't tell whether the cluster holds it.
+* resource/k0rdent_security_group: Prevent the error "Provider produced inconsistent result after apply" during creation when a rule's `name` is empty, a prefix uses a noncanonical form such as `2001:DB8::/32`, or a port has leading zeros.
+* resource/k0rdent_kubernetes_cluster and resource/k0rdent_instance_group: Prevent the error "Provider produced inconsistent result after apply" during creation when `sudo` or `display_name` in `ssh_access` is empty.
 
 DOCUMENTATION:
 
 * provider: Add [upgrade steps for 0.1.x](docs/guides/apply-lifecycle.md#upgrading-from-01x) and document how to recover an interrupted create or replace a resource.
-* resource/k0rdent_kubernetes_cluster: Show the [recovery module](docs/guides/import.md#recover-a-cluster-after-a-lost-runner) for importing before an unattended destroy.
+* resource/k0rdent_kubernetes_cluster: Use the [recovery module](docs/guides/import.md#recover-a-cluster-after-a-lost-runner) to record a cluster before an unattended destroy.
 * provider: Record the pinned API in the [support matrix](docs/guides/support-matrix.md).
 
 ## 0.1.0 (November 6, 2026)

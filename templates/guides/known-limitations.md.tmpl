@@ -267,7 +267,7 @@ state leaves the object on the platform. The next apply finds it:
   object over and records it.
 - Otherwise the apply fails with "already exists" and gives the `adopt_uid`
   line that takes the object over. That's the case for instance groups, for
-  a file store or project with an `id` of its own,
+  webhook subscriptions, for a file store or project with an `id` of its own,
   and for anything without a `create_token`.
 
 [How the provider identifies
