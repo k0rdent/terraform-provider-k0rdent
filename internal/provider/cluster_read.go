@@ -72,6 +72,7 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 	refresh.refreshSSHAccess(ctx, &state)
 	resp.Diagnostics.Append(recordFailed(ctx, resp.Private, state.State.ValueString(), state.failed)...)
 	if owned {
+		refreshGroupsExecution(ctx, req, resp, a.snapshot())
 		recordClusterRefreshMarker(ctx, req.Private, resp, state.State.ValueString())
 	}
 	if owned && resp.Private != nil && a.uid != "" {

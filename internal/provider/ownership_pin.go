@@ -14,6 +14,11 @@ import (
 )
 
 var tagsKey = privateKey[tagProof]{"ownership_digests", "the create token and receipt digests"}
+
+// nextTokenKey holds the digest of a create token from before the write that
+// puts it on the cluster until a read shows it there. An update that stops in
+// between, or loses the answer, would otherwise refuse its own token.
+var nextTokenKey = privateKey[string]{"next_token_digest", "the create token being written"}
 var importingKey = privateKey[bool]{"importing", "the explicit import request"}
 
 func pinCreate(ctx context.Context, p privateWriter, uid, token, receipt string, ds *diag.Diagnostics) {
@@ -27,6 +32,7 @@ type objectPin struct {
 	importID    string
 	proof       tagProof
 	learnToken  bool
+	nextToken   string // The digest of a token this state may have written.
 	updating    bool
 	keptFailure bool
 	// canAdoptOnly is set for a cluster, whose adopt_only also refuses an
@@ -83,6 +89,9 @@ func (p *objectPin) matchTags(got tagProof) error {
 	if p.learnToken {
 		p.proof.Token = got.Token
 		p.learnToken = false
+	}
+	if p.nextToken != "" && got.Token == p.nextToken {
+		p.proof.Token = got.Token
 	}
 	if got.Token != p.proof.Token {
 		return fmt.Errorf("the create token changed. The object's %q tag no longer holds the value state recorded. "+

@@ -126,6 +126,9 @@ func (r *fileStoreResource) waitForConsumerDetach(ctx context.Context, owned del
 			return gone, readErr
 		}
 		record(*got)
+		if !got.ConsumersDetached() && got.ChangeStopped() {
+			return false, platformRefusal{"the platform couldn't revoke every consumer" + unsettledGrants(*got)}
+		}
 		return got.ConsumersDetached(), nil
 	})
 	if err != nil {

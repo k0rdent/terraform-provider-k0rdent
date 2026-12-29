@@ -13,6 +13,7 @@ import (
 type fileStoreModel struct {
 	UID         types.String `tfsdk:"uid"`
 	settlement  createSettlement
+	undelivered bool
 	ID          types.String `tfsdk:"id"`
 	Region      types.String `tfsdk:"region"`
 	Project     types.String `tfsdk:"project"`

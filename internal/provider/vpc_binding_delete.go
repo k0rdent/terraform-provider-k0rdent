@@ -168,15 +168,3 @@ func destroyVerdict(live, lastRead, newer []string) bindingVerdict {
 		return bindingOurs
 	}
 }
-
-func sameBinding(lastRead []string) func(vpcapi.BindingObservation) error {
-	if lastRead == nil {
-		return nil
-	}
-	return func(current vpcapi.BindingObservation) error {
-		if !slices.Equal(current.Groups, lastRead) {
-			return changedBindingError{live: current.Groups, held: lastRead}
-		}
-		return nil
-	}
-}

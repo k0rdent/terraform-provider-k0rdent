@@ -11,6 +11,7 @@ import (
 func clusterPin(ctx context.Context, private privateState, h heldCluster, state clusterModel) *objectPin {
 	p := heldPin(ctx, private, h.target, h.id, h.uid)
 	p.canAdoptOnly = true
+	p.nextToken, _ = nextTokenKey.get(ctx, private)
 	if p.learnToken {
 		record := loadCreateRecord(ctx, private, h.uid)
 		p.learnToken = record.TagDigest == ""
@@ -46,6 +47,9 @@ func (c clusterRefresh) refreshClusterPin(ctx context.Context, a clusterAnswer, 
 		}
 	}
 	pinCreate(ctx, resp.Private, a.uid, token, receipt, &resp.Diagnostics)
+	if next, waiting := nextTokenKey.get(ctx, req.Private); waiting && (importing || next == receiptDigest(token)) {
+		resp.Diagnostics.Append(nextTokenKey.clear(ctx, resp.Private)...)
+	}
 	resp.Diagnostics.Append(importingKey.clear(ctx, resp.Private)...)
 	return !resp.Diagnostics.HasError(), true
 }
