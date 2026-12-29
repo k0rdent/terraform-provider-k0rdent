@@ -349,7 +349,7 @@ test-kind-pipeline: ## Exercise the pipeline suite against the local kind API
 test-kind-release: ## Verify the release candidate against kind under every required CLI
 	GOTOOLCHAIN=go$(RELEASE_GO_VERSION) go run ./internal/tools/release kind
 
-test-hardware-release: ## Run the ordered hardware tiers and write their release proof
+test-hardware-release: ## Run the required hardware tests and write their release proof. EXTRA_CLI_TESTS=1 adds the other CLI versions
 	GOTOOLCHAIN=go$(RELEASE_GO_VERSION) go run ./internal/tools/release hardware
 
 # The acceptance suite, the same command locally and in CI. TESTACC_FLAGS is
@@ -373,6 +373,9 @@ MATRIX_FLAGS = -args -matrix-record="$(MATRIX_RECORD)" $(if $(filter 1,$(TESTACC
 MATRIX_CHECK = go test ./internal/repocheck/ -count=1 -run '^TestTheTestingMatrixIsCurrent$$' -args -matrix-record="$(1)" $(if $(2),-canonical-matrix-record="$(2)")
 MATRIX_OFF     = $(if $(filter tofu,$(notdir $(TF_BIN))),OpenTofu skips some tests,$(if $(RUN)$(filter -run -run=% -skip -skip=%,$(TESTACC_FLAGS)),only some tests ran))
 
+# Holds the model of Terraform that the ownership table runs on to the CLI.
+OWNERSHIP_CELLS = TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/provider/ -count=1 -timeout 10m -run '^TestAccOwnership_'
+
 .PHONY: testacc
 testacc: ## Acceptance tests against the local fake, and check coverage gaps. RUN=<regexp> for some, TF_BIN=tofu for OpenTofu
 ifeq ($(TESTACC_HCL),1)
@@ -381,6 +384,7 @@ else
 	@tf="$$(command -v $(TF_BIN))" || { echo "testacc: $(TF_BIN) is not on PATH" >&2; exit 1; }; \
 	echo "testacc: $$("$$tf" version | head -1) at $$tf"; \
 	mkdir -p "$(dir $(MATRIX_RECORD))"; \
+	$(if $(MATRIX_OFF),,$(OWNERSHIP_CELLS) &&) \
 	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ -tags=testmatrix $(TESTACC_FLAGS) $(if $(RUN),-run '$(RUN)') $(if $(MATRIX_OFF),,$(MATRIX_FLAGS))
 	$(if $(MATRIX_OFF),@echo "testacc: coverage gaps not checked: $(MATRIX_OFF)",$(if $(filter 1,$(MATRIX_VERIFY))$(MATRIX_UPDATE),$(call MATRIX_CHECK,$(MATRIX_RECORD),$(CANONICAL_MATRIX_RECORD)) $(MATRIX_UPDATE),$(call MATRIX_CHECK,$(MATRIX_RECORD)) -matrix-gaps-only))
 endif

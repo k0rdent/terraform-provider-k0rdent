@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,6 +23,8 @@ const (
 // dispatcher's two checks.
 type releaseSequence struct {
 	dir, proof, tested string
+	// set is what the hardware run leaves out, or nil for a full run.
+	set *hardwareSet
 }
 
 func newReleaseSequence(t *testing.T) releaseSequence {
@@ -91,38 +94,49 @@ func (s releaseSequence) run(t *testing.T) {
 	kind, hardware := proofFixtures()
 	steps := map[string][]proofStepFixture{"kind": kind.Steps, proofHardware: hardware.Steps}
 	for _, environment := range []string{"kind", proofHardware} {
-		e := env{"RELEASE_PROOF_DIR": s.proof, "RELEASE_CLI_DIR": s.proof}
-		_, _, tree, err := releaseRunInputs(e, environment)
-		if err != nil {
-			t.Fatal(err)
+		s.runEnvironment(t, environment, steps[environment])
+	}
+}
+
+func (s releaseSequence) runEnvironment(t *testing.T, environment string, steps []proofStepFixture) {
+	t.Helper()
+	e := env{"RELEASE_PROOF_DIR": s.proof, "RELEASE_CLI_DIR": s.proof}
+	_, _, tree, err := releaseRunInputs(e, environment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := newReleaseReceipt(e, environment, tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if environment == proofHardware {
+		receipt.Set = s.set
+	}
+	for _, row := range steps {
+		if slices.ContainsFunc(receipt.Set.leftOut(), func(step stepNotRun) bool { return step.Step == row.Step }) {
+			continue
 		}
-		receipt, err := newReleaseReceipt(e, environment, tree)
-		if err != nil {
-			t.Fatal(err)
+		receipt.Steps = append(receipt.Steps, releaseProofRow{releaseStep: releaseStep{row.CLI, row.Step}, Status: row.Status, PoolGrowth: row.PoolGrowth, FakeDrift: row.FakeDrift})
+	}
+	// Each runner starts from its own clean checkout of the tested commit.
+	if environment == "kind" {
+		s.kindWalkthrough(t)
+		// The fixture's clock can repeat within a second.
+		raw, readErr := os.ReadFile(kindRecordFixture)
+		if readErr != nil {
+			t.Fatal(readErr)
 		}
-		for _, row := range steps[environment] {
-			receipt.Steps = append(receipt.Steps, releaseProofRow{releaseStep: releaseStep{row.CLI, row.Step}, Status: row.Status})
-		}
-		// Each runner starts from its own clean checkout of the tested commit.
-		if environment == "kind" {
-			s.kindWalkthrough(t)
-			// The fixture's clock can repeat within a second.
-			raw, readErr := os.ReadFile(kindRecordFixture)
-			if readErr != nil {
-				t.Fatal(readErr)
-			}
-			s.write(t, kindRecordFixture, string(raw)+"\n")
-		} else {
-			s.hardwareWalkthrough(t, "k0rdent_instance_group", "k0rdent_vpc_peering")
-		}
-		if err := writeReleaseReceipt(s.proof, receipt); err != nil {
-			t.Fatal(err)
-		}
-		if environment == "kind" {
-			testGit(t, s.dir, "stash", "-q")
-		} else {
-			testGit(t, s.dir, "stash", "pop", "-q")
-		}
+		s.write(t, kindRecordFixture, string(raw)+"\n")
+	} else if !slices.ContainsFunc(receipt.Set.leftOut(), func(step stepNotRun) bool { return step.Step == stepRest }) {
+		s.hardwareWalkthrough(t, "k0rdent_instance_group", "k0rdent_vpc_peering")
+	}
+	if err := writeReleaseReceipt(s.proof, receipt); err != nil {
+		t.Fatal(err)
+	}
+	if environment == "kind" {
+		testGit(t, s.dir, "stash", "-q")
+	} else {
+		testGit(t, s.dir, "stash", "pop", "-q")
 	}
 }
 
@@ -130,10 +144,15 @@ func (s releaseSequence) run(t *testing.T) {
 // dispatcher's record check and receipt check.
 func (s releaseSequence) dispatch(t *testing.T) (code int, output string, records error) {
 	t.Helper()
+	return s.dispatchAs(t, "v0.2.0")
+}
+
+func (s releaseSequence) dispatchAs(t *testing.T, tag string) (code int, output string, records error) {
+	t.Helper()
 	records = realapi.CheckRecord(s.dir, true, io.Discard)
-	testGit(t, s.dir, "tag", "-a", "-m", "v0.2.0", "v0.2.0")
-	commit := testGit(t, s.dir, "rev-parse", "v0.2.0^{commit}")
-	testGit(t, s.dir, "switch", "-qc", "release-proof-v0.2.0", "v0.2.0")
+	testGit(t, s.dir, "tag", "-a", "-m", tag, tag)
+	commit := testGit(t, s.dir, "rev-parse", tag+"^{commit}")
+	testGit(t, s.dir, "switch", "-qc", "release-proof-"+tag, tag)
 	for _, name := range []string{"kind.json", "hardware.json"} {
 		body, err := os.ReadFile(filepath.Join(s.proof, name))
 		if err != nil {
@@ -141,11 +160,11 @@ func (s releaseSequence) dispatch(t *testing.T) (code int, output string, record
 		}
 		s.write(t, proofDirectory+name, string(body))
 	}
-	s.commit(t, "Release proof for v0.2.0")
+	s.commit(t, "Release proof for "+tag)
 	proof := testGit(t, s.dir, "rev-parse", "HEAD")
 	testGit(t, s.dir, "update-ref", "refs/remotes/origin/main", commit)
-	testGit(t, s.dir, "update-ref", "refs/remotes/origin/release-proof-v0.2.0", proof)
-	code, output = proofCommitCase{dir: s.dir, commit: commit, evidence: proof}.verify(t, true, "release-operator")
+	testGit(t, s.dir, "update-ref", "refs/remotes/origin/release-proof-"+tag, proof)
+	code, output = proofCommitCase{dir: s.dir, commit: commit, evidence: proof}.verifyWithEnv(t, true, "release-operator", env{"RELEASE_TAG": tag})
 	return code, output, records
 }
 

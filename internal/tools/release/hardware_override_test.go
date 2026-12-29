@@ -17,8 +17,8 @@ const overrideTagFixture = "v0.2.0"
 const blockedReviewLogin = "fixture-reviewer"
 const blockedReviewName = "Riveth"
 const overrideFixture = `{"release":"v0.2.0","steps":[
-	{"cli":"terraform/1.15.5","step":"pipeline-recovery","reason":"Lab access expired."},
-	{"cli":"terraform/1.15.5","step":"pipeline-scale","reason":"The run stopped after recovery."}
+	{"cli":"terraform/1.15.5","step":"pipeline-shared","reason":"Lab access expired."},
+	{"cli":"terraform/1.16.7","step":"storage","reason":"The run stopped after recovery."}
 ]}`
 
 func writeOverrideTestRules(t *testing.T, repo string) {
@@ -43,7 +43,7 @@ func TestHardwareOverrideDocumentationKeepsPassRule(t *testing.T) {
 	t.Parallel()
 	doc := strings.Join(strings.Fields(string(readFile(t, "../../../TESTING.md"))), " ")
 	for _, text := range []string{
-		"Tiers 1 and 2 and the final sweep must pass on hardware.",
+		"Tier 1 and the final sweep must pass on hardware.",
 		"A provider failure blocks release.",
 		"An explicit override entry can excuse an individual step only if the release notes name it.",
 	} {
@@ -98,15 +98,15 @@ func TestHardwareDriverWritesAnApprovedPartialReceipt(t *testing.T) {
 	}
 	progressFile := filepath.Join(private, hardwareProgressFile)
 	proofFile := filepath.Join(private, hardwareProofFile)
-	const recovery = "pipeline-recovery"
+	const recovery = "pipeline-shared"
 	for _, step := range hardwareReleaseSteps(clis) {
 		switch step.Step {
-		case "pipeline-scale":
+		case "storage":
 			continue
 		case recovery:
 			driver.progress.Receipt.Steps = append(driver.progress.Receipt.Steps, releaseProofRow{releaseStep: step, Status: "failed"})
 		default:
-			driver.progress.Receipt.Steps = append(driver.progress.Receipt.Steps, releaseProofRow{releaseStep: step, Status: "passed"})
+			driver.progress.Receipt.Steps = append(driver.progress.Receipt.Steps, releaseProofRow{releaseStep: step, Status: "passed", PoolGrowth: fixtureGrowth(step.Step), FakeDrift: fixtureGrowth(step.Step)})
 		}
 	}
 	if err := writeHardwareJSON(progressFile, driver.progress); err != nil {
@@ -115,6 +115,12 @@ func TestHardwareDriverWritesAnApprovedPartialReceipt(t *testing.T) {
 	if err := startHardwareRelease(t.Context(), cfg, &report); err != nil {
 		t.Fatalf("could not finalize saved hardware run: %v", err)
 	}
+	checkApprovedProof(t, proofFile, repo, recovery)
+	checkRejectedOverrides(t, driver, cfg, progressFile, proofFile, approval, writeFixtureFile)
+}
+
+func checkApprovedProof(t *testing.T, proofFile, repo, recovery string) {
+	t.Helper()
 	var receipt proofRecordFixture
 	if err := json.Unmarshal(readFile(t, proofFile), &receipt); err != nil {
 		t.Fatal(err)
@@ -126,11 +132,16 @@ func TestHardwareDriverWritesAnApprovedPartialReceipt(t *testing.T) {
 		t.Errorf("receipt Go version %q, want %s", receipt.GoVersion, runtime.Version())
 	}
 	if !strings.Contains(string(receipt.Override), recovery) ||
-		!strings.Contains(string(receipt.Override), "pipeline-scale") ||
+		!strings.Contains(string(receipt.Override), "storage") ||
 		!strings.Contains(string(receipt.Override), "Lab access expired.") ||
 		slices.ContainsFunc(receipt.Steps, func(step proofStepFixture) bool { return step.Status != "passed" || step.Step == recovery }) {
 		t.Fatalf("receipt did not distinguish passed steps from the approval: %+v", receipt)
 	}
+}
+
+func checkRejectedOverrides(t *testing.T, driver *hardwareReleaseDriver, cfg env, progressFile, proofFile, approval string, writeFixtureFile func(string, []byte)) {
+	t.Helper()
+	var report bytes.Buffer
 	if err := os.Remove(proofFile); err != nil {
 		t.Fatal(err)
 	}
@@ -170,15 +181,16 @@ func TestSignedHardwareOverrideRequiresAnExactReleaseAndPassedSweep(t *testing.T
 		{name: "reason names a person", edit: strings.Replace(overrideFixture, "Lab access expired.", "Approved by "+blockedReviewName+" after the lab outage.", 1), want: "public text"},
 		{name: "missing approval", edit: "missing", want: "missing required step"},
 		{name: "wrong release", edit: strings.Replace(overrideFixture, overrideTagFixture, "v0.2.1", 1), want: "v0.2.0"},
-		{name: "incomplete approval", edit: `{"release":"v0.2.0","steps":[{"cli":"terraform/1.15.5","step":"pipeline-recovery","reason":"Lab access expired."}]}`, want: "pipeline-scale"},
-		{name: "overrides a passed step", edit: strings.Replace(overrideFixture, "pipeline-scale", "upgrade", 1), want: "upgrade"},
+		{name: "incomplete approval", edit: `{"release":"v0.2.0","steps":[{"cli":"terraform/1.15.5","step":"pipeline-shared","reason":"Lab access expired."}]}`, want: "storage"},
+		{name: "overrides a passed step", edit: strings.Replace(overrideFixture, "storage", "pipeline-core", 1), want: "pipeline-core"},
+		{name: "overrides upgrade", edit: strings.Replace(overrideFixture, "storage", "upgrade", 1), want: "the hardware upgrade cannot be overridden"},
 		{name: "failed sweep", failedSweep: true, want: "sweep"},
-		{name: "overrides sweep", edit: strings.Replace(overrideFixture, "pipeline-scale", "sweep", 1), want: "sweep"},
+		{name: "overrides sweep", edit: strings.Replace(overrideFixture, "storage", "sweep", 1), want: "sweep"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			fixture := syntheticProofCommit(t, func(_, hardware *proofRecordFixture) {
 				hardware.Steps = slices.DeleteFunc(hardware.Steps, func(step proofStepFixture) bool {
-					return step.Step == "pipeline-recovery" || step.Step == "pipeline-scale"
+					return step.Step == "pipeline-shared" || step.Step == "storage"
 				})
 				if row.failedSweep {
 					hardware.Steps[len(hardware.Steps)-1].Status = "failed"
@@ -206,9 +218,9 @@ func TestSignedHardwareOverrideRequiresAnExactReleaseAndPassedSweep(t *testing.T
 			encoded, ok := strings.CutPrefix(strings.TrimSpace(string(readFile(t, outputs))), "hardware_notes=")
 			var notes string
 			if !ok || json.Unmarshal([]byte(encoded), &notes) != nil ||
-				!strings.Contains(notes, "terraform/1.15.5 pipeline-recovery") ||
-				!strings.Contains(notes, "terraform/1.15.5 pipeline-scale") ||
-				!strings.Contains(notes, "pipeline-recovery - Lab access expired.") || strings.ContainsRune(notes, '\u2014') {
+				!strings.Contains(notes, "terraform/1.15.5 pipeline-shared") ||
+				!strings.Contains(notes, "terraform/1.16.7 storage") ||
+				!strings.Contains(notes, "pipeline-shared - Lab access expired.") || strings.ContainsRune(notes, '\u2014') {
 				t.Fatalf("release notes did not report the hardware gaps: %q", notes)
 			}
 		})

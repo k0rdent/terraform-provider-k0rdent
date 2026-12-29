@@ -128,7 +128,7 @@ func goSource(name string) bool { return strings.HasSuffix(name, ".go") }
 
 func providerInput(name string) bool {
 	return goSource(name) && !strings.Contains(name, "/") ||
-		paths("internal/provider/", "internal/createrun/", "internal/testmatrix/")(name)
+		paths("internal/provider/", "internal/testmatrix/")(name)
 }
 
 func emptySelection() selection {

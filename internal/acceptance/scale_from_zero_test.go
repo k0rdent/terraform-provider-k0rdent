@@ -19,6 +19,7 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 // A cluster created with an empty pool grows that pool, and shrinks it back
@@ -84,7 +85,7 @@ func assertReservedEmptyPoolGuard(t *testing.T, f emptyPoolCase, uid string, wan
 	trace := assertEmptyPoolRefusal(t, f.cli, f.path, f.grow)
 	assertClusterInstance(t, f.cli, uid, "active", false)
 	platformPoolsAre(t, f.path, want)
-	t.Logf("empty-pool guard on %s warned and refused before any cluster write", f.grow)
+	t.Logf(testmatrix.EmptyPoolGuardOnly+"%s warned and refused before any cluster write", f.grow)
 	if os.Getenv("ACC_REAL_PIPELINE_SCALE_PROBE") == "1" && !noReservations() {
 		probeEmptyPoolOnKind(t, f, trace)
 	}

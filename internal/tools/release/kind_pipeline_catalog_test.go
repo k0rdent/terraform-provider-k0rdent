@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
@@ -550,7 +551,7 @@ func (f kindPipelineFixture) runCases(ctx context.Context, cli string) error {
 		"ACC_REAL_CLUSTER_TYPE="+f.clusterType(), "ACC_REAL_WORKER_POOL="+kindFixtureGPU, "ACC_REAL_PIPELINE_PREFIX=acc-pipeline-"+f.Seed)
 	var selectors []string
 	if f.mode == kindFixtureKilledUpdate {
-		selectors = []string{pipelineCaseSelector(pipelineKilledUpdate)}
+		selectors = []string{pipelineCaseSelector(pipelineKilledUpdate), pipelineCaseSelector(testmatrix.PipelineKilledScaleTest)}
 		makeEnv = append(makeEnv, "ACC_REAL_PIPELINE_NODE_POOL=", "ACC_REAL_PIPELINE_SCALE_PROBE=0")
 	} else {
 		selectors = []string{
@@ -565,7 +566,13 @@ func (f kindPipelineFixture) runCases(ctx context.Context, cli string) error {
 			"ACC_REAL_PIPELINE_SCALE_BASE_POOL=cpu-worker", "ACC_REAL_PIPELINE_SCALE_CLUSTER_ID=acc-pipeline-"+f.Seed+"-scale",
 			`ACC_REAL_PIPELINE_NODE_POOL={"control-plane":{"node_count":3},"cpu-worker":{"node_count":1},"gpu-worker":{"node_count":2}}`)
 	}
-	for _, selector := range selectors {
+	for i, selector := range selectors {
+		if i > 0 && f.mode == kindFixtureKilledUpdate {
+			// The next cluster needs the servers the last one held.
+			if err := errors.Join(f.signin(ctx, f.Target), f.waitServers(ctx)); err != nil {
+				return err
+			}
+		}
 		cmd := exec.Command("make", "-j1", "testacc-kind", "TF_BIN="+cli, selector, "TESTACC_REAL_PARALLEL=1")
 		cmd.Env = makeEnv
 		cmd.Stdout, cmd.Stderr = f.out, f.out

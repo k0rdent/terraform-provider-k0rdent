@@ -57,6 +57,19 @@ func proofObject(dir, kind, object string) ([]byte, error) {
 	return proofGit(dir, exec.Command("git", noReplacementObjects, "cat-file", kind, "--", object))
 }
 
+// releaseTags lists the short names of every tag.
+func releaseTags(dir string) ([]string, error) {
+	refs, err := proofGit(dir, exec.Command("git", noReplacementObjects, "for-each-ref", "--format=%(refname)", "refs/tags/"))
+	if err != nil {
+		return nil, err
+	}
+	var tags []string
+	for _, ref := range strings.Fields(string(refs)) {
+		tags = append(tags, strings.TrimPrefix(ref, "refs/tags/"))
+	}
+	return tags, nil
+}
+
 func proofHasOnlyParent(dir, proof, tag string) (bool, error) {
 	// #nosec G204 -- proofGit checks the operation and pins the selected Git path to an absolute regular file. The proof is one revision after --end-of-options and the parent query is fixed.
 	parents, err := proofGit(dir, exec.Command("git", noReplacementObjects, "rev-list", "--parents", "-n", "1", gitRevisionBoundary, proof, "--"))

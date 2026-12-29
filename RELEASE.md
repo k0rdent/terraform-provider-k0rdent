@@ -263,12 +263,37 @@ command ignores saved Go settings. Each named test must report a pass.
       `ci/real-api/record.json`.
    4. Run `make test-hardware-release` against a landscape running that same API
       version. It writes `hardware.json`, and its `rest` step writes
-      `ci/real-api/hardware-record.json`.
+      `ci/real-api/hardware-record.json`. The upgrade from the previous
+      release runs first, in a resumed run too. If it fails on a cluster the
+      previous release created, nothing else runs. If the previous release
+      can't create that cluster in three tries, the step is `not proven`: the
+      other steps run, the upgrade is tried again at the end, and there's no
+      `hardware.json` until it passes. Fetch the previous release's tag
+      first, since the run compares the checkout with it. Every release runs
+      every step. That's the required set, and it's all the release needs. To
+      repeat the hardware tests on the other CLI versions too, run
+      `make test-hardware-release EXTRA_CLI_TESTS=1` in the same proof
+      directory. The results go into the same `hardware.json`, so commit the
+      receipts after that. A failed extra test blocks the dispatch until
+      `EXTRA_FAILURE_NOTES` records what it was.
+      `rest` passes on what the provider did. Its comparison of the fake with
+      the landscape is a second result, `fake_drift`, and there's no
+      `hardware.json` until both pass. To repeat only the comparison from the
+      saved recording, on the same tree and in the same proof directory, run
+      `make test-hardware-release JUDGE_FAKE_DRIFT=1 RUN_ID=rapi-hw-42` with the
+      run ID printed in the log for the proof's current passing `rest` attempt.
+      If the proof did not record a run ID, resume with `FROM=rest` before
+      repeating the comparison. A change to the fake or
+      to `ci/fake-drift-accepted.json` makes another tree, and that needs both
+      runs again.
    5. Merge one pull request that contains only those two records, exactly as
       the runs wrote them. The receipts still cover the merged commit. The
       dispatcher refuses an edited record and any other difference from the
       tested tree.
    6. Run `make real-api-record-release-check` on the merged commit, then tag it.
+
+   Every release runs `rest`, which writes a new hardware record. The previous
+   release's record doesn't count once the code it covers has changed.
 
    The kind record leaves some resource kinds to hardware. If `rest` waits for
    hardware or is overridden, the hardware record is missing and this check
@@ -496,7 +521,7 @@ command ignores saved Go settings. Each named test must report a pass.
 
 12. **Write the release notes** in the GitHub release's body. The job
     publishes it empty, or with the reasons for any hardware check that was
-    overridden. Editing the notes replaces the whole body, so start from the
+    overridden and any extra hardware test that failed. Editing the notes replaces the whole body, so start from the
     current one and keep those reasons:
 
     ```sh

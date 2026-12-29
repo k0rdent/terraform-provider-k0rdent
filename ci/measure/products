@@ -34,7 +34,6 @@ sdk              internal/k0rdent/**
 provider         main.go
 provider         main_test.go
 provider         internal/provider/**
-provider         internal/createrun/**
 provider         internal/tlsconfig/**
 provider         terraform-registry-manifest.json
 provider         testmatrix_enabled.go

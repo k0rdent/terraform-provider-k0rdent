@@ -25,7 +25,7 @@ func run(args []string, e env, stdout, stderr io.Writer) int {
 
 func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 	if len(args) == 0 {
-		stderr.Println("usage: release tag|registry-install|proof|proof-commit|record-binaries|artifacts|signatures|signing-reminder|hardware|kind|kind-pipeline-fixture ...")
+		stderr.Println("usage: release tag|registry-install|proof|proof-commit|record-binaries|artifacts|signatures|signing-reminder|hardware|hardware-quota|kind|kind-pipeline-fixture ...")
 		return 2
 	}
 	switch args[0] {
@@ -37,8 +37,24 @@ func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 		return verifyProofCommand(args[1:], e, stdout, stderr)
 	case "proof-commit":
 		return verifyProofCommitCommand(args[1:], e, "", githubQueries(e), stdout, stderr)
+	case "record-binaries":
+		return recordBinariesCommand(args, stderr)
+	case "artifacts":
+		return artifactsCommand(args, e, stdout, stderr)
+	case "signatures":
+		return signaturesCommand(args, e, stdout, stderr)
+	case "signing-reminder":
+		return signingReminderCommand(args, e, stdout, stderr)
+	}
+	return releaseCheckSubcommand(args, e, stdout, stderr)
+}
+
+func releaseCheckSubcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
+	switch args[0] {
 	case proofHardware:
 		return runReleaseCheck(args, e, stdout, stderr, startHardwareRelease)
+	case "hardware-quota":
+		return runReleaseCheck(args, e, stdout, stderr, showQuota)
 	case "kind":
 		return runReleaseCheck(args, e, stdout, stderr, startKindRelease)
 	case "kind-api-check":
@@ -49,14 +65,6 @@ func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 		return runReleaseCheckCommand(args[0], e, stdout, stderr, func(ctx context.Context, e env, out io.Writer) error {
 			return runKindPipelineFixtureCommand(ctx, args[1:], e, out)
 		})
-	case "record-binaries":
-		return recordBinariesCommand(args, stderr)
-	case "artifacts":
-		return artifactsCommand(args, e, stdout, stderr)
-	case "signatures":
-		return signaturesCommand(args, e, stdout, stderr)
-	case "signing-reminder":
-		return signingReminderCommand(args, e, stdout, stderr)
 	}
 	stderr.Printf("release: no subcommand %q\n", args[0])
 	return 2

@@ -304,61 +304,51 @@ func TestOpenHardwareJournalRefusesRelativeSymlink(t *testing.T) {
 func TestHardwareReleaseDecisionOrder(t *testing.T) {
 	t.Parallel()
 	steps := fixtureHardwareSteps()
-	var sequence []releaseStep
-	action := func(_ context.Context, step releaseStep) error {
-		sequence = append(sequence, step)
-		return nil
-	}
-	journal := func(row releaseProofRow, _ error) error {
-		if row.Status != proofPassed {
-			t.Errorf("unexpected status %+v", row)
-		}
-		return nil
-	}
-	if err := runHardwareRelease(t.Context(), steps, nil, "", action, journal); err != nil {
+	run := &scriptedRun{}
+	if err := run.start(t, "", nil); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(sequence, steps) {
-		t.Fatalf("ran %v, want %v", sequence, steps)
+	if !slices.Equal(run.executed, steps) {
+		t.Fatalf("ran %v, want %v", run.executed, steps)
 	}
 	var tiers []int
-	for _, step := range sequence {
+	for _, step := range run.executed {
+		if row := run.row(step); row.Status != proofPassed {
+			t.Errorf("unexpected status %+v", row)
+		}
 		tiers = append(tiers, hardwareTier(step))
 	}
-	if want := []int{1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3, 0}; !slices.Equal(tiers, want) {
+	if want := []int{1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 0}; !slices.Equal(tiers, want) {
 		t.Fatalf("tiers %v, want %v", tiers, want)
 	}
 }
 
 func TestHardwareCapacityIsCheckedForEveryCreatingStage(t *testing.T) {
 	t.Parallel()
-	for _, step := range fixtureHardwareSteps() {
-		if checksHardwareCapacity(step) != (step.Step != stepSweep) {
-			t.Errorf("%s has incorrect capacity check", stageName(step))
+	for _, step := range append(fixtureHardwareSteps(), releaseStep{"terraform/1.17.2", stepSmoke}) {
+		run := &scriptedRun{full: true}
+		var err error
+		if step.Step == stepSweep {
+			err = (&hardwareRun{runner: run, journal: run.journal}).sweep(t.Context(), step)
+		} else {
+			_, err = runHardwareStep(t.Context(), run, step)
+		}
+		refused := errors.Is(err, errHardwareCapacityInsufficient) && len(run.executed) == 0
+		if refused == (step.Step == stepSweep) {
+			t.Errorf("%s on a full landscape ran %v and returned %v", stageName(step), run.executed, err)
 		}
 	}
 }
 
-func TestDeferredPipelineChecksCapacityThroughDriver(t *testing.T) {
-	makeDir := t.TempDir()
-	marker := filepath.Join(t.TempDir(), "make-called")
-	script := "#!/bin/sh\n: > \"$MAKE_MARKER\"\n"
-	if err := os.WriteFile(filepath.Join(makeDir, "make"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	path := makeDir + string(os.PathListSeparator) + os.Getenv("PATH")
-	t.Setenv("PATH", path)
-	t.Setenv("MAKE_MARKER", marker)
-	t.Setenv("REAL_API_VERSION", "v1.3.0")
-	settings := env{"PATH": path, "MAKE_MARKER": marker}
-	var report bytes.Buffer
-	driver := hardwareReleaseDriver{do: settings, directory: t.TempDir(), cliDir: t.TempDir(), report: &report}
-	err := driver.run(t.Context(), releaseStep{CLI: "terraform/1.17.2", Step: stepPipeline})
+func TestExtraTestChecksCapacityThroughDriver(t *testing.T) {
+	driver := hardwarePlatformDriver(t, 3, 0)
+	delete(driver.do, "REAL_API_ORGANIZATION_ID")
+	_, err := runHardwareStep(t.Context(), driver, releaseStep{CLI: "terraform/1.17.2", Step: pipelineTestPrefix + "AdoptBeforeDestroy"})
 	if err == nil || !strings.Contains(err.Error(), "REAL_API_ORGANIZATION_ID and K0RDENT_PROJECT must be organization and project IDs") {
-		t.Fatalf("deferred pipeline returned %v, want the quota configuration error", err)
+		t.Fatalf("the extra test returned %v, want the quota configuration error", err)
 	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("deferred pipeline invoked make despite the quota error: %v", err)
+	if _, err := os.Stat(driver.do["CALLS"]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the extra test invoked make despite the quota error: %v", err)
 	}
 }
 
@@ -420,104 +410,85 @@ func TestHardwareReleaseSweepsAfterFailureAndCancellation(t *testing.T) {
 	steps := fixtureHardwareSteps()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	firstSmoke := slices.Index(steps, releaseStep{CLI: "terraform/1.17.2", Step: stepSmoke})
-	failure := errors.New("smoke interrupted")
-	var executed []releaseStep
-	action := func(ctx context.Context, step releaseStep) error {
-		executed = append(executed, step)
-		if step == steps[firstSmoke] {
-			cancel()
-			return failure
-		}
-		return ctx.Err()
-	}
-	var logged []releaseProofRow
-	journal := func(row releaseProofRow, _ error) error {
-		logged = append(logged, row)
-		return nil
-	}
-	if err := runHardwareRelease(ctx, steps, nil, "", action, journal); !errors.Is(err, failure) {
+	failing := slices.IndexFunc(steps, func(step releaseStep) bool { return step.Step == stepPipelineRecovery })
+	failure := errors.New("recovery interrupted")
+	run := &scriptedRun{results: map[releaseStep][]error{steps[failing]: {failure}}, before: map[releaseStep]func(){steps[failing]: cancel}}
+	if err := run.startWith(ctx, "", nil); !errors.Is(err, failure) {
 		t.Fatalf("run error %v, want %v", err, failure)
 	}
-	want := append(slices.Clone(steps[:firstSmoke+1]), steps[len(steps)-1])
-	if !slices.Equal(executed, want) {
-		t.Fatalf("ran %v, should stop after smoke and sweep: %v", executed, want)
+	want := append(slices.Clone(steps[:failing+1]), steps[len(steps)-1])
+	if !slices.Equal(run.executed, want) {
+		t.Fatalf("ran %v, should stop after recovery and sweep: %v", run.executed, want)
 	}
-	if len(logged) != len(steps) || logged[firstSmoke].Status != "failed" || logged[firstSmoke+1].Status != "skipped" ||
-		logged[len(logged)-1].Status != proofPassed {
-		t.Fatalf("incomplete failure and sweep journal: %+v", logged)
+	if len(run.rows) != len(steps) || run.rows[failing].Status != proofFailed || run.rows[failing+1].Status != proofSkipped ||
+		run.rows[len(run.rows)-1].Status != proofPassed {
+		t.Fatalf("incomplete failure and sweep journal: %+v", run.rows)
 	}
 }
 
 func TestHardwareTierThreeRecordsCapacityThenContinuesToSweep(t *testing.T) {
 	t.Parallel()
 	steps := fixtureHardwareSteps()
-	waiting := slices.Index(steps, releaseStep{CLI: "terraform/1.17.2", Step: stepPipeline})
-	var rows []releaseProofRow
-	err := runHardwareRelease(t.Context(), steps, nil, "", func(_ context.Context, step releaseStep) error {
-		if step == steps[waiting] {
-			return errHardwareCapacityInsufficient
-		}
-		return nil
-	}, func(row releaseProofRow, _ error) error {
-		rows = append(rows, row)
-		return nil
-	})
-	if err != nil || len(rows) != len(steps) {
-		t.Fatalf("release returned %v with results %v", err, rows)
+	waiting := slices.IndexFunc(steps, func(step releaseStep) bool { return step.Step == stepStorage })
+	run := &scriptedRun{results: map[releaseStep][]error{steps[waiting]: {errHardwareCapacityInsufficient}}}
+	if err := run.start(t, "", nil); err != nil || len(run.rows) != len(steps) {
+		t.Fatalf("release returned %v with results %v", err, run.rows)
 	}
-	if !qualifiesForHardwareWait(rows[waiting]) || rows[waiting+1].Status != proofPassed || rows[len(rows)-1].Status != proofPassed {
-		t.Fatalf("failed to record and continue after the hardware wait: %v", rows)
+	if !qualifiesForHardwareWait(run.rows[waiting]) || run.rows[waiting+1].Status != proofPassed || run.rows[len(run.rows)-1].Status != proofPassed {
+		t.Fatalf("failed to record and continue after the hardware wait: %v", run.rows)
 	}
 }
 
 func TestHardwareReleaseResumesOnlyAfterPassedPrerequisites(t *testing.T) {
 	t.Parallel()
 	steps := fixtureHardwareSteps()
-	firstSmoke := slices.Index(steps, releaseStep{CLI: "terraform/1.17.2", Step: stepSmoke})
-	from := stageName(steps[firstSmoke])
-	var previous []releaseProofRow
-	for _, step := range steps[1 : firstSmoke-1] {
-		previous = append(previous, releaseProofRow{releaseStep: step, Status: proofPassed})
+	resumed := slices.IndexFunc(steps, func(step releaseStep) bool { return step.Step == stepStorage })
+	previous := passedRows(steps[1 : resumed-1])
+	refused := &scriptedRun{}
+	if err := refused.start(t, stepStorage, previous); err == nil || len(refused.executed) > 0 {
+		t.Fatalf("accepted a resume without upgrade-scale proof: steps %v, error %v", refused.executed, err)
 	}
-	var executed []releaseStep
-	action := func(_ context.Context, step releaseStep) error {
-		executed = append(executed, step)
-		return nil
-	}
-	journal := func(releaseProofRow, error) error { return nil }
-	if err := runHardwareRelease(t.Context(), steps, previous, from, action, journal); err == nil || len(executed) > 0 {
-		t.Fatalf("accepted a resume without pipeline proof: steps %v, error %v", executed, err)
-	}
-	previous = append(previous, releaseProofRow{releaseStep: steps[firstSmoke-1], Status: proofPassed})
-	if err := runHardwareRelease(t.Context(), steps, previous, from, action, journal); err != nil {
+	run := &scriptedRun{}
+	if err := run.start(t, stepStorage, passedRows(steps[1:resumed])); err != nil {
 		t.Fatal(err)
 	}
-	want := append([]releaseStep{steps[0]}, steps[firstSmoke:]...)
-	if !slices.Equal(executed, want) {
-		t.Fatalf("resumed with %v, want %v", executed, want)
+	if want := append([]releaseStep{steps[0], upgradeStep}, steps[resumed:]...); !slices.Equal(run.executed, want) {
+		t.Fatalf("resumed with %v, want %v", run.executed, want)
 	}
 }
 
+// The hardware steps split the upgrade tests between them, and kind runs all of
+// it in one. An inherited DIRS can't narrow either.
 func TestReleaseUpgradeRunsTheFullSuiteWithAReleaseDeadline(t *testing.T) {
+	const (
+		upgrade = "UPGRADE_RUN=TestAccPipeline_UpgradeFromPreviousRelease"
+		cluster = "UPGRADE_RUN=TestAccPipeline_PreviousReleaseCluster"
+	)
+	hardware := func(step string) func(context.Context, *hardwareReleaseDriver) error {
+		return func(ctx context.Context, driver *hardwareReleaseDriver) error {
+			_, err := runHardwareStep(ctx, driver, releaseStep{CLI: hardwareTerraform, Step: step})
+			return err
+		}
+	}
 	for _, tc := range []struct {
 		name string
 		run  func(context.Context, *hardwareReleaseDriver) error
+		want []string
+		wait string
 	}{
-		{"hardware", func(ctx context.Context, driver *hardwareReleaseDriver) error {
-			return driver.run(ctx, releaseStep{CLI: hardwareTerraform, Step: stepUpgrade})
-		}},
+		{"hardware first step", hardware("upgrade"), []string{cluster, "DIRS=cluster", "UPGRADE_EXCEPT="}, "40h"},
+		{"hardware other directories", hardware("upgrade-walkthroughs"), []string{upgrade, "DIRS=", "UPGRADE_EXCEPT=cluster full network"}, "40h"},
 		{"kind", func(ctx context.Context, driver *hardwareReleaseDriver) error {
 			_, err := runKindReleaseStep(ctx, driver, "localhost", releaseStep{CLI: hardwareTerraform, Step: stepUpgrade})
 			return err
-		}},
+		}, []string{"UPGRADE_RUN=", "DIRS=", "UPGRADE_EXCEPT="}, "24h"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			directory := t.TempDir()
 			record := filepath.Join(directory, "make-args")
 			makeScript := "#!/bin/sh\n" +
 				"printf '%s\\n' \"$@\" > \"$RECORD_ARGS\"\n" +
-				"printf '%s\\n' '    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/cluster (1.2s)'\n"
+				"cat <<'RESULTS'\n" + upgradePassLog() + "RESULTS\n"
 			if err := os.WriteFile(filepath.Join(directory, "make"), []byte(makeScript), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -527,32 +498,40 @@ func TestReleaseUpgradeRunsTheFullSuiteWithAReleaseDeadline(t *testing.T) {
 			driver.do["PATH"] = path
 			driver.do["RECORD_ARGS"] = record
 			driver.do["REAL_API_CONFIRM"] = "hardware.invalid"
-			driver.do["DIRS"] = "cluster"
+			driver.do["DIRS"] = "full"
 			if err := tc.run(t.Context(), driver); err != nil {
 				t.Fatal(err)
 			}
 			args := strings.Fields(strings.ReplaceAll(string(readFile(t, record)), "\n", " "))
 			raw := string(readFile(t, record))
-			if !strings.Contains(raw, "TESTACC_FLAGS=-count=1 -timeout 24h -parallel 8 -v\n") {
+			if !strings.Contains(raw, "TESTACC_FLAGS=-count=1 -timeout "+tc.wait+" -parallel 8 -v\n") {
 				t.Errorf("make arguments lack the release timeout and verbose flags: %q", args)
 			}
-			if !strings.Contains(raw, "DIRS=\n") || strings.Contains(raw, "DIRS=cluster\n") {
-				t.Errorf("make arguments did not explicitly clear DIRS: %q", args)
+			var selected []string
+			for line := range strings.SplitSeq(raw, "\n") {
+				if name, _, _ := strings.Cut(line, "="); name == "UPGRADE_RUN" || name == "DIRS" || name == "UPGRADE_EXCEPT" {
+					selected = append(selected, line)
+				}
+			}
+			if !slices.Equal(selected, tc.want) {
+				t.Errorf("make selected %q, want %q", selected, tc.want)
 			}
 		})
 	}
 }
 
+const partsOffPassed = "    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/full-everything/optional-parts-off (1s)\n"
+
 func TestHardwareUpgradeRecordsStorageSkip(t *testing.T) {
-	t.Parallel()
-	driver := hardwareReleaseDriver{directory: t.TempDir(), report: io.Discard}
 	log := "    upgrade_test.go:12: " + realapi.UpgradeStorageSkip + "\n" +
-		"    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/cluster (1.2s)\n"
-	if err := driver.verifyReleaseTestLog(stepUpgrade, strings.NewReader(log), nil); err != nil {
+		"    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/full-everything (1.2s)\n    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/full-everything/destroy-without-token (1s)\n" + partsOffPassed
+	driver, _ := previousReleaseMake(t, log)
+	step := releaseStep{CLI: hardwareTerraform, Step: stepUpgradeWalkthroughs}
+	passed, err := runHardwareStep(t.Context(), driver, step)
+	if err != nil {
 		t.Fatal(err)
 	}
-	step := releaseStep{CLI: hardwareTerraform, Step: stepUpgrade}
-	if err := driver.record(releaseProofRow{releaseStep: step, Status: proofPassed}, nil); err != nil {
+	if err := driver.record(passed, nil); err != nil {
 		t.Fatal(err)
 	}
 	row := driver.progress.Receipt.Steps[0]
@@ -565,6 +544,13 @@ func TestHardwareUpgradeRecordsStorageSkip(t *testing.T) {
 func TestReleaseDoesNotCreditSkippedOrMissingCases(t *testing.T) {
 	t.Parallel()
 	var driver hardwareReleaseDriver
+	const (
+		partial  = "coverage not checked: DIRS runs only some directories\n"
+		workflow = "    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/cluster/token-adoption-and-destroy (1.2s)\n"
+		scale    = "    --- PASS: TestAccPipeline_ScaleAClusterFromThePreviousRelease/walkthrough/cluster/scale-token-move-and-destroy (1.2s)\n    --- PASS: TestAccPipeline_ScaleAClusterFromThePreviousRelease/walkthrough/cluster/scale-token-move-and-destroy/resize-without-token (1s)\n"
+		others   = partsOffPassed + "    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/full-everything (1.2s)\n    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/full-everything/destroy-without-token (1s)\n"
+	)
+	oldCluster := "--- PASS: " + strings.Join(upgradeReleaseCases[stepUpgrade], " (1s)\n--- PASS: ") + " (1s)\n"
 	cases := []struct {
 		stage  string
 		report string
@@ -578,8 +564,19 @@ func TestReleaseDoesNotCreditSkippedOrMissingCases(t *testing.T) {
 		{"smoke", "    --- PASS: TestAccCluster_AbsoluteClusterTypeCreates/cluster (1.2s)\n", true},
 		{"smoke", "    --- PASS: TestAccAnAbsoluteClusterTypeCreates/cluster (1.2s)\n", false},
 		{"smoke", "--- PASS: TestAccCluster_AbsoluteClusterTypeCreates/instance_group (1.2s)\n", false},
-		{"upgrade", "    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/cluster (1.2s)\n", true},
-		{"upgrade", "coverage not checked: DIRS runs only some directories\n    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/cluster (1.2s)\n", false},
+		{"upgrade", partial + oldCluster, true},
+		{"upgrade", workflow, false},
+		{"upgrade", strings.Replace(oldCluster, "--- PASS: TestAccPipeline_PreviousReleaseCluster/walkthrough/cluster/one-cluster/resize", "--- SKIP: TestAccPipeline_PreviousReleaseCluster/walkthrough/cluster/one-cluster/resize", 1), false},
+		{"upgrade", "    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/cluster (1.2s)\n", false},
+		{"networks", "    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/network (1s)\n" + partial, true},
+		{"networks", partial, false},
+		{"upgrade-walkthroughs", others, true},
+		{"upgrade-walkthroughs", partial + others, false},
+		{"upgrade-walkthroughs", workflow, false},
+		{"kind upgrade", workflow + scale, true},
+		{"kind upgrade", workflow, false},
+		{"kind upgrade", scale, false},
+		{"kind upgrade", partial + workflow + scale, false},
 	}
 	index := []string{"TestAccPipeline_RetryWhileCreating", "TestAccPipeline_RecoverAfterRunnerLoss"}
 	for _, c := range cases {
@@ -619,21 +616,48 @@ func TestHardwareSmokeSelectsAnExistingAcceptanceCase(t *testing.T) {
 	}
 }
 
-func TestTierDecisionsAreWrittenAtEachBoundary(t *testing.T) {
+// Steps end in any order, so a tier is settled by whichever of its steps ends
+// last.
+func TestTierDecisionsAreWrittenOnceATierIsComplete(t *testing.T) {
 	t.Parallel()
 	driver := hardwareReleaseDriver{steps: fixtureHardwareSteps()}
-	firstSmoke := slices.Index(driver.steps, releaseStep{CLI: "terraform/1.17.2", Step: stepSmoke})
-	for _, step := range driver.steps[:firstSmoke] {
-		driver.progress.Receipt.Steps = append(driver.progress.Receipt.Steps, releaseProofRow{releaseStep: step, Status: proofPassed})
+	passed := passedRows(driver.steps)
+	keep := func(names ...string) releaseProofRow {
+		var last releaseProofRow
+		for _, row := range passed {
+			if slices.Contains(names, row.Step) {
+				driver.keepRow(row)
+				last = row
+			}
+		}
+		return last
 	}
-	if decision := driver.tierDecision(driver.steps[0]); decision != "" {
-		t.Fatalf("preflight alone records a tier decision: %s", decision)
+	late := stepUpgradeWalkthroughs
+	early := slices.DeleteFunc(append(slices.Clone(tierOneHardwareStages), stepStorage, stepRest), func(name string) bool { return name == late })
+	if decision := driver.tierDecision(keep(early...)); decision != "" {
+		t.Fatalf("a tier was settled without %s: %s", late, decision)
 	}
-	if decision := driver.tierDecision(driver.steps[firstSmoke-1]); !strings.Contains(decision, "passed") {
-		t.Fatalf("missing Tier 1 passing decision: %s", decision)
+	failed := releaseProofRow{releaseStep: keep(late).releaseStep, Status: proofFailed}
+	driver.keepRow(failed)
+	if decision := driver.tierDecision(failed); !strings.Contains(decision, "Tier 1 is incomplete") {
+		t.Fatalf("missing Tier 1 incomplete decision: %s", decision)
 	}
-	if decision := driver.tierDecision(releaseStep{CLI: "tofu/1.13.11", Step: stepSmoke}); !strings.Contains(decision, "Tier 2 is incomplete") {
-		t.Fatalf("missing Tier 2 incomplete decision: %s", decision)
+	decision := driver.tierDecision(keep(late))
+	for _, want := range []string{"The required pipeline and state upgrade passed.", "Every required hardware step passed."} {
+		if !strings.Contains(decision, want) {
+			t.Errorf("the last step to pass settled %q, want %q in it", decision, want)
+		}
+	}
+	waiting := releaseProofRow{releaseStep: keep(stepStorage).releaseStep, Status: proofFailed, WaitingForHardware: true, Reason: "no share types"}
+	driver.keepRow(waiting)
+	if decision := driver.tierDecision(waiting); !strings.Contains(decision, "waiting on hardware for storage") {
+		t.Errorf("a step that waits settled %q", decision)
+	}
+	missing := keep(stepRest)
+	missing.PoolGrowth = ""
+	driver.keepRow(missing)
+	if decision := driver.tierDecision(waiting); decision != "" {
+		t.Errorf("settled without a worker growth result: %q", decision)
 	}
 }
 
@@ -645,6 +669,7 @@ func TestKindPipelineDispatchUsesRequiredCatalogs(t *testing.T) {
 		{"TestAccPipeline_DeleteWithARefusedVersion", ""},
 		{"TestAccPipeline_UnansweredWrite", ""},
 		{"TestAccPipeline_KilledUpdate", kindFixtureKilledUpdate},
+		{"TestAccPipeline_KilledScaleFromZero", kindFixtureKilledUpdate},
 		{scale, kindFixtureRun},
 		{pipelineFailedCreate + "/adopt-destroy", kindFixtureRun},
 		{variant, kindFixtureRun},

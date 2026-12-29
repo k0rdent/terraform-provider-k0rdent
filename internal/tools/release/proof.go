@@ -11,8 +11,11 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareset"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 const hardwareTerraform = "terraform/1.15.5"
@@ -23,13 +26,13 @@ const treeReceiptVersion = 2
 const sourceReceiptVersion = 3
 
 const (
-	stepPreflight = "preflight"
-	stepUpgrade   = "upgrade"
+	stepPreflight = hardwareset.Preflight
+	stepUpgrade   = hardwareset.Upgrade
 	stepPipeline  = "pipeline"
 	stepSmoke     = "smoke"
-	stepStorage   = "storage"
-	stepRest      = "rest"
-	stepSweep     = "sweep"
+	stepStorage   = hardwareset.Storage
+	stepRest      = hardwareset.Rest
+	stepSweep     = hardwareset.Sweep
 	proofHardware = "hardware"
 	httpsScheme   = "https"
 )
@@ -43,7 +46,14 @@ type releaseReceipt struct {
 	Source      string            `json:"source,omitempty"`
 	Record      string            `json:"record,omitempty"`
 	Steps       []releaseProofRow `json:"steps"`
-	Override    *hardwareOverride `json:"override,omitempty"`
+	// APIVersion is what the platform reported from the first step to the last.
+	APIVersion string            `json:"api_version,omitempty"`
+	Override   *hardwareOverride `json:"override,omitempty"`
+	// Set is the part of the required set that this release runs. Without it the
+	// receipt has to hold every step.
+	Set *hardwareSet `json:"set,omitempty"`
+	// Extra holds the results of the extra set. The proof is complete without it.
+	Extra []extraProofRow `json:"extra,omitempty"`
 }
 
 func (r releaseReceipt) checkGoVersion(dir, rev string) error {
@@ -79,10 +89,18 @@ type releaseStep struct {
 
 type releaseProofRow struct {
 	releaseStep
-	Status             string `json:"status"`
-	Reason             string `json:"reason,omitempty"`
+	Status     string `json:"status"`
+	Reason     string `json:"reason,omitempty"`
+	PoolGrowth string `json:"pool_growth,omitempty"`
+	// FakeDrift is the verdict on the recordings that rest made. It never
+	// changes Status, and a release needs both.
+	FakeDrift          string `json:"fake_drift,omitempty"`
 	WaitingForHardware bool   `json:"waiting_for_hardware,omitempty"`
 	WaitingForPlatform int    `json:"waiting_for_platform,omitempty"`
+	// restRunID travels with the attempt's result into hardware progress.
+	restRunID string
+	// started is when the step's first case began. Only the journal uses it.
+	started time.Time
 }
 
 const acceptWaitingHardware = "ACCEPT_TIER_3_HARDWARE_WAIT"
@@ -97,18 +115,16 @@ func verifyProofCommand(args []string, e env, stdout, stderr *cliout.Writer) int
 		return os.ReadFile(receipts[environment])
 	}
 	clis, err := requiredReleaseCLIs(args[1])
-	var notes string
+	var hardware releaseReceipt
 	if err == nil {
-		notes, err = verifyReleaseProof(args[0], "", e["RELEASE_TAG"], clis, read, e[acceptWaitingHardware] == "1")
+		hardware, err = verifyReleaseProof(args[0], "", e["RELEASE_TAG"], clis, read, e[acceptWaitingHardware] == "1")
 	}
 	if err != nil {
 		stderr.Printf("release proof: %v\n", err)
 		return 1
 	}
 	stdout.Printf("Kind and hardware receipts cover commit %s.\n", args[0])
-	if notes != "" {
-		stdout.Printf("%s", notes)
-	}
+	stdout.Printf("%s%s%s", hardware.releaseNotes(), hardware.Set.report(), extraReport(hardware.Extra, hardwareExtraSteps(clis)))
 	return 0
 }
 
@@ -117,28 +133,39 @@ var cliPatchVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|
 
 type proofReceiptReader func(environment string) ([]byte, error)
 
-func verifyReleaseProof(commit, dir, tag string, clis []string, read proofReceiptReader, acceptWait bool) (string, error) {
+// verifyReleaseProof returns the hardware receipt once both receipts prove the
+// release.
+func verifyReleaseProof(commit, dir, tag string, clis []string, read proofReceiptReader, acceptWait bool) (releaseReceipt, error) {
+	var none releaseReceipt
 	if !proofCommit.MatchString(commit) {
-		return "", errors.New("expected the full tag commit SHA")
+		return none, errors.New("expected the full tag commit SHA")
 	}
 	kind, err := readReleaseReceipt(read, dir, "kind", commit)
 	if err != nil {
-		return "", err
+		return none, err
 	}
-	if kind.Override != nil {
-		return "", errors.New("kind receipts cannot contain a hardware override")
+	if kind.Override != nil || kind.Set != nil || len(kind.Extra) != 0 {
+		return none, errors.New("kind receipts cannot contain a hardware override, a hardware set or extra hardware tests")
 	}
 	if stepsErr := verifyReceiptSteps("kind", kind.Steps, kindReleaseSteps(clis), false); stepsErr != nil {
-		return "", stepsErr
+		return none, stepsErr
 	}
 	hardware, err := readReleaseReceipt(read, dir, proofHardware, commit)
 	if err != nil {
-		return "", err
+		return none, err
 	}
-	if err := verifyHardwareReceipt(hardware, hardwareReleaseSteps(clis), tag, dir, acceptWait); err != nil {
-		return "", err
+	required, err := hardware.verifySet(dir, commit, tag, hardwareReleaseSteps(clis))
+	if err != nil {
+		return none, err
 	}
-	return hardware.Override.releaseNotes(), nil
+	if err := verifyHardwareReceipt(hardware, required, tag, dir, acceptWait); err != nil {
+		return none, err
+	}
+	return hardware, verifyExtraRows(hardware.Extra, hardwareExtraSteps(clis), dir)
+}
+
+func (r releaseReceipt) releaseNotes() string {
+	return r.Override.releaseNotes() + extraNotes(r.Extra)
 }
 
 var workflowHeaders = regexp.MustCompile(`(?m)^([a-zA-Z0-9_-]+):[^\r\n]*`)
@@ -266,20 +293,19 @@ func kindReleaseSteps(clis []string) []releaseStep {
 	return steps
 }
 
+// hardwareReleaseSteps lists the required steps. Each runs once.
+// hardwareTerraform runs the recovery workflow and sweep. The other CLI
+// versions split the remaining steps. Each of the four versions also tests the
+// shared cluster and creates and destroys a separate cluster.
 func hardwareReleaseSteps(clis []string) []releaseStep {
+	turns := slices.DeleteFunc(slices.Clone(clis), func(cli string) bool { return cli == hardwareTerraform })
 	var steps []releaseStep
-	for _, name := range tierOneHardwareStages {
-		steps = append(steps, releaseStep{hardwareTerraform, name})
-	}
-	for _, name := range []string{stepSmoke, stepPipeline} {
-		for _, cli := range clis {
-			if cli != hardwareTerraform {
-				steps = append(steps, releaseStep{cli, name})
-			}
+	for _, name := range slices.Concat(tierOneHardwareStages, []string{stepStorage, stepRest, stepSweep}) {
+		step := releaseStep{hardwareTerraform, name}
+		if turn := slices.Index(turnStages, name); len(turns) != 0 && turn >= 0 {
+			step.CLI = turns[turn%len(turns)]
 		}
-	}
-	for _, name := range []string{stepStorage, stepRest, stepSweep} {
-		steps = append(steps, releaseStep{hardwareTerraform, name})
+		steps = append(steps, step)
 	}
 	return steps
 }
@@ -391,14 +417,15 @@ func verifyReceiptSteps(environment string, rows []releaseProofRow, required []r
 			return fmt.Errorf("%s receipt has unexpected step %q %q", environment, key.CLI, key.Step)
 		case seen[key]:
 			return fmt.Errorf("%s receipt has duplicate step %s %s", environment, key.CLI, key.Step)
-		case row.WaitingForPlatform != 0 && !qualifiesForPlatformWait(environment, row):
-			return fmt.Errorf("%s receipt cannot defer %s %s for platform ask %d", environment, row.CLI, row.Step, row.WaitingForPlatform)
-		case row.WaitingForHardware && (environment != proofHardware || !qualifiesForHardwareWait(row)):
-			return fmt.Errorf("%s receipt cannot defer %s %s for hardware", environment, key.CLI, key.Step)
-		case row.WaitingForHardware && !acceptWait:
-			return fmt.Errorf("hardware receipt step %s %s is waiting for hardware and requires a release decision", key.CLI, key.Step)
-		case !row.WaitingForHardware && row.Status != proofPassed:
-			return fmt.Errorf("%s receipt step %s %s has status %q", environment, key.CLI, key.Step, row.Status)
+		}
+		if err := verifyReceiptStatus(environment, row, acceptWait); err != nil {
+			return err
+		}
+		if environment == proofHardware && row.Step == stepRest && row.PoolGrowth != proofPassed {
+			return fmt.Errorf("hardware receipt lacks a pass for %s", testmatrix.HardwarePoolGrowth)
+		}
+		if environment == proofHardware && row.Step == stepRest && row.FakeDrift != proofPassed {
+			return fmt.Errorf("%w. It says %q", errFakeDriftUnproven, row.FakeDrift)
 		}
 		seen[key] = true
 	}
@@ -406,6 +433,20 @@ func verifyReceiptSteps(environment string, rows []releaseProofRow, required []r
 		if !seen[key] {
 			return fmt.Errorf("%s receipt is missing required step %s %s", environment, key.CLI, key.Step)
 		}
+	}
+	return nil
+}
+
+func verifyReceiptStatus(environment string, row releaseProofRow, acceptWait bool) error {
+	switch {
+	case row.WaitingForPlatform != 0 && !qualifiesForPlatformWait(environment, row):
+		return fmt.Errorf("%s receipt cannot defer %s %s for platform ask %d", environment, row.CLI, row.Step, row.WaitingForPlatform)
+	case row.WaitingForHardware && (environment != proofHardware || !qualifiesForHardwareWait(row)):
+		return fmt.Errorf("%s receipt cannot defer %s %s for hardware", environment, row.CLI, row.Step)
+	case row.WaitingForHardware && !acceptWait:
+		return fmt.Errorf("hardware receipt step %s %s is waiting for hardware and requires a release decision", row.CLI, row.Step)
+	case !row.WaitingForHardware && row.Status != proofPassed:
+		return fmt.Errorf("%s receipt step %s %s has status %q", environment, row.CLI, row.Step, row.Status)
 	}
 	return nil
 }
