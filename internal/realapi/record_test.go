@@ -73,6 +73,7 @@ var treeFiles = map[string]string{
 	"internal/realapi/pool_nodes.go":             "package realapi\n",
 	"internal/realapi/inventory.go":              "package realapi\n",
 	"internal/realapi/record.go":                 "package realapi\n",
+	"internal/realapi/record_carry.go":           "package realapi\n",
 	"internal/realapi/live_results.go":           "package realapi\n",
 	"internal/realapi/process_unix.go":           "package realapi\n",
 	"internal/realapi/process_windows.go":        "package realapi\n",

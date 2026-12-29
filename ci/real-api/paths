@@ -45,6 +45,7 @@ fake internal/realapi/pool_nodes.go
 fake internal/realapi/pool_override.tf
 fake internal/realapi/live_results.go
 fake internal/realapi/record.go
+fake internal/realapi/record_carry.go
 fake internal/realapi/process_unix.go
 fake internal/realapi/process_windows.go
 fake internal/realapi/stack.go

@@ -28,7 +28,7 @@ var gitOperations = map[string]gitOptions{
 		short:  "Mz",
 	},
 	"diff-tree": {
-		flags: []string{"-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--name-only", "--raw", "--root", "--cc", gitEndOfOptions},
+		flags: []string{"-r", "--stdin", "--no-commit-id", "--no-renames", "--no-ext-diff", "--name-only", "--raw", "--root", "--cc", gitEndOfOptions},
 		short: "z",
 	},
 	"for-each-ref": {values: []string{"--contains", "--format"}},

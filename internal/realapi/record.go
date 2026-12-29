@@ -672,8 +672,15 @@ func reportHardwareRecord(tree, code, want string, out *cliout.Writer) ([]string
 		return nil, fmt.Errorf("%s: %w", hwRecordFile, err)
 	}
 	if hw.Code != code {
-		out.Printf("hardware record: API %s on %s, run %s, ran other code than this release\n", hw.APIVersion, hw.Landscape, hw.Ran)
-		return nil, nil
+		since, err := recordCarriedFrom(tree)
+		if err != nil {
+			return nil, err
+		}
+		if since == "" {
+			out.Printf("hardware record: API %s on %s, run %s, ran other code than this release\n", hw.APIVersion, hw.Landscape, hw.Ran)
+			return nil, nil
+		}
+		out.Printf("hardware record: carried forward from %s. Nothing it covers changed since then\n", since)
 	}
 	if hw.APIVersion == "" || hw.APIVersion != want {
 		out.Printf("hardware record: ran API %s, and %s says %s\n", hw.APIVersion, apiVersionFile, want)
