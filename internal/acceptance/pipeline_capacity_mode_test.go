@@ -152,7 +152,7 @@ func (p *pipelineRun) startCapacityBlocker() func() {
 	b := capacityBlocker{
 		name: name, path: clusterAPIPath(name), token: pipelineRandomHex(p.t, 32),
 		last: "not yet seen", window: time.Until(pipelineDeadline(p.t)),
-		now: time.Now, pause: time.Second, sleep: time.Sleep,
+		now: time.Now, pause: time.Second, sleep: time.Sleep, logf: p.t.Logf,
 		api: capacityAPI{endpoint: p.recorder.endpoint, client: harnessHTTP, token: mintRealTokenContext, now: time.Now},
 	}
 	b.requireAbsent(p.t)
