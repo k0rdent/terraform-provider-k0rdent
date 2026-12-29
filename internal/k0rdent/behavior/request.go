@@ -108,6 +108,16 @@ func CallJSON[T any](ctx context.Context, policy RetryPolicy, method, operation 
 	}, statuses...)
 }
 
+// WithoutBody prepares a request that omits its optional body. It drops the
+// media type, which would otherwise announce JSON that never arrives. The
+// caller's editors run after it.
+func WithoutBody(edits []k0rdent.RequestEditorFn) []k0rdent.RequestEditorFn {
+	return append([]k0rdent.RequestEditorFn{func(_ context.Context, req *http.Request) error {
+		req.Header.Del("Content-Type")
+		return nil
+	}}, edits...)
+}
+
 // Send reads and closes every response inside the attempt budget. send builds
 // and authenticates each attempt, so a repeated read gets a current token.
 // A zero policy gives the configured transport one attempt in the caller's context.

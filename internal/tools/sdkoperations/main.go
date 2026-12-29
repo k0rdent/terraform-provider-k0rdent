@@ -639,10 +639,13 @@ func (b binding) write(out *bytes.Buffer, paging *pagination) {
 	if b.bodyOptional {
 		var withoutBody []string
 		for i, name := range arguments {
-			if name == "body" {
+			switch name {
+			case "body":
 				withoutBody = append(withoutBody, `"application/json"`, "nil")
 				arguments[i] = "*body"
-			} else {
+			case "reqEditors...":
+				withoutBody = append(withoutBody, "behavior.WithoutBody(reqEditors)...")
+			default:
 				withoutBody = append(withoutBody, name)
 			}
 		}
