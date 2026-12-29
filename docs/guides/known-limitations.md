@@ -212,6 +212,10 @@ created, then keep it or destroy it.
 A run killed after the platform accepts a create and before Terraform saves
 state leaves the object on the platform.
 
+- A killed run can also leave a local `terraform.tfstate` empty, so the next plan
+  creates every object again and a destroy finds nothing to destroy. If that
+  file is 0 bytes, copy `terraform.tfstate.backup` over it before you run
+  anything else, then plan and [import](import.md) any object the backup misses.
 - With `id` set and no durable `create_token`, the next apply can fail with
   "already exists" and give an import command when it identifies a candidate.
   A new random token can also fail proof and produce that advice.

@@ -79,6 +79,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	r.planClusterRecovery(ctx, req, resp, uid, record)
 	planCreateTokenTag(ctx, req, resp, record)
 	intent := r.planClusterVersionIntent(ctx, req, resp)
+	r.warnRunningScale(ctx, req, resp)
 	// resp.Plan, not req.Plan: the scope has just been resolved into it.
 	if sameButOptIn(resp.Plan.Raw, req.State.Raw) && !pendingReceipt {
 		warnClusterVersionDrift(ctx, req, resp, intent)

@@ -79,7 +79,7 @@ func clusterCreateLookup(h heldCluster, observed *clusterCreateObservation) func
 			observed.lookupMatched = !observed.sentCreate && observed.proves(*a.cluster) && a.uid != ""
 			observed.seeObservation(*a.cluster)
 			observed.verifiedLookup = observed.lostReply && observed.createdHere && observed.uid == a.uid && observed.matchesCreateRead(id, *a.cluster)
-			return createLookup{found: true, token: token, uid: a.uid}
+			return createLookup{found: true, token: token, uid: a.uid, state: stateString(a.cluster.State)}
 		default:
 			return createLookup{resp: a.response, body: a.raw, err: a.transport}
 		}

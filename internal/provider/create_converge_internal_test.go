@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -1754,4 +1755,32 @@ func checkImportAdviceMatch(t *testing.T, tc importAdviceCase, resp resource.Mod
 	}
 	containsAll(t, "matched token plan", text, "matches the configured create token", "`evpn`, `infiniband` or `nvlink`")
 	return false
+}
+
+// An id is taken until its old object is gone. Importing that object would put
+// a row in state for something on its way out.
+func TestACreateOverADeletingClusterSaysToWait(t *testing.T) {
+	checkCreateOverDeleting(t, "cluster")
+}
+
+func TestACreateOverADeletingInstanceGroupSaysToWait(t *testing.T) {
+	checkCreateOverDeleting(t, "instance group")
+}
+
+func checkCreateOverDeleting(t *testing.T, kind string) {
+	t.Helper()
+	platform := hardwarePlatform(t, kind)
+	platform.conflictOnCreate = true
+	platform.set("deleting")
+	run := hardwareRun(t, kind, platform, nil, nil)
+	null := tftypes.NewValue(run.obj, nil)
+	got := run.apply(t.Context(), null, run.plan(null, nil))
+	errs := diagnosticErrors(got.diags)
+	if len(errs) != 1 || !got.state.IsNull() {
+		t.Fatalf("errors %v, state %v, want one error and no row", errs, got.state)
+	}
+	containsAll(t, "the refusal", errs[0], fmt.Sprintf("The %s %q is still being deleted", kind, hardwareKinds[kind].id), "answers 404", "choose another `id`")
+	if strings.Contains(errs[0], "import") {
+		t.Errorf("the refusal advises an import:\n%s", errs[0])
+	}
 }
