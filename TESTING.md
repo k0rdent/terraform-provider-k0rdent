@@ -1562,18 +1562,18 @@ ACC_REAL_CONFIRM=api.example.com ACC_REAL_CLUSTER_TYPE="<cluster type id>" \
 
 ### `make sweep`
 
-Deletes every object whose id starts with `acc-`, children first, in the
-configured project and in every `acc-` project.
+Against a real API, set `HARDWARE_SWEEP_NAMES` and `HARDWARE_SWEEP_RUN` to the
+list and run ID of the run you want to clean up. Only a loopback API can be
+swept by the `acc-` prefix.
 
 ```sh
-SWEEP_CONFIRM=api.example.com make sweep SWEEP_REGION="<region id>"
+HARDWARE_SWEEP_NAMES="<run list path>" HARDWARE_SWEEP_RUN="<run id>" \
+  SWEEP_CONFIRM=api.example.com make sweep SWEEP_REGION="<region id>"
 ```
 
 - Uses the provider's endpoint, project and credential variables.
   `SWEEP_CONFIRM` has to name the endpoint's host.
 - Deletes an `acc-` project only once it's empty in every region.
-- Doesn't check age, so it also removes `acc-` objects a parallel run is
-  still using.
 
 ### Drift against a live API
 

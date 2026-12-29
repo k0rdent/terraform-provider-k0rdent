@@ -425,17 +425,14 @@ drift: ## The perpetual-diff check alone: every resource, plan and refresh again
 	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ -tags=testmatrix $(TESTACC_FLAGS) -v \
 		-run '^(TestAccPlan_PerpetualDiff|TestPerpetualDiffCoversEveryResource)$$'
 
-# The sweepers delete what a killed acceptance run left on a real API: every
-# object whose id starts with `acc-`, and nothing else, children first. The
-# endpoint, project and credential come from the same environment the
-# provider reads. SWEEP_CONFIRM has to name the endpoint's
-# host, as LIVE_CONFIRM does for `make live`. `-run '^$$'` is belt and braces:
-# a sweep runs no test.
+# A real API sweep needs HARDWARE_SWEEP_NAMES and HARDWARE_SWEEP_RUN from the run it cleans up.
+# Only a loopback API is swept by the acc- prefix.
 SWEEP_REGION ?=
 .PHONY: sweep
-sweep: ## Delete leaked acc- test objects. Needs SWEEP_REGION and SWEEP_CONFIRM=<endpoint host>
+SWEEP_TIMEOUT ?= 60m
+sweep: ## Sweep with SWEEP_REGION and SWEEP_CONFIRM=<endpoint host>, by acc- prefix only on loopback. A real API needs the run's HARDWARE_SWEEP_NAMES and HARDWARE_SWEEP_RUN.
 	@test -n "$(SWEEP_REGION)" || { echo "make sweep needs SWEEP_REGION, the region (or comma-separated regions) to sweep"; exit 2; }
-	go test ./internal/acceptance/ -tags=testmatrix -count=1 -timeout 60m -run '^$$' -v -sweep="$(SWEEP_REGION)"
+	HARDWARE_SWEEP_SNAPSHOT='$(SWEEP_SNAPSHOT)' go test ./internal/acceptance/ -tags=testmatrix -count=1 -timeout $(SWEEP_TIMEOUT) -run '^$$' -v -sweep="$(SWEEP_REGION)"
 
 .PHONY: vet
 vet: ## go vet

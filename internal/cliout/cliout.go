@@ -7,9 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
+// Writer keeps the first write error. Goroutines can share it.
 type Writer struct {
+	mu  sync.Mutex
 	w   io.Writer
 	err error
 }
@@ -17,6 +20,8 @@ type Writer struct {
 func New(w io.Writer) *Writer { return &Writer{w: w} }
 
 func (w *Writer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.err != nil {
 		return 0, w.err
 	}
@@ -25,25 +30,18 @@ func (w *Writer) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (w *Writer) Printf(format string, a ...any) {
-	if w.err == nil {
-		_, w.err = fmt.Fprintf(w.w, format, a...)
-	}
-}
+// The print methods drop fmt's error because Write keeps it for Err.
+func (w *Writer) Printf(format string, a ...any) { _, _ = fmt.Fprintf(w, format, a...) }
 
-func (w *Writer) Println(a ...any) {
-	if w.err == nil {
-		_, w.err = fmt.Fprintln(w.w, a...)
-	}
-}
+func (w *Writer) Println(a ...any) { _, _ = fmt.Fprintln(w, a...) }
 
-func (w *Writer) Print(a ...any) {
-	if w.err == nil {
-		_, w.err = fmt.Fprint(w.w, a...)
-	}
-}
+func (w *Writer) Print(a ...any) { _, _ = fmt.Fprint(w, a...) }
 
-func (w *Writer) Err() error { return w.err }
+func (w *Writer) Err() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.err
+}
 
 type Env map[string]string
 
