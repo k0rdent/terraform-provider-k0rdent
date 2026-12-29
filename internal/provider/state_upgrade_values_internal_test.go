@@ -20,8 +20,8 @@ func attributesOf(t *testing.T, value tftypes.Value) map[string]tftypes.Value {
 	return attrs
 }
 
-// The step that adds `tags_all` starts it as the state's own tags, from every
-// version before it.
+// TestAnUpgradeStartsTagsAllAsTheTags checks that upgrades from versions
+// predating `tags_all` initialize it with the tags in state.
 func TestAnUpgradeStartsTagsAllAsTheTags(t *testing.T) {
 	t.Parallel()
 	server := protocolServer(t)
@@ -53,7 +53,7 @@ func TestAnUpgradeStartsTagsAllAsTheTags(t *testing.T) {
 
 func TestAnUpgradeKeepsALargeNumberExact(t *testing.T) {
 	t.Parallel()
-	const ceiling = "9007199254740993" // One more than a float64 can hold exactly.
+	const ceiling = "9007199254740993" // First positive integer float64 can't store exactly.
 	got, diags := upgradeThroughProtocol(t, protocolServer(t), ResourceName(clusterResourceSuffix), 3,
 		[]byte(`{"id":"x","storage_ceiling_gib":`+ceiling+`}`))
 	if errs := diagnosticErrors(diags); len(errs) != 0 {

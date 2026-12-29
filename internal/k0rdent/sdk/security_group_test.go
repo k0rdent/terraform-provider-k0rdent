@@ -333,7 +333,7 @@ func TestSDKSecurityGroupRulesMatchEquivalentPortSpellingsInOrder(t *testing.T) 
 	ipv6 := permit
 	ipv6.SourcePrefix = "2001:db8::/32"
 	spelled := ipv6
-	// The API stores an empty name as none and answers a prefix in one form.
+	// The API treats an empty name as absent and returns a canonical prefix.
 	spelled.Name, spelled.SourcePrefix, spelled.DestinationPortRange = new(""), "2001:DB8:0::/32", new("0080")
 	if !(sdk.SecurityGroupRules{Ingress: []k0rdent.SecurityGroupRule{ipv6}}).Equal(
 		sdk.SecurityGroupRules{Ingress: []k0rdent.SecurityGroupRule{spelled}}) {

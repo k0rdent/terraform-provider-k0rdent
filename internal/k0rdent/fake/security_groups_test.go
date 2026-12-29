@@ -52,8 +52,8 @@ func TestARulesPortsAreStoredNormalized(t *testing.T) {
 	}
 }
 
-// An empty name is stored as none, and prefixes and ports read back in the one
-// spelling of their value.
+// TestARulesOtherSpellingsAreStoredNormalized checks that the fake treats an
+// empty rule name as absent and returns prefixes and ports in canonical form.
 func TestARulesOtherSpellingsAreStoredNormalized(t *testing.T) {
 	s := newState()
 	code, out := call(t, s.createSecurityGroup, http.MethodPost, "", `{"rules":{"ingress":[

@@ -234,8 +234,9 @@ func TestPriorStateSSHKeys(t *testing.T) {
 	}
 }
 
-// The platform stores an empty sudo or display name as none, so its answer
-// keeps the empty value state holds, by username, and nothing else.
+// TestPriorStateSSHEmptyFields checks that each user's empty sudo and display
+// name fields survive a read only if state already held empty values. The
+// platform omits these fields when empty.
 func TestPriorStateSSHEmptyFields(t *testing.T) {
 	user := func(name string, sudo, displayName *string) sshUserModel {
 		return sshUserModel{Username: types.StringValue(name), Sudo: stringOrNull(sudo), DisplayName: stringOrNull(displayName),

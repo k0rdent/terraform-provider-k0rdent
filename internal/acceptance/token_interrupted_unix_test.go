@@ -17,7 +17,9 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-// Ctrl-C while the token endpoint is slow says nothing about the endpoint.
+// TestAccTokenEndpointUnreachable_InterruptedRunSaysSo checks that an error
+// after Ctrl-C during a slow token request identifies the interruption without
+// blaming the endpoint.
 func TestAccTokenEndpointUnreachable_InterruptedRunSaysSo(t *testing.T) {
 	fakeOnly(t, "it points the provider at an endpoint that never answers")
 	t.Parallel()

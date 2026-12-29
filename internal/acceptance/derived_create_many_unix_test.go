@@ -12,9 +12,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-// TestAccGeneratedCreate_UniqueTokensApplyTogether replays overlapping
-// Probe steps of formal/CreateReservation.tla through the CLI: one `apply` plans
-// several creates with unique tokens, then replans them at once.
+// One apply plans several creates with their own tokens, then plans them again
+// at the same time. None of them may be taken for a duplicate of another.
 func TestAccGeneratedCreate_UniqueTokensApplyTogether(t *testing.T) {
 	fakeOnly(t, "it creates several derived-ID networks against the fake")
 	t.Parallel()

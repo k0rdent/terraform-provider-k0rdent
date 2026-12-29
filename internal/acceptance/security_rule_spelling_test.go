@@ -83,7 +83,7 @@ resource %q "test" {
 			}
 			c.must("apply", "-auto-approve")
 			requireNoChanges(t, c, "a real change")
-			// The outside change, its repair and the real change.
+			// The outside change, its repair, and the real change.
 			patched(3)
 		})
 	}

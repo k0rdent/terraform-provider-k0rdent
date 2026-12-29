@@ -512,7 +512,8 @@ func TestAuthTransportDropsTheTokenOfTheSecond401(t *testing.T) {
 	}
 }
 
-// A slow request can bring its 401 after another one renewed the token.
+// TestTokenCacheKeepsItsTokenAfterALate401 checks that a late 401 from a slow
+// request doesn't invalidate a token another request has already renewed.
 func TestTokenCacheKeepsItsTokenAfterALate401(t *testing.T) {
 	mints := 0
 	cache := newTokenCache(NewAPIKeyCredential("key", nil), DefaultRefreshSkew, func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
