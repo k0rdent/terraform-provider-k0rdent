@@ -20,6 +20,9 @@ type plannedUse struct {
 	uid     string // the row in state that has this ID
 	kept    bool
 	creates int
+	// moving says that a row gives this ID up again after an earlier apply kept
+	// it, because the object hadn't reached its new address.
+	moving bool
 }
 
 // heldRows counts state rows with the same UID. Two rows can result from an
@@ -34,6 +37,8 @@ type heldRows struct {
 	read, kept, deleted int
 	// A replacement can delete the object without a planned delete.
 	replaced bool
+	// moving says that an earlier apply kept one of the rows for the object's sake.
+	moving bool
 	// known is the lowest row count observed by any planned delete, or zero if
 	// no delete was planned.
 	known int
@@ -121,6 +126,9 @@ const (
 	// ownership. An interrupted replacement keeps that row, so the provider
 	// can reject the deletion.
 	laterRowGoes
+	// movingRowGoes is a delete of a row that an earlier apply kept, because it
+	// couldn't tell whether the object had reached its new address.
+	movingRowGoes
 )
 
 // row records the plan of a row in state that isn't deleted.
@@ -136,12 +144,50 @@ func (p *plannedIDs) row(id plannedID, uid, mark string, kept bool) rowConflict 
 	case rows.kept > 1 || rows.replaced:
 		return twoRowsStay
 	case rows.known > 0 && rows.known < rows.seen():
+		if kept && rows.moving {
+			return movingRowGoes
+		}
 		if kept && mark < rows.latest {
 			return laterRowGoes
 		}
 		return objectGoes
 	}
 	return noConflict
+}
+
+// stopped records that an earlier apply kept a row with this UID, because the
+// object was moving to another address.
+func (p *plannedIDs) stopped(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.held(uid, "").moving = true
+}
+
+// givesUp records that such a row leaves its ID for good. It reports whether
+// another address creates that ID in this plan.
+func (p *plannedIDs) givesUp(id plannedID) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	use := p.use(id)
+	use.moving = true
+	return use.creates > 0
+}
+
+// movesAgain is the ID that such a row gives up while another address creates
+// it, if this create or the row it replaces is one of the two.
+func (p *plannedIDs) movesAgain(id plannedID, replaced string) (plannedID, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ids := []plannedID{id}
+	if prior := p.rows[replaced]; prior != nil {
+		ids = append(ids, prior.id)
+	}
+	for _, at := range ids {
+		if use := p.byID[at]; use != nil && use.moving && use.creates > 0 {
+			return at, true
+		}
+	}
+	return plannedID{}, false
 }
 
 // drop records a planned row deletion and returns how many other rows must
@@ -164,6 +210,9 @@ func (p *plannedIDs) drop(uid, mark string, recorded int) (leave int, conflict r
 	}
 	if rows.kept > 0 && known < rows.seen() {
 		conflict = objectGoes
+		if rows.moving {
+			conflict = movingRowGoes
+		}
 	}
 	return max(known, rows.seen()) - 1, conflict
 }
@@ -179,10 +228,8 @@ const (
 	cannotTell
 	// beingTaken is a delete during a takeover of its object for another row.
 	beingTaken
-	// takeoverFailed is a delete that waited for a create that failed.
+	// takeoverFailed is a delete in an apply whose create of the object failed.
 	takeoverFailed
-	// nothingTaken is a delete that waited for creates that took nothing over.
-	nothingTaken
 )
 
 // deletes determines the outcome of a row deletion and counts it. others is
@@ -216,7 +263,9 @@ func (p *plannedIDs) create(id plannedID, replaced string) (shared, reused bool)
 		prior.kept--
 		prior.replaced = true
 		p.use(prior.id).kept = false
-		reused = prior.id == id
+		if reused = prior.id == id; !reused {
+			p.use(prior.id).moving = p.use(prior.id).moving || prior.moving
+		}
 	}
 	use.creates++
 	return use.shared(), reused

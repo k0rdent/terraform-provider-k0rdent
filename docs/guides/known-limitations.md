@@ -342,20 +342,31 @@ A rename without a `moved` block is a delete at the old address and a create at
 the new one. Terraform runs both at once, and either can come first, even when
 both addresses have the same `create_token`:
 
-- **The delete comes first.** The object is gone, with its data and workloads.
-  The create makes a new one. If it had already found the old one, it fails and
+- **The delete comes first.** This is the usual order. The object is gone, with
+  its data and workloads. The apply can still succeed, because the create makes a
+  new one. If it had already found the old one, it fails and
   the next apply makes a new one.
 - **The takeover comes first.** The provider then never deletes the object for
   the old address. While the new address looks for the object or takes it over,
   the delete waits, for up to its own `delete` timeout, and then drops the old
-  row. If the create fails or the wait runs out, the delete fails with "is moving to another
-  address" and keeps its row, so the apply fails too. The next apply normally
-  drops that row and leaves the object alone, with the exceptions in the next
-  section.
+  row. If the create fails at any time in that apply or the wait runs out, the
+  delete fails with "is moving to another address" and keeps its row, so the
+  apply fails too.
 
-  Until that next apply, both rows are in state. A `terraform destroy` can then
-  fail once with "Another address may hold the" object and leave the object.
-  Nothing is lost. Run it again.
+Don't run the same configuration again after that error. The next plan is
+refused if it would delete the object. It can also find that the new address has
+the object, and then it only drops the old row. The error gives the steps that
+keep the object in every case:
+
+- If you renamed the resource and only the old address is in the state, add a
+  `moved` block and apply.
+- Otherwise run `terraform state rm` for the old address and apply. The new
+  address takes the object over with its `create_token` or `adopt_uid`. If the
+  addresses of a counted list pass their IDs on, first do that for every address
+  whose ID the configuration now gives to another address.
+
+`terraform destroy` plans the configuration first, so it's refused too until you
+take one of these steps or remove the new address from the configuration.
 
 Always add a `moved` block. If the plan lists a delete you didn't ask for, don't
 apply it. Moving a resource from one provider alias to another without `moved`
@@ -372,6 +383,10 @@ moved {
 ```
 
 In a pipeline, stop when the plan lists a delete you don't expect.
+
+A counted list has the same problem when its elements shift. If you remove the
+first ID from a list, each address takes the ID of the next one, and an object
+can be deleted and created again. Use `for_each` with the ID as the key.
 
 ## A `create_before_destroy` replacement that was stopped
 

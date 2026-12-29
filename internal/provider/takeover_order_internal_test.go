@@ -67,7 +67,7 @@ func newRenameRun(t *testing.T, kind string) *renameRun {
 
 // startAs starts a run in a provider process whose own records the test reads.
 func startAs(w *ownedWorld, p *quickProvider) *protocolRun {
-	run := newProtocolRunWithProviderWrapper(w.t, w.p.url, w.kind.suffix, nil, nil, p, nil)
+	run := newProtocolRunWithProviderWrapper(w.t, w.p.url, w.kind.suffix, nil, nil, p, WrapProtocolServer)
 	run.config = tfValue(w.t, "", run.obj, w.configNow())
 	w.giveDefaults(run)
 	return run
@@ -215,7 +215,7 @@ func TestADeleteDuringATakeover(t *testing.T) {
 		if refused == "" {
 			return false
 		}
-		containsAll(t, "the refusal", refused, "taking it over", "another address", "Nothing was deleted", "stays in state", "Apply again", "`moved`")
+		containsAll(t, "the refusal", refused, "taking it over", "another address", "Nothing was deleted", "stays in state", "`moved`", "terraform state rm <old address>")
 		if errs := diagnosticErrors(created.diags); len(errs) > 0 {
 			t.Fatalf("the takeover failed: %q", errs)
 		}
@@ -264,8 +264,8 @@ func anyMoment(what string) func(t *testing.T, got []bool) {
 }
 
 // TestADeleteDuringATakeoverThatFails checks that a failed takeover leaves the
-// old row in state and releases its claim so the same process can
-// delete the object later.
+// old row in state for the rest of the apply. The next apply of the same process
+// can delete the object.
 func TestADeleteDuringATakeoverThatFails(t *testing.T) {
 	t.Parallel()
 	eachMoment(t, func(t *testing.T, kind string, at int32) bool {
@@ -294,13 +294,22 @@ func TestADeleteDuringATakeoverThatFails(t *testing.T) {
 		if refused := strings.Join(diagnosticErrors(dropped.diags), "\n"); strings.Contains(refused, "moving to another address") {
 			containsAll(t, "the refusal", refused, "that create failed", "Nothing was deleted", "stays in state")
 		}
-		r.goesOutNow()
+		r.goesOutNext()
 		return true
 	}, anyMoment("a delete met a takeover that failed"))
 }
 
-func (r *renameRun) goesOutNow() {
+// goesOutNext checks that a delete still leaves the object alone in the apply
+// whose create failed, and goes out in the next one of the same process.
+func (r *renameRun) goesOutNext() {
 	r.w.t.Helper()
+	kept := r.delete()
+	containsAll(r.w.t, "a later delete in the same apply", strings.Join(diagnosticErrors(kept.diags), "\n"), "that create failed", "Nothing was deleted")
+	if kept.state.IsNull() || strings.Contains(r.w.sent(), "delete") {
+		r.w.t.Fatalf("a delete after the failed create sent %q and left the row %v", r.w.sent(), kept.state)
+	}
+	r.w.keeps(r.uid)
+	r.p.configure()
 	if errs := diagnosticErrors(r.delete().diags); len(errs) > 0 {
 		r.w.t.Fatalf("the later delete failed: %q", errs)
 	}
@@ -310,8 +319,8 @@ func (r *renameRun) goesOutNow() {
 }
 
 // With create_before_destroy, a tainted row's create runs to its end first. If
-// it failed, Terraform keeps the tainted row, and a later delete of it has to go
-// out, because no other row has the object. That delete gets no private data.
+// it failed, Terraform keeps the tainted row, and the next apply's delete of it has
+// to go out, because no other row has the object. That delete gets no private data.
 func TestATaintedRowsDeleteAfterATakeoverThatFailed(t *testing.T) {
 	t.Parallel()
 	eachMoment(t, func(t *testing.T, kind string, at int32) bool {
@@ -329,7 +338,7 @@ func TestATaintedRowsDeleteAfterATakeoverThatFailed(t *testing.T) {
 			r.w.keeps(r.uid)
 			return false
 		}
-		r.goesOutNow()
+		r.goesOutNext()
 		return true
 	}, anyMoment("the takeover failed"))
 }

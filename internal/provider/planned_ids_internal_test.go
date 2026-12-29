@@ -149,6 +149,61 @@ func TestPlannedRowsDecideWhoLeavesTheObject(t *testing.T) {
 	}
 }
 
+// An earlier apply kept the old row of an object that was moving. A plan that
+// deletes that row again is refused if another address keeps or creates the ID,
+// whichever Terraform plans first. Without such an address, the delete goes out.
+func TestPlansOfARowThatWasMoving(t *testing.T) {
+	t.Parallel()
+	const old, now = "uid-one", "uid-two"
+	one := plannedID{kind: networkResourceSuffix, region: "r", project: "p", id: "n1"}
+	two := plannedID{kind: networkResourceSuffix, region: "r", project: "p", id: "n2"}
+	refuses := func(_ plannedID, again bool) bool { return again }
+	type step func(p *plannedIDs) bool
+	creates := func(id plannedID, replaced string) step {
+		return func(p *plannedIDs) bool {
+			p.create(id, replaced)
+			return refuses(p.movesAgain(id, replaced))
+		}
+	}
+	drops := func(p *plannedIDs) bool {
+		p.stopped(old)
+		_, conflict := p.drop(old, "", 0)
+		return p.givesUp(one) || conflict == movingRowGoes
+	}
+	keeps := func(p *plannedIDs) bool { return p.row(one, old, "20260102", true) == movingRowGoes }
+	replaces := func(p *plannedIDs) bool {
+		p.stopped(old)
+		return p.row(one, old, "", false) == movingRowGoes
+	}
+	for name, tc := range map[string]struct {
+		steps   []step
+		refused bool
+	}{
+		"rename, the delete first":            {steps: []step{drops, creates(one, "")}, refused: true},
+		"rename, the create first":            {steps: []step{creates(one, ""), drops}, refused: true},
+		"shifted list, the vacated row first": {steps: []step{replaces, creates(two, old), creates(one, "")}, refused: true},
+		"shifted list, the create first":      {steps: []step{creates(one, ""), replaces, creates(two, old)}, refused: true},
+		"both rows, the old one first":        {steps: []step{drops, keeps}, refused: true},
+		"only the delete":                     {steps: []step{drops}},
+		"another ID beside it":                {steps: []step{creates(two, ""), drops}},
+		"replaced under the same ID":          {steps: []step{replaces, creates(one, old)}},
+		"replaced under a new ID":             {steps: []step{replaces, creates(two, old)}},
+		"kept":                                {steps: []step{func(p *plannedIDs) bool { p.stopped(old); return false }, keeps, creates(two, now)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var plans plannedIDs
+			refused := false
+			for _, step := range tc.steps {
+				refused = step(&plans) || refused
+			}
+			if refused != tc.refused {
+				t.Errorf("refused: %t, want %t", refused, tc.refused)
+			}
+		})
+	}
+}
+
 // Every kind with an ID refuses a second create of it in one plan. The next
 // plan configures the provider again, and starts with nothing planned.
 func TestTwoAddressesCannotCreateOneID(t *testing.T) {

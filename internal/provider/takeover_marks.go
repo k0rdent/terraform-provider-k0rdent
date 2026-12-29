@@ -21,8 +21,8 @@ type takeovers struct {
 	marks map[string]string
 	// running has each takeover under way, by its mark.
 	running map[string]runningTakeover
-	// searches has the place of each create that may still take an object over.
-	searches map[*search]string
+	// searches has each create that may still take an object over.
+	searches map[*search]bool
 	// deleting counts the deletes under way for each UID.
 	deleting map[string]int
 }
@@ -32,6 +32,22 @@ type runningTakeover struct {
 	// ended closes once the create has saved its row or failed.
 	ended chan struct{}
 }
+
+// failedCreates has the places and UIDs of the creates that failed in one apply
+// before they settled who has the object. A delete that starts after such a
+// create has to know of it. It's per walk, so a later apply starts without it.
+// The lock of takeovers guards it.
+type failedCreates map[string]bool
+
+func (f failedCreates) add(keys ...string) {
+	for _, key := range keys {
+		if key != "" && f != nil {
+			f[key] = true
+		}
+	}
+}
+
+func (f failedCreates) hit(held deletedObject) bool { return f[held.uid] || f[held.at] }
 
 // begin reports false while this process deletes the object for another row.
 func (t *takeovers) begin(uid, mark string) bool {
@@ -48,8 +64,8 @@ func (t *takeovers) begin(uid, mark string) bool {
 }
 
 // end completes a takeover. If the create saved no row, the provider discards
-// the takeover record.
-func (t *takeovers) end(mark string, saved bool) {
+// the takeover record, and failed remembers the object.
+func (t *takeovers) end(mark string, saved bool, failed failedCreates) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	taken, found := t.running[mark]
@@ -59,6 +75,7 @@ func (t *takeovers) end(mark string, saved bool) {
 	delete(t.running, mark)
 	defer close(taken.ended)
 	if !saved {
+		failed.add(taken.uid)
 		return
 	}
 	if t.marks == nil {
@@ -89,42 +106,65 @@ type deletedObject struct{ uid, at string }
 
 // lookFor registers a create that is about to look for its object at this place.
 // Until the search ends, a delete of what's there waits, because the create may
-// take the object over.
-func (t *takeovers) lookFor(at string) *search {
+// take the object over. A search that the context already has gets the place.
+func (t *takeovers) lookFor(ctx context.Context, at string) *search {
 	if t == nil {
 		return nil
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.searches == nil {
-		t.searches = map[*search]string{}
+	if s, ok := ctx.Value(searchKey{}).(*search); ok && t.searches[s] {
+		s.at = at
+		return s
 	}
-	s := &search{of: t, ended: make(chan struct{})}
-	t.searches[s] = at
+	return t.register(&search{at: at})
+}
+
+// lookForUID registers a create that names its object by UID.
+func (t *takeovers) lookForUID(uid string) *search {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.register(&search{uid: uid})
+}
+
+func (t *takeovers) register(s *search) *search {
+	if t.searches == nil {
+		t.searches = map[*search]bool{}
+	}
+	s.of, s.ended = t, make(chan struct{})
+	t.searches[s] = true
 	return s
 }
 
-// search is a create that hasn't settled yet whether it takes an object over.
+// search is a create that hasn't settled yet whether it takes an object over. It
+// knows the object's place, its UID or both.
 type search struct {
-	of    *takeovers
-	ended chan struct{}
-	// failed says that the create ended without an answer. It's set before ended
-	// closes.
-	failed bool
+	of      *takeovers
+	at, uid string
+	ended   chan struct{}
+}
+
+func (s *search) meets(held deletedObject) bool {
+	return s.at != "" && s.at == held.at || s.uid != "" && s.uid == held.uid
 }
 
 // end settles a search once. Later calls change nothing.
-func (s *search) end(failed bool) {
+func (s *search) end() { s.settle(nil) }
+
+// fail ends a search without an answer, and failed remembers what it looked for.
+func (s *search) fail(failed failedCreates) { s.settle(failed) }
+
+func (s *search) settle(failed failedCreates) {
 	if s == nil {
 		return
 	}
 	s.of.mu.Lock()
 	defer s.of.mu.Unlock()
-	if _, open := s.of.searches[s]; !open {
+	if !s.of.searches[s] {
 		return
 	}
 	delete(s.of.searches, s)
-	s.failed = failed
+	failed.add(s.at, s.uid)
 	close(s.ended)
 }
 
@@ -138,13 +178,14 @@ func withSearch(ctx context.Context, s *search) context.Context {
 // has its ID, or the one that does isn't its own or is going away.
 func takesNothing(ctx context.Context) {
 	if s, ok := ctx.Value(searchKey{}).(*search); ok {
-		s.end(false)
+		s.end()
 	}
 }
 
 // startDelete says whether the delete of a row goes out. If it does, nothing
-// can take the object over until done is called.
-func (t *takeovers) startDelete(held deletedObject, mark string) (done func(), fate deleteFate) {
+// can take the object over until done is called. failed has the creates that
+// failed earlier in this apply.
+func (t *takeovers) startDelete(held deletedObject, mark string, failed failedCreates) (done func(), fate deleteFate) {
 	nothing := func() {
 		// This path did not register a delete to release.
 	}
@@ -159,6 +200,9 @@ func (t *takeovers) startDelete(held deletedObject, mark string) (done func(), f
 	if t.pending(held) != nil {
 		return nothing, beingTaken
 	}
+	if failed.hit(held) {
+		return nothing, takeoverFailed
+	}
 	if t.deleting == nil {
 		t.deleting = map[string]int{}
 	}
@@ -170,54 +214,37 @@ func (t *takeovers) startDelete(held deletedObject, mark string) (done func(), f
 	}, goesOut
 }
 
-// awaited is a create that a delete waits for.
-type awaited struct {
-	ended  <-chan struct{}
-	failed func() bool
-}
-
-// pending is a create that is taking the object over, or that may do so. The
-// caller holds the lock.
-func (t *takeovers) pending(held deletedObject) *awaited {
+// pending closes once a create that is taking the object over, or that may do so,
+// has ended. It's nil without one. The caller holds the lock.
+func (t *takeovers) pending(held deletedObject) <-chan struct{} {
 	for _, taken := range t.running {
 		if taken.uid == held.uid {
-			return &awaited{ended: taken.ended, failed: func() bool { return true }}
+			return taken.ended
 		}
 	}
-	for s, at := range t.searches {
-		if held.at != "" && at == held.at {
-			return &awaited{ended: s.ended, failed: func() bool { return s.failed }}
+	for s := range t.searches {
+		if s.meets(held) {
+			return s.ended
 		}
 	}
 	return nil
 }
 
-func (t *takeovers) underWay(held deletedObject) *awaited {
+func (t *takeovers) underWay(held deletedObject) <-chan struct{} {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.pending(held)
 }
 
-// settle waits until no create is taking the object over or may still do so, and
-// says what the delete that met one does then. The old row leaves the object to
-// a takeover that saved its row. After one that failed, or a wait that ran out,
-// the delete doesn't go out, because this row may be the only one left with the
-// object. If every create settled that it takes nothing, the delete starts again.
-func (t *takeovers) settle(ctx context.Context, held deletedObject, mark string) deleteFate {
-	failed := false
-	for w := t.underWay(held); w != nil; w = t.underWay(held) {
+// await waits until no create is taking the object over or may still do so. It
+// reports false if ctx ends first. startDelete then says how they ended.
+func (t *takeovers) await(ctx context.Context, held deletedObject) bool {
+	for ended := t.underWay(held); ended != nil; ended = t.underWay(held) {
 		select {
-		case <-w.ended:
-			failed = w.failed() || failed
+		case <-ended:
 		case <-ctx.Done():
-			return beingTaken
+			return false
 		}
 	}
-	switch {
-	case t.heldElsewhere(held.uid, mark):
-		return leavesObject
-	case failed:
-		return takeoverFailed
-	}
-	return nothingTaken
+	return true
 }

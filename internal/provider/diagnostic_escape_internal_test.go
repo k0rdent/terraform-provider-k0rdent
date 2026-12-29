@@ -372,7 +372,7 @@ func TestTheProviderDeclaresNoStateStore(t *testing.T) {
 func TestProtocolBoundaryOverridesEveryDiagnosticRPC(t *testing.T) {
 	frameworkServer := providerserver.NewProtocol6(New("test")())()
 	server := diagnosticProtocolWrapper(frameworkServer)
-	if _, ok := server.(*redactingProtocolServer); !ok {
+	if _, ok := server.(*registeringServer); !ok {
 		t.Fatalf("the protocol factory installed %T, want the diagnostic boundary", server)
 	}
 	interfaces := []reflect.Type{

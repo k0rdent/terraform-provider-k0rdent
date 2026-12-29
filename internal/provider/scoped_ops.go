@@ -31,7 +31,7 @@ func (o scopedOps[M, B]) runCreate(ctx context.Context, req resource.CreateReque
 	}
 	defer cancel()
 	at := o.placeIn(ctx, target, plan, req.Plan.GetAttribute, &resp.Diagnostics)
-	looks = o.meta.takeovers.lookFor(at)
+	looks = o.meta.takeovers.lookFor(ctx, at)
 	create(withSearch(ctx, looks), target, plan, req, resp)
 }
 

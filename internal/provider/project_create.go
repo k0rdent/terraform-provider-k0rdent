@@ -54,7 +54,7 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 		Description: optionalString(plan.Description),
 	}
 
-	looks = r.meta.takeovers.lookFor(placeOf(nameProject, target, "", key.id))
+	looks = r.meta.takeovers.lookFor(ctx, placeOf(nameProject, target, "", key.id))
 	ctx = withSearch(ctx, looks)
 	importID := func(id string) string { return org + "/" + id }
 	var got *k0rdent.Project

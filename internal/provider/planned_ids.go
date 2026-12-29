@@ -59,11 +59,18 @@ func planOneAddress(ctx context.Context, req resource.ModifyPlanRequest, resp *r
 	// The second plan of a replacement knows its row by the UID in here.
 	resp.Diagnostics.Append(restoreUID(ctx, row.uid, resp.Private)...)
 	row.mark, _ = takenOverKey.get(ctx, req.Private)
+	moving, _ := movingKey.get(ctx, req.Private)
+	if moving {
+		meta.plannedIDs.stopped(row.uid)
+	}
 	if resp.Plan.Raw.IsNull() {
 		recorded, _ := leaveObjectKey.get(ctx, req.Private)
 		leave, conflict := meta.plannedIDs.drop(row.uid, row.mark, recorded)
 		resp.Diagnostics.Append(leaveObjectKey.set(ctx, resp.Private, leave)...)
 		meta.markOldCount(ctx, row.uid, resp)
+		if moving && meta.plannedIDs.givesUp(prior) {
+			conflict = movingRowGoes
+		}
 		addRowConflict(conflict, row, &resp.Diagnostics)
 		return
 	}
@@ -136,6 +143,8 @@ func addRowConflict(conflict rowConflict, row heldRow, diags *diag.Diagnostics) 
 		warnObjectGoes(row, diags)
 	case laterRowGoes:
 		addLaterRowGoesError(row, diags)
+	case movingRowGoes:
+		addMovingRowGoesError(row.plannedID, diags)
 	case noConflict:
 	}
 }
@@ -151,6 +160,10 @@ func planCreatedID(ctx context.Context, req resource.ModifyPlanRequest, resp *re
 	shared, reused := meta.plannedIDs.create(next, replaced)
 	var configured types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("id"), &configured)...)
+	if moving, again := meta.plannedIDs.movesAgain(next, replaced); again {
+		addMovingRowGoesError(moving, &resp.Diagnostics)
+		return
+	}
 	switch derived := configured.IsNull(); {
 	case shared && derived:
 		addSharedTokenError(next, &resp.Diagnostics)
@@ -188,6 +201,15 @@ func addLaterRowGoesError(row heldRow, ds *diag.Diagnostics) {
 			"To keep the object, take the other address out of the state and apply again:\n\n"+
 			"    terraform state rm <address>\n"+
 			"    terraform apply\n\n"+refusedDestroyAdvice, ResourceName(row.kind), row.id, row.uid)))
+}
+
+// addMovingRowGoesError refuses a plan that repeats an apply whose delete kept
+// its row. Terraform could reach the delete first this time.
+func addMovingRowGoesError(id plannedID, ds *diag.Diagnostics) {
+	ds.AddAttributeError(path.Root("id"), "This plan could delete an object that is moving to another address",
+		redactDiagnosticText(fmt.Sprintf("An earlier apply kept the old row of the `%s` %q, because the object hadn't safely reached its new address. "+
+			"This plan deletes that row while another address has the same ID, so it could delete the object. This plan was refused.\n\n"+
+			keepObjectAdvice+"\n\n`terraform destroy` plans this configuration first, so it's refused too until then.", ResourceName(id.kind), id.id)))
 }
 
 // warnObjectGoes warns that an interrupted create_before_destroy replacement

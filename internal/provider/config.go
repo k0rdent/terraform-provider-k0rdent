@@ -458,7 +458,9 @@ type Meta struct {
 	caches     familyCaches
 	plannedIDs plannedIDs
 	takeovers  *takeovers
-	adoptions  adoptions
+	// failedCreates belongs to takeovers, but lasts for this walk only.
+	failedCreates failedCreates
+	adoptions     adoptions
 
 	plannedShrinks plannedShrinks
 

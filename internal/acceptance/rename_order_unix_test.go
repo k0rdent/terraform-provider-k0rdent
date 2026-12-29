@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,6 +64,10 @@ type orderGates struct {
 	// goneFirst writes the file delete-started once the DELETE has removed the
 	// object.
 	goneFirst bool
+	// claimFails answers the request that claims matches, and each one like it
+	// from then on, with a 403. The old address starts its delete once the create
+	// at the new one has failed.
+	claimFails bool
 
 	dir                                string
 	deleteBegan, deleteEnded, claimEnd <-chan struct{}
@@ -92,6 +97,10 @@ func orderInFrontOf(t *testing.T, c *cliRun, object string) *claimDeleteOrder {
 
 func (o *claimDeleteOrder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	gates, write, opens := o.arrives(r)
+	if opens && gates.claimFails {
+		http.Error(w, `{"message":"no"}`, http.StatusForbidden)
+		return
+	}
 	if opens && gates.claims != nil {
 		o.tell(gates.dir, claimStarted)
 		if gates.deleteWaits {
@@ -152,7 +161,7 @@ func (o *claimDeleteOrder) arrives(r *http.Request) (gates orderGates, write *se
 	} else {
 		opens = r.Method == http.MethodDelete && r.URL.Path == o.object
 	}
-	if opens {
+	if opens && !gates.claimFails {
 		o.gates = orderGates{}
 	}
 	return gates, write, opens
@@ -384,10 +393,16 @@ func (o *claimDeleteOrder) apply(c *cliRun, gates orderGates, deletes, claims st
 	}
 	gates.dir, gates.deleteBegan, gates.deleteEnded, gates.claimEnd = c.dir, began, ended, claimed
 	o.arrange(gates)
+	if gates.claimFails {
+		go func() {
+			o.await(claimed, "the create at the new address never ended")
+			o.tell(gates.dir, claimStarted)
+		}()
+	}
 	cmd := c.command(append([]string{"apply", "-json"}, args...)...)
 	cmd.Stdout, cmd.Stderr = stream, stream
 	err := cmd.Run()
-	if o.arrange(orderGates{}) {
+	if o.arrange(orderGates{}) && !gates.claimFails {
 		o.t.Error("the request that the gate waits for never came")
 	}
 	var exited *exec.ExitError
@@ -440,14 +455,14 @@ func (r rename) claimWasFinished(claims []string) wantedEnd {
 // DELETE request. Both rows remain in state.
 func (r rename) claimWasUnderWay(claims []string) wantedEnd {
 	return wantedEnd{code: 1, a: []heldRow{{uid: r.uid}}, b: []heldRow{{uid: r.uid}}, live: r.uid, sent: claims, says: []string{
-		"is moving to another address", "Nothing was deleted, and the row stays in state", "Apply again.", "add a `moved` block first",
+		"is moving to another address", "Nothing was deleted, and the row stays in state", "add a `moved` block", "terraform state rm <old address>",
 	}}
 }
 
 // deleteWasUnderWay returns the expected refusal of a claim while deletion is
 // in progress.
 func (r rename) deleteWasUnderWay() wantedEnd {
-	return wantedEnd{code: 1, sent: []string{r.deletes()}, says: []string{deletedElsewhere, "Apply again."}}
+	return wantedEnd{code: 1, sent: []string{r.deletes()}, says: []string{deletedElsewhere, "the next apply creates a new one"}}
 }
 
 // claimWasRefused returns the expected result when a claim saves no row.
@@ -551,10 +566,10 @@ func TestAccExplicitCreate_RenameNeverDeletesAClaimedObject(t *testing.T) {
 }
 
 // TestAccExplicitCreate_RenameAfterTheClaimKeepsTheObject checks the delete
-// timings. If the delete starts before the claim's PATCH returns, it waits and
+// timings. If the delete starts while the new address looks for the object, or
+// before the claim's PATCH returns, it waits and
 // then drops the old row without deleting the object, as it does once the claim
-// is complete. If its own timeout ends first, it fails and the next apply
-// finishes the rename.
+// is complete. If its own timeout ends first, it fails and both rows stay.
 func TestAccExplicitCreate_RenameAfterTheClaimKeepsTheObject(t *testing.T) {
 	fakeOnly(t, "it orders requests in front of the fake")
 	t.Parallel()
@@ -568,12 +583,34 @@ func TestAccExplicitCreate_RenameAfterTheClaimKeepsTheObject(t *testing.T) {
 			end.recovers(t)
 			end.settled(t)
 		})
+		t.Run("looking", func(t *testing.T) {
+			t.Parallel()
+			r := startRename(t, newCLIRun(t), k, "acc-order-claim-looks-"+k.name, "", oldAddressWaits(k, 1))
+			writeAliased(r.c, k.block("b", r.id, renamedField), oldAddressWaits(k, 0))
+			r.c.must("plan", "-out=rename.tfplan")
+			// The apply of a saved plan reads the object once when it plans the create
+			// again. The create's own search is the second read.
+			var reads atomic.Int32
+			end := r.apply(t, orderGates{deleteWaits: true, claims: func(req *http.Request) bool {
+				return req.Method == http.MethodGet && req.URL.Path == r.object() && reads.Add(1) == 2
+			}}, "rename.tfplan")
+			end.ended(t, r.claimWasFinished(r.claims(renamedField)))
+			end.recovers(t)
+			end.settled(t)
+		})
 		t.Run("out-of-time", func(t *testing.T) {
 			t.Parallel()
 			r := startRename(t, newCLIRun(t), k, "acc-order-claim-slow-"+k.name, "  timeouts { delete = \"1s\" }\n", oldAddressWaits(k, 1))
 			writeAliased(r.c, k.block("b", r.id, renamedField), oldAddressWaits(k, 0))
 			end := r.apply(t, orderGates{claims: r.patches}, "-auto-approve")
 			end.ended(t, r.claimWasUnderWay(r.claims(renamedField)))
+			// The next apply can refresh the old row before it knows of the new one. It
+			// is refused then. It never deletes the object, and the printed steps keep
+			// it in either order.
+			r.appliesAgain(t, "-parallelism=1")
+			if _, both := r.c.heldRows()[k.resource+".a"]; both {
+				r.c.must("state", "rm", k.resource+".a")
+			}
 			end.recovers(t)
 			end.settled(t)
 		})
@@ -586,6 +623,135 @@ func TestAccExplicitCreate_RenameAfterTheClaimKeepsTheObject(t *testing.T) {
 			end.recovers(t)
 			end.settled(t)
 		})
+	})
+}
+
+const repeatedMove = "This plan could delete an object that is moving to another address"
+
+// appliesAgain runs the same configuration again after a move stopped. The plan
+// is refused, or it drops the old row. Neither sends anything.
+func (r rename) appliesAgain(t *testing.T, args ...string) (refused bool) {
+	t.Helper()
+	out, code := r.c.runCode(append([]string{"apply", "-auto-approve"}, args...)...)
+	r.order.sentNothing("the same apply again")
+	if live := fakeUID(t, r.object()); live != r.uid {
+		t.Fatalf("the same apply again left uid %q, want %s:\n%s", live, r.uid, out)
+	}
+	if code != 0 {
+		mustSay(t, "the same apply again", out, repeatedMove, fmt.Sprintf("%q", r.id), "terraform state rm <old address>")
+	}
+	return code != 0
+}
+
+// readsTwice matches the reads of these objects from the second one on. The
+// apply of a saved plan reads each object once when it plans the create again.
+// The create's own search is the second read.
+func readsTwice(objects ...string) func(*http.Request) bool {
+	var reads sync.Map
+	return func(req *http.Request) bool {
+		if req.Method != http.MethodGet || !slices.Contains(objects, req.URL.Path) {
+			return false
+		}
+		n, _ := reads.LoadOrStore(req.URL.Path, new(atomic.Int32))
+		count, ok := n.(*atomic.Int32)
+		return ok && count.Add(1) >= 2
+	}
+}
+
+// TestAccExplicitCreate_AFailedCreateKeepsTheObject starts the old address's
+// delete only after the create at the new one has failed. It sends nothing and
+// keeps its row. The same apply again is refused, and the steps that the error
+// prints finish the move. Without the new address, the object can be deleted.
+func TestAccExplicitCreate_AFailedCreateKeepsTheObject(t *testing.T) {
+	fakeOnly(t, "it orders requests in front of the fake")
+	t.Parallel()
+	eachAdoptingKind(t, func(t *testing.T, k adoptingKind) {
+		for _, way := range []string{"moved", "state-rm", "destroy"} {
+			t.Run(way, func(t *testing.T) {
+				t.Parallel()
+				r := startRename(t, newCLIRun(t), k, "acc-order-failed-create-"+k.name+"-"+way, "", oldAddressWaits(k, 1))
+				b := k.block("b", r.id, "")
+				writeAliased(r.c, b, oldAddressWaits(k, 0))
+				r.c.must("plan", "-out=rename.tfplan")
+				end := r.apply(t, orderGates{claimFails: true, claims: readsTwice(r.object())}, "rename.tfplan")
+				end.ended(t, wantedEnd{code: 1, a: []heldRow{{uid: r.uid}}, live: r.uid, says: []string{
+					"is moving to another address", "that create failed before it had taken it over", "Nothing was deleted", "add a `moved` block", "terraform state rm <old address>",
+				}})
+				for _, args := range [][]string{nil, {"-parallelism=1"}} {
+					if !r.appliesAgain(t, args...) {
+						t.Error("the same apply again went through, want a refusal")
+					}
+				}
+				switch way {
+				case "moved":
+					writeAliased(r.c, b, fmt.Sprintf("moved {\n  from = %[1]s.a\n  to = %[1]s.b\n}\n", k.resource))
+				case "state-rm":
+					r.c.must("state", "rm", k.resource+".a")
+				case "destroy":
+					writeAliased(r.c, "")
+					r.c.must("destroy", "-auto-approve")
+					if left := k.object(t, r.id); left != "" {
+						t.Errorf("destroy left %s", left)
+					}
+					requireNoManagedState(t, r.c)
+					return
+				}
+				end.recovers(t)
+				end.settled(t)
+			})
+		}
+	})
+}
+
+// Three addresses shift like a counted list that drops its first ID, and both
+// creates fail. The step that the error prints for such a list then keeps the
+// objects whose IDs stay. A counted resource can't be used here, because the
+// order needs a dependency on the last address alone.
+func TestAccExplicitCreate_AFailedShiftKeepsTheObjects(t *testing.T) {
+	fakeOnly(t, "it orders requests in front of the fake")
+	t.Parallel()
+	eachAdoptingKind(t, func(t *testing.T, k adoptingKind) {
+		c := newCLIRun(t)
+		id := func(n string) string { return "acc-order-shift-" + k.name + "-" + n }
+		object := func(n string) string { return k.collection + "/" + id(n) }
+		order := orderInFrontOf(t, c, object("z"))
+		c.destroyOnCleanup()
+		const createFirst = "  lifecycle {\n    create_before_destroy = true\n  }\n"
+		last := strings.ReplaceAll(oldAddressWaits(k, 1), k.resource+".a", k.resource+".c")
+		writeAliased(c, k.block("a", id("x"), createFirst), k.block("b", id("y"), createFirst), k.block("c", id("z"), createFirst), last)
+		c.must("apply", "-auto-approve")
+		uids := map[string]string{"y": fakeUID(t, object("y")), "z": fakeUID(t, object("z"))}
+		kept := func(step string) {
+			t.Helper()
+			for n, uid := range uids {
+				if live := fakeUID(t, object(n)); live != uid {
+					t.Fatalf("%s left uid %q for %s, want %s", step, live, n, uid)
+				}
+			}
+		}
+		writeAliased(c, k.block("a", id("y"), createFirst), k.block("b", id("z"), createFirst), oldAddressWaits(k, 0))
+		c.must("plan", "-out=shift.tfplan")
+		order.take()
+		out, code := order.apply(c, orderGates{claimFails: true, claims: readsTwice(object("y"), object("z"))}, k.resource+".c", k.resource+".b", "shift.tfplan")
+		if code != 1 {
+			t.Errorf("the shift exited %d, want 1:\n%s", code, out)
+		}
+		mustSay(t, "the shift", out, "is moving to another address", "In a counted list, first do that for every address whose ID")
+		kept("the shift")
+		out, code = c.runCode("apply", "-auto-approve")
+		if code != 1 {
+			t.Errorf("the same apply again exited %d, want a refusal:\n%s", code, out)
+		}
+		mustSay(t, "the same apply again", out, repeatedMove)
+		kept("the same apply again")
+		order.sentNothing("the failed shift and the refused one")
+		c.must("state", "rm", k.resource+".b", k.resource+".c")
+		c.must("apply", "-auto-approve")
+		kept("the printed steps")
+		if left := k.object(t, id("x")); left != "" {
+			t.Errorf("the ID that left the list is still there: %s", left)
+		}
+		c.must("plan", "-detailed-exitcode")
 	})
 }
 

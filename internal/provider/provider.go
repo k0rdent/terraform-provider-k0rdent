@@ -208,7 +208,8 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 	}
 	p.sharedDefaults().store(meta.DefaultTags)
 	meta.adoptOnly = block.AdoptOnly.ValueBool()
-	meta.takeovers = &p.takeovers
+	meta.takeovers, meta.failedCreates = &p.takeovers, failedCreates{}
+	registerCreatesOf(ctx, meta)
 
 	resp.ResourceData = meta
 	resp.DataSourceData = meta
