@@ -175,7 +175,7 @@ func planFileStoreChange(ctx context.Context, req resource.ModifyPlanRequest, re
 
 	repairing := !replacing && stoppedChange(ctx, req.Private)
 	if repairing {
-		warnFileStoreRepair(ctx, req.Private, plan, state, &resp.Diagnostics)
+		warnFileStoreRepair(plan, state, &resp.Diagnostics)
 	}
 	if len(verdicts.resend) > 0 || repairing {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("etag"), types.StringUnknown())...)
@@ -192,11 +192,20 @@ func planFileStoreChange(ctx context.Context, req resource.ModifyPlanRequest, re
 	planSettledState(ctx, fileStoreStates.settle, req, resp)
 }
 
-func warnFileStoreRepair(ctx context.Context, private privateState, plan, state fileStoreModel, diags *diag.Diagnostics) {
-	warnRepairPlanned(diags, fileStoreKind, state.ID.ValueString())
-	if from, known := expansionStoppedFrom(ctx, private, state, diags); known && plan.CapacityGiB.Equal(state.CapacityGiB) {
-		diags.AddAttributeWarning(path.Root(nameCapacityGiB), "The file store's expansion hasn't landed",
-			fmt.Sprintf("The store grew from %d GiB in name only. If the expansion keeps failing, set `capacity_gib` back to %d.", from, from))
+func warnFileStoreRepair(plan, state fileStoreModel, diags *diag.Diagnostics) {
+	id, from, to := state.ID.ValueString(), state.CapacityGiB.ValueInt64(), plan.CapacityGiB.ValueInt64()
+	warnRepairPlanned(diags, fileStoreKind, id)
+	switch {
+	case lowered(state.CapacityGiB, plan.CapacityGiB):
+		diags.AddAttributeWarning(path.Root(nameCapacityGiB), "The file store's size goes down", redactDiagnosticText(fmt.Sprintf(
+			"`capacity_gib` goes from %d to %d on %q. The plan allows this only because the store's last change failed. "+
+				"API v1.3.2 may accept any smaller size, because it doesn't record how much a store holds. "+
+				"Check that the store holds less than %d GiB before you apply.", from, to, id, to)))
+	case plan.CapacityGiB.Equal(state.CapacityGiB):
+		diags.AddAttributeWarning(path.Root(nameCapacityGiB), "The failed change may include an expansion",
+			"The provider can't tell if an expansion or a consumer change failed. "+
+				"If you raised `capacity_gib` and that keeps failing, set it back to the size before the expansion. "+
+				"If you didn't raise it, leave it as it is.")
 	}
 }
 

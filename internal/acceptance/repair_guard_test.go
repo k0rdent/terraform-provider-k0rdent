@@ -406,7 +406,7 @@ func TestAccRepairGuard_ExpansionThatNeverLands(t *testing.T) {
 	t.Run("go back", func(t *testing.T) {
 		const name = "rg-back"
 		c := broken(t, name)
-		c.step("the way back", 2, "set `capacity_gib` back to 512", "plan", "-detailed-exitcode")
+		c.step("the way back", 2, "set it back to the size before the expansion", "plan", "-detailed-exitcode")
 		c.write(fileStoreConfig(name, never, 512, oneConsumer))
 		c.step("apply the old size", 0, "", "apply", "-auto-approve")
 		c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
@@ -420,7 +420,7 @@ func TestAccRepairGuard_ExpansionThatNeverLands(t *testing.T) {
 		c := broken(t, name)
 		c.write(fileStoreConfig(name, never, 2048, oneConsumer))
 		c.step("the larger expansion", 1, "STORAGE_ERROR", "apply", "-auto-approve")
-		c.step("the way back", 2, "set `capacity_gib` back to 512", "plan", "-detailed-exitcode")
+		c.step("the way back", 2, "set it back to the size before the expansion", "plan", "-detailed-exitcode")
 		c.write(fileStoreConfig(name, never, 512, oneConsumer))
 		c.step("apply the old size", 0, "", "apply", "-auto-approve")
 		c.must("destroy", "-auto-approve")
@@ -431,14 +431,15 @@ func TestAccRepairGuard_ExpansionThatNeverLands(t *testing.T) {
 		c.write(fileStoreConfig(name, never, 512, oneConsumer))
 		c.step("destroy", 0, "", "destroy", "-auto-approve")
 	})
-	t.Run("unknown old size", func(t *testing.T) {
+	t.Run("imported", func(t *testing.T) {
 		const name = "rg-back-import"
 		c := broken(t, name)
 		c.must("state", "rm", fileStoreType+".test")
 		c.must("import", fileStoreType+".test", name)
 		c.write(fileStoreConfig(name, never, 512, oneConsumer))
-		c.step("apply", 1, "earlier size isn't known", "apply", "-auto-approve")
-		c.step("destroy", 0, "", "destroy", "-auto-approve")
+		c.step("apply the old size", 0, "", "apply", "-auto-approve")
+		c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
+		c.must("destroy", "-auto-approve")
 	})
 }
 
@@ -523,78 +524,6 @@ func TestAccRepairGuard_FailedChangeWithoutARecord(t *testing.T) {
 	c.step("apply", 0, "", "apply", "-auto-approve")
 	c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
 	c.must("destroy", "-auto-approve")
-}
-
-// Only the consumer's removal failed, so the store may have grown.
-func TestAccRepairGuard_GrownStoreIsNotShrunk(t *testing.T) {
-	t.Parallel()
-	fakeOnly(t, markerOnly)
-	const name = "rg-grown"
-	c := newCLIRun(t)
-	c.write(fileStoreConfig(name, revokeFailsOnce, 512, twoConsumers))
-	c.must("apply", "-auto-approve")
-	c.write(fileStoreConfig(name, revokeFailsOnce, 1024, oneConsumer))
-	c.step("grow and remove a consumer", 1, "", "apply", "-auto-approve")
-	if out, _ := c.runCode("plan"); strings.Contains(out, "back to 512") {
-		t.Errorf("the plan advises a shrink:\n%s", out)
-	}
-	c.write(fileStoreConfig(name, revokeFailsOnce, 512, oneConsumer))
-	c.step("the old size", 1, "earlier size isn't known", "apply", "-auto-approve")
-	c.write(fileStoreConfig(name, revokeFailsOnce, 1024, oneConsumer))
-	c.must("apply", "-auto-approve")
-	c.must("destroy", "-auto-approve")
-}
-
-// An earlier growth landed, or may have, before a larger one fails. Going back
-// may only name a size that can't be below what the store has.
-func TestAccRepairGuard_LandedExpansionIsNotTakenBack(t *testing.T) {
-	t.Parallel()
-	fakeOnly(t, markerOnly)
-	const never = "fake-expansion-fails"
-	for mode, first := range map[string]func(c *cliRun, name string, lose *atomic.Bool){
-		"lost answer": func(c *cliRun, name string, lose *atomic.Bool) {
-			c.write(fileStoreConfig(name, "plain", 512, oneConsumer))
-			c.must("apply", "-auto-approve")
-			lose.Store(true)
-			c.write(fileStoreConfig(name, "plain", 1024, oneConsumer))
-			c.step("the growth whose answer is lost", 1, "", "apply", "-auto-approve")
-		},
-		"timeout": func(c *cliRun, name string, _ *atomic.Bool) {
-			c.write(fileStoreConfig(name, "plain", 512, oneConsumer))
-			c.must("apply", "-auto-approve")
-			c.addEnv(provider.EnvVar("POLL_INTERVAL"), "5s")
-			c.write(formatted(strings.Replace(fileStoreConfig(name, "plain", 1024, oneConsumer),
-				"  capacity_gib", "  timeouts {\n    update = \"300ms\"\n  }\n  capacity_gib", 1)))
-			c.step("the growth that times out", 1, "", "apply", "-auto-approve")
-			c.addEnv(provider.EnvVar("POLL_INTERVAL"), "50ms")
-		},
-		"failed removal": func(c *cliRun, name string, _ *atomic.Bool) {
-			c.write(fileStoreConfig(name, revokeFailsOnce, 512, twoConsumers))
-			c.must("apply", "-auto-approve")
-			c.write(fileStoreConfig(name, revokeFailsOnce, 1024, oneConsumer))
-			c.step("the growth beside a removal that fails", 1, "", "apply", "-auto-approve")
-		},
-	} {
-		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
-			name := "rg-landed-" + strings.ReplaceAll(mode, " ", "-")
-			path := projectAPIPath("/storage/file-stores/" + name)
-			c := newCLIRun(t)
-			first(c, name, loseAnswers(t, c, path))
-			c.write(fileStoreConfig(name, never, 2048, oneConsumer))
-			c.step("a larger growth that fails", 1, "STORAGE_ERROR", "apply", "-auto-approve")
-			c.step("the way back", 2, "set `capacity_gib` back to 1024", "plan", "-detailed-exitcode")
-			c.write(fileStoreConfig(name, never, 512, oneConsumer))
-			c.step("the size before both", 1, "Nothing was sent", "apply", "-auto-approve")
-			if got := rowOf(t, path).CapacityGiB; got != 2048 {
-				t.Errorf("the store asks for %d GiB, want 2048", got)
-			}
-			c.write(fileStoreConfig(name, never, 1024, oneConsumer))
-			c.step("go back", 0, "", "apply", "-auto-approve")
-			c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
-			c.must("destroy", "-auto-approve")
-		})
-	}
 }
 
 // TestAccRepairGuard_VersionRefusalKeepsTheRepair checks that the error doesn't

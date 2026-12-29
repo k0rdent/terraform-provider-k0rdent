@@ -346,3 +346,25 @@ func TestFileStoreUpdateIsNotSentAgainOverAGrownStore(t *testing.T) {
 		t.Errorf("%d PATCHes, want only the refused one", len(got))
 	}
 }
+
+// TestFileStoreUpdateIgnoresARecordedEarlierSize checks that the provider
+// sends the requested size regardless of any pre-expansion size in
+// legacy private data.
+func TestFileStoreUpdateIgnoresARecordedEarlierSize(t *testing.T) {
+	failed := fileStoreBody("active")
+	failed["reconciling"], failed["stateReason"] = true, "STORAGE_ERROR"
+	api := &storeAPI{}
+	api.get = func(int) map[string]any {
+		if len(api.patches) == 0 {
+			return failed
+		}
+		done := fileStoreBody("active")
+		done["capacityGiB"] = 50
+		return done
+	}
+	api.patch = func(w http.ResponseWriter) { writeJSON(w, api.get(0)) }
+	resp := updateDrifted(t, api.serve(t).URL, map[string]string{"stopped_change": "true", "undelivered_from": "80"}, 50)
+	if resp.Diagnostics.HasError() || len(api.patches) != 1 || api.patches[0]["capacityGiB"] != float64(50) {
+		t.Errorf("sent %v and reported %v", api.patches, resp.Diagnostics.Errors())
+	}
+}
