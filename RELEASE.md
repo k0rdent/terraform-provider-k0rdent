@@ -42,13 +42,15 @@ Each needs a repository admin. Check them before a release.
 | Old tag workflow disabled | Actions, "Retired tag release workflow" | `gh api $R/actions/workflows/release.yml --jq .state` | `disabled_manually` |
 | Releases are immutable | Settings, General, Releases, "Enable release immutability" | `gh api $R/immutable-releases --jq .enabled` | `true` |
 | Release tags can't change | Settings, Rules, Rulesets, the `refs/tags/v*` ruleset | `gh api $R/rulesets --jq '.[].name'`, then that ruleset's `[.rules[].type]` | `deletion`, `non_fast_forward` and `update` |
-| `main` protected | Settings, Rules | `gh api $R/rules/branches/main --jq '[.[].type]'` | A pull request with one approval, signed commits, the `CI` check, no force push |
+| `main` protected | Settings, Branches | `gh api $R/branches/main/protection --jq '{checks: .required_status_checks.contexts, approvals: .required_pull_request_reviews.required_approving_review_count, signed: .required_signatures.enabled, force_pushes: .allow_force_pushes.enabled}'` | `checks` includes `CI`, `approvals` 1 or more, `signed: true` and `force_pushes: false` |
 | Release branches protected | Settings, Rules, a ruleset on `refs/heads/release-v*` | `gh api $R/rules/branches/release-v0.1.x --jq '[.[].type]'` | The same as `main`, plus `deletion`. The dispatch refuses a branch without `pull_request` with one approval or more, `required_signatures`, `required_status_checks` including `CI`, `non_fast_forward` and `deletion` |
 
 - `main` only, not every protected branch: both jobs that use the
   environment refuse to run unless started from `main`, and the release
   builds a release branch's tags from `main` by their name.
 - The fork-run setting matters only while the repository is private.
+- `main` uses branch protection, not a ruleset, so
+  `gh api $R/rules/branches/main` doesn't show its rules.
 - The tag ruleset needs `update` too, since moving a tag forward counts as a
   fast-forward.
 - Immutability locks a release's files and tag once it's published, and
@@ -193,35 +195,44 @@ command ignores saved Go settings. Each named test must report a pass.
    change it: skip to step 3. Every candidate for `0.1.0` ships the same
    entries, and they all belong in the `0.1.0` section.
 
-   For the final version, render the section on the release branch, whose
-   `.changelog/` holds exactly what ships. `main` may already hold entries
-   for the next minor.
+   `.changelog/.published.md` already holds the version's edited section,
+   headed `## VERSION (Unreleased)`. List every numbered entry, and add any
+   that ships but is missing from that section:
 
    ```sh
-   git switch --detach origin/release-v0.1.x
-   CHANGELOG_PR_MAP=../public-prs.txt make changelog VERSION="$VERSION" CHANGELOG_DATE=YYYY-MM-DD
+   make changelog VERSION="$VERSION"
    ```
 
-   Then, like any fix, `main` first:
+   If the version has a release branch, run that in a checkout of the branch,
+   because `main` may hold entries for the next minor. Keep the edited text.
+   Don't replace it with that list. Then, like any fix, `main` first. Open a
+   pull request with the `no-changelog-needed` label:
 
-   - Open a pull request to `main` that adds that section to
-     `.changelog/.published.md`, above the previous release. Keep an Unreleased
-     section for the next version. Remove the numbered entries used in the
-     final release after including their rendered text in the published source.
-     Keep any entries that the release branch doesn't have.
+   - In `.changelog/.published.md`, change the version's heading to
+     `## VERSION (Month D, YYYY)`, such as `## 0.1.0 (November 6, 2026)`. Use
+     the date you plan to publish. If the release slips after the runs in
+     step 3, keep that date. Changing it means running them again.
+   - Add a section above it for later changes, headed exactly
+     `## [Unreleased]`. `make docs` refuses a changelog without an Unreleased
+     section. Don't name the next version yet: with `## 0.3.0 (Unreleased)`,
+     for example, CI compares the provider with
+     `internal/repocheck/testdata/registry-v0.2.0.txt`, the list of what 0.2.0
+     registered. Add that list after the release, then name the next version.
+   - Replace each `{{ entry ... }}` reference with its text, then remove the
+     numbered entries that ship in this version. Keep any entry that the
+     release branch doesn't have.
+   - Check that the version's section has a `provider: Target API` line naming
+     the current API contract. A test reads it once no numbered entry does.
    - Run `make changelog CHANGELOG_PUBLISH=1 > CHANGELOG.md` and `make docs`.
      Include the regenerated changelog and Registry release notes in the
      same pull request.
-   - Backport it to the release branch with `git cherry-pick -x`, so both
-     branches carry the same section and neither renders those entries again.
+   - If the version has a release branch, backport the pull request to it with
+     `git cherry-pick -x`, so both branches carry the same section and neither
+     renders those entries again.
    - A new major also needs a migration in `docs/public-compatibility.md` for
      each BREAKING CHANGES line. Check the Registry upgrade guide before
      cutting the release. For each removal, confirm that the warning shipped
      at least one minor release and 90 days earlier.
-   - First final release only: rename the hand-written `## [Unreleased]`
-     section to `## [VERSION] - YYYY-MM-DD, recorded before .changelog/` and
-     keep its text. It replaces the `[0.1.0] - planned, not published`
-     placeholder, which candidates leave in place.
 
 3. **Rehearse on the commit you'll tag.** CI must be green. On Linux, or with
    GNU findutils and bash 4:
@@ -241,8 +252,10 @@ command ignores saved Go settings. Each named test must report a pass.
    Then run the kind and hardware release checks once, in this order.
    [Release testing](TESTING.md#release-checks) has their settings.
 
-   1. Merge everything else that ships, including the changelog and the testing
-      matrix. Merge nothing else into the branch until the tag exists.
+   1. Merge everything else that ships, including the dated changelog, the
+      docs, the testing matrix and any CI change. From here until the tag
+      exists, merge only the records in step 5. A change to any other file
+      means doing both runs again.
    2. Check out that commit twice, once for each run. The two runs can overlap.
       Each needs its own `RELEASE_PROOF_DIR`.
    3. Run `make test-kind-release` against a kind stack running the API version
@@ -258,8 +271,10 @@ command ignores saved Go settings. Each named test must report a pass.
    6. Run `make real-api-record-release-check` on the merged commit, then tag it.
 
    The kind record leaves some resource kinds to hardware. If `rest` waits for
-   hardware, the hardware record is missing and this check fails, even when the
-   dispatch accepts the wait.
+   hardware or is overridden, the hardware record is missing and this check
+   fails, even when the dispatch accepts the wait. The dispatch runs the same
+   check, so an override of `rest` can't release a version whose kind record
+   lists `subnet-cidr`, `no-file-store` or `no-hosts` under `landscape_gaps`.
 
    The hardware gate reads Git from the working directory, ignoring `GIT_DIR` and `GIT_WORK_TREE`.
    `make real-api-stack` builds the kind stack. [Set up the stack](TESTING.md#set-up-the-stack)
@@ -333,7 +348,7 @@ command ignores saved Go settings. Each named test must report a pass.
       Exit 0 means no changes. Exit 2 means the candidate would change
       something the previous release wrote. Read the plan. A change a fix in
       this version explains, such as an output that now lists more, goes in
-      the upgrade notes (step 11). Don't tag a candidate with any other
+      the upgrade notes (step 12). Don't tag a candidate with any other
       change.
 
    3. Destroy with the candidate. Then repeat steps 1 to 3 with `tofu` in a
@@ -360,12 +375,16 @@ command ignores saved Go settings. Each named test must report a pass.
 5. **Commit the proof, then dispatch from `main`.** The kind and hardware
    receipts go under `ci/real-api/release-proof/` in a signed commit whose
    only parent is the tag commit, on a branch other than `main`. TESTING.md
-   says how the receipts are made. GitHub must verify the resulting signature
+   says how the receipts are made. Set `KIND_PROOF_DIR` and
+   `HARDWARE_PROOF_DIR` to the `RELEASE_PROOF_DIR` of each run in step 3, and
+   copy each receipt unchanged. GitHub must verify the resulting signature
    with reason `valid`, and the release dispatcher must be both the commit's
    author and committer. Then find the run:
 
    ```sh
    git switch -c "release-proof-v$VERSION" "v$VERSION" && \
+   mkdir -p ci/real-api/release-proof && \
+   cp "$KIND_PROOF_DIR/kind.json" "$HARDWARE_PROOF_DIR/hardware.json" ci/real-api/release-proof/ && \
    git add ci/real-api/release-proof/kind.json ci/real-api/release-proof/hardware.json && \
    git commit -S -m "Release proof for v$VERSION" && \
    git push origin "release-proof-v$VERSION" && \
@@ -377,9 +396,10 @@ command ignores saved Go settings. Each named test must report a pass.
    For a new major only, add `-f allow_major=true` once the questions the
    check prints are answered.
 
-6. **Approve.** "Validate release tag" runs first. Then "Build signed provider
-   artifacts" waits for approval. A required reviewer who didn't dispatch the
-   run approves it under "Review deployments".
+6. **Approve.** "Validate release tag" runs first. Full CI, the unsigned build
+   and its checks, and the recovery cases follow. Once they all pass, "Sign
+   verified provider artifacts" waits for approval. A required reviewer who
+   didn't dispatch the run approves it under "Review deployments".
 
 7. **Download the published release:**
 
@@ -475,7 +495,15 @@ command ignores saved Go settings. Each named test must report a pass.
     checks. If the tag has yet to appear, wait for indexing and check again.
 
 12. **Write the release notes** in the GitHub release's body. The job
-    publishes it empty. Say:
+    publishes it empty, or with the reasons for any hardware check that was
+    overridden. Editing the notes replaces the whole body, so start from the
+    current one and keep those reasons:
+
+    ```sh
+    gh release view "v$VERSION" --json body --jq .body > notes.md
+    ```
+
+    Say:
 
     - the k0rdent API version it was tested against, such as "the k0rdent API
       v1.3.0-rc.4"
@@ -483,6 +511,8 @@ command ignores saved Go settings. Each named test must report a pass.
     - upgrade notes: what changes for state or configuration written by the
       previous release, or that nothing does
     - known issues, each with its workaround
+    - each hardware check the dispatch accepted as waiting for hardware. The
+      job doesn't add those
 
     Pass `--latest`, or the edit makes this release Latest. Work it out as
     the job does: true only for a final version at least as new as every
@@ -517,6 +547,6 @@ The workflow names each failure in its error title.
 | Release branch has an unreviewed commit | A commit was pushed to the release branch rather than merged through a pull request, or its pull request has no approval from someone other than its author | Don't move the tag. Revert it through a pull request and tag the next version |
 | Dispatcher must run from main | The dispatch used another `--ref` | Dispatch with `--ref main` |
 | Invalid release tag | Not a valid version | Use `vMAJOR.MINOR.PATCH` or a prerelease |
-| Required release secret is not set | One of the three GPG secrets is empty. Nothing was built | Set it, then dispatch again |
+| Required release secret is not set | One of the three GPG secrets is empty. Nothing was signed | Set it, then dispatch again |
 | Unsupported signing key algorithm | The key isn't RSA or DSA | Make an RSA key, replace all three secrets, dispatch again |
 | Major version release is gated | A new major needs `allow_major` | See step 5 |
