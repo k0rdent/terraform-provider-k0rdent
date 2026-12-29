@@ -104,18 +104,8 @@ func reportWebhookCreateFailure(diags *diag.Diagnostics, secret string, created 
 	}
 }
 
-func hasInitialWebhookSecret(fields webhookSubscriptionFields) bool {
-	return fields.SecretVersion.Equal(types.Int64Value(initialWebhookSecretVersion)) &&
-		fields.RotatedAt.IsNull() && fields.PreviousSecretExpiresAt.IsNull()
-}
-
 func (r *webhookSubscriptionResource) webhookDeadline() time.Time {
 	return webhookListOf(r.meta).clock().Add(webhookVisibilityWindow)
-}
-
-func clearPendingWebhook(ctx context.Context, private privateWriter, diags *diag.Diagnostics) {
-	diags.Append(webhookPendingCreateKey.clear(ctx, private)...)
-	diags.Append(webhookPendingUntilKey.clear(ctx, private)...)
 }
 
 func refuseMatchingWebhook(rows webhook.Subscriptions, diags *diag.Diagnostics) {

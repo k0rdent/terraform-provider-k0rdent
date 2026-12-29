@@ -78,3 +78,8 @@ func observedWebhookSubscriptionState(ctx context.Context, row webhook.Subscript
 	}
 	return out, diags
 }
+
+func hasInitialWebhookSecret(fields webhookSubscriptionFields) bool {
+	return fields.SecretVersion.Equal(types.Int64Value(initialWebhookSecretVersion)) &&
+		fields.RotatedAt.IsNull() && fields.PreviousSecretExpiresAt.IsNull()
+}

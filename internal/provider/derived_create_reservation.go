@@ -20,27 +20,8 @@ import (
 
 const generatedIDPrefix = "tf-"
 
-func randomHex(n int) (string, error) {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
-}
-
 type derivedCreateSlot struct {
 	endpoint, id string
-}
-
-// derivedIDScope is the region, project (or organization), and resource type
-// that qualify a derived ID on a platform endpoint.
-type derivedIDScope struct {
-	target       clusterTarget
-	resourceType string
-}
-
-func (s derivedIDScope) derive(token string) string {
-	return sdk.DeriveCreateID(s.target.project, s.target.region, s.resourceType, token)
 }
 
 // explicitID is a configured ID whose create token lets a create adopt the
@@ -369,4 +350,23 @@ func (d derivedDelete) confirm(scope derivedIDScope, ds *diag.Diagnostics) {
 	slot := d.reservation.slot
 	d.reservation.ids.prior.Delete(heldCreateID{scope, slot.endpoint, slot.id})
 	d.reservation.plan.Delete(slot)
+}
+
+func randomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// derivedIDScope is the region, project (or organization), and resource type
+// that qualify a derived ID on a platform endpoint.
+type derivedIDScope struct {
+	target       clusterTarget
+	resourceType string
+}
+
+func (s derivedIDScope) derive(token string) string {
+	return sdk.DeriveCreateID(s.target.project, s.target.region, s.resourceType, token)
 }

@@ -439,7 +439,7 @@ func (e *APIError) formatCause(withRequestID bool) string {
 
 var (
 	diagnosticSecretsMu sync.RWMutex
-	diagnosticSecrets   = map[string]int{}
+	diagnosticSecrets   = map[string]registeredSecret{}
 )
 
 var diagnosticBearerValue = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}`)
@@ -447,7 +447,7 @@ var diagnosticBearerValue = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]{1
 // ResetDiagnosticSecrets clears the credentials used to redact diagnostic text.
 func ResetDiagnosticSecrets() {
 	diagnosticSecretsMu.Lock()
-	diagnosticSecrets = map[string]int{}
+	diagnosticSecrets = map[string]registeredSecret{}
 	diagnosticSecretsMu.Unlock()
 }
 
@@ -458,23 +458,44 @@ func RegisterDiagnosticSecret(secret string) {
 		return
 	}
 	diagnosticSecretsMu.Lock()
-	diagnosticSecrets[secret]++
-	diagnosticSecretsMu.Unlock()
+	defer diagnosticSecretsMu.Unlock()
+	entry, held := diagnosticSecrets[secret]
+	if !held {
+		entry.secret = diagnosticSecret{text: secret, forms: [2]string{
+			normalizeDiagnosticSecretForm(secret, false),
+			normalizeDiagnosticSecretForm(secret, true),
+		}}
+	}
+	entry.count++
+	diagnosticSecrets[secret] = entry
 }
 
 // UnregisterDiagnosticSecret releases one registration while preserving any others.
 func UnregisterDiagnosticSecret(secret string) {
 	diagnosticSecretsMu.Lock()
-	if diagnosticSecrets[secret] <= 1 {
+	if entry := diagnosticSecrets[secret]; entry.count <= 1 {
 		delete(diagnosticSecrets, secret)
 	} else {
-		diagnosticSecrets[secret]--
+		entry.count--
+		diagnosticSecrets[secret] = entry
 	}
 	diagnosticSecretsMu.Unlock()
 }
 
 func usableDiagnosticSecret(secret string) bool {
 	return strings.TrimSpace(secret) != ""
+}
+
+// diagnosticSecret holds a secret and its normalized forms, without and with
+// whitespace controls removed. Each redaction compares every form.
+type diagnosticSecret struct {
+	text  string
+	forms [2]string
+}
+
+type registeredSecret struct {
+	secret diagnosticSecret
+	count  int
 }
 
 type diagnosticRange struct {
@@ -493,25 +514,20 @@ const maxDiagnosticUnescapeLayers = 3
 // RedactDiagnosticText hides every registered secret and bearer credential in text.
 func RedactDiagnosticText(text string) string {
 	diagnosticSecretsMu.RLock()
-	values := make([]string, 0, len(diagnosticSecrets))
-	for secret := range diagnosticSecrets {
-		values = append(values, secret)
+	secrets := make([]diagnosticSecret, 0, len(diagnosticSecrets))
+	for _, entry := range diagnosticSecrets {
+		secrets = append(secrets, entry.secret)
 	}
 	diagnosticSecretsMu.RUnlock()
-	forms := make(map[string][2]string, len(values))
 	var ranges []diagnosticRange
-	for _, secret := range values {
-		forms[secret] = [2]string{
-			normalizeDiagnosticSecretForm(secret, false),
-			normalizeDiagnosticSecretForm(secret, true),
-		}
-		if !usableDiagnosticSecret(forms[secret][0]) {
-			ranges = appendDiagnosticMatches(ranges, text, secret, nil)
+	for _, secret := range secrets {
+		if !usableDiagnosticSecret(secret.forms[0]) {
+			ranges = appendDiagnosticMatches(ranges, text, secret.text, nil)
 		}
 	}
 	layer := identityDiagnostic(text)
 	scratch := newNormalizedDiagnostic(len(text))
-	ranges = scanDiagnosticLayers(layer, values, forms, &scratch, ranges, maxDiagnosticUnescapeLayers)
+	ranges = scanDiagnosticLayers(layer, secrets, &scratch, ranges, maxDiagnosticUnescapeLayers)
 	return RedactDiagnosticBearer(replaceDiagnosticRanges(text, ranges))
 }
 
@@ -526,10 +542,10 @@ const (
 // Scan each applicable decoding order. An outer quoting layer can contain
 // literal percent escapes, and a percent layer can contain literal backslash
 // escapes. Keep each interpretation until it can be checked against the secret.
-func scanDiagnosticLayers(layer normalizedDiagnostic, values []string, forms map[string][2]string,
+func scanDiagnosticLayers(layer normalizedDiagnostic, secrets []diagnosticSecret,
 	scratch *normalizedDiagnostic, ranges []diagnosticRange, remaining int,
 ) []diagnosticRange {
-	ranges = appendDiagnosticLayerMatches(ranges, layer, values, forms, scratch)
+	ranges = appendDiagnosticLayerMatches(ranges, layer, secrets, scratch)
 	if remaining == 0 || !strings.ContainsAny(layer.text, `\%+`) {
 		return ranges
 	}
@@ -541,7 +557,7 @@ func scanDiagnosticLayers(layer normalizedDiagnostic, values []string, forms map
 			continue
 		}
 		seen = append(seen, decoded.text)
-		ranges = scanDiagnosticLayers(decoded, values, forms, scratch, ranges, remaining-1)
+		ranges = scanDiagnosticLayers(decoded, secrets, scratch, ranges, remaining-1)
 	}
 	return ranges
 }
@@ -568,14 +584,13 @@ func diagnosticCodecs(text string) []diagnosticCodec {
 }
 
 func appendDiagnosticLayerMatches(ranges []diagnosticRange, layer normalizedDiagnostic,
-	values []string, forms map[string][2]string, scratch *normalizedDiagnostic,
+	secrets []diagnosticSecret, scratch *normalizedDiagnostic,
 ) []diagnosticRange {
 	for removeWhitespaceControls := range 2 {
 		normalizeDiagnosticLayer(layer, removeWhitespaceControls == 1, scratch)
 		normalized := *scratch
-		for _, secret := range values {
-			canonical := forms[secret][removeWhitespaceControls]
-			ranges = appendDiagnosticMatches(ranges, normalized.text, canonical, normalized.originalRange)
+		for _, secret := range secrets {
+			ranges = appendDiagnosticMatches(ranges, normalized.text, secret.forms[removeWhitespaceControls], normalized.originalRange)
 		}
 	}
 	return ranges

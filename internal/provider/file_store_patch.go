@@ -102,13 +102,6 @@ func (r *fileStoreResource) sendUpdate(ctx context.Context, patch *fileStorePatc
 
 var errGrantsRefused = errors.New("a consumer group can no longer be granted")
 
-func grantsRefusedBy(store *filestore.FileStore, configured []string) diag.Diagnostics {
-	if store == nil || len(configured) == 0 {
-		return nil
-	}
-	return ungrantableGroupErrors(store.ConsumerStatus.UngrantableGroups(configured))
-}
-
 func etagAfterWait(ctx context.Context, fresh *filestore.FileStore, prior fileStoreModel, sent *string) *string {
 	if fresh == nil {
 		return sent

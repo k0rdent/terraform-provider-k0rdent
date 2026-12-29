@@ -200,3 +200,10 @@ func writeRefused(ctx context.Context, private privateWriter, marker refusedRese
 	}
 	return refusedDriftKey.set(ctx, private, marker)
 }
+
+func grantsRefusedBy(store *filestore.FileStore, configured []string) diag.Diagnostics {
+	if store == nil || len(configured) == 0 {
+		return nil
+	}
+	return ungrantableGroupErrors(store.ConsumerStatus.UngrantableGroups(configured))
+}

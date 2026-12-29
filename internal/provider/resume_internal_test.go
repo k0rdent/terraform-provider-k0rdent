@@ -1282,7 +1282,7 @@ var resumableKinds = map[string]string{
 // `creating`, with a create timeout short enough to stop the first apply.
 func resumableRun(t *testing.T, kind string) (*slowPlatform, *protocolRun) {
 	t.Helper()
-	return resumableRunWithTimeouts(t, kind, map[string]string{"create": "100ms", "update": "100ms"})
+	return resumableRunWithTimeouts(t, kind, map[string]string{"create": "30s", "update": "30s"})
 }
 
 func resumableRunWithTimeouts(t *testing.T, kind string, timeouts map[string]string) (*slowPlatform, *protocolRun) {

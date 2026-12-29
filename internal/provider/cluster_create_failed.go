@@ -26,9 +26,6 @@ func (e failedClusterWait) Unwrap() error { return e.error }
 
 const clusterCreateWaitSummary = "The cluster did not become active"
 
-// The replacement guard exempts only this computed path.
-var failedCreateReplacementPath = path.Root(nameState)
-
 type createVerdict struct {
 	clear, project, resume, replace bool
 	unresolved                      bool
