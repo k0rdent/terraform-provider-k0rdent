@@ -159,12 +159,12 @@ func TestRunGoesOnWhenThePreviousReleaseNeverCreates(t *testing.T) {
 	if err := run.start(t, "", nil); err != nil {
 		t.Fatalf("a run that proved the upgrade at the end returned %v", err)
 	}
-	last := len(steps) - 1
-	want := append(append(slices.Clone(steps[:last]), upgradeStep), steps[last])
+	early := len(steps) - 2
+	want := slices.Insert(slices.Clone(steps), early, upgradeStep)
 	// This fixture gives the networks a server, so they wait for the gate too.
 	want[2], want[3] = want[3], want[2]
 	if !slices.Equal(run.executed, want) {
-		t.Fatalf("ran %v, want the schedule and the upgrade again right before the sweep", run.executed)
+		t.Fatalf("ran %v, want the schedule and the upgrade again right before the early deletes", run.executed)
 	}
 	if run.executed[2] != coreStep {
 		t.Fatalf("ran %v after the unproven upgrade, want the requested workflow", run.executed[2])
@@ -243,7 +243,7 @@ func TestResumedRunStartsWithTheUpgrade(t *testing.T) {
 		{name: "proven before", scale: proofPassed,
 			want: append([]releaseStep{steps[0], upgradeStep}, steps[storage:]...)},
 		{name: "not proven in this run", scale: proofPassed, results: map[releaseStep][]error{upgradeStep: {errNeverCreated, nil}},
-			want: append(append([]releaseStep{steps[0], upgradeStep}, steps[storage:len(steps)-1]...), upgradeStep, sweepStep)},
+			want: append(append([]releaseStep{steps[0], upgradeStep}, steps[storage:len(steps)-2]...), upgradeStep, steps[len(steps)-2], sweepStep)},
 		{name: "not proven before", scale: proofNotProven,
 			want: append([]releaseStep{steps[0], upgradeStep}, steps[storage:]...)},
 	} {
@@ -434,7 +434,7 @@ func mergedHardwareChecks() []string {
 // merged tests' checks by name.
 func hardwarePipelineCases() []string {
 	var cases []string
-	for _, group := range tierOneHardwareStages {
+	for _, group := range hardwareStages {
 		for _, name := range hardwarePipelineGroups[group] {
 			cases = append(cases, requiredPipelineChecks(name, nil)...)
 		}
@@ -445,13 +445,16 @@ func hardwarePipelineCases() []string {
 func TestSharedStepSelectsOneTestAndRequiresEveryCheck(t *testing.T) {
 	t.Setenv("REAL_API_KUBE_CONTEXT", "")
 	t.Setenv("REAL_API_VERSION", "v1.4.0")
-	checks := append([]string{testmatrix.PipelineNewClusterTest}, testmatrix.NewClusterChecks([]string{"terraform_1.16.7", "tofu_1.13.11"})...)
-	for _, missing := range append([]string{""}, checks...) {
-		checkSharedLog(t, checks, missing)
+	labels := []string{"terraform_1.16.7", "tofu_1.13.11"}
+	for step, test := range map[string]string{stepPipelineShared: testmatrix.PipelineNewClusterTest, stepEarlyDeletes: testmatrix.PipelineEarlyDeleteTest} {
+		checks := append([]string{test}, checksOnEveryCLI(test, labels)...)
+		for _, missing := range append([]string{""}, checks...) {
+			checkSharedLog(t, step, checks, missing)
+		}
 	}
 }
 
-func checkSharedLog(t *testing.T, checks []string, missing string) {
+func checkSharedLog(t *testing.T, step string, checks []string, missing string) {
 	t.Helper()
 	driver := hardwarePlatformDriver(t, 3, 0)
 	driver.clis, driver.cliDir = []string{hardwareTerraform, "terraform/1.16.7", "tofu/1.13.11"}, "/clis"
@@ -464,13 +467,13 @@ func checkSharedLog(t *testing.T, checks []string, missing string) {
 	if err := os.WriteFile(filepath.Join(driver.directory, "make"), []byte(stub+"RESULTS\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_, err := runHardwareStep(t.Context(), driver, releaseStep{hardwareTerraform, stepPipelineShared})
+	_, err := runHardwareStep(t.Context(), driver, releaseStep{hardwareTerraform, step})
 	if missing == "" && err != nil || missing != "" && (err == nil || !strings.Contains(err.Error(), missing)) {
-		t.Errorf("without %q the shared step returned %v", missing, err)
+		t.Errorf("without %q %s returned %v", missing, step, err)
 	}
 	calls := string(readFile(t, driver.do["CALLS"]))
-	if strings.Count(calls, "RUN=") != 1 || !strings.Contains(calls, "RUN=^TestAccPipeline_NewReleaseCluster\\z\n") {
-		t.Errorf("the shared step selected %s", calls)
+	if strings.Count(calls, "RUN=") != 1 || !strings.Contains(calls, "RUN=^"+checks[0]+"\\z\n") {
+		t.Errorf("%s selected %s", step, calls)
 	}
 }
 
@@ -494,7 +497,7 @@ func TestKindRunsTheSeparateCasesAndTheSharedChecks(t *testing.T) {
 		}
 	}
 	for _, name := range []string{testmatrix.PipelineUpgradeTest, testmatrix.PipelineUpgradeScaleTest,
-		testmatrix.PipelineNewClusterTest, testmatrix.PipelineOldClusterTest} {
+		testmatrix.PipelineNewClusterTest, testmatrix.PipelineEarlyDeleteTest, testmatrix.PipelineOldClusterTest} {
 		if slices.Contains(cases, name) {
 			t.Errorf("the kind pipeline requires %s, whose checks it runs elsewhere", name)
 		}

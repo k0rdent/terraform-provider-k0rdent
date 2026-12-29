@@ -478,7 +478,7 @@ func releasePipelineCases() ([]string, error) {
 		return name == testmatrix.PipelineUpgradeTest || name == testmatrix.PipelineUpgradeScaleTest ||
 			name == testmatrix.PipelineEmptyStateRecoveryTest ||
 			// Kind runs separate tests for the scenarios combined here.
-			name == testmatrix.PipelineNewClusterTest || name == testmatrix.PipelineOldClusterTest
+			name == testmatrix.PipelineNewClusterTest || name == testmatrix.PipelineEarlyDeleteTest || name == testmatrix.PipelineOldClusterTest
 	})
 	cases = append(cases, failedCreateCases...)
 	cases = append(cases, testmatrix.SharedClusterChecks()...)

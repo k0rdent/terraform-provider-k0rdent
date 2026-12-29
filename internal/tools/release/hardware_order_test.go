@@ -24,6 +24,7 @@ func TestPriorityHardwareScheduleProducesOrderedReceipt(t *testing.T) {
 		{hardwareTerraform, "pipeline-core"}, {hardwareTerraform, "pipeline-shared"},
 		{hardwareTerraform, "pipeline-recovery"}, {hardwareTerraform, "pipeline-tokens"},
 		{hardwareTerraform, "pipeline-scale"}, {tofu, "upgrade-walkthroughs"}, {second, "storage"}, {tofu, "rest"},
+		{hardwareTerraform, "pipeline-early-deletes"},
 		{hardwareTerraform, "sweep"},
 	}
 	run := &scriptedRun{}
@@ -112,17 +113,17 @@ func TestRequestedWorkflowStaysOnOneVersionAndTheOthersCreateClusters(t *testing
 		}
 	}
 	d := hardwareReleaseDriver{clis: clis, cliDir: "/clis"}
-	checks := requiredPipelineChecks(testmatrix.PipelineNewClusterTest, env{testmatrix.OtherCLIsEnv: strings.Join(d.otherCLIs(hardwareTerraform), " ")})
+	others := env{testmatrix.OtherCLIsEnv: strings.Join(d.otherCLIs(hardwareTerraform), " ")}
 	for _, cli := range clis {
 		label := strings.Replace(cli, "/", "_", 1)
-		for _, check := range []string{"existing-cluster-on-", "create-and-destroy-on-"} {
-			if want := cli != hardwareTerraform; slices.Contains(checks, testmatrix.PipelineNewClusterTest+"/"+check+label) != want {
+		for test, check := range map[string]string{testmatrix.PipelineNewClusterTest: "existing-cluster-on-", testmatrix.PipelineEarlyDeleteTest: "create-and-destroy-on-"} {
+			if want := cli != hardwareTerraform; slices.Contains(requiredPipelineChecks(test, others), test+"/"+check+label) != want {
 				t.Errorf("the release requires %s%s = %t, want %t", check, label, !want, want)
 			}
 		}
 	}
-	if got := hardwareReleaseSteps([]string{hardwareTerraform}); got[len(got)-2] != (releaseStep{hardwareTerraform, stepRest}) {
-		t.Errorf("with one version, rest is %v", got[len(got)-2])
+	if got := hardwareReleaseSteps([]string{hardwareTerraform}); got[len(got)-3] != (releaseStep{hardwareTerraform, stepRest}) {
+		t.Errorf("with one version, rest is %v", got[len(got)-3])
 	}
 }
 

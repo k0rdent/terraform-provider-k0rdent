@@ -81,24 +81,10 @@ var newClusterFailures = map[string]struct {
 		alsoSays: []string{"answered HTTP 504"},
 	},
 	"leftover-stays": {
-		broken: map[string]func(*newCluster){testmatrix.NewClusterKilledScale: refuseLeftoverDelete(http.StatusForbidden)},
-		fails: []string{testmatrix.NewClusterKilledScale, testmatrix.NewClusterEmptyPool, testmatrix.NewClusterDestroy,
-			testmatrix.NewClusterOwnDestroy, testmatrix.NewClusterLostCreate},
-		says: "blocked: the cluster is still updating",
-		alsoSays: []string{"cleanup didn't remove", "answered HTTP 403",
-			"blocked, the shared cluster acc-pipeline-one-", "wasn't confirmed gone, so its server may still be in use"},
-	},
-	"short-cluster-stays": {
-		broken: map[string]func(*newCluster){testmatrix.NewClusterOwnDestroy: func(n *newCluster) {
-			p := n.short
-			p.seed(p.token)
-			p.recorder.interceptWrite(p.t, http.MethodDelete, p.path, http.StatusForbidden)
-			p.t.Fatal("failed on purpose")
-		}},
-		fails: []string{testmatrix.NewClusterOwnDestroy, testmatrix.NewClusterLostCreate},
-		says:  "failed on purpose",
-		alsoSays: []string{"cleanup didn't remove acc-pipeline-own-",
-			"blocked, the short cluster acc-pipeline-own-", "wasn't confirmed gone, so its server may still be in use"},
+		broken:   map[string]func(*newCluster){testmatrix.NewClusterKilledScale: refuseLeftoverDelete(http.StatusForbidden)},
+		fails:    []string{testmatrix.NewClusterKilledScale, testmatrix.NewClusterEmptyPool, testmatrix.NewClusterDestroy},
+		says:     "blocked: the cluster is still updating",
+		alsoSays: []string{"cleanup didn't remove", "answered HTTP 403"},
 	},
 	"recovery": {
 		broken: map[string]func(*newCluster){testmatrix.SharedRecovery: func(n *newCluster) { n.t.Fatal("failed on purpose") }},
@@ -155,10 +141,7 @@ func TestAccNewCluster_AFailedCheckHidesNoOther(t *testing.T) {
 				env = append(env, hardwareturn.DirEnv+"="+refuseGrowth(t))
 			}
 			out := runBrokenChild(t, "TestAccNewCluster_AFailedCheckHidesNoOther", env)
-			var checks []string
-			for _, check := range testmatrix.NewClusterChecks(nil) {
-				checks = append(checks, strings.TrimPrefix(check, testmatrix.PipelineNewClusterTest+"/"))
-			}
+			checks := subtestNames(testmatrix.PipelineNewClusterTest, testmatrix.NewClusterChecks(nil))
 			requireOnlyFailures(t, out, "TestAccNewCluster_AFailedCheckHidesNoOther/", checks, failure.fails)
 			for _, want := range append([]string{failure.says}, failure.alsoSays...) {
 				if !strings.Contains(out, want) {

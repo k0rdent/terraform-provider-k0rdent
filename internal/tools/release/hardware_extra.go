@@ -200,7 +200,7 @@ func (d *hardwareReleaseDriver) requiredSetFinished() (bool, error) {
 
 // runExtraTests runs what the extra set has left, side by side like the
 // required steps. Tests that haven't run go before those that failed, so one
-// that keeps failing can't hold up the others.
+// that keeps failing can't hold up the others. The early deletes go last.
 func (d *hardwareReleaseDriver) runExtraTests(ctx context.Context) error {
 	receipt, err := d.finishedProof()
 	if err != nil {
@@ -246,7 +246,9 @@ func (d *hardwareReleaseDriver) performExtras(ctx context.Context, receipt *rele
 		}
 	}
 	run.confirmReleases(ctx)
-	run.perform(ctx, left, "")
+	early := slices.DeleteFunc(slices.Clone(left), func(step releaseStep) bool { return !deletesWhileCreating(step) })
+	run.perform(ctx, slices.DeleteFunc(slices.Clone(left), deletesWhileCreating), "")
+	run.performEarlyDeletes(ctx, early)
 	run.confirmReleases(ctx)
 	err := run.sweep(ctx, releaseStep{hardwareTerraform, stepSweep})
 

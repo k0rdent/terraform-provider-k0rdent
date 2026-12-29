@@ -77,7 +77,7 @@ func planHardwareSet(dir, revision, version string, chosen hardwareset.Type) (ha
 	if err != nil {
 		return hardwareSet{}, err
 	}
-	for _, step := range slices.Concat(tierOneHardwareStages, []string{stepStorage, stepRest}) {
+	for _, step := range hardwareStages {
 		if !plan.Runs(set.Type, step) {
 			set.NotRun = append(set.NotRun, leftOutStep(step, full, history))
 		}

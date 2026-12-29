@@ -40,22 +40,23 @@ type pipelineRun struct {
 	client *http.Client
 	timing pipelineTiming
 	*cliRun
-	name           string
-	keyed          bool // The module has the cluster under a `for_each` key.
-	token          string
-	path           string
-	mintToken      func(context.Context) (string, error)
-	deleteInterval time.Duration
-	backend        *pipelineStateBackend
-	mirror         *pipelineProviderMirror
-	recorder       *pipelineRecorder
-	savedPlans     map[string]savedPlanCommand // by the plan's file
-	owned          map[string]bool
-	cleanupOnlyUID string
-	confirmedGone  bool // The cleanup ran and nothing of this run is left.
-	pinnedVersion  string
-	engine         string // the registry host of a CLI other than the suite's
-	defaultControl string // omit this pool from configuration, but check its live count
+	name                string
+	keyed               bool // The module has the cluster under a `for_each` key.
+	token               string
+	path                string
+	mintToken           func(context.Context) (string, error)
+	deleteInterval      time.Duration
+	backend             *pipelineStateBackend
+	mirror              *pipelineProviderMirror
+	recorder            *pipelineRecorder
+	savedPlans          map[string]savedPlanCommand // by the plan's file
+	owned               map[string]bool
+	cleanupOnlyUID      string
+	deleteWhileCreating bool // The test deletes early on purpose, so its cleanup may too.
+	confirmedGone       bool // The cleanup ran and nothing of this run is left.
+	pinnedVersion       string
+	engine              string // the registry host of a CLI other than the suite's
+	defaultControl      string // omit this pool from configuration, but check its live count
 }
 
 type pipelineRequest struct {
@@ -1988,8 +1989,9 @@ func (p *pipelineRun) removeCleanupUID(ctx context.Context, uid string) bool {
 func (p *pipelineRun) tryRemoveCleanupUID(ctx context.Context, uid string) error {
 	p.t.Helper()
 	canceled := ""
+	read := p.cleanupReader(uid)
 	for {
-		current, err := p.readUntilDeadline(ctx)
+		current, err := read(ctx)
 		if err != nil {
 			return fmt.Errorf("cleanup didn't remove %s: %w", describeCluster(p.path, uid), err)
 		}

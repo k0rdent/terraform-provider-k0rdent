@@ -142,7 +142,7 @@ func smallerSet(t *testing.T, s releaseSequence) *hardwareSet {
 
 func TestEachReleaseTypeRunsItsSteps(t *testing.T) {
 	hardwareset.AllowSmallerSets(t)
-	smallest := []string{"preflight", "upgrade", "pipeline-shared", "sweep"}
+	smallest := []string{"preflight", "upgrade", "pipeline-shared", "pipeline-early-deletes", "sweep"}
 	every := stepNames(fixtureSteps(t))
 	afterScale := slices.Index(every, "upgrade-walkthroughs") + 1
 	for name, tc := range map[string]struct {
@@ -155,7 +155,7 @@ func TestEachReleaseTypeRunsItsSteps(t *testing.T) {
 	}{
 		"security":           {"0.2.1", []string{"go.mod"}, "", "security", smallest, stepLeftOut},
 		"patch":              {"0.2.1", []string{kindSource}, "", "patch", smallest, stepCarried},
-		"patch of reading":   {"0.2.1", []string{readSource}, "", "patch", []string{"preflight", "upgrade", "pipeline-shared", "upgrade-walkthroughs", "sweep"}, stepCarried},
+		"patch of reading":   {"0.2.1", []string{readSource}, "", "patch", []string{"preflight", "upgrade", "pipeline-shared", "upgrade-walkthroughs", "pipeline-early-deletes", "sweep"}, stepCarried},
 		"schema":             {"0.2.1", []string{schemaRecord}, "", "minor", every, ""},
 		"minor":              {"0.3.0", []string{"go.mod"}, "", "minor", every, ""},
 		"major":              {"1.0.0", []string{"go.mod"}, "", "major", slices.Insert(slices.Clone(every), afterScale, "upgrade-from-v0.1.9"), ""},

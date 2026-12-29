@@ -84,6 +84,8 @@ func (r *rehearsal) cases(_ context.Context, step releaseStep) ([]hardwareCase, 
 		peak, extra := nodes, map[string]string{}
 		if test == testmatrix.PipelineNewClusterTest {
 			nodes--
+		}
+		if usesOtherCLIs(test) {
 			extra[testmatrix.OtherCLIsEnv] = strings.Join(r.clis[1:], " ")
 		}
 		if err := add(test, test, nodes, peak, extra, requiredPipelineChecks(test, extra)); err != nil {

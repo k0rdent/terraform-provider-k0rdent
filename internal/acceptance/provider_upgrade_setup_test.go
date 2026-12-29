@@ -495,6 +495,7 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 		if !leftover {
 			return
 		}
+		up.settleLeftover(t)
 		if _, err := w.try("destroy", "-auto-approve", "-input=false"); err != nil {
 			t.Errorf("what %s built may still be there: %v", dir, err)
 		}
@@ -508,8 +509,11 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 		if dir != changedWalkthrough || !failedClusterCreate(output, err) {
 			t.Fatalf("%s: %v", dir, err)
 		}
-		up.confirmNothingLeft(t, w, err)
+		cleanupErr := up.confirmNothingLeft(t, w, err)
 		leftover = false
+		if cleanupErr != nil {
+			t.Fatal(cleanupErr)
+		}
 		t.FailNow()
 	}
 	if _, err := w.try("plan", "-detailed-exitcode", "-input=false", "-out=baseline.plan"); err != nil {
@@ -588,12 +592,17 @@ func failedClusterCreate(output []byte, err error) bool {
 // confirmNothingLeft deletes what the previous release's failed create of the
 // cluster left, and logs PreviousReleaseCreateFailed only once the platform
 // answers 404 for it. It fails the test at once when a leftover may remain.
-func (up upgradeRun) confirmNothingLeft(t *testing.T, w walkthroughDir, createErr error) {
+func (up upgradeRun) confirmNothingLeft(t *testing.T, w walkthroughDir, createErr error) error {
 	t.Helper()
+	path := up.clusterPath()
+	if up.landscape == landscapeHardware {
+		if err := waitForLeftoverCreate(t, path, *w.madeUID); err != nil {
+			return fmt.Errorf("the previous release's create failed: %v\nCleanup stopped: %w", createErr, err)
+		}
+	}
 	if _, err := w.try("destroy", "-auto-approve", "-input=false"); err != nil {
 		t.Fatalf("the previous release's create failed: %v\nIts destroy failed too, so a leftover may remain: %v", createErr, err)
 	}
-	path := up.clusterPath()
 	if status, body := landscapeAnswer(t, path, http.StatusNotFound); !k0rdent.NewAPIError(&http.Response{StatusCode: status}, body).IsServiceNotFound() {
 		if status == http.StatusForbidden || status == http.StatusUnauthorized {
 			t.Fatalf("not allowed to check whether %s is still there after a destroy (HTTP %d)", path, status)
@@ -605,6 +614,51 @@ func (up upgradeRun) confirmNothingLeft(t *testing.T, w walkthroughDir, createEr
 			createErr, path, status, body)
 	}
 	t.Log(testmatrix.PreviousReleaseCreateFailed + strings.Join(strings.Fields(createErr.Error()), " "))
+	return nil
+}
+
+// settleLeftover waits for a walkthrough's cluster that's still creating. The
+// destroy follows in any case.
+func (up upgradeRun) settleLeftover(t *testing.T) {
+	t.Helper()
+	if up.landscape != landscapeHardware {
+		return
+	}
+	if err := waitForLeftoverCreate(t, up.clusterPath(), ""); err != nil {
+		t.Log(err)
+	}
+}
+
+// waitForLeftoverCreate waits until the cluster at path stops creating. Its error
+// means that another cluster has the name now, so nothing may be destroyed.
+func waitForLeftoverCreate(t *testing.T, path, uid string) error {
+	t.Helper()
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(t.Context()), cleanupCreateDeadline(pipelineDeadline(t)))
+	defer cancel()
+	p := landscapeCluster(t, path, &pipelineRecorder{endpoint: os.Getenv(provider.EnvVar("ENDPOINT"))})
+	row, err := p.readUntilDeadline(ctx)
+	if err != nil {
+		t.Logf("could not read %s before destroy: %v", path, err)
+		return nil
+	}
+	if row == nil {
+		return nil
+	}
+	uid = cmp.Or(uid, row.UID)
+	if row.UID == uid {
+		row, err = p.waitCleanupCreate(ctx, row, landscapePause)
+	}
+	if isCreatingUID(row, uid) {
+		if ctx.Err() == nil {
+			t.Logf("could not read %s again before destroy: %v", path, err)
+		}
+		p.warnCleanupCreating(uid)
+		return nil
+	}
+	if row != nil && row.UID != uid {
+		return fmt.Errorf("the UID changed from %s to %s at %s", uid, row.UID, path)
+	}
+	return nil
 }
 
 // clusterPath is where the platform serves the cluster of cluster/, known
