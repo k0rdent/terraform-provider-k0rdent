@@ -2,6 +2,9 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"strings"
+	"sync"
 
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -22,7 +25,15 @@ type redactingProtocolServer struct {
 	server       tfprotov6.ProviderServer
 	deprecations platformDeprecations
 	relays       relayRegistry
+
+	stopMu          sync.Mutex
+	stopped         bool
+	readPlanCancels map[context.Context]context.CancelCauseFunc
 }
+
+const interruptedRunReason = "the run was interrupted"
+
+var errProviderStopped = fmt.Errorf("%s: %w", interruptedRunReason, context.Canceled)
 
 func redactProtocolDiagnostics(diagnostics []*tfprotov6.Diagnostic) {
 	for _, d := range diagnostics {
@@ -39,6 +50,19 @@ func (s *redactingProtocolServer) platformDiagnostics(diags []*tfprotov6.Diagnos
 	diags = append(diags, s.deprecations.warnings()...)
 	redactProtocolDiagnostics(diags)
 	return diags
+}
+
+func (s *redactingProtocolServer) readPlanDiagnostics(ctx context.Context, diags []*tfprotov6.Diagnostic) []*tfprotov6.Diagnostic {
+	if context.Cause(ctx) == errProviderStopped {
+		// A request stopped before token minting can report plain cancellation.
+		for _, d := range diags {
+			if d != nil && d.Severity == tfprotov6.DiagnosticSeverityError &&
+				strings.Contains(d.Detail, context.Canceled.Error()) && !strings.Contains(d.Summary, interruptedRunReason) {
+				d.Summary += " because " + interruptedRunReason
+			}
+		}
+	}
+	return s.platformDiagnostics(diags)
 }
 
 func (s *redactingProtocolServer) GetMetadata(ctx context.Context, req *tfprotov6.GetMetadataRequest) (*tfprotov6.GetMetadataResponse, error) {
@@ -82,6 +106,14 @@ func (s *redactingProtocolServer) ConfigureProvider(ctx context.Context, req *tf
 }
 
 func (s *redactingProtocolServer) StopProvider(ctx context.Context, req *tfprotov6.StopProviderRequest) (*tfprotov6.StopProviderResponse, error) {
+	s.stopMu.Lock()
+	s.stopped = true
+	for _, cancel := range s.readPlanCancels {
+		cancel(errProviderStopped)
+	}
+	s.readPlanCancels = nil
+	s.stopMu.Unlock()
+
 	resp, err := s.server.StopProvider(ctx, req)
 	// Relays stay open: Terraform sends StopProvider at the first interrupt, lets
 	// running operations finish, then closes each ephemeral resource.
@@ -91,6 +123,29 @@ func (s *redactingProtocolServer) StopProvider(ctx context.Context, req *tfproto
 		tflog.Warn(ctx, warning.Summary, map[string]any{"detail": warning.Detail})
 	}
 	return resp, err
+}
+
+// The framework cancels only the contexts it has already registered. Check
+// for stop and register the read or plan under the same lock so it cannot
+// miss the interrupt, even if it enters the framework after StopProvider.
+func (s *redactingProtocolServer) readPlanContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(parent)
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	if s.stopped {
+		cancel(errProviderStopped)
+		return ctx, func() { cancel(nil) }
+	}
+	if s.readPlanCancels == nil {
+		s.readPlanCancels = make(map[context.Context]context.CancelCauseFunc)
+	}
+	s.readPlanCancels[ctx] = cancel
+	return ctx, func() {
+		cancel(nil)
+		s.stopMu.Lock()
+		delete(s.readPlanCancels, ctx)
+		s.stopMu.Unlock()
+	}
 }
 
 func (s *redactingProtocolServer) ValidateResourceConfig(ctx context.Context, req *tfprotov6.ValidateResourceConfigRequest) (*tfprotov6.ValidateResourceConfigResponse, error) {
@@ -110,17 +165,21 @@ func (s *redactingProtocolServer) UpgradeResourceState(ctx context.Context, req 
 }
 
 func (s *redactingProtocolServer) ReadResource(ctx context.Context, req *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
+	ctx, done := s.readPlanContext(ctx)
+	defer done()
 	resp, err := s.server.ReadResource(s.deprecations.context(ctx), req)
 	if resp != nil {
-		resp.Diagnostics = s.platformDiagnostics(resp.Diagnostics)
+		resp.Diagnostics = s.readPlanDiagnostics(ctx, resp.Diagnostics)
 	}
 	return resp, err
 }
 
 func (s *redactingProtocolServer) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
+	ctx, done := s.readPlanContext(ctx)
+	defer done()
 	resp, err := s.server.PlanResourceChange(s.deprecations.context(ctx), req)
 	if resp != nil {
-		resp.Diagnostics = s.platformDiagnostics(resp.Diagnostics)
+		resp.Diagnostics = s.readPlanDiagnostics(ctx, resp.Diagnostics)
 	}
 	return resp, err
 }
@@ -174,9 +233,11 @@ func (s *redactingProtocolServer) ValidateDataResourceConfig(ctx context.Context
 }
 
 func (s *redactingProtocolServer) ReadDataSource(ctx context.Context, req *tfprotov6.ReadDataSourceRequest) (*tfprotov6.ReadDataSourceResponse, error) {
+	ctx, done := s.readPlanContext(ctx)
+	defer done()
 	resp, err := s.server.ReadDataSource(s.deprecations.context(ctx), req)
 	if resp != nil {
-		resp.Diagnostics = s.platformDiagnostics(resp.Diagnostics)
+		resp.Diagnostics = s.readPlanDiagnostics(ctx, resp.Diagnostics)
 	}
 	return resp, err
 }
