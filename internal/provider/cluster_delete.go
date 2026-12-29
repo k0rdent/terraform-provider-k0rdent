@@ -119,6 +119,12 @@ func (d *clusterDelete) send(ctx context.Context) deleteNext {
 	if d.superseded {
 		return deleteNextStop
 	}
+	if errors.Is(sendErr, errHandoffWait) {
+		reportDeleteOutcome(ctx, d.diags, nameCluster, sendErr, func() {
+			addAdvisedError(d.diags, summaryClusterNotDeleted, "The cluster stays in state. "+deleteCommandAdvice, sendErr)
+		})
+		return deleteNextStop
+	}
 	resp, raw, err := sdkHTTPResult(answer, sendErr)
 	status := statusOf(resp)
 	if next, decided := d.confirmUnanswered(ctx, resp, raw, err); decided {
@@ -169,7 +175,7 @@ func (d *clusterDelete) confirmUnanswered(ctx context.Context, answer *http.Resp
 		if err == nil {
 			err = k0rdent.CheckResponse(answer, raw)
 		}
-		addAdvisedError(d.diags, "Could not delete the cluster", detail, err)
+		addAdvisedError(d.diags, summaryClusterNotDeleted, detail, err)
 		return deleteNextStop, true
 	}
 	return deleteNextStop, false
@@ -208,7 +214,7 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	default:
 		unknown := unknownStateError(nameCluster, string(current.state))
 		reportDeleteOutcome(ctx, d.diags, nameCluster, unknown, func() {
-			addWaitError(d.diags, "Could not delete the cluster", unknown)
+			addWaitError(d.diags, summaryClusterNotDeleted, unknown)
 		})
 		return deleteNextStop
 	}
@@ -216,6 +222,8 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 }
 
 const maxDeleteAsks = 3
+
+const summaryClusterNotDeleted = "Could not delete the cluster"
 
 type deleteStep int
 

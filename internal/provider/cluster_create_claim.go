@@ -59,6 +59,7 @@ func (r *clusterResource) claimUpdatePlan(ctx context.Context, plan, state clust
 
 func (u *clusterUpdate) applyClaimChanges(ctx context.Context, answer clusterAnswer) clusterAnswer {
 	ds := &u.resp.Diagnostics
+	ctx = withHandoff(ctx, u.r.meta, derivedIDScope{u.h.target, clusterResourceSuffix}, u.h.id)
 	ctx, cancel := withTimeout(ctx, u.plan.Timeouts.Update, u.r.meta.Wait.Timeout, ds)
 	defer cancel()
 	if ds.HasError() || !u.writeChanges(ctx) {

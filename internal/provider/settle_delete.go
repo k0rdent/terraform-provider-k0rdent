@@ -78,6 +78,9 @@ func (d deleteAttempt[T]) start(ctx context.Context, request deleteRequest) dele
 		}
 
 		resp, raw, err := request.send(d.target.withDeleteConfirmation(ctx))
+		if errors.Is(err, errHandoffWait) {
+			return d.reportFailedRead(ctx, err, conflict)
+		}
 		next, refused, done := d.resolveDeleteAnswer(ctx, resp, raw, err)
 		if done {
 			return next

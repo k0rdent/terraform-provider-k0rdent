@@ -19,4 +19,6 @@ func createRunProcessGone(int, string) bool { return false }
 
 func lockCreateFile(*os.File) error { return fs.ErrInvalid }
 
+func tryLockCreateFile(*os.File) (bool, error) { return false, fs.ErrInvalid }
+
 func createFileLocked(*os.File) (bool, error) { return false, fs.ErrInvalid }
