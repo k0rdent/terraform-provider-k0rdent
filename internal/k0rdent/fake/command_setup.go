@@ -23,6 +23,10 @@ func newCommandState(cfg commandCatalog) (*state, error) {
 	}
 	if cfg.hardware {
 		s.catalog = append(s.catalog, walkthroughOneWorkerType(), walkthroughControlPlaneType())
+		for i := range s.catalog {
+			// Hardware reserves servers for every pool of these.
+			s.catalog[i].reservesPools = s.catalog[i].ownControlPlane
+		}
 	}
 	if cfg.kind {
 		seedKindCatalog(s.catalog)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 )
 
 type typeCreatePool struct {
@@ -139,6 +140,8 @@ func (s *state) createClusterType(w http.ResponseWriter, r *http.Request) {
 		id: body.ID, displayName: body.DisplayName, description: body.Description,
 		status: version.status, version: 1, pools: pools, versions: []fakeVersion{version},
 	}
+	ct.ownControlPlane = slices.ContainsFunc(pools, func(pool fakePool) bool { return pool.role == controlPlane })
+	ct.reservesPools = ct.ownControlPlane && s.workloadNodes
 	s.catalog = append(s.catalog, ct)
 	writeJSON(w, http.StatusCreated, clusterTypeJSON(r.PathValue("region"), ct, version))
 }

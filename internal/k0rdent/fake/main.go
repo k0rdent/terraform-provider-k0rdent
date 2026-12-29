@@ -683,6 +683,9 @@ type fakeClusterType struct {
 	noGroupInterface   bool
 	versionReadFails   bool
 	kindMockStandalone bool
+	// ownControlPlane means the cluster type supplies its own control plane pool,
+	// so the platform doesn't host the control plane.
+	ownControlPlane bool
 }
 
 func (ct fakeClusterType) updatedAt(version fakeVersion) string {
@@ -2198,7 +2201,7 @@ func (s *state) clusterControlPlane(region string, c *cluster) map[string]any {
 	}
 	if url := clusterEndpoint(region, c); url != "" {
 		endpoint := map[string]any{"url": url}
-		if hosted == nil && s.clusterAPI != nil {
+		if hosted == nil && !c.ct.ownControlPlane && s.clusterAPI != nil {
 			endpoint["caCertificate"] = string(s.clusterAPI.caPEM)
 		}
 		controlPlane["endpoint"] = endpoint
@@ -2227,7 +2230,7 @@ var fixedTime = fixedEpoch.Format(time.RFC3339)
 
 // The contract's deprecated counters are still always present beside state.
 func (s *state) hostedControlPlane(c *cluster) map[string]any {
-	if c.state == "creating" || c.standalone || c.ct.kindMockStandalone {
+	if c.state == "creating" || c.standalone || c.ct.ownControlPlane || c.ct.kindMockStandalone {
 		return nil
 	}
 	_, v, _ := s.boundVersion(c.clusterType)
