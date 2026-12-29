@@ -72,7 +72,7 @@ func sshAccessValue(ctx context.Context, echo *[]k0rdent.SshUser) (types.Set, di
 	return sshAccessValueOver(ctx, echo, nil)
 }
 
-func sshAccessValueOver(ctx context.Context, echo *[]k0rdent.SshUser, priorKeys map[string]types.List) (types.Set, diag.Diagnostics) {
+func sshAccessValueOver(ctx context.Context, echo *[]k0rdent.SshUser, priorUsers map[string]sshUserModel) (types.Set, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if echo == nil || len(*echo) == 0 {
 		return types.SetNull(sshUserObjectType()), diags
@@ -81,9 +81,10 @@ func sshAccessValueOver(ctx context.Context, echo *[]k0rdent.SshUser, priorKeys 
 	for _, u := range *echo {
 		keys, d := stringListOrNull(ctx, presentList(derefOrNil(u.SshPublicKeys)))
 		diags.Append(d...)
+		prior := priorUsers[u.Username]
 		// An echo of references without keys says nothing about the keys.
-		if prior, ok := priorKeys[u.Username]; ok && keys.IsNull() {
-			keys = prior
+		if keys.IsNull() && !prior.SSHPublicKeys.IsNull() && !prior.SSHPublicKeys.IsUnknown() {
+			keys = prior.SSHPublicKeys
 		}
 		refs, d := stringListOrNull(ctx, presentList(derefOrNil(u.SshPublicKeyCredentials)))
 		diags.Append(d...)
@@ -91,8 +92,8 @@ func sshAccessValueOver(ctx context.Context, echo *[]k0rdent.SshUser, priorKeys 
 			Username:      types.StringValue(u.Username),
 			SSHPublicKeys: keys,
 			Credentials:   refs,
-			Sudo:          stringOrNull(u.Sudo),
-			DisplayName:   stringOrNull(u.DisplayName),
+			Sudo:          answeredString(u.Sudo, prior.Sudo),
+			DisplayName:   answeredString(u.DisplayName, prior.DisplayName),
 		})
 	}
 	set, d := types.SetValueFrom(ctx, sshUserObjectType(), users)
@@ -109,19 +110,14 @@ func sshAccessState(ctx context.Context, echo *[]k0rdent.SshUser, prior types.Se
 	case echo != nil && len(*echo) == 0 && priorKnown && len(prior.Elements()) == 0:
 		return prior, nil
 	}
-	var priorKeys map[string]types.List
+	var priorUsers map[string]sshUserModel
 	if priorKnown {
 		var users []sshUserModel
 		if d := prior.ElementsAs(ctx, &users, false); !d.HasError() {
-			priorKeys = make(map[string]types.List, len(users))
-			for _, u := range users {
-				if !u.SSHPublicKeys.IsNull() && !u.SSHPublicKeys.IsUnknown() {
-					priorKeys[u.Username.ValueString()] = u.SSHPublicKeys
-				}
-			}
+			priorUsers = sshUsersByName(users)
 		}
 	}
-	return sshAccessValueOver(ctx, echo, priorKeys)
+	return sshAccessValueOver(ctx, echo, priorUsers)
 }
 
 func sshAccessWithoutUnknownCredentials(ctx context.Context, v types.Set, diags *diag.Diagnostics) types.Set {

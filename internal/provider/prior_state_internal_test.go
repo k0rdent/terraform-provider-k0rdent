@@ -234,6 +234,39 @@ func TestPriorStateSSHKeys(t *testing.T) {
 	}
 }
 
+// The platform stores an empty sudo or display name as none, so its answer
+// keeps the empty value state holds, by username, and nothing else.
+func TestPriorStateSSHEmptyFields(t *testing.T) {
+	user := func(name string, sudo, displayName *string) sshUserModel {
+		return sshUserModel{Username: types.StringValue(name), Sudo: stringOrNull(sudo), DisplayName: stringOrNull(displayName),
+			SSHPublicKeys: types.ListNull(types.StringType), Credentials: types.ListNull(types.StringType)}
+	}
+	setOf := func(users ...sshUserModel) types.Set {
+		set, d := types.SetValueFrom(t.Context(), sshUserObjectType(), users)
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return set
+	}
+	prior := setOf(user("empty", ptr(""), ptr("")), user("set", ptr("ALL"), ptr("Set")))
+	for _, tc := range []struct {
+		name     string
+		answered []k0rdent.SshUser
+		want     types.Set
+	}{
+		{"left out", []k0rdent.SshUser{{Username: "another"}, {Username: "set"}, {Username: "empty"}},
+			setOf(user("another", nil, nil), user("set", nil, nil), user("empty", ptr(""), ptr("")))},
+		{"changed", []k0rdent.SshUser{{Username: "empty", Sudo: ptr("ALL")}}, setOf(user("empty", ptr("ALL"), ptr("")))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, d := sshAccessState(t.Context(), &tc.answered, prior)
+			if d.HasError() || !got.Equal(tc.want) {
+				t.Errorf("users = %v, want %v: %v", got, tc.want, d)
+			}
+		})
+	}
+}
+
 func TestPriorStateKubernetesVersion(t *testing.T) {
 	for _, tc := range []struct {
 		name string

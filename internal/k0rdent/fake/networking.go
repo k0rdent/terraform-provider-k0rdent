@@ -256,6 +256,13 @@ func refusePlatformWrite(w http.ResponseWriter, clusterID, message string) bool 
 
 func ptr[T any](v T) *T { return &v }
 
+func nilIfEmpty(p *string) *string {
+	if orZero(p) == "" {
+		return nil
+	}
+	return p
+}
+
 func orZero[T any](p *T) T {
 	if p == nil {
 		var zero T
