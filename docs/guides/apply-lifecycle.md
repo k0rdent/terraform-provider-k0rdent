@@ -106,7 +106,8 @@ one of the proofs it already trusts for a create that finishes:
 - a claim by a durable `create_token`, as the next section describes
 
 - **The run was interrupted**, by Ctrl-C, a CI cancel or SIGTERM, after the
-  provider verified the UID. The create returns a warning, not an error, so
+  provider verified the UID. It doesn't matter whether the signal reaches only
+  Terraform or its whole process group. The create returns a warning, not an error, so
   Terraform keeps the row untainted with its UID and `state = "creating"`, or
   the last state it read. Terraform still exits nonzero with
   `execution halted`. While the create is unfinished, the next plan proposes
@@ -126,8 +127,11 @@ one of the proofs it already trusts for a create that finishes:
 - **The run was interrupted while the platform was answering the create.**
   The provider waits up to 5 seconds for the answer to the request it already
   sent, and sends no other create. If that answer names the UID, the row is
-  kept the same way. A second interrupt stops Terraform at once, so the object
-  can be left with no row. OpenTofu 1.13.11 can need a third.
+  kept the same way.
+- **A second interrupt or SIGTERM arrived before Terraform finished stopping.**
+  Terraform exits at once, so an object can be left with no row at any of
+  these points. OpenTofu 1.13.11 can need a third. GNU `timeout` sends two
+  SIGTERMs, so run `timeout --foreground`, which sends one.
 - **The run was interrupted before the provider verified a UID**, and no
   answer arrived in those 5 seconds. Nothing ties a row to this create, so
   the provider either records none or returns the error that taints it. The
