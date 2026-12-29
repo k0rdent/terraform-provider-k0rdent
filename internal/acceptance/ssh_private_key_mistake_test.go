@@ -25,8 +25,9 @@ func generatedPrivateKey(t *testing.T) (block, body string) {
 	return block, strings.Split(block, "\n")[1]
 }
 
-// file("id_ed25519") in place of the .pub file is an easy mistake, and what
-// Terraform prints ends up in CI logs.
+// TestAccSSHAccess_PrivateKeyGivenByMistakeIsNotPrinted checks that diagnostics
+// don't expose a private key in CI logs when a user supplies it in place of the
+// .pub file.
 func TestAccSSHAccess_PrivateKeyGivenByMistakeIsNotPrinted(t *testing.T) {
 	fakeOnly(t, "it gives a private key where a public one belongs")
 	t.Parallel()
