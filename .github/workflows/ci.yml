@@ -74,7 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           go run ./internal/tools/cipaths -event "$EVENT" -base "$BASE" -head "$HEAD" -github-output "$GITHUB_OUTPUT"
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -105,7 +105,7 @@ jobs:
           restore-keys: *go-cache-prefix
       - name: check that no tracked file matches .gitignore
         run: make tracked-ignored
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -193,7 +193,7 @@ jobs:
         env:
           GOLDEN_RANGE: ${{ steps.range.outputs.range }}
         run: make golden-commits-check
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -234,7 +234,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.temp }}/zizmor-target
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: make zizmor
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -272,7 +272,7 @@ jobs:
         env:
           DOCS_STYLE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: make public-text-check
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -318,7 +318,7 @@ jobs:
         run: make real-api-check-test
       - name: the live runs and the demo keep credentials on https and off the command line
         run: make script-credentials-test
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -360,7 +360,7 @@ jobs:
         run: make install-cli
       - name: hardware mode records, cleans up after a kill, and lists what it left
         run: make real-api-check-hardware-test
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -410,7 +410,7 @@ jobs:
             exit 0
           fi
           go run ./internal/tools/repoaudit secrets --range "${BASE}..${HEAD}"
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -453,7 +453,7 @@ jobs:
         run: make vet
       - name: the generated API client matches its spec
         run: make client-check
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -524,7 +524,7 @@ jobs:
       - name: diagnostic growth without the race detector
         if: matrix.suite == 'remaining'
         run: make test-linear
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -580,7 +580,7 @@ jobs:
       - name: Run the ownership table and the recovery cases
         if: matrix.suite == 'case-tables'
         run: make test-case-tables
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -626,7 +626,7 @@ jobs:
         env:
           TEST_PACKAGES: ${{ matrix.package }}
         run: make test-unit
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -677,7 +677,7 @@ jobs:
       - name: verify tested resource attributes
         if: matrix.terraform == '1.15.5' || matrix.terraform == '1.17.3'
         run: go run ./internal/tools/attributeproof
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -724,7 +724,7 @@ jobs:
         run: make install-cli
       - name: acceptance under OpenTofu
         run: make test-fake-lifecycle TF_BIN=tofu
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -768,7 +768,7 @@ jobs:
         run: make install-cli
       - name: a stopped create_before_destroy replacement keeps its object
         run: make test-fake-cbd-recovery
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -809,7 +809,7 @@ jobs:
         run: make install-cli
       - name: a stopped create_before_destroy replacement keeps its object
         run: make test-fake-cbd-recovery TF_BIN=tofu
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -875,7 +875,7 @@ jobs:
           SONAR_CI_PORT: "9000"
           SONAR_CI_NETWORK: ${{ job.services.sonarqube.network }}
         run: go test ./internal/repocheck -count=1 -v -run '^TestSonarCI$'
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -927,7 +927,7 @@ jobs:
             base=$(git rev-parse HEAD^)
           fi
           PROVIDER_LINT_BASE="$base" make provider-lint
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *lint-cache-paths
@@ -969,7 +969,7 @@ jobs:
           COMPLEXITY_BASE="$base" make complexity-check
       - name: Reject handwritten provider Go files over 500 code lines
         run: make provider-file-size-check
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -1009,7 +1009,7 @@ jobs:
       # this code calls that the version fixes.
       - name: each security exception is for a called vulnerability its version fixes
         run: make security-exceptions-check
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -1041,7 +1041,7 @@ jobs:
       # Scan the symbols and modules linked by the release build.
       - name: known vulnerabilities linked into release binaries
         run: make vulncheck-binary
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -1085,7 +1085,7 @@ jobs:
             base=$(git rev-parse HEAD^)
           fi
           GOSEC_BASE="$base" make gosec-check
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -1122,7 +1122,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: make repo-advisories
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -1174,7 +1174,7 @@ jobs:
             base=$(git rev-parse HEAD^)
           fi
           EXAMPLES_BASE="$base" make examples-lint
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -1217,7 +1217,7 @@ jobs:
 
       - name: the curl walkthrough works as written
         run: make test-fake-walkthrough-api
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -1271,7 +1271,7 @@ jobs:
             ${{ runner.temp }}/formal/*.log
             ${{ runner.temp }}/formal/*.json
           retention-days: 7
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -1321,7 +1321,7 @@ jobs:
         env:
           TF_BIN: ${{ matrix.command }}
         run: make test-fake-plan-quality
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -1367,7 +1367,7 @@ jobs:
         run: make install-cli
       - name: state from the previous release plans empty under this build
         run: make test-fake-upgrade UPGRADE_CLIS=terraform
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -1405,7 +1405,7 @@ jobs:
         run: make install-cli
       - name: state from the previous release plans empty under this build
         run: make test-fake-upgrade UPGRADE_CLIS=tofu
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
@@ -1480,7 +1480,7 @@ jobs:
             build-release-binaries
           EXPECTED_VERSION="$version" \
             scripts/check-release-binaries.sh dist "$RUNNER_TEMP/release-binaries.sha256"
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
           path: *go-cache-paths
