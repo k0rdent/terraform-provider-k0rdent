@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// landscape answers the reads a hand-over and the last check make.
+// landscape supplies the responses for the handover and final check.
 type landscape struct {
 	clusters  string
 	headroom  int
@@ -60,6 +60,23 @@ func TestNothingLeftReadsEachObjectByID(t *testing.T) {
 		if (err != nil) != left || left && !strings.Contains(err.Error(), "file store tf-derived") {
 			t.Errorf("file store left %t: %v", left, err)
 		}
+	}
+}
+
+// The gateway's own 404 says nothing about the object.
+func TestOnlyTheServiceSaysAnObjectIsGone(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/auth/token") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"access_token":"fixture","token_type":"Bearer","expires_in":900}`)
+			return
+		}
+		http.Error(w, `{"message":"no Route matched with those values"}`, http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+	hw := &hwRun{endpoint: server.URL, clientID: "id", secret: "secret", region: "local", project: "demo", made: []madeObject{{objectNetwork, "", "n"}}}
+	if left, unread := hw.stillThere(t.Context()); len(left) != 0 || len(unread) != 1 {
+		t.Errorf("left %v, unread %v, want one that can't be read", left, unread)
 	}
 }
 

@@ -104,7 +104,9 @@ func preflightLayoutReply(path, workers string, quota int) string {
 	case "/v1/regions/local/compute/cluster-types/test-type/versions":
 		return `{"versions":[{"versionId":"v1","status":"available"}]}`
 	case "/v1/regions/local/compute/cluster-types/test-type":
-		return `{"nodePools":[{"id":"cp","role":"control-plane","nodeCountDefault":1,"nodeCountMin":1,"nodeCountMax":1}` + workers + `]}`
+		return `{"versionId":"11111111-1111-1111-1111-111111111111","status":"available","nodePools":[{"id":"cp","role":"control-plane","nodeCountDefault":1,"nodeCountMin":1,"nodeCountMax":1}` + workers + `]}`
+	case "/v1/regions/local/compute/cluster-types/test-type/versions/11111111-1111-1111-1111-111111111111":
+		return preflightLayoutReply("/v1/regions/local/compute/cluster-types/test-type", workers, quota)
 	case "/v1/regions/global/organizations/org-demo/projects/demo/quota":
 		return fmt.Sprintf(`{"dimensions":[{"dimension":"node_count","unit":"count","enforced":true,"overLimit":false,"limit":%[1]d,"used":0,"headroom":%[1]d,"bindingScope":"tenant","scopes":[{"scope":"tenant","targetId":"org-demo","limit":%[1]d,"used":0,"headroom":%[1]d,"overLimit":false}]}]}`, quota)
 	default:

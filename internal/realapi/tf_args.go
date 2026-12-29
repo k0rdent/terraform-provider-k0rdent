@@ -35,8 +35,6 @@ type tfAction struct {
 	addresses         []string
 	id, file, name    string
 	format            tfOutputFormat
-	// judge, on a plan with a file, says whether the saved plan is clean.
-	judge func(plan []byte) error
 }
 
 type tfOutputFormat string
@@ -148,6 +146,12 @@ func (a tfAction) writeArgs(args []string) ([]string, error) {
 	switch a.operation {
 	case tfApply, tfDestroy:
 		args = append(args, flagAutoApprove)
+		if a.file != "" {
+			if a.operation != tfApply || !validPlanFile(a.file) {
+				return nil, fmt.Errorf("invalid Terraform plan file %q", a.file)
+			}
+			return append(args, a.file), nil
+		}
 	case tfPlan:
 		var err error
 		args, err = a.planArgs(args)

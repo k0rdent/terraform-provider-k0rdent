@@ -251,10 +251,19 @@ func TestSweepProxyRefusesBrowserRequestsAndWrongHosts(t *testing.T) {
 // Terraform is killed while the platform still works on its create.
 func TestSweepProxyRecordsACreateTerraformDidNotWaitFor(t *testing.T) {
 	t.Parallel()
-	arrived, answer := make(chan struct{}), make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	arrived, answer, gaveUp := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only a request that was read to its end shows that its sender has gone.
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Error(err)
+		}
 		close(arrived)
-		<-answer
+		select {
+		case <-answer:
+		case <-r.Context().Done():
+			close(gaveUp)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = fmt.Fprint(w, sweepCreateBody)
 	}))
@@ -283,6 +292,11 @@ func TestSweepProxyRecordsACreateTerraformDidNotWaitFor(t *testing.T) {
 	kill()
 	if err := <-sent; !errors.Is(err, context.Canceled) {
 		t.Fatalf("the killed create returned %v", err)
+	}
+	select {
+	case <-gaveUp:
+		t.Error("the recorder gave the create up together with Terraform")
+	case <-time.After(2 * time.Second):
 	}
 	close(answer)
 	stop()
@@ -619,7 +633,7 @@ func TestLostSweepReceiptFailsApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	cli := testTerraformCLI(t, bin)
-	for _, mode := range []string{"lost-step", "lost-storage"} {
+	for _, mode := range []string{"lost-step", "lost-busy-step", "lost-storage"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			names = newSweepTestList(t, upstream)
@@ -628,12 +642,17 @@ func TestLostSweepReceiptFailsApply(t *testing.T) {
 			t.Setenv(HardwareSweepRun, sweepTestRun)
 			t.Setenv(envVar("ENDPOINT"), upstream)
 			o := newOutput(io.Discard, io.Discard)
-			if mode == "lost-step" {
-				r := tfRun{o: o, bin: cli, dir: dir, results: filepath.Join(dir, "results"), sweepEndpoint: upstream}
+			if mode != "lost-storage" {
+				// Neither the repeat of busy reads nor the deadline gets to it.
+				r := tfRun{o: o, bin: cli, dir: dir, results: filepath.Join(dir, "results"), sweepEndpoint: upstream, ownGroup: true,
+					hardware: true, readRetry: retryWindow{limit: time.Minute, pause: time.Millisecond}, until: time.Now().Add(time.Minute)}
 				err := r.step(t.Context(), "apply", dir, tfAction{operation: tfApply})
 				checkLostSweepApply(t, err, dir, "apply.log", "results", names, sweepApplyCreates[2].object)
 				if got := readText(filepath.Join(dir, "steps")); got != "apply 1\n" {
 					t.Errorf("steps contain %q, want a failed apply", got)
+				}
+				if _, statErr := os.Stat(filepath.Join(dir, "apply-try-1.log")); !os.IsNotExist(statErr) {
+					t.Errorf("the apply was repeated: %v", statErr)
 				}
 			} else {
 				s := storage{o: o, bin: cli, dir: dir, run: dir}
@@ -685,7 +704,7 @@ func TestSweepTerraformHelper(t *testing.T) {
 		switch mode {
 		case "storage", "lost-storage":
 			creates = creates[:1]
-		case "lost-step":
+		case "lost-step", "lost-busy-step":
 			creates = creates[2:3]
 		}
 		for _, create := range creates {
@@ -699,6 +718,10 @@ func TestSweepTerraformHelper(t *testing.T) {
 			select {
 			case <-interrupted:
 				fmt.Println("the fake Terraform got an interrupt")
+				if mode == "lost-busy-step" {
+					fmt.Print(quotaBusy)
+					os.Exit(1)
+				}
 				os.Exit(0)
 			case <-time.After(5 * time.Second):
 				t.Fatal("the fake Terraform did not receive an interrupt")

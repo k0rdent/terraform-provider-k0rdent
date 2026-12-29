@@ -384,6 +384,11 @@ type walkthroughRun struct {
 	key      string
 	prefix   string
 	keep     bool
+	build    map[string]bool // the switches of the configuration in use
+	// onClaim records the volume claim check for a plan when claim checks are
+	// enabled.
+	onClaim   func(step string, faults []string)
+	withClaim bool
 }
 
 func (w *walkthroughRun) prepare(ctx context.Context) (bool, error) {
@@ -457,9 +462,10 @@ func (w walkthroughRun) run(ctx context.Context, name string) error {
 		r.failStep(name+"-tfvars", err)
 		return nil
 	}
-	err := r.applyAndReplan(ctx, name, dir)
+	w.build = f.Build
+	err := w.applyAndReplan(ctx, name, dir)
 	if err == nil && w.hw != nil && !w.hw.on("cluster") && w.hw.on("instance_group") && w.hw.groupGrows {
-		err = r.growAndReplan(ctx, name, dir, w.hw)
+		err = w.growAndReplan(ctx, name, dir)
 	}
 	w.remember(name, dir, f)
 	return w.finishWalkthrough(ctx, name, dir, err)
@@ -488,12 +494,12 @@ func (r *tfRun) applyAndReplan(ctx context.Context, step, dir string) error {
 	return r.step(ctx, step+"-replan", dir, tfAction{operation: tfPlan, detailed: true})
 }
 
-func (r *tfRun) growAndReplan(ctx context.Context, step, dir string, hw *hwRun) error {
-	if err := hw.grow(r, dir); err != nil {
-		r.failStep(step+"-grow", fail("could not read the instance group's worker pool from %s: %v", dir, err))
+func (w walkthroughRun) growAndReplan(ctx context.Context, step, dir string) error {
+	if err := w.hw.grow(w.runner, dir); err != nil {
+		w.runner.failStep(step+"-grow", fail("could not read the instance group's worker pool from %s: %v", dir, err))
 		return err
 	}
-	return r.applyAndReplan(ctx, step+"-grow", dir)
+	return w.applyAndReplan(ctx, step+"-grow", dir)
 }
 
 func stopped(err error) error {
@@ -818,8 +824,12 @@ func (r kindRunner) terraform(name string, leg kindLeg, overrides []map[string]s
 }
 
 func compare(ctx context.Context, drift builtTool, repo, work, landscape string, partial bool) (string, bool) {
+	return compareWith(ctx, drift, repo, work, filepath.Join(work, "real.ndjson"), landscape, partial)
+}
+
+func compareWith(ctx context.Context, drift builtTool, repo, work, recording, landscape string, partial bool) (string, bool) {
 	args := []string{"compare", "-landscape", landscape, "-spec", filepath.Join(repo, "internal", "k0rdent", "spec", "openapi.yaml"),
-		"-fake", filepath.Join(work, "fake.ndjson"), "-real", filepath.Join(work, "real.ndjson"), "-accepted", filepath.Join(repo, "ci", "fake-drift-accepted.json")}
+		"-fake", filepath.Join(work, "fake.ndjson"), "-real", recording, "-accepted", filepath.Join(repo, "ci", "fake-drift-accepted.json")}
 	if partial {
 		args = append([]string{"compare", "-partial"}, args[1:]...)
 	}

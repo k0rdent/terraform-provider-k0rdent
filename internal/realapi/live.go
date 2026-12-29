@@ -69,10 +69,15 @@ func readLiveConfig(preflight bool) (liveConfig, error) {
 }
 
 func listAll(ctx context.Context, key string, call func(context.Context, int) (*http.Response, error)) ([]map[string]any, error) {
+	return readCatalog(ctx, key, call, get)
+}
+
+func readCatalog(ctx context.Context, key string, call func(context.Context, int) (*http.Response, error),
+	read func(context.Context, func(context.Context) (*http.Response, error)) ([]byte, error)) ([]map[string]any, error) {
 	var all []map[string]any
 	var expected *int
 	for range 50 {
-		body, err := get(ctx, func(ctx context.Context) (*http.Response, error) { return call(ctx, len(all)) })
+		body, err := read(ctx, func(ctx context.Context) (*http.Response, error) { return call(ctx, len(all)) })
 		if err != nil {
 			return all, err
 		}

@@ -1396,6 +1396,49 @@ checks that new Nodes register with the new metadata. A Node-local taint
 survives an empty plan and stays out of the platform pool's
 `effective_taints`. The check removes the taint and its temporary plan.
 
+After each apply, the check reruns the plan until it's clean, evaluating each
+plan's saved JSON. Some values can come late: a state, a count, the
+API endpoint, a VPC, a host's addresses, a peering. While one of them isn't
+consistent yet, the check waits and reads again, and it takes a late value into
+state only if a second read or the configuration shows that it's right. Any
+other drift fails the run at once, and so does a value that belongs to another
+object. `REAL_API_SETTLE_WAIT` limits the wait in seconds. Without it, the wait
+is as long as one operation may take, because that's how long a late server can
+need.
+
+Once the plan is clean, the check compares the whole state with the platform,
+also the values that never changed: pools and hosts with the layout, the
+endpoint and CA, the VPCs, both sides of the peering and the SSH lines. The
+platform promises no order for a host's addresses, so those lines count as a
+set. The result says so if their order changed.
+
+An apply gets three times `K0RDENT_OPERATION_TIMEOUT` plus 30 minutes.
+A destroy gets one operation window for each resource in the longest
+chain of deletes, at least three windows, plus 30 minutes. It uses four
+windows if state is unreadable. Each window is at least 3 hours.
+`REAL_API_COMMAND_LIMIT` is in seconds and must allow at least three windows.
+For apply and destroy, the runner uses the longer of the command limit and the
+time allowed for the sequence of operations. At the
+limit, the command is interrupted, then killed with its children after
+`REAL_API_KILL_GRACE` seconds (600 by default).
+`make live-storage` keeps its three-window apply and destroy limits.
+
+The hardware run polls every 10 seconds. The loopback stand-in can set
+`K0RDENT_POLL_INTERVAL` with `REAL_API_HARDWARE_TEST_LOOPBACK=1`.
+
+A plan, plain apply, or destroy retries temporary read failures for up to
+30 minutes, or `REAL_API_READ_WAIT` seconds. Earlier attempts are kept as
+`<step>-try-<n>.log`.
+Before applying the full example or pool metadata, the runner saves the
+names and parents of planned creates in the side's `planned.json`.
+If the state is missing or unreadable after an apply, the results list those
+objects, since nothing can tell which of them exist, and the run fails.
+
+Neither target forwards `TF_VAR_*`, `TF_CLI_ARGS*`, `TF_WORKSPACE`,
+`TF_DATA_DIR` or `TF_REATTACH_PROVIDERS` from the shell, since they could leave
+out what the record says a run covered. `make live-storage` keeps the cluster
+type and the inputs of its claim, and its results name the ones that were set.
+
 Before growth, the walkthrough verifies the updated labels in state and on the Nodes. It checks whether the project quota and the free server inventory can accommodate the worker, including servers that a previous destroy is still releasing. When the pool can't grow, it still checks its existing workers.
 
 The runner needs `kubectl`, workload API network access and permission to

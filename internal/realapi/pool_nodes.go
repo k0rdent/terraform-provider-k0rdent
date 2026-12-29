@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -29,7 +30,6 @@ type walkthroughNodes struct {
 	observation string
 	worker      string // one observed worker's name
 	updated     bool   // a previously seen worker now has both updated pool sets
-	judge       func(plan []byte) error
 }
 
 type walkthroughNode struct {
@@ -45,7 +45,10 @@ type walkthroughNode struct {
 
 const (
 	nodesPath     = "/api/v1/nodes"
-	nodeLocalStep = fullEverything + "-pool-node-local"
+	nodeConfigAge = 5 * time.Minute
+	// A new cluster can refuse its own credentials until its roles are there.
+	nodeAccessWait = 5 * time.Minute
+	nodeLocalStep  = fullEverything + "-pool-node-local"
 )
 
 var (
@@ -78,19 +81,21 @@ func (n *walkthroughNodes) kubeconfig(ctx context.Context, id string) (string, e
 		if err == nil {
 			break
 		}
-		var apiErr *k0rdent.APIError
-		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound || sleep(deadline, 2*time.Second) != nil {
+		if !temporaryConfigRead(err) || sleep(deadline, 2*time.Second) != nil {
 			return "", kubeconfigError(id, err)
 		}
 	}
+	return n.saveKubeconfig(body)
+}
+
+func (n *walkthroughNodes) saveKubeconfig(body []byte) (string, error) {
 	f, err := os.CreateTemp(n.dir, "workload-kubeconfig-")
 	if err != nil {
 		return "", err
 	}
 	_, err = f.Write(body)
 	if err = errors.Join(err, f.Close()); err != nil {
-		_ = os.Remove(f.Name())
-		return "", err
+		return "", errors.Join(err, os.Remove(f.Name()))
 	}
 	return f.Name(), nil
 }
@@ -125,6 +130,10 @@ func kubeconfigError(id string, err error) error {
 	return fail("download workload kubeconfig for %s failed. Check gateway reachability and service account credentials", id)
 }
 
+type nodeAccessDenied string
+
+func (err nodeAccessDenied) Error() string { return string(err) }
+
 func workloadCommandError(verb string, stderr []byte) error {
 	// Only report recognized causes. Credential plugins and servers may put
 	// arbitrary text, including bearer tokens, on stderr.
@@ -133,9 +142,9 @@ func workloadCommandError(verb string, stderr []byte) error {
 	case strings.Contains(message, "error from server (conflict)"):
 		return errNodeConflict
 	case strings.Contains(message, "unauthorized"), strings.Contains(message, "provide credentials"):
-		return fail("kubectl %s: Unauthorized. Check that the workload kubeconfig token is valid", verb)
+		return nodeAccessDenied(fmt.Sprintf("kubectl %s: Unauthorized. Check that the workload kubeconfig token is valid", verb))
 	case strings.Contains(message, "forbidden"):
-		return fail("kubectl %s: Forbidden. Check the service account's workload Node RBAC", verb)
+		return nodeAccessDenied(fmt.Sprintf("kubectl %s: Forbidden. Check the service account's workload Node RBAC", verb))
 	case strings.Contains(message, "notfound"):
 		return fail("kubectl %s: NotFound. Check whether the target Node was replaced", verb)
 	case strings.Contains(message, "x509"):
@@ -157,44 +166,165 @@ func (n *walkthroughNodes) withConfig(ctx context.Context, id string, use func(s
 	return use(config)
 }
 
-func (n *walkthroughNodes) check(ctx context.Context, id, phase string, pools map[string]*walkthroughPool) error {
-	wait, err := seconds("REAL_API_NODE_WAIT", 300)
+func nodeWait() (time.Duration, error) {
+	if os.Getenv("REAL_API_NODE_WAIT") != "" {
+		return seconds("REAL_API_NODE_WAIT", 0)
+	}
+	return settleTime()
+}
+
+func (n *walkthroughNodes) check(ctx context.Context, id, phase string, pools map[string]*walkthroughPool) (err error) {
+	wait, err := nodeWait()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, wait)
-	defer cancel()
-	return n.withConfig(ctx, id, func(config string) error {
-		for {
-			// Each update sample compares against the UIDs seen before apply.
-			sample := *n
-			err := sample.checkList(ctx, config, phase, pools)
-			if err == nil && (phase != "update" || sample.updated) {
-				*n = sample
-				return nil
-			}
-			if sleep(ctx, 2*time.Second) != nil {
-				if err == nil {
-					*n = sample
-				}
-				return err
-			}
-		}
-	})
-}
-
-func (n *walkthroughNodes) checkList(ctx context.Context, config, phase string, pools map[string]*walkthroughPool) error {
-	raw, err := workloadKubectl(ctx, config, "get", nodesPath, nil)
+	download, err := n.nodeConfigDownload()
 	if err != nil {
 		return err
+	}
+	read, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	config := nodeConfig{}
+	defer func() { err = errors.Join(err, config.clear()) }()
+	start := time.Now()
+	last := "no Nodes observed"
+	for read.Err() == nil {
+		sample, seen, done, err := n.pollNodes(read, download, id, phase, pools, &config)
+		seen, err = config.retryAccess(seen, err, start, wait)
+		if err != nil && read.Err() == nil {
+			return err
+		}
+		if done && read.Err() == nil {
+			*n = sample
+			return nil
+		}
+		if seen != "" && read.Err() == nil {
+			last = seen
+		}
+		if sleep(read, config.pause(time.Since(start))) != nil {
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return errStopped
+	}
+	return fail("Nodes did not settle after %s: %s", took(wait), last)
+}
+
+type nodeConfig struct {
+	path   string
+	opened time.Time
+}
+
+func (c *nodeConfig) retryAccess(seen string, err error, start time.Time, wait time.Duration) (string, error) {
+	var denied nodeAccessDenied
+	if errors.As(err, &denied) && time.Since(start) < min(wait, nodeAccessWait) {
+		return err.Error(), c.clear()
+	}
+	return seen, err
+}
+
+func (c nodeConfig) pause(elapsed time.Duration) time.Duration {
+	interval := 15 * time.Second
+	if elapsed < time.Minute {
+		interval = 2 * time.Second
+	}
+	if c.path != "" {
+		interval = min(interval, time.Until(c.opened.Add(nodeConfigAge)))
+	}
+	return max(0, interval)
+}
+
+func (c *nodeConfig) clear() error {
+	if c.path == "" {
+		return nil
+	}
+	if err := os.Remove(c.path); err != nil {
+		return err
+	}
+	c.path = ""
+	return nil
+}
+
+func (n *walkthroughNodes) pollNodes(ctx context.Context, download nodeConfigDownload, id, phase string, pools map[string]*walkthroughPool, config *nodeConfig) (walkthroughNodes, string, bool, error) {
+	sample := *n
+	fresh := config.path == "" || time.Since(config.opened) >= nodeConfigAge
+	if fresh {
+		retry, err := n.refreshNodeConfig(ctx, download, id, config)
+		if err != nil {
+			if retry {
+				return sample, err.Error(), false, nil
+			}
+			return sample, "", false, err
+		}
+	}
+	read, cancel := context.WithDeadline(ctx, config.opened.Add(nodeConfigAge))
+	defer cancel()
+	nodes, err := workloadNodeList(read, config.path)
+	if err != nil {
+		var denied nodeAccessDenied
+		if accessDenied := errors.As(err, &denied); fresh && accessDenied {
+			return sample, "", false, err
+		}
+		return sample, err.Error(), false, config.clear()
+	}
+	if err := sample.observeNodes(phase, nodes, pools); err != nil {
+		return sample, err.Error(), false, nil
+	}
+	if phase == "update" && !sample.updated {
+		return sample, poolUpdateUnobserved + ". " + sample.observation, false, nil
+	}
+	return sample, sample.observation, true, nil
+}
+
+func (n *walkthroughNodes) refreshNodeConfig(ctx context.Context, download nodeConfigDownload, id string, config *nodeConfig) (bool, error) {
+	if err := config.clear(); err != nil {
+		return false, err
+	}
+	opened := time.Now()
+	body, err := download(ctx, id)
+	if err != nil {
+		return temporaryConfigRead(err), kubeconfigError(id, err)
+	}
+	config.path, err = n.saveKubeconfig(body)
+	config.opened = opened
+	return false, err
+}
+
+type nodeConfigDownload func(context.Context, string) ([]byte, error)
+
+func (n *walkthroughNodes) nodeConfigDownload() (nodeConfigDownload, error) {
+	api, err := walkthroughClient(n.runner.env)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, id string) ([]byte, error) {
+		return get(ctx, func(ctx context.Context) (*http.Response, error) {
+			return api.GetClusterKubeconfig(ctx, n.pick.Region, n.pick.Project, id)
+		})
+	}, nil
+}
+
+func temporaryConfigRead(err error) bool {
+	if apiErr, ok := errors.AsType[*k0rdent.APIError](err); ok {
+		return apiErr.StatusCode == http.StatusNotFound || passingStatus(apiErr.StatusCode)
+	}
+	var broken *url.Error
+	return errors.As(err, &broken) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func workloadNodeList(ctx context.Context, config string) ([]walkthroughNode, error) {
+	raw, err := workloadKubectl(ctx, config, "get", nodesPath, nil)
+	if err != nil {
+		return nil, err
 	}
 	var list struct {
 		Items []walkthroughNode `json:"items"`
 	}
 	if err := json.Unmarshal(raw, &list); err != nil {
-		return err
+		return nil, err
 	}
-	return n.observeNodes(phase, list.Items, pools)
+	return list.Items, nil
 }
 
 func nodePoolCounts(pools map[string]*walkthroughPool) map[string]int {
@@ -284,7 +414,10 @@ func (w walkthroughRun) checkNodeLocalTaint(ctx context.Context, dir, worker str
 	defer os.Remove(filepath.Join(dir, plan))
 	if err == nil {
 		err = n.withNodeLocalTaint(ctx, cluster.ID, func() error {
-			return r.step(ctx, nodeLocalStep+"-replan", dir, tfAction{operation: tfPlan, detailed: true, file: plan, judge: n.judge})
+			if w.hardware() {
+				return w.cleanPlan(ctx, nodeLocalStep+"-replan", dir, plan)
+			}
+			return r.step(ctx, nodeLocalStep+"-replan", dir, tfAction{operation: tfPlan, detailed: true, file: plan})
 		})
 	}
 	if err == nil {

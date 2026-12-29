@@ -132,12 +132,13 @@ func (p *ScopeProject) Run(ctx context.Context, proofDir, binary string, out io.
 	e := maps.Clone(p.environment)
 	e["TF_CLI_CONFIG_FILE"] = rc
 	e["TF_DATA_DIR"] = filepath.Join(dir, ".terraform")
-	runner := tfRun{o: o, bin: cli, dir: dir, env: scopeTerraformEnv(e), results: filepath.Join(dir, "summary"), ownGroup: true}
+	runner := tfRun{o: o, bin: cli, dir: dir, env: scopeTerraformEnv(e), results: filepath.Join(dir, "summary"), ownGroup: true,
+		sweepEndpoint: e[envVar("ENDPOINT")]}
 	fmt.Fprintf(out, "Run %s: temporary project %s/%s in %s. Terraform state, logs and cleanup instructions: %s\n", runID, p.org, id, p.region, dir)
 	note := fmt.Sprintf("Temporary project %s/%s in %s. Use the same endpoint and organization credential as preflight.\n"+
 		"For kind, export the saved REAL_API_ORG_CLIENT_ID and REAL_API_ORG_CLIENT_SECRET as K0RDENT_CLIENT_ID and K0RDENT_CLIENT_SECRET.\n"+
 		"Set TF_CLI_CONFIG_FILE to terraform.rc in this directory (absolute path) and run %q destroy from this directory.\n"+
-		"If state is missing after an interrupted apply, check that the project description is %q before running %q import %s %s/%s, then destroy.\n",
+		"If state is missing after an interrupted apply, confirm the UID in this run's create record and the project description %q before running %q import %s %s/%s, then destroy.\n",
 		p.org, id, p.region, cli.Path(), id, cli.Path(), scopeProjectAddress, p.org, id)
 	if writeErr := os.WriteFile(runner.results, []byte(note), 0o600); writeErr != nil {
 		return writeErr
@@ -187,6 +188,10 @@ func (p *ScopeProject) runScopeProject(ctx context.Context, runner *tfRun, id st
 	}
 	if observed != nil {
 		return fmt.Errorf("temporary project %s already exists", id)
+	}
+	list := sweepListFromEnv(func(key string) string { return p.environment[key] })
+	if err = RecordHardwareName(list, "project", id); err != nil {
+		return err
 	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
@@ -239,6 +244,14 @@ func (p *ScopeProject) importScopeProject(ctx context.Context, runner *tfRun, id
 	}
 	if project.Description == nil || *project.Description != id {
 		return false, fmt.Errorf("refusing to clean up project %s without its run description", id)
+	}
+	list := sweepListFromEnv(func(key string) string { return p.environment[key] })
+	records, err := ReadHardwareSweep(list.Path, list.Run, list.Endpoint)
+	if err != nil {
+		return false, fmt.Errorf("refusing to clean up project %s without its create record: %w", id, err)
+	}
+	if project.Uid == nil || !records.Made[SweepObject{Kind: "project", Parent: p.org, ID: id, UID: project.Uid.String()}] {
+		return false, fmt.Errorf("refusing to clean up project %s without a matching UID from this run's create", id)
 	}
 	action := tfAction{operation: tfImport, addresses: []string{scopeProjectAddress}, id: p.org + "/" + id}
 	return true, runner.step(ctx, "import", runner.dir, action)

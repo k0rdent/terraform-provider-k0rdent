@@ -456,6 +456,8 @@ type HardwareRun struct {
 	Ran     string            `json:"ran"`
 	Build   map[string]string `json:"build,omitempty"`
 	Covered []string          `json:"covered"`
+	// FakeDrift is the run's own comparison. The record's step sums them up.
+	FakeDrift string `json:"fake_drift,omitempty"`
 }
 
 func readJSON(tree, path string, v any) error {
@@ -754,7 +756,7 @@ func (hw HardwareRecord) passedSteps() bool {
 	if hw.Steps == nil {
 		return true
 	}
-	return len(hw.Steps) == 2 && slices.Contains(hw.Steps, [2]string{"walkthroughs", "PASS"}) &&
+	return len(hw.Steps) == 2 && slices.Contains(hw.Steps, [2]string{stepWalkthroughs, "PASS"}) &&
 		slices.Contains(hw.Steps, [2]string{stepFakeDrift, "PASS"})
 }
 
@@ -787,7 +789,30 @@ func (hw HardwareRecord) resources() []string {
 
 func (hw HardwareRecord) canMerge(old HardwareRecord) bool {
 	return hw.Code != "" && hw.Code == old.Code && hw.APIVersion != "" && hw.APIVersion == old.APIVersion &&
-		hw.Landscape != "" && hw.Landscape != "hardware" && hw.Landscape == old.Landscape && old.passedSteps() && hw.passedSteps()
+		hw.Landscape != "" && hw.Landscape != "hardware" && hw.Landscape == old.Landscape && old.mergeable() && hw.mergeable()
+}
+
+// mergeable reports whether all steps passed or the walkthroughs passed and at
+// least one run recorded a nonpassing comparison.
+func (hw HardwareRecord) mergeable() bool {
+	return hw.passedSteps() || slices.Contains(hw.Steps, [2]string{stepWalkthroughs, "PASS"}) &&
+		slices.ContainsFunc(hw.Runs, HardwareRun.unproven)
+}
+
+func (run HardwareRun) unproven() bool { return run.FakeDrift != "" && run.FakeDrift != "PASS" }
+
+// sumComparisons marks the overall comparison as failed if any run has a
+// nonempty comparison result other than PASS.
+func (hw *HardwareRecord) sumComparisons() {
+	verdict := "PASS"
+	if slices.ContainsFunc(hw.Runs, HardwareRun.unproven) {
+		verdict = "FAIL"
+	}
+	for i := range hw.Steps {
+		if hw.Steps[i][0] == stepFakeDrift {
+			hw.Steps[i][1] = verdict
+		}
+	}
 }
 
 func mergeHardwareRecord(tree, path string, r HardwareRecord, run HardwareRun) error {
@@ -799,6 +824,7 @@ func mergeHardwareRecord(tree, path string, r HardwareRecord, run HardwareRun) e
 		}
 		r.Runs = latestHardwareRuns(append(old.Runs, run))
 	}
+	r.sumComparisons()
 	r.Covered = r.resources()
 	if r.Covered == nil {
 		r.Covered = []string{}

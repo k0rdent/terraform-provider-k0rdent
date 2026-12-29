@@ -551,10 +551,16 @@ real-api-stack: ## Build or refresh the local kind stack real-api-check runs aga
 real-api-check-hardware: ## On a landscape with hardware: what kind can't run, against the fake and the landscape
 	$(REALAPI) hardware
 
+# RUN_ID=rapi-hw-<number> judges one run. Without it, every run in the hardware
+# record whose comparison hasn't passed.
+.PHONY: real-api-fake-drift
+real-api-fake-drift: ## Compare a hardware run's saved recording again with this tree's fake and accepted list. Needs no landscape
+	$(REALAPI) fake-drift $(RUN_ID)
+
 .PHONY: real-api-check-hardware-test
 real-api-check-hardware-test: ## Run hardware mode against a fake standing in for a landscape, then kill one
 	@tf="$$(command -v $(TF_BIN))" || { echo "real-api-check-hardware-test: $(TF_BIN) is not on PATH" >&2; exit 1; }; \
-	REAL_API_HARDWARE_TEST=1 TF_BIN="$$tf" go test ./internal/realapi/ -count=1 -timeout 15m -run '^TestHardwareAgainstAStandIn$$' -v
+	REAL_API_HARDWARE_TEST=1 TF_BIN="$$tf" go test ./internal/realapi/ -count=1 -timeout 28m -run '^TestHardwareAgainstAStandIn$$' -v
 
 .PHONY: real-api-record-check
 real-api-record-check: ## Fail unless ci/real-api/record.json covers this tree's fake and API version

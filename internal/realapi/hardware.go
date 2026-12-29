@@ -38,9 +38,13 @@ type hwRun struct {
 	id, dir, results, lock                     string
 	endpoint, host, clientID, secret           string
 	region, project, clusterType               string
+	clusterVersion                             string
+	preflightRetry                             retryWindow
 	label, api, apiSource, want, fake, code    string
 	off, onSwitches                            []string
 	noShareTypes, claim                        bool
+	pools                                      []k0rdent.ClusterTypeNodePool
+	land                                       *lateReads
 	made                                       []madeObject
 	reads                                      *k0rdent.ClientWithResponses
 	start                                      time.Time
@@ -53,10 +57,11 @@ type hwRun struct {
 }
 
 const (
-	realAPIDir     = ".real-api"
-	comparedMarker = "operations compared"
-	stepFakeDrift  = "fake drift"
-	filterActive   = "state=active"
+	realAPIDir       = ".real-api"
+	comparedMarker   = "operations compared"
+	stepFakeDrift    = "fake drift"
+	stepWalkthroughs = "walkthroughs"
+	filterActive     = "state=active"
 )
 
 func (hw *hwRun) on(s string) bool { return slices.Contains(hw.onSwitches, s) }
@@ -254,6 +259,9 @@ func (hw *hwRun) unlock() {
 }
 
 func (hw *hwRun) setup(repo string, bin execpath.TerraformCLI) (time.Duration, error) {
+	if err := checkHardwareCommandLimit(); err != nil {
+		return 0, err
+	}
 	hw.start = time.Now()
 	hw.id = fmt.Sprintf("rapi-hw-%d", time.Now().Unix()%1000000)
 	if err := privateDir(filepath.Join(repo, realAPIDir)); err != nil {
@@ -273,8 +281,8 @@ func (hw *hwRun) setup(repo string, bin execpath.TerraformCLI) (time.Duration, e
 	}
 	hw.results = filepath.Join(hw.dir, "results.txt")
 	hw.recordSays = "no record written: the run didn't finish"
-	if err := os.WriteFile(hw.results, fmt.Appendf(nil, "k0rdent AI Terraform provider: real-API check on hardware\nrun:          %s\ndate:         %s\nlandscape:    %s (%s)\napi version:  %s, %s. The provider tracks %s\nwhere:        region %s, project %s, cluster type %s\nswitches on:  %s\n\n",
-		hw.id, now(), hw.label, hw.host, hw.api, hw.apiSource, hw.want, hw.region, hw.project, hw.clusterType, strings.Join(hw.onSwitches, " ")), 0o600); err != nil {
+	if err := os.WriteFile(hw.results, fmt.Appendf(nil, "k0rdent AI Terraform provider: real-API check on hardware\nrun:          %s\ndate:         %s\nlandscape:    %s (%s)\napi version:  %s, %s. The provider tracks %s\nwhere:        region %s, project %s, cluster type %s\nswitches on:  %s\nprovider:     %s\n\n",
+		hw.id, now(), hw.label, hw.host, hw.api, hw.apiSource, hw.want, hw.region, hw.project, hw.clusterType, strings.Join(hw.onSwitches, " "), providerInputs()), 0o600); err != nil {
 		return 0, err
 	}
 
@@ -292,7 +300,12 @@ func (hw *hwRun) setup(repo string, bin execpath.TerraformCLI) (time.Duration, e
 	if err != nil {
 		return 0, err
 	}
-	hw.r = &tfRun{o: hw.o, bin: bin, results: hw.results, heartbeat: heartbeat, ownGroup: true}
+	wait, err := seconds(readWaitVariable, int(readWait/time.Second))
+	if err != nil {
+		return 0, err
+	}
+	hw.r = &tfRun{o: hw.o, bin: bin, results: hw.results, heartbeat: heartbeat, ownGroup: true, hardware: true,
+		lost: map[string]bool{}, readRetry: retryWindow{limit: wait}}
 	return pace, nil
 }
 
@@ -310,38 +323,11 @@ func (hw *hwRun) execute(ctx context.Context, repo string, bin execpath.Terrafor
 		return err
 	}
 	hw.r.result("PASS", "build", "")
-	unset := []string{envVar("REGION"), envVar("PROJECT"), envVar("API_KEY")}
-	if hw.claim {
-		unset = append(unset, kubeVariables()...)
-	}
-	hw.r.env = env(map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", envVar("ENDPOINT"): hw.endpoint,
-		envVar("CLIENT_ID"): hw.clientID, envVar("CLIENT_SECRET"): hw.secret}, unset...)
-
-	o.step("The fake: look/ and full-everything")
-	fake, err := startFake(ctx, t.fake, filepath.Join(hw.dir, "fake.log"), fakeServerConfig{
-		secrets: filepath.Join(hw.dir, "fake-secrets.env"), emptyShareTypes: hw.noShareTypes, workloadNodes: true,
-	})
-	if err != nil {
+	if err = hw.saveInputs(repo); err != nil {
 		return err
 	}
-	servers = append(servers, fake)
-	secrets, err := fakeSecrets(filepath.Join(hw.dir, "fake-secrets.env"))
-	if err != nil {
-		return err
-	}
-	rec, err := startRecorder(ctx, t.drift, filepath.Join(hw.dir, "fake.ndjson.log"), fake.url, filepath.Join(hw.dir, "fake.ndjson"))
-	if err != nil {
-		return err
-	}
-	servers = append(servers, rec)
-	side := func(name, endpoint, id, secret string, pace time.Duration) *tfRun {
-		r := *hw.r
-		r.dir, r.pace = filepath.Join(hw.dir, name), pace
-		r.env = env(map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", envVar("ENDPOINT"): endpoint,
-			envVar("CLIENT_ID"): id, envVar("CLIENT_SECRET"): secret}, unset...)
-		return &r
-	}
-	fakeErr := walkthroughs(ctx, side("fake", rec.url, secrets["FAKE_CLIENT_ID"], secrets["FAKE_CLIENT_SECRET"], 0), repo, hwFake, hw)
+	side := hw.runners(t)
+	fakeErr := hw.fakeHalf(ctx, repo, t, side, &servers)
 	if errors.Is(fakeErr, errStopped) {
 		return fakeErr
 	}
@@ -353,11 +339,60 @@ func (hw *hwRun) execute(ctx context.Context, repo string, bin execpath.Terrafor
 	servers = append(servers, land)
 	realRunner := side("real", land.url, hw.clientID, hw.secret, pace)
 	realRunner.sweepEndpoint = land.upstream
+	if hw.land, err = hw.lateReads(hw.pools); err != nil {
+		return errors.Join(fakeErr, err)
+	}
 	realErr := walkthroughs(ctx, realRunner, repo, hwReal, hw)
 	if err := errors.Join(fakeErr, realErr); err != nil {
+		hw.r.result("SKIP", stepFakeDrift, "a walkthrough didn't finish. Both recordings stay in "+hw.dir)
 		return err
 	}
 	return hw.compareAndRecord(ctx, repo, t.drift, bin)
+}
+
+type runnerFor func(name, endpoint, id, secret string, pace time.Duration) *tfRun
+
+// runners gives each side of the run its Terraform environment.
+func (hw *hwRun) runners(t tools) runnerFor {
+	unset := append([]string{envVar("REGION"), envVar("PROJECT"), envVar("API_KEY")}, callerTerraform(hw.keptVariables()...)...)
+	if hw.claim {
+		unset = append(unset, kubeVariables()...)
+	}
+	limit, poll := operationLimit(), pollInterval()
+	runnerEnv := func(endpoint, id, secret string) []string {
+		return env(map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", envVar("OPERATION_TIMEOUT"): limit, envVar("POLL_INTERVAL"): poll,
+			envVar("ENDPOINT"): endpoint, envVar("CLIENT_ID"): id, envVar("CLIENT_SECRET"): secret}, unset...)
+	}
+	hw.r.env = runnerEnv(hw.endpoint, hw.clientID, hw.secret)
+
+	return func(name, endpoint, id, secret string, pace time.Duration) *tfRun {
+		r := *hw.r
+		r.dir, r.pace = filepath.Join(hw.dir, name), pace
+		r.env = runnerEnv(endpoint, id, secret)
+		return &r
+	}
+}
+
+// fakeHalf records the run's walkthroughs against this tree's fake.
+func (hw *hwRun) fakeHalf(ctx context.Context, repo string, t tools, side runnerFor, servers *[]*server) error {
+	hw.o.step("The fake: look/ and full-everything")
+	fake, err := startFake(ctx, t.fake, filepath.Join(hw.dir, "fake.log"), fakeServerConfig{
+		secrets: filepath.Join(hw.dir, "fake-secrets.env"), emptyShareTypes: hw.noShareTypes, workloadNodes: true,
+	})
+	if err != nil {
+		return err
+	}
+	*servers = append(*servers, fake)
+	secrets, err := fakeSecrets(filepath.Join(hw.dir, "fake-secrets.env"))
+	if err != nil {
+		return err
+	}
+	rec, err := startRecorder(ctx, t.drift, filepath.Join(hw.dir, "fake.ndjson.log"), fake.url, filepath.Join(hw.dir, "fake.ndjson"))
+	if err != nil {
+		return err
+	}
+	*servers = append(*servers, rec)
+	return walkthroughs(ctx, side("fake", rec.url, secrets["FAKE_CLIENT_ID"], secrets["FAKE_CLIENT_SECRET"], 0), repo, hwFake, hw)
 }
 
 func (hw *hwRun) finish(ctx context.Context, servers []*server, err *error) {
@@ -365,9 +400,13 @@ func (hw *hwRun) finish(ctx context.Context, servers []*server, err *error) {
 		s.stop()
 	}
 	hw.cleanup(ctx)
-	hw.summary()
+	leftover := hw.reportPlannedLeftovers()
+	hw.summary(leftover != nil)
 	if sig := stoppedBy(ctx); sig != nil {
 		*err = sig
+	}
+	if *err == nil {
+		*err = leftover
 	}
 	status := 0
 	if *err != nil {
@@ -381,33 +420,69 @@ func (hw *hwRun) finish(ctx context.Context, servers []*server, err *error) {
 	}
 }
 
-func (hw *hwRun) compareAndRecord(ctx context.Context, repo string, drift builtTool, bin execpath.TerraformCLI) error {
+func (hw *hwRun) compareAndRecord(ctx context.Context, repo string, drifter builtTool, bin execpath.TerraformCLI) error {
 	o := hw.o
-
-	o.step("Fake drift: compare")
-	compared, ok := compare(ctx, drift, repo, hw.dir, "hardware", true)
-	if ok {
-		o.good("%s", firstLine(compared, comparedMarker))
-		hw.r.result("PASS", stepFakeDrift, firstLine(compared, comparedMarker))
-	} else {
-		o.say("%s", compared)
-		o.warn("fix the fake to answer as the real API does, or add a line with the reason to ci/fake-drift-accepted.json")
-		hw.r.result("FAIL", stepFakeDrift, filepath.Join(hw.dir, "compare.txt"))
-	}
+	drift, detail := judgeRecordings(ctx, o, drifter, repo, hw.dir, filepath.Join(hw.dir, "real.ndjson"))
+	hw.r.result(drift, stepFakeDrift, detail)
 	if os.Getenv("REAL_API_KEEP") == "1" {
 		hw.recordSays = "no record written: REAL_API_KEEP=1 skips the destroys, so the run isn't whole"
 		return errors.New(hw.recordSays)
 	}
+	const unchangedRecord = ". " + hwRecordFile + " is unchanged"
 	if !hardwareStepsPassed(o, hw.dir, hw.results) {
 		reason := cmp.Or(hw.poolUpdateFailure, "a step failed")
-		hw.recordSays = "no record written: " + reason + ". " + hwRecordFile + " is unchanged"
+		hw.recordSays = "no record written: " + reason + unchangedRecord
+		return errors.New(hw.recordSays)
+	}
+	if missing := hw.missingSteps(); len(missing) > 0 {
+		hw.r.result("FAIL", "steps", "the journals hold no pass for "+strings.Join(missing, ", "))
+		hw.recordSays = "no record written: the journals hold no pass for " + strings.Join(missing, ", ") + unchangedRecord
+		return errors.New(hw.recordSays)
+	}
+	if missing := hw.uncovered(); len(missing) > 0 {
+		hw.r.result("FAIL", "coverage", "the full example left out "+strings.Join(missing, ", "))
+		hw.recordSays = "no record written: the full example left out " + strings.Join(missing, ", ") + unchangedRecord
 		return errors.New(hw.recordSays)
 	}
 	if missing := hw.missingChecks(); len(missing) > 0 {
-		hw.recordSays = "no record written: no PASS for " + strings.Join(missing, ", ") + ". " + hwRecordFile + " is unchanged"
+		hw.recordSays = "no record written: no PASS for " + strings.Join(missing, ", ") + unchangedRecord
 		return errors.New(hw.recordSays)
 	}
-	return hw.writeRecord(repo, bin)
+	return hw.writeRecord(repo, bin, drift)
+}
+
+// callerTerraform names the settings in this shell that change what Terraform
+// builds, plans, or loads. A run takes its input from its own files, or it
+// could leave out what its record says it covered.
+func callerTerraform(keep ...string) []string {
+	var names []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		sets := strings.HasPrefix(name, "TF_VAR_") || strings.HasPrefix(name, "TF_CLI_ARGS") || slices.Contains([]string{"TF_WORKSPACE", "TF_REATTACH_PROVIDERS", "TF_DATA_DIR"}, name)
+		sets = sets || name == envVar("API_VERSION") || name == envVar("DELETE_NONEMPTY_PROJECTS")
+		if sets && !slices.Contains(keep, name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func providerInputs() string {
+	return formatProviderInputs(pollInterval())
+}
+
+func formatProviderInputs(poll string) string {
+	return "operation limit " + operationLimit() + ", poll interval " + poll
+}
+
+// storageVariables are the inputs a landscape can need for the volume claim.
+var storageVariables = []string{"TF_VAR_storage_class_name", "TF_VAR_probe_image", "TF_VAR_namespace", "TF_VAR_claim_size"}
+
+func (hw *hwRun) keptVariables() []string {
+	if hw.claim {
+		return storageVariables
+	}
+	return nil
 }
 
 func (hw *hwRun) recordBuild() map[string]string {
@@ -435,15 +510,18 @@ func (hw *hwRun) recordBuild() map[string]string {
 	return build
 }
 
-func (hw *hwRun) writeRecord(repo string, bin execpath.TerraformCLI) error {
+func (hw *hwRun) writeRecord(repo string, bin execpath.TerraformCLI, drift string) error {
 	covered := hw.covered()
 	if err := mergeHardwareRecord(repo, hwRecordFile, HardwareRecord{
 		Landscape: hw.label, APIVersion: hw.api, APIVersionSource: hw.apiSource, ProviderTracks: hw.want, Fake: hw.fake, Code: hw.code,
-		Terraform: cliVersion(bin), Steps: orderedSteps{{"walkthroughs", "PASS"}, {stepFakeDrift, "PASS"}}, Took: took(time.Since(hw.start)),
-	}, HardwareRun{ID: hw.id, Ran: now(), Build: hw.recordBuild(), Covered: covered}); err != nil {
+		Terraform: cliVersion(bin), Steps: orderedSteps{{stepWalkthroughs, "PASS"}, {stepFakeDrift, drift}}, Took: took(time.Since(hw.start)),
+	}, HardwareRun{ID: hw.id, Ran: now(), Build: hw.recordBuild(), Covered: covered, FakeDrift: drift}); err != nil {
 		return fail("could not write %s: %v", hwRecordFile, err)
 	}
 	hw.recordSays = "wrote " + hwRecordFile + ". Commit it."
+	if drift != "PASS" {
+		hw.recordSays = "wrote " + hwRecordFile + ". The walkthroughs passed and the fake drift comparison didn't, so it isn't release evidence yet. " + judgeAgain(hw.id)
+	}
 	hw.r.result("PASS", "record", "covers: "+strings.Join(covered, " "))
 	return nil
 }
@@ -466,12 +544,11 @@ func (hw *hwRun) missingChecks() []string {
 func hardwareStepsPassed(o *output, dir, results string) bool {
 	fakePassed := passed(o, filepath.Join(dir, "fake"), "fake walkthroughs")
 	realPassed := passed(o, filepath.Join(dir, "real"), "hardware walkthroughs")
-	raw := []byte(readText(results))
-	return !bytes.Contains(raw, []byte("\nFAIL")) && fakePassed && realPassed
+	return !failedStep(readText(results)) && fakePassed && realPassed
 }
 
 func (hw *hwRun) covered() []string {
-	raw := readText(filepath.Join(hw.dir, "real", "full-everything-apply.log"))
+	raw := stepLogs(filepath.Join(hw.dir, "real"), fullEverything+"-apply")
 	var out []string
 	for _, m := range createdLine.FindAllStringSubmatch(raw, -1) {
 		out = append(out, m[1])
@@ -512,12 +589,12 @@ func (hw *hwRun) preflight(ctx context.Context) error {
 	if !hw.on("cluster") && hw.on("instance_group") && hw.groupGrows {
 		o.note("no cluster: the instance group runs alone, and grows by one host before the destroy")
 	}
-	hw.r.result("PASS", "preflight", "")
+	hw.r.result("PASS", "preflight", "cluster type version "+hw.clusterVersion)
 	return nil
 }
 
-func preflightList(ctx context.Context, what, key string, call func(context.Context) (*http.Response, error)) ([]map[string]any, error) {
-	body, gerr := get(ctx, call)
+func (hw *hwRun) preflightList(ctx context.Context, what, key string, call func(context.Context) (*http.Response, error)) ([]map[string]any, error) {
+	body, gerr := hw.preflightGet(ctx, call)
 	var r []map[string]any
 	if gerr == nil {
 		r, gerr = rows(body, key)
@@ -545,7 +622,7 @@ rows:
 }
 func (hw *hwRun) preflightTarget(ctx context.Context, api *k0rdent.ClientWithResponses) error {
 	o := hw.o
-	regions, err := preflightList(ctx, "could not list the regions", "regions", func(ctx context.Context) (*http.Response, error) { return api.ListRegions(ctx) })
+	regions, err := hw.preflightList(ctx, "could not list the regions", "regions", func(ctx context.Context) (*http.Response, error) { return api.ListRegions(ctx) })
 	if err != nil {
 		return fail("the credential got no token from %s, or %v", hw.endpoint, err)
 	}
@@ -555,7 +632,7 @@ func (hw *hwRun) preflightTarget(ctx context.Context, api *k0rdent.ClientWithRes
 	}
 	o.good("region %s", hw.region)
 	limit := k0rdent.Limit(100)
-	clusters, err := preflightList(ctx, "could not list the clusters in project "+hw.project+". Check the project id, and that the credential has compute-admin there", "clusters",
+	clusters, err := hw.preflightList(ctx, "could not list the clusters in project "+hw.project+". Check the project id, and that the credential has compute-admin there", "clusters",
 		func(ctx context.Context) (*http.Response, error) {
 			return api.ListClusters(ctx, hw.region, hw.project, &k0rdent.ListClustersParams{Limit: &limit})
 		})
@@ -566,23 +643,12 @@ func (hw *hwRun) preflightTarget(ctx context.Context, api *k0rdent.ClientWithRes
 	if left := preflightFind(clusters, "id=rapi-hw-*"); len(left) > 0 {
 		o.warn("clusters an earlier hardware run left in %s: %s", hw.project, strings.Join(left, " "))
 	}
-	versions, err := preflightList(ctx, "could not read cluster type "+hw.clusterType+"'s versions in "+hw.region, "versions",
-		func(ctx context.Context) (*http.Response, error) {
-			return api.ListClusterTypeVersions(ctx, hw.region, hw.clusterType, nil)
-		})
-	if err != nil {
-		return err
-	}
-	if len(preflightFind(versions, "status=available")) == 0 {
-		return fail("cluster type %s has no available version in %s", hw.clusterType, hw.region)
-	}
-	o.good("cluster type %s has an available version", hw.clusterType)
 	return nil
 }
 
 func (hw *hwRun) preflightNetwork(ctx context.Context, api *k0rdent.ClientWithResponses) error {
 	o := hw.o
-	pools, err := preflightList(ctx, "could not list the address pools", "addressPools", func(ctx context.Context) (*http.Response, error) { return api.ListAddressPools(ctx, hw.region, nil) })
+	pools, err := hw.preflightList(ctx, "could not list the address pools", "addressPools", func(ctx context.Context) (*http.Response, error) { return api.ListAddressPools(ctx, hw.region, nil) })
 	if err != nil {
 		return err
 	}
@@ -602,11 +668,12 @@ func (hw *hwRun) preflightNetwork(ctx context.Context, api *k0rdent.ClientWithRe
 
 func (hw *hwRun) preflightShareTypes(ctx context.Context, api *k0rdent.ClientWithResponses) error {
 	params := k0rdent.ListShareTypesParams{IncludeTotal: new(true), Limit: new(k0rdent.Limit(100)), Offset: new(k0rdent.Offset)}
-	types, err := api.ListShareTypesWithResponse(ctx, hw.region, &params)
-	if err != nil || types.JSON200 == nil {
-		return fail("could not read the storage share types in %s", hw.region)
+	page, err := preflightJSON[k0rdent.ShareTypePage](ctx, hw, func(ctx context.Context) (*http.Response, error) {
+		return api.ListShareTypes(ctx, hw.region, &params)
+	})
+	if err != nil {
+		return fail("could not read the storage share types in %s: %v", hw.region, err)
 	}
-	page := *types.JSON200
 	if EmptyShareTypeCatalog(page) && hw.claim {
 		hw.r.result("SKIP", StorageClaimSkip, "the region reports zero share types")
 		return fail("%s=1 needs storage, and %s reports zero share types. Nothing was created and nothing was proven", StorageClaimVariable, hw.region)
@@ -677,41 +744,37 @@ func (hw *hwRun) cleanupDir(ctx context.Context, d string) {
 	cleanup := context.WithoutCancel(ctx)
 	hw.dropUnmadeClaim(&r, d)
 	name := filepath.Base(d) + "-cleanup"
-	err := r.step(cleanup, name, d, tfAction{operation: tfDestroy})
+	retried, err := r.stepWithDetail(cleanup, name, d, tfAction{operation: tfDestroy})
 	log := d + "-cleanup.log"
 	if err != nil && transientDestroyConflict(readText(log)) && hw.holds(d) {
-		retry, cancel := cleanupRetry(cleanup)
-		if sleep(retry, 5*time.Second) == nil {
+		// Each command has its limit, so a retry gets as long as the first try.
+		if sleep(cleanup, 5*time.Second) == nil {
 			log = d + "-cleanup-retry.log"
-			err = r.step(retry, name+"-retry", d, tfAction{operation: tfDestroy})
+			var detail string
+			detail, err = r.stepWithDetail(cleanup, name+"-retry", d, tfAction{operation: tfDestroy})
+			retried += detail
 		}
-		cancel()
 	}
 	if err != nil && hasStorageClaim(d) {
 		hw.o.warn("dropping the claim and the pod from state, and destroying the cluster without them")
 		hw.r.result("FAIL", resultName+" volume", "the claim wasn't deleted, so its volume may be left on the storage backend")
 		log = d + "-cleanup-cluster.log"
 		if err = r.dropStorageClaim(d); err == nil {
-			err = r.step(cleanup, name+"-cluster", d, tfAction{operation: tfDestroy})
+			var detail string
+			detail, err = r.stepWithDetail(cleanup, name+"-cluster", d, tfAction{operation: tfDestroy})
+			retried += detail
 		}
 	}
 	if err == nil && !hw.holds(d) {
-		hw.r.result("PASS", resultName, "")
+		hw.r.result("PASS", resultName, strings.TrimPrefix(retried, ", "))
 	} else {
-		hw.r.result("FAIL", resultName, log)
+		hw.r.result("FAIL", resultName, log+retried)
 	}
 }
 
-// operationWindow is how long the full example lets one create, update or
-// delete take. A retried destroy may need all of it.
-const operationWindow = 3 * time.Hour
-
-func cleanupRetry(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, operationWindow)
-}
-
-// dropUnmadeClaim spares the destroy of a half-made cluster from opening
-// credentials nothing needs. A failure here shows up in the destroy after it.
+// dropUnmadeClaim removes unused claim configuration before destroy when the
+// cluster was only partially created. If removal fails, it logs a warning and
+// lets destroy proceed.
 func (hw *hwRun) dropUnmadeClaim(r *tfRun, dir string) {
 	if !hasStorageClaim(dir) {
 		return
@@ -724,7 +787,7 @@ func (hw *hwRun) dropUnmadeClaim(r *tfRun, dir string) {
 	}
 }
 
-func (hw *hwRun) summary() {
+func (hw *hwRun) summary(plannedLeft bool) {
 	o := hw.o
 	o.step(fmt.Sprintf("Summary: hardware run %s on %s, API %s, %s", hw.id, hw.label, hw.api, took(time.Since(hw.start))))
 	raw := []byte(readText(hw.results))
@@ -740,7 +803,7 @@ func (hw *hwRun) summary() {
 	state := hw.summaryState()
 	crashed := hw.summaryCrashes()
 	landscape := hw.summaryLandscape()
-	if !state && !crashed && !landscape {
+	if !state && !crashed && !landscape && !plannedLeft {
 		o.note("nothing left on %s from this run, in state or on the landscape", hw.host)
 	}
 	o.note("Results: %s", hw.results)
@@ -817,8 +880,8 @@ func (hw *hwRun) held(m jsonModule) {
 	}
 }
 
-// reader is one client for every read outside Terraform. The waits read every
-// few seconds, and a client each time would mint a token each time.
+// reader reuses one client for reads outside Terraform. Creating a client for
+// each poll would request a new token every few seconds.
 func (hw *hwRun) reader() (*k0rdent.ClientWithResponses, error) {
 	if hw.reads != nil {
 		return hw.reads, nil

@@ -24,3 +24,12 @@ accepted entries, since the absent operations may be outside their scope.
 An exception with `"landscape": "hardware"` applies only to that real API run.
 An exception with no `landscape` applies to both kind and hardware. The
 hardware and kind runs each keep their own exceptions current.
+
+An exception for `kind` leaves the same field under comparison on hardware.
+Use that scope when kind lacks what produces a field the provider reads, such
+as a cluster's endpoint. For content that an operator writes into the catalog,
+name each path. A new key beside it is then a difference that somebody looks at.
+
+A hardware run judges the comparison apart from the provider. See
+[the hardware check](../TESTING.md#make-real-api-check-hardware) for how to
+judge a saved recording again.
