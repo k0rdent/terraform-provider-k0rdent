@@ -18,6 +18,7 @@ type redactingProtocolServer struct {
 	server       tfprotov6.ProviderServer
 	deprecations platformDeprecations
 	relays       relayRegistry
+	legacy       legacyRows
 
 	stopMu          sync.Mutex
 	stopped         bool
@@ -160,7 +161,7 @@ func (s *redactingProtocolServer) UpgradeResourceState(ctx context.Context, req 
 func (s *redactingProtocolServer) ReadResource(ctx context.Context, req *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
 	ctx, done := s.readPlanContext(ctx)
 	defer done()
-	resp, err := s.server.ReadResource(s.deprecations.context(ctx), req)
+	resp, err := s.legacy.read(s.deprecations.context(ctx), s.server, req)
 	if resp != nil {
 		resp.Diagnostics = s.readPlanDiagnostics(ctx, resp.Diagnostics)
 	}
@@ -170,7 +171,7 @@ func (s *redactingProtocolServer) ReadResource(ctx context.Context, req *tfproto
 func (s *redactingProtocolServer) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
 	ctx, done := s.readPlanContext(ctx)
 	defer done()
-	resp, err := s.server.PlanResourceChange(s.deprecations.context(ctx), req)
+	resp, err := s.legacy.plan(s.deprecations.context(ctx), s.server, req)
 	if resp != nil {
 		resp.Diagnostics = s.readPlanDiagnostics(ctx, resp.Diagnostics)
 	}
@@ -178,7 +179,7 @@ func (s *redactingProtocolServer) PlanResourceChange(ctx context.Context, req *t
 }
 
 func (s *redactingProtocolServer) ApplyResourceChange(ctx context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
-	resp, err := s.server.ApplyResourceChange(s.deprecations.context(ctx), req)
+	resp, err := s.legacy.apply(s.deprecations.context(ctx), s.server, req)
 	if resp != nil {
 		resp.Diagnostics = s.platformDiagnostics(resp.Diagnostics)
 	}

@@ -242,6 +242,29 @@ func TestAccTaintedReplacement_RowWithoutTheUIDAttribute(t *testing.T) {
 	})
 }
 
+// Terraform gives a tainted row's delete no private data. With no UID in the row
+// either, the apply has to stop, and its advice has to work.
+func TestAccTaintedReplacement_LostUIDNeedsARefresh(t *testing.T) {
+	t.Parallel()
+	eachTaintedKind(t, "acc-tl", holdsUID, func(t *testing.T, c *cliRun, k taintedKind) {
+		c.must("apply", "-auto-approve")
+		dropOwnershipAttributes(t, c, k.address())
+		c.must("taint", k.address())
+		out, ok := c.run("apply", "-auto-approve", "-refresh=false")
+		if ok {
+			t.Fatalf("the replacement deleted an object no UID confirms:\n%s", out)
+		}
+		mustSay(t, "the refusal", out, "Run the command again without `-refresh=false`")
+		if k.path != "" {
+			if status, _, err := readFake(k.path); err != nil || status != http.StatusOK {
+				t.Errorf("the object is gone after the refusal: %d %v", status, err)
+			}
+		}
+		c.must("apply", "-auto-approve")
+		c.must("destroy", "-auto-approve")
+	})
+}
+
 // Something else deletes the object and makes another under the same ID. The
 // row's UID no longer matches, so neither half may touch the other object.
 func TestAccTaintedReplacement_LeavesAReusedIDAlone(t *testing.T) {
@@ -446,36 +469,4 @@ func TestAccTaintedReplacement_UpgradeFromV010(t *testing.T) {
 			w.run("destroy", "-auto-approve", "-input=false")
 		})
 	}
-}
-
-// With no refresh there is nothing to confirm the object with, so the apply
-// has to stop, and its steps have to work.
-func TestAccTaintedReplacement_LostUIDIsRefusedThenImported(t *testing.T) {
-	t.Parallel()
-	eachTaintedKind(t, "acc-tl", holdsUID, func(t *testing.T, c *cliRun, k taintedKind) {
-		c.must("apply", "-auto-approve")
-		dropOwnershipAttributes(t, c, k.address())
-		editStateInstance(t, c, k.address(), func(instance map[string]json.RawMessage) {
-			delete(instance, "private")
-		})
-		c.must("taint", k.address())
-		out, ok := c.run("apply", "-auto-approve", "-refresh=false")
-		if ok {
-			t.Fatalf("the replacement deleted an object no UID confirms:\n%s", out)
-		}
-		mustSay(t, "the refusal", out, "terraform state rm <address>", "terraform import <address>")
-		if out, ok = c.run("destroy", "-auto-approve"); ok {
-			t.Fatalf("the destroy deleted an object no UID confirms:\n%s", out)
-		}
-		if k.path != "" {
-			if status, _, err := readFake(k.path); err != nil || status != http.StatusOK {
-				t.Errorf("the object is gone after the refusals: %d %v", status, err)
-			}
-		}
-		c.must("state", "rm", k.address())
-		c.must("import", k.address(), k.importID)
-		c.must("taint", k.address())
-		c.must("apply", "-auto-approve")
-		c.must("destroy", "-auto-approve")
-	})
 }

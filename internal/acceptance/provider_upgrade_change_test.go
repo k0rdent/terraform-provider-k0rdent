@@ -456,3 +456,5 @@ func readAndClose(resp *http.Response) ([]byte, error) {
 	_, err := b.ReadFrom(resp.Body)
 	return b.Bytes(), err
 }
+
+var landscapePause = 2 * time.Second

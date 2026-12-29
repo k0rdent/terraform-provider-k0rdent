@@ -280,6 +280,44 @@ func TestOwnershipAdoptOnly_EmptyRowWithoutARefresh(t *testing.T) {
 	})
 }
 
+// withoutUIDAttribute is a row whose UID is in its private data alone, as v0.1.0
+// saves it.
+func (r *coreRow) withoutUIDAttribute(t *testing.T) *coreRow {
+	t.Helper()
+	var values map[string]tftypes.Value
+	if err := r.value.As(&values); err != nil {
+		t.Fatal(err)
+	}
+	values["uid"] = tftypes.NewValue(tftypes.String, nil)
+	out := *r
+	out.value = tftypes.NewValue(r.value.Type(), values)
+	return &out
+}
+
+// TestOwnershipAdoptOnly_ATaintedRowIsNotTakenForAnEmptyOne checks that the
+// provider refuses deletion if only private data holds the UID. Terraform
+// omits that data when deleting a tainted row, which can
+// make the row look empty.
+func TestOwnershipAdoptOnly_ATaintedRowIsNotTakenForAnEmptyOne(t *testing.T) {
+	t.Parallel()
+	w := start(t, ownership.Cluster, ownership.ReadyRow, ownership.Ready, ownership.TokenProof)
+	uid := w.uid
+	w.adopts()
+	w.row = w.row.withoutUIDAttribute(t)
+	w.row.tainted, w.skipRefresh = true, true
+	w.set(map[string]any{adoptOnlyAttribute: false})
+	w.p.forget()
+	done := w.apply()
+	containsAll(t, "the refusal", strings.Join(done.applyErrs, "\n"), "needs a refresh before it's replaced")
+	if got := w.sent(); got != "" {
+		t.Errorf("sent %q", got)
+	}
+	if w.row == nil {
+		t.Error("the row is gone")
+	}
+	w.keeps(uid)
+}
+
 // TestAccOwnership_EmptyRowWithoutARefresh runs both replacement orders on the CLI.
 func TestAccOwnership_EmptyRowWithoutARefresh(t *testing.T) {
 	cli := os.Getenv("TF_ACC_TERRAFORM_PATH")
