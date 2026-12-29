@@ -65,7 +65,11 @@ func (owner instanceOwner) poolUID(where scope, pool string) string {
 }
 
 func (o *objects) instancesOf(g *instanceGroup) []fakeInstance {
-	return instancesFor(o, g.instanceOwner(), g.held)
+	instances := instancesFor(o, g.instanceOwner(), g.held)
+	for i := range instances {
+		instances[i].reservation = g.reservation(o.scope, instances[i].pool)
+	}
+	return instances
 }
 
 func instancesFor[N int | int32](o *objects, owner instanceOwner, pools map[string]N) []fakeInstance {
@@ -188,7 +192,8 @@ func (in fakeInstance) body(region, project string) map[string]any {
 		return out
 	}
 	out["hostname"] = slug
-	out["health"] = map[string]any{"state": "healthy"}
+	out["health"] = map[string]any{"state": "healthy", "reason": nil, "observedAt": fixedTime, "expiresAt": fixedEpoch.Add(time.Hour).Format(time.RFC3339)}
+	out["inventory"] = in.inventory()
 	out["networkConfiguration"] = []any{
 		map[string]any{"type": "ethernet", "macAddress": in.mac, "ipAddresses": []any{in.ethernet}},
 		map[string]any{"type": "infiniband", "guid": in.guid, "ipAddresses": []any{in.ibA}},
@@ -204,6 +209,28 @@ func (in fakeInstance) body(region, project string) map[string]any {
 		out["lastPowerActionError"] = in.powerError
 	}
 	return out
+}
+
+// inventory is what a host's hardware report holds on a server with a network
+// adapter of each kind.
+func (in fakeInstance) inventory() map[string]any {
+	return map[string]any{
+		"cpu":             map[string]any{"vendor": "Example", "model": "Example CPU", "sockets": 2},
+		"gpu":             map[string]any{"vendor": "Example", "family": "Example", "model": "Example GPU", "count": 4, "vramGiB": 96},
+		"ram":             map[string]any{"totalGiB": 512},
+		"internalStorage": map[string]any{"bootDeviceSizeGiB": 480, "nvmeDeviceSizeGiB": 3840, "nvmeDevices": 4},
+		"nics":            map[string]any{"ethernet": 1, "infiniband": 1},
+		"pciDevicesLayout": []any{
+			map[string]any{
+				"slot": "0000:01:00.0", "device_category": "ethernet", "vendor": "Example", "device": "Example DPU",
+				"mac_address": in.mac, "is_dpu": true, "is_primary_dpu": true,
+			},
+			map[string]any{
+				"slot": "0000:02:00.0", "device_category": "infiniband", "vendor": "Example", "device": "Example HCA",
+				"description": "InfiniBand adapter", "guid": in.guid, "numa_node": 0, "path": "/devices/pci0000:00/0000:02:00.0",
+			},
+		},
+	}
 }
 
 func (s *state) listInstances(w http.ResponseWriter, r *http.Request) {

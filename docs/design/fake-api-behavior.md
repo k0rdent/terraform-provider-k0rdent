@@ -89,6 +89,7 @@ What moves: `updatedAt` on marked objects and on nested objects that already hav
 ## Instance groups
 
 - A pool answers `desiredCount`, not the request's `size`. `readyCount` and `notReadyCount` are read live from the reservation, so they're there in flight beside a `desiredCount` that is already the new target. A pool created at size 0 holds no reservation and has no counts.
+- While hosts are taken, a pool reads its `reservationId`, `hostsFired` and a `reservationPhase` of `acquiring` and then `reserved`. The phase and `hostsFired` go when the group settles, and the id stays. The answer to the create has none of them. Hardware runs in November 2026 recorded this.
 - `progressUpdatedAt` is in flight only. It's absent from the answer to the create or scale that starts an operation, set from the first read while a pool with hosts reports progress, and cleared when the group settles. A group of size-0 pools never has it.
 - `executionId` is present in every state but `active`, and in `failed` only when an execution was attempted.
 - A failed create carries its message twice, as `stateMessage` and `statusReason`, beside `stateReason`.
@@ -99,6 +100,7 @@ What moves: `updatedAt` on marked objects and on nested objects that already hav
 
 ## Instances and power
 
+- A live host answers its hardware inventory and its health with `observedAt`, `expiresAt` and a null `reason`, as hardware does. Its `reservationUuid` is its pool's.
 - Instances are derived from their group on every read, never stored. A group still `creating` has none. Each host has one Ethernet interface with `macAddress` and one InfiniBand interface with `guid`, and its Ethernet address is the one a grant to its group resolves to.
 - A narrowed grant selector is checked group-wide: it must match an interface somewhere in the group.
 - A power action's 202 answers the instance as submitted. A second action inside the guard interval is a 409 `POWER_ACTION_IN_FLIGHT`, with the wait in `Retry-After` and `details[0].metadata.retryAfterSeconds`. A machine with no power control is a permanent 409 `POWER_ACTION_UNSUPPORTED`. A later failure shows as `lastPowerActionError`.
@@ -151,5 +153,4 @@ Nothing recorded the real answer for these, so the fake guesses.
 - A webhook URL that isn't absolute http(s) is a 422.
 - An instance group delete while `updating` answers as one while `deleting` does.
 - A kept pool's `degraded` hosts count as not ready.
-- A pool reads a `reservationPhase` only while a failed create gives it back. The contract's `acquiring` and `reserved` aren't answered.
 - A group whose failed create kept a pool reads `stateReason` `INTERNAL`.
