@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,6 +34,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/tools/releasenotes"
 
@@ -57,9 +59,20 @@ type upgradeRun struct {
 	dirs                             []string
 	omitted                          map[string]string
 	vars                             func(dir string) tfvars
+	prefix                           string // starts the name of everything the run makes
 	// chosen is PREVIOUS naming the release, partial DIRS naming the
 	// directories, and keep UPGRADE_KEEP=1 keeping the working directories.
 	chosen, partial, keep bool
+	// oneFull checks full/ on full-everything's cluster, before the parts that
+	// full/ leaves off are switched on. A hardware run sets UPGRADE_ONE_FULL=1.
+	oneFull bool
+	// change is what this build does to cluster/'s cluster after its empty plan.
+	change upgradeChange
+}
+
+type upgradeChange struct {
+	name string
+	run  func(*testing.T, upgradeRun, walkthroughDir)
 }
 
 // setUpUpgrade readies the upgrade test, or says why it doesn't run. It
@@ -91,14 +104,12 @@ func setUpUpgrade(t *testing.T) (upgradeRun, bool) {
 		t.Setenv("TF_ACC_PERSIST_WORKING_DIR", "1")
 	}
 	up.walkthrough, up.dirs = releaseWalkthrough(t, up.previous, up.landscape)
-	if want := strings.Fields(os.Getenv("DIRS")); len(want) > 0 {
-		for _, d := range want {
-			if !slices.Contains(up.dirs, d) {
-				t.Fatalf("DIRS names %s, which isn't a directory of v%s's examples/walkthrough this run applies. Those are: %s",
-					d, up.previous, strings.Join(up.dirs, " "))
-			}
+	up.selectDirs(t)
+	if os.Getenv("UPGRADE_ONE_FULL") == "1" {
+		if slices.Contains(up.dirs, "full") || !slices.Contains(up.dirs, "full-everything") {
+			t.Fatal("UPGRADE_ONE_FULL=1 checks full on full-everything's cluster, so leave full out and full-everything in")
 		}
-		up.dirs, up.partial = want, true
+		up.oneFull = true
 	}
 	up.omitted = up.coverageExceptions(t)
 	look := copyWalkthrough(t, up.walkthrough, "look", t.TempDir(), nil)
@@ -107,12 +118,9 @@ func setUpUpgrade(t *testing.T) (upgradeRun, bool) {
 	sshKey, secret := walkthroughSecrets(t)
 	k, v, _ := strings.Cut(secret, "=")
 	t.Setenv(k, v)
-	prefix := "up-terraform"
-	if underOpenTofu(t) {
-		prefix = "up-tofu"
-	}
+	up.prefix = upgradePrefix(underOpenTofu(t))
 	up.vars = func(dir string) tfvars {
-		f := up.landscapeTfvars(readerTfvars(dir, prefix, sshKey, pick), dir)
+		f := up.landscapeTfvars(readerTfvars(dir, up.prefix, sshKey, pick), dir)
 		// 0.1.0-rc.1 and rc.2 read the project quota before own_project creates the project, which the API answers 404.
 		if dir == "full-everything" && (up.previous == "0.1.0-rc.1" || up.previous == "0.1.0-rc.2") {
 			f.Settings["quota_checks"] = false
@@ -120,6 +128,93 @@ func setUpUpgrade(t *testing.T) (upgradeRun, bool) {
 		return f
 	}
 	return up, true
+}
+
+// upgradePrefix gives each run a fresh prefix. The previous release deletes by
+// name, so test names must avoid collisions with existing objects.
+func upgradePrefix(tofu bool) string {
+	cli := "terraform"
+	if tofu {
+		cli = "tofu"
+	}
+	var random [4]byte
+	_, _ = rand.Read(random[:])
+	return fmt.Sprintf("up-%s-%x", cli, random)
+}
+
+// requireRunNames fails if the directory made something without the run's prefix
+// in its name.
+func requireRunNames(t *testing.T, state *tfjson.State, prefix string) {
+	t.Helper()
+	if state == nil || state.Values == nil || state.Values.RootModule == nil {
+		return
+	}
+	for _, r := range state.Values.RootModule.Resources {
+		// The platform picks a webhook subscription's ID. A hardware run makes none.
+		if r.Mode != tfjson.ManagedResourceMode || r.Type == webhookType || !strings.HasPrefix(r.Type, provider.ProviderTypeName+"_") {
+			continue
+		}
+		id, ok := r.AttributeValues["id"]
+		if !ok {
+			id = r.AttributeValues["vpc"] // a VPC's security groups have no ID
+		}
+		if !strings.Contains(fmt.Sprint(id), prefix+"-") {
+			t.Errorf("%s has ID %q without this run's %q, so the previous release's destroy can reach somebody else's object", r.Address, id, prefix)
+		}
+	}
+}
+
+func TestUpgradeNamesAreNewInEveryRun(t *testing.T) {
+	t.Parallel()
+	shape := regexp.MustCompile(`^[a-z]([-a-z0-9]{0,30}[a-z0-9])?$`) // what the examples accept
+	for _, tofu := range []bool{false, true} {
+		first, second := upgradePrefix(tofu), upgradePrefix(tofu)
+		if first == second || !shape.MatchString(first) {
+			t.Errorf("two runs have the prefixes %q and %q", first, second)
+		}
+	}
+}
+
+// selectDirs narrows the run to the directories DIRS names, or leaves out the
+// one UPGRADE_EXCEPT names, which a hardware run's first step already applied.
+func (up *upgradeRun) selectDirs(t *testing.T) {
+	t.Helper()
+	want, except := strings.Fields(os.Getenv("DIRS")), strings.Fields(os.Getenv("UPGRADE_EXCEPT"))
+	if len(want) > 0 && len(except) > 0 {
+		t.Fatal("DIRS and UPGRADE_EXCEPT both choose the directories. Set one of them")
+	}
+	for _, d := range slices.Concat(want, except) {
+		if !slices.Contains(up.dirs, d) {
+			t.Fatalf("DIRS or UPGRADE_EXCEPT names %s, which isn't a directory of v%s's examples/walkthrough this run applies. Those are: %s",
+				d, up.previous, strings.Join(up.dirs, " "))
+		}
+	}
+	if len(want) > 0 {
+		up.dirs, up.partial = want, true
+	}
+	up.dirs = slices.DeleteFunc(slices.Clone(up.dirs), func(d string) bool { return slices.Contains(except, d) })
+}
+
+func TestUpgradeSelectsDirectories(t *testing.T) {
+	for _, tc := range []struct {
+		name, dirs, except string
+		want               []string
+		partial            bool
+	}{
+		{name: "all", want: []string{"cluster", "full", "network"}},
+		{name: "named", dirs: "cluster", want: []string{"cluster"}, partial: true},
+		{name: "all but one", except: "cluster", want: []string{"full", "network"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DIRS", tc.dirs)
+			t.Setenv("UPGRADE_EXCEPT", tc.except)
+			up := upgradeRun{dirs: []string{"cluster", "full", "network"}}
+			up.selectDirs(t)
+			if !slices.Equal(up.dirs, tc.want) || up.partial != tc.partial {
+				t.Errorf("selected %v, partial %t, want %v, %t", up.dirs, up.partial, tc.want, tc.partial)
+			}
+		})
+	}
 }
 
 func TestUpgradeRejectsInheritedRealMode(t *testing.T) {
@@ -359,26 +454,94 @@ func (up upgradeRun) runWalkthroughs(t *testing.T, cover func(*tfjson.State)) in
 func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjson.State)) {
 	t.Helper()
 	w := copyWalkthrough(t, up.walkthrough, dir, up.workDir(t), upgradeEnv(dir))
-	w.fill(up.vars(dir))
+	vars := up.vars(dir)
+	merged := up.oneFull && dir == "full-everything"
+	if merged {
+		// The landscape account can't create a project. Using a separate project would
+		// move the cluster.
+		vars.Build = maps.Clone(vars.Build)
+		if vars.Build == nil {
+			vars.Build = map[string]bool{}
+		}
+		vars.Build["own_project"] = false
+		if up.landscape == landscapeFake {
+			// Like the hardware, it has a pool that full/ doesn't name.
+			vars.Values["cluster_type"] = accClusterType
+		}
+		w.fill(up.partsOff(vars))
+	} else {
+		w.fill(vars)
+	}
+	if up.landscape == landscapeHardware {
+		w.edit("main.tf", longerTimeouts)
+	}
+	if dir == "full-everything" && (merged || up.landscape == landscapeHardware) {
+		w.edit("main.tf", nameEveryGroupPool)
+	}
+	list := hardwareSweepList(os.Getenv(provider.EnvVar("ENDPOINT")))
+	if err := realapi.RecordWalkthroughNames(list, dir, vars); err != nil {
+		t.Fatal(err)
+	}
 	install := func(from, to string) {
 		w.edit("main.tf", func(s string) (string, error) {
 			return strings.Replace(s, fmt.Sprintf("version = %q", from), fmt.Sprintf("version = %q", to), 1), nil
 		})
 		w.run("init", "-upgrade", "-input=false")
 	}
+	leftover := true
+	// The previous release can delete by name. The random prefix from upgradePrefix
+	// reduces the risk of a name collision.
 	t.Cleanup(func() {
+		if !leftover {
+			return
+		}
 		if _, err := w.try("destroy", "-auto-approve", "-input=false"); err != nil {
 			t.Errorf("what %s built may still be there: %v", dir, err)
 		}
 	})
 	w.run("init", "-input=false")
-	w.run("apply", "-auto-approve", "-input=false")
+	if merged {
+		up.checkPartsOff(t, w, vars, cover, install)
+	}
+	output, err := w.applyRecorded()
+	if err != nil {
+		if dir != changedWalkthrough || !failedClusterCreate(output, err) {
+			t.Fatalf("%s: %v", dir, err)
+		}
+		up.confirmNothingLeft(t, w, err)
+		leftover = false
+		t.FailNow()
+	}
 	if _, err := w.try("plan", "-detailed-exitcode", "-input=false", "-out=baseline.plan"); err != nil {
 		t.Fatalf("%s doesn't plan empty on its own state, so an upgrade diff can't be told apart: %v", up.previous, err)
 	}
 	baseline := w.plan("baseline.plan")
 	cover(baseline.PriorState)
+	requireRunNames(t, baseline.PriorState, up.prefix)
 	install(up.previous, candidateVersion)
+	if !up.cleanUpgrade(t, w, dir, baseline, install) {
+		return
+	}
+	switch {
+	case dir == "full-everything" && (merged || up.landscape == landscapeHardware):
+		step(t, testmatrix.UpgradeDestroy, func(t *testing.T) {
+			w := w
+			w.t = t
+			w.requireMade(upgradedCluster(t, w, w.fullClusterAddress()).path())
+			w.destroyWithoutToken(&leftover)
+		})
+	case dir == changedWalkthrough:
+		t.Run(up.change.name, func(t *testing.T) {
+			w := w
+			w.t = t
+			w.requireMade(up.clusterPath())
+			up.change.run(t, up, w)
+		})
+	}
+}
+
+func (up upgradeRun) cleanUpgrade(t *testing.T, w walkthroughDir, dir string, baseline *tfjson.Plan, install func(string, string)) bool {
+	t.Helper()
 	var found []string
 	// What tooling reads, before this build's plan writes anything back.
 	if _, err := w.try("show", "-json"); err != nil {
@@ -406,11 +569,49 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 	if acceptErr != nil {
 		t.Error(acceptErr)
 	}
-	if dir == changedWalkthrough && planErr == nil && len(found) == 0 && !t.Failed() {
-		t.Run("then this build checks scaling, sets a create token and moves it to a keyed address", func(t *testing.T) {
-			changeAfterUpgrade(t, w, up.landscape == landscapeFake)
-		})
+	return planErr == nil && len(found) == 0 && !t.Failed()
+}
+
+func failedClusterCreate(output []byte, err error) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() <= 0 || exit.ExitCode() >= 128 {
+		return false
 	}
+	for _, marker := range []string{"Creation complete", "Apply complete!", "signal:", "Interrupt received", "Execution halted"} {
+		if bytes.Contains(output, []byte(marker)) {
+			return false
+		}
+	}
+	return bytes.Contains(output, []byte("k0rdent_kubernetes_cluster.")) && bytes.Contains(output, []byte("Creating..."))
+}
+
+// confirmNothingLeft deletes what the previous release's failed create of the
+// cluster left, and logs PreviousReleaseCreateFailed only once the platform
+// answers 404 for it. It fails the test at once when a leftover may remain.
+func (up upgradeRun) confirmNothingLeft(t *testing.T, w walkthroughDir, createErr error) {
+	t.Helper()
+	if _, err := w.try("destroy", "-auto-approve", "-input=false"); err != nil {
+		t.Fatalf("the previous release's create failed: %v\nIts destroy failed too, so a leftover may remain: %v", createErr, err)
+	}
+	path := up.clusterPath()
+	if status, body := landscapeAnswer(t, path, http.StatusNotFound); !k0rdent.NewAPIError(&http.Response{StatusCode: status}, body).IsServiceNotFound() {
+		if status == http.StatusForbidden || status == http.StatusUnauthorized {
+			t.Fatalf("not allowed to check whether %s is still there after a destroy (HTTP %d)", path, status)
+		}
+		if status != http.StatusOK {
+			t.Fatalf("could not verify deletion of %s (HTTP %d)", path, status)
+		}
+		t.Fatalf("the previous release's create failed: %v\nIts leftover %s is still there after a destroy, answering %d: %s",
+			createErr, path, status, body)
+	}
+	t.Log(testmatrix.PreviousReleaseCreateFailed + strings.Join(strings.Fields(createErr.Error()), " "))
+}
+
+// clusterPath is where the platform serves the cluster of cluster/, known
+// before any state names it.
+func (up upgradeRun) clusterPath() string {
+	values := up.vars(changedWalkthrough).Values
+	return fmt.Sprintf("/v1/regions/%v/projects/%v/compute/clusters/%v-walkthrough", values["region"], values["project"], values["prefix"])
 }
 
 func TestUpgradeWalkthroughStopsAfterFailure(t *testing.T) {

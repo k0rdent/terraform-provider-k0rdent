@@ -2,7 +2,6 @@ package acceptance
 
 import (
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,10 +11,12 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-func adoptAfterUpgrade(t *testing.T, w walkthroughDir, id, uid, path, pool string, nodes int) {
+// moveAfterUpgrade adopts the cluster at a keyed address in the original state.
+// The returned directory sends its requests through the returned recorder.
+func moveAfterUpgrade(t *testing.T, w walkthroughDir, cluster madeByPrevious) (walkthroughDir, *pipelineRecorder, string) {
 	t.Helper()
-	from := clusterType + ".walkthrough"
-	to := fmt.Sprintf("%s[%q]", from, id)
+	from := cluster.addr
+	to := fmt.Sprintf("%s[%q]", from, cluster.id)
 	w.edit("main.tf", func(s string) (string, error) {
 		header := fmt.Sprintf("resource %q \"walkthrough\" {", clusterType)
 		s, err := replaceOnce(header, header+"\n  for_each = toset([local.name])\n  adopt_only = true")(s)
@@ -32,10 +33,27 @@ func adoptAfterUpgrade(t *testing.T, w walkthroughDir, id, uid, path, pool strin
 		t.Fatalf("expected one in-place move from %s to %s without import, got %+v", from, to, changes)
 	}
 	w.run("apply", "-input=false", "adopt.plan")
-	w.sameUID(to, uid)
+	w.sameUID(to, cluster.madeUID)
 	if writes := recorder.writesSince(0); len(writes) != 0 {
 		t.Fatalf("adoption sent cluster writes: %v", writes)
 	}
+	return w, recorder, to
+}
+
+func adoptAfterUpgrade(t *testing.T, w walkthroughDir, cluster madeByPrevious) {
+	t.Helper()
+	w, recorder, to := adoptMovedAfterUpgrade(t, w, cluster)
+	start := recorder.mark()
+	w.appliesSaved("destroy", to, "delete", "-destroy")
+	landscapeCluster(t, cluster.path, recorder).confirmDestroyed(cluster.madeUID, start)
+	t.Logf("destroyed: the apply saw %s gone", cluster.path)
+}
+
+// adoptMovedAfterUpgrade is adoptAfterUpgrade up to the destroy.
+func adoptMovedAfterUpgrade(t *testing.T, w walkthroughDir, cluster madeByPrevious) (walkthroughDir, *pipelineRecorder, string) {
+	t.Helper()
+	uid, path, pool, nodes := cluster.madeUID, cluster.path, cluster.pool, cluster.sizes[cluster.pool]
+	w, recorder, to := moveAfterUpgrade(t, w, cluster)
 	if nodes == 0 && provider.EmptyPoolScaleAffected(getenv(w.env, provider.EnvVar("API_VERSION"))) {
 		w.edit("main.tf", replaceOnce("adopt_only = true", "adopt_only = false"))
 		w.edit("main.tf", replaceOnce(walkthroughPoolCount, walkthroughPoolCount+" + 1"))
@@ -48,21 +66,18 @@ func adoptAfterUpgrade(t *testing.T, w walkthroughDir, id, uid, path, pool strin
 		}
 		w.edit("main.tf", replaceOnce(walkthroughPoolCount+" + 1", walkthroughPoolCount))
 	}
-	w.appliesSaved("destroy", to, "delete", "-destroy")
-	landscapeRead(t, path, http.StatusNotFound)
-	t.Logf("destroyed: %s answers 404", path)
+	return w, recorder, to
 }
 
-// The fake lets us exercise a lost backend separately. Only the original
-// walkthrough state applies the destroy plan.
-func checkUpgradeImport(t *testing.T, cluster upgradedClusterRow, uid, path, pool string, nodes int) {
+// adoptWithoutState adopts the cluster from an empty directory and an empty
+// backend, as a pipeline whose state is gone does, and saves a destroy plan. It
+// sends no cluster write. The caller decides which state applies the destroy.
+func adoptWithoutState(t *testing.T, cluster madeByPrevious) *pipelineRun {
 	t.Helper()
+	uid, path, pool, nodes := cluster.madeUID, cluster.path, cluster.pool, cluster.sizes[cluster.pool]
 	c := &cliRun{t: t, terraform: terraformForMigration(t), dir: t.TempDir(), rc: os.Getenv("TF_CLI_CONFIG_FILE")}
-	p := &pipelineRun{
-		cliRun: c, name: cluster.id, path: path, token: upgradeCreateToken,
-		backend:  newPipelineStateBackend(t),
-		recorder: newPipelineRecorder(t, os.Getenv(provider.EnvVar("ENDPOINT"))),
-	}
+	p := landscapeCluster(t, path, newPipelineRecorder(t, os.Getenv(provider.EnvVar("ENDPOINT"))))
+	p.cliRun, p.name, p.token, p.backend = c, cluster.id, upgradeCreateToken, newPipelineStateBackend(t)
 	c.addEnv(provider.EnvVar("ENDPOINT"), p.recorder.endpoint)
 	p.backend.attach(c, "/"+p.name)
 	defer p.verifyBackend()
@@ -76,7 +91,7 @@ func checkUpgradeImport(t *testing.T, cluster upgradedClusterRow, uid, path, poo
 		"TF_VAR_display_name":   cluster.displayName,
 		"TF_VAR_create_token":   p.token,
 		"TF_VAR_adopt_only":     "true",
-		"TF_VAR_create_timeout": "10m",
+		"TF_VAR_create_timeout": realOr("ACC_REAL_PIPELINE_CREATE_TIMEOUT", "10m"),
 		"TF_VAR_node_pool":      string(mustJSON(t, map[string]map[string]int{pool: {"node_count": nodes}})),
 	} {
 		p.addEnv(key, value)
@@ -85,7 +100,8 @@ func checkUpgradeImport(t *testing.T, cluster upgradedClusterRow, uid, path, poo
 	p.adoptIntoEmptyState(uid)
 	p.planDestroy("destroy", uid)
 	if writes := p.recorder.writesSince(0); len(writes) != 0 {
-		t.Fatalf("fresh import sent cluster writes: %v", writes)
+		t.Fatalf("the adoption from a fresh state sent cluster writes: %v", writes)
 	}
 	t.Logf("fresh state adopted the original UID %s without a cluster write", uid)
+	return p
 }

@@ -319,3 +319,26 @@ func TestCleanupRequiresServiceNotFound(t *testing.T) {
 		}
 	}
 }
+
+func TestUpgradeDeletionRequiresServiceNotFound(t *testing.T) {
+	t.Parallel()
+	reads := 0
+	api, err := k0rdent.New("https://upgrade.example.test", k0rdent.WithTransport(capacityRoundTrip(func(req *http.Request) (*http.Response, error) {
+		reads++
+		body := pipelineNotFound
+		switch reads {
+		case 1:
+			body = ""
+		case 2:
+			body = "no route"
+		}
+		return &http.Response{StatusCode: 404, Request: req, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, err := readUpgradeDeletion(t.Context(), api, strings.Split(goneFixturePath, "/"), t.Logf)
+	if err != nil || code != 404 || reads != 3 {
+		t.Errorf("the upgrade got %d after %d reads with %v, want the third 404", code, reads, err)
+	}
+}

@@ -974,7 +974,10 @@ process on loopback with basic auth.
 | Run the checks that leave a cluster alone on one shared cluster, to find bugs early on hardware. It isn't release proof | `TestAccPipeline_SharedCluster` |
 | Upgrade state written by the previous release, check scaling and set its create token, then move the singleton to its keyed address and destroy the same UID in the original state | `TestAccPipeline_UpgradeFromPreviousRelease` |
 | Kill the update that renames a cluster and grows its empty pool, finish it from a fresh directory, then scale the pool back to zero. On hardware it's the release proof for the two cases above | `TestAccPipeline_KilledScaleFromZero` |
+| Run every check of a new cluster on one cluster, apart from the five that keep their own, and the same workflow on each other pinned CLI. Only a hardware run needs it | `TestAccPipeline_NewReleaseCluster` |
+| Run the two upgrade cases below on one cluster the previous release created. Only a hardware run needs it | `TestAccPipeline_PreviousReleaseCluster` |
 | Meet a cluster that reused the name in the state that created the original, and with a destroy saved from a second state. On hardware it's the release proof for both separate cases | `TestAccPipeline_ReusedName` |
+| Scale a cluster the previous release created, then set its create token, move the singleton to its keyed address and destroy the same UID in the original state | `TestAccPipeline_ScaleAClusterFromThePreviousRelease` |
 
 On Unix, `make testacc` runs
 `TestAccInstanceGroup_RefusesInterruptedReplacementWithoutToken` with Terraform

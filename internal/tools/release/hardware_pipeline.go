@@ -61,6 +61,9 @@ func validatePipelineGroups(index []string) error {
 		testmatrix.PipelineSharedClusterTest:      earlyHardwareRun,
 		testmatrix.PipelineKilledScaleTest:        earlyHardwareRun,
 		testmatrix.PipelineReusedNameTest:         earlyHardwareRun,
+		testmatrix.PipelineNewClusterTest:         earlyHardwareRun,
+		testmatrix.PipelineOldClusterTest:         stepUpgrade,
+		testmatrix.PipelineUpgradeScaleTest:       stepUpgrade,
 	}
 	for _, stage := range tierOneHardwareStages {
 		for _, name := range hardwarePipelineGroups[stage] {

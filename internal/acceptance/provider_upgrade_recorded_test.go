@@ -1,0 +1,243 @@
+package acceptance
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
+)
+
+// applyRecorded applies the directory through a recorder that keeps the UIDs
+// from create responses. A failed apply can leave objects outside state.
+func (w walkthroughDir) applyRecorded() ([]byte, error) {
+	w.t.Helper()
+	endpointKey := provider.EnvVar("ENDPOINT")
+	recorder := newPipelineRecorder(w.t, os.Getenv(endpointKey))
+	recorder.setResponseEdit(w.noteMade)
+	if w.env == nil {
+		w.env = quietEnviron()
+	}
+	w.env = append(slices.Clip(w.env), endpointKey+"="+recorder.endpoint)
+	return w.try("apply", "-auto-approve", "-input=false")
+}
+
+func (w walkthroughDir) noteMade(resp *http.Response) error {
+	made, err := realapi.CreatedObject(resp)
+	if err == nil && made.Kind == "cluster" && made.UID != "" {
+		*w.madeUID = made.UID
+	}
+	return err
+}
+
+// requireMade fails unless the cluster at path is the one that applyRecorded
+// made.
+func (w walkthroughDir) requireMade(path string) {
+	w.t.Helper()
+	if err := w.checkMade(path); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w walkthroughDir) checkMade(path string) error {
+	w.t.Helper()
+	var row sweepRow
+	if err := json.Unmarshal(landscapeRead(w.t, path, http.StatusOK), &row); err != nil {
+		return err
+	}
+	if *w.madeUID == "" || row.UID != *w.madeUID {
+		return fmt.Errorf("the cluster at %s has UID %q, and the platform answered the create with %q", path, row.UID, *w.madeUID)
+	}
+	return nil
+}
+
+// The apply ends before the cluster is active, and its state is lost.
+func TestAFailedApplyStillTellsTheSweepItsCluster(t *testing.T) {
+	t.Setenv(realapi.HardwareSweepSnapshot, "")
+	fakeOnly(t, "the fixture supplies a local walkthrough")
+	cli := newCLIRun(t)
+	const id = "acc-recorded-create"
+	const network = "acc-recorded-network"
+	const subnet = "acc-recorded-subnet"
+	const group = "acc-recorded-group"
+	networking := recordedNetworking(network, subnet, group)
+	t.Cleanup(func() {
+		for _, resource := range slices.Backward(networking) {
+			removeRecordedFake(t, resource.path)
+		}
+	})
+	t.Cleanup(func() { cancelAndRemoveFromFake(t, id) })
+	names := startSweepList(t, endpoint)
+	cli.write(subnetConfig(network, subnet) + securityGroupConfig(group, false) + fmt.Sprintf(`
+resource %q "this" {
+  id           = %q
+  cluster_type = %q
+  display_name = %q
+  node_pool    = { %q = { node_count = 0 } }
+  depends_on   = [%s, %s]
+  timeouts { create = "1s" }
+}
+`, clusterType, id, clusterTypeRef, neverSettles, accWorkerPool, subnetAddr, securityGroupAddr))
+	w := walkthroughDir{t: t, dir: cli.dir, madeUID: new(string), env: append(append(quietEnviron(), matrixTestEnv(t)...), "TF_CLI_CONFIG_FILE="+cli.rc,
+		provider.EnvVar("ENDPOINT")+"="+endpoint)}
+	if out, err := w.applyRecorded(); err == nil {
+		t.Fatalf("the apply passed:\n%s", out)
+	}
+	uid := fakeUID(t, clusterAPIPath(id))
+	w.requireMade(clusterAPIPath(id))
+	raw, err := os.ReadFile(names)
+	if want := "uid\tcluster\t" + id + "\t" + uid + "\t"; err != nil || !strings.Contains(string(raw), want) {
+		t.Errorf("the sweep's list is %q, want a line with %q: %v", raw, want, err)
+	}
+	*w.madeUID = "00000000-0000-4000-8000-000000000001"
+	if err := w.checkMade(clusterAPIPath(id)); err == nil || !strings.Contains(err.Error(), uid) {
+		t.Errorf("a replacement passed for the cluster of the create: %v", err)
+	}
+	checkRecordedNetworking(t, names, networking, realapi.SweepObject{
+		Kind: "cluster", ID: id, UID: uid, Region: accRegion, Project: accProject,
+	})
+}
+
+type recordedObject struct {
+	path   string
+	object realapi.SweepObject
+}
+
+func recordedNetworking(network, subnet, group string) []recordedObject {
+	scope := "/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/"
+	return []recordedObject{
+		{scope + "networks/" + network, realapi.SweepObject{Kind: "network", ID: network, Region: accRegion, Project: accProject}},
+		{scope + "networks/" + network + "/subnets/" + subnet, realapi.SweepObject{Kind: "subnet", ID: subnet, Region: accRegion, Project: accProject, Parent: network}},
+		{scope + "security-groups/" + group, realapi.SweepObject{Kind: "security group", ID: group, Region: accRegion, Project: accProject}},
+	}
+}
+
+func checkRecordedNetworking(t *testing.T, names string, networking []recordedObject, cluster realapi.SweepObject) {
+	t.Helper()
+	list, err := realapi.ReadHardwareSweep(names, sweepFixtureRun, endpoint)
+	want := map[realapi.SweepObject]bool{cluster: true}
+	for i, resource := range networking {
+		resource.object.UID = fakeUID(t, resource.path)
+		networking[i] = resource
+		want[resource.object] = true
+	}
+	if err != nil || len(list.Damaged) != 0 || !maps.Equal(list.Made, want) {
+		t.Fatalf("the failed apply recorded %v, want %v: %v", list, want, err)
+	}
+	group := networking[len(networking)-1]
+	removeRecordedFake(t, group.path)
+	collection, _, _ := strings.Cut(group.path, "/"+group.object.ID)
+	if err := postFake(collection, fmt.Sprintf(`{"id":%q,"displayName":"replacement"}`, group.object.ID)); err != nil {
+		t.Fatal(err)
+	}
+	checkReplacementRead(t, group, names, want)
+}
+
+func checkReplacementRead(t *testing.T, old recordedObject, names string, want map[realapi.SweepObject]bool) {
+	t.Helper()
+	recorder := newPipelineRecorder(t, endpoint)
+	api := currentAcceptanceAPI()
+	api.endpoint = recorder.endpoint
+	replacement, err := readFakeObjectWith(api, old.path)
+	if err != nil || replacement.UID == "" || replacement.UID == old.object.UID {
+		t.Fatalf("reading replacement at %s got %q: %v", old.path, replacement.UID, err)
+	}
+	list, err := realapi.ReadHardwareSweep(names, sweepFixtureRun, endpoint)
+	if err != nil || len(list.Damaged) != 0 || !maps.Equal(list.Made, want) {
+		t.Errorf("reading replacement UID %s changed the sweep list to %v: %v", replacement.UID, list, err)
+	}
+}
+
+func removeRecordedFake(t *testing.T, path string) {
+	t.Helper()
+	var status int
+	var body []byte
+	var err error
+	// The fake refuses a delete until enough reads have settled the create.
+	testwait.Retry(context.WithoutCancel(t.Context()), 50, 0, func(int) (bool, time.Duration) {
+		status, body, err = callFake(http.MethodDelete, path)
+		if err != nil || status != http.StatusConflict {
+			return true, 0
+		}
+		_, _, err = readFake(path)
+		return err != nil, time.Millisecond
+	})
+	if err != nil || (status/100 != 2 && status != http.StatusNotFound) {
+		t.Errorf("deleting %s returned %d: %s %v", path, status, body, err)
+		return
+	}
+	awaitFakeGone(t, path)
+}
+
+// The previous release makes every kind through one recorder.
+func TestTheRecorderTellsTheSweepOfEveryKind(t *testing.T) {
+	t.Setenv(realapi.HardwareSweepSnapshot, "")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"id":%q,"uid":%q}`, sweptID, sweptUID)
+	}))
+	t.Cleanup(upstream.Close)
+	names := startSweepList(t, upstream.URL)
+	recorder := newPipelineRecorder(t, upstream.URL)
+	want := map[realapi.SweepObject]bool{}
+	for _, target := range sweepWireTargets {
+		collection, _ := strings.CutSuffix(target.path, "/"+sweptID)
+		resp, err := harnessHTTP.Post(recorder.endpoint+collection, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := resp.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range sweptKinds {
+			if o.Kind == target.kind {
+				o.UID = sweptUID
+				want[o] = true
+			}
+		}
+	}
+	list, err := realapi.ReadHardwareSweep(names, sweepFixtureRun, upstream.URL)
+	if err != nil || len(want) != 8 || len(list.Damaged) != 0 || !maps.Equal(list.Made, want) {
+		t.Errorf("the list has %v, want %v: %v", list, want, err)
+	}
+}
+
+func TestTheRecorderReportsALostReceiptAndForwardsTheAnswer(t *testing.T) {
+	upstream := &url.URL{Scheme: "https", Host: "api.example.test"}
+	t.Setenv(provider.EnvVar("ENDPOINT"), upstream.String())
+	t.Setenv(realapi.HardwareSweepNames, t.TempDir())
+	t.Setenv(realapi.HardwareSweepRun, sweepFixtureRun)
+	var lost []error
+	recorder := &pipelineRecorder{lost: func(err error) { lost = append(lost, err) }}
+	body := fmt.Sprintf(`{"id":%q,"uid":%q}`, sweptID, sweptUID)
+	proxy := &httputil.ReverseProxy{
+		Rewrite:        func(req *httputil.ProxyRequest) { req.SetURL(upstream) },
+		ModifyResponse: recorder.recordResponse,
+		Transport: capacityRoundTrip(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{Request: req, StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}),
+	}
+	path := "/v1/regions/" + sweptRegion + "/projects/" + sweptProject + "/networking/networks/" + sweptParent + "/subnets"
+	got := httptest.NewRecorder()
+	proxy.ServeHTTP(got, httptest.NewRequest(http.MethodPost, path, nil))
+	if got.Code != http.StatusCreated || got.Body.String() != body {
+		t.Errorf("client received %d and %q, want 201 and %q", got.Code, got.Body, body)
+	}
+	want := fmt.Sprintf("subnet %q in region %q, project %q, parent %q with UID %q", sweptID, sweptRegion, sweptProject, sweptParent, sweptUID)
+	if len(lost) != 1 || !strings.Contains(lost[0].Error(), want) {
+		t.Fatalf("lost called with %v, want one error containing %q", lost, want)
+	}
+}

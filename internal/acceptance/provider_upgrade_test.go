@@ -23,6 +23,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 // upgradeCase is a configuration the previous release applies and this build
@@ -145,6 +146,11 @@ var notUpgraded = map[string]map[string]string{
 // release's walkthrough. Against an endpoint that already exists, they're the
 // walkthrough alone. TESTING.md has what each landscape leaves out.
 //
+// On the cluster created by the previous release's cluster/ walkthrough, this
+// build sets a create token, runs an adopt-only apply after state loss, and
+// applies the saved destroy plan. A hardware release run performs these checks
+// first.
+//
 // It runs alone: the published state names the k0rdent namespace, and the
 // framework's import steps fail under any but its hashicorp default.
 func TestAccPipeline_UpgradeFromPreviousRelease(t *testing.T) {
@@ -152,6 +158,7 @@ func TestAccPipeline_UpgradeFromPreviousRelease(t *testing.T) {
 	if !ok {
 		return
 	}
+	up.change = upgradeChange{testmatrix.UpgradeWorkflowCase, workflowAfterUpgrade}
 	from := map[string]resource.ExternalProvider{provider.ProviderTypeName: {Source: previousSource, VersionConstraint: up.previous}}
 	var mu sync.Mutex
 	covered, ran := map[string]bool{}, 0
@@ -225,7 +232,7 @@ func TestAccPipeline_UpgradeFromPreviousRelease(t *testing.T) {
 		}
 	})
 	if up.partial {
-		t.Log("coverage not checked: DIRS runs only some directories")
+		t.Log(testmatrix.UpgradePartialRun)
 		return
 	}
 	if total := len(cases) + len(up.dirs); ran < total || t.Failed() {
@@ -631,8 +638,8 @@ func TestUpgradeFindingsMatchWhatTheCaseAccepts(t *testing.T) {
 	}
 }
 
-// fillsTokenDigest reports the first refresh of a v0.1.0 row recording the
-// digest of the create token it finds.
+// fillsTokenDigest reports whether a v0.1.0 row for a cluster, network, or
+// security group gained a digest of the expected length during refresh.
 func fillsTokenDigest(typ string, before, after map[string]any, previous string) bool {
 	added := []string{clusterType, networkType, securityGroupType}
 	digest, ok := after[tokenDigestAttr].(string)

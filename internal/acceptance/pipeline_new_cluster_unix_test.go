@@ -23,6 +23,16 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
+// TestAccPipeline_NewReleaseCluster shares one cluster created by this build
+// across checks. Tests in testmatrix.RequestedTests each use a separate
+// cluster. Checks report results independently and continue after a failure.
+func TestAccPipeline_NewReleaseCluster(t *testing.T) { //nolint:paralleltest // real cases take turns holding capacity
+	if !realAPI {
+		t.Parallel()
+	}
+	runNewCluster(t, nil)
+}
+
 // newCluster is the shared cluster with the states and servers the other checks
 // need.
 type newCluster struct {
