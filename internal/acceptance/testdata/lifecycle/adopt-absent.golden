@@ -3,38 +3,200 @@
 == config direct adopt-only create with no cluster
 
 == terraform apply -auto-approve
-exit 1
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-absent -> 404
+  (repeated)
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] There is no cluster "lc-adopt-absent"
+    | With `adopt_only`, the apply creates none. It records an empty row, which the next refresh drops.
+  warning [k0rdent_kubernetes_cluster.test] There is no cluster "lc-adopt-absent"
+    | With `adopt_only`, the apply creates none. It records an empty row, which the next refresh drops.
+  warning [k0rdent_kubernetes_cluster.test] There is no cluster "lc-adopt-absent"
+    | With `adopt_only`, nothing was created. This state holds an empty row, which the next refresh drops.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = true
+    adopt_uid = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_ca_certificate = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    create_token_digest = null
+    description = null
+    display_name = "lc"
+    id = "lc-adopt-absent"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.effective_taints = null
+    node_pool.control-plane.labels = null
+    node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.effective_taints = null
+    node_pool.gpu-workers.labels = null
+    node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints = null
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = null
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = null
+    takeover_shrink = null
+    timeouts = null
+    uid = null
+    vpc = null
+    identity {"id":"lc-adopt-absent","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-absent -> 404
 output:
-  error [k0rdent_kubernetes_cluster.test] Adopt-only cannot create or replace a cluster
-    | The platform returned 404 for cluster "lc-adopt-absent". Check the region, project and cluster ID. Follow the import guide to build a map keyed by cluster ID from `k0rdent_kubernetes_clusters`. Use that map for `for_each` in both the import and resource blocks. No create or delete was sent.
+  Plan: 0 to add, 0 to change, 0 to destroy.
+  Destroy complete! Resources: 0 destroyed.
 state:
-  (no state)
+  (no managed rows)
 
-== config lookup over absent name
+== config the guide's module over an absent name
 
 == terraform plan -out=adopt.tfplan
 exit 0
 requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-absent -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] There is no cluster "lc-adopt-absent"
+    | With `adopt_only`, the apply creates none. It records an empty row, which the next refresh drops.
+plan:
+  k0rdent_kubernetes_cluster.test [create]  replace=null
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest description kubernetes_version node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link ssh_access state storage_ceiling_gib tags tags_all uid vpc
+state:
+  (no managed rows)
+
+== terraform apply adopt.tfplan
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-absent -> 404
+  (repeated)
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  warning [k0rdent_kubernetes_cluster.test] There is no cluster "lc-adopt-absent"
+    | With `adopt_only`, the apply creates none. It records an empty row, which the next refresh drops.
+  warning [k0rdent_kubernetes_cluster.test] There is no cluster "lc-adopt-absent"
+    | With `adopt_only`, nothing was created. This state holds an empty row, which the next refresh drops.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = true
+    adopt_uid = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_ca_certificate = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    create_token_digest = null
+    description = null
+    display_name = "acceptance"
+    id = "lc-adopt-absent"
+    kubernetes_version = null
+    node_count = null
+    node_pool.gpu-workers.effective_taints = null
+    node_pool.gpu-workers.labels = null
+    node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints = null
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = null
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = null
+    takeover_shrink = null
+    timeouts.create = "3h"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = null
+    vpc = null
+    identity {"id":"lc-adopt-absent","project":"demo","region":"us-texas-1"}
+
+== terraform plan -destroy -out=destroy.tfplan
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-absent -> 404
 output:
   Plan: 0 to add, 0 to change, 0 to destroy.
 plan:
 state:
-  (no state)
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = true
+    adopt_uid = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_ca_certificate = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    create_token_digest = null
+    description = null
+    display_name = "acceptance"
+    id = "lc-adopt-absent"
+    kubernetes_version = null
+    node_count = null
+    node_pool.gpu-workers.effective_taints = null
+    node_pool.gpu-workers.labels = null
+    node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints = null
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = null
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = null
+    takeover_shrink = null
+    timeouts.create = "3h"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = null
+    vpc = null
+    identity {"id":"lc-adopt-absent","project":"demo","region":"us-texas-1"}
 
-== terraform apply adopt.tfplan
+== terraform apply destroy.tfplan
 exit 0
 requests:
 output:
   Apply complete! Resources: 0 added, 0 changed, 0 destroyed.
 state:
-  data.k0rdent_kubernetes_clusters.recovery[0] status=""
-    clusters = []
-    id = "lc-adopt-absent"
-    project = null
-    region = null
-    state = null
-# lookup returned zero clusters
+  (no managed rows)

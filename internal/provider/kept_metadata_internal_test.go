@@ -2,6 +2,7 @@ package provider
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -43,8 +44,13 @@ func checkFailedEdit(t *testing.T, kind, change string) {
 	if change == "same" {
 		want = 1
 	}
-	succeeded := len(diagnosticErrors(g.diags)) == 0
-	if succeeded != (want == 1) || p.sent("PATCH", "") != want || p.sent("DELETE", "") != 0 {
+	// The platform takes the edit and leaves the object failed, so the row holds
+	// the edit and the apply still fails.
+	stillFailed := strings.Contains(protoDiagText(g.diags), stillFailedSummary(kind))
+	if len(diagnosticErrors(g.diags)) == 0 || stillFailed != (want == 1) || p.sent("PATCH", "") != want || p.sent("DELETE", "") != 0 {
 		t.Fatalf("requests %v, diagnostics %s", p.requests, protoDiagText(g.diags))
+	}
+	if held := recoveryValue(t, g.state, "display_name"); want == 1 && !held.Equal(str("edited")) {
+		t.Errorf("the row holds the display name %s", held)
 	}
 }

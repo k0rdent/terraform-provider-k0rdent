@@ -17,6 +17,106 @@ Set the provider constraint to `~> 0.2.0`, run `terraform init -upgrade`,
 and review the lock file. Run a fresh plan after making the changes below.
 Check for unexpected creates, deletes and replacements before applying.
 
+## Provider
+
+A create of a network, subnet, security group, VPC peering, file store, or
+project now needs an `id` or a `create_token`. v0.1.0 made up a random ID when
+`id` was missing. If a run then stopped before it saved state, the next one
+couldn't find the object and made a second one. v0.2.0 makes up no IDs. With
+neither of the two set, the plan warns and the apply sends nothing. Every other
+create in the same apply still goes ahead.
+
+**Before**
+
+```hcl
+resource "k0rdent_network" "training" {
+  evpn = { service_type = "l3vpn", vlan_id = "auto" }
+}
+```
+
+**After**
+
+```hcl
+resource "k0rdent_network" "training" {
+  id   = "training-fabric"
+  evpn = { service_type = "l3vpn", vlan_id = "auto" }
+}
+```
+
+Set `create_token` instead of `id` if the name doesn't matter. The provider
+then derives the ID from the token, and a retry after a lost state finds the
+object by it. See [choose a create token](apply-lifecycle.md#choose-a-create-token).
+
+**State impact**
+
+This affects new objects only. An object that's already in state keeps its ID
+and plans no change. Don't add an `id` that differs from the one in state,
+because that replaces the object. To write the ID down, copy it from
+`terraform state show <address>`.
+
+Replacing such an object needs a name for the new one. If the object is tainted
+and the configuration has neither `id` nor `create_token`, the apply sends
+nothing, and the object and its row stay. Set one of the two and apply again. To
+keep an object that hasn't failed, run `terraform untaint <address>` instead.
+
+## `provider`
+
+The first plan with v0.2.0 can replace a failed object that v0.1.0 left alone. An
+apply over a failed object that stays now fails. So an unattended pipeline can
+delete an object right after the upgrade, though nobody changed its configuration.
+
+### Steps for failed objects
+
+Do this in each workspace before you change the version:
+
+1. Run `terraform apply -refresh-only` with v0.1.0 to record which objects
+   are `failed`.
+2. List the failed objects. Each address with a `state` line below it has failed.
+
+   ```sh
+   terraform show -no-color | grep -E '^# |^ +state += "failed"'
+   ```
+
+3. For a cluster that has to stay, set `on_failed = "keep"` as shown below and
+   apply it with v0.1.0, which knows the setting too. If the cluster is tainted,
+   run `terraform untaint <address>` before that apply.
+4. No setting keeps a failed file store, or a failed subnet without a `cidr`. If
+   one has to stay, take its resource out of the configuration and run
+   `terraform state rm <address>`. The object then stays on the platform, and
+   Terraform no longer manages it.
+5. A failed network, VPC peering, instance group or subnet with a `cidr` from
+   v0.1.0 isn't replaced. Its applies fail until the platform repairs it or you
+   replace it with `terraform apply -replace=<address>`.
+
+Keep unattended applies paused until you've read the first plan with v0.2.0.
+[Failed objects in state](#failed-objects-in-state) lists what the plan does with
+each kind.
+
+**Before**
+
+```hcl
+resource "k0rdent_kubernetes_cluster" "training" {
+  id           = "training-01"
+  cluster_type = var.cluster_type
+}
+```
+
+**After**
+
+```hcl
+resource "k0rdent_kubernetes_cluster" "training" {
+  id           = "training-01"
+  cluster_type = var.cluster_type
+  on_failed    = "keep"
+}
+```
+
+**State impact**
+
+State addresses stay the same. Setting `on_failed` changes only the state entry and
+sends nothing to the platform. Without it, the replacement deletes the failed
+cluster, and the new one has another UID.
+
 ## `resource/k0rdent_kubernetes_cluster`
 
 Set `api_version` or `K0RDENT_API_VERSION` to the full deployed version. Choose a positive `node_count` at creation for pools you expect to grow on a guarded API version.
@@ -79,7 +179,9 @@ A retry of a saved plan can skip an upgrade that already reached its target
 and continue with the remaining changes. If the live binding moved to a
 different version, a field that the plan edits changed, or an affected pool's
 starting count was missing or changed, create a fresh plan with refresh
-enabled. The provider also stops a multi-step upgrade when the platform
+enabled. A plan made while the cluster still runs an operation, such as a step
+of a stopped upgrade, accepts what that operation does on the way to the
+configured version and counts. The provider also stops a multi-step upgrade when the platform
 can't confirm which execution completed the current step.
 
 An HTTP 403 with no reason or details can briefly interrupt the wait after a
@@ -118,6 +220,41 @@ If a scale or release fails or is interrupted, apply again. The provider waits
 for a running operation, then sends only what's left. The singular and plural
 instance data sources also expose the hardware inventory returned by the API.
 
+## Failed objects in state
+
+v0.1.0 could finish an apply over a failed object without an error. v0.2.0
+doesn't, and it can replace the object. Before the upgrade, follow the
+[steps for failed objects](#steps-for-failed-objects).
+
+- **A cluster whose create failed, or was cancelled.** The plan replaces it if the
+  platform still shows that the create is what failed, unless `on_failed` is
+  `keep`. See [keep a failed cluster](import.md#keep-a-failed-cluster).
+- **A file store, or a subnet of your own without a `cidr`.** Its create is what
+  failed, so the plan replaces it. No setting keeps it.
+- **An instance group.** The plan replaces it if v0.2.0 made the group and
+  recorded the create that failed. Otherwise it stays.
+- **A network, VPC peering, subnet with a `cidr`, or other instance group.**
+  The plan lists an update of `state`, and the apply fails while the object is
+  `failed`. An edit such as a new `display_name` on a network is still sent and
+  recorded, but that apply fails too. To delete the object and create it again,
+  run `terraform apply -replace=<address>`.
+
+These replacements don't need `allow_replace`. The plan warns about each one and
+names the UID it deletes.
+
+## Subnet address pools
+
+A new subnet's `address_pool` has to be the path of the pool. v0.2.0 checks that at
+plan and refuses a full URL, a bare ID, a trailing slash, a query or a fragment. An
+existing subnet that names the same pool another way stays as it is and plans no
+change, so a plan of unchanged state doesn't show the problem. Change the
+configuration before you replace or recreate such a subnet.
+
+Use the `self_link` of the `k0rdent_address_pool` data source, for example
+`address_pool = data.k0rdent_address_pool.tenant.self_link`. You can also write
+the path itself, `/v1/regions/us-texas-1/networking/address-pools/tenant`. The
+same path with `compute` instead of `networking` works too.
+
 ## New plan warnings
 
 These warnings can appear with a configuration that v0.1.0 planned without
@@ -126,10 +263,6 @@ them. They don't change the plan or stop an apply.
 - "Unrestricted security group rule": a rule permits all protocols from any
   source to any destination. It appears on every plan until you limit the
   rule's prefixes or protocol.
-- "A retry after an interrupted create can create a second object": a new
-  network, subnet, security group, VPC peering, file store or project sets
-  neither `id` nor `create_token`. Set one of them to make a retry safe.
-  Existing objects don't get this warning.
 
 ## Network warnings
 
@@ -137,36 +270,6 @@ A security group plan warns when an ingress and an egress rule share a name.
 Give the rules distinct names before applying. When the platform reports a
 failed VPC peering, resource and data source refreshes expose its state and
 warn with the available platform detail.
-
-## Create reservations in a shared directory
-
-This affects resources that set `create_token` and leave out `id`. The provider
-keeps private reservation files for them in the CLI data directory, which is
-`.terraform` by default. On Linux and macOS, it stops if another user can
-replace the path to that directory. That's the case when the working directory
-or one of its parents is writable by its group or by everyone, as under
-`umask 002` or in some CI containers, or when a user other than you or root
-owns it.
-
-Plan and apply then exit 1 with "Could not reserve the derived create ID".
-Destroy exits 1 with "Could not check the derived create before deleting".
-Nothing is created or deleted, and there's no fallback directory. The error
-names the directory at fault. Fix it in one of two ways:
-
-- Point `TF_DATA_DIR` at a private directory you own, then initialize it. Use
-  the same value for every later command in the run.
-
-  ```sh
-  mkdir -m 700 "$HOME/.terraform-data-example"
-  export TF_DATA_DIR="$HOME/.terraform-data-example"
-  terraform init
-  ```
-
-- If you own the directory the error names and nobody else needs to write to
-  it, remove their write access with `chmod go-w <directory>`.
-
-See [credential access and storage](credential-reference.md#state-files-and-logs)
-for the full path requirements, including Windows.
 
 ## `resource/k0rdent_project`
 

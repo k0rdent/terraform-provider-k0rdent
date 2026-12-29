@@ -153,7 +153,7 @@ func checkMissingPoolEvidenceRefusal(t *testing.T, got applied, fixture *savedCl
 	t.Helper()
 	checkStaleSavedGPUPlan(t, got, fixture)
 	errs := diagnosticErrors(got.diags)
-	if len(errs) != 1 || !strings.Contains(errs[0], "Plan again with refresh enabled") || !strings.Contains(errs[0], "-refresh=false") {
+	if len(errs) != 1 || !strings.Contains(errs[0], "Plan again once the cluster is `active`") || !strings.Contains(errs[0], "-refresh=false") {
 		t.Errorf("expected refresh-enabled planning advice, got %v", errs)
 	}
 	if fixture.gpu != 0 || fixture.upgrades != 0 {

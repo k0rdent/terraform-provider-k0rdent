@@ -371,7 +371,7 @@ func TestAnInstanceGroupCreateRefusedForAStateIsReportedWithWhatToDo(t *testing.
 func TestACreateThatLostARaceIsNotSentAgainWhenTheIDReadsTaken(t *testing.T) {
 	api := newClusterAPI(t)
 	api.answer = func(_ int, id string, w http.ResponseWriter) bool {
-		api.tags[id] = nil // there, without this create's token
+		api.tags[id] = map[string]string{} // there, without this create's token
 		w.WriteHeader(http.StatusConflict)
 		if _, err := w.Write([]byte(conflictV14("CONFLICT_VERSION"))); err != nil {
 			t.Errorf("write: %v", err)
@@ -379,7 +379,7 @@ func TestACreateThatLostARaceIsNotSentAgainWhenTheIDReadsTaken(t *testing.T) {
 		return true
 	}
 	resp := createCluster(t, api.serve(), "c1")
-	assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/test/c1")
+	assertRefusedWithAdopt(t, resp.Diagnostics, clusterAPIUID)
 	if len(api.sent) != 1 {
 		t.Errorf("creates sent = %d, want 1", len(api.sent))
 	}

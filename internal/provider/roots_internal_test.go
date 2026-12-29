@@ -645,13 +645,57 @@ func TestRootGone(t *testing.T) {
 	})
 }
 
-// Replay the same create after losing the entire state response. A provider
-// may recover the same object or require import. It cannot create a second.
+var adoptUIDLine = regexp.MustCompile(`    adopt_uid = "([^"]+)"`)
+
+// TestRootRecovery replays a create after losing the entire state response.
+// The provider may recover the object or refuse creation with takeover
+// instructions. It mustn't create a duplicate.
 func TestRootRecovery(t *testing.T) {
 	eachManaged(t, checkRootRecovery)
 }
 
 func checkRootRecovery(t *testing.T, a *rootCase) {
+	t.Helper()
+	if a.suffix == webhookSubscriptionResourceSuffix {
+		checkRootImportRecovery(t, a)
+		return
+	}
+	s := a.seed()
+	a.fault(rootFault{})
+	null := tftypes.NewValue(a.obj, nil)
+	p := a.plan(null, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	got := a.apply(ctx, null, p)
+	a.mu.Lock()
+	accepted := a.accepted
+	a.mu.Unlock()
+
+	if accepted > 1 || accepted > 0 && a.suffix != vpcSecurityGroupsResourceSuffix {
+		t.Error("accepted a second write")
+	}
+	if errs := diagnosticErrors(got.diags); len(errs) > 0 {
+		if !got.state.IsNull() {
+			t.Error("refusal bound the existing object")
+		}
+		line := adoptUIDLine.FindStringSubmatch(strings.Join(errs, "\n"))
+		if line == nil {
+			t.Fatalf("no recovery route: %v", errs)
+		}
+		updateRefusalConfig(t, a.protocolRun, map[string]tftypes.Value{adoptUIDAttribute: str(line[1])})
+		p = a.plan(null, nil)
+		got = a.apply(t.Context(), null, p)
+		if errs := diagnosticErrors(got.diags); len(errs) > 0 {
+			t.Fatalf("the line from the refusal didn't take the object over: %v", errs)
+		}
+	}
+	if a.importID(got) != a.importID(s) {
+		t.Fatal("created a second object")
+	}
+	conforms(t, p.state, got.state)
+}
+
+func checkRootImportRecovery(t *testing.T, a *rootCase) {
 	t.Helper()
 	s := a.seed()
 	a.fault(rootFault{})

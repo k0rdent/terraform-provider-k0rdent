@@ -38,7 +38,7 @@ func runPoolMetadataClaim(t *testing.T, token string, configured tftypes.Value) 
 	if errs := diagnosticErrors(got.diags); len(errs) > 0 || got.state.IsNull() {
 		t.Fatalf("claim failed: %v", errs)
 	}
-	assertPoolClaimReceiptTransfer(t, platform)
+	assertPoolClaimSendsNothing(t, platform)
 	assertLegacyPoolState(t, got.state, got.private, verRef(1), 1, "training", false)
 	assertWorkerMetadataUnknown(t, plan.state)
 	conforms(t, plan.state, got.state)
@@ -48,7 +48,7 @@ func setupPoolMetadataClaim(t *testing.T, token string) (*slowPlatform, string) 
 	t.Helper()
 	platform := hardwarePlatform(t, "cluster")
 	platform.body["uid"] = identityHeld
-	platform.body["tags"] = map[string]string{createTokenTag(): token, derivedOwnershipTag: "original"}
+	platform.body["tags"] = map[string]string{createTokenTag(): token}
 	legacyPoolReply(verRef(1), 1, "training")(platform.body)
 	platform.settle()
 	mux := http.NewServeMux()
@@ -60,17 +60,10 @@ func setupPoolMetadataClaim(t *testing.T, token string) (*slowPlatform, string) 
 	return platform, server.URL
 }
 
-func assertPoolClaimReceiptTransfer(t *testing.T, platform *slowPlatform) {
+func assertPoolClaimSendsNothing(t *testing.T, platform *slowPlatform) {
 	t.Helper()
-	if platform.sent(http.MethodPost, "/clusters") != 0 || platform.sent(http.MethodPatch, "/c1") != 1 {
-		t.Fatal("expected a single receipt patch and no create")
-	}
-	platform.mu.Lock()
-	tags, ok := platform.body["tags"].(map[string]any)
-	receipt := ownershipReceipt(&tags)
-	platform.mu.Unlock()
-	if !ok || receipt == "" || receipt == "original" {
-		t.Fatal("claim did not transfer the receipt")
+	if platform.sent(http.MethodPost, "/clusters") != 0 || platform.sent(http.MethodPatch, "/c1") != 0 {
+		t.Fatal("the takeover sent a create or a change with no setting open")
 	}
 }
 

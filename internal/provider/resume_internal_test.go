@@ -51,6 +51,7 @@ type slowPlatform struct {
 	conflictOnCreate     bool
 	answer               func(r *http.Request, body map[string]any)
 	readFailure          int
+	posted               bool
 }
 
 func (p *slowPlatform) settle() { p.set("active") }
@@ -118,7 +119,7 @@ func (p *slowPlatform) handler() http.Handler {
 				writeTestError(p.t, w, http.StatusConflict, "already exists")
 				return
 			}
-			p.state = "creating"
+			p.state, p.posted = "creating", true
 			if p.createState != "" {
 				p.state = p.createState
 			}
@@ -139,6 +140,9 @@ func (p *slowPlatform) handler() http.Handler {
 			p.state = "deleting"
 		}
 		state, readFailure := p.state, 0
+		if !p.posted && state == "" && ours && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networking/vpcs/"+p.id) {
+			state = "active" // The VPC is there before anything binds to it.
+		}
 		if r.Method == http.MethodGet {
 			readFailure = p.readFailure
 		}
@@ -209,6 +213,13 @@ type protocolRun struct {
 	typeName string
 	obj      tftypes.Object
 	config   tftypes.Value
+	// inputs are the attributes that the provider never computes.
+	inputs map[string]bool
+
+	// Terraform starts the provider's configuration again for every plan and
+	// every apply. configure does that, and planned says this one has a plan.
+	configure func()
+	planned   bool
 }
 
 func newProtocolRun(t *testing.T, endpoint, suffix string, set map[string]tftypes.Value, timeouts map[string]string) *protocolRun {
@@ -241,14 +252,22 @@ func newProtocolRunWithProviderWrapper(t *testing.T, endpoint, suffix string, se
 	providerConfig := nullObjectWith(t, schemas.Provider.ValueType(), map[string]string{
 		"endpoint": endpoint, "region": "test", "project": "test", "poll_interval": "5ms",
 	})
-	configured, err := ps.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: providerConfig})
-	if err != nil || len(diagnosticErrors(configured.Diagnostics)) > 0 {
-		t.Fatalf("configure: %v %v", err, diagnosticErrors(configured.Diagnostics))
+	configure := func() {
+		t.Helper()
+		configured, err := ps.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: providerConfig})
+		if err != nil || len(diagnosticErrors(configured.Diagnostics)) > 0 {
+			t.Fatalf("configure: %v %v", err, diagnosticErrors(configured.Diagnostics))
+		}
 	}
+	configure()
 	typeName := ResourceName(suffix)
 	obj, ok := schemas.ResourceSchemas[typeName].ValueType().(tftypes.Object)
 	if !ok {
 		t.Fatalf("%s isn't an object", typeName)
+	}
+	inputs := map[string]bool{}
+	for _, a := range schemas.ResourceSchemas[typeName].Block.Attributes {
+		inputs[a.Name] = !a.Computed
 	}
 	values := map[string]tftypes.Value{}
 	for name, at := range obj.AttributeTypes {
@@ -262,7 +281,7 @@ func newProtocolRunWithProviderWrapper(t *testing.T, endpoint, suffix string, se
 		if len(timeouts) > 0 {
 			t.Fatalf("%s has no timeouts block", typeName)
 		}
-		return &protocolRun{t: t, ps: ps, typeName: typeName, obj: obj, config: tftypes.NewValue(obj, values)}
+		return &protocolRun{t: t, ps: ps, typeName: typeName, obj: obj, inputs: inputs, config: tftypes.NewValue(obj, values), configure: configure}
 	}
 	limits := map[string]tftypes.Value{}
 	for name, at := range timeoutsType.AttributeTypes {
@@ -272,7 +291,7 @@ func newProtocolRunWithProviderWrapper(t *testing.T, endpoint, suffix string, se
 		}
 	}
 	values["timeouts"] = tftypes.NewValue(timeoutsType, limits)
-	return &protocolRun{t: t, ps: ps, typeName: typeName, obj: obj, config: tftypes.NewValue(obj, values)}
+	return &protocolRun{t: t, ps: ps, typeName: typeName, obj: obj, inputs: inputs, config: tftypes.NewValue(obj, values), configure: configure}
 }
 
 func (r *protocolRun) dynamic(v tftypes.Value) *tfprotov6.DynamicValue {
@@ -297,12 +316,25 @@ func (r *protocolRun) value(dv *tfprotov6.DynamicValue) tftypes.Value {
 }
 
 // proposed is the new state Terraform proposes to a plan: the configuration,
-// with prior state for whatever the configuration leaves null.
+// with prior state for what the configuration leaves null and the provider
+// computes. An attribute that is only an input stays null.
 func (r *protocolRun) proposed(prior tftypes.Value) tftypes.Value {
 	if prior.IsNull() {
 		return r.config
 	}
-	return proposedValue(r.t, r.config, prior)
+	var set, merged map[string]tftypes.Value
+	if err := r.config.As(&set); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := proposedValue(r.t, r.config, prior).As(&merged); err != nil {
+		r.t.Fatal(err)
+	}
+	for name, v := range set {
+		if v.IsNull() && r.inputs[name] {
+			merged[name] = v
+		}
+	}
+	return tftypes.NewValue(r.obj, merged)
 }
 
 // proposedValue merges one object: an attribute the configuration leaves null
@@ -351,8 +383,26 @@ func (r *protocolRun) plan(prior tftypes.Value, private []byte) protoPlan {
 	return p
 }
 
+// configureWith configures the provider for this walk and the ones after it.
+func (r *protocolRun) configureWith(configure func()) {
+	r.t.Helper()
+	r.configure, r.planned = configure, false
+	configure()
+}
+
+// tryPlan is a plan of its own, for one address.
 func (r *protocolRun) tryPlan(prior tftypes.Value, private []byte) (protoPlan, []string) {
 	r.t.Helper()
+	if r.planned && r.configure != nil {
+		r.configure()
+	}
+	return r.tryPlanBeside(prior, private)
+}
+
+// tryPlanBeside plans another address in the plan that's under way.
+func (r *protocolRun) tryPlanBeside(prior tftypes.Value, private []byte) (protoPlan, []string) {
+	r.t.Helper()
+	r.planned = true
 	resp, err := r.ps.PlanResourceChange(context.Background(), &tfprotov6.PlanResourceChangeRequest{
 		TypeName: r.typeName, PriorState: r.dynamic(prior), ProposedNewState: r.dynamic(r.proposed(prior)),
 		Config: r.dynamic(r.config), PriorPrivate: private,
@@ -859,16 +909,10 @@ func TestThePlanToCreateReadsTheIDFirst(t *testing.T) {
 			platform.set("active")
 			run := hardwareRun(t, kind, platform, nil, nil)
 			planned, errs := run.replanTainted()
-			if kind == "instance group" {
-				// No tags to carry a create token, so it passes on its state.
-				if len(errs) > 0 {
-					t.Fatalf("an active instance group was refused: %v", errs)
-				}
-				containsAll(t, "the plan's warning", strings.Join(planned.warnings, "\n"),
-					"already exists")
-				return
+			if len(errs) > 0 {
+				t.Fatalf("an active %s was refused, and with it a destroy: %v", kind, errs)
 			}
-			containsAll(t, "the refused plan", strings.Join(errs, "\n"), "already exists", "terraform import")
+			containsAll(t, "the plan's warning", strings.Join(planned.warnings, "\n"), "already exists", "    adopt_uid = ")
 		})
 		t.Run(kind+" that is being deleted", func(t *testing.T) {
 			platform := hardwarePlatform(t, kind)
@@ -906,20 +950,18 @@ func TestThePlanToCreateReadsTheIDFirst(t *testing.T) {
 	}
 }
 
-// The cluster's create token says whether a Terraform apply made what the
-// plan found: with it the plan passes and says so, and without it the plan
-// is refused and says so. An instance group has no tags to carry one, and its
-// warning says it passed on its state alone.
+// TestAPlanSaysWhereTheObjectCameFrom checks the plan warning about the
+// cluster's create token. Instance groups have no token tag, so the warning
+// explains that the check used only the group's state.
 func TestAPlanSaysWhereTheObjectCameFrom(t *testing.T) {
 	for _, tc := range []struct {
-		kind   string
-		tags   map[string]any
-		refuse bool
-		want   string
+		kind string
+		tags map[string]any
+		want string
 	}{
-		{"cluster", map[string]any{createTokenTag(): "abc"}, false, "carries this provider's create token"},
-		{"cluster", map[string]any{}, true, "carries no create token"},
-		{"instance group", nil, false, "passes on its state alone"},
+		{"cluster", map[string]any{createTokenTag(): "abc"}, "carries this provider's create token"},
+		{"cluster", map[string]any{}, "carries no create token"},
+		{"instance group", nil, "passes on its state alone"},
 	} {
 		platform := hardwarePlatform(t, tc.kind)
 		if tc.tags != nil {
@@ -928,20 +970,17 @@ func TestAPlanSaysWhereTheObjectCameFrom(t *testing.T) {
 		platform.set("creating")
 		run := hardwareRun(t, tc.kind, platform, nil, nil)
 		planned, errs := run.replanTainted()
-		said := strings.Join(planned.warnings, "\n")
-		if tc.refuse {
-			said = strings.Join(errs, "\n")
-		} else if len(errs) > 0 {
+		if len(errs) > 0 {
 			t.Errorf("the %s with tags %v was refused: %v", tc.kind, tc.tags, errs)
 		}
-		containsAll(t, tc.kind+"'s plan", said, tc.want)
+		containsAll(t, tc.kind+"'s plan", strings.Join(planned.warnings, "\n"), tc.want)
 	}
 }
 
 // Every state a tainted object can be in passes the plan that replaces it,
 // since that's the plan `terraform destroy` refreshes with, and the warning
-// says what applying it does in that state. A cluster without this
-// provider's create token is refused in every one of them.
+// says what applying it does in that state. A cluster without this provider's
+// create token passes too, and its warning says how to keep or take it over.
 func TestAPlanPassesATaintedCreateInEveryState(t *testing.T) {
 	for _, state := range []struct{ state, says string }{
 		{"creating", "is still being created"},
@@ -950,22 +989,22 @@ func TestAPlanPassesATaintedCreateInEveryState(t *testing.T) {
 		{"failed", "as `failed`"},
 	} {
 		for _, tc := range []struct {
-			kind   string
-			tags   map[string]any
-			refuse bool
+			kind    string
+			tags    map[string]any
+			unowned bool
 		}{
 			{"cluster", map[string]any{createTokenTag(): "abc"}, false},
 			{"cluster", map[string]any{}, true},
 			{"instance group", nil, false},
 		} {
 			t.Run(fmt.Sprintf("%s %s with tags %v", state.state, tc.kind, tc.tags), func(t *testing.T) {
-				checkPlanOfTaintedCreate(t, state.state, state.says, tc.kind, tc.tags, tc.refuse)
+				checkPlanOfTaintedCreate(t, state.state, state.says, tc.kind, tc.tags, tc.unowned)
 			})
 		}
 	}
 }
 
-func checkPlanOfTaintedCreate(t *testing.T, state, wantWarning, kind string, tags map[string]any, refuse bool) {
+func checkPlanOfTaintedCreate(t *testing.T, state, wantWarning, kind string, tags map[string]any, unowned bool) {
 	t.Helper()
 	platform := hardwarePlatform(t, kind)
 	if tags != nil {
@@ -974,33 +1013,30 @@ func checkPlanOfTaintedCreate(t *testing.T, state, wantWarning, kind string, tag
 	platform.set(state)
 	run := hardwareRun(t, kind, platform, nil, nil)
 	planned, errs := run.replanTainted()
-	if refuse {
-		containsAll(t, "the refused plan", strings.Join(errs, "\n"),
-			"carries no create token", "Nothing was sent: the plan was refused.",
-			"so it's refused too", "terraform untaint <address>\n    terraform destroy",
-			"verify its UID", "Skipping refresh can still destroy a held")
-		return
-	}
 	if len(errs) > 0 {
 		t.Fatalf("the plan was refused, so a destroy would be too: %v", errs)
 	}
 	warned := strings.Join(planned.warnings, "\n")
 	containsAll(t, "the plan's warning", warned, wantWarning)
+	if unowned {
+		containsAll(t, "the plan's warning", warned, "carries no create token", "Replacement can destroy the held object",
+			"verify its UID", "terraform untaint <address>", "deletes nothing", "    adopt_uid = ")
+		return
+	}
 	if state != "failed" {
 		containsAll(t, "the plan's warning", warned, "terraform untaint <address>\n    terraform apply")
 	}
 }
 
-// A create the platform failed isn't being built, so the plan that replaces
-// it passes, which is the plan a destroy refreshes with too. It warns that
-// applying it deletes the failed object first. A failed cluster without this
-// provider's create token is still refused: it isn't this configuration's to
-// replace.
+// TestAPlanPassesAFailedCreate checks that a failed create doesn't block the
+// replacement plan that Terraform also runs before destroy. The warning must
+// explain the risk of deletion and, for a cluster without the token, that
+// apply will refuse creation.
 func TestAPlanPassesAFailedCreate(t *testing.T) {
 	for _, tc := range []struct {
-		kind   string
-		tags   map[string]any
-		refuse bool
+		kind    string
+		tags    map[string]any
+		unowned bool
 	}{
 		{"cluster", map[string]any{createTokenTag(): "abc"}, false},
 		{"cluster", map[string]any{}, true},
@@ -1014,10 +1050,11 @@ func TestAPlanPassesAFailedCreate(t *testing.T) {
 		run := hardwareRun(t, tc.kind, platform, nil, nil)
 		planned, errs := run.replanTainted()
 		switch {
-		case tc.refuse:
-			containsAll(t, tc.kind+"'s refused plan", strings.Join(errs, "\n"), "already exists", "`failed`")
 		case len(errs) > 0:
 			t.Errorf("a failed %s with tags %v was refused: %v", tc.kind, tc.tags, errs)
+		case tc.unowned:
+			containsAll(t, tc.kind+"'s plan warning", strings.Join(planned.warnings, "\n"), "already exists", "`failed`",
+				"Replacement can destroy the held object", "refuses the create")
 		default:
 			containsAll(t, tc.kind+"'s plan warning", strings.Join(planned.warnings, "\n"),
 				"Replacement can destroy the held object", "Its delete can fail", "run `terraform destroy` instead")
@@ -1072,17 +1109,19 @@ func TestAResumedCreateThatStopsAgainKeepsItsPlace(t *testing.T) {
 	}
 }
 
-func TestClusterRotatesALegacyPendingReceiptWhenItSettles(t *testing.T) {
+// Adopting a cluster that is still being created leaves the rest to a later
+// apply, which waits for it and has nothing to send.
+func TestAnAdoptedClusterSettlesWithoutAWrite(t *testing.T) {
 	for _, when := range []string{"before planning", "after planning"} {
-		t.Run(when, func(t *testing.T) { checkKeptAdoptionRotation(t, when == "before planning") })
+		t.Run(when, func(t *testing.T) { checkAdoptedClusterSettles(t, when == "before planning") })
 	}
 }
 
-func checkKeptAdoptionRotation(t *testing.T, settleBeforePlan bool) {
-	const token, receipt = "resume-adopted-cluster", "previous-receipt"
+func checkAdoptedClusterSettles(t *testing.T, settleBeforePlan bool) {
+	const token = "resume-adopted-cluster"
 	platform := hardwarePlatform(t, "cluster")
 	platform.set("creating")
-	platform.body["tags"] = map[string]any{createTokenTag(): token, derivedOwnershipTag: receipt}
+	platform.body["tags"] = map[string]any{createTokenTag(): token}
 	server := (claimAccessCase{}).server(t, platform.handler())
 	k := pendingKinds()["cluster"]
 	set := k.plan(t, k.build(&Meta{}))
@@ -1098,22 +1137,6 @@ func checkKeptAdoptionRotation(t *testing.T, settleBeforePlan bool) {
 	if got := stateOf(t, adopted.state); got != "creating" {
 		t.Fatalf("adopted state = %q, want creating", got)
 	}
-	if writes := platform.sent(http.MethodPatch, ""); writes != 0 {
-		t.Fatalf("sent %d receipt writes while the cluster was creating", writes)
-	}
-	privateKeys := map[string][]byte{}
-	if err := json.Unmarshal(adopted.private, &privateKeys); err != nil {
-		t.Fatal(err)
-	}
-	rotation := clusterReceiptRotation{Receipt: "rotated-receipt", TagDigest: tokenDigest(token)}
-	if diags := clusterReceiptRotationKey.set(t.Context(), memPrivate(privateKeys), rotation); diags.HasError() {
-		t.Fatal(diags)
-	}
-	rawPrivate, err := json.Marshal(privateKeys)
-	if err != nil {
-		t.Fatal(err)
-	}
-	adopted.private = rawPrivate
 	run.config = withValues(t, run.config, map[string]tftypes.Value{adoptOnlyAttribute: tftypes.NewValue(tftypes.Bool, false)})
 	if settleBeforePlan {
 		platform.settle()
@@ -1121,14 +1144,7 @@ func checkKeptAdoptionRotation(t *testing.T, settleBeforePlan bool) {
 	refreshed, private := run.read(adopted.state, adopted.private)
 	resume := run.plan(refreshed, private)
 	if resume.state.Equal(refreshed) {
-		t.Fatal("the plan has no update to rotate the pending receipt")
-	}
-	var planValues map[string]tftypes.Value
-	if err := resume.state.As(&planValues); err != nil {
-		t.Fatal(err)
-	}
-	if digest := planValues["create_receipt_digest"]; digest.IsKnown() {
-		t.Fatalf("the rotation plans a known digest: %v", digest)
+		t.Fatal("the plan has no update for the adopted cluster")
 	}
 	platform.settle()
 	settled := run.apply(t.Context(), refreshed, resume)
@@ -1136,19 +1152,9 @@ func checkKeptAdoptionRotation(t *testing.T, settleBeforePlan bool) {
 		t.Fatalf("the resumed apply did not record an active cluster: %v", errs)
 	}
 	conforms(t, resume.state, settled.state)
-	if got, ok := platformReceipt(platform); !ok || got == "" || got == nil || got == receipt {
-		t.Errorf("the resumed apply did not rotate the previous receipt: %v", got)
+	if writes := platform.sent(http.MethodPatch, ""); writes != 0 {
+		t.Errorf("sent %d changes, want none", writes)
 	}
-	if writes := platform.sent(http.MethodPatch, ""); writes != 1 {
-		t.Errorf("sent %d receipt writes, want one", writes)
-	}
-}
-
-func platformReceipt(platform *slowPlatform) (any, bool) {
-	platform.mu.Lock()
-	defer platform.mu.Unlock()
-	tags, ok := platform.body["tags"].(map[string]any)
-	return tags[derivedOwnershipTag], ok
 }
 
 // A cluster's resumed update says what it waited for: a cluster last read
@@ -1254,6 +1260,7 @@ type protocolHandlerProvider struct {
 	*aiProvider
 	handler http.Handler
 	t       *testing.T
+	resends bool // Send through the provider's retry layer, with its real backoffs.
 }
 
 func (p *protocolHandlerProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
@@ -1264,6 +1271,9 @@ func (p *protocolHandlerProvider) Configure(ctx context.Context, req provider.Co
 			p.t.Fatalf("provider configuration returned %T, want *Meta", resp.ResourceData)
 		}
 		meta.Client = testHandlerClient(p.t, p.handler)
+		if p.resends {
+			meta.Client = resendingHandlerClient(p.t, p.handler)
+		}
 		meta.Wait.OwnedVPCWindow = 0
 	}
 }
@@ -1279,7 +1289,10 @@ var resumableKinds = map[string]string{
 }
 
 // resumableRun is a create of kind against a platform that keeps it
-// `creating`, with a create timeout short enough to stop the first apply.
+// `creating`, unless the test sets another state. These tests expect the
+// platform response to end the create or update. The timeout allows for host
+// load. Tests that exercise timeouts use interruptedCreate or
+// set their own limit.
 func resumableRun(t *testing.T, kind string) (*slowPlatform, *protocolRun) {
 	t.Helper()
 	return resumableRunWithTimeouts(t, kind, map[string]string{"create": "30s", "update": "30s"})
@@ -1369,9 +1382,9 @@ func checkNetworkDeletingRequestOrder(t *testing.T, platform *slowPlatform) {
 	platform.mu.Lock()
 	requests := append([]string(nil), platform.requests...)
 	platform.mu.Unlock()
-	if len(requests) < 3 || !strings.HasPrefix(requests[0], "GET ") ||
-		!strings.HasPrefix(requests[1], "GET ") || !strings.HasPrefix(requests[2], "POST ") {
-		t.Errorf("request order = %v, want the recovery read, a 404 read, then POST", requests)
+	if len(requests) < 4 || !strings.HasPrefix(requests[0], "GET ") || !strings.HasPrefix(requests[1], "GET ") ||
+		!strings.HasPrefix(requests[2], "GET ") || !strings.HasPrefix(requests[3], "POST ") {
+		t.Errorf("request order = %v, want the recovery read, the wait's 404, one more look, then POST", requests)
 	}
 }
 
@@ -1403,7 +1416,7 @@ func checkNetworkDeletingInterruption(t *testing.T) {
 		t.Errorf("state = %v, want null while no replacement was created", got.state)
 	}
 	containsAll(t, "the deletion wait error", strings.Join(diagnosticErrors(got.diags), "\n"),
-		"did not finish deleting", "still be running")
+		"is still being deleted", "to finish deleting", "still be running", "Nothing is recorded in state")
 }
 
 // What holds for the hardware holds for every kind that waits on a create:

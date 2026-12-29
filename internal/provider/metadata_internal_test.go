@@ -121,6 +121,53 @@ func TestTenantMetadataPatch(t *testing.T) {
 	}
 }
 
+// What a takeover sends an object that an earlier run made. Only what the
+// configuration has counts, and that includes the provider's default tags.
+func TestTenantMetadataTakeover(t *testing.T) {
+	live := taggedMetadata(types.StringValue("a"), types.StringValue("b"), tagsOf("team", "ml"), tagsOf("team", "ml", "env", "old"))
+	for name, tc := range map[string]struct {
+		plan    tenantMetadata
+		want    metadataFields
+		changed bool
+	}{
+		"nothing set": {
+			plan: taggedMetadata(nullString, nullString, nullTags, tagsOf()),
+		},
+		"unknown values": {
+			plan: taggedMetadata(types.StringUnknown(), types.StringUnknown(), types.MapUnknown(types.StringType), types.MapUnknown(types.StringType)),
+		},
+		"only a new name": {
+			plan: taggedMetadata(types.StringValue("new"), nullString, nullTags, tagsOf()),
+			want: metadataFields{DisplayName: ptr("new")}, changed: true,
+		},
+		"a default tag it has": {
+			plan: taggedMetadata(nullString, nullString, nullTags, tagsOf("env", "old")),
+		},
+		"a default tag it lacks goes out beside its own": {
+			plan: taggedMetadata(nullString, nullString, nullTags, tagsOf("env", "new", "cost", "7")),
+			want: metadataFields{Tags: &map[string]string{"team": "ml", "env": "new", "cost": "7"}}, changed: true,
+		},
+		"empty values": {
+			plan: taggedMetadata(types.StringValue(""), types.StringValue(""), tagsOf(), tagsOf()),
+			want: metadataFields{ptr(""), ptr(""), &map[string]string{}}, changed: true,
+		},
+		"other tags replace all": {
+			plan: taggedMetadata(nullString, nullString, tagsOf("team", "ai"), tagsOf("team", "ai")),
+			want: metadataFields{Tags: &map[string]string{"team": "ai"}}, changed: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, changed, diags := tc.plan.takeover(t.Context(), live)
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+			if changed != tc.changed || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("takeover = %s, changed %v, want %s, %v", fieldsString(got), changed, fieldsString(tc.want), tc.changed)
+			}
+		})
+	}
+}
+
 // What state holds after the platform answers.
 func TestTenantMetadataRead(t *testing.T) {
 	for name, tc := range map[string]struct {

@@ -81,7 +81,7 @@ func invKinds() []invKind {
 				invChange{label: "ssh_access, a user added", attr: "ssh_access", rule: replaces,
 					edit: set("ssh_access", fmt.Sprintf(`ssh_access = [{ username = "ops", ssh_public_keys = [%q] }]`, invKey))},
 			),
-			starts: []invStart{madeByApply, imported, failedWaits, failedKept, taintedWithToken, taintedNoToken},
+			starts: []invStart{madeByApply, imported, failedWaits, failedCreate, failedKept, taintedWithToken, taintedNoToken},
 		},
 		{
 			unexercised: map[string]string{"region": "the fake's projects are all in its one region, so a move is refused as a region its project isn't in, a row of its own"},

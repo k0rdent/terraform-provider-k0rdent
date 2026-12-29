@@ -18,6 +18,7 @@ type scopedUpdate[M scopedModel] struct {
 	target                clusterTarget
 	metadata              metadataFields
 	changed               bool
+	takeover              bool // recovers an object that state doesn't hold
 }
 
 // beginScopedUpdate finishes interrupted creation for resume-only plans before starting the update timeout.
@@ -33,7 +34,7 @@ func beginScopedUpdate[M interface {
 	if !ok {
 		return scopedUpdate[M]{}, false
 	}
-	p := scopedPin(ctx, resp.Private, target, prior.scoped())
+	p := heldPin(ctx, resp.Private, target, prior.scoped().id, prior.scoped().uid)
 	p.updating = true
 	ctx = watchPin(ctx, p)
 	ctx = withPermit(ctx, func(ctx context.Context) error {
@@ -73,8 +74,8 @@ func beginScopedUpdate[M interface {
 		target: target, metadata: fields, changed: changed}, true
 }
 
-// checkTakesUpdate refuses to write to an object that isn't settled and can't
-// be repaired, or that moved since a repair was planned.
+// checkTakesUpdate rejects a write if the object is unsettled and can't be
+// repaired, or if it changed after the repair was planned.
 func (o scopedOps[M, B]) checkTakesUpdate(prior M, body B) error {
 	if o.staleRepair != nil && prior.scoped().state.ValueString() == failedState {
 		if err := o.staleRepair(prior, body); err != nil {

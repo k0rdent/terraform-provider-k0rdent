@@ -6,6 +6,7 @@
 exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores?pageSize=500 -> 200
   GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume-fresh -> 404
   (repeated)
   POST /v1/regions/us-texas-1/projects/demo/storage/file-stores -> 201 {"capacityGiB":1024,"consumers":[],"displayName":"fresh","id":"lc-file-store-create-and-resume-fresh","shareType":"general"}
@@ -17,6 +18,7 @@ output:
   Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
 state:
   k0rdent_file_store.test status=""
+    adopt_uid = null
     allow_replace = null
     capacity_gib = 1024
     consumer_status = {}
@@ -52,7 +54,6 @@ state:
     timeouts.delete = null
     timeouts.update = null
     uid = "<uid-1>"
-    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-1>"
     identity {"id":"lc-file-store-create-and-resume-fresh","project":"demo","region":"us-texas-1"}
 
@@ -78,6 +79,7 @@ state:
 exit 1
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores?pageSize=500 -> 200
   GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 404
   (repeated)
   POST /v1/regions/us-texas-1/projects/demo/storage/file-stores -> 201 {"capacityGiB":1024,"consumers":[],"displayName":"fake-creates-slowly","id":"lc-file-store-create-and-resume","shareType":"general"}
@@ -99,6 +101,7 @@ output:
     | Don't run `terraform apply` first. Terraform plans to replace a tainted resource. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
 state:
   k0rdent_file_store.test status="tainted"
+    adopt_uid = null
     allow_replace = null
     capacity_gib = 1024
     consumer_status = null
@@ -121,7 +124,6 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     private create_unsettled = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -131,6 +133,7 @@ requests:
 output:
 state:
   k0rdent_file_store.test status=""
+    adopt_uid = null
     allow_replace = null
     capacity_gib = 1024
     consumer_status = null
@@ -153,7 +156,6 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     private create_unsettled = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -170,6 +172,7 @@ plan:
     unknown: consumer_status etag export_locations preferred_export_location state
 state:
   k0rdent_file_store.test status=""
+    adopt_uid = null
     allow_replace = null
     capacity_gib = 1024
     consumer_status = null
@@ -192,7 +195,6 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     private create_unsettled = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -209,6 +211,7 @@ output:
     | Nothing was cancelled or deleted, and the file store stays in state. Next, run `terraform apply` again to keep waiting for it. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
 state:
   k0rdent_file_store.test status=""
+    adopt_uid = null
     allow_replace = null
     capacity_gib = 1024
     consumer_status = {}
@@ -231,7 +234,6 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     private create_unsettled = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -249,6 +251,7 @@ plan:
     unknown: consumer_status etag export_locations preferred_export_location state
 state:
   k0rdent_file_store.test status=""
+    adopt_uid = null
     allow_replace = null
     capacity_gib = 1024
     consumer_status = {}
@@ -271,7 +274,6 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     private create_unsettled = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -285,6 +287,7 @@ output:
   Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
 state:
   k0rdent_file_store.test status=""
+    adopt_uid = null
     allow_replace = null
     capacity_gib = 1024
     consumer_status = {}
@@ -320,7 +323,6 @@ state:
     timeouts.delete = null
     timeouts.update = null
     uid = "<uid-2>"
-    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -335,6 +337,7 @@ plan:
     unknown:
 state:
   k0rdent_file_store.test status=""
+    adopt_uid = null
     allow_replace = null
     capacity_gib = 1024
     consumer_status = {}
@@ -370,7 +373,6 @@ state:
     timeouts.delete = null
     timeouts.update = null
     uid = "<uid-2>"
-    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 

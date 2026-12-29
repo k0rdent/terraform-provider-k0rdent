@@ -13,29 +13,31 @@ import (
 )
 
 const (
-	clusterReceiptToken      = "original-cluster-token"
-	clusterReceiptKind       = "cluster"
-	clusterReceiptCancelPath = "/cancel"
+	tagLossToken      = "original-cluster-token"
+	tagLossCluster    = "cluster"
+	tagLossCancelPath = "/cancel"
 )
 
-type clusterReceiptCase struct {
+type clusterTagCase struct {
 	name                            string
 	refresh, loseAfterRefresh, lose bool
 	firstDeleteStatus               int
 }
 
-type clusterReceiptFixture struct {
+type clusterTagFixture struct {
 	platform        *slowPlatform
 	run             *protocolRun
 	missing         atomic.Bool
 	readAfterDelete atomic.Bool
 	expectRead      bool
 	deletes         atomic.Int32
-	uid, receipt    string
+	uid             string
 }
 
-func TestClusterReceiptLoss(t *testing.T) {
-	for _, tc := range []clusterReceiptCase{
+// A cluster that lost its create token is still the row's cluster. The destroy
+// goes by the UID, before and after a delete that wasn't accepted.
+func TestClusterTagLoss(t *testing.T) {
+	for _, tc := range []clusterTagCase{
 		{name: "unchanged"},
 		{name: "without refresh", lose: true},
 		{name: "refresh sees loss", refresh: true, lose: true},
@@ -48,47 +50,40 @@ func TestClusterReceiptLoss(t *testing.T) {
 		{name: "lost after 504", firstDeleteStatus: http.StatusGatewayTimeout, lose: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, row := createClusterWithReceipt(t, tc)
+			f, row := createTaggedCluster(t, tc)
 			row = f.prepareDestroy(t, row, tc)
 			var priorDeletes int32
 			if tc.firstDeleteStatus != 0 {
 				priorDeletes = 1
 			}
-			if tc.lose {
-				row = f.refuseDestroy(t, row, priorDeletes, tc.firstDeleteStatus)
-				f.missing.Store(false)
-			}
-			f.destroyWithReceipt(t, row, priorDeletes)
+			f.destroy(t, row, priorDeletes)
 		})
 	}
 }
 
-func createClusterWithReceipt(t *testing.T, tc clusterReceiptCase) (*clusterReceiptFixture, applied) {
+func createTaggedCluster(t *testing.T, tc clusterTagCase) (*clusterTagFixture, applied) {
 	t.Helper()
-	f := &clusterReceiptFixture{platform: hardwarePlatform(t, clusterReceiptKind), expectRead: tc.firstDeleteStatus != 0}
+	f := &clusterTagFixture{platform: hardwarePlatform(t, tagLossCluster), expectRead: tc.firstDeleteStatus != 0}
 	f.platform.createState = "active"
 	endpoint := f.server(t, tc)
-	kind := pendingKinds()[clusterReceiptKind]
+	kind := pendingKinds()[tagLossCluster]
 	cfg := kind.plan(t, kind.build(&Meta{}))
-	cfg[createTokenAttribute] = str(clusterReceiptToken)
+	cfg[createTokenAttribute] = str(tagLossToken)
 	f.run = newProtocolRun(t, endpoint, clusterResourceSuffix, cfg, nil)
 	null := tftypes.NewValue(f.run.obj, nil)
 	row := f.run.apply(t.Context(), null, f.run.plan(null, nil))
 	if errs := diagnosticErrors(row.diags); len(errs) != 0 || row.state.IsNull() {
 		t.Fatalf("create failed: %v", errs)
 	}
-	raw, present := platformReceipt(f.platform)
-	receipt, ok := raw.(string)
-	uid := privateUID(t, row.private)
-	if !present || !ok || receipt == "" || uid == "" {
-		t.Fatal("create needs a nonempty receipt and UID")
+	f.uid = privateUID(t, row.private)
+	if f.uid == "" {
+		t.Fatal("the create recorded no UID")
 	}
-	f.uid, f.receipt = uid, receipt
 	f.checkProof(t, row)
 	return f, row
 }
 
-func (f *clusterReceiptFixture) prepareDestroy(t *testing.T, row applied, tc clusterReceiptCase) applied {
+func (f *clusterTagFixture) prepareDestroy(t *testing.T, row applied, tc clusterTagCase) applied {
 	t.Helper()
 	f.missing.Store(tc.lose && tc.firstDeleteStatus == 0 && !tc.loseAfterRefresh)
 	if tc.refresh {
@@ -99,39 +94,19 @@ func (f *clusterReceiptFixture) prepareDestroy(t *testing.T, row applied, tc clu
 	return row
 }
 
-func (f *clusterReceiptFixture) refuseDestroy(t *testing.T, row applied, priorDeletes int32, status int) applied {
-	t.Helper()
-	got := f.run.destroy(row.state, row.private)
-	errs := strings.Join(diagnosticErrors(got.diags), " ")
-	want := "receipt"
-	if status == http.StatusGatewayTimeout {
-		// An inconclusive read after a 504 preserves the original gateway error.
-		want = "504"
-	}
-	if !strings.Contains(strings.ToLower(errs), want) {
-		t.Errorf("expected a destroy error mentioning %q, got %s", want, protoDiagText(got.diags))
-	}
-	f.checkWrites(t, priorDeletes, "receipt loss allowed a write")
-	if !got.state.Equal(row.state) {
-		t.Fatal("refused destroy changed the cluster state")
-	}
-	f.checkProof(t, got)
-	return got
-}
-
-func (f *clusterReceiptFixture) destroyWithReceipt(t *testing.T, row applied, priorDeletes int32) {
+func (f *clusterTagFixture) destroy(t *testing.T, row applied, priorDeletes int32) {
 	t.Helper()
 	gone := f.run.destroy(row.state, row.private)
 	if errs := diagnosticErrors(gone.diags); len(errs) != 0 || !gone.state.IsNull() {
-		t.Fatalf("destroy with the original receipt failed: %v", errs)
+		t.Fatalf("destroy failed: %v", errs)
 	}
 	f.checkWrites(t, priorDeletes+1, "expected one accepted delete and no cancel")
 }
 
-func (f *clusterReceiptFixture) checkWrites(t *testing.T, wantDeletes int32, message string) {
+func (f *clusterTagFixture) checkWrites(t *testing.T, wantDeletes int32, message string) {
 	t.Helper()
 	deletes := f.deletes.Load()
-	cancels := f.platform.sent(http.MethodPost, clusterReceiptCancelPath)
+	cancels := f.platform.sent(http.MethodPost, tagLossCancelPath)
 	if f.expectRead && !f.readAfterDelete.Load() {
 		t.Error("the provider didn't read the cluster after the first DELETE")
 	}
@@ -140,24 +115,18 @@ func (f *clusterReceiptFixture) checkWrites(t *testing.T, wantDeletes int32, mes
 	}
 }
 
-func (f *clusterReceiptFixture) checkProof(t *testing.T, row applied) {
+func (f *clusterTagFixture) checkProof(t *testing.T, row applied) {
 	t.Helper()
 	var private memPrivate
 	if err := json.Unmarshal(row.private, &private); err != nil {
 		t.Fatal(err)
 	}
-	saved, ok := ownershipReceiptKey.get(t.Context(), private)
-	proof, pinned := tagsKey.get(t.Context(), private)
-	if !ok || saved != f.receipt || !pinned || proof != proofFor(clusterReceiptToken, f.receipt) || heldUID(t.Context(), private) != f.uid {
-		t.Fatal("private state lost the original UID, token or receipt proof")
-	}
-	if !recoveryValue(t, row.state, "uid").Equal(str(f.uid)) ||
-		!recoveryValue(t, row.state, "create_receipt_digest").Equal(str(receiptDigest(f.receipt))) {
-		t.Fatal("cluster state lost the original UID or receipt digest")
+	if heldUID(t.Context(), private) != f.uid || !recoveryValue(t, row.state, "uid").Equal(str(f.uid)) {
+		t.Fatal("the row lost the cluster's UID")
 	}
 }
 
-func (f *clusterReceiptFixture) server(t *testing.T, tc clusterReceiptCase) string {
+func (f *clusterTagFixture) server(t *testing.T, tc clusterTagCase) string {
 	t.Helper()
 	f.platform.setAnswer(func(req *http.Request, body map[string]any) {
 		if req.Method == http.MethodDelete {
@@ -181,22 +150,22 @@ func (f *clusterReceiptFixture) server(t *testing.T, tc clusterReceiptCase) stri
 	return server.URL
 }
 
-func (f *clusterReceiptFixture) observeRead(t *testing.T, body map[string]any, lose bool) {
+func (f *clusterTagFixture) observeRead(t *testing.T, body map[string]any, lose bool) {
 	t.Helper()
 	if f.missing.Load() {
-		omitClusterReceipt(t, body)
+		omitClusterTags(t, body)
 	}
 	if f.deletes.Load() != 1 || body["state"] != "active" || f.readAfterDelete.Load() {
 		return
 	}
 	tags, ok := body["tags"].(map[string]any)
-	if !ok || (ownershipReceipt(&tags) == "") != lose {
-		t.Error("unexpected cluster receipt on the first read after DELETE")
+	if !ok || (createTokenOfFreeform(&tags) == "") != lose {
+		t.Error("unexpected create token on the first read after DELETE")
 	}
 	f.readAfterDelete.Store(true)
 }
 
-func omitClusterReceipt(t *testing.T, body map[string]any) {
+func omitClusterTags(t *testing.T, body map[string]any) {
 	t.Helper()
 	tags, ok := body["tags"].(map[string]any)
 	if !ok {
@@ -204,6 +173,6 @@ func omitClusterReceipt(t *testing.T, body map[string]any) {
 		return
 	}
 	visible := maps.Clone(tags)
-	delete(visible, derivedOwnershipTag)
+	delete(visible, createTokenTag())
 	body["tags"] = visible
 }

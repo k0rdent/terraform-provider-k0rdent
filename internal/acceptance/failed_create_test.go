@@ -48,7 +48,7 @@ func TestAccCluster_FailedCreateReplacesTheRecordedUID(t *testing.T) { //nolint:
 			if tc.keep {
 				mustSay(t, "kept create", out, "Warning: The platform failed the cluster create", "Error: Resource postcondition failed")
 			} else {
-				mustSay(t, "tainted create", out, "Error: The cluster did not become active", "To keep the current row, run `terraform untaint <address>` before applying")
+				mustSay(t, "tainted create", out, "Error: The cluster did not become active", "To keep the cluster, set `on_failed = \"keep\"` and run `terraform untaint <address>` before applying")
 			}
 			uid := assertCreateOutcome(t, c, name, "failed", !tc.keep)
 			c.write(importedFailed(name, name, settings))

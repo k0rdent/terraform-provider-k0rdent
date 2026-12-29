@@ -8,8 +8,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 )
 
-// A failed change is committed, so the object reads back with the configured
-// values while they aren't in force. The plan sends them again.
+// planRepair schedules a retry after a failed change. The platform can report
+// the configured values before they take effect, so apply resends them even if
+// the values match.
 func planRepair(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, kind, id string, keep ...string) {
 	if resp.Diagnostics.HasError() || req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() ||
 		len(resp.RequiresReplace) != 0 || priorState(ctx, req.State) != failedState {
@@ -25,8 +26,8 @@ func warnRepairPlanned(diags *diag.Diagnostics, kind, id string) {
 			"The plan sends the configured settings again. If they fail again, the apply reports the platform's reason.", id)))
 }
 
-// addStaleRepair reports a planned repair whose object somebody else changed
-// since. Sending it would put the older settings back.
+// addStaleRepair reports that the object changed after the repair was planned.
+// Retrying would overwrite the newer settings.
 func addStaleRepair(diags *diag.Diagnostics, kind, id string) {
 	diags.AddError(fmt.Sprintf("The %s changed after the plan", kind), redactDiagnosticText(fmt.Sprintf(
 		"The plan was made while the last change to %q had failed. The platform now reports other settings than the plan read, "+

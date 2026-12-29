@@ -11,7 +11,7 @@ func TestAccPipeline_DeleteWhileCreating(t *testing.T) { //nolint:paralleltest /
 	if !kindRealAPI {
 		t.Parallel()
 	}
-	p := newPipelineRun(t, "creating", false)
+	p := newPipelineRun(t, "creating")
 	defer p.verifyBackend()
 	if !realAPI {
 		p.addEnv("TF_VAR_display_name", neverSettles)
@@ -30,13 +30,13 @@ func TestAccPipeline_DeleteWhileCreating(t *testing.T) { //nolint:paralleltest /
 		t.Fatalf("cluster state = %q when the delete flow started, want creating", row.State)
 	}
 	uid := row.UID
-	p.owned[uid] = true
-	p.checkState(uid, "creating", true)
+	p.ownCreated(uid)
+	p.checkState(uid, "creating")
 	p.requireCreates(1)
 
 	start := p.recorder.mark()
 	p.adopt()
-	p.checkState(uid, "creating", true)
+	p.checkState(uid, "creating")
 	if got := p.observe().State; got != "creating" {
 		t.Fatalf("cluster state = %q before the destroy plan, want creating", got)
 	}
@@ -46,13 +46,14 @@ func TestAccPipeline_DeleteWhileCreating(t *testing.T) { //nolint:paralleltest /
 		}
 	}
 	if resumeWorker == nil {
-		p.destroy(1, uid)
+		p.destroy(uid)
 	} else {
 		p.planDestroy("destroy", uid)
 		resumeWorker()
+		mark := p.recorder.mark()
 		p.apply("destroy")
+		p.confirmDestroyed(uid, mark)
 		p.requireNoManagedState()
-		p.requireGone()
 	}
 	p.requireCreates(1)
 }

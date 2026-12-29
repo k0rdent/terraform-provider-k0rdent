@@ -22,7 +22,7 @@ import (
 type createVerdictFixture struct {
 	id, uid, state                    string
 	readbackState, remoteDetail, sent string
-	keep, token, adopt, created       bool
+	keep, token, created              bool
 	sawActive, found                  bool
 	err                               error
 	diagnostics                       diag.Diagnostics
@@ -45,7 +45,7 @@ func readbackCreateReport(f *createVerdictFixture) createVerdict {
 	event := confirmedCreateReadback{now: clusterNow{found: f.found, uid: f.uid, state: k0rdent.ClusterState(f.readbackState)}, tokenMatched: true}
 	advanced := advance(createEvidence(f.record), event)
 	state := cmp.Or(f.readbackState, f.state)
-	intent := createReadbackIntent{state: state, keep: f.keep, adopt: f.adopt, created: f.created}
+	intent := createReadbackIntent{state: state, keep: f.keep, created: f.created}
 	return readbackVerdict(f.id, receivedReadback{intent: intent, failure: f.failure, event: event, advanced: advanced}, f.diagnostics)
 }
 
@@ -53,7 +53,8 @@ func resumedCreateReport(f *createVerdictFixture) createVerdict {
 	event := stoppedCreateWait{err: f.err, latest: f.latest, sawActive: f.sawActive}
 	advanced := advance(createEvidence(f.record), event)
 	newlyProven := f.record.pending() && advanced.finding == createProvenFailed
-	return resumedFailureVerdict(event, advanced, newlyProven, f.sent, f.window)
+	return resumedFailureVerdict(event, advanced, newlyProven,
+		resumedFailure{sent: f.sent, window: f.window, kept: f.onFailed.ValueString() == failedKept})
 }
 
 func plannedCreateReport(f *createVerdictFixture) createVerdict {
@@ -83,7 +84,7 @@ func TestCreateVerdict(t *testing.T) {
 		{name: "kept failure", report: initialCreateReport, wantState: failedState, mark: true, message: "no hosts available"},
 		{name: "default taint", report: initialCreateReport, change: func(f *createVerdictFixture) { f.keep = false }, wantState: failedState, wantError: true, message: "marks the cluster tainted"},
 		{name: "adopted failure", report: initialCreateReport, change: func(f *createVerdictFixture) { f.created = false }, wantState: failedState, message: "The adopted cluster is failed"},
-		{name: "cancelled failure", report: initialCreateReport, change: func(f *createVerdictFixture) { e := failed; e.reason = "CANCELLED"; f.err = e }, wantState: failedState, message: "keeps it as cancelled"},
+		{name: "cancelled failure", report: initialCreateReport, change: func(f *createVerdictFixture) { e := failed; e.reason = "CANCELLED"; f.err = e }, wantState: failedState, mark: true, message: "The next plan replaces the cluster while it's still `failed`"},
 		{name: "identity unbound", report: initialCreateReport, change: func(f *createVerdictFixture) { f.uid = ""; f.err = &clusterIdentityError{} }, clear: true, wantError: true, message: "State records no cluster"},
 		{name: "timeout kept", report: initialCreateReport, change: func(f *createVerdictFixture) { f.err = stopped }, wantState: creatingState, message: "records it untainted"},
 		{name: "timeout under token", report: initialCreateReport, change: func(f *createVerdictFixture) { f.err, f.token, f.keep = stopped, true, false }, wantError: true, message: "To keep this current row, run `terraform untaint <address>` before applying."},
@@ -106,15 +107,15 @@ func TestCreateVerdict(t *testing.T) {
 		}, wantError: true, message: "Terraform marks it tainted"},
 		{name: "readback gone", report: readbackCreateReport, change: func(f *createVerdictFixture) { f.found = false }, wantState: creatingState, message: "reading it answered 404"},
 		{name: "readback failed", report: readbackCreateReport, change: func(f *createVerdictFixture) { f.readbackState = failedState; f.record = createRecord{} }, wantState: failedState, message: "The next normal apply can wait"},
-		{name: "readback adopt", report: readbackCreateReport, change: func(f *createVerdictFixture) { f.readbackState, f.adopt = failedState, true }, project: true},
-		{name: "claim failed", report: func(f *createVerdictFixture) createVerdict {
-			return claimedCreateVerdict(f.adopt, f.created, f.token, f.keep, f.state)
-		}, change: func(f *createVerdictFixture) { f.state, f.token, f.keep, f.created = failedState, true, false, false }, wantError: true, message: "matching the create token is already failed"},
-		{name: "resume own failed execution", report: resumedCreateReport, mark: true, message: "next same-configuration plan replaces"},
+		{name: "claim failed", report: initialCreateReport, change: func(f *createVerdictFixture) { f.token, f.keep, f.created = true, false, false }, wantState: failedState, message: "The adopted cluster is failed"},
+		{name: "resume own failed execution", report: resumedCreateReport, mark: true, wantError: true, message: "the next plan replaces the cluster while it's still `failed`"},
+		{name: "resume kept failure", report: resumedCreateReport, change: func(f *createVerdictFixture) { f.onFailed = types.StringValue(failedKept) }, mark: true, message: "`on_failed` is `keep`"},
 		{name: "resume later execution", report: resumedCreateReport, change: func(f *createVerdictFixture) { f.latest.execution = "upgrade" }},
 		{name: "resume later UID", report: resumedCreateReport, change: func(f *createVerdictFixture) { f.latest.uid = "other" }},
 		{name: "resume missing completion", report: resumedCreateReport, change: func(f *createVerdictFixture) { f.latest.completed = time.Time{} }},
-		{name: "resume cancelled operation", report: resumedCreateReport, change: func(f *createVerdictFixture) { f.latest.reason = "CANCELLED" }},
+		{name: "resume cancelled operation", report: resumedCreateReport, change: func(f *createVerdictFixture) {
+			f.latest.reason, f.latest.status = "CANCELLED", k0rdent.OperationStatusCancelled
+		}, mark: true, wantError: true, message: "the next plan replaces the cluster while it's still `failed`"},
 		{name: "resume saw active", report: resumedCreateReport, change: func(f *createVerdictFixture) { f.sawActive = true }},
 		{name: "resume provisional timeout", report: resumedCreateReport, change: func(f *createVerdictFixture) { f.err = beforeWindow(false) }, wantError: true, message: "this run's create timeout ended first"},
 		{name: "resume provisional interrupt", report: resumedCreateReport, change: func(f *createVerdictFixture) { f.err = beforeWindow(true) }, wantError: true, message: "this run was interrupted first"},
@@ -175,6 +176,10 @@ func TestAdvanceEvidenceEventMatrix(t *testing.T) {
 	cancelled.reason = string(k0rdent.StateReasonCANCELLED)
 	cancelledNow := failedNow
 	cancelledNow.reason = cancelled.reason
+	cancelledOperation := cancelledNow
+	cancelledOperation.status = k0rdent.OperationStatusCancelled
+	provenCancelled := proven
+	provenCancelled.Cancelled = true
 	beforeWindow := stoppedCreateWait{err: failedClusterWait{error: stoppedWaiting{what: "the cluster", failing: failed.error}}, latest: failedNow}
 	beforeWindowInterrupted := beforeWindow
 	beforeWindowInterrupted.err = failedClusterWait{error: stoppedWaiting{what: "the cluster", interrupted: true, failing: failed.error}}
@@ -227,7 +232,12 @@ func TestAdvanceEvidenceEventMatrix(t *testing.T) {
 		{name: "wait terminal failure", event: stoppedCreateWait{err: failed, latest: failedNow}, want: [4]evidenceResult{
 			unchanged[0], unchanged[1], {record: proven, finding: createProvenFailed}, unchanged[3],
 		}},
-		{name: "wait cancelled failure", event: stoppedCreateWait{err: cancelled, latest: cancelledNow}, want: unchanged},
+		{name: "wait cancelled failure", event: stoppedCreateWait{err: cancelled, latest: cancelledNow}, want: [4]evidenceResult{
+			unchanged[0], unchanged[1], {record: proven, finding: createProvenFailed}, unchanged[3],
+		}},
+		{name: "wait cancelled operation", event: stoppedCreateWait{err: cancelled, latest: cancelledOperation}, want: [4]evidenceResult{
+			unchanged[0], unchanged[1], {record: provenCancelled, finding: createProvenFailed}, unchanged[3],
+		}},
 		{name: "wait foreign failure", event: stoppedCreateWait{err: failed, latest: foreignNow}, want: unchanged},
 		{name: "wait stopped before window", event: beforeWindow, want: [4]evidenceResult{
 			unchanged[0], unchanged[1], {record: pending, finding: createFailureWindowOpen}, unchanged[3],
@@ -437,8 +447,8 @@ func assertKeptCreateReadbackResult(t *testing.T, platform *slowPlatform, got ap
 	if state := protoStateOf(t, got.state); state != "updating" {
 		t.Errorf("lifecycle state = %q, want the last observed updating state", state)
 	}
-	if reads := platform.sent(http.MethodGet, "/c1"); reads != 3 {
-		t.Errorf("cluster reads = %d, want the plan read, wait poll and failed readback", reads)
+	if reads := platform.sent(http.MethodGet, "/c1"); reads != 4 {
+		t.Errorf("cluster reads = %d, want the reads of the plan and of the create, the wait poll and the failed readback", reads)
 	}
 }
 

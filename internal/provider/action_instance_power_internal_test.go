@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/action"
@@ -36,12 +37,19 @@ type powerAPI struct {
 
 func (a *powerAPI) serve(t *testing.T) *httptest.Server {
 	t.Helper()
+	server := httptest.NewServer(a.handler(t))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func (a *powerAPI) handler(t *testing.T) http.HandlerFunc {
+	t.Helper()
 	const path = "/v1/regions/test/projects/test/compute/instances/" + testPowerInstance
 	instance := map[string]any{
 		"id": testPowerInstance, "uid": "fedcba09-8765-4321-fedc-ba0987654321", "state": "running",
 		"hostname": "srv-gpu-1", "serverSlug": "gpu-1", "selfLink": path,
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		a.traffic = append(a.traffic, r.Method)
@@ -57,9 +65,7 @@ func (a *powerAPI) serve(t *testing.T) *httptest.Server {
 		default:
 			writeTestError(t, w, http.StatusNotFound, "not found: instance")
 		}
-	}))
-	t.Cleanup(server.Close)
-	return server
+	}
 }
 
 func (a *powerAPI) answerPower(t *testing.T, w http.ResponseWriter, r *http.Request, instance map[string]any) {
@@ -121,7 +127,11 @@ func (a *powerAPI) invoke(t *testing.T, verb string) invoked {
 // provider's operation_timeout set to wait.
 func (a *powerAPI) invokeWith(t *testing.T, set map[string]tftypes.Value, wait time.Duration) invoked {
 	t.Helper()
-	act := a.actionWaiting(t, wait)
+	return invokePower(t, a.actionWaiting(t, wait), set)
+}
+
+func invokePower(t *testing.T, act *instancePowerAction, set map[string]tftypes.Value) invoked {
+	t.Helper()
 	var mu sync.Mutex
 	var out invoked
 	resp := action.InvokeResponse{SendProgress: func(e action.InvokeProgressEvent) {
@@ -458,7 +468,9 @@ func TestAPowerActionPlanWarnsAndSendsNothing(t *testing.T) {
 
 // A request the platform never answers is cut off by timeouts.invoke, or by
 // the provider's operation_timeout without one, and the error says it may
-// have run, since it may have reached the platform first.
+// have run, since it may have reached the platform first. The limit covers the
+// read before the request too, so this runs on a virtual clock, where a busy
+// machine doesn't use the limit up.
 func TestAPowerActionTheAPINeverAnswersTimesOut(t *testing.T) {
 	t.Parallel()
 	timeouts := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"invoke": tftypes.String}}
@@ -473,18 +485,24 @@ func TestAPowerActionTheAPINeverAnswersTimesOut(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			api := &powerAPI{hang: true}
-			started := time.Now()
-			got := api.invokeWith(t, c.set, c.wait)
-			if took := time.Since(started); took > 3*time.Second {
-				t.Errorf("took %s, so the 100ms didn't bound it", took)
-			}
-			if !got.diags.HasError() {
-				t.Fatal("a request with no answer succeeded")
-			}
-			if said := got.said(); !strings.Contains(said, landedAdvice) {
-				t.Errorf("want %q in:\n%s", landedAdvice, said)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				api := &powerAPI{hang: true}
+				act := &instancePowerAction{meta: &Meta{
+					Client: testHandlerClient(t, api.handler(t)), Region: "test", Project: "test",
+					Wait: waitConfig{Timeout: c.wait, Interval: time.Microsecond},
+				}}
+				started := time.Now()
+				got := invokePower(t, act, c.set)
+				if took := time.Since(started); took != 100*time.Millisecond {
+					t.Errorf("took %s, want the 100ms limit", took)
+				}
+				if !got.diags.HasError() {
+					t.Fatal("a request with no answer succeeded")
+				}
+				if said := got.said(); !strings.Contains(said, landedAdvice) {
+					t.Errorf("want %q in:\n%s", landedAdvice, said)
+				}
+			})
 		})
 	}
 }

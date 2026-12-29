@@ -1409,7 +1409,7 @@ func TestUpgradeAndScaleRefusalsSayWhatWasSent(t *testing.T) {
 		}}
 		r := withMeta(&clusterResource{}, testClusterMeta(t, api.serve(t).URL, time.Minute))
 		up, _ := poolChanges(map[string]int{"workers": 3}, map[string]int{"workers": 2})
-		_, diags := r.scaleEach(clusterWriteContext(trackSent(context.Background()), heldTestCluster(r, held)), heldTestCluster(r, held), up)
+		_, _, diags := r.scaleEach(clusterWriteContext(trackSent(context.Background()), heldTestCluster(r, held)), heldTestCluster(r, held), up)
 		if text := strings.Join(strings.Fields(diagText(diags)), " "); !strings.Contains(text, "The scale request was sent. Nothing more was written.") {
 			t.Errorf("calls %v, diagnostics:\n%s", api.calls, text)
 		}

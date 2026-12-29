@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -19,6 +20,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // Every managed resource's replace and refuse decisions, every way into
@@ -109,9 +111,12 @@ type invStart int
 const (
 	madeByApply invStart = iota
 	imported
-	// failedWaits is a cluster the platform reports `failed`, with on_failed
-	// left unset.
+	// failedWaits is a cluster whose security group change failed, with
+	// on_failed left unset. Nothing proves that its create failed.
 	failedWaits
+	// failedCreate represents a cluster whose creation failed. The failure window
+	// has elapsed and on_failed is unset.
+	failedCreate
 	// failedKept is the same with on_failed = "keep".
 	failedKept
 	// taintedWithToken is a create that stopped waiting: the cluster or group
@@ -127,7 +132,7 @@ const (
 )
 
 func (s invStart) String() string {
-	return [...]string{"made by apply", "imported", "failed, on_failed unset", "failed, on_failed keep",
+	return [...]string{"made by apply", "imported", "failed, on_failed unset", "create failed, on_failed unset", "failed, on_failed keep",
 		"tainted, create token", "tainted, no create token", "turned off", "turned off, secret set"}[s]
 }
 
@@ -164,17 +169,18 @@ type invKind struct {
 //
 //   - Nothing changed plans nothing, but a failed cluster with on_failed
 //     unset plans an update that waits for it (on_failed doc).
+//   - If the provider confirms that creation failed, Terraform replaces the
+//     cluster even without allow_replace, unless the provider rejects the
+//     change (see the on_failed documentation).
 //   - A change the docs say is made in place is an update.
 //   - A change to an attribute "What replaces it" lists is a replacement,
 //     refused on a guarded resource unless allow_replace = true, and refused
 //     with the attribute's name.
 //   - A refusal of its own is refused whatever allow_replace says.
 //   - allow_replace appearing is itself an update, in place.
-//   - A tainted resource's plan is a replacement whatever changed: the
-//     cluster description says the plan warns, not that it's refused. A
-//     cluster with no create token is the exception: a create of an id the
-//     platform holds for it is refused unless allow_replace = true, and a
-//     create that names another id or project finds nothing there.
+//   - A tainted resource always plans a replacement. The cluster description
+//     promises a warning. The row's UID identifies the cluster even without a
+//     create token.
 //   - A subscription the platform turned off is replaced on the next plan
 //     with secret_wo set, and only warned about without it (is_active doc).
 //     secret_wo is required to create or replace one (secret_wo doc), so
@@ -185,14 +191,7 @@ func wantReplacePlan(k invKind, start invStart, c invChange, allow bool) ([]stri
 		return []string{"refuse"}, c.refusal
 	}
 	switch start {
-	case taintedWithToken:
-		return []string{"replace"}, nil
-	case taintedNoToken:
-		if allow || c.attr == "id" || c.attr == "project" {
-			return []string{"replace"}, nil
-		}
-		return []string{"refuse"}, takenID(k.noun)
-	case turnedOffWithSecret:
+	case taintedWithToken, taintedNoToken, turnedOffWithSecret:
 		return []string{"replace"}, nil
 	}
 	var want string
@@ -216,21 +215,10 @@ func wantReplacePlan(k invKind, start invStart, c invChange, allow bool) ([]stri
 	if allow && want == "no-op" {
 		want = "update"
 	}
-	return []string{want}, nil
-}
-
-// takenID matches the create guard's refusal of an id the platform holds
-// for an object with no create token.
-func takenID(noun string) *regexp.Regexp {
-	return regexp.MustCompile(`(?s)(` + aOrAn(noun) + ` named "[^"]+" already exists|The ` + noun +
-		` "[^"]+" is still being created).*carries\s+no\s+create\s+token`)
-}
-
-func aOrAn(noun string) string {
-	if strings.ContainsRune("aeiou", rune(noun[0])) {
-		return "An " + noun
+	if start == failedCreate {
+		want = "replace"
 	}
-	return "A " + noun
+	return []string{want}, nil
 }
 
 // plansAs holds the plan for address to want, then ends the step with
@@ -361,8 +349,7 @@ func TestReplacementsFollowTheDocumentedRules(t *testing.T) {
 //     error text, which names -refresh=false. The test's own destroy, with
 //     -refresh=false, then has to remove it.
 //   - With the start's configuration the destroy passes, from every start
-//     (Class 1), except a tainted cluster with no create token, which the
-//     cluster description says refuses destroy until it's untainted.
+//     (Class 1).
 func (k invKind) destroySteps(start invStart, base block, render func(block) string) []destroyRow {
 	var rows []destroyRow
 	for _, c := range k.changes {
@@ -375,10 +362,6 @@ func (k invKind) destroySteps(start invStart, base block, render func(block) str
 	}
 	final := destroyRow{what: "nothing changed, rule: destroyed",
 		step: resource.TestStep{Config: render(base), Destroy: true, ExpectError: noRefusal}}
-	if start == taintedNoToken {
-		final.what = "nothing changed, rule: refuse until untainted"
-		final.step.ExpectError = takenID(k.noun)
-	}
 	return append(rows, final)
 }
 
@@ -420,7 +403,19 @@ import {
 		return []resource.TestStep{{Config: made(base)}}, "test", base, nothingFirst
 	case imported:
 		return []resource.TestStep{{Config: made(base)}, adopt(base)}, "adopted", base, nothingFirst
-	case failedWaits, failedKept:
+	case failedWaits:
+		step := k.importOutside(t, name, base, "active")
+		create := step.PreConfig
+		step.PreConfig = func() {
+			create()
+			failGroupChange(t, name)
+		}
+		return []resource.TestStep{step}, "test", base, nothingFirst
+	case failedCreate:
+		base = base.with("display_name", fmt.Sprintf("display_name = %q", createFails))
+		return []resource.TestStep{k.importOutside(t, name, base, "failed")}, "test", base,
+			func() { awaitFailureWindow(t, clusterAPIPath(name)) }
+	case failedKept:
 		base = base.with("display_name", fmt.Sprintf("display_name = %q", createFails))
 		steps := []resource.TestStep{k.importOutside(t, name, base, "failed")}
 		if start == failedKept {
@@ -479,6 +474,44 @@ func (k invKind) importOutside(t *testing.T, name string, base block, want strin
 		ImportState:        true,
 		ImportStateId:      k.importID(name),
 		ImportStatePersist: true,
+	}
+}
+
+// failGroupChange simulates a failure on the platform when an active cluster's
+// security groups change.
+func failGroupChange(t *testing.T, name string) {
+	t.Helper()
+	group := markedGroup(name)
+	if err := postFake(projectAPIPath("/networking/security-groups"), fmt.Sprintf(`{"id":%q}`, group)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// The platform keeps a group that a cluster still names.
+		cancelAndRemoveFromFake(t, name)
+		deleteFakeFixture(t, projectAPIPath("/networking/security-groups/"+group))
+	})
+	awaitFakeState(t, projectAPIPath("/networking/security-groups/"+group), "active")
+	mustSend(t, http.MethodPatch, clusterAPIPath(name), fmt.Sprintf(`{"securityGroups":[%q]}`, group))
+	awaitFakeState(t, clusterAPIPath(name), "failed")
+}
+
+// awaitFailureWindow waits until the platform's recovery window for a failed
+// cluster closes.
+func awaitFailureWindow(t *testing.T, path string) {
+	t.Helper()
+	operation := fakeObject(t, path)["operation"]
+	op, ok := operation.(map[string]any)
+	if !ok {
+		t.Fatalf("%s has no operation: %v", path, operation)
+	}
+	completed, err := time.Parse(time.RFC3339Nano, fmt.Sprint(op["completedAt"]))
+	if err != nil {
+		t.Fatalf("%s has no completed operation: %v", path, op)
+	}
+	// The platform's Date header has whole seconds.
+	over := completed.Add(provider.ProvisionalFailureWindow + time.Second)
+	if !testwait.Until(t.Context(), 100*time.Millisecond, func() bool { return time.Now().After(over) }) {
+		t.Fatal("the test ended before the failure window")
 	}
 }
 

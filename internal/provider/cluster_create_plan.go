@@ -55,6 +55,9 @@ func samePoolCount(planned, prior attr.Value) bool {
 	return hasKnownValue(count) && count.Equal(old.Attributes()[nameNodeCount])
 }
 
+// planClusterCreateDefaults sets defaults for omitted security groups and
+// storage on a new cluster. If takeover is possible, it leaves those values
+// unknown so apply can preserve the existing settings.
 func planClusterCreateDefaults(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if !req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() || req.Config.Raw.IsNull() {
 		return
@@ -64,7 +67,8 @@ func planClusterCreateDefaults(ctx context.Context, req resource.ModifyPlanReque
 	var ceiling types.Int64
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, groupsPath, &groups)...)
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, storagePath, &ceiling)...)
-	if resp.Diagnostics.HasError() {
+	takes := mayTakeOver(ctx, req.Config, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() || takes {
 		return
 	}
 	if groups.IsNull() {
@@ -74,6 +78,12 @@ func planClusterCreateDefaults(ctx context.Context, req resource.ModifyPlanReque
 	if ceiling.IsNull() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, storagePath, ceiling)...)
 	}
+}
+
+// mayTakeOver reports whether the configuration can identify an existing
+// cluster, even if the identifying value is unknown at plan time.
+func mayTakeOver(ctx context.Context, config tfsdk.Config, ds *diag.Diagnostics) bool {
+	return !configuredCreateToken(ctx, config, ds).IsNull() || !configuredAdoptUID(ctx, config, ds).IsNull()
 }
 
 func (r *clusterResource) planCreatePoolMetadata(ctx context.Context, config tfsdk.Config, resp *resource.ModifyPlanResponse) {
@@ -97,7 +107,7 @@ func (r *clusterResource) planCreatePoolMetadata(ctx context.Context, config tfs
 	// sets, and one not pinned to a version may bind to a newer one whose pool
 	// has others. Both stay unknown until the apply reads the cluster.
 	var d diag.Diagnostics
-	if source.pin == "" || !configuredCreateToken(ctx, config, &d).IsNull() || d.HasError() {
+	if source.pin == "" || mayTakeOver(ctx, config, &d) || d.HasError() {
 		return
 	}
 	// From v1.3.2-rc.2 the catalog leaves out a pool's labels or taints only
@@ -151,32 +161,5 @@ func (fields unknownPoolFields) fill(ctx context.Context, resp *resource.ModifyP
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, p.AtName(nameEffectiveTaints), taints)...)
 	} else if fields.taints && fields.absentIsNone {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, p.AtName(nameEffectiveTaints), types.ListNull(nodeTaintObjectType()))...)
-	}
-}
-
-func (r *clusterResource) planAdoptOnly(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if replaced, _ := clusterReplacedKey.get(ctx, req.Private); replaced {
-		resp.Diagnostics.AddAttributeError(path.Root("id"), "The cluster has different provenance",
-			"The cluster UID changed. Even a matching `create_token` cannot change the UID held in state. No create or delete was sent.")
-		return
-	}
-	r.checkAdoptOnly(ctx, resp.Plan, req.State, req.Config, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	planNoUsersWhenLeftOut(ctx, req, resp)
-	planAdoptedCluster(req, resp)
-	// Core presents a tainted replacement as a create. An import, in
-	// contrast, has a prior row by the time Core asks us to plan it.
-	if req.State.Raw.IsNull() || len(resp.RequiresReplace) != 0 {
-		resp.Diagnostics.AddError("Adopt-only cannot create or replace a cluster",
-			"Adoption requires an untainted state row or an import block. A replacement could delete the cluster first. Setting keep does not clear an existing taint.")
-		return
-	}
-	if createUnsettled(ctx, req.Private) && priorState(ctx, req.State) == stateDeleting {
-		planCreateTeardown(ctx, req, resp)
-	}
-	if priorState(ctx, req.State) == failedState {
-		resp.Diagnostics.AddWarning("Adopt-only keeps a failed cluster", "This plan sends no create request. Recording the existing cluster does not repair it.")
 	}
 }

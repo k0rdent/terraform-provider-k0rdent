@@ -32,13 +32,17 @@ type clusterUpdate struct {
 	unconfirmed, retag       bool
 	mixed                    bool // The original plan includes an edit in addition to the wait.
 	token, remoteToken       string
-	claimToken, claimReceipt string
+	claimToken               string
 
 	metadataChanged, queued, leftFailed bool
 	metadataOnly                        bool
-	resendGroups                        bool // The last group change failed, and the plan sends the list again.
+	resendGroups                        bool // retry the failed group change
 	groupsExecution                     string
+	running                             runningOperation // What the cluster ran when the plan read it.
+	landed                              string           // The version that operation took it to, once a read shows it.
+	landedPools                         map[string]int64 // The counts it left pools at, on the way to the planned ones.
 	claim                               *clusterCreateObservation
+	claimedCounts                       map[string]int64 // The pool counts a takeover read before its first write.
 
 	// poolMetadata is the labels and taints this update planned to write,
 	// poolMetadataBase the sets the plan saw, and live the cluster the last
@@ -54,12 +58,13 @@ type clusterUpdate struct {
 
 type clusterMetadataPatchKey struct{}
 type clusterPoolMetadataPatchKey struct{}
-type clusterScaleBaseKey struct{}
+type clusterTokenPatchKey struct{}
 
 // ownershipSettled reports an update that neither confirms nor claims the
-// cluster, and doesn't rewrite its ownership tags or receipt.
+// cluster. A new create token doesn't count, because it goes out after every
+// other change.
 func (u *clusterUpdate) ownershipSettled() bool {
-	return !u.unconfirmed && !u.retag && u.claim == nil && u.claimReceipt == ""
+	return !u.unconfirmed && u.claim == nil
 }
 
 // recoveryWrites reports whether resuming the create also sends an edit or a retag.
@@ -69,6 +74,23 @@ func (u *clusterUpdate) recoveryWrites() bool {
 
 func (u *clusterUpdate) resumesCreate() bool {
 	return u.unconfirmed || u.state.State.ValueString() == creatingState || u.record.pending() && u.state.State.ValueString() == failedState
+}
+
+// settleRetag skips a redundant write when the cluster already has the
+// configured token. It records the digest immediately so a later refusal won't
+// lose that information.
+func (u *clusterUpdate) settleRetag(live string) {
+	if !u.retag || live != u.token {
+		return
+	}
+	u.retag = false
+	u.recordToken()
+}
+
+// recordToken remembers which token the cluster holds, so the next plan
+// doesn't write it again.
+func (u *clusterUpdate) recordToken() {
+	u.record.observeTag(u.h.uid, u.token)
 }
 
 func (u *clusterUpdate) confirm(ctx context.Context) bool {
@@ -116,7 +138,7 @@ func (u *clusterUpdate) withResendCheck(ctx context.Context) context.Context {
 		if a.kind == clusterAnother || a.kind == clusterNoUID {
 			return clusterNow{}, a.identityError(ctx, "read before a resend")
 		}
-		if u.claimToken != "" && a.kind == clusterSame && !a.matchesClaim(u.h, u.claimToken) {
+		if u.claim != nil && a.kind == clusterSame && !a.matchesClaim(u.h, u.claimToken) {
 			return clusterNow{}, errors.New("the cluster no longer matches the claimed ID and create token")
 		}
 		return a.snapshot(), nil
@@ -130,13 +152,15 @@ func (u *clusterUpdate) readConfirmed(ctx context.Context, initial bool) bool {
 
 func (u *clusterUpdate) acceptConfirmation(ctx context.Context, answer clusterAnswer, initial bool) bool {
 	resp := u.resp
-	if u.claimToken != "" && !confirmClusterClaim(ctx, u.h, answer, u.claimToken, &resp.Diagnostics) {
+	if u.claim != nil && !confirmClusterClaim(ctx, u.h, answer, u.claimToken, &resp.Diagnostics) {
 		return false
 	}
 	// A later VPC lookup can fail even when the cluster already confirmed success.
 	u.observeRecoveryAnswer(answer)
 	if initial && answer.kind == clusterSame {
-		if err := u.versionBase().check(deref(answer.cluster.ClusterType)); err != nil {
+		// An earlier run can have written the token without recording it.
+		u.settleRetag(createTokenOf(&answer.cluster.Tags))
+		if err := u.versionBase().check(ctx, *answer.cluster); err != nil {
 			addStaleClusterBinding(&resp.Diagnostics, err)
 			return false
 		}
@@ -168,13 +192,16 @@ var errClusterUpgradeSatisfied = errors.New("the cluster already has the planned
 
 type clusterVersionBase struct {
 	prior, target, reached string
+	// landed accepts a version reached by the operation running at plan time
+	// if the version is on the upgrade path to target.
+	landed func(ctx context.Context, base clusterVersionBase, live cluster.Observation) bool
 }
 
 func (u *clusterUpdate) versionBase() clusterVersionBase {
 	if u.unconfirmed {
 		return clusterVersionBase{}
 	}
-	base := clusterVersionBase{prior: u.prior.ClusterTypeResolved.ValueString()}
+	base := clusterVersionBase{prior: u.prior.ClusterTypeResolved.ValueString(), landed: u.landedOnTheWay}
 	target := u.plan.ClusterType.ValueString()
 	if sameClusterType(target, base.prior) && clusterTypeRefEquivalent(target, base.prior) == refMismatch {
 		base.target = target
@@ -182,17 +209,35 @@ func (u *clusterUpdate) versionBase() clusterVersionBase {
 	return base
 }
 
+// landedOnTheWay reports whether the operation running at plan time reached an
+// intermediate version between the observed and configured versions. That
+// version becomes the baseline for the rest of the update.
+func (u *clusterUpdate) landedOnTheWay(ctx context.Context, base clusterVersionBase, live cluster.Observation) bool {
+	binding := deref(live.ClusterType)
+	if u.landed != "" {
+		return clusterTypeRefEquivalent(u.landed, binding) != refMismatch
+	}
+	if base.target == "" || !u.running.isLastOf(live) || !u.r.versionBetween(ctx, u.h.target.region, base.prior, binding, base.target) {
+		return false
+	}
+	u.landed = binding
+	return true
+}
+
 func (b clusterVersionBase) atTarget(live string) bool {
 	return b.target != "" && clusterTypeRefEquivalent(b.target, live) != refMismatch
 }
 
-func (b clusterVersionBase) check(live string) error {
-	expected := b.prior
+func (b clusterVersionBase) check(ctx context.Context, got cluster.Observation) error {
+	expected, live := b.prior, deref(got.ClusterType)
 	// Between steps, the base follows the binding confirmed by this apply's upgrade wait.
 	if b.reached != "" {
 		expected = b.reached
 	}
 	if expected == "" || live == "" || clusterTypeRefEquivalent(expected, live) != refMismatch || b.atTarget(live) {
+		return nil
+	}
+	if b.reached == "" && b.landed != nil && b.landed(ctx, b, got) {
 		return nil
 	}
 	return staleClusterBinding{expected: expected, live: live}
@@ -210,9 +255,13 @@ func (u *clusterUpdate) observeRecoveryAnswer(a clusterAnswer) {
 }
 
 func (u *clusterUpdate) admitUpgradePoolBase(ctx context.Context, want, prior map[string]int64) error {
-	base := &upgradePoolBase{counts: make(map[string]int64), ids: u.savedPoolIDs, initialRef: boundRef(u.state)}
+	base := &upgradePoolBase{counts: make(map[string]int64), ids: u.savedPoolIDs, initialRef: boundRef(u.state), want: want, running: u.running}
+	live := u.live
 	if checkSavedPoolPresence(base.ids, u.confirmedPoolCounts) != nil {
-		u.observeRecoveryAnswer(u.h.get(ctx))
+		if answer := u.h.get(ctx); answer.kind == clusterSame {
+			u.observeRecoveryAnswer(answer)
+			live = *answer.cluster
+		}
 	}
 	for _, id := range base.ids {
 		base.counts[id] = prior[id]
@@ -222,6 +271,7 @@ func (u *clusterUpdate) admitUpgradePoolBase(ctx context.Context, want, prior ma
 			base.counts[id] = current
 		}
 	}
+	base.follow(live)
 	u.upgradePools = base
 	return base.check(u.confirmedPoolCounts, scaleCheck{})
 }
@@ -269,10 +319,10 @@ func (u *clusterUpdate) afterWrites(read stateRead[cluster.Observation]) stateRe
 }
 
 func (u *clusterUpdate) updateReader(phase string) stateRead[cluster.Observation] {
-	if u.claimToken == "" {
+	if u.claim == nil {
 		return u.h.reader(phase)
 	}
-	watch := clusterCreateObservation{uid: u.h.uid, token: u.claimToken, durableToken: true, createdHere: true, receipt: u.claimReceipt}
+	watch := clusterCreateObservation{uid: u.h.uid, token: u.claimToken, durableToken: true}
 	return watch.read(u.h)
 }
 

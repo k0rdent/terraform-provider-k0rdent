@@ -27,10 +27,9 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			"or on this resource.\n\n" +
 			"If a replacement finishes after the runner stops, run a fresh plan. " +
 			"If the UID at the same ID changed, the platform has a different group. " +
-			"When the lookup finds a live group, the create plan shows import instructions. " +
+			"When the lookup finds a live group, the create plan shows the `adopt_uid` line that takes it over. " +
 			"A failed lookup or a group that disappeared produces no warning. " +
-			"Check ownership before importing. If another configuration manages the group, choose a different ID. " +
-			"After import, check that `uid` matches the intended group and review the plan before applying.",
+			"Check ownership before you add it. If another configuration manages the group, choose a different ID.",
 		Blocks: map[string]schema.Block{
 			nameTimeouts: hardwareTimeouts(ctx),
 		},
@@ -38,6 +37,7 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			nameRegion:               regionAttribute(),
 			nameProject:              projectAttribute(),
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("instance group"),
+			adoptUIDAttribute:        adoptUIDSchemaAttribute(instanceGroupKind, false),
 			"id":                     hardwareIDAttribute("Instance group"),
 			"uid":                    uidAttribute(instanceGroupKind),
 			nameClusterType: schema.StringAttribute{

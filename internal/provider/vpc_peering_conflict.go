@@ -2,7 +2,9 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -29,24 +31,23 @@ func (p replacedPeering) matches(target clusterTarget, vpc, id, remote string) b
 
 var peeringPlannedFromStateKey = privateKey[replacedPeering]{"peering_planned_from_state", "the replaced peering identity"}
 
-func (r *vpcPeeringResource) planCreateConflict(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, derivedID string) {
+func (r *vpcPeeringResource) planCreateConflict(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, derivedID string) seenCreate {
 	if resp.Plan.Raw.IsNull() || resp.Diagnostics.HasError() {
-		return
+		return seenCreate{}
 	}
 	if !req.State.Raw.IsNull() {
 		r.recordPeeringBeingReplaced(ctx, req, resp)
-		return
+		return seenCreate{}
 	}
 	replaced, _ := peeringPlannedFromStateKey.get(ctx, req.Private)
 	resp.Diagnostics.Append(peeringPlannedFromStateKey.clear(ctx, resp.Private)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return seenCreate{}
 	}
 	kind := ownedKind{
-		kind: vpcPeeringKind, resourceName: ResourceName(vpcPeeringResourceSuffix), allowUnknownID: true,
-		derivedID: derivedID, requireImport: true,
+		kind: vpcPeeringKind, allowUnknownID: true, derivedID: derivedID, takes: takesOverUnchanged(vpcPeeringKind),
 	}
-	refuseOwnedCreate(ctx, r.meta, kind, func(ctx context.Context, target clusterTarget, id string) ownedCreate {
+	return warnOwnedCreate(ctx, r.meta, kind, func(ctx context.Context, target clusterTarget, id string) ownedCreate {
 		var vpc types.String
 		if resp.Plan.GetAttribute(ctx, path.Root("vpc"), &vpc).HasError() || vpc.IsUnknown() {
 			return ownedCreate{}
@@ -59,8 +60,49 @@ func (r *vpcPeeringResource) planCreateConflict(ctx context.Context, req resourc
 		if remoteKnown && !found.found {
 			r.checkRemoteVPC(ctx, target, remote, &resp.Diagnostics)
 		}
+		found.taken = func(*diag.Diagnostics) { r.planKeptTags(ctx, found.tags, resp) }
 		return found
 	}, req, resp)
+}
+
+// sameDirection finds a peering under another name that already connects the
+// two VPCs. The platform allows one in each direction.
+func (r *vpcPeeringResource) sameDirection(ctx context.Context, next, own plannedID, remote string) (createRefusal, error) {
+	target := next.target()
+	listed, err := readVPCPeerings(ctx, r.meta, target, next.parent)
+	if page, answered := errors.AsType[pageResponse](err); answered && isNotFound(page.resp, page.body) {
+		return createRefusal{}, nil // A VPC that isn't there yet has no peerings.
+	}
+	for _, peer := range listed {
+		at := next
+		at.id = deref(peer.Id)
+		if at == next || at == own || goingAway(stateString(peer.State)) || !sameRemoteVPC(target, remote, deref(peer.RemoteVpc)) {
+			continue
+		}
+		direction := vpcPeeringDirection{localVPC: next.parent, remoteVPC: deref(peer.RemoteVpc)}
+		return createRefusal{direction.summary(at.id), direction.recoveryAdvice(at.id, uidOf(peer.Uid), "")}, nil
+	}
+	return createRefusal{}, err
+}
+
+// planKeptTags leaves `tags_all` unknown when only the provider's default tags
+// differ. This lets the takeover record the peering's actual tags. Recording
+// the planned tags could cause refresh to misclassify a live tag as a resource
+// tag and trigger replacement on the following plan.
+func (r *vpcPeeringResource) planKeptTags(ctx context.Context, held map[string]string, resp *resource.ModifyPlanResponse) {
+	var own, want types.Map
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("tags"), &own)...)
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(tagsAllAttribute), &want)...)
+	if resp.Diagnostics.HasError() || want.IsUnknown() || maps.Equal(stringElements(want), held) ||
+		!r.meta.defaultTags().onlyTheyDiffer(held, stringElements(own)) {
+		return
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(tagsAllAttribute), types.MapUnknown(types.StringType))...)
+	resp.Diagnostics.AddAttributeWarning(path.Root(tagsAllAttribute), tagsKeptSummary(vpcPeeringKind),
+		fmt.Sprintf("If this plan lists a create for it, apply takes the peering over with the tags it has, %s. The provider's `%s` "+
+			"would give it %s. The API sets a peering's tags only when it's created. Once state holds the peering, "+
+			"`terraform apply -replace=<address>` recreates it with the new tags.",
+			describeTags(types.MapValueMust(types.StringType, mapElements(held))), defaultTagsAttribute, describeTags(want)))
 }
 
 func (r *vpcPeeringResource) recordPeeringBeingReplaced(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -105,11 +147,12 @@ func findVPCPeeringConflict(ctx context.Context, meta *Meta, target clusterTarge
 			continue
 		}
 		found := ownedCreate{
-			id: existingID, found: true, importID: nestedScopedImportID(target, vpc)(existingID),
+			id: existingID, uid: uidOf(peer.Uid), found: true, importID: nestedScopedImportID(target, vpc)(existingID),
+			token: createTokenOf(peer.Tags), state: stateString(peer.State), tags: tagAnswerOf(peer.Tags).tags, object: &peer,
 		}
 		if sameDirection {
 			direction := vpcPeeringDirection{localVPC: vpc, remoteVPC: deref(peer.RemoteVpc)}
-			found.advise = direction.adviseImport
+			found.advise = direction.advise
 			return found
 		}
 		idMatch = found
@@ -121,36 +164,79 @@ func (d vpcPeeringDirection) summary(id string) string {
 	return fmt.Sprintf("The VPC peering %q already declares %q to %q", id, d.localVPC, d.remoteVPC)
 }
 
-func (d vpcPeeringDirection) recoveryAdvice(id, importID string) string {
-	return fmt.Sprintf("VPC %q already has peering %q to remote VPC %q. The API refuses another peering in "+
-		"this direction under any `id`. To manage it, set `id = %q`, or leave `id` out, then import it, %s:\n\n"+
-		"    terraform import <address> %s",
-		d.localVPC, id, d.remoteVPC, id, addressHint(ResourceName(vpcPeeringResourceSuffix)), importID)
+// recoveryAdvice says how to get to the peering that's there. otherToken is the
+// create token it carries, if that isn't the configured one.
+func (d vpcPeeringDirection) recoveryAdvice(id, uid, otherToken string) string {
+	taken := fmt.Sprintf("VPC %q already has peering %q to remote VPC %q. The API refuses another peering in "+
+		"this direction under any `id`. ", d.localVPC, id, d.remoteVPC)
+	if otherToken != "" {
+		return taken + "It carries another create token. " + otherTokenAdvice(id, uid, otherToken)
+	}
+	return taken + fmt.Sprintf("To manage it, take it over with these lines in the resource, and apply again:\n\n"+
+		"    id = %q\n%s", id, adoptLine(uid))
 }
 
-func (d vpcPeeringDirection) adviseImport(diags *diag.Diagnostics, id, importID string, asError bool) {
-	detail := d.recoveryAdvice(id, importID)
+func (d vpcPeeringDirection) advise(diags *diag.Diagnostics, key createKey, found ownedCreate, asError bool) {
+	otherToken := ""
+	if key.contradicts(found.token) {
+		otherToken = found.token
+	}
+	detail := fmt.Sprintf("This is about VPC peering %q. ", found.importID) + d.recoveryAdvice(found.id, found.uid, otherToken)
 	if asError {
-		diags.AddAttributeError(path.Root("id"), d.summary(id), redactDiagnosticText(detail))
+		diags.AddAttributeError(path.Root("id"), d.summary(found.id), redactDiagnosticText(detail))
 		return
 	}
-	diags.AddAttributeWarning(path.Root("id"), d.summary(id), redactDiagnosticText(importRecoveryTaintCaveat+detail))
+	diags.AddAttributeWarning(path.Root("id"), d.summary(found.id), redactDiagnosticText(importRecoveryTaintCaveat+detail))
 }
 
+// checkRemoteVPC only warns, because the VPC can go away under an unchanged
+// configuration, and `terraform destroy` makes this plan first. The apply
+// refuses the create.
 func (r *vpcPeeringResource) checkRemoteVPC(ctx context.Context, target clusterTarget, remote string, diags *diag.Diagnostics) {
+	why, err := r.missingRemoteVPC(ctx, plannedID{region: target.region, project: target.project}, remote)
+	if err != nil || why.none() {
+		return
+	}
+	r.meta.caches.missingRemoteVPCs.Store(remoteVPCURI(target, remote), struct{}{})
+	diags.AddAttributeWarning(path.Root(nameRemoteVPC), why.Summary, "Apply refuses this peering and sends nothing for it. "+why.Detail)
+}
+
+// missingRemoteVPC refuses a remote VPC in the peering's own project that isn't
+// there. The provider can't read one in another project.
+func (r *vpcPeeringResource) missingRemoteVPC(ctx context.Context, next plannedID, remote string) (createRefusal, error) {
+	target := next.target()
 	at, id, ok := remoteVPCTarget(target, remote)
 	inScope := ok && at == target
 	if !inScope || r.meta == nil || r.meta.Client == nil || vpcTeardownOf(r.meta).held(at, id) {
-		return
+		return createRefusal{}, nil
 	}
 	if _, pending := r.meta.caches.pendingVPCOwners.Load(at); pending {
-		return
+		return createRefusal{}, nil
 	}
-	_, resp, raw, err := vpcReader(r.meta, at, id)(ctx)
-	if err == nil && isNotFound(resp, raw) {
-		diags.AddAttributeError(path.Root(nameRemoteVPC), "Remote VPC not found",
-			fmt.Sprintf("VPC %q does not exist in project %q of region %q. If its owner's teardown started, "+
-				"run `terraform destroy` to finish it. Otherwise check the ID or reference the owning cluster or "+
-				"instance group's vpc attribute.", id, at.project, at.region))
+	return readMissingVPC(ctx, r.meta, at, id)
+}
+
+func readMissingVPC(ctx context.Context, meta *Meta, at clusterTarget, id string) (createRefusal, error) {
+	_, resp, raw, err := vpcReader(meta, at, id)(ctx)
+	if err != nil || !isNotFound(resp, raw) {
+		return createRefusal{}, err
 	}
+	return createRefusal{"Remote VPC not found", fmt.Sprintf("VPC %q does not exist in project %q of region %q. If its owner's teardown started, "+
+		"run `terraform destroy` to finish it. Otherwise check the ID or reference the owning cluster or "+
+		"instance group's vpc attribute.", id, at.project, at.region)}, nil
+}
+
+// refuseMissingRemoteVPC reads the remote VPC again if this apply's own plan of
+// the create didn't find it.
+func (r *vpcPeeringResource) refuseMissingRemoteVPC(ctx context.Context, target clusterTarget, remote string, diags *diag.Diagnostics) bool {
+	if _, missing := r.meta.caches.missingRemoteVPCs.Load(remoteVPCURI(target, remote)); !missing {
+		return false
+	}
+	at, id, _ := remoteVPCTarget(target, remote)
+	why, err := readMissingVPC(ctx, r.meta, at, id)
+	if err != nil || why.none() {
+		return false // The platform decides.
+	}
+	diags.AddAttributeError(path.Root(nameRemoteVPC), why.Summary, why.Detail)
+	return true
 }

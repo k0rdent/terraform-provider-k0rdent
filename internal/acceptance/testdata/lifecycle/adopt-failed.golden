@@ -5,75 +5,58 @@
 == terraform plan -out=adopt.tfplan
 exit 0
 requests:
-  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-failed -> 200
-  (repeated)
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
-  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions -> 200
-  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-failed/ssh-access -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-failed -> 200
 output:
-  planned_change k0rdent_kubernetes_cluster.test["lc-adopt-failed"] update
-  Plan: 1 to import, 0 to add, 1 to change, 0 to destroy.
-  warning [k0rdent_kubernetes_cluster.test["lc-adopt-failed"]] Adopt-only keeps the platform value for display_name
-    | This run keeps the platform value for `display_name`. Set `adopt_only = false` to apply a change to the cluster.
-  warning [k0rdent_kubernetes_cluster.test["lc-adopt-failed"]] Adopt-only keeps the platform value for node_pool
-    | This run keeps the platform value for `node_pool`. Set `adopt_only = false` to apply a change to the cluster.
-  warning [k0rdent_kubernetes_cluster.test["lc-adopt-failed"]] Adopt-only keeps a failed cluster
-    | This plan sends no create request. Recording the existing cluster does not repair it.
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The apply only records cluster "lc-adopt-failed"
+    | With `adopt_only`, it sends nothing. The platform reports the cluster as `failed`, with the UID <uid-1>. If this plan also destroys the cluster at another address, add a `moved` block first. Otherwise the apply deletes it there.
+  warning [k0rdent_kubernetes_cluster.test] Adopt-only doesn't send `display_name`
+    | The cluster's `display_name` differs from the configuration. This run leaves the cluster as it is. Set `adopt_only = false` to apply the change.
 plan:
-  k0rdent_kubernetes_cluster.test["lc-adopt-failed"] [update]  replace=null
-    unknown:
+  k0rdent_kubernetes_cluster.test [create]  replace=null
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest description kubernetes_version node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link ssh_access state storage_ceiling_gib tags tags_all uid vpc
 state:
   (no state)
 
 == terraform apply adopt.tfplan
 exit 0
 requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-failed -> 200
   (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-failed?includeStages=true -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-failed/ssh-access -> 200
 output:
-  planned_change k0rdent_kubernetes_cluster.test["lc-adopt-failed"] update
-  warning [k0rdent_kubernetes_cluster.test["lc-adopt-failed"]] Adopt-only keeps the platform value for display_name
-    | This run keeps the platform value for `display_name`. Set `adopt_only = false` to apply a change to the cluster.
-  warning [k0rdent_kubernetes_cluster.test["lc-adopt-failed"]] Adopt-only keeps the platform value for node_pool
-    | This run keeps the platform value for `node_pool`. Set `adopt_only = false` to apply a change to the cluster.
-  warning [k0rdent_kubernetes_cluster.test["lc-adopt-failed"]] Adopt-only keeps a failed cluster
-    | This plan sends no create request. Recording the existing cluster does not repair it.
-  warning [k0rdent_kubernetes_cluster.test["lc-adopt-failed"]] The adopted cluster is failed
+  planned_change k0rdent_kubernetes_cluster.test create
+  warning [k0rdent_kubernetes_cluster.test] The apply only records cluster "lc-adopt-failed"
+    | With `adopt_only`, it sends nothing. The platform reports the cluster as `failed`, with the UID <uid-1>. If this plan also destroys the cluster at another address, add a `moved` block first. Otherwise the apply deletes it there.
+  warning [k0rdent_kubernetes_cluster.test] Adopt-only doesn't send `display_name`
+    | The cluster's `display_name` differs from the configuration. This run leaves the cluster as it is. Set `adopt_only = false` to apply the change.
+  warning [k0rdent_kubernetes_cluster.test] Recorded cluster "lc-adopt-failed"
+    | With `adopt_only`, nothing was sent. The platform reports the cluster as `failed`, with the UID <uid-1>.
+  warning [k0rdent_kubernetes_cluster.test] The adopted cluster is failed
     | No create request was sent. Check the failed operation before using this cluster.
-  Apply complete! Resources: 1 imported, 0 added, 1 changed, 0 destroyed.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
 state:
-  data.k0rdent_kubernetes_clusters.recovery[0] status=""
-    clusters[0].cluster_ca_certificate = null
-    clusters[0].id = "lc-adopt-failed"
-    clusters[0].project = "demo"
-    clusters[0].region = "us-texas-1"
-    clusters[0].state = "failed"
-    clusters[0].uid = "<uid-2>"
-    id = "lc-adopt-failed"
-    project = null
-    region = null
-    state = null
-  k0rdent_kubernetes_cluster.test["lc-adopt-failed"] status=""
+  k0rdent_kubernetes_cluster.test status=""
     adopt_only = true
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-adopt-failed.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
-    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
-    display_name = "fake-create-fails"
+    display_name = "acceptance"
     id = "lc-adopt-failed"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
-    node_pool.control-plane.effective_taints = null
-    node_pool.control-plane.labels = null
-    node_pool.control-plane.node_count = 1
-    node_pool.control-plane.taints = null
     node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
     node_pool.gpu-workers.effective_taints[0].key = "accelerator"
     node_pool.gpu-workers.effective_taints[0].value = null
@@ -97,16 +80,16 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts.create = "3h"
     timeouts.delete = null
     timeouts.update = null
-    uid = "<uid-2>"
+    uid = "<uid-1>"
     vpc = "vpc-lc-adopt-failed"
-    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
-    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>","tagDigest":"<digest-1>"}
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
-    private uid = "<uid-2>"
+    private taken_over = "<takeover-1>"
+    private uid = "<uid-1>"
     identity {"id":"lc-adopt-failed","project":"demo","region":"us-texas-1"}

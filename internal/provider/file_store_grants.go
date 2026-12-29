@@ -135,6 +135,13 @@ func (v grantVerdicts) planDiagnostics(replacing bool) diag.Diagnostics {
 	return diags
 }
 
+func grantsRefusedBy(store *filestore.FileStore, configured []string) diag.Diagnostics {
+	if store == nil || len(configured) == 0 {
+		return nil
+	}
+	return ungrantableGroupErrors(store.ConsumerStatus.UngrantableGroups(configured))
+}
+
 func ungrantableGroupErrors(refs []string) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for _, ref := range refs {
@@ -199,11 +206,4 @@ func writeRefused(ctx context.Context, private privateWriter, marker refusedRese
 		return refusedDriftKey.clear(ctx, private)
 	}
 	return refusedDriftKey.set(ctx, private, marker)
-}
-
-func grantsRefusedBy(store *filestore.FileStore, configured []string) diag.Diagnostics {
-	if store == nil || len(configured) == 0 {
-		return nil
-	}
-	return ungrantableGroupErrors(store.ConsumerStatus.UngrantableGroups(configured))
 }

@@ -2,6 +2,7 @@
 package fake
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -186,6 +187,7 @@ func newHandlerWithLog(s *state, secrets runSecrets, port string, shutdown func(
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/credentials/{id}/{action}", secrets.owner(s.sshKeyHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/clusters/{id}/endpoint/{action}", secrets.owner(s.clusterEndpointHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/file-stores/{id}/absolute-self-link", secrets.owner(s.fileStoreAbsoluteLinkHarness))
+	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/file-stores/{id}/usage/{gib}", secrets.owner(s.fileStoreUsageHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/vpcs/{id}/drop", secrets.owner(s.dropVPCHarness))
 	mux.HandleFunc("POST /_harness/owned-vpc-list-empty/{count}", secrets.owner(s.emptyOwnedVPCListHarness))
 	counts := newRequestCounts()
@@ -363,6 +365,7 @@ type cluster struct {
 	markedMachines map[string]bool // set only by unit tests
 	id             string
 	uid            string
+	createdAt      string // when its create started
 	project        string
 	ct             fakeClusterType
 	version        fakeVersion // the bound version
@@ -1498,7 +1501,9 @@ func (s *state) createCluster(w http.ResponseWriter, r *http.Request) {
 		c.tagsSent = true
 		c.tags = *body.Tags
 	}
-	c.start("provisioning the cluster", "reserving-hardware", "provisioning-nodes", "bootstrapping-control-plane", joiningWorkers)
+	// Only a create has the stages deploying-cluster and bootstrapping-cluster.
+	c.start("provisioning the cluster", "reserving-hardware", "deploying-cluster", "bootstrapping-cluster", joiningWorkers)
+	c.createdAt = c.op.startedAt
 	clusterKind.put(o, "", id, c)
 	o.vpcForOwner("cluster", id, c.uid)
 
@@ -2155,7 +2160,7 @@ func (s *state) clusterBody(region string, c *cluster, read bool) map[string]any
 		"securityGroups":  append([]string{}, c.securityGroups...),
 		"selfLink":        clusterPath(region, c.project, c.id),
 		"uid":             c.uid,
-		"createdAt":       fixedTime,
+		"createdAt":       cmp.Or(c.createdAt, fixedTime),
 		"updatedAt":       fixedTime,
 		"health":          clusterHealth(c),
 		"clusterTypeName": c.ct.displayName,
@@ -2517,8 +2522,8 @@ func (s *state) getInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	serveObject(s, w, r, instanceGroupKind, groupBody)
 }
 
-// Every write to the group's row moves its updatedAt, the ones that change
-// nothing a read shows included.
+// advanceGroup simulates writes to the group row by advancing its revision.
+// Each write changes updatedAt even if a read shows no other change.
 func advanceGroup(o *objects, g *instanceGroup) (bool, error) {
 	if g.state == "active" {
 		if g.recheckMembers {
@@ -2547,7 +2552,8 @@ func advanceGroup(o *objects, g *instanceGroup) (bool, error) {
 	return false, nil
 }
 
-// settleOperation ends the running create or scale the way the display name asks for.
+// settleOperation completes the create or scale using the outcome specified by
+// the display name.
 func (g *instanceGroup) settleOperation(o *objects) {
 	switch {
 	case g.state == "creating" && g.settleGroupCreateFailure():
@@ -2780,8 +2786,8 @@ func (g *instanceGroup) provision() {
 	g.provisioning = nil
 }
 
-// refusesScale answers a scale that the group's state or its display name refuses
-// before the request's pools and instances are looked at.
+// refusesScale rejects a scale based on the group's state or display name
+// before checking the requested pools and instances.
 func (g *instanceGroup) refusesScale(w http.ResponseWriter) bool {
 	if g.state != "active" {
 		scaleConflict(w, g.displayName, "CONFLICT_IN_USE",
@@ -2805,7 +2811,7 @@ func (g *instanceGroup) refusesScale(w http.ResponseWriter) bool {
 	return false
 }
 
-// refuseOverQuota answers a grow that the project's node quota refuses.
+// refuseOverQuota rejects growth that would exceed the project's node quota.
 func (g *instanceGroup) refuseOverQuota(w http.ResponseWriter, project string, increase int32) {
 	var used int32
 	for _, size := range g.held {

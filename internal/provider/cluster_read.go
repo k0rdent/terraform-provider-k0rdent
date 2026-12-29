@@ -12,23 +12,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-func (c clusterRefresh) keepReadReceipt(ctx context.Context, state *clusterModel) {
-	from, to, uid, prior, ds := c.req.Private, c.resp.Private, c.h.uid, c.prior, &c.resp.Diagnostics
-	receipt, hasReceipt := ownershipReceiptKey.get(ctx, from)
-	if uid == "" && !hasReceipt && prior.CreateReceiptDigest.ValueString() == "" {
-		receipt = state.ownershipReceipt
-		recordOwnershipReceipt(ctx, to, receipt, ds)
-	}
-	if receipt != "" && prior.CreateReceiptDigest.ValueString() == "" {
-		state.CreateReceiptDigest = types.StringValue(receiptDigest(receipt))
-	}
-}
-
-var clusterReplacedKey = privateKey[bool]{"cluster_replaced", "the cluster UID mismatch"}
-
 func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	defer recordOptIn(ctx, req.State, &resp.State, &resp.Diagnostics)
-	defer recordTokenDigest(ctx, resp.Private, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
 	prior := decodeModel[clusterModel](ctx, req.State.Get, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
@@ -39,43 +24,47 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
+	if emptyRow(ctx, prior, req.Private) {
+		resp.State.RemoveResource(ctx)
+		return
+	}
 	h := heldCluster{r.meta.Client, target, prior.ID.ValueString(), cmp.Or(heldUID(ctx, req.Private), prior.UID.ValueString())}
 	importing := explicitImport(ctx, req.Private)
 	if h.uid == "" && !importing {
-		resp.Diagnostics.AddError("Cluster ownership is missing", errMissingProof.Error())
+		resp.Diagnostics.AddError("Cluster ownership is missing", errMissingHeldUID(scopedImportID(target)(h.id), "id").Error())
 		return
 	}
-	record := loadCreateRecord(ctx, req.Private, h.uid)
+	defer r.meta.countRefresh(ctx, h.uid, req, resp)()
+	defer r.meta.expectPlan(ctx, projectScoped(clusterResourceSuffix), resp)
 	a := h.get(ctx)
 	refresh := clusterRefresh{r: r, h: h, prior: prior, req: req, resp: resp}
-	if !refresh.acceptAnswer(ctx, a, record) {
+	if refresh.acceptAnswer(ctx, a) {
+		refresh.record(ctx, a)
+	}
+}
+
+// record saves what the platform answered for the row's cluster.
+func (c clusterRefresh) record(ctx context.Context, a clusterAnswer) {
+	r, prior, req, resp := c.r, c.prior, c.req, c.resp
+	if !c.bindRefresh(ctx, a) {
 		return
 	}
-	recorded, owned := refresh.refreshClusterPin(ctx, a, importing)
-	if !recorded {
-		return
-	}
+	record := c.provenFailure(ctx, loadCreateRecord(ctx, req.Private, c.h.uid), a)
 	state, diags := r.model(ctx, clusterObservationAt{a.target, a.cluster}, prior, false, resp.Private)
 	if resp.Diagnostics.Append(diags...); resp.Diagnostics.HasError() {
 		return
 	}
-	refresh.refreshVersionIntent(ctx, &state)
-	refresh.keepReadReceipt(ctx, &state)
-	if importing {
-		// A list read has no private data to copy the digest from.
-		state.CreateTokenDigest = types.StringValue(tokenDigest(state.createToken))
-	}
-	resp.Diagnostics.Append(recordUID(ctx, resp.Private, a.uid)...)
+	c.refreshVersionIntent(ctx, &state)
+	state.CreateTokenDigest = types.StringValue(tokenDigest(state.createToken))
+	state.TakeoverShrink = types.StringNull()
 	if prior.ClusterType.IsNull() {
-		state.ClusterType = importedClusterTypeRef(ctx, r.meta, target.region, state.ClusterType)
+		state.ClusterType = importedClusterTypeRef(ctx, r.meta, c.h.target.region, state.ClusterType)
 	}
-	refresh.refreshSSHAccess(ctx, &state)
+	c.refreshSSHAccess(ctx, &state)
 	resp.Diagnostics.Append(recordFailed(ctx, resp.Private, state.State.ValueString(), state.failed)...)
-	if owned {
-		refreshGroupsExecution(ctx, req, resp, a.snapshot())
-		recordClusterRefreshMarker(ctx, req.Private, resp, state.State.ValueString())
-	}
-	if owned && resp.Private != nil && a.uid != "" {
+	refreshGroupsExecution(ctx, req, resp, a.snapshot())
+	recordClusterRefreshMarker(ctx, req.Private, resp, state.State.ValueString())
+	if resp.Private != nil {
 		resp.Diagnostics.Append(record.saveRead(ctx, req.Private, resp.Private, a.snapshot(), state.createToken)...)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
@@ -114,16 +103,13 @@ func (c clusterRefresh) refreshSSHAccess(ctx context.Context, state *clusterMode
 	}
 }
 
-func (c clusterRefresh) acceptAnswer(ctx context.Context, a clusterAnswer, record createRecord) bool {
+func (c clusterRefresh) acceptAnswer(ctx context.Context, a clusterAnswer) bool {
 	h, prior, req, resp := c.h, c.prior, c.req, c.resp
 	switch a.kind {
 	case clusterAnother:
-		reportClusterReplacement(h, prior, record, a, &resp.Diagnostics)
-		droppedFor.Store(h.id, a.uid)
-		// Core discards refresh warnings during destroy. Keep the original
-		// identity so Delete can verify it again and report the mismatch.
-		resp.Diagnostics.Append(clusterReplacedKey.set(ctx, resp.Private, true)...)
-		resp.State = req.State
+		reportClusterReplacement(h, a, &resp.Diagnostics)
+		resp.Diagnostics.Append(unsettledCreateKey.clear(ctx, resp.Private)...)
+		resp.State.RemoveResource(ctx)
 		return false
 	case clusterGone:
 		resp.Diagnostics.Append(unsettledCreateKey.clear(ctx, resp.Private)...)
@@ -136,7 +122,6 @@ func (c clusterRefresh) acceptAnswer(ctx context.Context, a clusterAnswer, recor
 		addAPIError(&resp.Diagnostics, "read the cluster", a.response, a.raw, a.transport)
 		return false
 	}
-	resp.Diagnostics.Append(clusterReplacedKey.clear(ctx, resp.Private)...)
 	return true
 }
 

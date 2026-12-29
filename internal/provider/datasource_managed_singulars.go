@@ -353,7 +353,7 @@ func (d *vpcPeeringDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			"vpc":            requiredDataSourceID("The VPC the peering is read from. A peering is addressed under one of its two VPCs."),
 			nameRegion:       dataSourceRegionAttribute(),
 			nameProject:      dataSourceProjectAttribute(),
-			"local_vpc":      computedString("The VPC this peering is defined on."),
+			nameLocalVPC:     computedString("The VPC this peering is defined on."),
 			nameRemoteVPC:    computedString("The VPC on the other side."),
 			nameDisplayName:  readDisplayNameAttribute(),
 			nameDescription:  readDescriptionAttribute(),

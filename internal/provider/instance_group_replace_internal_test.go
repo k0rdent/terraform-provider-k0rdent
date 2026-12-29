@@ -158,11 +158,10 @@ func TestInstanceGroupReplacementModelRecovery(t *testing.T) {
 func checkInstanceGroupReplacementModel(t *testing.T, late bool) {
 	t.Helper()
 	const (
-		region        = "us-texas-1"
-		project       = "demo"
-		id            = "replacement-model-group"
-		collection    = "/v1/regions/" + region + "/projects/" + project + "/compute/instance-groups"
-		importCommand = "terraform import <address> " + region + "/" + project + "/" + id
+		region     = "us-texas-1"
+		project    = "demo"
+		id         = "replacement-model-group"
+		collection = "/v1/regions/" + region + "/projects/" + project + "/compute/instance-groups"
 	)
 	platform := startReplacementFake(t)
 	seed := replacementGroupRun(t, platform, platform.URL, id, 1, 1, true)
@@ -190,14 +189,14 @@ func checkInstanceGroupReplacementModel(t *testing.T, late bool) {
 
 	for _, run := range []*protocolRun{replacement, replacementGroupRun(t, platform, platform.URL, id, 2, 0, false)} {
 		plan := run.plan(null, nil)
-		if got := strings.Join(plan.warnings, "\n"); !strings.Contains(got, importCommand) {
-			t.Errorf("retry plan warnings = %q, want %q", got, importCommand)
+		if got := strings.Join(plan.warnings, "\n"); !strings.Contains(got, adoptLine(uid)) {
+			t.Errorf("retry plan warnings = %q, want %q", got, adoptLine(uid))
 		}
 	}
 	refused := replacement.apply(t.Context(), null, replacement.plan(null, nil))
 	if !refused.state.IsNull() || len(diagnosticErrors(refused.diags)) == 0 ||
-		!strings.Contains(protoDiagText(refused.diags), importCommand) {
-		t.Fatalf("retry must refuse adoption and show the import command: %s", protoDiagText(refused.diags))
+		!strings.Contains(protoDiagText(refused.diags), adoptLine(uid)) {
+		t.Fatalf("retry must refuse adoption and give the `adopt_uid` line: %s", protoDiagText(refused.diags))
 	}
 	if got := replacementUID(t, platform, collection+"/"+id); got != uid {
 		t.Fatalf("retry changed UID from %q to %q", uid, got)

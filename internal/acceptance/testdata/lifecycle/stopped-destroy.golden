@@ -6,9 +6,10 @@
 exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stopped-destroy -> 404
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stopped-destroy -> 404
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-deletes-slowly","id":"lc-stopped-destroy","nodePools":[{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stopped-destroy -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stopped-destroy/runtime/events?limit=500 -> 200
@@ -25,12 +26,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-stopped-destroy.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -61,6 +62,7 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts.create = null
     timeouts.delete = "1s"
     timeouts.update = null
@@ -70,7 +72,6 @@ state:
     private cluster_unmanaged_pool_counts = {"control-plane":1}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -105,12 +106,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-stopped-destroy.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -141,6 +142,7 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts.create = null
     timeouts.delete = "1s"
     timeouts.update = null
@@ -149,8 +151,9 @@ state:
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_unmanaged_pool_counts = {"control-plane":1}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private delete_planned = "<uid-3>"
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
+    private leave_object = 0
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -172,12 +175,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-stopped-destroy.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -208,6 +211,7 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts.create = null
     timeouts.delete = "2m"
     timeouts.update = null
@@ -215,8 +219,8 @@ state:
     vpc = "vpc-lc-stopped-destroy"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private delete_planned = "<uid-3>"
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"

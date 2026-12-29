@@ -15,12 +15,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -55,13 +55,13 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-guard-import-unknown-and-taint"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_unmanaged_pool_counts = {}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
@@ -80,12 +80,12 @@ plan:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -120,13 +120,13 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-guard-import-unknown-and-taint"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_unmanaged_pool_counts = {}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
@@ -151,12 +151,12 @@ plan:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -191,13 +191,13 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-guard-import-unknown-and-taint"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_unmanaged_pool_counts = {}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
@@ -225,12 +225,12 @@ plan:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -265,13 +265,13 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-guard-import-unknown-and-taint"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_unmanaged_pool_counts = {}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
@@ -285,12 +285,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -325,54 +325,47 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-guard-import-unknown-and-taint"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_unmanaged_pool_counts = {}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
 
 == terraform plan -out=tainted.tfplan
-exit 1
+exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint/ssh-access -> 200
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
 output:
-  Plan: 0 to add, 0 to change, 0 to destroy.
-  error [k0rdent_kubernetes_cluster.test] A cluster named "lc-guard-import-unknown-and-taint" already exists
-    | The platform reports cluster "lc-guard-import-unknown-and-taint" as `active`, and it carries no create token from this provider. This plan would create it, so the provider can't tell this state's tainted copy of it from a second cluster under an id that's taken.
+  planned_change k0rdent_kubernetes_cluster.test replace tainted
+  Plan: 1 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] A cluster named "lc-guard-import-unknown-and-taint" already exists
+    | The platform reports cluster "lc-guard-import-unknown-and-taint" as `active`, and it carries no create token from this provider. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy cluster delete can request cancellation or wait under `on_destroy_busy`. Either can time out. To keep a tainted row, verify its UID and run `terraform untaint <address>` before applying again. If this state doesn't hold it, applying refuses the create with "already exists" and deletes nothing.
     |
-    | If this state holds a tainted row, verify its UID before using these commands to keep it, replacing <address> with this resource's address, such as k0rdent_kubernetes_cluster.example:
+    | If another configuration or workspace manages it, choose another `id` for this one. If none does, take it over with this line in the resource, and apply again:
     |
-    |     terraform untaint <address>
-    |     terraform apply
-    |
-    | If this state should manage it and doesn't yet, import it with `terraform import <address> us-texas-1/demo/lc-guard-import-unknown-and-taint`. Otherwise choose another `id`. If this state already holds it and should be replaced, set `allow_replace = true` on this resource. Nothing was sent: the plan was refused.
-    |
-    | `terraform destroy` runs this plan first to refresh state, so it's refused too while this state holds the cluster tainted. To destroy it, verify its UID and confirm this state owns it before untainting it.
-    |
-    |     terraform untaint <address>
-    |     terraform destroy
-    |
-    | Skipping refresh can still destroy a held cluster.
+    |     adopt_uid = "<uid-2>"
 plan:
+  k0rdent_kubernetes_cluster.test [delete create] replace_because_tainted replace=null
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels self_link state uid vpc
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -407,13 +400,13 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-guard-import-unknown-and-taint"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_unmanaged_pool_counts = {}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
@@ -425,12 +418,12 @@ output:
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -465,13 +458,13 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-guard-import-unknown-and-taint"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_unmanaged_pool_counts = {}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}

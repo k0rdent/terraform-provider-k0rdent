@@ -34,18 +34,19 @@ func TestAccInstanceGroup_RefusesInterruptedReplacementWithoutToken(t *testing.T
 	c := newCLIRunWithConfig(t, func() string { return pipelineFastMirror.rc(t) })
 	gate := newReplacementAdmissionGate(t, collection)
 	c.addEnv("K0RDENT_ENDPOINT", gate.URL)
+	adopt := ""
 	write := func(cpu, gpu int, allowReplace bool) {
 		c.write(fmt.Sprintf(`
 resource %q "test" {
   id            = %q
   allow_replace = %t
-  cluster_type  = %q
+%s  cluster_type  = %q
   node_pool = {
     cpu-workers = { size = %d }
     gpu-workers = { size = %d }
   }
 }
-`, instanceGroupType, id, allowReplace, "/v1/regions/"+accRegion+"/compute/cluster-types/mixed-cpu-gpu", cpu, gpu))
+`, instanceGroupType, id, allowReplace, adopt, "/v1/regions/"+accRegion+"/compute/cluster-types/mixed-cpu-gpu", cpu, gpu))
 	}
 	write(1, 1, true)
 	c.must("init", "-input=false")
@@ -116,7 +117,7 @@ resource %q "test" {
 		write(2, 0, allowReplace)
 		plan := c.must("plan")
 		mustSay(t, fmt.Sprintf("retry plan with allow_replace=%t", allowReplace), plan,
-			"1 to add, 0 to change, 0 to destroy", "terraform import <address> "+importID)
+			"1 to add, 0 to change, 0 to destroy", "take it over with", adoptLine(uid))
 	}
 	write(2, 0, true)
 	if got := gate.posts.Load(); got != posts {
@@ -126,9 +127,9 @@ resource %q "test" {
 	if code != 1 {
 		t.Fatalf("retry apply exited %d, want 1:\n%s", code, out)
 	}
-	mustSay(t, "retry apply", out, "409 Conflict", "terraform import <address> "+importID)
-	if got := gate.posts.Load(); got != posts+1 {
-		t.Fatalf("retry sent %d create requests, want one", got-posts)
+	mustSay(t, "retry apply", out, "already exists", "take it over with", adoptLine(uid))
+	if got := gate.posts.Load(); got != posts {
+		t.Fatalf("retry sent %d create requests, want none", got-posts)
 	}
 	requireNoManagedState(t, c)
 	if got := replacementStoredUID(t, collection+"/"+id, http.StatusOK); got != uid {
@@ -137,6 +138,23 @@ resource %q "test" {
 	if got := gate.mutations.Load(); got != mutations {
 		t.Fatalf("retry sent %d other writes before import", got-mutations)
 	}
+
+	// Following the advice recovers the group. An import still does too.
+	adopt = "  " + adoptLine(uid) + "\n"
+	write(2, 0, true)
+	mustSay(t, "apply with the UID", c.must("apply", "-auto-approve"), "1 added, 0 changed, 0 destroyed")
+	c.step("plan after the takeover", 0, "No changes", "plan", "-detailed-exitcode")
+	mustSay(t, "adopted state", c.must("state", "show", address), uid)
+	if got := gate.mutations.Load(); got != mutations || gate.posts.Load() != posts {
+		t.Fatalf("the takeover sent %d writes and %d creates, want none", got-mutations, gate.posts.Load()-posts)
+	}
+	adopt = ""
+	write(2, 0, true)
+	c.step("remove adopt_uid", 0, "0 added, 1 changed, 0 destroyed", "apply", "-auto-approve")
+	if got := gate.mutations.Load(); got != mutations || gate.posts.Load() != posts {
+		t.Fatalf("removing adopt_uid sent %d writes and %d creates, want none", got-mutations, gate.posts.Load()-posts)
+	}
+	c.must("state", "rm", address)
 	c.must("import", address, importID)
 	c.destroyOnCleanup()
 	mustSay(t, "imported state", c.must("state", "show", address), uid)

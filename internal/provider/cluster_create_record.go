@@ -16,6 +16,7 @@ type createRecord struct {
 	UID         string    `json:"uid"`
 	Execution   string    `json:"execution,omitempty"`
 	CompletedAt time.Time `json:"completedAt,omitzero"`
+	Cancelled   bool      `json:"cancelled,omitempty"`
 	TokenSent   bool      `json:"tokenSent,omitempty"`
 	TagDigest   string    `json:"tagDigest,omitempty"`
 }
@@ -78,7 +79,7 @@ func recoverLegacyCreateRecord(ctx context.Context, private privateState, record
 	}
 	legacy := legacyCreateRecord(ctx, private, record.UID)
 	if legacy.pending() {
-		legacy.CompletedAt = now.completed
+		legacy.end(now)
 	}
 	if !legacy.failed() || !legacy.matchesOperation(now) {
 		return record
@@ -87,7 +88,7 @@ func recoverLegacyCreateRecord(ctx context.Context, private privateState, record
 		record.Execution = legacy.Execution
 	}
 	if record.CompletedAt.IsZero() {
-		record.CompletedAt = legacy.CompletedAt
+		record.CompletedAt, record.Cancelled = legacy.CompletedAt, legacy.Cancelled
 	}
 	record.TokenSent = record.TokenSent || legacy.TokenSent
 	if record.TagDigest == "" {
@@ -124,7 +125,7 @@ func (r createRecord) saveRead(ctx context.Context, prior privateState, private 
 }
 
 func (r createRecord) saveSuccess(ctx context.Context, private privateWriter) diag.Diagnostics {
-	r.Execution, r.CompletedAt = "", time.Time{}
+	r.forget()
 	diags := r.save(ctx, private)
 	if !diags.HasError() {
 		diags.Append(legacyPendingCreateKey.clear(ctx, private)...)
@@ -166,16 +167,22 @@ func (r createRecord) matches(now clusterNow) bool {
 }
 
 func (r createRecord) matchesOperation(now clusterNow) bool {
-	if now.state != k0rdent.ClusterStateFailed {
-		return false
-	}
-	sameOperation := now.execution == r.Execution && now.completed.Equal(r.CompletedAt)
-	return sameOperation && now.status == k0rdent.OperationStatusFailed && now.reason != string(k0rdent.StateReasonCANCELLED)
+	sameEnd := now.completed.Equal(r.CompletedAt) && now.cancelled() == r.Cancelled
+	return now.endedFailed() && now.execution == r.Execution && sameEnd
+}
+
+// end records how the create's operation ended.
+func (r *createRecord) end(now clusterNow) {
+	r.CompletedAt, r.Cancelled = now.completed, now.cancelled()
+}
+
+func (r *createRecord) forget() {
+	r.Execution, r.CompletedAt, r.Cancelled = "", time.Time{}, false
 }
 
 func (r *createRecord) forgetFailure() {
 	if r.failed() {
-		r.Execution, r.CompletedAt = "", time.Time{}
+		r.forget()
 	}
 }
 
@@ -187,8 +194,4 @@ func (r *createRecord) observeTag(uid, token string) {
 
 func (r createRecord) recoversUnattended(onCreateTimeout types.String) bool {
 	return onCreateTimeout.ValueString() == createTimeoutKeeps || r.TokenSent
-}
-
-func (r createRecord) matchesToken(token string) bool {
-	return r.TagDigest != "" && r.TagDigest == tokenDigest(token)
 }

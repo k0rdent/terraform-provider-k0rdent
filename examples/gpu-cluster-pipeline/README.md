@@ -89,9 +89,8 @@ in the environment.
 This example assumes the runner keeps its state. If your pipeline needs to
 destroy a cluster after a runner loses its state, use the
 [recovery module](../../docs/guides/import.md#recover-a-cluster-after-a-lost-runner)
-from the first apply. Keep a unique `create_token` for that deployment and
-set `on_create_timeout = "keep"`. A token generated after the runner fails
-cannot prove which cluster the runner created.
+from the first apply. Keep a unique `create_token` for that deployment. A token
+generated after the runner fails cannot prove which cluster the runner created.
 
 ```sh
 terraform init

@@ -35,7 +35,7 @@ func TestAccInterruptedReplacement_FileStoreWarnsBeforeApply(t *testing.T) {
 		}),
 		importID:   scopedImport(id),
 		guarded:    true,
-		planImport: true,
+		planAdopts: true,
 		config: func(replacement, allow bool) string {
 			shareType := "general"
 			if replacement {
@@ -64,7 +64,7 @@ func TestAccInterruptedReplacement_ProjectWarnsBeforeApply(t *testing.T) {
 		importID:        accOrg + "/" + id,
 		guarded:         true,
 		explicitReplace: true,
-		planImport:      true,
+		planAdopts:      true,
 		config: func(_, allow bool) string {
 			return fmt.Sprintf(`
 resource %q "test" {
@@ -123,7 +123,7 @@ func TestAccInterruptedReplacement_NetworkRefusesWithoutToken(t *testing.T) {
 		importID:        scopedImport(id),
 		guarded:         true,
 		explicitReplace: true,
-		planImport:      true,
+		planAdopts:      true,
 		config: func(_, allow bool) string {
 			return fmt.Sprintf(`
 resource %q "test" {
@@ -149,7 +149,7 @@ func TestAccInterruptedReplacement_SubnetRefusesWithoutToken(t *testing.T) {
 		importID:        scopedImport(network) + "/" + id,
 		guarded:         true,
 		explicitReplace: true,
-		planImport:      true,
+		planAdopts:      true,
 		config: func(_, allow bool) string {
 			return fmt.Sprintf(`
 resource %q "parent" {
@@ -179,7 +179,7 @@ func TestAccInterruptedReplacement_SecurityGroupRefusesWithoutToken(t *testing.T
 		}),
 		importID:        scopedImport(id),
 		explicitReplace: true,
-		planImport:      true,
+		planAdopts:      true,
 		config: func(_, _ bool) string {
 			return securityGroupConfig(id, false)
 		},
@@ -192,13 +192,13 @@ func TestAccInterruptedReplacement_TaintedHeldObjectPlansReplace(t *testing.T) {
 	const subnetNetwork = subnetID + "-net"
 	const peeringID = "acc-tainted-held-peering"
 	const peeringOwner = peeringID + "-owner"
-	const generatedPeeringOwner = "acc-tainted-held-generated-peering-owner"
+	const derivedPeeringOwner = "acc-tainted-held-derived-peering-owner"
 	for _, tc := range []struct {
-		name, address, importID, config string
-		generated                       bool
+		name, address, config string
+		derived               bool
 	}{
 		{
-			name: "file_store", address: fileStoreAddr, importID: scopedImport("acc-tainted-held-store"),
+			name: "file_store", address: fileStoreAddr,
 			config: fmt.Sprintf(`
 resource %q "test" {
   id            = %q
@@ -209,7 +209,7 @@ resource %q "test" {
 `, fileStoreType, "acc-tainted-held-store"),
 		},
 		{
-			name: "network", address: networkAddr, importID: scopedImport("acc-tainted-held-network"),
+			name: "network", address: networkAddr,
 			config: fmt.Sprintf(`
 resource %q "test" {
   id   = %q
@@ -218,7 +218,7 @@ resource %q "test" {
 `, networkType, "acc-tainted-held-network"),
 		},
 		{
-			name: "subnet", address: subnetAddr, importID: scopedImport(subnetNetwork) + "/" + subnetID,
+			name: "subnet", address: subnetAddr,
 			config: fmt.Sprintf(`
 resource %q "parent" {
   id   = %q
@@ -234,27 +234,22 @@ resource %q "test" {
 				"/v1/regions/"+accRegion+"/networking/address-pools/"+accAddressPool),
 		},
 		{
-			name: "vpc_peering", address: peeringAddr, importID: scopedImport("vpc-"+peeringOwner) + "/" + peeringID,
+			name: "vpc_peering", address: peeringAddr,
 			config: peeringConfig(peeringOwner, peeringID,
 				"/v1/regions/"+accRegion+"/projects/other/networking/vpcs/vpc-inference"),
 		},
 		{
-			name: "vpc_peering_generated_id", address: peeringAddr, generated: true,
-			importID: scopedImport("vpc-"+generatedPeeringOwner) + "/",
-			config: strings.Replace(peeringConfig(generatedPeeringOwner, peeringID,
+			name: "vpc_peering_derived_id", address: peeringAddr, derived: true,
+			config: strings.Replace(peeringConfig(derivedPeeringOwner, peeringID,
 				"/v1/regions/"+accRegion+"/projects/other/networking/vpcs/vpc-inference"),
-				fmt.Sprintf("  id         = %q\n", peeringID), "", 1) + fmt.Sprintf(`
-output "peering_id" {
-  value = %s.test.id
-}
-`, peeringType),
+				fmt.Sprintf("  id         = %q\n", peeringID), "  create_token = \"acc-tainted-held-token\"\n", 1),
 		},
 		{
-			name: "security_group", address: securityGroupAddr, importID: scopedImport("acc-tainted-held-group"),
+			name: "security_group", address: securityGroupAddr,
 			config: securityGroupConfig("acc-tainted-held-group", false),
 		},
 		{
-			name: "project", address: projectType + ".test", importID: accOrg + "/acc-tainted-held-project",
+			name: "project", address: projectType + ".test",
 			config: fmt.Sprintf(`
 resource %q "test" {
   id              = %q
@@ -268,14 +263,11 @@ resource %q "test" {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeOnly(t, "the tainted replacement plan needs the local fake")
 			c := newCLIRunWithConfig(t, func() string { return pipelineFastMirror.rc(t) })
-			c.write(tc.config)
+			c.write(formatHCL(tc.config))
 			c.must("init", "-input=false")
 			c.must("apply", "-auto-approve")
 			c.destroyOnCleanup()
-			importID := tc.importID
-			if tc.generated {
-				importID += strings.TrimSpace(c.must("output", "-raw", "peering_id"))
-			}
+			uid := c.cliInstance(tc.address).Attributes.UID
 			c.must("taint", tc.address)
 			plan := c.must("plan")
 			taintLine := "# " + tc.address + " " + taintedReplaced(t)
@@ -284,10 +276,12 @@ resource %q "test" {
 			}) {
 				t.Errorf("tainted held object plan is missing the line %q:\n%s", taintLine, plan)
 			}
-			mustSay(t, "tainted held object plan", plan,
-				"If this state holds it tainted, Terraform plans to replace it.",
-				"If this state doesn't hold it, applying fails with \"already exists\" and deletes nothing.",
-				"terraform import <address> "+importID)
+			advice := []string{"If this state holds it tainted, Terraform plans to replace it.",
+				"If this state doesn't hold it, applying fails with \"already exists\" and deletes nothing.", adoptLine(uid)}
+			if tc.derived {
+				advice = []string{"An object already exists at the derived ID", "This includes a tainted resource"}
+			}
+			mustSay(t, "tainted held object plan", plan, advice...)
 			mustNotSay(t, "tainted held object plan", plan, "A create from empty state fails when this id is in use.")
 		})
 	}
@@ -305,7 +299,7 @@ func TestAccInterruptedReplacement_VPCPeeringRefusesWithoutToken(t *testing.T) {
 		parentAddress:   clusterAddr,
 		importID:        scopedImport("vpc-"+owner) + "/" + id,
 		explicitReplace: true,
-		planImport:      true,
+		planAdopts:      true,
 		config: func(_, _ bool) string {
 			return peeringConfig(owner, id, "/v1/regions/"+accRegion+"/projects/other/networking/vpcs/vpc-inference")
 		},
@@ -340,7 +334,7 @@ func TestAccInterruptedReplacement_ClusterRefusesWithoutToken(t *testing.T) {
 		importID:        scopedImport(id),
 		guarded:         true,
 		explicitReplace: true,
-		planImport:      true,
+		planAdopts:      true,
 		config: func(_, allow bool) string {
 			return strings.Replace(clusterConfig(id, 1), "  node_pool",
 				fmt.Sprintf("\n  allow_replace = %t\n\n  node_pool", allow), 1)
@@ -353,7 +347,7 @@ type interruptedReplacement struct {
 	parentAddress           string
 	guarded                 bool
 	explicitReplace         bool
-	planImport              bool
+	planAdopts              bool
 	recovers                bool
 	mismatchedConfig        func(string) string
 	config                  func(replacement, allow bool) string
@@ -451,8 +445,8 @@ func verifyInterruptedReplacement(t *testing.T, test interruptedReplacement) {
 		plan := c.must("plan")
 		t.Logf("retry plan with allow_replace=%t create addresses=%v", allow, plannedCreateAddresses(plan))
 		mustSay(t, fmt.Sprintf("retry plan with allow_replace=%t", allow), plan, "1 to add, 0 to change, 0 to destroy")
-		if !test.recovers && test.planImport {
-			mustSay(t, "retry plan import command", plan, "terraform import <address> "+test.importID)
+		if !test.recovers && test.planAdopts {
+			mustSay(t, "retry plan advice", plan, "take it over with", adoptLine(uid))
 		}
 	}
 	if test.recovers {
@@ -484,15 +478,25 @@ func verifyInterruptedReplacement(t *testing.T, test interruptedReplacement) {
 	if code != 1 {
 		t.Fatalf("retry apply exited %d, want 1:\n%s", code, out)
 	}
-	mustSay(t, "retry apply", out, "409 Conflict", "terraform import <address> "+test.importID)
-	if got := gate.posts.Load(); got != posts+1 {
-		t.Fatalf("retry sent %d create requests, want one", got-posts)
-	}
+	mustSay(t, "retry apply", out, "already exists", "take it over with", adoptLine(uid))
 	requireUnboundReplacement(t, c, test.address)
-	if got := replacementStoredUID(t, test.path, http.StatusOK); got != uid {
-		t.Fatalf("retry changed the replacement UID from %q to %q", uid, got)
+
+	// Following the advice recovers the object. An import still does too.
+	c.write(inLast(test.config(true, true), "  "+adoptLine(uid)+"\n"))
+	mustSay(t, "apply with the UID", c.must("apply", "-auto-approve"), "1 added, 0 changed, 0 destroyed")
+	c.step("plan after the takeover", 0, "No changes", "plan", "-detailed-exitcode")
+	if got := c.heldUID(test.address); got != uid {
+		t.Errorf("state holds UID %q after the takeover, want %q", got, uid)
 	}
+	c.write(test.config(true, true))
+	c.must("state", "rm", test.address)
 	c.must("import", test.address, test.importID)
+	if got := gate.posts.Load(); got != posts {
+		t.Errorf("the refused retry and the recoveries sent %d create requests, want none", got-posts)
+	}
+	if got := replacementStoredUID(t, test.path, http.StatusOK); got != uid {
+		t.Errorf("the replacement's UID changed from %q to %q", uid, got)
+	}
 }
 
 func (c *cliRun) runWithCoreFirstInterruption(started func(*exec.Cmd, <-chan struct{}), args ...string) (string, error) {

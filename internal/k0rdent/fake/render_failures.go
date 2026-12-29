@@ -9,9 +9,9 @@ import "strings"
 const renderFailsOnce = "fake-render-fails-once"
 
 type fabricRender struct {
-	failing bool // the render in flight won't land
-	failed  bool // the last render didn't land
-	used    bool // the one failure was spent
+	failing bool // the current render will fail
+	failed  bool // the last render failed
+	used    bool // the simulated failure has already occurred
 }
 
 // begin starts the render of a change that names these security groups.
@@ -28,7 +28,8 @@ func (r *fabricRender) begin(groups ...string) {
 	}
 }
 
-// settle moves the object of a render, which stays `failed` until the next write.
+// settle updates the object's state after rendering. A failed render leaves the
+// object in `failed` until the next write.
 func (r *fabricRender) settle(state *string, reads *int, name *string) {
 	switch {
 	case r.failed:

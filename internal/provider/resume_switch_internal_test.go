@@ -34,6 +34,7 @@ const stillRunningOutputs = "K0RDENT_STILL_RUNNING_OUTPUTS"
 // output must change, and the first wait's must stay byte for byte the same,
 // so the two can't share the selector.
 func TestTheResumedSwitchIsNotTheInitialOne(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds the package twice")
 	}
@@ -173,8 +174,8 @@ func TestStillRunningCreateOutputs(t *testing.T) {
 	got := map[string]string{}
 	for _, kind := range slices.Sorted(maps.Keys(hardwareKinds)) {
 		platform := hardwarePlatform(t, kind)
-		// Long enough for a create and its first read on a busy machine, and
-		// under half a second, so every message says it waited 0s.
+		// Allow 400ms for the create and first read on a busy machine. The
+		// wait stays below half a second so the messages report 0s.
 		run := hardwareRun(t, kind, platform, nil, map[string]string{"create": "400ms", "update": "400ms"})
 		null := tftypes.NewValue(run.obj, nil)
 		first := run.apply(context.Background(), null, run.plan(null, nil))

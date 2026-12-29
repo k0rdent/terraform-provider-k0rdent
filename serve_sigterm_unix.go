@@ -11,13 +11,13 @@ import (
 
 const orphanCheckInterval = 250 * time.Millisecond
 
-// surviveSIGTERM leaves the provider's end to the CLI that started it. A
-// SIGTERM often goes to the whole process group, as timeout(1) and systemd
-// send it. The CLI then stops the run in order, and needs the provider alive
-// to learn what it created. go-plugin does the same for SIGINT.
+// surviveSIGTERM lets the CLI shut down the provider. When timeout(1) or
+// systemd signals the whole process group, the CLI needs the provider to report
+// which objects it created before shutdown. go-plugin handles SIGINT the same
+// way.
 //
-// Once the CLI is gone nothing else would end the provider, so a SIGTERM
-// then, or an earlier one, still does.
+// After SIGTERM, the provider checks periodically for the CLI's exit. If the
+// CLI is already gone, the provider exits immediately.
 func surviveSIGTERM() {
 	cli := os.Getppid()
 	terminated := make(chan os.Signal, 1)

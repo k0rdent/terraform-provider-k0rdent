@@ -30,8 +30,7 @@ func TestAccCluster_OlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 				c.addEnv("TF_VAR_cluster_id", name)
 				c.addEnv("TF_VAR_create_token", token)
 				config = strings.Replace(adoptOnlyConfig(), "  create_token      = var.create_token\n", userTags, 1)
-				config = strings.Replace(config, "  adopt_only = var.adopt_only", `  default_tags = { env = "prod" }
-  adopt_only = var.adopt_only`, 1)
+				config += defaults
 				tokenLine = "  create_token = var.create_token\n"
 				writeConfig = func(config string) { writeFile(t, filepath.Join(c.dir, "main.tf"), config) }
 			}
@@ -55,7 +54,7 @@ func TestAccCluster_OlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 				if err := patchFake(path, fmt.Sprintf(`{"tags":{"owner":"team-a","env":"prod",%q:%q}}`, createTokenKey, token)); err != nil {
 					t.Fatal(err)
 				}
-				wantPatches, wantCode = 0, 1
+				wantPatches = 0 // The token is already there, as after a killed apply.
 			case "replacement":
 				wantToken, wantPatches, wantCode = "their-token", 0, 1
 				uid = replaceSeededCluster(t, name, wantToken)
@@ -80,23 +79,9 @@ func TestAccCluster_OlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 				t.Fatalf("platform tags = %v, want owner, env and create token", tags)
 			}
 			assertClusterInstance(t, c, uid, "active", false)
-			if mode == "matches-at-apply" {
-				mustSay(t, "stale token plan", out, "the create token changed")
-				// Restore the held tag and exercise the authorized update too.
-				if err := patchFake(path, fmt.Sprintf(`{"tags":{"owner":"team-a","env":"prod",%q:%q}}`, createTokenKey, old)); err != nil {
-					t.Fatal(err)
-				}
-				retry := countRequests(t, http.MethodPatch, path)
-				c.must("apply", "-auto-approve")
-				retry(1)
-				assertClusterInstance(t, c, uid, "active", false)
-				if fakeTags(t, path)[createTokenKey] != token {
-					t.Fatal("retry did not write the configured token")
-				}
-			}
 			c.must("plan", "-detailed-exitcode")
 			if mode == "held" {
-				c.must("state", "rm", fmt.Sprintf("%s.test[%q]", clusterType, name))
+				c.must("state", "rm", clusterType+".test")
 				requireNoManagedState(t, c)
 				c.addEnv("TF_VAR_adopt_only", "true")
 				unchanged := clusterWrites(t, path)

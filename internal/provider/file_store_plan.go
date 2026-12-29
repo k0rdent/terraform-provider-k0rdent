@@ -127,17 +127,17 @@ func (r *fileStoreResource) validateConsumerNetwork(n fileStoreConsumerNetworkMo
 
 func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
-	defer guardPlan(ctx, r, fileStoreTenantState, req, resp)
+	defer func() { r.names().plan(ctx, req, resp, guardPlan(ctx, r, fileStoreTenantState, req, resp)) }()
 	modifyScopePlan(ctx, r.meta, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	target, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, fileStoreResourceSuffix)
-	if derived != "" && r.meta != nil && !r.meta.heldPlans.reuses(derived) {
-		warnIfDerivedCreateExists(ctx, &resp.Diagnostics, derived, r.reader(target, derived))
-	}
+	// Only a create leaves a store `failed`.
+	planFailedCreate(ctx, req, resp, r.meta, fileStoreKind, true)
+	target, _ := planScopedID(ctx, req, resp, r.meta, projectScoped(fileStoreResourceSuffix))
 	if req.State.Raw.IsNull() {
+		r.createPlace(target).planLeftovers(ctx, req, resp)
 		return
 	}
 	if req.Plan.Raw.IsNull() {
@@ -206,15 +206,17 @@ func planFileStoreReplacement(ctx context.Context, private privateState, resp *r
 	if replacing {
 		warnOnDestroyingABoundStore(ctx, state, &resp.Diagnostics)
 	} else if lowered(state.CapacityGiB, plan.CapacityGiB) && stoppedChange(ctx, private) {
-		// Terraform plans before a destroy too, and only the platform's failure
-		// put the larger size in state. So the apply refuses what it can't prove.
+		// Terraform also plans before destroy. After a failed expansion, state
+		// can show the larger size, so let the platform decide whether to
+		// accept the smaller request.
 		return false, true
 	} else if lowered(state.CapacityGiB, plan.CapacityGiB) {
 		resp.Diagnostics.AddAttributeError(path.Root(nameCapacityGiB),
 			"A file store cannot be shrunk",
-			fmt.Sprintf("`capacity_gib` goes from %d to %d. Capacity is expand-only: shrinking a "+
-				"filesystem that already holds data is not a safe online operation, so the "+
-				"platform refuses it.\n\nReleasing capacity means provisioning a smaller store "+
+			fmt.Sprintf("`capacity_gib` goes from %[1]d to %[2]d. To keep or destroy this store, set `capacity_gib` "+
+				"to %[1]d first, the store's current size. After that, apply and destroy both work.\n\n"+
+				"Capacity is expand-only: shrinking a filesystem that already holds data is not a "+
+				"safe online operation, so the provider refuses it.\n\nReleasing capacity means provisioning a smaller store "+
 				"and migrating the data. Terraform will not do that for you, and this resource "+
 				"deliberately does not replace the store on a shrink, because that would destroy "+
 				"the data it holds.",

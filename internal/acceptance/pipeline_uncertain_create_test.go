@@ -8,32 +8,32 @@ import (
 )
 
 func pipelineResumeMissingUID(t *testing.T) {
-	p := newPipelineRun(t, "resume-uid", false)
+	p := newPipelineRun(t, "resume-uid")
 	defer p.verifyBackend()
 	p.addEnv("TF_VAR_display_name", neverSettles)
 	uid := p.keepUnconfirmedCreate("uncertain", forbidNthRead(1, ""))
-	p.checkState(uid, "creating", true)
+	p.checkState(uid, "creating")
 	p.planUncertainResume()
 	p.editReads(omitClusterField("uid"))
 	p.refuseSavedResume("resume", p.recorder.mark())
-	p.checkState(uid, "creating", true)
+	p.checkState(uid, "creating")
 	p.finishFailedIdentity(uid)
 }
 
 func pipelineResumeMissingState(t *testing.T) {
-	p := newPipelineRun(t, "resume-state", false)
+	p := newPipelineRun(t, "resume-state")
 	defer p.verifyBackend()
 	p.addEnv("TF_VAR_display_name", "readback")
 	uid := p.keepUnconfirmedCreate("uncertain", forbidNthRead(2, "active"))
-	p.checkHeldUID(uid, true)
+	p.checkHeldUID(uid)
 	p.editReads(omitClusterField("state"))
 	p.planUncertainResume()
 	p.refuseSavedResume("resume", p.recorder.mark())
-	p.checkHeldUID(uid, true)
+	p.checkHeldUID(uid)
 	p.editReads(nil)
 	p.plan("ready", 0)
 	p.apply("ready")
-	p.checkState(uid, "active", true)
+	p.checkState(uid, "active")
 	p.finishFailedIdentity(uid)
 }
 
@@ -46,7 +46,7 @@ func (p *pipelineRun) keepUnconfirmedCreate(label string, edit func(map[string]a
 	p.requireOnlyActivePostcondition("unconfirmed kept create", out)
 	p.editReads(nil)
 	uid := p.observe().UID
-	p.owned[uid] = true
+	p.ownCreated(uid)
 	return uid
 }
 
@@ -54,18 +54,18 @@ func (p *pipelineRun) planUncertainResume() {
 	p.t.Helper()
 	_, plan := p.plan("resume", 0)
 	p.requireActions("uncertain resume", plan, "update")
-	change := p.failedKeyedChange(plan)
+	change := p.onlyChange(plan)
 	unknown, ok := change.Change.AfterUnknown.(map[string]any)
 	if !ok || unknown["state"] != true {
 		p.t.Fatalf("uncertain resume after_unknown = %v, want unknown state", change.Change.AfterUnknown)
 	}
 }
 
-func (p *pipelineRun) failedKeyedChange(plan *tfjson.Plan) *tfjson.ResourceChange {
+func (p *pipelineRun) onlyChange(plan *tfjson.Plan) *tfjson.ResourceChange {
 	p.t.Helper()
 	rows := pipelineManagedChanges(plan)
-	if len(rows) != 1 || rows[0].Address != p.keyedAddress() {
-		p.t.Fatalf("saved plan doesn't have exactly one managed change for %s", p.keyedAddress())
+	if len(rows) != 1 || rows[0].Address != p.address() {
+		p.t.Fatalf("saved plan doesn't have exactly one managed change for %s", p.address())
 	}
 	return rows[0]
 }
@@ -82,8 +82,8 @@ func (p *pipelineRun) finishFailedIdentity(uid string) {
 	p.t.Helper()
 	p.editReads(nil)
 	p.adoptWithoutRuntimeReads()
-	p.checkHeldUID(uid, true)
-	p.destroy(1, uid)
+	p.checkHeldUID(uid)
+	p.destroy(uid)
 	p.require404()
 	p.requireCreates(1)
 }

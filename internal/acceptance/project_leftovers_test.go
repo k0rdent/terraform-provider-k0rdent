@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"runtime"
@@ -117,6 +118,7 @@ func TestAccProject_WithOnlyItsOwnObjectsWarnsAboutNothing(t *testing.T) {
 	}
 	const id = "acc-quiet-project"
 	c := newCLIRun(t)
+	hideGeneratedProjects(t, c)
 	c.write(fmt.Sprintf(`
 resource %q "test" {
   id              = %q
@@ -136,4 +138,33 @@ resource %q "test" {
 			t.Errorf("%s warned:\n%s", args[0], out)
 		}
 	}
+}
+
+// hideGeneratedProjects renames the projects with a generated ID in the lists
+// c reads. Tests that run at the same time create them in this organization,
+// and a create there warns about each one.
+func hideGeneratedProjects(t *testing.T, c *cliRun) {
+	t.Helper()
+	proxyClusterRequestsTo(t, c, endpoint, func(resp *http.Response) error {
+		if resp.StatusCode != http.StatusOK || resp.Request.Method != http.MethodGet ||
+			resp.Request.URL.Path != "/v1/regions/global/projects" {
+			return nil
+		}
+		var page map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+			return err
+		}
+		projects, ok := page["projects"].([]any)
+		if !ok {
+			return fmt.Errorf("the project list has no projects array: %v", page["projects"])
+		}
+		for _, item := range projects {
+			if row, ok := item.(map[string]any); ok {
+				if id, ok := row["id"].(string); ok && strings.HasPrefix(id, "tf-") {
+					row["id"] = "other-" + id
+				}
+			}
+		}
+		return rewriteResponse(resp, http.StatusOK, page)
+	}, nil)
 }

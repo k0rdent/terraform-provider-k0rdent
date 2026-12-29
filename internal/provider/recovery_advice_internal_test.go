@@ -1,15 +1,23 @@
 package provider
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-func TestRecoveryImportSparse(t *testing.T) {
+// TestAnUnreadableSparseAnswerNamesTheSameToken checks that the error gives
+// the derived ID and explains how to reuse the token when the response omits
+// the UID and the next read fails.
+func TestAnUnreadableSparseAnswerNamesTheSameToken(t *testing.T) {
 	for _, kind := range []string{"subnet", "VPC peering"} {
 		t.Run(kind, func(t *testing.T) {
 			p, r := resumableRunWithTimeouts(t, kind, nil)
@@ -18,7 +26,6 @@ func TestRecoveryImportSparse(t *testing.T) {
 			null := tftypes.NewValue(r.obj, nil)
 			pl := r.plan(null, nil)
 			id := recoveryValue(t, pl.state, "id")
-			t.Log(id)
 			var name string
 			if err := id.As(&name); err != nil {
 				t.Fatal(err)
@@ -32,10 +39,8 @@ func TestRecoveryImportSparse(t *testing.T) {
 				}
 			}
 			g := r.apply(t.Context(), null, pl)
-			parent := map[string]string{"subnet": "n1", "VPC peering": "near"}[kind]
-			if text := protoDiagText(g.diags); !strings.Contains(text, "terraform import <address> test/elsewhere/"+parent+"/"+name) || strings.Contains(text, "pass the same") || !strings.Contains(text, "locate") {
-				t.Error(text)
-			}
+			containsAll(t, "recovery", protoDiagText(g.diags), fmt.Sprintf("The create for %s %q", kind, name),
+				"pass the same `create_token`", "Nothing is recorded in state")
 		})
 	}
 }
@@ -54,12 +59,6 @@ func TestRecoveryKeepWarning(t *testing.T) {
 	}
 }
 
-func TestClaimReplacementCommand(t *testing.T) {
-	var ds diag.Diagnostics
-	(claimedObject{kind: "network", id: "n1"}).warnPlatformChosen(&ds, []string{"fabric"})
-	containsAll(t, "replacement", diagText(ds), "terraform apply -replace=<address>", "fresh `create_token`")
-}
-
 func TestTimeoutStatesRiskOnce(t *testing.T) {
 	for _, kind := range []string{nameCluster, nameNetwork, "instance group", "file store"} {
 		text := untaintAdvice(kind, strings.ReplaceAll(kind, " ", "_"))
@@ -71,12 +70,45 @@ func TestTimeoutStatesRiskOnce(t *testing.T) {
 }
 
 func TestMatchedTokenRecoveryDoesNotRequireManualSteps(t *testing.T) {
-	for _, adopt := range []bool{true, false} {
-		var ds diag.Diagnostics
-		(existing{kind: nameCluster, id: "c1", state: creatingState}).warnTokenMatch(&ds, adopt)
-		text := diagText(ds)
-		if strings.Contains(text, "terraform untaint") || !strings.Contains(text, "tainted row") || !strings.Contains(text, "untaint") {
-			t.Error(text)
-		}
+	var ds diag.Diagnostics
+	(existing{kind: nameCluster, id: "c1", state: creatingState}).warnTokenMatch(&ds)
+	text := diagText(ds)
+	if strings.Contains(text, "terraform untaint") || !strings.Contains(text, "tainted row") || !strings.Contains(text, "untaint") {
+		t.Error(text)
 	}
+}
+
+// A takeover that finds its object failed says how to replace it. A failed
+// network doesn't show whether its create failed, so it gets no row.
+func TestClaimReplacementCommand(t *testing.T) {
+	const id, token, uid = "tf-recovered", "original-token", "original-uid"
+	plan := finishPlan(t)
+	state := tfsdk.State{Schema: plan.Schema, Raw: tftypes.NewValue(plan.Raw.Type(), nil)}
+	private := memPrivate{}
+	var ds diag.Diagnostics
+	_, ok := createFinish[finishModel]{
+		claimWait: func(context.Context, createdAs) error { return errors.New("the platform reports state failed") },
+		claim: func(context.Context, createdAs) diag.Diagnostics {
+			t.Error("changes were sent to a failed object")
+			return nil
+		},
+		claimed: func(context.Context, createdAs) (finishModel, diag.Diagnostics, diag.Diagnostics) {
+			t.Error("a failed object was read again")
+			return finishModel{}, nil, nil
+		},
+		held: func(_ context.Context, asked string) (finishModel, answerFailure, bool) {
+			return finishModel{ID: types.StringValue(id), State: types.StringValue(failedState), uid: uid}, answerFailure{}, asked == uid
+		},
+	}.run(t.Context(), convergingCreate{
+		key:  createKey{id: id, token: token, derived: true, durableToken: true},
+		kind: nameNetwork, resourceName: ResourceName(networkResourceSuffix), lookupBeforeSend: true,
+		importID: func(id string) string { return id },
+		lookup: func(context.Context, string) createLookup {
+			return createLookup{found: true, uid: uid, token: token}
+		},
+	}, createRecording{plan: plan, state: &state, private: private, diags: &ds})
+	if ok || !ds.HasError() || !state.Raw.IsNull() {
+		t.Fatalf("ok=%t, state=%v, diagnostics=%v, want an error and no row", ok, state.Raw, ds)
+	}
+	containsAll(t, "replacement", diagText(ds), "platform reports it as failed", "terraform import <address> "+id, "terraform apply -replace=<address>")
 }

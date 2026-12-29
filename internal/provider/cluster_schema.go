@@ -33,20 +33,21 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"`, the rest to the provider's `operation_timeout`.\n\n" +
 			"A timeout or interruption stops the wait. The operation can keep running. " +
 			"An interrupted wait for an accepted create with a verified UID keeps the row untainted by default. The next apply waits for the same cluster. " +
-			"A timeout taints a retained create row by default. Verify its UID before running `terraform untaint <address>` to keep it. " +
-			"For an accepted create with a verified UID, `on_create_timeout = \"keep\"` preserves the row without taint after a timeout too. An unsettled claim leaves no new row before transfer. A later refusal can retain the UID and proposed receipt. Retry with the original token after settlement. " +
+			"A timeout taints a retained create row by default. Verify its UID before running `terraform untaint <address>` to keep it. If the cluster has failed, set `on_failed = \"keep\"` first. " +
+			"For an accepted create with a verified UID, `on_create_timeout = \"keep\"` preserves the row without taint after a timeout too. An apply that finds the cluster of an earlier run and can't finish it saves no row, unless the platform shows that its create failed. Apply again with the same `create_token` or `adopt_uid`. " +
 			"Apply waits for an unfinished create when the plan schedules recovery. A refresh reporting `failed` follows `on_failed`. An unsuccessful GET cannot confirm failure. " +
 			"Use an active-state postcondition to require readiness.\n\n" +
 			"A token cannot prove the original UID after state loss. Anyone with tag access can copy it. " +
-			"Adoption checks the scope, token and returned UID. Without a held row, `adopt_only` requires explicit import. Check for another owner first. A regular claim also checks settings and transfers the receipt before success. " +
-			"A mismatch can require import. Without a durable token, a new random token can also fail proof and produce import advice. " +
+			"An apply takes over an existing cluster only if it carries the configured `create_token` or has the UID in `adopt_uid`. Check for another owner first. " +
+			"Settings that can't change in place have to match. Otherwise the apply changes nothing and says what to set. " +
+			"Without `create_token`, nothing shows that an existing cluster belongs to this configuration. The plan and the refused apply then give the `adopt_uid` line that takes it over. " +
 			"Check the replacement order before approval. A destroy-first replacement can delete the cluster and its workloads. " +
 			"A create-before-destroy replacement can claim the cluster or fail before deletion. " +
 			"A destroy that stops waiting leaves the cluster in state. After an accepted delete, the next `terraform destroy` waits for the same delete. A busy wait can expire before acceptance. " +
 			"A killed run can leave a cluster building without a state row. Check the platform before retrying. " +
 			"With the same durable `create_token` on the next apply, the provider checks the cluster again and can still refuse it.\n\nA failed create retained with [`on_create_timeout = " +
 			"\"keep\"`](#optional) is an exception to the provider's replacement guard. It can plan " +
-			"replacement without `allow_replace` when the failure policy allows it. The original non-cancelled execution, UID, completion time and failed state must still match. Terraform's own `-replace` and taint-driven replacement are outside that " +
+			"replacement without `allow_replace` when the failure policy allows it. The platform still has to show that this cluster's create is what failed. A create that was cancelled counts too. Terraform's own `-replace` and taint-driven replacement are outside that " +
 			"guard.\n\nThe platform deletes a cluster once its operation stops. If the cluster is `creating` " +
 			"or `updating`, destroy can request cancellation by default or wait under `on_destroy_busy`. The operation can finish before cancellation, and either path can time out. If the last refresh saw an operation, a plan that destroys the cluster " +
 			"warns before approval. So does a plan that replaces an untainted cluster. Cancellation stops " +
@@ -60,14 +61,12 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			nameTimeouts: hardwareTimeouts(ctx),
 		},
 		Attributes: map[string]schema.Attribute{
-			nameRegion:  regionAttribute(),
-			nameProject: projectAttribute(),
-			"id":        hardwareIDAttribute("Cluster"),
-			"uid": uidAttributeWithRefresh(nameCluster, "warns and keeps the original one in state. "+
-				"A destroy then removes only the state entry, and the other cluster stays."),
-			"create_receipt_digest": computedResourceString("Digest of the cluster's create receipt. Terraform retains this computed value " +
-				"so replacement can verify ownership before deleting the recorded cluster."),
-			tokenDigestAttribute: tokenDigestSchema(nameCluster),
+			nameRegion:              regionAttribute(),
+			nameProject:             projectAttribute(),
+			"id":                    clusterIDAttribute(),
+			"uid":                   uidAttribute(nameCluster),
+			tokenDigestAttribute:    tokenDigestSchema(nameCluster),
+			takeoverShrinkAttribute: takeoverShrinkSchema(),
 			nameClusterType: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Reference to the ClusterType to create this cluster from, as returned in a cluster type's " +
@@ -81,9 +80,10 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"ClusterType to upgrade in place. The plan counts the version steps. Apply waits after each " +
 					"step and skips any `draft` or `deprecated` versions in between. The update timeout bounds the " +
 					"whole apply. If a step fails, the apply stops, state records the version the cluster reached, " +
-					"and nothing is deleted. The platform won't retry an upgrade from `failed`. While the cluster " +
+					"and nothing is deleted. If an apply is stopped or times out during a step, apply again: it waits for that " +
+					"step and goes on from there. The platform won't retry an upgrade from `failed`. While the cluster " +
 					"reports `failed`, the provider refuses a different ClusterType version regardless of " +
-					"`on_failed` or `allow_replace`. That includes the configuration after a failed step, until you " +
+					"`on_failed` or `allow_replace`. It accepts one only when a `security_groups` change is what failed and the plan sends it again. The refusal includes the configuration after a failed step, until you " +
 					"set `cluster_type` back to the version in `cluster_type_resolved`, the one the refusal names. " +
 					"Set `on_failed = \"keep\"` too, or the next apply waits for the `failed` cluster, as `on_failed` " +
 					"says, and fails if it stays `failed`. Pin the later version again once the platform reports " +
@@ -166,7 +166,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				"plans an update that waits for recovery unless `on_failed` is `keep` or a cancelled operation " +
 				"left it `failed`. A failed create retained " +
 				"with [`on_create_timeout = \"keep\"`](#optional) is an exception to the provider's " +
-				"replacement guard. It can plan replacement without `allow_replace` when the failure policy allows it. The original non-cancelled execution, UID, completion time and failed state must still match."),
+				"replacement guard. It can plan replacement without `allow_replace` when the failure policy allows it. The platform still has to show that this cluster's create is what failed. A create that was cancelled counts too."),
 			nameSelfLink: computedStringUseStateForUnknown("Platform-defined reference to this cluster."),
 			nameAPIEndpoint: schema.StringAttribute{
 				Computed: true,
@@ -227,6 +227,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			onDestroyBusyAttribute:   onDestroyBusySchemaAttribute(),
 			onFailedAttribute:        onFailedSchemaAttribute(),
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttribute(),
+			adoptUIDAttribute:        adoptUIDSchemaAttribute(nameCluster, true),
 		},
 	}
 	declareReplacementGuard(&resp.Schema, clusterTenantState, &resp.Diagnostics)

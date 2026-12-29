@@ -26,35 +26,31 @@ to import resources that are already in state. Keep the state copy if you
 need to roll back to 0.1.x, which may be unable to read upgraded state.
 
 Before the first refresh with 0.2.0, confirm that this workspace still
-owns each cluster. Version 0.1.0 saved the cluster UID but did not save
-a digest of the create token. If someone changed only the token tag,
-the first refresh can accept that value for the same UID. A later apply
-can rename or delete the cluster.
+owns each object in its state. If ownership is unclear, stop and check with
+the other workspace owners. Then review `terraform plan -refresh-only` and
+run `terraform apply -refresh-only`. That saves each object's UID, which is
+what ties the state to the object from then on.
 
-If ownership is unclear, stop and check with the other workspace owners.
-Once you confirm ownership, review `terraform plan -refresh-only` and
-run `terraform apply -refresh-only` to save the ownership information.
-If the provider warns that the token or receipt changed, resolve the
-conflict before you apply any resource changes.
+If another object now has the ID of one in state, the refresh drops the old
+row, warns with both UIDs and sends the other object nothing. The plan then
+shows a create, and [apply refuses it](#when-the-state-has-no-row) unless the
+configuration shows that the object is its own. A `terraform destroy` finds
+nothing to delete and leaves the other object alone. It ends without that
+warning, because Terraform doesn't show a refresh's warnings there. With
+`-refresh=false`, the destroy checks the UID itself and warns with both UIDs.
 
-If a cluster was replaced under the same ID, compare the live UID with
-the UID saved in state before you destroy. Run `terraform plan -refresh-only`
-and look for the warning that names both UIDs. Refresh keeps the original
-UID, so a normal plan can show no changes. A plain `terraform destroy`
-checks the UID again. If it still differs, the provider warns with both
-UIDs and removes only the old state entry. Terraform counts that entry
-as destroyed. The replacement cluster stays untouched.
+A new network, subnet, security group, VPC peering, file store, or project now
+needs an `id` or a `create_token`. See the
+[upgrade guide](upgrade-to-0-2.md#provider).
 
 For an unattended pipeline that destroys a cluster after a lost runner, add
 the [recovery module](import.md#recover-a-cluster-after-a-lost-runner). Set a
 unique `create_token` before the first create and keep it with the deployment
-inputs. The module uses `on_create_timeout = "keep"`. If a matching cluster
-exists but has no state entry, `adopt_only = true` requires an `import`
-block even when the cluster is active. The module supplies that block, using the original cluster ID,
-region, project and token for recovery. Apply in adopt-only mode before
-planning and applying the destroy. If the cluster is absent, the recovery
-apply creates nothing. If you wrap an existing resource with the module's
-`for_each`, use the guide's `moved` block to keep its state at the new address.
+inputs. Apply the module with `adopt_only = true` before you plan and apply the
+destroy. If the cluster with this token exists but has no state entry, that
+apply records it and sends nothing. If there is no such cluster, the apply
+creates nothing and the destroy has nothing to delete. It needs the original
+cluster ID, region, project and token, and no import.
 
 Ask your platform operator for the full API version, including the patch
 number. Set `api_version` on the provider or use `K0RDENT_API_VERSION` as
@@ -96,14 +92,16 @@ peering or file store create waits for the platform to finish the object.
 When that wait stops early, the provider never cancels or deletes the object.
 What Terraform records depends on how the wait stopped.
 
-The provider keeps a stopped create only with a verified UID. Verified means
-one of the proofs it already trusts for a create that finishes:
-
-- the UID in the platform's answer to the create
-- a read back of the requested ID that shows this create made it, by its
-  create token, by the ID derived from that token and scope, or by the random
-  ID this apply generated, and for a cluster by its create receipt too
-- a claim by a durable `create_token`, as the next section describes
+The provider keeps a stopped create only with a verified UID. That's the UID
+in the platform's answer to the create, or one from a read that shows this
+create made the object. With a `create_token`, the platform has to have accepted
+this run's create. For a cluster, an HTTP 201 whose body can't be read is enough,
+if a read then finds the cluster with the token. If no answer arrives and a read
+finds the object, the provider treats it as
+[an object of an earlier run](#changes-during-takeover). An apply
+that stops before it has finished with that object saves no row, also with
+`on_create_timeout = "keep"`. The next apply finds the object again. An object
+whose [create failed](#when-the-object-has-failed) does get a row.
 
 - **The run was interrupted**, by Ctrl-C, a CI cancel or SIGTERM, after the
   provider verified the UID. It doesn't matter whether the signal reaches only
@@ -122,8 +120,8 @@ one of the proofs it already trusts for a create that finishes:
   interrupt, the create acts on it as a finished read would. So does a
   complete error answer to that read, such as a 403 or 404, that arrived as
   the run stopped. Another object is the identity error under any
-  `on_create_timeout`. With a durable `create_token` no row is recorded,
-  and the next apply claims the cluster by that token.
+  `on_create_timeout`. For a cluster with a `create_token`, no row is recorded,
+  and the next apply takes the cluster over by that token.
 - **The run was interrupted while the platform was answering the create.**
   The provider waits up to 5 seconds for the answer to the request it already
   sent, and sends no other create. If that answer names the UID, the row is
@@ -137,14 +135,16 @@ one of the proofs it already trusts for a create that finishes:
   keeps running.
 - **The run was interrupted before the provider verified a UID**, and no
   answer arrived in those 5 seconds. Nothing ties a row to this create, so
-  the provider either records none or returns the error that taints it. The
-  error says how to check the object and import it.
+  the provider records none. The next apply finds the object under its `id`.
+  It takes the object over with the same `create_token`, or tells you which
+  `adopt_uid` line to add.
 - **The create already reported `failed`.** An interrupt or timeout doesn't
   keep it as unfinished, even when the failure came in the platform's answer
   to the create or in the read back that verified its UID, before any wait
-  read. It takes the path a failed read takes. By default that's the error
-  that taints the row. A cluster under `on_create_timeout = "keep"` instead
-  warns and records `state = "failed"`.
+  read. By default the apply fails and Terraform taints the row. A cluster under
+  `on_create_timeout = "keep"` instead warns and records `state = "failed"`
+  without taint. Either way, the [next plan replaces
+  it](#when-the-object-has-failed).
 - **The wait reached `timeouts.create`.** By default the create returns an
   error and Terraform taints the row, so a plain apply plans its
   replacement. To keep the object, run `terraform untaint <address>`, then
@@ -173,8 +173,9 @@ next apply waits for it. The timeout warning says the wait ended early.
 You can run `terraform destroy` on a kept row. If that destroy is interrupted
 or times out after the platform accepted the delete, run it again. It waits
 for the same delete and doesn't send another. Until the object is gone, a plan
-warns that the unfinished create is being torn down, and an apply fails
-without a write.
+warns that the unfinished create is being torn down. An apply that has to
+finish the create or change the object fails without a write. For a cluster, an
+apply with `adopt_only = true` succeeds and sends nothing.
 
 A kept row records what the provider already read about the object, so an
 immediate `terraform plan -refresh-only` is usually empty. It can still show
@@ -189,158 +190,224 @@ what would need a read the stop doesn't allow:
   planned while the platform reports none until the subnet is allocated
 - after an interrupted read back, `state`
 
-## How the provider recognizes an earlier create
+## How the provider identifies objects
 
-A resource ID names an object within its scope. An object with that ID
-could also have come from another configuration or the console. The create
-token lets the provider match the object to an earlier create request.
+An `id` names an object only while the object exists. Someone can delete it and
+make another one with the same `id`. The platform also gives every object a
+UID, which it never uses again. The provider goes by the UID.
 
-### How a durable token identifies an earlier create
+### When the state has a row
 
-A Kubernetes cluster, network, or security group can recover without import
-when a retry reuses the original `create_token`. Use the original scope, parent and
-token tag. The provider verifies the UID returned by the platform across
-reads and checks applicable claim inputs. The token alone cannot establish
-the original UID after state loss. A cluster also needs the original ID.
-A cluster retry requires each node pool the configuration names to have the
-same count on the platform. A pool it leaves out must have the default count
-from the ClusterType version the cluster is bound to, which is what the create
-gives it. That pool stays unmanaged. If the pools differ, or that version can't
-be read, the retry is refused. Verify and import the cluster before changing
-its size.
-Without an explicit ID, a network or security group derives the same ID
-on retry. Subnets, VPC peerings, file stores and projects also derive a
-repeatable ID with a token but require import after state loss.
+A row belongs to the one object whose UID it records. Before each update and
+each delete, the provider reads the object and compares the UID. If another
+object has the `id` by then, the provider sends nothing. The create token isn't
+checked again once the row exists.
+
+### When the state has no row
+
+Before a create, the provider reads what the platform has under the `id`. If
+there's nothing, it sends the create. If there's an object, it sends no create.
+It takes the object over if one of these shows that it's yours:
+
+| What shows it | Works for |
+| --- | --- |
+| The object's create token tag equals `create_token` | Clusters, networks, subnets, security groups and VPC peerings |
+| The `id` is the one derived from `create_token` | File stores and projects that leave out `id`. They have no tags |
+| The object's UID equals `adopt_uid` | Resources that create objects with UIDs |
+
+One proof is enough. `adopt_uid` counts only for an object that the provider
+finds. If the name is free, the apply sends a create, also with `adopt_uid` set.
+
+Without one of these, the plan warns and the apply fails with "already exists".
+The provider sends no write request and saves no state entry. If no other
+configuration or workspace manages the object, add the line from the message
+and apply again:
+
+```hcl
+adopt_uid = "2b7e1c52-6a0f-4d0b-9f3e-5c1d2a7b8e90"
+```
+
+You can remove `adopt_uid` once the object is in state. The plan then shows an
+update that sends nothing.
+
+`adopt_uid` doesn't help if `create_token` is set and the object carries a
+different token. If this configuration made the object with an earlier token,
+set `create_token` back to that one. If the token isn't one you set, leave
+`create_token` out and set `adopt_uid`. Every cluster, network, subnet,
+security group and VPC peering that was made without a `create_token` carries
+a token the provider made up. For a cluster, you can add `create_token` again
+after that apply, and the next apply writes it to the cluster.
+
+An object that the platform made for itself, such as a cluster's own network,
+is never taken over. You can [import](import.md) it to track it.
+
+### Changes during takeover
+
+The apply waits until the object is ready. If the object is being deleted, the
+apply waits until it's gone and creates a new one. It then sends the changes
+that are still open, such as a new size, version, display name or tag, and
+saves the row last.
+
+- A setting that can't change in place has to match. Otherwise the apply
+  names it, changes nothing and records nothing. Set it back and apply again.
+  Subnets and VPC peerings can't change at all, so every setting has to match.
+- If you omit a setting or all blocks of a given name, the object keeps the
+  existing values if the API can change it in place. The takeover sends
+  nothing for it, and the next plan shows any difference. For example, a
+  network's `display_name` and a security group's `ingress` rules stay until
+  you apply that plan.
+- A setting you leave out that can't change in place is refused by name if it
+  would make the next plan replace the object, such as the `display_name` of a
+  subnet. A value the platform chose, such as a network's `mtu`, is recorded.
+- Inside a rule, a file store grant, or an SSH user that you configure, a part
+  you leave out has its usual meaning. A rule without a port range matches any
+  port.
+- Tags from the provider's `default_tags` count as configured.
+- The provider removes nodes during takeover only if the plan showed the
+  reduction. The plan names the pools with their old and new counts, also in
+  `takeover_shrink`. If the cluster changes after the plan, the apply stops
+  before it sends anything. Plan again and check the counts.
+- If the takeover stops before the provider records the object, the error says
+  that no row was saved. Nothing is tainted and nothing is deleted. Apply
+  again with the same configuration.
+- If the object's create failed, the apply records the object and fails. See
+  [When the object has failed](#when-the-object-has-failed).
+
+### Choose a create token
+
 Use a unique token for each object across all states and workspaces. Generate
 it before the first apply and save it with the object's configuration, for
 example in your pipeline's deployment record. Include `each.key` with
-`for_each` or `count.index` with `count`, then keep the same token, scope, and
-parent on retry.
-An already failed cluster needs `on_create_timeout = "keep"` on a normal
-retry before the provider can record it. A retry without it refuses the
-cluster before writing state. To record a failed cluster only before teardown,
-use the [import guide's adopt-only flow](import.md#recover-a-cluster-after-a-lost-runner).
+`for_each` or `count.index` with `count`. Keep the same token, scope and parent
+on every retry. Use a fresh token for each new object, also after a destroy.
 
-Without a shared `create_token`, two configurations get different random
-tokens for the same object and can't claim it in separate Terraform states.
-Different IDs within the same scope let the two states manage separate objects.
+A cluster always needs an `id`. A network, subnet, security group, VPC
+peering, file store, or project can leave out `id` when it has a
+`create_token`. The provider then derives the same ID from the token on every
+retry. With neither of the two, the plan warns and the apply sends nothing,
+because a later run couldn't find the object again.
 
-### Why some retries need an import
+An instance group has no `create_token`. After a lost state, it needs
+`adopt_uid`. Verify and import a webhook subscription by UUID.
 
-When a new Create finds an existing object after state loss, check its identity.
-An explicit `id` without durable create proof needs import.
-A cluster, network or security group with a missing or different token tag
-also needs import. Subnets, VPC peerings, file stores and projects require
-import for both explicit and derived IDs. Instance groups have no durable
-`create_token`. An active webhook with an identical URL and event set also
-needs import. An inactive twin is filtered out.
+An API client that replaces an object's tags can remove the create token tag or
+write another one. State still holds the UID, so updates and deletes go on
+working. The next apply writes a cluster's configured token back. For a
+network, security group, subnet or VPC peering it doesn't. If that state is
+lost, the token no longer finds the object. Use `adopt_uid` then.
 
-An explicit ID lookup can give import instructions. A derived ID match can
-produce a warning, or the provider can refuse an ID it already holds. If
-Terraform tainted the object that holds the ID, the plan only warns, so
-`terraform destroy` still works.
-Apply can still refuse the create. For an accepted create held in state,
-verify the object first. If Terraform tainted that row and you want to keep it,
-run `terraform untaint <address>` before applying. Recovery of a
-generated ID requires a retained, verifiable row. A new Create without
-an ID or token can generate a different ID and leave a duplicate.
+### When the object has failed
 
-A VPC peering plan lists
-peerings under `vpc` and also warns when one has the same `remote_vpc`
-direction under another ID. A refreshed ID already remembered by this provider
-can be refused outright. The plan can't check whether another VPC already uses the same `id`,
+The platform can still bring a failed cluster back, so an apply first waits for
+up to 2 minutes after the failed operation ended.
+
+- The create of this run failed. The apply fails and Terraform taints the
+  row. The next plan replaces the object.
+- A cluster's create failed and the row isn't tainted, as with
+  `on_create_timeout = "keep"`. The next normal plan replaces the cluster. A
+  create that was cancelled counts as failed too. `on_failed = "keep"` prevents
+  the replacement.
+- There is no row, and the object of an earlier run has failed. The apply
+  sends it nothing and fails. If the platform shows that the create is what
+  failed, state records the object, and the next plan replaces it. Otherwise
+  the provider can't tell a failed create from a failed change to an object
+  that worked before. It records nothing and replaces nothing, and the error
+  says what to do. It also doesn't send a cluster's `security_groups` then,
+  because the platform reports a failed cluster `active` after any group change,
+  even if the cluster was never built. If an apply ends within those 2 minutes,
+  it records no cluster, and the next apply looks again.
+- The replacement has `create_before_destroy` and keeps the `id` and the
+  `create_token`. Its create finds the same failed object, and the apply fails
+  the same way each time. Remove `create_before_destroy`, and the next apply
+  deletes the object first.
+- A later change to an object in state failed. The object isn't replaced. If
+  Terraform sent a `security_groups` change and state recorded it, the next plan
+  sends it again. Otherwise the apply fails with the platform's reason.
+- A network, subnet, VPC peering, or instance group in state is failed, for
+  example right after an import. The plan warns and lists an update of `state`.
+  If the object is still failed when the apply reads it, the apply sends nothing
+  and fails. `terraform destroy` works. A change that the platform accepts for a
+  failed network or instance group, such as a new `display_name`, is still sent
+  and recorded, but that apply fails too.
+
+What the platform shows depends on the resource. For a cluster it's the stages
+of the last operation, which the platform keeps for a limited time. For a file
+store the `failed` state is enough, and for a subnet it's the missing `cidr`.
+For an instance group it takes the operation that state recorded for its
+create. A network, security group, or VPC peering shows nothing, so one that
+this state doesn't hold is never replaced by itself.
+
+`on_failed = "keep"` on a cluster records a failed cluster of an earlier run as
+it is. To record a failed cluster only before teardown, use the
+[import guide's adopt-only flow](import.md#recover-a-cluster-after-a-lost-runner).
+
+`terraform untaint` clears Terraform's taint only. It doesn't stop a replacement
+that the provider plans because the create failed:
+
+- For a cluster, set `on_failed = "keep"` first, then untaint it, and check the
+  plan. See [Keep a failed cluster](import.md#keep-a-failed-cluster).
+- A subnet, file store, or instance group whose create provably failed is
+  replaced by the next apply, also without a taint. There's no setting that
+  keeps it.
+- A failed network, security group, or VPC peering stays after an untaint.
+
+### When a replacement needs a name that's taken
+
+Changing `id` replaces the object. If the plan knows the new `id` and another
+object already has it, the plan warns. The apply then fails before it deletes
+anything, and your object and its row stay. It goes on only if `create_token`
+or `adopt_uid` shows that the other object is yours too.
+
+If the object with the new ID is yours, it must match the configuration before
+the old object is deleted. If it can't be taken over as it is, for example a
+file store that would have to shrink, the apply names the reason and keeps the
+old object. The same goes for an object that's still changing, that can't be
+read, or that changed after the plan. Plan again once it's ready.
+
+The warning doesn't stop `terraform destroy` while the changed `id` is in the
+configuration.
+
+### When a VPC peering already exists
+
+The platform allows one peering from a VPC to the same `remote_vpc`. The plan
+lists the peerings under `vpc` and warns if one already has that direction, also
+under another `id`. The message gives the `id` and `adopt_uid` lines that take
+it over. The plan can't check whether another VPC already uses the same `id`,
 because the API has no project-wide peering list, so apply then fails with a
-conflict. The [import guide](import.md) covers how to adopt an existing object
-when a retry needs an import.
+conflict.
 
 ### Recover an interrupted instance group replacement
 
-If the runner stops during replacement, the platform can create the new
-group before Terraform saves its UID. A retry may report that the group
-already exists. The old and new groups can have the same ID.
+If the runner stops during a replacement, the platform can create the new group
+before Terraform saves its UID. The old and new groups can have the same ID.
+The next apply then says that the group already exists.
 
-Check the region, project and group UID against the replacement operation.
-Confirm that no other workspace manages the group. If you cannot verify
-ownership, stop before importing or deleting anything.
+Check the region, project, and UID against the replacement operation, and
+confirm that no other workspace manages the group. If you can't tell, stop
+before you change anything. If the group is yours, add the `adopt_uid` line from
+the message and apply. If the address still appears in state with another UID,
+the next refresh drops that row first.
 
-If the replacement belongs to this workspace and its resource address is
-absent from state, [import the instance group](../resources/instance_group.md#import).
-Run `terraform plan` and check for another replacement before applying.
-If the address still appears in state, compare the recorded UID with the
-live UID before changing state.
+### When a tainted object is kept
 
-### When Terraform already has the UID
+A tainted object with `create_before_destroy` and an unchanged `create_token`
+isn't replaced. The replacement is created first, finds the object by its token
+and takes it over. Nothing is deleted, the taint is gone, and the apply exits 0
+with the warning "The replacement adopted the same object".
 
-If Terraform saved the cluster's platform UID, a later apply can wait for
-that same cluster. The UID identifies one object even if another object
-later takes the same name. The [import guide](import.md#recover-a-cluster-after-a-lost-runner)
-covers recovery after runner loss and explains how recovery can record a
-cluster before a separate destroy.
+To get a new object, do one of these before you apply:
 
-### When a create receipt disappears
+- If the ID comes from `create_token`, set a new token.
+- If you set `id`, set a new `id` and a new token. With a new token alone, the
+  apply fails with "already exists" and sends nothing, because the old object
+  still has the name.
+- Remove `create_before_destroy`. The apply then deletes the tainted object and
+  creates a new one, also under the same ID and token.
 
-The provider records a create receipt for some clusters, networks and
-security groups. If the platform stops returning a receipt that Terraform
-recorded, the provider refuses to delete the object and keeps it in state.
-A missing receipt alone cannot show that another deployment took ownership.
-
-Applying with provider v0.1.0 also removes the receipt. If that happened after
-a rollback, follow
-[Roll back to v0.1.0 with create tokens](upgrade-to-1-0.md#roll-back-to-v010-with-create-tokens).
-
-Check the object's UID and ownership with the platform operator. If the
-platform reports the original receipt again, run a fresh destroy plan and
-review it before applying. A saved plan can become stale after a transfer.
-
-A replacement can claim the same object and write a new receipt. If the
-provider reads a different nonempty receipt during cleanup, it drops the
-old copy from state without deleting the object. Confirm that the intended
-deployment still manages the live object.
-
-### When something else replaces an object's tags
-
-The provider keeps its create token in a tag on each cluster, network and
-security group. The platform replaces the whole tag map when a client sends
-tags, so a script that leaves that tag out removes it.
-
-If the UID still matches, refresh records what the platform reports and warns
-that the tag is gone. The plan then shows every change made outside Terraform.
-An update in place is refused, because the provider can't confirm that this
-state owns the object. Don't replace the object until you know who owns it. A
-replacement can delete it or take it over.
-
-Replacing a tainted object is refused too if its row has a
-`create_token_digest`. State from an earlier version has none until the first
-refresh. That refresh records whatever token the object holds at the time. If another
-deployment wrote its token to a tainted object before then, a replacement can
-still delete that object, so check who owns it first.
-
-First check that no other deployment manages the object. If one does, leave the
-object alone and remove it from this state with `terraform state rm <address>`.
-Otherwise record the new tags with a fresh import. If a cluster's configuration
-sets `adopt_only = true`, remove that first. Use the object's own address and
-the import ID that the message names, as in this example:
-
-```shell
-terraform state rm k0rdent_security_group.web
-terraform import k0rdent_security_group.web us-texas-1/demo/web
-terraform plan
-```
-
-The next apply repairs the changes and the tags.
-
-Don't start with these steps if Terraform calls the object deposed, as it does
-when `create_before_destroy` made a replacement and couldn't delete the old
-object. `terraform state rm` also removes the replacement's row. If nothing
-else uses the old object, delete it outside Terraform and apply again. If
-another deployment owns it, remove the rows, then import the replacement by its
-own ID.
-
-If the object carries another create token or receipt, or only its receipt is
-gone, another deployment may have claimed it. State keeps its earlier values
-and the plan doesn't show other changes to the object. The warning says so. To
-see them, compare `terraform state show <address>` with the object on the
-platform.
+Terraform calls the old copy deposed until it's gone from state. If a run stops
+between the two halves, both copies stay in state. See
+[a stopped `create_before_destroy` replacement](known-limitations.md#a-create_before_destroy-replacement-that-was-stopped)
+before you apply again.
 
 ### Check dependent resources before you resume a create
 
@@ -388,10 +455,9 @@ By default, replacement deletes the old store and its data before creating an em
 The `lifecycle` block's `create_before_destroy = true` setting reverses that
 order when the replacement has a distinct destination ID.
 Use a fresh token when replacing an object with an ID derived from
-`create_token`, in either order. Keep refresh enabled. Reusing the ID can
-cause a claim, an import warning or a refusal when the ID is already held.
-See [replacing a derived ID with refresh
-skipped](known-limitations.md#replacing-a-derived-id-with-refresh-skipped).
+`create_token`, in either order. With the same token, the plan is refused,
+unless the object is tainted. See [replacing a derived
+ID](known-limitations.md#replacing-a-derived-id-with-refresh-skipped).
 
 By default, the provider blocks replacements it marks for a file store at
 plan time to protect stored data. Setting `allow_replace = true` lets an apply

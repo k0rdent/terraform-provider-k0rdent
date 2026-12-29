@@ -6,10 +6,11 @@
 exit 1
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 404
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   (repeated)
-  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-create-fails","id":"lc-delayed-failure","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-receipt":"<token-1>","terraform-provider-k0rdent/create-token":"create-outcome-token"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 404
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-create-fails","id":"lc-delayed-failure","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"create-outcome-token"}}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure/runtime/events?limit=500 -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
@@ -28,20 +29,20 @@ output:
     |
     | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
     |
-    | State records the cluster untainted. Nothing was deleted. The next normal apply can wait again if the cluster remains failed and `on_failed` allows recovery. Automatic replacement requires proof of the original non-cancelled create failure, including the UID, execution ID and completion time. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
+    | State records the cluster untainted. This cluster wasn't deleted. The next normal apply can wait again if the cluster remains failed and `on_failed` allows recovery. Automatic replacement requires proof that the create failed, including the UID, execution ID and completion time. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
   error [] Resource postcondition failed
     | The cluster isn't active.
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-delayed-failure.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = "<digest-1>"
     create_token = null
-    create_token_digest = "<digest-2>"
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
     id = "lc-delayed-failure"
@@ -66,7 +67,7 @@ state:
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = []
+    security_groups = null
     self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure"
     ssh_access = null
     ssh_public_keys_wo = null
@@ -74,17 +75,16 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
     uid = "<uid-2>"
     vpc = "vpc-lc-delayed-failure"
-    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tokenSent":true,"tagDigest":"<digest-2>"}
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tokenSent":true,"tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
-    private derived_ownership_receipt = "<token-1>"
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":"<digest-1>"}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -100,25 +100,29 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
 output:
-  planned_change k0rdent_kubernetes_cluster.test update
-  Plan: 0 to add, 1 to change, 0 to destroy.
-  warning [k0rdent_kubernetes_cluster.test] Cluster "lc-delayed-failure" is failed
-    | The platform reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. The create operation failed. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits until it recovers or stays `failed` for 2s after its operation completed. If it stays `failed` that long, apply records the failure without deleting the cluster. The next normal plan can replace it if the failure policy allows replacement. The original non-cancelled execution, UID, completion time and failed state must still match. If the create timeout ends first, nothing is deleted and the next plan tries again. To skip recovery, set `on_failed = "keep"`.
+  resource_drift k0rdent_kubernetes_cluster.test update
+  planned_change k0rdent_kubernetes_cluster.test replace cannot_update
+  Plan: 1 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The plan replaces cluster "lc-delayed-failure" after its create failed
+    | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. A destroy-first replacement deletes UID <uid-2> if deletion succeeds. Check the order before applying. A create-before-destroy attempt can claim or refuse the cluster first.
 plan:
-  k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: cluster_ca_certificate state storage_ceiling_gib
+  k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["state"]]
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link state storage_ceiling_gib uid vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-delayed-failure.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = "<digest-1>"
     create_token = null
-    create_token_digest = "<digest-2>"
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
     id = "lc-delayed-failure"
@@ -143,7 +147,7 @@ state:
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = []
+    security_groups = null
     self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure"
     ssh_access = null
     ssh_public_keys_wo = null
@@ -151,17 +155,16 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
     uid = "<uid-2>"
     vpc = "vpc-lc-delayed-failure"
-    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tokenSent":true,"tagDigest":"<digest-2>"}
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tokenSent":true,"tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
-    private derived_ownership_receipt = "<token-1>"
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":"<digest-1>"}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -170,35 +173,49 @@ state:
 == terraform apply wait.tfplan
 exit 1
 requests:
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
   (repeated)
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure/runtime/events?after=lc-delayed-failure%3A3&limit=500 -> 404
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 404
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 404
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-create-fails","id":"lc-delayed-failure","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"create-outcome-token"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure/runtime/events?after=lc-delayed-failure%3A5&limit=500 -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure/runtime/events?limit=500&level=warn&level=error -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-3> -> 200
 output:
-  planned_change k0rdent_kubernetes_cluster.test update
-  warning [k0rdent_kubernetes_cluster.test] Cluster "lc-delayed-failure" is failed
-    | The platform reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. The create operation failed. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits until it recovers or stays `failed` for 2s after its operation completed. If it stays `failed` that long, apply records the failure without deleting the cluster. The next normal plan can replace it if the failure policy allows replacement. The original non-cancelled execution, UID, completion time and failed state must still match. If the create timeout ends first, nothing is deleted and the next plan tries again. To skip recovery, set `on_failed = "keep"`.
+  planned_change k0rdent_kubernetes_cluster.test replace cannot_update
   warning [k0rdent_kubernetes_cluster.test] The platform failed the cluster create
     | the platform reports the cluster as failed: reason RESERVATION_FAILED; no hosts could be reserved for the node pools, and stayed that way for 2s
     |
     | The platform's runtime event log records no warning or error for this operation.
     |
-    | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
+    | The platform's execution id for this operation is <execution-2>. Quote it to whoever runs the landscape.
     |
-    | State records the cluster untainted with its UID and failed create operation. Nothing was deleted. The next same-configuration plan replaces only while that create evidence still matches. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
+    | State records the cluster untainted. This cluster wasn't deleted. The next plan replaces the cluster while it's still `failed`, unless `on_failed` is `keep`. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
   error [] Resource postcondition failed
     | The cluster isn't active.
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-delayed-failure.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = "<digest-1>"
     create_token = null
-    create_token_digest = "<digest-2>"
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
     id = "lc-delayed-failure"
@@ -223,7 +240,7 @@ state:
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = []
+    security_groups = null
     self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure"
     ssh_access = null
     ssh_public_keys_wo = null
@@ -231,49 +248,49 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
-    uid = "<uid-2>"
+    uid = "<uid-3>"
     vpc = "vpc-lc-delayed-failure"
-    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-2>"}
+    private cluster_create = {"uid":"<uid-3>","execution":"<execution-2>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
-    private derived_ownership_receipt = "<token-1>"
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":"<digest-1>"}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
-    private uid = "<uid-2>"
+    private uid = "<uid-3>"
     identity {"id":"lc-delayed-failure","project":"demo","region":"us-texas-1"}
 
 == terraform plan -out=replace.tfplan
 exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
-  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-3> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
   GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
 output:
+  resource_drift k0rdent_kubernetes_cluster.test update
   planned_change k0rdent_kubernetes_cluster.test replace cannot_update
   Plan: 1 to add, 0 to change, 1 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The plan replaces cluster "lc-delayed-failure" after its create failed
-    | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. A destroy-first replacement deletes UID <uid-2> if deletion succeeds. Check the order before applying. A create-before-destroy attempt can claim or refuse the cluster first.
+    | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. A destroy-first replacement deletes UID <uid-3> if deletion succeeds. Check the order before applying. A create-before-destroy attempt can claim or refuse the cluster first.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["state"]]
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_receipt_digest create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels self_link state uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link state storage_ceiling_gib uid vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-delayed-failure.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = "<digest-1>"
     create_token = null
-    create_token_digest = "<digest-2>"
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
     id = "lc-delayed-failure"
@@ -298,7 +315,7 @@ state:
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = []
+    security_groups = null
     self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure"
     ssh_access = null
     ssh_public_keys_wo = null
@@ -306,18 +323,17 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
-    uid = "<uid-2>"
+    uid = "<uid-3>"
     vpc = "vpc-lc-delayed-failure"
-    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-2>"}
+    private cluster_create = {"uid":"<uid-3>","execution":"<execution-2>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
-    private derived_ownership_receipt = "<token-1>"
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":"<digest-1>"}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
-    private uid = "<uid-2>"
+    private uid = "<uid-3>"
     identity {"id":"lc-delayed-failure","project":"demo","region":"us-texas-1"}
 
 == config keep vetoes replacement with the same proof
@@ -326,27 +342,28 @@ state:
 exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
-  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-3> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure/ssh-access -> 200
 output:
+  resource_drift k0rdent_kubernetes_cluster.test update
   planned_change k0rdent_kubernetes_cluster.test update
   Plan: 0 to add, 1 to change, 0 to destroy.
   warning [k0rdent_kubernetes_cluster.test] Cluster "lc-delayed-failure" is failed
-    | The platform reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. `on_failed` is `keep`, so no recovery is planned. A pending receipt can still require an in-place update. The platform doesn't scale or upgrade a `failed` cluster, though its `tags`, `display_name` and `description` can still change.
+    | The platform reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. `on_failed` is `keep`, so no recovery is planned. The platform doesn't scale or upgrade a `failed` cluster, though its `tags`, `display_name` and `description` can still change.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
     unknown: state
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-delayed-failure.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = "<digest-1>"
     create_token = null
-    create_token_digest = "<digest-2>"
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
     id = "lc-delayed-failure"
@@ -371,7 +388,7 @@ state:
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = []
+    security_groups = null
     self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure"
     ssh_access = null
     ssh_public_keys_wo = null
@@ -379,25 +396,24 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
-    uid = "<uid-2>"
+    uid = "<uid-3>"
     vpc = "vpc-lc-delayed-failure"
-    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-2>"}
+    private cluster_create = {"uid":"<uid-3>","execution":"<execution-2>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
-    private derived_ownership_receipt = "<token-1>"
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-2>","Receipt":"<digest-1>"}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
-    private uid = "<uid-2>"
+    private uid = "<uid-3>"
     identity {"id":"lc-delayed-failure","project":"demo","region":"us-texas-1"}
 
 == terraform destroy -auto-approve
 exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
-  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-3> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-delayed-failure -> 200
   (repeated)

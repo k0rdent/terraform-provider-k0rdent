@@ -7,9 +7,10 @@
 exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-cancelled-create-failure -> 404
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-cancelled-create-failure -> 404
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-create-fails","id":"lc-cancelled-create-failure","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-cancelled-create-failure -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-cancelled-create-failure/runtime/events?limit=500 -> 200
@@ -28,17 +29,17 @@ output:
     |
     | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
     |
-    | State records the cluster untainted. Nothing was deleted. The next plan keeps it as cancelled. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
+    | State records the cluster untainted. This cluster wasn't deleted. The next plan replaces the cluster while it's still `failed`, unless `on_failed` is `keep`. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
   Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-cancelled-create-failure.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -73,14 +74,14 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-cancelled-create-failure"
-    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tagDigest":"<digest-1>"}
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","completedAt":"<time-1>","cancelled":true,"tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private failed_read = {"reason":"CANCELLED","detail":": reason CANCELLED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -92,22 +93,27 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-cancelled-create-failure -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-cancelled-create-failure/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-cancelled-create-failure -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-cancelled-create-failure -> 200
 output:
-  Plan: 0 to add, 0 to change, 0 to destroy.
-  warning [k0rdent_kubernetes_cluster.test] Cluster "lc-cancelled-create-failure" is failed after a cancel
-    | The platform reports the cluster `failed`: reason CANCELLED; no hosts could be reserved for the node pools. That's what cancelling its operation leaves, so no recovery is planned. A pending receipt can still require an in-place update. The platform doesn't scale or upgrade a `failed` cluster, though its `tags`, `display_name` and `description` can still change.
+  planned_change k0rdent_kubernetes_cluster.test replace cannot_update
+  Plan: 1 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The plan replaces cluster "lc-cancelled-create-failure" after its create failed
+    | The platform still reports the cluster `failed`: reason CANCELLED; no hosts could be reserved for the node pools. A destroy-first replacement deletes UID <uid-2> if deletion succeeds. Check the order before applying. A create-before-destroy attempt can claim or refuse the cluster first.
 plan:
-  k0rdent_kubernetes_cluster.test [no-op]  replace=null
-    unknown:
+  k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["state"]]
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels self_link state uid vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
+    adopt_uid = null
     allow_replace = null
     api_endpoint = "https://lc-cancelled-create-failure.us-texas-1.k8s.example.invalid:6443"
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
     create_token = null
     create_token_digest = "<digest-1>"
     description = null
@@ -142,14 +148,14 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
+    takeover_shrink = null
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-cancelled-create-failure"
-    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tagDigest":"<digest-1>"}
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","completedAt":"<time-1>","cancelled":true,"tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private failed_read = {"reason":"CANCELLED","detail":": reason CANCELLED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"

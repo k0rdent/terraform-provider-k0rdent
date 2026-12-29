@@ -164,7 +164,7 @@ func instanceGroupState(ctx context.Context, g instancegroup.Group, prior instan
 	md := prior.metadata().read(metadataAnswer{DisplayName: g.DisplayName, Description: g.Description})
 	out := instanceGroupSummary(g)
 	out.Region, out.Project, out.Timeouts = prior.Region, prior.Project, prior.Timeouts
-	out.OnCreateTimeout = prior.OnCreateTimeout
+	out.OnCreateTimeout, out.AdoptUID = prior.OnCreateTimeout, prior.AdoptUID
 	out.ReleaseInstances = prior.ReleaseInstances
 	out.DisplayName, out.Description = md.DisplayName, md.Description
 	out.SSHPublicKeysWO = types.MapNull(types.ListType{ElemType: types.StringType})

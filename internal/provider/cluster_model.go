@@ -26,8 +26,8 @@ type clusterModel struct {
 
 	ID                  types.String   `tfsdk:"id"`
 	UID                 types.String   `tfsdk:"uid"`
-	CreateReceiptDigest types.String   `tfsdk:"create_receipt_digest"`
 	CreateTokenDigest   types.String   `tfsdk:"create_token_digest"`
+	TakeoverShrink      types.String   `tfsdk:"takeover_shrink"`
 	Region              types.String   `tfsdk:"region"`
 	Project             types.String   `tfsdk:"project"`
 	ClusterType         types.String   `tfsdk:"cluster_type"`
@@ -48,14 +48,15 @@ type clusterModel struct {
 	SSHAccess           types.Set      `tfsdk:"ssh_access"`
 	SSHPublicKeysWO     types.Map      `tfsdk:"ssh_public_keys_wo"`
 	CreateToken         types.String   `tfsdk:"create_token"`
+	AdoptUID            types.String   `tfsdk:"adopt_uid"`
 	AdoptOnly           types.Bool     `tfsdk:"adopt_only"`
 	Timeouts            timeouts.Value `tfsdk:"timeouts"`
 	AllowReplace        types.Bool     `tfsdk:"allow_replace"`
 
 	ClusterCACertificate types.String `tfsdk:"cluster_ca_certificate"`
 
-	uid, createToken, ownershipReceipt string
-	failed                             failedRead
+	uid, createToken string
+	failed           failedRead
 }
 
 type failedRead struct {
@@ -73,6 +74,15 @@ type clusterNow struct {
 	// another is the uid of a different cluster now under this id.
 	another string
 }
+
+// endedFailed reports a failed cluster whose last operation failed or was
+// cancelled, and when.
+func (now clusterNow) endedFailed() bool {
+	ended := now.status == k0rdent.OperationStatusFailed || now.cancelled()
+	return now.state == k0rdent.ClusterStateFailed && ended && now.execution != "" && !now.completed.IsZero()
+}
+
+func (now clusterNow) cancelled() bool { return now.status == k0rdent.OperationStatusCancelled }
 
 func snapshotOfCluster(c cluster.Observation) clusterNow {
 	out := clusterNow{found: true, uid: uidOf(c.Uid), reason: reasonString(c.StateReason)}

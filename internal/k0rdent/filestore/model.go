@@ -157,10 +157,10 @@ func (f FileStore) LastChangeFailed() bool {
 		hasText(f.StateReason) || hasText(f.StateMessage) || hasText(f.StatusReason)
 }
 
-// ChangeStopped reports whether the platform gave up on a change to an active
-// store. Nothing works on the store then, and waiting doesn't help. The next
-// accepted update starts the change again. A revocation that fails can leave
-// no reason on the store itself, only on its operation and the consumer.
+// ChangeStopped reports whether the platform stopped applying a change to an
+// active store. Waiting won't restart the change. The next accepted update
+// does. If revocation fails, the reason may appear only on the operation and
+// the consumer.
 func (f FileStore) ChangeStopped() bool {
 	if f.State == nil || *f.State != k0rdent.FileStoreStateActive || f.operationReads(k0rdent.OperationStatusRunning) {
 		return false
@@ -183,8 +183,9 @@ func (statuses ConsumerStatuses) revokeFailed() bool {
 	return false
 }
 
-// Undelivered reports whether a stopped change left the store short of what
-// was asked for, other than by a grant that settled as failed.
+// Undelivered reports whether a stopped change left the store reconciling
+// because the last change failed or its consumers haven't settled. A failed
+// grant alone doesn't count.
 func (f FileStore) Undelivered() bool {
 	return f.ChangeStopped() && valueOr(f.Reconciling, false) &&
 		(f.LastChangeFailed() || !f.ConsumersSettled())

@@ -65,10 +65,9 @@ func TestDelete404IsIdempotent(t *testing.T) {
 }
 
 // The id has to reach state before the wait, or a create that times out leaves
-// a cluster on the platform that nothing refers to. The plan names no id and
-// the response starts null, the way Terraform passes a new resource to Create,
-// so the id can only be in state afterwards if Create wrote the one the
-// platform returned.
+// a cluster on the platform that nothing refers to. The response starts null,
+// the way Terraform passes a new resource to Create, so the id can only be in
+// state afterwards if Create wrote it.
 func TestPartialApplyStatePreservesID(t *testing.T) {
 	// The platform keeps the id a create sends, and the provider sends one on
 	// every create, so this server answers with whatever id it was sent.
@@ -77,7 +76,7 @@ func TestPartialApplyStatePreservesID(t *testing.T) {
 	var tags map[string]any
 	ctx := newTestDeadline(t)
 	polls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(absentUntilCreated(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodPost:
@@ -116,10 +115,10 @@ func TestPartialApplyStatePreservesID(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})))
 	defer server.Close()
 
-	plan := testClusterState(t, "", "/v1/regions/test/compute/cluster-types/test")
+	plan := testClusterState(t, "c1", "/v1/regions/test/compute/cluster-types/test")
 	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Hour))
 	resp := resource.CreateResponse{State: tfsdk.State{
 		Raw:    tftypes.NewValue(plan.Raw.Type(), nil),
@@ -138,8 +137,8 @@ func TestPartialApplyStatePreservesID(t *testing.T) {
 	want := sent
 	mu.Unlock()
 	got := recovered.ID.ValueString()
-	if !strings.HasPrefix(want, "tf-") || heldUID(context.Background(), resp.Private) != "00000000-0000-4000-8000-000000000001" {
-		t.Fatalf("missing generated ID or held UID after timeout: %q", want)
+	if want != "c1" || heldUID(context.Background(), resp.Private) != "00000000-0000-4000-8000-000000000001" {
+		t.Fatalf("missing ID or held UID after timeout: %q", want)
 	}
 	if got != want {
 		t.Fatalf("partial apply state id = %q, want the id the create sent, %q", got, want)
@@ -192,11 +191,31 @@ func testTransport(t *testing.T) *http.Transport {
 
 func testHandlerClient(t *testing.T, handler http.Handler) *k0rdent.ClientWithResponses {
 	t.Helper()
-	client, err := k0rdent.NewClientWithResponses("http://127.0.0.1", k0rdent.WithHTTPClient(doerFunc(func(req *http.Request) (*http.Response, error) {
+	client, err := k0rdent.NewClientWithResponses("http://127.0.0.1", k0rdent.WithHTTPClient(doerFunc(answerInProcess(handler))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func resendingHandlerClient(t *testing.T, handler http.Handler) *k0rdent.ClientWithResponses {
+	t.Helper()
+	client, err := k0rdent.New("http://127.0.0.1",
+		k0rdent.WithTransport(newRateLimitTransport(retryTransportFunc(answerInProcess(handler)))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func answerInProcess(handler http.Handler) func(*http.Request) (*http.Response, error) {
+	return func(req *http.Request) (*http.Response, error) {
 		if err := req.Context().Err(); err != nil {
 			return nil, err
 		}
 		if req.Body == nil {
+			// On a copy: the retry layer won't resend a body it can't rewind.
+			req = req.WithContext(req.Context())
 			req.Body = http.NoBody
 		}
 		rec := httptest.NewRecorder()
@@ -205,11 +224,7 @@ func testHandlerClient(t *testing.T, handler http.Handler) *k0rdent.ClientWithRe
 			return nil, err
 		}
 		return rec.Result(), nil
-	})))
-	if err != nil {
-		t.Fatal(err)
 	}
-	return client
 }
 
 func testClusterMeta(t *testing.T, endpoint string, timeout time.Duration) *Meta {

@@ -1,0 +1,7 @@
+```release-note:bug
+provider: Keep an object when its resource is renamed without a `moved` block and the create at the new address fails or is still running. The old address's delete waits for the create, keeps its row if the create fails, and the next plan refuses to repeat the move
+```
+
+```release-note:bug
+provider: Refuse a plan that exchanges the IDs of existing resources, which could delete an object that the configuration keeps
+```

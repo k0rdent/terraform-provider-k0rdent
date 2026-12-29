@@ -285,6 +285,7 @@ func securityGroupJSON(o *objects, g *fakeSecurityGroup) map[string]any {
 	out := networkObjectJSON(g.id, g.uid, g.state, projectPath(o.scope.region, o.scope.project)+"/networking/security-groups/"+g.id)
 	out["ruleCount"] = len(ingress) + len(egress)
 	out["rules"] = map[string]any{"ingress": ingress, "egress": egress}
+	setNonEmpty(out, "statusReason", mixedFamilyWarning(ingress, egress))
 	if g.state == "failed" {
 		out["statusReason"] = "the fabric rejected the request"
 	}
@@ -360,9 +361,9 @@ func (s *state) getProjectQuota(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, quotaView(p.org, id))
 }
 
-// normalizeRules stores rules as the platform does: an empty name as none, and
-// prefixes and ports as typed values that read back in one spelling. It shares
-// no code with the client, so a client that gets a spelling wrong fails here.
+// normalizeRules treats an empty name as absent and converts prefixes and ports
+// to canonical strings. The fake normalizes these values independently of the
+// client so the test can detect discrepancies.
 func normalizeRules(rules []fakeRule) {
 	for i := range rules {
 		rule := &rules[i]
@@ -496,4 +497,28 @@ func appendEffectiveRules(dst []effectiveRule, id string, rules []fakeRule) []ef
 		dst = append(dst, effectiveRule{fakeRule: rule, SecurityGroupID: id})
 	}
 	return dst
+}
+
+// mixedFamilyWarning is the platform's advice on rules that can't match.
+func mixedFamilyWarning(ingress, egress []fakeRule) string {
+	var paths []string
+	for _, direction := range []struct {
+		name  string
+		rules []fakeRule
+	}{{"ingress", ingress}, {"egress", egress}} {
+		for i, rule := range direction.rules {
+			if strings.Contains(rule.SourcePrefix, ":") != strings.Contains(rule.DestinationPrefix, ":") {
+				paths = append(paths, fmt.Sprintf("%s[%d]", direction.name, i))
+			}
+		}
+	}
+	if len(paths) == 0 {
+		return ""
+	}
+	subject, verb := "rule", "mixes"
+	if len(paths) > 1 {
+		subject, verb = "rules", "mix"
+	}
+	return fmt.Sprintf("%s at %s %s IPv4 and IPv6 prefixes and can never match traffic; "+
+		"set sourcePrefix and destinationPrefix to the same address family", subject, strings.Join(paths, ", "), verb)
 }

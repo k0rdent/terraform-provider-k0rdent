@@ -72,6 +72,9 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, op scopedOperatio
 	}
 
 	watch, _ := startWatch()
+	if prior == nil && watch != nil {
+		watch = r.lookBeforeBinding(ctx, at, plan.UID, diags)
+	}
 	if watch == nil {
 		return
 	}
@@ -80,17 +83,14 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, op scopedOperatio
 	if diags.HasError() {
 		return
 	}
-	sent, token := r.submitBinding(ctx, at, groups, repairs, watch)
-	if !checkBindingWrite(diags, action, at, sent, uidOf(watch.UID())) {
+	sent, token := r.submitBinding(ctx, at, groups, bindingOrigin{updating: prior != nil, repairs: repairs}, watch)
+	if !checkBindingWrite(diags, action, at, sent, uidOf(watch.UID()), prior == nil) {
 		return
 	}
 
 	// The 202 committed the binding, so state records it before the wait.
 	diags.Append(recordUID(ctx, private, uidOf(watch.UID()))...)
 	diags.Append(bindingWriteKey.set(ctx, private, token)...)
-	if prior == nil && !watch.HasUID() {
-		defer func() { diags.Append(recordUID(ctx, private, uidOf(watch.UID()))...) }()
-	}
 	setPendingBinding(ctx, result, plan, target, sent.groups)
 	diags.Append(bindingRenderKey.set(ctx, private, true)...)
 	diags.Append(bindingTargetKey.set(ctx, private, bindingTarget{VPC: vpc, Groups: groups})...)

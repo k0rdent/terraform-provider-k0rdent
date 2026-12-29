@@ -1,8 +1,10 @@
 package acceptance
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -163,10 +165,11 @@ resource %q "test" {
 	})
 }
 
-// A teardown that fails leaves the group `failed` with its users released.
-// The configuration that made it still plans clean, so a second destroy gets
-// past its refresh, and so does a configuration that drops `ssh_access`, which
-// leaves the users as state holds them rather than replacing the group.
+// TestAccInstanceGroup_WhoseTeardownFailedPlansWithoutReplacing checks a failed
+// teardown that released the group's users. The original configuration plans
+// only the failed group's state update, so a second destroy can complete its
+// refresh. Omitting `ssh_access` also preserves the users in state and avoids
+// replacement.
 func TestAccInstanceGroup_WhoseTeardownFailedPlansWithoutReplacing(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ig-ssh-teardown-failed"
@@ -186,6 +189,8 @@ resource %q "test" {
   ssh_access = [` + sshAdam + `
   ]`)
 	path := instanceGroupPath(map[string]string{"region": accRegion, "project": accProject, "id": name})
+	// The plan before a refresh still has the group `active`.
+	onlyUpdates := resource.ConfigPlanChecks{PostApplyPostRefresh: []plancheck.PlanCheck{readsAgainOnly(instanceGroupType + ".test")}}
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
@@ -208,13 +213,44 @@ resource %q "test" {
 					}
 					t.Fatal("the teardown never failed")
 				},
-				Config:   withAccess,
-				PlanOnly: true,
+				Config:             withAccess,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks:   onlyUpdates,
 			},
 			{
-				Config:           group(""),
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+				Config:             group(""),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks:   onlyUpdates,
 			},
 		},
 	})
+}
+
+// readsAgainOnly is an update in place that changes no value and leaves only
+// `state` open, which is what a failed object gets.
+type readsAgainOnly string
+
+func (address readsAgainOnly) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	for _, change := range req.Plan.ResourceChanges {
+		if change.Address != string(address) {
+			continue
+		}
+		before, wasObject := change.Change.Before.(map[string]any)
+		after, isObject := change.Change.After.(map[string]any)
+		open, hasOpen := change.Change.AfterUnknown.(map[string]any)
+		if !change.Change.Actions.Update() || !wasObject || !isObject || !hasOpen || open["state"] != true {
+			resp.Error = fmt.Errorf("%s plans %v with %v unknown", address, change.Change.Actions, change.Change.AfterUnknown)
+			return
+		}
+		for name, value := range before {
+			if name != "state" && !reflect.DeepEqual(value, after[name]) {
+				resp.Error = fmt.Errorf("%s plans %s from %v to %v", address, name, value, after[name])
+				return
+			}
+		}
+		return
+	}
+	resp.Error = fmt.Errorf("the plan has no change of %s", address)
 }

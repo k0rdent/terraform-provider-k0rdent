@@ -99,6 +99,35 @@ func TestAProvisionedHostAnswersItsInventoryAndHealth(t *testing.T) {
 	}
 }
 
+// The platform warns about a rule that can't match, on a group in any state,
+// and a failure's own reason comes first.
+func TestAGroupThatMixesAddressFamiliesSaysSo(t *testing.T) {
+	s := newState()
+	rule := func(src, dst string) string {
+		return `{"protocol":"any","action":"permit","sourcePrefix":"` + src + `","destinationPrefix":"` + dst + `"}`
+	}
+	const remedy = "IPv4 and IPv6 prefixes and can never match traffic; set sourcePrefix and destinationPrefix to the same address family"
+	for _, tc := range []struct{ id, rules, want string }{
+		{"plain", rule("10.0.0.0/8", "10.0.0.0/8"), ""},
+		{"one", rule("10.0.0.0/8", "10.0.0.0/8") + "," + rule("fd00::/8", "10.0.0.0/8"), "rule at ingress[1] mixes " + remedy},
+		{"two", rule("fd00::/8", "10.0.0.0/8") + "," + rule("10.0.0.0/8", "fd00::/8"), "rules at ingress[0], ingress[1] mix " + remedy},
+	} {
+		if code, out := in(t, s.createSecurityGroup, http.MethodPost, "r", "p", nil,
+			`{"id":"`+tc.id+`","rules":{"ingress":[`+tc.rules+`],"egress":[]}}`); code != http.StatusCreated {
+			t.Fatalf("create %s: %d %v", tc.id, code, out)
+		}
+		_, got := in(t, s.getSecurityGroup, http.MethodGet, "r", "p", map[string]string{"id": tc.id}, "")
+		if reason, _ := got["statusReason"].(string); reason != tc.want {
+			t.Errorf("%s: statusReason %q, want %q", tc.id, reason, tc.want)
+		}
+	}
+	mixed := s.scopes[scope{"r", "p"}].groupsSec[at{id: "one"}]
+	mixed.state = "failed"
+	if got := securityGroupJSON(s.scopes[scope{"r", "p"}], mixed)["statusReason"]; got != "the fabric rejected the request" {
+		t.Errorf("a failed group says %v", got)
+	}
+}
+
 // TestAWalkthroughClusterHasNoHostedControlPlane checks that each hardware
 // walkthrough cluster type returns an endpoint URL without a CA certificate or
 // a hosted control plane.

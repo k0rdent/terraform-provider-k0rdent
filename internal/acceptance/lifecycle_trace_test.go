@@ -42,7 +42,7 @@ import (
 //
 // Reads advance the stand-in by one step. The number of identical polls that
 // fit in a timeout is folded into "(repeated)". The stand-in's values (UIDs,
-// execution IDs, times) are renamed by first appearance, <uid-1>, <time-1>.
+// execution IDs, takeover marks, times) are renamed by first appearance, <uid-1>, <time-1>.
 var updateLifecycle = flag.Bool("update-lifecycle", false, "rewrite the lifecycle trace golden files")
 
 // lifecycleTrace is one scenario in progress.
@@ -645,14 +645,17 @@ var (
 	traceTime = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})`)
 	// A SHA-256 digest, such as of a per-call create token.
 	traceDigest = regexp.MustCompile(`\b[0-9a-f]{64}\b`)
-	// The per-call create token, 16 random bytes in hex.
-	traceToken = regexp.MustCompile(`\b[0-9a-f]{32}\b`)
+	// The per-call create token, 16 random bytes in hex after its prefix.
+	traceToken = regexp.MustCompile(`\b(v2-)?[0-9a-f]{32}\b`)
 	// The stand-in's execution IDs, numbered across every object it holds.
 	traceExecution   = regexp.MustCompile(`\b[a-z0-9-]+-op-\d+\b`)
 	traceVPCGroup    = regexp.MustCompile(`-[0-9a-f]{8}-default\b`)
 	traceEndpoint    = regexp.MustCompile(`http://127\.0\.0\.1:\d+`)
 	traceTempDir     = regexp.MustCompile(`/(private/)?var/folders/[^ "]+|/tmp/[^ "]+`)
 	traceOperationID = regexp.MustCompile(`Operation id: [A-Z2-7]{26}\b`)
+	// traceTakeover matches a timestamp followed by a hyphen and 26 base32
+	// characters.
+	traceTakeover = regexp.MustCompile(`\b\d{8}T\d{6}\.\d{9}-[A-Z2-7]{26}\b`)
 	// A request ID the provider quotes from the stand-in's answers.
 	traceRequestID = regexp.MustCompile(`(request[ _-]?[iI][dD]:? ?)[0-9a-zA-Z-]{6,}`)
 )
@@ -675,6 +678,7 @@ func (tr *lifecycleTrace) normalize(s string) string {
 		const prefix = "Operation id: "
 		return prefix + tr.rename("operation", strings.TrimPrefix(line, prefix))
 	})
+	s = traceTakeover.ReplaceAllStringFunc(s, func(v string) string { return tr.rename("takeover", v) })
 	s = traceRequestID.ReplaceAllString(s, "${1}<request-id>")
 	return s
 }

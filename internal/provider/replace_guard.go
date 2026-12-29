@@ -15,13 +15,13 @@ import (
 )
 
 var (
-	instanceGroupTenantState = tenantState{noun: "instance group",
+	instanceGroupTenantState = tenantState{noun: "instance group", letsThrough: replacesOverState,
 		loses: "An instance group's hosts run tenant workloads, and a replacement deprovisions " +
 			"every host in it before new ones are provisioned."}
-	fileStoreTenantState = tenantState{noun: "file store",
+	fileStoreTenantState = tenantState{noun: "file store", letsThrough: replacesOverState,
 		loses: "A file store holds tenant data, and a replacement deletes the store and the data " +
 			"on it before an empty one is created."}
-	subnetTenantState = tenantState{noun: nameSubnet,
+	subnetTenantState = tenantState{noun: nameSubnet, letsThrough: replacesOverState,
 		loses: "A subnet holds the address allocation the workloads on it use. The API can't update a subnet. " +
 			"A change deletes it and allocates another from the pool. The new subnet can have a different " +
 			"CIDR or gateway."}

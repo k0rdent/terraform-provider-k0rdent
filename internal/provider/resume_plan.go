@@ -76,7 +76,7 @@ func planCreateTeardown(ctx context.Context, req resource.ModifyPlanRequest, res
 
 func warnCreateTeardown(diags *diag.Diagnostics) {
 	diags.AddWarning(createTeardownSummary, "The platform reports `deleting`, so the create can't finish. "+
-		"An apply fails without a write until the object is gone. "+createTeardownAdvice)
+		"An apply that has to finish the create or change the object fails without a write until it's gone. "+createTeardownAdvice)
 }
 
 func refuseCreateTeardown(diags *diag.Diagnostics) {
@@ -126,11 +126,14 @@ func planWaitOn(ctx context.Context, req resource.ModifyPlanRequest, resp *resou
 const (
 	onFailedAttribute        = "on_failed"
 	onCreateTimeoutAttribute = "on_create_timeout"
+
+	failedWaits = "wait"
+	failedKept  = "keep"
 )
 
 // Not `on_destroy_busy`: an apply that changes it alone mustn't wait.
 var providerOnly = map[string]bool{nameTimeouts: true, allowReplaceAttribute: true, onFailedAttribute: true,
-	onCreateTimeoutAttribute: true}
+	onCreateTimeoutAttribute: true, adoptUIDAttribute: true}
 
 // Timeouts and replacement permission only affect local decisions.
 // The replacement guard still requires explicit permission.

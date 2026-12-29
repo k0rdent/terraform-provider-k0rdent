@@ -17,7 +17,8 @@ func TestRecoveryClaimFinal(t *testing.T) {
 func checkRecoveryClaimFinal(t *testing.T, mode string) {
 	p := hardwarePlatform(t, "cluster")
 	p.settle()
-	p.body["tags"] = map[string]string{createTokenTag(): "token", derivedOwnershipTag: "old"}
+	p.body["tags"] = map[string]string{createTokenTag(): "token"}
+	p.body["displayName"] = "before the takeover"
 	patched := false
 	n := 0
 	p.answer = func(req *http.Request, b map[string]any) {
@@ -32,7 +33,7 @@ func checkRecoveryClaimFinal(t *testing.T, mode string) {
 	srv := (claimAccessCase{}).server(t, p.handler())
 	k := pendingKinds()["cluster"]
 	cfg := k.plan(t, k.build(&Meta{}))
-	cfg[createTokenAttribute] = str("token")
+	cfg[createTokenAttribute], cfg[nameDisplayName] = str("token"), str("wanted")
 	cfg[onCreateTimeoutAttribute] = str("keep")
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if mode == "ssh" && patched && strings.HasSuffix(req.URL.Path, "/ssh-access") {
@@ -50,7 +51,7 @@ func checkRecoveryClaimFinal(t *testing.T, mode string) {
 	n = 0
 	got := r.apply(t.Context(), null, pl)
 	wantTransfer := !strings.HasPrefix(mode, "poll")
-	if patched != wantTransfer || got.state.IsNull() == wantTransfer || len(diagnosticErrors(got.diags)) == 0 {
+	if patched != wantTransfer || !got.state.IsNull() || len(diagnosticErrors(got.diags)) == 0 {
 		t.Errorf("accepted a changed claim after %d reads, patch=%v: %s", n, patched, protoDiagText(got.diags))
 	}
 }

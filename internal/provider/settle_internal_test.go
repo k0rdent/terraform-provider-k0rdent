@@ -836,6 +836,7 @@ func TestOnlyTheTargetDeleteCounts(t *testing.T) {
 }
 
 func TestLostDeleteAdvice(t *testing.T) {
+	t.Parallel()
 	for _, c := range []lostDeleteCase{
 		{name: "502,409 then failed read", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readFails},
 			want: lostDeleteWant{deleteMayHaveLanded, 2, ""}},
@@ -905,6 +906,7 @@ func TestLostDeleteAdvice(t *testing.T) {
 	} {
 		for _, held := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/held UID %t", c.name, held), func(t *testing.T) {
+				t.Parallel()
 				s := newDeleteScript(c)
 				got, text := runScriptedWidgetDestroy(t, s, held)
 				checkLostDelete(t, c, "widget", held, s, got, text)

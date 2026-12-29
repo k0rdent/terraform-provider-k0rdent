@@ -19,43 +19,58 @@ import (
 )
 
 func TestResizeOrderAfterRename(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		add         bool
-		target      int
-		beforeScale []string
-		want        []string
-	}{
-		{"drain omitted on confirmation", false, 0, []string{"confirmation", "permit"}, []string{"rename", "workers=2", "services=0"}},
-		{"fresh read reverses direction", true, 2, []string{"confirmation", "fresh", "permit"}, []string{"rename", "services=2", "workers=2"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fixture := &resizeOrder{add: tc.add, workers: 1, services: 2}
-			prior := clusterValues(verRef(1), verRef(1), 1, "active")
-			prior[nameNodePool] = resizePools(1, 2)
-			if tc.add {
-				prior[nameNodePool] = tftypes.NewValue(tftypes.Map{ElementType: clusterPoolTFType()}, map[string]tftypes.Value{
-					"workers": clusterPoolTFValue(1), "services": clusterPoolTFValueWithoutCount(t),
-				})
-			}
-			want := clusterValues(verRef(1), verRef(1), 2, "")
-			want[nameDisplayName] = str("renamed")
-			want[nameNodePool] = resizePools(2, tc.target)
-			resp := fixture.update(t, prior, want)
-			if resp.Diagnostics.HasError() || !slices.Equal(fixture.beforeScale, tc.beforeScale) || !slices.Equal(fixture.writes, tc.want) {
-				t.Fatalf("reads before first scale %v, want %v, writes %v, want %v, diagnostics %v", fixture.beforeScale, tc.beforeScale, fixture.writes, tc.want, resp.Diagnostics)
-			}
-			var got clusterModel
-			if d := resp.State.Get(t.Context(), &got); d.HasError() {
-				t.Fatal(d)
-			}
-			counts, d := clusterPoolsFromModel(t.Context(), got.NodePool)
-			expected := map[string]int{"workers": 2, "services": tc.target}
-			if d.HasError() || !maps.Equal(counts, expected) || got.DisplayName.ValueString() != "renamed" || fixture.workers != 2 || fixture.services != tc.target {
-				t.Fatalf("state name %v, pools %v, live workers=%d services=%d, want renamed with %v, diagnostics %v", got.DisplayName, counts, fixture.workers, fixture.services, expected, d)
-			}
+	fixture, resp := resizeAfterRename(t, false, 0)
+	if want := []string{"rename", "workers=2", "services=0"}; resp.Diagnostics.HasError() || !slices.Equal(fixture.writes, want) {
+		t.Fatalf("writes %v, want %v, diagnostics %v", fixture.writes, want, resp.Diagnostics)
+	}
+	if want := []string{"confirmation", "permit"}; !slices.Equal(fixture.beforeScale, want) {
+		t.Fatalf("reads before first scale %v, want %v", fixture.beforeScale, want)
+	}
+	var got clusterModel
+	if d := resp.State.Get(t.Context(), &got); d.HasError() {
+		t.Fatal(d)
+	}
+	counts, d := clusterPoolsFromModel(t.Context(), got.NodePool)
+	expected := map[string]int{"workers": 2, "services": 0}
+	if d.HasError() || !maps.Equal(counts, expected) || got.DisplayName.ValueString() != "renamed" || fixture.workers != 2 || fixture.services != 0 {
+		t.Fatalf("state name %v, pools %v, live workers=%d services=%d, want renamed with %v, diagnostics %v", got.DisplayName, counts, fixture.workers, fixture.services, expected, d)
+	}
+}
+
+// TestResizeStopsWhenAFreshReadReversesIt grows the worker pool past the
+// planned size during a rename. Applying that size would remove workers, so
+// the provider must skip both resizes even though the services
+// pool could still grow.
+func TestResizeStopsWhenAFreshReadReversesIt(t *testing.T) {
+	fixture, resp := resizeAfterRename(t, true, 2)
+	if want := []string{"confirmation", "fresh", "permit"}; !slices.Equal(fixture.beforeScale, want) {
+		t.Errorf("reads before the refusal %v, want %v", fixture.beforeScale, want)
+	}
+	if !slices.Equal(fixture.writes, []string{"rename"}) || fixture.workers != 3 || fixture.services != 1 {
+		t.Errorf("writes %v left workers=%d services=%d, want only the rename", fixture.writes, fixture.workers, fixture.services)
+	}
+	if text := diagText(resp.Diagnostics.Errors()); !strings.Contains(text, `node pool "workers" changed since the plan. Plan again`) {
+		t.Errorf("want an error that asks for a new plan, got %s", text)
+	}
+}
+
+// resizeAfterRename renames the cluster, increases the worker count from one
+// to two, and sets the services pool to the specified size. With add set,
+// state has no prior count for that pool.
+func resizeAfterRename(t *testing.T, add bool, services int) (*resizeOrder, resource.UpdateResponse) {
+	t.Helper()
+	fixture := &resizeOrder{add: add, workers: 1, services: 2}
+	prior := clusterValues(verRef(1), verRef(1), 1, "active")
+	prior[nameNodePool] = resizePools(1, 2)
+	if add {
+		prior[nameNodePool] = tftypes.NewValue(tftypes.Map{ElementType: clusterPoolTFType()}, map[string]tftypes.Value{
+			"workers": clusterPoolTFValue(1), "services": clusterPoolTFValueWithoutCount(t),
 		})
 	}
+	want := clusterValues(verRef(1), verRef(1), 2, "")
+	want[nameDisplayName] = str("renamed")
+	want[nameNodePool] = resizePools(2, services)
+	return fixture, fixture.update(t, prior, want)
 }
 
 func TestResizeDirectionChangedBeforeSend(t *testing.T) {

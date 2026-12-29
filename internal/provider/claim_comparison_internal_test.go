@@ -19,8 +19,8 @@ import (
 
 const claimedToken = "claim-comparison-token"
 
-// claimedPlatform serves one claimed object. A PATCH changes every field but
-// the ones in keeps, which a platform that ignores part of the change leaves.
+// claimedPlatform serves one claimed object. A PATCH updates all fields except
+// those in keeps, simulating a platform that ignores part of the change.
 type claimedPlatform struct {
 	body    map[string]any
 	keeps   []string
@@ -77,7 +77,7 @@ func TestASecurityGroupClaimReachesThePlannedSettings(t *testing.T) {
 			t.Parallel()
 			platform := &claimedPlatform{keeps: tc.keeps, body: map[string]any{
 				"id": "sg1", "uid": identityHeld, "state": "active", "displayName": "web", "rules": wire("80"),
-				"tags": map[string]any{createTokenTag(): claimedToken, derivedOwnershipTag: "held"},
+				"tags": map[string]any{createTokenTag(): claimedToken},
 			}}
 			r := withMeta(&securityGroupResource{}, platform.client(t))
 			target := clusterTarget{region: "test", project: "test"}
@@ -100,8 +100,8 @@ func TestASecurityGroupClaimReachesThePlannedSettings(t *testing.T) {
 				return
 			}
 			sent, ok := platform.patches[0]["tags"].(map[string]any)
-			if !ok || sent["team"] != tc.team || sent[createTokenTag()] != claimedToken || sent[derivedOwnershipTag] != "held" {
-				t.Errorf("the change sent tags %v, want the new tag with the create token and receipt kept", platform.patches[0]["tags"])
+			if !ok || sent["team"] != tc.team || sent[createTokenTag()] != claimedToken {
+				t.Errorf("the change sent tags %v, want the new tag with the create token kept", platform.patches[0]["tags"])
 			}
 		})
 	}
@@ -192,8 +192,8 @@ func TestAClusterClaimComparesEverySSHUser(t *testing.T) {
 		"another key":         {[]k0rdent.SshUser{user("ops", "ALL", "Ops", other)}, false},
 		"one key more":        {[]k0rdent.SshUser{user("ops", "ALL", "Ops", key, other)}, false},
 	} {
-		if got := (&clusterResource{}).claimSSHMatches(t.Context(), tc.got, want); got != tc.match {
-			t.Errorf("%s: match = %t, want %t", name, got, tc.match)
+		if got, compared := (&clusterResource{}).claimSSHMatches(t.Context(), tc.got, want); got != tc.match || !compared {
+			t.Errorf("%s: match = %t, compared = %t, want %t from a comparison", name, got, compared, tc.match)
 		}
 	}
 }

@@ -20,18 +20,24 @@ func (cc clusterClaim) reconcile(ctx context.Context, answer clusterAnswer, resp
 	if ds.HasError() {
 		return answer, ds
 	}
-	want, more := r.claimUpdatePlan(ctx, plan, state)
+	want, more := r.claimUpdatePlan(ctx, plan)
 	ds.Append(more...)
 	// Keep the update's intermediate results out of the Create response.
 	updateResp := &resource.UpdateResponse{State: resp.State, Private: resp.Private, Diagnostics: ds}
 	u := &clusterUpdate{r: r, resp: updateResp, h: h, plan: want, state: state, observed: state,
-		remoteToken: state.createToken, claimToken: claim.token, claimReceipt: claim.receipt, claim: claim,
-		poolMetadata: claim.poolMetadata}
-	p := &objectPin{target: h.target, id: h.id, uid: h.uid, proof: proofFor(claim.token, claim.adoptedReceipt)}
+		remoteToken: state.createToken, claimToken: claim.token, claim: claim,
+		claimedCounts: answer.cluster.SettledSizes().ByID, poolMetadata: claim.poolMetadata}
+	if refuseUnplannedShrink(ctx, plan, h.uid, u.claimedCounts, &updateResp.Diagnostics); updateResp.Diagnostics.HasError() {
+		return answer, updateResp.Diagnostics
+	}
+	p := &objectPin{target: h.target, id: h.id, uid: h.uid}
 	ctx = u.permit(watchPin(ctx, p), p)
 	ctx = u.withResendCheck(ctx)
 	if u.admitChange(ctx, resp.Private) {
 		answer = u.applyClaimChanges(ctx, answer)
+		if !updateResp.Diagnostics.HasError() && claim.missingToken != "" {
+			answer = u.writeMissingToken(ctx, answer)
+		}
 		if updateResp.Diagnostics.HasError() {
 			warnClaimRetry(&updateResp.Diagnostics)
 		}
@@ -40,39 +46,59 @@ func (cc clusterClaim) reconcile(ctx context.Context, answer clusterAnswer, resp
 	return answer, updateResp.Diagnostics
 }
 
-func (r *clusterResource) claimUpdatePlan(ctx context.Context, plan, state clusterModel) (clusterModel, diag.Diagnostics) {
-	if plan.DisplayName.IsUnknown() {
-		plan.DisplayName = state.DisplayName
+// writeMissingToken puts the configured token on a cluster that `adopt_uid`
+// named and that has none. The takeover goes by that token from then on.
+func (u *clusterUpdate) writeMissingToken(ctx context.Context, answer clusterAnswer) clusterAnswer {
+	state, ds := clusterObservationStateFrom(ctx, *answer.cluster, u.plan, u.r.meta.defaultTags())
+	u.resp.Diagnostics.Append(ds...)
+	if ds.HasError() {
+		return answer
 	}
-	if plan.Description.IsUnknown() {
-		plan.Description = state.Description
+	u.state, u.token, u.retag = state, u.claim.missingToken, true
+	u.writeToken(ctx)
+	if u.resp.Diagnostics.HasError() {
+		return answer
 	}
-	if plan.Tags.IsUnknown() {
-		plan.Tags, plan.TagsAll = state.Tags, state.TagsAll
-	} else if plan.TagsAll.IsUnknown() {
-		var ds diag.Diagnostics
-		plan.TagsAll, ds = r.meta.defaultTags().merge(ctx, plan.Tags)
-		return plan, ds
+	u.claim.token, u.claimToken, u.claim.missingToken = u.token, u.token, ""
+	return u.readClaimResult(ctx, answer)
+}
+
+// claimUpdatePlan merges provider defaults with known resource tags when
+// `tags_all` is unknown.
+func (r *clusterResource) claimUpdatePlan(ctx context.Context, plan clusterModel) (clusterModel, diag.Diagnostics) {
+	if plan.Tags.IsUnknown() || !plan.TagsAll.IsUnknown() {
+		return plan, nil
 	}
-	return plan, nil
+	var ds diag.Diagnostics
+	plan.TagsAll, ds = r.meta.defaultTags().merge(ctx, plan.Tags)
+	return plan, ds
 }
 
 func (u *clusterUpdate) applyClaimChanges(ctx context.Context, answer clusterAnswer) clusterAnswer {
 	ds := &u.resp.Diagnostics
-	ctx = withHandoff(ctx, u.r.meta, derivedIDScope{u.h.target, clusterResourceSuffix}, u.h.id)
 	ctx, cancel := withTimeout(ctx, u.plan.Timeouts.Update, u.r.meta.Wait.Timeout, ds)
 	defer cancel()
 	if ds.HasError() || !u.writeChanges(ctx) {
 		return answer
 	}
 	if u.queued || u.metadataChanged {
-		if !u.awaitWrites(ctx) {
-			return answer
-		}
-		answer = u.h.get(ctx)
+		return u.readClaimResult(ctx, answer)
 	}
 	if confirmClusterClaim(ctx, u.h, answer, u.claimToken, ds) {
 		u.checkClaimResult(ctx, *answer.cluster, ds)
+	}
+	return answer
+}
+
+// readClaimResult waits for the requested changes and reads the cluster again.
+// The provider validates and saves the cluster from that final read.
+func (u *clusterUpdate) readClaimResult(ctx context.Context, before clusterAnswer) clusterAnswer {
+	if !u.awaitWrites(ctx) {
+		return before
+	}
+	answer := u.h.get(ctx)
+	if confirmClusterClaim(ctx, u.h, answer, u.claimToken, &u.resp.Diagnostics) {
+		u.checkClaimResult(ctx, *answer.cluster, &u.resp.Diagnostics)
 	}
 	return answer
 }
@@ -82,19 +108,19 @@ func (u *clusterUpdate) checkClaimResult(ctx context.Context, c cluster.Observat
 	prior.NodePool = clusterModel{}.NodePool
 	got, more := clusterObservationStateFrom(ctx, c, prior, u.r.meta.defaultTags())
 	ds.Append(more...)
-	if u.claimReceipt != "" && got.ownershipReceipt != u.claimReceipt {
-		ds.AddError("Could not confirm the adopted cluster's receipt", "The platform did not report the new receipt after updating the cluster.")
-	}
-	_, metadataDiffers, more := u.plan.metadata().patch(ctx, got.metadata())
+	_, metadataDiffers, more := u.plan.metadata().takeover(ctx, got.metadata())
 	ds.Append(more...)
-	unequalPools := clusterClaim{r: u.r, h: u.h, plan: u.plan, observed: u.claim}.unequalPools(ctx, c, ds)
+	want, more := clusterPoolsFromModel(ctx, u.plan.NodePool)
+	ds.Append(more...)
+	have, more := clusterPoolsFromModel(ctx, got.NodePool)
+	ds.Append(more...)
 	state := got.State.ValueString()
 	change, _ := classifyRefChange(u.plan.ClusterType.ValueString(), boundRef(got), k0rdent.ClusterState(state))
 	_, _, lowered := storageLowered(u.plan, got)
 	settled := state == string(k0rdent.ClusterStateActive) && change == refUnchanged
 	kept, missing := poolMetadataUpdates(u.poolMetadata, c)
 	poolsKept := len(kept) != 0 || len(missing) != 0
-	if !settled || !u.claimedSettingsMatch(got, metadataDiffers, lowered) || unequalPools != "" || poolsKept {
+	if !settled || !u.claimedSettingsMatch(got, metadataDiffers, lowered) || !configuredPoolsMatch(want, have) || poolsKept {
 		ds.AddError("The claimed cluster did not reach the planned settings",
 			fmt.Sprintf("The platform still reports different settings for %q after the update.", u.h.id))
 	}
@@ -120,9 +146,6 @@ func configuredPoolsMatch(want, have map[string]int) bool {
 // ClusterType. Neither difference sends a write by itself.
 func (u *clusterUpdate) busySettingOnly(ctx context.Context) bool {
 	if u.retag || u.plan.OnDestroyBusy.Equal(u.state.OnDestroyBusy) {
-		return false
-	}
-	if _, rotation := clusterReceiptRotationKey.get(ctx, u.resp.Private); rotation {
 		return false
 	}
 	if onlyResumeExcept(u.req.Plan.Raw, u.req.State.Raw, onDestroyBusyAttribute) {
@@ -173,7 +196,11 @@ func (u *clusterUpdate) allowUpdateWrite(ctx context.Context, got cluster.Observ
 		return err
 	}
 	if !concurrent && !repairs && string(now.state) != settledState && !u.keptFailure(now) {
-		return errors.New("the cluster has not settled. No further change was sent")
+		if now.state == k0rdent.ClusterStateFailed {
+			return u.failedWriteRefusal(got)
+		}
+		return fmt.Errorf("the cluster has not settled. It's `%s`. No further change was sent. "+
+			"Apply again once the cluster is `active`", now.state)
 	}
 	if err := u.checkWriteBase(ctx, got); err != nil {
 		return err
@@ -181,11 +208,13 @@ func (u *clusterUpdate) allowUpdateWrite(ctx context.Context, got cluster.Observ
 	if u.claim == nil {
 		return nil
 	}
+	if u.claimToken != createTokenOf(presentMap(got.Tags)) {
+		return errors.New("the cluster no longer reports the configured create token")
+	}
 	var d diag.Diagnostics
 	if !(clusterClaim{r: u.r, h: u.h, plan: u.plan, observed: u.claim}).confirmInputs(ctx, got, &d) {
-		return errors.New("the cluster no longer matches the requested access, storage, type or node pools")
+		return errors.New("the cluster no longer matches the requested ClusterType or SSH users")
 	}
-	u.claim.transferSent = true
 	return nil
 }
 

@@ -20,6 +20,7 @@ No changes yet.
 
 BREAKING CHANGES:
 
+* provider: The first plan after the upgrade can replace a failed object that v0.1.0 left alone. This applies to a file store, a subnet of your own without a `cidr`, and a cluster whose create failed or was cancelled. `allow_replace` isn't needed. An apply over a `failed` network, VPC peering, instance group or other subnet now fails, also if it changes nothing. v0.1.0 could record an edit and exit without an error. Before you upgrade, look for `failed` objects in each workspace, and set `on_failed = "keep"` for a cluster that has to stay. No setting keeps a failed file store or such a subnet. See [upgrade steps for failed objects](docs/guides/upgrade-to-0-2.md#steps-for-failed-objects).
 * resource/k0rdent_kubernetes_cluster: On the API 1.3 line before v1.3.2-rc.1, apply refuses to grow a worker pool when the live count is zero or missing. The same guard applies on v1.4.0 development builds before v1.4.0-dev.10 and when the version is missing or invalid. Empty pools can grow on API v1.3.2-rc.1 and later supported 1.3.x builds. Set `api_version` or `K0RDENT_API_VERSION` to the full deployed version. Choose a positive `node_count` at creation. See [upgrade steps for worker pools](docs/guides/upgrade-to-0-2.md).
 * resource/k0rdent_project: Destroy refuses to delete a project if it still holds tenant objects or the provider can't check its holdings. The provider's `delete_nonempty_projects = true` or `K0RDENT_DELETE_NONEMPTY_PROJECTS=true` allows the provider to submit the delete. On API v1.3.2 the platform requires registered file stores to be fully removed first.
 * resource/k0rdent_webhook_subscription: Create refuses an active subscription with the same URL and event types in the organization. For a replacement using `create_before_destroy`, use a different URL to overlap both subscriptions. To keep the URL, remove that lifecycle setting and allow a brief pause in deliveries. See [upgrade steps for subscription replacement](docs/guides/upgrade-to-0-2.md#resourcek0rdent_webhook_subscription).
@@ -63,7 +64,6 @@ ENHANCEMENTS:
 
 BUG FIXES:
 
-* provider: On Linux and macOS, derived-ID operations require a writable CLI data directory with protected parents. Set `TF_DATA_DIR` to a directory you own if the default path is shared.
 * resource/k0rdent_network: Refuse recovery by create token when EVPN DNS servers or MTU appear unexpectedly or the InfiniBand partition or PKey differs. The apply gives the import command and leaves state empty.
 * resource/k0rdent_kubernetes_cluster: Refuse recovery by create token when any node pool ID or count differs. The apply gives the import command and leaves state empty.
 * release tooling: Fail the release check when hardware coverage is missing for any resource kind the kind run omitted.

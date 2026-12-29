@@ -12,15 +12,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// WrapProtocolServer is the final boundary for provider diagnostics.
-// It redacts and escapes diagnostics after the underlying RPC returns.
-func WrapProtocolServer(server tfprotov6.ProviderServer) tfprotov6.ProviderServer {
-	if wrapped, ok := server.(*redactingProtocolServer); ok {
-		return wrapped
-	}
-	return &redactingProtocolServer{server: server}
-}
-
+// redactingProtocolServer redacts and escapes diagnostics after the underlying
+// RPC returns.
 type redactingProtocolServer struct {
 	server       tfprotov6.ProviderServer
 	deprecations platformDeprecations

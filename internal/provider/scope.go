@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -162,4 +163,10 @@ func setImportedScope(ctx context.Context, meta *Meta, region, project string, s
 func setCreatedScope(ctx context.Context, target clusterTarget, state *tfsdk.State, diags *diag.Diagnostics) {
 	diags.Append(state.SetAttribute(ctx, path.Root(nameRegion), target.region)...)
 	diags.Append(state.SetAttribute(ctx, path.Root(nameProject), target.project)...)
+}
+
+// placeOf names an object by its kind, scope and ID. A create knows it before it
+// knows the UID of what's there.
+func placeOf(kind string, target clusterTarget, parent, id string) string {
+	return strings.Join([]string{kind, target.region, target.project, parent, id}, "/")
 }

@@ -90,10 +90,22 @@ func TestAccCreateToken_ClusterClaimAfterRunnerLossAppliesEdits(t *testing.T) {
 					t.Fatalf("apply without a create token exited %d, want 1:\n%s", code, out)
 				}
 				mustSay(t, "apply without a create token", out, "already exists",
-					"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
+					"take it over with this line in the resource", adoptLine(uid))
 				requireNoManagedState(t, c)
 				requireClaimPlatform(t, name, uid, 2, "")
-				requireClaimPosts(t, recorder, http.StatusCreated, http.StatusConflict)
+				requireClaimPosts(t, recorder, http.StatusCreated)
+
+				c.write(claimClusterConfig("test", name, createsSlowly, tc.workers, "  "+adoptLine(uid)+"\n"+tc.editTags))
+				c.step("follow the advice", 0, "its UID is the one in `adopt_uid`", "apply", "-auto-approve")
+				assertClusterInstance(t, c, uid, "active", false)
+				requireClaimPlatform(t, name, uid, tc.workers, "edited")
+				requireClaimPosts(t, recorder, http.StatusCreated)
+				c.must("plan", "-detailed-exitcode")
+
+				c.write(claimClusterConfig("test", name, createsSlowly, tc.workers, tc.editTags))
+				unchanged := clusterWrites(t, clusterAPIPath(name))
+				c.step("remove adopt_uid", 0, "0 added, 1 changed, 0 destroyed", "apply", "-auto-approve")
+				unchanged("removing adopt_uid")
 			}
 		})
 	}
@@ -203,7 +215,9 @@ func requireStatePools(t *testing.T, c *cliRun, want []string) {
 	}
 }
 
-func TestAccCreateToken_ClusterClaimAfterRunnerLossRefusesPoolMismatches(t *testing.T) {
+// A pool's size can change, so a takeover sends the configured one before it
+// saves a row. It leaves a pool alone that the configuration doesn't have.
+func TestAccCreateToken_ClusterClaimAfterRunnerLossSettlesPoolMismatches(t *testing.T) {
 	fakeOnly(t, "it kills the runner after the fake accepts a cluster create")
 	t.Parallel()
 	for _, tc := range []struct {
@@ -289,18 +303,18 @@ func checkClusterClaimPoolMismatch(t *testing.T, mismatch string, workers int) {
 			})
 		})
 	}
+	uid := fakeUID(t, api)
 	mark := recorder.mark()
 	c.write(config(workers))
-	out, code := c.runCode("apply", "-auto-approve")
-	if code != 1 {
-		t.Fatalf("claiming a cluster with %s exited %d, want 1:\n%s", mismatch, code, out)
+	mustSay(t, "claim plan", c.must("plan"), "applies planned changes in place", "node pools that the configuration leaves out stay as they are")
+	requireEditedClaim(t, c, name, uid, workers, false)
+	requireStatePools(t, c, []string{accControlPlanePool, accWorkerPool})
+	var want []pipelineRequest
+	if mismatch == "different-count" {
+		want = append(want, pipelineRequest{method: http.MethodPost, path: api + "/scale", status: http.StatusOK})
 	}
-	mustSay(t, "claim pool refusal", out, "already exists", "node_pool", "nothing is recorded", "terraform import")
-	requireNoManagedState(t, c)
-	for _, row := range recorder.snapshot()[mark:] {
-		if row.method != http.MethodGet && strings.HasPrefix(row.path, clusterCollection) {
-			t.Errorf("refused claim sent a cluster write: %+v", row)
-		}
+	if got := recorder.writesSince(mark); !slices.Equal(got, want) {
+		t.Errorf("the claim of a cluster with %s sent %v, want %v", mismatch, got, want)
 	}
 }
 
@@ -438,7 +452,7 @@ func requireRefusedClaimUpdate(t *testing.T, c *cliRun, recorder *pipelineRecord
 	if code != 1 {
 		t.Fatalf("apply with a refused PATCH exited %d, want 1:\n%s", code, out)
 	}
-	mustSay(t, "apply with a refused PATCH", out, "422", "No state was recorded. Apply again with the same create token.")
+	mustSay(t, "apply with a refused PATCH", out, "422", "No state was recorded. Apply again with the same create token or `adopt_uid`.")
 	requireNoManagedState(t, c)
 }
 

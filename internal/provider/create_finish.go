@@ -8,8 +8,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
-
-	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
 )
 
 func newCreateFinish[M scopedModel](target clusterTarget, plan M, what string,
@@ -37,29 +35,22 @@ func nestedCreateFinish[M scopedModel](target clusterTarget, plan M, attr, paren
 func (f createFinish[M]) run(ctx context.Context, create convergingCreate, recording createRecording) (M, bool) {
 	diags := recording.diags
 	var none M
-	var priorReceipt string
-	lookup := create.lookup
-	create.lookup = func(ctx context.Context, id string) createLookup {
-		l := lookup(ctx, id)
-		if l.found {
-			priorReceipt = l.receipt
-		}
-		return l
-	}
 	outcome, made, createDiags := create.run(ctx)
 	diags.Append(createDiags...)
 	if outcome == createFailed {
 		return none, false
 	}
-	if made.claimed && create.key.durableToken && f.claim != nil {
-		return f.transfer(ctx, create, made, priorReceipt, recording)
+	if made.claimed && f.claimed != nil {
+		if made.uid == "" {
+			return f.takeOverNamed(ctx, create, made, recording)
+		}
+		return f.takeOver(ctx, create, made, recording)
 	}
-	return f.finish(ctx, create, outcome, made, recording)
+	return f.finish(ctx, create, made, recording)
 }
 
-func (f createFinish[M]) finish(ctx context.Context, create convergingCreate, outcome createOutcome, made createdAs, recording createRecording) (M, bool) {
+func (f createFinish[M]) finish(ctx context.Context, create convergingCreate, made createdAs, recording createRecording) (M, bool) {
 	plan, state, private, diags := recording.plan, recording.state, recording.private, recording.diags
-	var none M
 	id := made.id
 	diags.Append(recordUnconfirmed(ctx, plan, state, id)...)
 	if f.parentAttr != "" {
@@ -67,21 +58,8 @@ func (f createFinish[M]) finish(ctx context.Context, create convergingCreate, ou
 	}
 	setCreatedScope(ctx, f.target, state, diags)
 	diags.Append(recordUID(ctx, private, made.uid)...)
-	create.key.reservation.record(ctx, private, diags)
-	if f.adoptReceipt != nil {
-		recordOwnershipReceipt(ctx, private, create.key.ownershipReceipt(), diags)
-	}
-	if outcome == createUnconfirmed {
-		return none, false
-	}
-
-	receipt := ""
-	if f.adoptReceipt != nil {
-		receipt = create.key.ownershipReceipt()
-	}
-	pinCreate(ctx, private, made.uid, create.key.token, receipt, diags)
 	if made.uid != "" {
-		ctx = watchPin(ctx, &objectPin{target: f.target, id: id, uid: made.uid, proof: proofFor(create.key.token, receipt)})
+		ctx = watchPin(ctx, &objectPin{target: f.target, id: id, uid: made.uid})
 	}
 	return f.afterWait(ctx, create, made, f.wait(ctx, id), recording)
 }
@@ -94,9 +72,9 @@ func (f createFinish[M]) afterWait(ctx context.Context, create convergingCreate,
 	id := made.id
 	projected, shown, held := f.heldAnswer(ctx, made.uid)
 	waitErr = shown.carriedInto(waitErr)
-	if !create.key.identifies(made.uid) && stillRunning(waitErr) && !failedWhenStopped(waitErr) {
+	if made.uid == "" && stillRunning(waitErr) && !failedWhenStopped(waitErr) {
 		state.Raw = tftypes.NewValue(state.Raw.Type(), nil)
-		addAdvisedError(diags, "Could not confirm the "+create.kind+" create", "No state row was recorded. Check whether the create landed before retrying. "+createRecoveryAdvice(create.kind, create.resourceName, create.importID(id), create.key.durableToken && !create.requireImport), waitErr)
+		create.addUnseen(diags, waitErr)
 		return none, false
 	}
 	stop := createStop{kind: create.kind, resourceName: create.resourceName, uid: made.uid, keep: f.keepOnTimeout}
@@ -106,7 +84,7 @@ func (f createFinish[M]) afterWait(ctx context.Context, create convergingCreate,
 		return got, false
 	}
 	if !ok {
-		if create.key.identifies(made.uid) {
+		if made.uid != "" {
 			read.diags = read.keepAdvice(create, waitErr)
 		}
 		diags.Append(read.diags...)
@@ -116,7 +94,7 @@ func (f createFinish[M]) afterWait(ctx context.Context, create convergingCreate,
 		if held && stop.kept(waitErr) {
 			f.recordHeld(ctx, projected, recording)
 		}
-		f.recordStopped(ctx, create, waitErr, stop, recording)
+		f.recordStopped(ctx, waitErr, stop, recording)
 		return got, false
 	}
 	diags.Append(read.diags...)
@@ -127,7 +105,7 @@ func (f createFinish[M]) afterWait(ctx context.Context, create convergingCreate,
 	return bound, f.readyAfterCreate(ctx, create, bound, private, diags)
 }
 
-func (f createFinish[M]) recordStopped(ctx context.Context, create convergingCreate, waitErr error, stop createStop, recording createRecording) {
+func (f createFinish[M]) recordStopped(ctx context.Context, waitErr error, stop createStop, recording createRecording) {
 	state, diags := recording.state, recording.diags
 	if waitErr != nil {
 		recordStoppedCreate(ctx, waitErr, state, recording.private, diags)
@@ -136,7 +114,7 @@ func (f createFinish[M]) recordStopped(ctx context.Context, create convergingCre
 		// A kept create that stopped before its first read is still creating.
 		diags.Append(state.SetAttribute(ctx, path.Root(nameState), types.StringValue(creatingState))...)
 	}
-	if !create.key.identifies(stop.uid) {
+	if stop.uid == "" {
 		// No read proved what a 504 named, and a configured id may name an object this
 		// state never managed: a row without a UID would bind to whatever a refresh finds.
 		state.Raw = tftypes.NewValue(state.Raw.Type(), nil)
@@ -159,32 +137,17 @@ func (f createFinish[M]) readyAfterCreate(ctx context.Context, create converging
 	return false
 }
 
-func matchesClaimedCreate(key createKey, made createdAs, id, uid, remoteToken string) bool {
-	return key.durableToken && id == made.id && uid == made.uid && key.sdkKey().Owns(sdk.CreateIdentity{ID: id, UID: uid, Token: remoteToken})
-}
-
 func (f createFinish[M]) confirmIdentity(ctx context.Context, create convergingCreate, made createdAs, got M, recording createRecording) (M, bool) {
 	state, private, diags := recording.state, recording.private, recording.diags
 	var none M
 	id := made.id
 	if made.uid == "" {
-		proven, keep := create.proveAfterWait(ctx, id, diags)
-		if proven == "" {
-			if !keep {
-				state.Raw = tftypes.NewValue(state.Raw.Type(), nil)
-			}
-			return none, false
-		}
-		made.uid = proven
-		diags.Append(recordUID(ctx, private, made.uid)...)
-	}
-	if receipt := create.key.ownershipReceipt(); f.ownership != nil && receipt != "" {
-		token, live := f.ownership(got)
-		if live != receipt || !matchesClaimedCreate(create.key, made, got.scoped().id, got.scoped().uid, token) {
+		made.uid = create.proveAfterWait(ctx, id, diags)
+		if made.uid == "" {
 			state.Raw = tftypes.NewValue(state.Raw.Type(), nil)
-			diags.AddError(newObjectUnconfirmed+create.kind+"'s receipt", "No new state row was recorded. Check the live ID, UID, create token and receipt before retrying.")
 			return none, false
 		}
+		diags.Append(recordUID(ctx, private, made.uid)...)
 	}
 	return bindReadback(ctx, create, made, got, recording)
 }
@@ -208,6 +171,5 @@ func bindReadback[M scopedModel](ctx context.Context, create convergingCreate, m
 		return none, false
 	}
 	saveCreatedState(ctx, got, state, private, diags)
-	create.key.reservation.confirm(uid, diags)
 	return got, !diags.HasError()
 }

@@ -37,7 +37,7 @@ func namesExecution(err error, execution string) error {
 
 // The wait may have spent ctx's deadline, so this read gets a minute of its own.
 func (r *clusterResource) explainFailure(ctx context.Context, target clusterTarget, id string, err error) error {
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	readCtx, cancel := outliveOperation(ctx, time.Minute)
 	defer cancel()
 	quoted, readErr := r.runtimeEvents(readCtx, target, id)
 	if readErr != nil {

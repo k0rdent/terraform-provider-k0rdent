@@ -37,8 +37,8 @@ func keptFillReserve(ctx context.Context, keep bool) (context.Context, context.C
 }
 
 type clusterCreateRecovery struct {
-	keep, adoptOnly bool
-	waitErr         error
+	keep    bool
+	waitErr error
 }
 
 // kept reports a create whose cluster is kept when it stops unsettled: under

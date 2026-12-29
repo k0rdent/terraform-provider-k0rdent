@@ -13,8 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hashicorp/hcl/v2/hclwrite"
-
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
 
@@ -318,28 +316,15 @@ func stubClusterSeedAPI(t *testing.T, handle http.HandlerFunc) acceptanceAPI {
 	return isolatedAcceptanceAPI("http://seed.invalid", client)
 }
 
-func requireAdopteeCount(t *testing.T, c *cliRun, want string) {
-	t.Helper()
-	if count := c.must("output", "-raw", "adoptee_count"); strings.TrimSpace(count) != want {
-		t.Fatalf("data source returned %q clusters, want %s", count, want)
-	}
-}
-
-var adopteeCountOutput = fmt.Sprintf(`
-output "adoptee_count" {
-  value = var.adopt_only ? length(data.%ss.recovery[0].clusters) : 0
-}
-`, clusterType)
-
 func TestAccCluster_AdoptOnlyAbsentIsNoop(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	const name = "acc-adopt-only-absent"
 	c := adoptWorkspace(t, name, "adopt-absent-token")
-	writeFile(t, filepath.Join(c.dir, "adoptee_count.tf"), adopteeCountOutput)
 	creates := countRequests(t, http.MethodPost, clusterCollection)
 	c.must("plan", "-out=adopt.tfplan")
 	c.must("apply", "adopt.tfplan")
+	assertClusterInstance(t, c, "", "", false)
+	c.must("destroy", "-auto-approve")
 	requireNoManagedState(t, c)
-	requireAdopteeCount(t, c, "0")
 	creates(0)
 }
 
@@ -349,13 +334,11 @@ func TestAccCluster_AdoptOnlyMatchAndFlipBack(t *testing.T) { //nolint:parallelt
 	c := adoptWorkspace(t, name, token)
 	path := clusterAPIPath(name)
 	uid := seedCluster(t, clusterCollection, name, "acceptance", token, "active")
-	writeFile(t, filepath.Join(c.dir, "adoptee_count.tf"), adopteeCountOutput)
 	creates := countRequests(t, http.MethodPost, clusterCollection)
 	unchanged := clusterWrites(t, path)
 	c.must("plan", "-out=adopt.tfplan")
 	c.must("apply", "adopt.tfplan")
 	assertClusterInstance(t, c, uid, "active", false)
-	requireAdopteeCount(t, c, "1")
 	c.must("plan", "-detailed-exitcode")
 	unchanged("adoption")
 
@@ -367,45 +350,50 @@ func TestAccCluster_AdoptOnlyMatchAndFlipBack(t *testing.T) { //nolint:parallelt
 	creates(0)
 }
 
+// TestAccCluster_AdoptOnlyRefusesWrongProvenance checks that `adopt_only` reads
+// the cluster without writing to it and records an empty row if ownership can't
+// be verified. An ordinary create would fail.
 func TestAccCluster_AdoptOnlyRefusesWrongProvenance(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	fakeOnly(t, countsServed)
+	const token = "wanted-token"
 	for _, tc := range []struct {
 		name, candidate, want string
+		refused               bool
 	}{
-		{"missing", "", "carries no create token"},
-		{"different", "another-token", "create token differs"},
-		{"normal-missing", "", "carries no create token"},
-		{"normal-different", "another-token", "does not exactly match"},
-		{"no-keep", "wanted-token", "Adopt-only requires keeping failed creates"},
-		{"allow-replace", "another-token", "different provenance"},
+		{"missing", "", "carries no create token", false},
+		{"different", "another-token", "create token does not exactly match", false},
+		{"normal-missing", "", "carries no create token", true},
+		{"normal-different", "another-token", "does not exactly match", true},
+		{"no-keep", "another-token", "create token does not exactly match", false},
+		{"allow-replace", "another-token", "create token does not exactly match", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "acc-adopt-only-refused-" + tc.name
 			path := clusterAPIPath(name)
-			const token = "wanted-token"
 			c := adoptWorkspace(t, name, token)
 			uid := seedCluster(t, clusterCollection, name, "acceptance", tc.candidate, "active")
-			args := []string{"plan", "-out=refused.tfplan"}
 			switch tc.name {
 			case "no-keep":
-				withoutKeep := strings.Replace(adoptOnlyConfig(), keepCreate, "", 1)
-				writeFile(t, filepath.Join(c.dir, "main.tf"), string(hclwrite.Format([]byte(withoutKeep))))
+				withoutKeep := formatHCL(strings.Replace(adoptOnlyConfig(), keepCreate, "", 1))
+				writeFile(t, filepath.Join(c.dir, "main.tf"), withoutKeep)
 			case "allow-replace":
 				c.write(importedFailed(name, "acceptance", keepCreate+"  adopt_only = true\n  allow_replace = true\n  create_token = \""+token+"\"\n"))
-				args = []string{"apply", "-auto-approve"}
 			case "normal-missing", "normal-different":
 				c.write(createTokenConfig(name, "", createsSlowly, ""))
-				args = []string{"apply", "-auto-approve"}
 			}
 			creates := countRequests(t, http.MethodPost, clusterCollection)
 			unchanged := clusterWrites(t, path)
-			out, code := c.runCode(args...)
-			if code != 1 {
-				t.Fatalf("%v exited %d, want refusal:\n%s", args, code, out)
+			out, code := c.runCode("apply", "-auto-approve")
+			mustSay(t, "provenance", out, tc.want)
+			if (code != 0) != tc.refused {
+				t.Fatalf("apply exited %d, want refused = %t:\n%s", code, tc.refused, out)
 			}
-			mustSay(t, "provenance refusal", out, tc.want)
+			if !tc.refused {
+				assertClusterInstance(t, c, "", "", false)
+				c.must("destroy", "-auto-approve")
+			}
 			requireNoManagedState(t, c)
-			unchanged("provenance refusal")
+			unchanged("a cluster of another configuration")
 			creates(0)
 			if got := fakeUID(t, path); got != uid {
 				t.Fatalf("refused UID changed from %s to %s", uid, got)
@@ -424,6 +412,9 @@ func replaceSeededCluster(t *testing.T, name, token string) string {
 	return seedCluster(t, clusterCollection, name, "replacement", token, "active")
 }
 
+// The apply reads the cluster again. If the plan's cluster isn't this
+// configuration's any more, it records an empty row, and the teardown leaves the
+// cluster alone.
 func TestAccCluster_AdoptOnlyRefusesChangedAfterPlan(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	fakeOnly(t, countsServed)
 	for _, change := range []string{"provenance", "replacement"} {
@@ -432,7 +423,7 @@ func TestAccCluster_AdoptOnlyRefusesChangedAfterPlan(t *testing.T) { //nolint:pa
 			path := clusterAPIPath(name)
 			c := adoptWorkspace(t, name, token)
 			uid := seedCluster(t, clusterCollection, name, "acceptance", token, "active")
-			c.must("plan", "-out=adopt.tfplan")
+			mustSay(t, "adopt plan", c.must("plan", "-out=adopt.tfplan"), "The apply only records cluster", uid)
 			after := uid
 			if change == "replacement" {
 				after = replaceSeededCluster(t, name, "different-after-plan")
@@ -444,49 +435,26 @@ func TestAccCluster_AdoptOnlyRefusesChangedAfterPlan(t *testing.T) { //nolint:pa
 			}
 			creates := countRequests(t, http.MethodPost, clusterCollection)
 			unchanged := clusterWrites(t, path)
-			for _, args := range [][]string{{"apply", "adopt.tfplan"}, {"plan"}} {
-				out, code := c.runCode(args...)
-				if code != 1 {
-					t.Fatalf("%v exited %d, want refusal:\n%s", args, code, out)
-				}
-				if args[0] == "apply" {
-					mustSay(t, "saved apply", out, "No create or delete was sent", "leaves the imported row for the old UID in state")
-				} else {
-					mustSay(t, args[0], out, "create_token")
-				}
-				assertClusterInstance(t, c, uid, "active", false)
-			}
-			if change == "replacement" {
-				// A matching token still cannot transfer an existing row to a different UID.
-				c.addEnv("TF_VAR_create_token", "different-after-plan")
-				out, code := c.runCode("plan")
-				if code != 1 {
-					t.Fatalf("plan with the replacement's token exited %d, want refusal:\n%s", code, out)
-				}
-				mustSay(t, "replacement plan", out, "different provenance", uid, after)
-				assertClusterInstance(t, c, uid, "active", false)
-				c.addEnv("TF_VAR_create_token", token)
+			for _, args := range [][]string{{"apply", "adopt.tfplan"}, {"apply", "-auto-approve"}} {
+				mustSay(t, strings.Join(args, " "), c.must(args...), "Nothing shows that cluster", "create token does not exactly match")
+				assertClusterInstance(t, c, "", "", false)
 			}
 			c.addEnv("TF_VAR_adopt_only", "false")
-			out, code := c.runCode("destroy", "-auto-approve")
-			if change == "replacement" {
-				if code != 0 {
-					t.Fatalf("destroy exited %d, want removal of the old row:\n%s", code, out)
-				}
-				mustSay(t, "destroy", out, fmt.Sprintf("Warning: The cluster %q is another cluster now", name), uid, after, "sent nothing to it")
-				requireNoManagedState(t, c)
-			} else {
-				if code != 1 {
-					t.Fatalf("destroy exited %d, want refusal:\n%s", code, out)
-				}
-				mustSay(t, "destroy", out, "create_token")
-				assertClusterInstance(t, c, uid, "active", false)
-			}
+			c.must("destroy", "-auto-approve")
+			requireNoManagedState(t, c)
 			unchanged("changed candidate")
 			creates(0)
 			if got := fakeUID(t, path); got != after {
 				t.Fatalf("candidate UID changed from %s to %s", after, got)
 			}
+
+			// With the cluster's own token the same teardown deletes it.
+			c.addEnv("TF_VAR_create_token", "different-after-plan")
+			c.addEnv("TF_VAR_adopt_only", "true")
+			c.must("apply", "-auto-approve")
+			assertClusterInstance(t, c, after, "active", false)
+			c.must("destroy", "-auto-approve")
+			awaitFakeGone(t, path)
 		})
 	}
 }
@@ -503,14 +471,14 @@ func TestAccCluster_AdoptOnlyKeepsAnEarlierPinOutOfTheDeleteFlow(t *testing.T) {
 	writeFile(t, filepath.Join(c.dir, "main.tf"), config)
 	c.must("apply", "-auto-approve")
 	uid := fakeUID(t, path)
-	config = strings.NewReplacer(clusterTypeV2, versionOne, `var.adopt_only ? null : "acceptance"`, `"ignored rename"`,
+	config = strings.NewReplacer(clusterTypeV2, versionOne, `"acceptance"`, `"ignored rename"`,
 		"node_count = 2", "node_count = 1", "storage_ceiling_gib = 100", "storage_ceiling_gib = var.adopt_only ? 50 : 100").Replace(config)
 	writeFile(t, filepath.Join(c.dir, "main.tf"), config)
 	c.addEnv("TF_VAR_adopt_only", "true")
 	unchanged := clusterWrites(t, path)
 	out := c.must("plan", "-out=adopt.tfplan")
-	mustSay(t, "adopt plan", out, "keeps the platform value for `cluster_type`", "keeps the platform value for `display_name`",
-		"keeps the platform value for `node_pool`", "keeps the platform value for `storage_ceiling_gib`")
+	mustSay(t, "adopt plan", out, "Adopt-only doesn't send `cluster_type`", "Adopt-only doesn't send `display_name`",
+		"Adopt-only doesn't send `node_pool`", "Adopt-only doesn't send `storage_ceiling_gib`")
 	c.must("apply", "adopt.tfplan")
 	shown := c.must("show")
 	mustSay(t, "adopted state", shown, clusterTypeV2)
@@ -524,21 +492,12 @@ func TestAccCluster_AdoptOnlyKeepsAnEarlierPinOutOfTheDeleteFlow(t *testing.T) {
 	awaitFakeGone(t, path)
 }
 
-func clusterImportBlock(name string) string {
-	return fmt.Sprintf(`
-import {
-  to = %s.test
-  id = %q
-}
-`, clusterType, accRegion+"/"+accProject+"/"+name)
-}
-
 func TestAccCluster_AdoptOnlyRecordsACreatingClusterBeforeDestroy(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	fakeOnly(t, countsServed)
 	const name = "acc-adopt-only-still-creating"
 	path := clusterAPIPath(name)
 	c := newCLIRun(t)
-	c.write(clusterImportBlock(name) + createOutcomeConfig(name, neverSettles, keepCreate+"  adopt_only = true\n"))
+	c.write(createOutcomeConfig(name, neverSettles, keepCreate+"  adopt_only = true\n"))
 	uid := seedCluster(t, clusterCollection, name, neverSettles, outcomeToken, "creating")
 	creates := countRequests(t, http.MethodPost, clusterCollection)
 	unchanged := clusterWrites(t, path)

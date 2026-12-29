@@ -63,7 +63,7 @@ variable "create_token" {
 		t.Fatalf("a second configuration with another token exited %d:\n%s", code, out)
 	}
 	mustSay(t, "refusing a network held under another token", out, "already exists", "does not exactly match",
-		"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
+		setBackToken, "`adopt_uid` doesn't help while the tokens differ")
 	requireNoManagedState(t, c)
 	noCreates(0)
 

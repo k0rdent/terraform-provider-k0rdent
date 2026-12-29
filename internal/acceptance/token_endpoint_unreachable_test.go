@@ -63,7 +63,7 @@ var lookupArguments = map[string]string{
 
 const mintAdviceText = "Check the configured endpoint and try again."
 
-// closedAddress is the discard port, which nothing listens on.
+// closedAddress uses the discard port, which the test expects to be closed.
 const closedAddress = "127.0.0.1:9"
 
 // eachErrorSays checks every error in out, and returns the object each is about.
@@ -85,8 +85,9 @@ func eachErrorSays(t *testing.T, out string, wants ...string) map[string]bool {
 	return found
 }
 
-// A wrong endpoint shows first on a lookup. Every one has to say why the token
-// request failed, whichever client it goes through.
+// TestAccTokenEndpointUnreachable_EveryObjectSaysWhy checks that each client
+// reports why the token request failed, even when a lookup is the first request
+// to an incorrect endpoint.
 func TestAccTokenEndpointUnreachable_EveryObjectSaysWhy(t *testing.T) {
 	fakeOnly(t, "it points the provider at a port nothing listens on")
 	t.Parallel()

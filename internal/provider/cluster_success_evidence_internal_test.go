@@ -50,7 +50,8 @@ func TestKeptCreateSuccessCannotBecomeFailedCreateEvidence(t *testing.T) {
 }
 
 // Without a successful poll, a kept create can still qualify for replacement
-// once the original execution fails and the recovery window has passed.
+// once the original execution fails and the recovery window has passed. Here
+// the window ends while the apply waits.
 func TestKeptCreateDelayedFailureStillAllowsReplacement(t *testing.T) {
 	t.Parallel()
 	p := hardwarePlatform(t, "cluster")
@@ -60,16 +61,13 @@ func TestKeptCreateDelayedFailureStillAllowsReplacement(t *testing.T) {
 	if record := protocolCreateRecord(t, created.private); !record.pending() || record.Execution != pendingExecution {
 		t.Fatalf("expected the original pending execution after timeout, got %+v", record)
 	}
-	p.setAnswer(func(r *http.Request, body map[string]any) {
-		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+p.id) {
-			reportEvidenceFailure(body)
-		}
-	})
+	setPlanSuccessReply(p, reportFailureInsideWindow)
 	prior, plan := planEvidenceRecovery(t, run, p, created)
 	containsAll(t, "recovery plan", strings.Join(plan.warnings, "\n"), "The create operation failed")
+	setPlanSuccessReply(p, reportEvidenceFailure)
 	recovered := run.apply(t.Context(), prior, plan)
-	if errs := diagnosticErrors(recovered.diags); len(errs) != 0 {
-		t.Fatalf("recording the delayed failure returned errors: %v", errs)
+	if errs := diagnosticErrors(recovered.diags); len(errs) != 1 || !strings.Contains(errs[0], failedCreateSummary) {
+		t.Fatalf("want the one create failure, got %v", errs)
 	}
 	checkEvidenceRow(t, p, recovered, failedState)
 	record := protocolCreateRecord(t, recovered.private)
@@ -86,6 +84,13 @@ func TestKeptCreateDelayedFailureStillAllowsReplacement(t *testing.T) {
 func reportEvidenceFailure(body map[string]any) {
 	body["stateReason"] = "RESERVATION_FAILED"
 	failedUnder(failedState, pendingCompleted.Format(time.RFC3339))(body)
+}
+
+// reportFailureInsideWindow sets a future failure time to keep the
+// recovery window open.
+func reportFailureInsideWindow(body map[string]any) {
+	body["stateReason"] = "RESERVATION_FAILED"
+	failedUnder(failedState, "2099-01-01T00:00:00Z")(body)
 }
 
 func startEvidenceCreate(t *testing.T, p *slowPlatform, timeout string) (*protocolRun, applied) {
@@ -156,9 +161,8 @@ func checkEvidenceRow(t *testing.T, p *slowPlatform, got applied, want string) {
 	if err := json.Unmarshal(got.private, &private); err != nil {
 		t.Fatal(err)
 	}
-	proof, ok := tagsKey.get(t.Context(), private)
 	token := createTokenOfFreeform(&tags)
-	if !hasTags || token == "" || !ok || proof != proofFor(token, "") {
-		t.Fatal("the stored ownership proof doesn't match the original create token")
+	if !hasTags || token == "" || loadCreateRecord(t.Context(), private, uid).TagDigest != tokenDigest(token) {
+		t.Fatal("the create record doesn't carry the original create token's digest")
 	}
 }

@@ -18,11 +18,12 @@ type inProcessGroupProvider struct {
 }
 
 func (p inProcessGroupProvider) Configure(_ context.Context, _ provider.ConfigureRequest, resp *provider.ConfigureResponse) {
+	p.meta.plannedIDs = plannedIDs{} // Each walk starts without one.
 	resp.ResourceData = p.meta
 }
 
-// groupConfig is the pools an instance group's configuration sizes, and the
-// hosts it names for release from the pool `hosts`.
+// groupConfig lists the pools with configured sizes and the hosts selected for
+// release from the `hosts` pool.
 type groupConfig struct {
 	sizes   map[string]int
 	release []string

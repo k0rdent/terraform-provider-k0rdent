@@ -14,11 +14,10 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
-// clusterGroupsExecutionKey holds the execution of the last `security_groups`
-// change, from its acceptance until it lands. A cluster that failed in that
-// execution is repaired by sending groups again. The platform takes groups on
-// any failed cluster and then reads it active, whatever had failed, so no
-// other failure may be answered that way.
+// clusterGroupsExecutionKey records the execution ID of an accepted
+// `security_groups` change. Retry the list only if the cluster failed in that
+// execution. The platform accepts group changes on any failed cluster and then
+// reports it as active, which can mask an unrelated failure.
 var clusterGroupsExecutionKey = privateKey[string]{"groups_execution", "the cluster's unfinished security group change"}
 
 type clusterGroupsPatchKey struct{}
@@ -31,9 +30,9 @@ func (now clusterNow) updatingIn(execution string) bool {
 	return execution != "" && now.found && now.state == k0rdent.ClusterStateUpdating && now.execution == execution
 }
 
-// refreshGroupsExecution keeps the record while that change runs or stands
-// failed. A group change made outside Terraform is never recorded: the platform
-// names no operation type, and a wrong guess would hide another failure.
+// refreshGroupsExecution keeps the record while the group change is running or
+// failed. It doesn't record changes made outside Terraform. The platform omits
+// the operation type, so guessing could mask a different failure.
 func refreshGroupsExecution(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse, now clusterNow) {
 	recorded, known := clusterGroupsExecutionKey.get(ctx, req.Private)
 	if known && !now.failedIn(recorded) && !now.updatingIn(recorded) {
@@ -50,13 +49,13 @@ func (u *clusterUpdate) groupsToSend() types.List {
 	return u.plan.SecurityGroups
 }
 
-// recordUnansweredGroups looks once for a group change whose answer was lost.
-// The platform took it if an operation started since the last read and the
-// cluster now holds the list sent. A failed cluster takes no other change, and
-// on any other cluster the list also has to have moved. The read has its own
-// time, in case the update's ran out.
+// recordUnansweredGroups checks once for evidence that the platform accepted a
+// group change after the response was lost. It looks for an operation started
+// since the last read and a cluster group list matching the request. Failed
+// clusters accept only group changes. For other clusters, the list must also
+// have changed. The read has its own timeout in case the update timed out.
 func (u *clusterUpdate) recordUnansweredGroups(ctx context.Context, before clusterNow, held types.List) {
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	readCtx, cancel := outliveOperation(ctx, 30*time.Second)
 	defer cancel()
 	reader := cluster.Client{Wire: u.h.client.ClientInterface}
 	got, _, _, err := sdkResult(reader.GetCluster(readCtx, u.h.target.region, u.h.target.project, u.h.id, nil))
@@ -76,18 +75,42 @@ func (u *clusterUpdate) recordUnansweredGroups(ctx context.Context, before clust
 // addUnknownFailure refuses groups for a cluster whose failure this state
 // can't name, and says how to finish a group change without the provider.
 func (u *clusterUpdate) addUnknownFailure() {
-	request := k0rdent.Operations["updateCluster"].Route().Path(map[string]string{
-		"region": u.h.target.region, "project": u.h.target.project, "id": u.h.id,
-	})
 	u.resp.Diagnostics.AddError("The provider can't tell that a security group change is what failed", redactDiagnosticText(fmt.Sprintf(
 		"%q is `failed`, and this state records no failed `security_groups` change for it. That happens when the change was made "+
 			"outside Terraform, by an apply that was killed, before a provider upgrade, or before an import. The platform reports a failed "+
 			"cluster `active` after any group change, even if a create or an upgrade is what failed, so nothing was sent.\n\n"+
 			"If a group change is what failed, the cluster doesn't need to be replaced. Send the list again through the API: "+
-			"PATCH %s with the body {\"securityGroups\": [%s]}. Plan again once the "+
+			"%s. Plan again once the "+
 			"cluster is `active`.\n\nIf something else failed, take the `security_groups` change out of the configuration. "+
 			"The next plan says what can be done about that failure.",
-		u.h.id, request, quotedList(u.groupsToSend()))))
+		u.h.id, groupsRequest(u.h.target, u.h.id, u.groupsToSend()))))
+}
+
+func groupsRequest(target clusterTarget, id string, groups types.List) string {
+	path := k0rdent.Operations["updateCluster"].Route().Path(map[string]string{
+		"region": target.region, "project": target.project, "id": id,
+	})
+	return fmt.Sprintf("PATCH %s with the body {\"securityGroups\": [%s]}", path, quotedList(groups))
+}
+
+// unknownFailureAdvice lists the current security groups before recommending
+// replacement when state doesn't identify the failed operation. If the cluster
+// has no groups, the advice appears only when the configuration sets
+// `security_groups`.
+func unknownFailureAdvice(target clusterTarget, id string, configured bool, held types.List) string {
+	if !configured && len(held.Elements()) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("If a `security_groups` change is what failed, the cluster doesn't need to be replaced. Send the list again "+
+		"through the API: %s. Plan again once the cluster is `active`. Don't send it if something else failed, because the "+
+		"platform reports a failed cluster `active` after any group change. ", groupsRequest(target, id, held))
+}
+
+func (u *clusterUpdate) unknownFailureAdvice() string {
+	if ownCreateFailure(u.record, u.confirmation, false) {
+		return ""
+	}
+	return unknownFailureAdvice(u.h.target, u.h.id, !u.plan.SecurityGroups.IsUnknown(), u.observed.SecurityGroups)
 }
 
 func quotedList(list types.List) string {

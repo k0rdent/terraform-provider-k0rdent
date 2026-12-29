@@ -16,7 +16,7 @@ func pipelineDestroyReplacement(t *testing.T) {
 }
 
 func pipelineDestroyAbsence(t *testing.T, scenario string) {
-	p := newPipelineRun(t, "absence-"+scenario, false)
+	p := newPipelineRun(t, "absence-"+scenario)
 	defer p.verifyBackend()
 	if scenario == "wait-404" {
 		p.configureDestroyWait()
@@ -77,13 +77,13 @@ func (p *pipelineRun) requireAbsenceTrace(start, at int, scenario string) {
 }
 
 func pipelineDeleteWaitIdentity(t *testing.T) {
-	p := newPipelineRun(t, "delete-wait-uid", false)
+	p := newPipelineRun(t, "delete-wait-uid")
 	defer p.verifyBackend()
 	p.plan("delete-wait-initial", 0)
 	p.apply("delete-wait-initial")
 	uid := p.observe().UID
-	p.owned[uid] = true
-	p.checkState(uid, "active", true)
+	p.ownCreated(uid)
+	p.checkState(uid, "active")
 	p.planAbsenceDestroy("delete-wait-destroy", uid)
 
 	start := p.recorder.mark()
@@ -114,7 +114,7 @@ func pipelineDeleteWaitIdentity(t *testing.T) {
 }
 
 func pipelineDirectCancel404(t *testing.T) {
-	p := newPipelineRun(t, "direct-cancel-404", false)
+	p := newPipelineRun(t, "direct-cancel-404")
 	defer p.verifyBackend()
 	uid := p.keepTimedOutPipelineCreate("direct-cancel-initial", "1s").UID
 	p.planAbsenceDestroy("direct-cancel-destroy", uid)
@@ -163,8 +163,8 @@ func (p *pipelineRun) keepTimedOutPipelineCreate(label, timeout string) *pipelin
 	mustSay(p.t, "timed-out create", out, "is still being created")
 	p.requireOnlyActivePostcondition("timed-out create", out)
 	row := p.observe()
-	p.owned[row.UID] = true
-	p.checkState(row.UID, "creating", true)
+	p.ownCreated(row.UID)
+	p.checkState(row.UID, "creating")
 	return row
 }
 
@@ -175,6 +175,6 @@ func (p *pipelineRun) planAbsenceDestroy(label, uid string) {
 	}
 	p.cleanupOnlyUID = uid
 	p.adopt()
-	p.checkHeldUID(uid, true)
+	p.checkHeldUID(uid)
 	p.planDestroy(label, uid)
 }

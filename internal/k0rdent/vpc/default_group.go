@@ -51,27 +51,26 @@ func OwnsDefaultGroup(uid *uuid.UUID, owner GroupOwner) bool {
 	return owner.isVPC() && uid != nil && owner.ID != nil && *uid == *owner.ID
 }
 
-// HasDefaultGroup checks ownership against a scoped security group listing.
-// It stops when it finds the group. An incomplete listing leaves absence unknown.
-func HasDefaultGroup[T any](uid *uuid.UUID, groups iter.Seq2[T, error], ownerOf func(T) GroupOwner) (bool, error) {
+func firstDefaultGroup[T any](uid *uuid.UUID, groups iter.Seq2[T, error], ownerOf func(T) GroupOwner) (T, bool, error) {
+	var zero T
 	if uid == nil {
-		return false, k0rdent.NewRequestError(securityGroupCatalogOperation, errors.New("VPC observation is missing its UID"))
+		return zero, false, k0rdent.NewRequestError(securityGroupCatalogOperation, errors.New("VPC observation is missing its UID"))
 	}
 	var missingOwnerID bool
 	for group, err := range groups {
 		if err != nil {
-			return false, err
+			return zero, false, err
 		}
 		owner := ownerOf(group)
 		if OwnsDefaultGroup(uid, owner) {
-			return true, nil
+			return group, true, nil
 		}
 		missingOwnerID = missingOwnerID || (owner.isVPC() && owner.ID == nil)
 	}
 	if missingOwnerID {
-		return false, k0rdent.NewRequestError(securityGroupCatalogOperation, errors.New("security group catalog is missing a VPC owner UID"))
+		return zero, false, k0rdent.NewRequestError(securityGroupCatalogOperation, errors.New("security group catalog is missing a VPC owner UID"))
 	}
-	return false, nil
+	return zero, false, nil
 }
 
 // UsesDefaultBinding reports whether a VPC has an empty binding or holds only

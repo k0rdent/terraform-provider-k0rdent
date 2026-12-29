@@ -38,9 +38,6 @@ func TestClusterMixedResumeConfirmationFailureRetiresCreateExecution(t *testing.
 		readFailures: map[int]int{confirmRead: http.StatusInternalServerError},
 	}
 	pins := memPrivate{r3UnsettledKey: []byte("true")}
-	if ds := tagsKey.set(t.Context(), pins, proofFor(refreshSuccessToken, "")); ds.HasError() {
-		t.Fatal(ds)
-	}
 	held := createRecord{UID: identityHeld, Execution: pendingExecution, TagDigest: tokenDigest(refreshSuccessToken)}
 	got := keptRun{
 		state: creatingState, record: held, legacy: pins,
@@ -80,7 +77,6 @@ func TestClusterSuccessDuringAdoptOnlyApplyRetiresTheCreateExecution(t *testing.
 	t.Parallel()
 	p := &keptPlatform{reads: []func(map[string]any){
 		failedWithLegacyToken,
-		failedWithLegacyToken,
 		func(body map[string]any) {
 			body["tags"] = map[string]any{createTokenTag(): refreshSuccessToken}
 			body["operation"] = map[string]any{
@@ -106,8 +102,8 @@ func TestClusterSuccessDuringAdoptOnlyApplyRetiresTheCreateExecution(t *testing.
 	p.mu.Lock()
 	reads := p.gets
 	p.mu.Unlock()
-	if reads != 3 {
-		t.Fatalf("expected two failed reads and a successful apply confirmation, got %d reads", reads)
+	if reads != 2 {
+		t.Fatalf("expected a failed refresh and a successful apply confirmation, got %d reads", reads)
 	}
 	want := refreshSuccessRecord()
 	want.Execution = ""

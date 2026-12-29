@@ -33,9 +33,9 @@ func rewriteState(t *testing.T, c *cliRun, old, replacement string) {
 	writeFile(t, path, strings.ReplaceAll(string(raw), old, replacement))
 }
 
-// The platform stores an empty sudo or display name as none and answers
-// without it. That isn't a change to `ssh_access`, which would replace the
-// object, and a real sudo still is.
+// TestAccNormalized_EmptySSHUserFields checks that omitted empty sudo and
+// display name fields in responses don't count as changes to `ssh_access`.
+// Changing the sudo setting still triggers replacement.
 func TestAccNormalized_EmptySSHUserFields(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -48,7 +48,7 @@ func TestAccNormalized_EmptySSHUserFields(t *testing.T) {
 	} {
 		t.Run(tc.typeName, func(t *testing.T) {
 			t.Parallel()
-			// zoe's sudo is unknown until the first apply.
+			// The first apply determines the sudo setting for test user zoe.
 			config := func(ops, displayName string) string {
 				return fmt.Sprintf(`
 resource "terraform_data" "sudo" { input = "" }
@@ -77,6 +77,9 @@ resource %q "test" {
 			c.must("apply", "-auto-approve")
 			requireNoChanges(t, c, "the create")
 			uid := c.heldUID(tc.address)
+			if uid == "" {
+				t.Fatal("the create recorded no UID")
+			}
 
 			c.write(formatHCL(config("ALL=(ALL) ALL", `display_name = ""`)))
 			if out, code := c.runCode("plan"); code == 0 || !refusal("ssh_access", tc.noun).MatchString(out) {

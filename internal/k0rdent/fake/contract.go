@@ -3,20 +3,28 @@ package fake
 import (
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
 	"github.com/getkin/kin-openapi/routers/legacy"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/spec"
 )
 
-func contractRequests() (func(http.Handler) http.Handler, error) {
+// contractRouter reads the whole contract once per process. A test process starts
+// hundreds of fakes, and nothing changes the router after this.
+var contractRouter = sync.OnceValues(func() (routers.Router, error) {
 	doc, err := spec.LoadForValidation()
 	if err != nil {
 		return nil, err
 	}
 	doc.Servers = nil
-	router, err := legacy.NewRouter(doc)
+	return legacy.NewRouter(doc)
+})
+
+func contractRequests() (func(http.Handler) http.Handler, error) {
+	router, err := contractRouter()
 	if err != nil {
 		return nil, err
 	}

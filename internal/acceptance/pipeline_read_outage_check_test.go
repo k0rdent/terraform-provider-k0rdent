@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -69,6 +71,74 @@ func TestPipelineReadsRideOutAnOutage(t *testing.T) {
 	})
 }
 
+// TestPipelineReadsLastAsLongAsAnOperation checks that cluster reads can
+// recover from an outage up to the operation deadline. The same deadline
+// applies to tag changes because the platform can report them late.
+func TestPipelineReadsLastAsLongAsAnOperation(t *testing.T) {
+	t.Parallel()
+	const away = 10 * time.Minute
+	tags := map[string]string{createTokenKey: "set"}
+	for name, tc := range map[string]struct {
+		sets bool
+		use  func(*pipelineRun)
+	}{
+		"observe":                {false, func(p *pipelineRun) { p.observe() }},
+		"wait":                   {false, func(p *pipelineRun) { p.wait("active") }},
+		"tags":                   {true, func(p *pipelineRun) { (&sharedCluster{pipelineRun: p, uid: "one"}).setTags(tags) }},
+		"tags of an old cluster": {true, func(p *pipelineRun) { p.replaceTags("one", tags, 2*time.Second) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				began := time.Now()
+				var gone time.Time // when the platform went away
+				if !tc.sets {
+					gone = began
+				}
+				p := outageRun(t, nil)
+				p.client = &http.Client{Transport: capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
+					code, row := http.StatusOK, pipelineCluster{UID: "one", State: "active"}
+					switch {
+					case r.Method == http.MethodPatch:
+						gone = time.Now()
+					case gone.IsZero():
+					case time.Since(gone) < away/2:
+						code = http.StatusServiceUnavailable
+					case time.Since(gone) >= away:
+						row.Tags = tags
+					case !tc.sets:
+						row.State = "creating"
+					}
+					return &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(mustJSON(t, row))), Request: r}, nil
+				})}
+				tc.use(p)
+				if took := time.Since(began); took < away/2 {
+					t.Errorf("it ended after %s, want at least %s", took, away/2)
+				}
+			})
+		})
+	}
+}
+
+// TestPipelineReadOutlastsAHangingRequest checks that the client retries a read
+// after a stalled request times out.
+func TestPipelineReadOutlastsAHangingRequest(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p, mints := outageRun(t, func(*http.Request) int { return http.StatusOK }), 0
+		p.mintToken = func(ctx context.Context) (string, error) {
+			if mints++; mints == 1 {
+				<-ctx.Done()
+				return "", ctx.Err()
+			}
+			return "stand-in", nil
+		}
+		if p.observe(); mints != 2 {
+			t.Errorf("minted %d times, want 2", mints)
+		}
+	})
+}
+
 // Each of these ends its test, so it runs in a child process.
 func TestPipelineRequestsStopOnALastingFailure(t *testing.T) {
 	t.Parallel()
@@ -95,9 +165,7 @@ func TestPipelineRequestsStopOnALastingFailure(t *testing.T) {
 			t.Logf("request %d sent", sent)
 			return tc.status
 		})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		p.api(ctx, tc.method, p.path, nil, http.StatusOK)
+		p.api(t.Context(), tc.method, p.path, nil, http.StatusOK)
 		return
 	}
 	for name, tc := range cases {

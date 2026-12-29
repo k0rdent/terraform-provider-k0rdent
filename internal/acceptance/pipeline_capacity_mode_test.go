@@ -98,7 +98,7 @@ func (m failedCreateMode) configure(p *pipelineRun) {
 
 func (p *pipelineRun) catalogPoolMinima() string {
 	p.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := p.readContext()
 	defer cancel()
 	_, raw := p.api(ctx, http.MethodGet, clusterTypeRef, nil, http.StatusOK)
 	var catalog struct {
@@ -215,7 +215,7 @@ func (b *capacityBlocker) finish(interrupted context.Context, t *testing.T, stop
 
 func (b *capacityBlocker) requireAbsent(t *testing.T) {
 	t.Helper()
-	_, err := b.api.request(context.Background(), b.now().Add(45*time.Second), http.MethodGet, b.path, nil, http.StatusNotFound)
+	_, err := b.api.request(context.Background(), b.now().Add(harnessCallLimit), http.MethodGet, b.path, nil, http.StatusNotFound)
 	if err != nil {
 		t.Fatal(err)
 	}

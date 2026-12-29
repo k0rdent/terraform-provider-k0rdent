@@ -1,187 +1,132 @@
 # row: adopt absent, failed, creating, changed after plan
 
-== config adopt with an import block
+== config adopt a cluster by its token
 
 == terraform plan -out=adopt.tfplan
 exit 0
 requests:
-  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-changed -> 200
-  (repeated)
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
-  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions -> 200
-  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-changed/ssh-access -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-changed -> 200
 output:
-  planned_change k0rdent_kubernetes_cluster.test["lc-adopt-changed"] update
-  Plan: 1 to import, 0 to add, 1 to change, 0 to destroy.
-  warning [k0rdent_kubernetes_cluster.test["lc-adopt-changed"]] Adopt-only keeps the platform value for node_pool
-    | This run keeps the platform value for `node_pool`. Set `adopt_only = false` to apply a change to the cluster.
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The apply only records cluster "lc-adopt-changed"
+    | With `adopt_only`, it sends nothing. The platform reports the cluster as `active`, with the UID <uid-1>. If this plan also destroys the cluster at another address, add a `moved` block first. Otherwise the apply deletes it there.
 plan:
-  k0rdent_kubernetes_cluster.test["lc-adopt-changed"] [update]  replace=null
-    unknown:
+  k0rdent_kubernetes_cluster.test [create]  replace=null
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest description kubernetes_version node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link ssh_access state storage_ceiling_gib tags tags_all uid vpc
 state:
   (no state)
 # the platform's token tag changed after the plan
 
 == terraform apply adopt.tfplan
-exit 1
+exit 0
 requests:
-  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-changed -> 200
-output:
-  planned_change k0rdent_kubernetes_cluster.test["lc-adopt-changed"] update
-  error [k0rdent_kubernetes_cluster.test["lc-adopt-changed"]] A cluster named "lc-adopt-changed" has different provenance
-    | The platform reports cluster "lc-adopt-changed" as `active`, and its create token differs. `adopt_only = true` requires an exact `create_token` match in the configured region and project, so it won't be adopted. No create or delete was sent. This check ran after the import. A failed plan saves no managed row. A failed saved-plan apply leaves the imported row for the old UID in state. With that row present, the next plain plan leaves it in place and refuses the changed provenance, and `terraform destroy` refuses it too and sends no delete or cancel. To finish an interrupted run of this configuration, pass the original `create_token`. Otherwise choose another `id`.
-state:
-  data.k0rdent_kubernetes_clusters.recovery[0] status=""
-    clusters[0].cluster_ca_certificate = null
-    clusters[0].id = "lc-adopt-changed"
-    clusters[0].project = "demo"
-    clusters[0].region = "us-texas-1"
-    clusters[0].state = "active"
-    clusters[0].uid = "<uid-2>"
-    id = "lc-adopt-changed"
-    project = null
-    region = null
-    state = null
-  k0rdent_kubernetes_cluster.test["lc-adopt-changed"] status=""
-    adopt_only = null
-    allow_replace = null
-    api_endpoint = "https://lc-adopt-changed.us-texas-1.k8s.example.invalid:6443"
-    cluster_ca_certificate = null
-    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
-    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
-    create_token = null
-    create_token_digest = "<digest-1>"
-    description = null
-    display_name = "acceptance"
-    id = "lc-adopt-changed"
-    kubernetes_version = "v1.35.1+k0s.0"
-    node_count = 3
-    node_pool.control-plane.effective_taints = null
-    node_pool.control-plane.labels = null
-    node_pool.control-plane.node_count = 1
-    node_pool.control-plane.taints = null
-    node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
-    node_pool.gpu-workers.effective_taints[0].key = "accelerator"
-    node_pool.gpu-workers.effective_taints[0].value = null
-    node_pool.gpu-workers.effective_taints[1].effect = "NoSchedule"
-    node_pool.gpu-workers.effective_taints[1].key = "gpu"
-    node_pool.gpu-workers.effective_taints[1].value = "reserved"
-    node_pool.gpu-workers.labels.accelerator = "gpu"
-    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
-    node_pool.gpu-workers.node_count = 2
-    node_pool.gpu-workers.taints = null
-    on_create_timeout = null
-    on_destroy_busy = null
-    on_failed = null
-    project = "demo"
-    region = "us-texas-1"
-    security_groups = []
-    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-changed"
-    ssh_access = null
-    ssh_public_keys_wo = null
-    state = "active"
-    storage_ceiling_gib = null
-    tags = null
-    tags_all = {}
-    timeouts = null
-    uid = "<uid-2>"
-    vpc = "vpc-lc-adopt-changed"
-    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
-    private cluster_unmanaged_pool_counts = {}
-    private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
-    private ssh_access_recorded = true
-    private uid = "<uid-2>"
-    identity {"id":"lc-adopt-changed","project":"demo","region":"us-texas-1"}
-
-== terraform plan
-exit 1
-requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-changed -> 200
   (repeated)
 output:
-  Plan: 0 to add, 0 to change, 0 to destroy.
-  warning [k0rdent_kubernetes_cluster.test["lc-adopt-changed"]] Cluster create token or receipt changed
-    | The "terraform-provider-k0rdent/create-token" and "terraform-provider-k0rdent/create-receipt" tags on "lc-adopt-changed" no longer hold what state recorded. State keeps its earlier values, so this plan doesn't show other changes made to the object. To see them, compare `terraform state show <address>` with the object on the platform. An update in place is refused until state records the new tags. Don't replace the object until you know who owns it, because a replacement can delete it or take it over. Another deployment may own the object now, so check before you import or delete it. If one does, leave the object alone and remove it from this state with `terraform state rm <address>`.
+  planned_change k0rdent_kubernetes_cluster.test create
+  warning [k0rdent_kubernetes_cluster.test] Nothing shows that cluster "lc-adopt-changed" is this configuration's
+    | The platform reports it as `active`, and its create token does not exactly match the `create_token` this configuration supplied. If this state holds it tainted, the apply keeps that row and clears the taint. Otherwise it records an empty row. It sends nothing.
     |
-    | If Terraform calls the object deposed, that command also removes the row of the object that replaced it. When nothing else uses the deposed object, delete it outside Terraform and apply again instead. When another deployment owns it, run the command, then import the replacement by its own ID.
+    | Set `create_token` back to the token this object was made with, if this configuration made it. `adopt_uid` doesn't help while the tokens differ. If another configuration or workspace manages it, choose another `id` for this one.
+  warning [k0rdent_kubernetes_cluster.test] Nothing shows that cluster "lc-adopt-changed" is this configuration's
+    | It exists, and its create token does not exactly match the `create_token` this configuration supplied. Nothing was sent to it, and this state holds an empty row, which the next refresh drops.
     |
-    | To keep managing an object that isn't deposed, import it again. If the configuration sets `adopt_only = true`, remove it before the import. First, note the `id` and any scope fields needed for the import ID:
-    |
-    |     terraform state show <address>
-    |
-    | Verify that the live object is the one this configuration describes before removing the state entry. Replace the placeholders in the import ID with the values you noted.
-    |
-    |     terraform state rm <address>
-    |     terraform import <address> us-texas-1/demo/lc-adopt-changed
-    |
-    | Make a new plan before retrying. To delete it instead, import it first and then run `terraform destroy`.
-  error [k0rdent_kubernetes_cluster.test["lc-adopt-changed"]] A cluster named "lc-adopt-changed" has different provenance
-    | The platform reports cluster "lc-adopt-changed" as `active`, and its create token differs. `adopt_only = true` requires an exact `create_token` match in the configured region and project, so it won't be adopted. No create or delete was sent. This check ran after the import. A failed plan saves no managed row. A failed saved-plan apply leaves the imported row for the old UID in state. With that row present, the next plain plan leaves it in place and refuses the changed provenance, and `terraform destroy` refuses it too and sends no delete or cancel. To finish an interrupted run of this configuration, pass the original `create_token`. Otherwise choose another `id`.
+    | Set `create_token` back to the token this object was made with, if this configuration made it. `adopt_uid` doesn't help while the tokens differ. If another configuration or workspace manages it, choose another `id` for this one.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
 state:
-  data.k0rdent_kubernetes_clusters.recovery[0] status=""
-    clusters[0].cluster_ca_certificate = null
-    clusters[0].id = "lc-adopt-changed"
-    clusters[0].project = "demo"
-    clusters[0].region = "us-texas-1"
-    clusters[0].state = "active"
-    clusters[0].uid = "<uid-2>"
-    id = "lc-adopt-changed"
-    project = null
-    region = null
-    state = null
-  k0rdent_kubernetes_cluster.test["lc-adopt-changed"] status=""
-    adopt_only = null
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = true
+    adopt_uid = null
     allow_replace = null
-    api_endpoint = "https://lc-adopt-changed.us-texas-1.k8s.example.invalid:6443"
+    api_endpoint = null
     cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
-    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
-    create_receipt_digest = null
+    cluster_type_resolved = null
     create_token = null
-    create_token_digest = "<digest-1>"
+    create_token_digest = null
     description = null
     display_name = "acceptance"
     id = "lc-adopt-changed"
-    kubernetes_version = "v1.35.1+k0s.0"
-    node_count = 3
-    node_pool.control-plane.effective_taints = null
-    node_pool.control-plane.labels = null
-    node_pool.control-plane.node_count = 1
-    node_pool.control-plane.taints = null
-    node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
-    node_pool.gpu-workers.effective_taints[0].key = "accelerator"
-    node_pool.gpu-workers.effective_taints[0].value = null
-    node_pool.gpu-workers.effective_taints[1].effect = "NoSchedule"
-    node_pool.gpu-workers.effective_taints[1].key = "gpu"
-    node_pool.gpu-workers.effective_taints[1].value = "reserved"
-    node_pool.gpu-workers.labels.accelerator = "gpu"
-    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
+    kubernetes_version = null
+    node_count = null
+    node_pool.gpu-workers.effective_taints = null
+    node_pool.gpu-workers.labels = null
     node_pool.gpu-workers.node_count = 2
     node_pool.gpu-workers.taints = null
-    on_create_timeout = null
+    on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = []
-    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-changed"
+    security_groups = null
+    self_link = null
     ssh_access = null
     ssh_public_keys_wo = null
-    state = "active"
+    state = null
     storage_ceiling_gib = null
     tags = null
-    tags_all = {}
-    timeouts = null
-    uid = "<uid-2>"
-    vpc = "vpc-lc-adopt-changed"
-    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
-    private cluster_unmanaged_pool_counts = {}
-    private hosted_control_plane = true
-    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
-    private ssh_access_recorded = true
-    private uid = "<uid-2>"
+    tags_all = null
+    takeover_shrink = null
+    timeouts.create = "3h"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = null
+    vpc = null
+    identity {"id":"lc-adopt-changed","project":"demo","region":"us-texas-1"}
+
+== terraform plan
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-changed -> 200
+output:
+  resource_drift k0rdent_kubernetes_cluster.test delete
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] Nothing shows that cluster "lc-adopt-changed" is this configuration's
+    | The platform reports it as `active`, and its create token does not exactly match the `create_token` this configuration supplied. If this state holds it tainted, the apply keeps that row and clears the taint. Otherwise it records an empty row. It sends nothing.
+    |
+    | Set `create_token` back to the token this object was made with, if this configuration made it. `adopt_uid` doesn't help while the tokens differ. If another configuration or workspace manages it, choose another `id` for this one.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = true
+    adopt_uid = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_ca_certificate = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    create_token_digest = null
+    description = null
+    display_name = "acceptance"
+    id = "lc-adopt-changed"
+    kubernetes_version = null
+    node_count = null
+    node_pool.gpu-workers.effective_taints = null
+    node_pool.gpu-workers.labels = null
+    node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints = null
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = null
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = null
+    takeover_shrink = null
+    timeouts.create = "3h"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = null
+    vpc = null
     identity {"id":"lc-adopt-changed","project":"demo","region":"us-texas-1"}

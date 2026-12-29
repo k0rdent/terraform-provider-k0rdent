@@ -3,14 +3,17 @@ package acceptance
 import (
 	"context"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
+const pipelineCreateFailed = "The platform failed the cluster create"
+
 func pipelineLateCreateFailure(t *testing.T) {
-	p := newPipelineRun(t, "late-create-failure", false)
+	p := newPipelineRun(t, "late-create-failure")
 	defer p.verifyBackend()
 	p.addEnv("TF_VAR_create_timeout", "3m")
 	p.recorder.failFirstCreate(p.name)
@@ -22,7 +25,7 @@ func pipelineLateCreateFailure(t *testing.T) {
 		t.Fatal("the late failure fixture didn't refuse the first create read")
 	}
 	failed := p.originalTimedFailure(&fixture)
-	p.checkHeldUID(failed.UID, true)
+	p.checkHeldUID(failed.UID)
 	p.requireCreateProvenance(p.pipelineCreateRecord(), failed.UID, fixture.execution)
 
 	p.planTimedFailureWait("late-failure-wait", failed.UID)
@@ -36,7 +39,7 @@ func pipelineLateCreateFailure(t *testing.T) {
 }
 
 func pipelineTimeoutThenFailed(t *testing.T) {
-	p := newPipelineRun(t, "timeout-then-failed", false)
+	p := newPipelineRun(t, "timeout-then-failed")
 	defer p.verifyBackend()
 	p.addEnv("TF_VAR_create_timeout", "2m20s")
 	p.addEnv("TF_VAR_display_name", createFails)
@@ -44,16 +47,15 @@ func pipelineTimeoutThenFailed(t *testing.T) {
 	fixture := pipelineInitialFailure{mask: true}
 	p.applyMaskedFailure("timeout-failed-initial", &fixture)
 	failed := p.originalTimedFailure(&fixture)
-	p.checkState(failed.UID, "creating", true)
+	p.checkState(failed.UID, "creating")
 	p.requireCreateProvenance(p.pipelineCreateRecord(), failed.UID, fixture.execution)
-	out := p.planTimedFailureWait("timeout-failed-wait", failed.UID)
-	mustSay(t, "timeout failure wait plan", out, "The next normal plan can replace it if the failure policy allows replacement.", "The original non-cancelled execution, UID, completion time and failed state must still match.")
-	p.applyTimedFailureWait("timeout-failed-wait", failed)
 
+	// The create timeout is longer than the failure window, so the next plan
+	// has the proof already.
 	p.requireFailedInputs(config, vars)
 	p.planFailedReplacement("timeout-failed-replace", failed)
 	start := p.recorder.mark()
-	out = p.applyExpect("timeout-failed-replace", 1)
+	out := p.applyExpect("timeout-failed-replace", 1)
 	p.requireReplacementOrder(start)
 	// The unchanged display marker also fails the replacement in this scenario.
 	p.requireFailedCreateWarning("failed replacement", out)
@@ -112,7 +114,7 @@ func (p *pipelineRun) applyInitialFailure(label string, fixture *pipelineInitial
 	start := p.recorder.mark()
 	_, plan := p.plan(label, 0)
 	p.requireActions(label, plan, "create")
-	p.failedKeyedChange(plan)
+	p.onlyChange(plan)
 	p.requireNoWrites(start, label+" plan")
 	p.recorder.setResponseEdit(func(resp *http.Response) error { return fixture.edit(p.path, resp) })
 	defer p.recorder.setResponseEdit(nil)
@@ -145,7 +147,7 @@ func (p *pipelineRun) originalTimedFailure(f *pipelineInitialFailure) *pipelineC
 		p.t.Fatalf("original create didn't settle failed: POST UID %q execution %q, failed GET UID %q operation %+v",
 			f.uid, f.execution, row.UID, row.Operation)
 	}
-	p.owned[row.UID] = true
+	p.ownCreated(row.UID)
 	p.failureCompletion(row)
 	p.requireCreates(1)
 	return row
@@ -165,7 +167,7 @@ func (p *pipelineRun) planTimedFailureWait(label, uid string) string {
 	start := p.recorder.mark()
 	out, plan := p.plan(label, 0)
 	p.requireActions(label, plan, "update")
-	before := asObject(p.failedKeyedChange(plan).Change.Before)
+	before := asObject(p.onlyChange(plan).Change.Before)
 	if before["uid"] != uid {
 		p.t.Fatalf("%s didn't plan to update the held UID %s: %v", label, uid, before)
 	}
@@ -173,13 +175,15 @@ func (p *pipelineRun) planTimedFailureWait(label, uid string) string {
 	return out
 }
 
-func (p *pipelineRun) applyTimedFailureWait(label string, failed *pipelineCluster) time.Duration {
+func (p *pipelineRun) applyTimedFailureWait(label string, failed *pipelineCluster) {
 	p.t.Helper()
 	start := p.recorder.mark()
-	began := time.Now()
 	out := p.applyExpect(label, 1)
-	elapsed := time.Since(began)
-	p.requireFailedCreateWarning(label, out)
+	if want := []string{"Error: " + pipelineCreateFailed, "Error: Resource postcondition failed"}; !slices.Equal(pipelineErrors.FindAllString(out, -1), want) {
+		p.t.Errorf("%s didn't fail with the create failure and the active postcondition:\n%s", label, out)
+	}
+	mustSay(p.t, label, out, "RESERVATION_FAILED", "the next plan replaces the cluster while it's still `failed`")
+	mustNotSay(p.t, label, out, "Provider produced inconsistent result")
 	// The first POST rewrite can leave display drift for a saved update to fix.
 	for _, row := range p.recorder.writesSince(start) {
 		if row.method != http.MethodPatch || row.path != p.path {
@@ -187,12 +191,11 @@ func (p *pipelineRun) applyTimedFailureWait(label string, failed *pipelineCluste
 		}
 	}
 	p.checkRecordedFailure(failed)
-	return elapsed
 }
 
 func (p *pipelineRun) checkRecordedFailure(failed *pipelineCluster) {
 	p.t.Helper()
-	p.checkState(failed.UID, "failed", true)
+	p.checkState(failed.UID, "failed")
 	mark := p.pipelineCreateRecord()
 	completed := p.failureCompletion(failed)
 	if mark.UID != failed.UID || mark.Execution != failed.Operation.ExecutionID || !mark.CompletedAt.Equal(completed) || !mark.TokenSent {
@@ -205,7 +208,7 @@ func (p *pipelineRun) checkRecordedFailure(failed *pipelineCluster) {
 func (p *pipelineRun) requireFailedCreateWarning(label, out string) {
 	p.t.Helper()
 	p.requireOnlyActivePostcondition(label, out)
-	mustSay(p.t, label, out, "Warning: The platform failed the cluster create", "RESERVATION_FAILED")
+	mustSay(p.t, label, out, "Warning: "+pipelineCreateFailed, "RESERVATION_FAILED")
 	mustNotSay(p.t, label, out, "Provider produced inconsistent result")
 }
 
@@ -214,17 +217,17 @@ func (p *pipelineRun) requireNewCreate(oldUID string, row *pipelineCluster) {
 	if row.UID == oldUID || row.UID == "" {
 		p.t.Fatalf("replacement UID = %q, want a new UID instead of %s", row.UID, oldUID)
 	}
-	p.owned[row.UID] = true
+	p.ownCreated(row.UID)
 }
 
 func (p *pipelineRun) finishTimedReplacement(uid, state string) {
 	p.t.Helper()
 	p.adoptWithoutRuntimeReads()
-	p.checkState(uid, state, true)
+	p.checkState(uid, state)
 	if replacement := p.observe(); replacement.UID != uid || replacement.State != state {
 		p.t.Fatalf("adoption kept platform UID %s in %q, want UID %s in %q", replacement.UID, replacement.State, uid, state)
 	}
-	p.destroy(1, uid)
+	p.destroy(uid)
 	p.require404()
 	p.requireCreates(2)
 }

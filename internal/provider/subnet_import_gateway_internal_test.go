@@ -15,9 +15,18 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-func TestSubnetCreateRequiresImportEvenWhenTheSettingsMatch(t *testing.T) {
+// Matching settings alone aren't proof. A subnet is taken over on its exact
+// token, and one with another token is refused.
+func TestSubnetCreateTakesOverOnlyItsOwnToken(t *testing.T) {
 	t.Parallel()
 	const token = "subnet claim token"
+	for name, carried := range map[string]string{"its token": token, "another token": "another create"} {
+		t.Run(name, func(t *testing.T) { checkSubnetClaim(t, token, carried) })
+	}
+}
+
+func checkSubnetClaim(t *testing.T, token, carried string) {
+	t.Parallel()
 	const pool = "/v1/regions/test/networking/address-pools/tenant"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodPost {
@@ -31,7 +40,7 @@ func TestSubnetCreateRequiresImportEvenWhenTheSettingsMatch(t *testing.T) {
 		}
 		writeJSON(w, map[string]any{
 			"id": "pods", "uid": heldDeleteUID, "state": "active", "addressPool": pool,
-			"prefixLength": 24, "tags": map[string]string{createTokenTag(): token},
+			"prefixLength": 24, "tags": map[string]string{createTokenTag(): carried},
 		})
 	}))
 	t.Cleanup(server.Close)
@@ -41,14 +50,21 @@ func TestSubnetCreateRequiresImportEvenWhenTheSettingsMatch(t *testing.T) {
 		namePrefixLength: tftypes.NewValue(tftypes.Number, 24), createTokenAttribute: str(token),
 	})
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
+	freshPrivate(t, &resp.Private, nil)
 	r.Create(t.Context(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema},
 		Config: tfsdk.Config{Raw: raw, Schema: s.Schema}}, &resp)
+	if carried == token {
+		if resp.Diagnostics.HasError() || stateID(t, resp.State) != "pods" || heldUID(t.Context(), resp.Private) != heldDeleteUID {
+			t.Fatalf("the subnet with this token wasn't taken over: %v", resp.Diagnostics)
+		}
+		return
+	}
 	errs := resp.Diagnostics.Errors()
 	if len(errs) != 1 || !resp.State.Raw.IsNull() {
 		t.Fatalf("refused subnet claim saved state or did not give one error: %v", resp.Diagnostics)
 	}
-	if !strings.Contains(errs[0].Detail(), "terraform import <address> test/test/fabric/pods") {
-		t.Fatalf("subnet create did not give import advice: %v", errs)
+	if detail := errs[0].Detail(); !strings.Contains(detail, "Set `create_token` back") || strings.Contains(detail, adoptLine(heldDeleteUID)) {
+		t.Fatalf("subnet create did not say that only the original token helps: %v", errs)
 	}
 }
 

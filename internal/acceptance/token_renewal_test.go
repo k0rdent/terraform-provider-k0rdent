@@ -47,6 +47,7 @@ func TestAccCluster_CreateRenewsItsToken(t *testing.T) { //nolint:paralleltest /
 				t.Fatalf("apply succeeded = %t:\n%s", ok, out)
 			}
 			got := c.cliInstance(clusterType + ".test")
+			uid := c.holds(clusterType+".test", clusterAPIPath(name))
 			if tainted := got.Status == "tainted"; tainted != (mode == "refused") {
 				t.Fatalf("instance = %+v after %s", got, mode)
 			}
@@ -58,8 +59,8 @@ func TestAccCluster_CreateRenewsItsToken(t *testing.T) { //nolint:paralleltest /
 				c.must("apply", "-auto-approve")
 			}
 			after := c.cliInstance(clusterType + ".test")
-			if after.Attributes.UID != got.Attributes.UID || after.Attributes.State != "active" {
-				t.Errorf("instance = %+v, want the active cluster %s", after, got.Attributes.UID)
+			if after.Attributes.UID != uid || after.Attributes.State != "active" {
+				t.Errorf("instance = %+v, want the active cluster %s", after, uid)
 			}
 			creates(1)
 		})

@@ -51,4 +51,4 @@ Read-Only:
 ## Related
 
 - [`k0rdent_kubernetes_cluster`](kubernetes_cluster.md) data source: reads one by id.
-- [`k0rdent_kubernetes_cluster`](../resources/kubernetes_cluster.md) resource: adopts what this finds, with `adopt_only`.
+- [`k0rdent_kubernetes_cluster`](../resources/kubernetes_cluster.md) resource: manages one, or only records it, with `adopt_only`.

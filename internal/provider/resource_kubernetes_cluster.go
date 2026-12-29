@@ -13,14 +13,13 @@ import (
 )
 
 var (
-	_ resource.Resource                   = (*clusterResource)(nil)
-	_ resource.ResourceWithConfigure      = (*clusterResource)(nil)
-	_ resource.ResourceWithImportState    = (*clusterResource)(nil)
-	_ resource.ResourceWithIdentity       = (*clusterResource)(nil)
-	_ resource.ResourceWithModifyPlan     = (*clusterResource)(nil)
-	_ resource.ResourceWithUpgradeState   = (*clusterResource)(nil)
-	_ resource.ResourceWithMoveState      = (*clusterResource)(nil)
-	_ resource.ResourceWithValidateConfig = (*clusterResource)(nil)
+	_ resource.Resource                 = (*clusterResource)(nil)
+	_ resource.ResourceWithConfigure    = (*clusterResource)(nil)
+	_ resource.ResourceWithImportState  = (*clusterResource)(nil)
+	_ resource.ResourceWithIdentity     = (*clusterResource)(nil)
+	_ resource.ResourceWithModifyPlan   = (*clusterResource)(nil)
+	_ resource.ResourceWithUpgradeState = (*clusterResource)(nil)
+	_ resource.ResourceWithMoveState    = (*clusterResource)(nil)
 )
 
 func newClusterResource() resource.Resource {
@@ -36,18 +35,20 @@ func (r *clusterResource) MoveState(context.Context) []resource.StateMover {
 }
 
 func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if planOverEmptyRow(ctx, req, resp) {
+		return
+	}
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	ctx = withClusterPlanRead(ctx)
 	ctx = withPoolCatalogPlanRead(ctx)
+	if r.planAdoptOnly(ctx, req, resp) {
+		return
+	}
 	defer guardPlan(ctx, r, clusterTenantState, req, resp)
 	defer r.planConfiguredPoolMetadata(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
-	planExplicitID(ctx, req, resp, r.meta, clusterResourceSuffix)
+	planOneAddress(ctx, req, resp, r.meta, projectScoped(clusterResourceSuffix))
 	notePendingVPCOwner(ctx, r.meta, req, resp)
-	if !resp.Plan.Raw.IsNull() && isAdoptOnly(ctx, req.Config) {
-		r.planAdoptOnly(ctx, req, resp)
-		return
-	}
 	planUnconfiguredClusterMetadata(ctx, req, resp)
 	planClusterCreateDefaults(ctx, req, resp)
 	planTaintsRemovedWithNodePool(ctx, req, resp)
@@ -59,6 +60,8 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 		return
 	}
 	checkConfiguredKeys(ctx, req, &resp.Diagnostics)
+	// A refused plan sends no request, so this comes after the checks.
+	r.names().plan(ctx, req, resp, r.found(ctx, req, resp))
 	planNoUsersWhenLeftOut(ctx, req, resp)
 	warnUnrecordedSSHAccess(ctx, req, resp)
 	replaceOnChangedKeys(ctx, req, resp)
@@ -67,34 +70,32 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	record := loadCreateRecord(ctx, req.Private, uid)
 	record = planClusterDestroy(ctx, req, resp, record)
 
-	_, pendingReceipt := clusterReceiptRotationKey.get(ctx, req.Private)
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		if req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() {
 			r.planCreatePoolMetadata(ctx, req.Config, resp)
-			planNewClusterReceipt(ctx, req.Config, resp, pendingReceipt)
+			r.planTakeoverShrink(ctx, req, resp)
 		}
 		return
 	}
 	keepManagedPoolMetadata(ctx, req.State, resp)
 	r.planClusterRecovery(ctx, req, resp, uid, record)
-	planCreateTokenTag(ctx, req, resp, record)
+	planCreateTokenTag(ctx, req, resp)
+	warnUnreadToken(ctx, req, resp)
 	intent := r.planClusterVersionIntent(ctx, req, resp)
 	r.warnRunningScale(ctx, req, resp)
 	// resp.Plan, not req.Plan: the scope has just been resolved into it.
-	if sameButOptIn(resp.Plan.Raw, req.State.Raw) && !pendingReceipt {
+	if sameButOptIn(resp.Plan.Raw, req.State.Raw) {
 		warnClusterVersionDrift(ctx, req, resp, intent)
 		return
 	}
 	planSettledState(ctx, clusterStates.settle, req, resp)
-	planClusterReceipt(ctx, req, resp, pendingReceipt)
 	planClusterPoolReadback(ctx, req, resp, intent)
 	r.planVersionChange(ctx, req, resp, intent)
 	r.warnEmptyPoolScale(ctx, req, resp)
 }
 
 func planClusterDestroy(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, record createRecord) createRecord {
-	replaced, _ := clusterReplacedKey.get(ctx, req.Private)
-	if !replaced && !req.State.Raw.IsNull() && (req.Plan.Raw.IsNull() || len(resp.RequiresReplace) > 0) {
+	if !req.State.Raw.IsNull() && (req.Plan.Raw.IsNull() || len(resp.RequiresReplace) > 0) {
 		warnOnBusyDestroy(ctx, req.State, record, &resp.Diagnostics)
 	}
 	if req.Plan.Raw.IsNull() && record.failed() {
@@ -124,9 +125,8 @@ func (r *clusterResource) ImportState(ctx context.Context, req resource.ImportSt
 			resp.Diagnostics.AddError("Cannot import a cluster without a matching ID and UID", errMissingProof.Error())
 			return
 		}
-		pinCreate(ctx, resp.Private, answer.uid, createTokenOf(&answer.cluster.Tags), ownershipReceipt(&answer.cluster.Tags), &resp.Diagnostics)
+		resp.Diagnostics.Append(recordUID(ctx, resp.Private, answer.uid)...)
 		resp.Diagnostics.Append(importingKey.clear(ctx, resp.Private)...)
-		recordClusterOwnership(ctx, &resp.State, resp.Private, ownershipReceipt(&answer.cluster.Tags), &resp.Diagnostics)
 	}
 }
 
@@ -138,19 +138,32 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	defer cancel()
+	if emptyRow(ctx, state, req.Private) {
+		return
+	}
 	// Terraform discards prior private data when it plans a tainted replacement.
 	// The prior attributes still describe the instance being deleted.
 	h := heldCluster{r.meta.Client, target, state.ID.ValueString(), cmp.Or(heldUID(ctx, req.Private), state.UID.ValueString())}
-	record := loadCreateRecord(ctx, req.Private, h.uid)
-	receipt, _ := ownershipReceiptKey.get(ctx, req.Private)
-	digest := cmp.Or(receiptDigest(receipt), state.CreateReceiptDigest.ValueString())
-	p := clusterPin(ctx, req.Private, h, state)
-	ctx = clusterDeleteContext(ctx, h, p, record)
-	if p.claimable() {
-		ctx = withHandoff(ctx, r.meta, derivedIDScope{target, clusterResourceSuffix}, h.id)
+	if planned, adopts := adoptOnlyPlanKey.get(ctx, req.Private); adopts {
+		r.letGo(ctx, h, planned, req, resp)
+		return
 	}
+	if r.names().stops(ctx, req, &resp.Diagnostics) || r.refuseUnprovenDelete(h, resp) || r.refuseStrandedDelete(ctx, h, req, resp) {
+		return
+	}
+	if shrink, planned := plannedShrinkKey.get(ctx, req.Private); planned {
+		r.meta.plannedShrinks.keep(scopedImportID(target)(h.id), shrink)
+	}
+	held := deleteIdentity{id: h.id, uid: h.uid, at: placeOf(nameCluster, target, "", h.id)}
+	done, ours := r.meta.startDelete(ctx, nameCluster, held, req, resp)
+	defer done()
+	if !ours {
+		return
+	}
+	record := loadCreateRecord(ctx, req.Private, h.uid)
+	ctx = clusterDeleteContext(ctx, h, heldPin(ctx, req.Private, h.target, h.id, h.uid), record)
 	d := &clusterDelete{r: r, h: h, onBusy: destroyBusyOf(state.OnDestroyBusy), keep: record.recoversUnattended(state.OnCreateTimeout),
-		mark: record, digest: digest, diags: &resp.Diagnostics}
+		mark: record, diags: &resp.Diagnostics}
 	d.destroy(ctx)
 }
 

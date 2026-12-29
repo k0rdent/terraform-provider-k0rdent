@@ -60,7 +60,7 @@ func checkLostReplyIdentityError(t *testing.T, got applied, durable bool) {
 	advice := "terraform untaint"
 	if durable {
 		advice = "state records no cluster"
-		for _, fragment := range []string{"reads the cluster at that ID first", "With `adopt_only`, use an import block"} {
+		for _, fragment := range []string{"reads the cluster at that ID first", "With `adopt_only`, that apply records the cluster and sends nothing."} {
 			if !strings.Contains(text, fragment) {
 				t.Errorf("want advice containing %q, got %s", fragment, text)
 			}
@@ -125,8 +125,12 @@ func runClusterLostReply(t *testing.T, durable, changed bool) (applied, string) 
 	null := tftypes.NewValue(run.obj, nil)
 	got := run.apply(t.Context(), null, run.plan(null, nil))
 	checkStoppedCreateWrites(t, p)
-	if n := reads.Load(); n != 3 {
-		t.Fatalf("got %d cluster reads after POST, want lookup, poll and readback. Diagnostics: %s", n, protoDiagText(got.diags))
+	want := int32(3)
+	if durable {
+		want = 4 // A takeover compares the fixed settings before it waits.
+	}
+	if n := reads.Load(); n != want {
+		t.Fatalf("got %d cluster reads after POST, want lookup, poll and readback, and with a durable token a comparison. Diagnostics: %s", n, protoDiagText(got.diags))
 	}
 	return got, uid
 }
@@ -142,6 +146,9 @@ func lostReplyReads(t *testing.T, reads *atomic.Int32, durable, changed bool) fu
 		n := reads.Add(1)
 		if n == 1 {
 			checkLostReplyTags(t, body, durable)
+		}
+		if durable {
+			n-- // The takeover's comparison comes before the poll.
 		}
 		if n >= 2 {
 			body["state"] = settledState
@@ -160,12 +167,7 @@ func checkLostReplyTags(t *testing.T, body map[string]any, durable bool) {
 		return
 	}
 	token := createTokenOfFreeform(&tags)
-	raw, present := tags[derivedOwnershipTag]
-	receipt, valid := raw.(string)
 	if token == "" || (token == "durable-token") != durable {
 		t.Error("lookup returned an unexpected create token")
-	}
-	if present != durable || (present && (!valid || receipt == "")) {
-		t.Error("lookup returned an unexpected ownership receipt")
 	}
 }

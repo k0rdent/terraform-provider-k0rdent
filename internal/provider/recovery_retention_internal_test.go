@@ -24,7 +24,7 @@ func checkRecoveryNullAdvice(t *testing.T, scenario string) {
 		cfg[onCreateTimeoutAttribute] = str("keep")
 	} else {
 		p.set("creating")
-		p.body["tags"] = map[string]string{createTokenTag(): "token", derivedOwnershipTag: "old"}
+		p.body["tags"] = map[string]string{createTokenTag(): "token"}
 	}
 	fake := &claimResponse{p: p, scenario: scenario, next: srv.Config.Handler}
 	handler := http.HandlerFunc(fake.serve)
@@ -40,8 +40,12 @@ func checkRecoveryNullAdvice(t *testing.T, scenario string) {
 	}
 	text := protoDiagText(got.diags)
 	switch scenario {
-	case "claimInterrupted", "claimFailed":
-		if !got.state.IsNull() || !strings.Contains(text, "No new state row") || strings.Contains(text, "untaint") || strings.Contains(text, "terraform destroy") || strings.Contains(text, "taints") {
+	case "claimFailed":
+		if len(diagnosticErrors(got.diags)) == 0 || !got.state.IsNull() || !strings.Contains(text, "The cluster this apply found has failed") {
+			t.Errorf("expected an error over the failed cluster and no row: %s", text)
+		}
+	case "claimInterrupted":
+		if !got.state.IsNull() || !strings.Contains(text, "No state was recorded") || strings.Contains(text, "untaint") || strings.Contains(text, "terraform destroy") || strings.Contains(text, "taints") {
 			t.Errorf("unsafe refusal: %s", text)
 		}
 	case "sparse403":

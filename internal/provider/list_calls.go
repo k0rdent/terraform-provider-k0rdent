@@ -101,6 +101,12 @@ func listVPCBindings(ctx context.Context, meta *Meta, target clusterTarget, diag
 	return reportOffsetCatalog(diags, "VPCs", rows, stable, err)
 }
 
+type addressPoolScope struct{ Client addresspool.Operations }
+
+func (m *Meta) addressPoolScope() addressPoolScope {
+	return addressPoolScope{Client: addresspool.Operations{Wire: m.Client.ClientInterface}}
+}
+
 func listAddressPools(ctx context.Context, meta *Meta, region string, diags *diag.Diagnostics) ([]k0rdent.AddressPool, bool) {
 	scope := meta.addressPoolScope()
 	return listByOffset(diags, "address pools", func(p k0rdent.AddressPool) string { return deref(p.Id) },
@@ -272,10 +278,4 @@ func parentGone(d diag.Diagnostics) bool {
 		}
 	}
 	return true
-}
-
-type addressPoolScope struct{ Client addresspool.Operations }
-
-func (m *Meta) addressPoolScope() addressPoolScope {
-	return addressPoolScope{Client: addresspool.Operations{Wire: m.Client.ClientInterface}}
 }

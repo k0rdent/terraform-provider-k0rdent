@@ -11,19 +11,21 @@ import (
 
 func (r *projectResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
-	defer guardPlan(ctx, r, projectTenantState, req, resp)
+	defer func() { r.names().plan(ctx, req, resp, guardPlan(ctx, r, projectTenantState, req, resp)) }()
 	r.planRegion(ctx, req, resp)
-	planHeldRow(ctx, req, resp, r.meta, projectResourceSuffix)
-	if resp.Diagnostics.HasError() || !req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() {
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	defer planOneAddress(ctx, req, resp, r.meta, organizationScoped(projectResourceSuffix))
+	if !req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() {
 		return
 	}
 	org, knownOrg := knownPlanString(ctx, resp.Plan, nameOrganizationID)
 	region, knownRegion := knownPlanString(ctx, resp.Plan, nameRegion)
 	if knownOrg && knownRegion {
-		derived := planDerivedCreateID(ctx, req, resp, r.meta, derivedIDScope{clusterTarget{region: region, project: org}, projectResourceSuffix})
-		if derived != "" && r.meta != nil && !r.meta.heldPlans.reuses(derived) {
-			warnIfDerivedCreateExists(ctx, &resp.Diagnostics, derived, r.reader(org, derived))
-		}
+		target := clusterTarget{region: region, project: org}
+		planDerivedCreateID(ctx, req, resp, derivedIDScope{target, projectResourceSuffix})
+		r.createPlace(target).planLeftovers(ctx, req, resp)
 	}
 }
 

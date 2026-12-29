@@ -47,6 +47,8 @@ func (a *poolAPI) meta(t *testing.T) *Meta {
 		case strings.Contains(r.URL.Path, "/subnets/"):
 			// The plan to create reads the id first, and finds none.
 			writeTestError(t, w, http.StatusNotFound, "no such subnet")
+		case strings.HasSuffix(r.URL.Path, "/subnets"):
+			writeJSON(w, map[string]any{"subnets": []any{}, "totalCount": 0})
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -123,13 +125,13 @@ func TestASubnetItsPoolCannotGiveIsRefusedAtPlan(t *testing.T) {
 		{"a lone minimum", "only-min", 16, []string{"/20 or smaller", "to 20 or more"}},
 		{"a lone maximum", "only-max", 28, []string{"/24 or larger", "to 24 or less"}},
 		{"a pool that can't be read is left to the platform", "missing", 24, nil},
-		{"a bare id in the subnet's region", "tenant", 12, []string{"between 16 and 28"}},
+		{"a compute URI in the subnet's region", "tenant", 12, []string{"between 16 and 28"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ref := poolURI + tt.pool
-			if strings.HasPrefix(tt.name, "a bare id") {
-				ref = tt.pool
+			if strings.HasPrefix(tt.name, "a compute URI") {
+				ref = "/v1/regions/us-texas-1/compute/address-pools/" + tt.pool
 			}
 			resp := planSubnet(t, api.meta(t), str(ref), num(tt.length), nil)
 			checkSubnetPoolPlan(t, resp.Diagnostics, tt.want)
@@ -141,12 +143,11 @@ func TestASubnetItsPoolCannotGiveIsRefusedAtPlan(t *testing.T) {
 // is left to the platform without a read.
 func TestAnUnknownPoolOrSizeIsLeftToThePlatform(t *testing.T) {
 	api := &poolAPI{pools: map[string]map[string]any{"tenant": pool("tenant", 16, 28, "10.0.0.0/8")}}
-	meta := api.meta(t)
 	unknownStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
 	unknownNum := tftypes.NewValue(tftypes.Number, tftypes.UnknownValue)
 	for _, resp := range []resource.ModifyPlanResponse{
-		planSubnet(t, meta, unknownStr, num(12), nil),
-		planSubnet(t, meta, str(poolURI+"tenant"), unknownNum, nil),
+		planSubnet(t, api.meta(t), unknownStr, num(12), nil),
+		planSubnet(t, api.meta(t), str(poolURI+"tenant"), unknownNum, nil),
 	} {
 		if resp.Diagnostics.HasError() {
 			t.Errorf("refused: %v", resp.Diagnostics)
@@ -209,5 +210,64 @@ func checkSubnetPoolPlan(t *testing.T, diags diag.Diagnostics, wants []string) {
 		if strings.Contains(text, banned) {
 			t.Errorf("diagnostic contains %q:\n%s", banned, text)
 		}
+	}
+}
+
+func TestSubnetPoolPlanChecksNewReferences(t *testing.T) {
+	api := &poolAPI{pools: map[string]map[string]any{"tenant": pool("tenant", 16, 28, "10.0.0.0/8")}}
+	for _, tc := range []struct {
+		name, ref string
+		valid     bool
+	}{
+		{"networking", poolURI + "tenant", true},
+		{"compute", "/v1/regions/us-texas-1/compute/address-pools/tenant", true},
+		{"bare", "tenant", false},
+		{"empty", "", false},
+		{"trailing slash", poolURI + "tenant/", false},
+		{"query", poolURI + "tenant?q=tenant", false},
+		{"fragment", poolURI + "tenant#tenant", false},
+		{"absolute", "https://example.test" + poolURI + "tenant", false},
+		{"empty region", "/v1/regions//networking/address-pools/tenant", false},
+		{"empty ID", poolURI, false},
+		{"extra segment", poolURI + "tenant/extra", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unknownSize := tftypes.NewValue(tftypes.Number, tftypes.UnknownValue)
+			resp := planSubnet(t, api.meta(t), str(tc.ref), unknownSize, nil)
+			if tc.valid {
+				checkSubnetPoolPlan(t, resp.Diagnostics, nil)
+				return
+			}
+			checkSubnetPoolPlan(t, resp.Diagnostics, []string{"Invalid address_pool URI", "self_link",
+				"k0rdent_address_pool", "k0rdent_address_pools"})
+			d, ok := resp.Diagnostics.Errors()[0].(diag.DiagnosticWithPath)
+			if !ok || d.Path().String() != "address_pool" {
+				t.Errorf("expected an attribute error on address_pool: %v", resp.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestSubnetPoolPlanExplainsHowToFixInvalidReference(t *testing.T) {
+	resp := planSubnet(t, nil, str("tenant"), num(24), nil)
+	checkSubnetPoolPlan(t, resp.Diagnostics, []string{"Invalid address_pool URI", "self_link",
+		"`k0rdent_address_pool`", "`k0rdent_address_pools`", "starts with a slash", "region and pool ID", "networking or compute"})
+}
+
+func TestSubnetPoolPlanKeepsRecordedAndImportedValues(t *testing.T) {
+	meta := (&poolAPI{}).meta(t)
+	for _, tc := range []struct {
+		name  string
+		prior tftypes.Value
+	}{
+		{"same absolute link", str("https://example.test" + poolURI + "tenant")},
+		{"cluster subnet without a pool", tftypes.NewValue(tftypes.String, nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := map[string]tftypes.Value{"id": str("s"), "network": str("n"), "region": str("us-texas-1"),
+				"project": str("p"), "address_pool": tc.prior, "prefix_length": num(24), "cluster_id": str("owner")}
+			resp := planSubnet(t, meta, str("https://example.test"+poolURI+"tenant"), num(24), prior)
+			checkSubnetPoolPlan(t, resp.Diagnostics, nil)
+		})
 	}
 }

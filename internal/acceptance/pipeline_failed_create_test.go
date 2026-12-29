@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -81,7 +80,7 @@ func pipelineFailedBase(t *testing.T, modes failedCreateMode, replace bool) {
 	if replace {
 		id = "fail-retry"
 	}
-	p := newPipelineRun(t, id, false)
+	p := newPipelineRun(t, id)
 	defer p.verifyBackend()
 	modes.configure(p)
 	config, vars := p.failedInputs()
@@ -92,11 +91,11 @@ func pipelineFailedBase(t *testing.T, modes failedCreateMode, replace bool) {
 		uid, state, creates = p.replaceFailed(failed), "active", 2
 	}
 	p.adoptWithoutRuntimeReads()
-	p.checkState(uid, state, true)
+	p.checkState(uid, state)
 	if got := p.observe().UID; got != uid {
 		t.Fatalf("adoption changed platform UID from %s to %s", uid, got)
 	}
-	p.destroy(1, uid)
+	p.destroy(uid)
 	p.require404()
 	p.requireCreates(creates + modes.fixtureCreates())
 }
@@ -113,11 +112,11 @@ func (p *pipelineRun) failFirstApply(modes failedCreateMode) *pipelineCluster {
 	start := p.recorder.mark()
 	_, plan := p.plan("fail", 0)
 	p.requireActions("initial failed create", plan, "create")
-	p.failedKeyedChange(plan)
+	p.onlyChange(plan)
 	p.requireNoWrites(start, "initial create plan")
 	out := p.applyExpect("fail", 1)
 	row := p.observe()
-	p.owned[row.UID] = true
+	p.ownCreated(row.UID)
 	if row.State != "failed" || row.StateReason == "" {
 		p.t.Fatalf("failed create platform state = %q, reason = %q", row.State, row.StateReason)
 	}
@@ -126,7 +125,7 @@ func (p *pipelineRun) failFirstApply(modes failedCreateMode) *pipelineCluster {
 	}
 	p.requireOnlyActivePostcondition("failed create", out)
 	mustSay(p.t, "failed create platform diagnostic", out, "Warning: The platform failed the cluster create", row.StateReason)
-	p.checkState(row.UID, "failed", true)
+	p.checkState(row.UID, "failed")
 	if !realAPI && p.recorder.failedCreates() != 1 {
 		p.t.Fatal("the recorder didn't rewrite exactly the first create POST")
 	}
@@ -145,8 +144,8 @@ func (p *pipelineRun) replaceFailed(failed *pipelineCluster) string {
 	if row.UID == failed.UID || row.State != "active" {
 		p.t.Fatalf("replacement reached UID %s in %s, want a new active UID", row.UID, row.State)
 	}
-	p.owned[row.UID] = true
-	p.checkState(row.UID, "active", true)
+	p.ownCreated(row.UID)
+	p.checkState(row.UID, "active")
 	return row.UID
 }
 
@@ -184,8 +183,8 @@ func (p *pipelineRun) planFailedReplacement(label string, failed *pipelineCluste
 	p.requireActions("failed UID replacement", plan, "delete+create")
 	change := pipelineManagedChanges(plan)[0]
 	before, ok := change.Change.Before.(map[string]any)
-	if !ok || before["uid"] != failed.UID || change.Address != p.keyedAddress() {
-		p.t.Fatalf("replacement targets %s before %v, want %s UID %s", change.Address, before, p.keyedAddress(), failed.UID)
+	if !ok || before["uid"] != failed.UID || change.Address != p.address() {
+		p.t.Fatalf("replacement targets %s before %v, want %s UID %s", change.Address, before, p.address(), failed.UID)
 	}
 	mustSay(p.t, "replacement plan", out, failed.UID, "after its create failed", failed.StateReason)
 	p.requireNoWrites(start, "replacement plan")
@@ -225,13 +224,13 @@ func (p *pipelineRun) requireFailedInputs(config string, vars map[string]string)
 	p.t.Helper()
 	current, inputs := p.failedInputs()
 	if current != config || !maps.Equal(inputs, vars) {
-		p.t.Fatal("replacement didn't use byte-identical configuration and TF_VAR inputs")
+		p.t.Fatal("the configuration or its TF_VAR inputs changed between the runs")
 	}
 }
 
 func (p *pipelineRun) require404() {
 	p.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := p.readContext()
 	defer cancel()
 	p.api(ctx, http.MethodGet, p.path, nil, http.StatusNotFound)
 }
@@ -260,10 +259,6 @@ func (p *pipelineRun) requireOnlyActivePostcondition(step, out string) {
 		p.t.Errorf("%s didn't fail only on the active postcondition:\n%s", step, out)
 	}
 	mustSay(p.t, step, out, "The cluster isn't active.")
-}
-
-func (p *pipelineRun) keyedAddress() string {
-	return clusterType + ".test[" + strconv.Quote(p.name) + "]"
 }
 
 func (p *pipelineRun) checkFailedApply(label, out string, got, want int) {

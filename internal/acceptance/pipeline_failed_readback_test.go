@@ -21,7 +21,7 @@ func pipelineFailedMissingUID(t *testing.T) {
 
 func pipelineFailedReadback(t *testing.T, id string, another bool, changeUID func(map[string]any)) {
 	t.Helper()
-	p := newPipelineRun(t, id, false)
+	p := newPipelineRun(t, id)
 	defer p.verifyBackend()
 	p.plan("readback-identity", 0)
 	activeReads, injected := 0, 0
@@ -43,7 +43,7 @@ func pipelineFailedReadback(t *testing.T, id string, another bool, changeUID fun
 	}
 	t.Logf("failed readback fixture: %d of %d active reads", injected, activeReads)
 	uid := p.observe().UID
-	p.owned[uid] = true
+	p.ownCreated(uid)
 	if another {
 		p.requireRejectedReadback(out)
 	} else {
@@ -52,7 +52,7 @@ func pipelineFailedReadback(t *testing.T, id string, another bool, changeUID fun
 	}
 	p.checkFailedApply("readback-identity", out, code, 1)
 	_, plan := p.plan("readback-identity-again", 0)
-	p.failedKeyedChange(plan)
+	p.onlyChange(plan)
 	if slices.Contains(pipelineActions(plan), "delete+create") {
 		t.Fatal("the same-configuration plan after a readback refusal replaced the cluster")
 	}
@@ -70,15 +70,15 @@ func (p *pipelineRun) finishClaimedIdentity(uid string) {
 	p.t.Helper()
 	p.editReads(nil)
 	p.apply("readback-identity-again")
-	p.checkHeldUID(uid, true)
-	p.destroy(1, uid)
+	p.checkHeldUID(uid)
+	p.destroy(uid)
 	p.require404()
 	p.requireCreates(1)
 }
 
 func (p *pipelineRun) requireFailedStateRejected(uid string) {
 	p.t.Helper()
-	if p.checkHeldUID(uid, true).attributes.State == "failed" {
+	if p.checkHeldUID(uid).attributes.State == "failed" {
 		p.t.Error("rejected readback recorded failed state for the held UID")
 	}
 }

@@ -11,61 +11,60 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
-
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 func (c clusterCreate) finish(ctx context.Context, create convergingCreate, target clusterTarget, plan tfsdk.Plan) {
 	r, model, observed, resp := c.r, c.model, c.observed, c.resp
 	ctx = trackSent(ctx)
-	adoptOnly := model.AdoptOnly.ValueBool()
-	outcome, made, ds := observed.submit(ctx, create, adoptOnly)
+	outcome, made, ds := observed.submit(ctx, create)
 	resp.Diagnostics.Append(ds...)
 	if outcome == createFailed {
 		return
 	}
 	h := heldCluster{r.meta.Client, target, made.id, cmp.Or(observed.uid, made.uid)}
-	if adoptOnly {
-		r.requireAdoptionImport(ctx, h, observed, &resp.Diagnostics)
-		return
-	}
-	regularClaim := observed.isClaim(adoptOnly)
-	if regularClaim && h.uid != "" && !c.checkClaimInputs(ctx, h, &resp.Diagnostics) {
+	takeover := observed.isClaim()
+	if takeover && h.uid != "" && (!c.take(ctx, h) || !c.checkClaimInputs(ctx, h)) {
 		return
 	}
 	keep := model.OnCreateTimeout.ValueString() == createTimeoutKeeps
-	token := create.key.durableToken
 	var reply createEvent = claimedCreateReply{uid: observed.uid}
 	if observed.createdHere {
 		reply = acceptedCreateReply{now: clusterNow{uid: observed.uid}}
 	}
 	record := advance(createEvidence(createRecord{}), reply).record
-	claim := claimedCreateVerdict(adoptOnly, observed.createdHere, token, keep, observed.state)
-	resp.Diagnostics.Append(claim.diagnostics...)
-	if claim.diagnostics.HasError() {
-		return
-	}
 	resp.Diagnostics.Append(recordUnconfirmed(ctx, plan, &resp.State, made.id)...)
 	setCreatedScope(ctx, target, &resp.State, &resp.Diagnostics)
 	defer record.saveClusterCreate(ctx, observed, keep, resp)
-	if resp.Diagnostics.HasError() || outcome == createUnconfirmed {
+	if resp.Diagnostics.HasError() {
 		return
 	}
 	h.uid = observed.uid
-	pinCreate(ctx, resp.Private, h.uid, observed.token, observed.expectedReceipt(), &resp.Diagnostics)
-	if observed.createdHere {
-		recordClusterOwnership(ctx, &resp.State, resp.Private, observed.receipt, &resp.Diagnostics)
-	}
+	resp.Diagnostics.Append(recordUID(ctx, resp.Private, h.uid)...)
 	budget := ctx
 	ctx, release := keptFillReserve(ctx, keep)
 	defer release()
 	err := r.waitForCreatedCluster(ctx, observed.waitStart(budget, keep), h, observed)
+	if takeover && h.uid == "" && !c.takeFoundLate(ctx, h) {
+		return
+	}
 
-	recovery := clusterCreateRecovery{keep: keep, adoptOnly: adoptOnly, waitErr: err}
+	recovery := clusterCreateRecovery{keep: keep && !takeover, waitErr: err}
 	v := c.verdict(ctx, h, &record, recovery)
-	c.recordStop(ctx, err, v, keep)
-	v = c.finishCreateTransfer(ctx, h, v, adoptOnly)
+	c.recordStop(ctx, err, v, recovery.keep)
+	if takeover {
+		if v.state == failedState && !v.clear {
+			v = c.finishFailedTakeover(ctx, h, v, err)
+		} else {
+			v = finishTakeover(ctx, v, err)
+		}
+		recovery.keep = !v.clear
+	}
 
+	c.applyCreateVerdict(ctx, budget, target, recovery, v, &record)
+}
+
+func (c clusterCreate) applyCreateVerdict(ctx, budget context.Context, target clusterTarget, recovery clusterCreateRecovery, v createVerdict, record *createRecord) {
+	resp := c.resp
 	if v.clear {
 		resp.State.Raw = tftypes.NewValue(resp.State.Raw.Type(), nil)
 		resp.Diagnostics.Append(unsettledCreateKey.clear(ctx, resp.Private)...)
@@ -73,8 +72,8 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 	if v.state != "" {
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(nameState), types.StringValue(v.state))...)
 	}
-	c.recordKeptCluster(budget, target, recovery, v, &record)
-	record.CompletedAt = v.failedAt
+	c.recordKeptCluster(budget, target, recovery, v, record)
+	record.CompletedAt, record.Cancelled = v.failedAt, v.cancelled
 	if !resp.State.Raw.IsNull() {
 		v.diagnostics = taintedWithoutToken(v.diagnostics, nameCluster, ResourceName(clusterResourceSuffix))
 		if v.failedRead {
@@ -84,21 +83,30 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 	resp.Diagnostics.Append(v.diagnostics...)
 }
 
-func (c clusterCreate) finishCreateTransfer(ctx context.Context, h heldCluster, v createVerdict, adoptOnly bool) createVerdict {
-	observed := c.observed
-	if observed.isClaim(adoptOnly) && !v.clear {
-		h.uid = observed.uid
-		rotation := clusterReceiptRotation{Receipt: observed.receipt, TagDigest: tokenDigest(observed.token)}
-		v = c.transferClaimedReceipt(ctx, h, rotation, v)
+func (c clusterCreate) take(ctx context.Context, h heldCluster) bool {
+	if c.r.meta.takeovers.take(ctx, h.uid, c.resp.Private, &c.resp.Diagnostics) {
+		return true
 	}
-	if observed.isClaim(false) {
-		c.r.finishTransfer(ctx, h, observed, &v, c.resp)
-	}
-	return v
+	addDeletedElsewhere(nameCluster, h.id, &c.resp.Diagnostics)
+	return false
 }
 
-func (o *clusterCreateObservation) isClaim(adoptOnly bool) bool {
-	return o.durableToken && !adoptOnly && !o.createdHere
+// takeFoundLate calls take for a cluster whose UID became known only while
+// waiting, such as a cluster named in a 504 response before
+// reads could find it.
+func (c clusterCreate) takeFoundLate(ctx context.Context, h heldCluster) bool {
+	h.uid = c.observed.uid
+	if h.uid == "" || c.take(ctx, h) {
+		return true
+	}
+	c.resp.State.Raw = tftypes.NewValue(c.resp.State.Raw.Type(), nil)
+	return false
+}
+
+// isClaim reports whether the provider treats the cluster as a takeover
+// because it has a durable token and this run hasn't confirmed creating it.
+func (o *clusterCreateObservation) isClaim() bool {
+	return o.durableToken && !o.createdHere
 }
 
 func (c clusterCreate) verdict(ctx context.Context, h heldCluster, record *createRecord, recovery clusterCreateRecovery) createVerdict {
@@ -115,7 +123,7 @@ func (c clusterCreate) verdict(ctx context.Context, h heldCluster, record *creat
 	}
 	h.uid = observed.uid
 	record.UID = observed.uid
-	intent := createReadbackIntent{state: observed.state, keep: recovery.keep, adopt: recovery.adoptOnly, created: observed.createdHere,
+	intent := createReadbackIntent{state: observed.state, keep: recovery.keep, created: observed.createdHere,
 		durableToken: observed.durableToken}
 	m, v := c.readCreated(ctx, h, createEvidence(*record), intent)
 	if keptReadback(ctx, v, observed.uid) {
@@ -127,7 +135,6 @@ func (c clusterCreate) verdict(ctx context.Context, h heldCluster, record *creat
 	}
 	if v.project {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
-		recordClusterOwnership(ctx, &resp.State, resp.Private, m.ownershipReceipt, &resp.Diagnostics)
 		record.UID = observed.uid
 		record.observeTag(m.uid, m.createToken)
 	}
@@ -146,22 +153,16 @@ func keptReadback(ctx context.Context, v createVerdict, uid string) bool {
 	return !v.clear && !v.project && v.state != failedState && !goingAway(v.state)
 }
 
-func (c clusterCreate) checkClaimInputs(ctx context.Context, h heldCluster, diags *diag.Diagnostics) bool {
-	observed := c.observed
+func (c clusterCreate) checkClaimInputs(ctx context.Context, h heldCluster) bool {
+	diags := &c.resp.Diagnostics
 	answer := h.get(ctx)
-	if !confirmClusterClaim(ctx, h, answer, observed.token, diags) {
-		return false
-	}
-	if !observed.sentCreate && observed.adoptedReceipt != ownershipReceipt(&answer.cluster.Tags) {
-		diags.AddError("The create receipt changed", "No new state row was recorded. Check ownership before retrying.")
-		return false
-	}
-	observed.adoptedReceipt = ownershipReceipt(&answer.cluster.Tags)
-	if observed.sentCreate && observed.adoptedReceipt == observed.receipt {
-		observed.createdHere = true
+	if confirmClusterClaim(ctx, h, answer, c.observed.token, diags) && c.claim(h).confirmInputs(ctx, *answer.cluster, diags) {
 		return true
 	}
-	return c.claim(h).confirmInputs(ctx, *answer.cluster, diags)
+	if answer.kind == clusterUnreadable || interruptedRun(ctx) {
+		diags.AddError(takeoverStoppedSummary(nameCluster), takeoverStoppedDetail)
+	}
+	return false
 }
 
 func (c clusterCreate) recordStop(ctx context.Context, err error, v createVerdict, keep bool) {
@@ -186,37 +187,6 @@ func (c clusterCreate) failedButKept(v createVerdict, keep bool) bool {
 	return v.diagnostics.HasError() && keep && c.observed.uid != "" && !goingAway(v.state)
 }
 
-func (c clusterCreate) transferClaimedReceipt(ctx context.Context, h heldCluster, rotation clusterReceiptRotation, v createVerdict) createVerdict {
-	observed, resp := c.observed, c.resp
-	if v.project {
-		return v
-	}
-	if v.diagnostics.HasError() {
-		return createVerdict{clear: true, diagnostics: diag.Diagnostics{diag.NewErrorDiagnostic("Could not finish the cluster claim",
-			"No new state row was recorded. The cluster did not settle under this claim. Check its state and ownership. Retry the same create after the cluster settles.")}}
-	}
-	if v.state == failedState {
-		verify := func(ctx context.Context, got cluster.Observation) bool {
-			return stateString(got.State) == failedState && c.claim(h).confirmInputs(ctx, got, &v.diagnostics)
-		}
-		ctx = context.WithValue(ctx, transferKey{}, &observed.transferSent)
-		ctx = withHandoff(ctx, c.r.meta, derivedIDScope{h.target, clusterResourceSuffix}, h.id)
-		h.rotateClusterReceipt(ctx, observed.adoptedReceipt, rotation, verify, &v.diagnostics)
-		if !v.diagnostics.HasError() {
-			recordClusterOwnership(ctx, &resp.State, resp.Private, rotation.Receipt, &v.diagnostics)
-			return v
-		}
-	}
-	v.clear, v.state = true, ""
-	v.diagnostics = v.diagnostics.Errors()
-	if !v.diagnostics.HasError() {
-		v.diagnostics.AddError("Could not protect the claimed cluster before returning",
-			"The create receipt couldn't be transferred while the cluster was unsettled. No new state row was recorded, "+
-				"and the original state copy is unchanged. Retry the same create after the cluster settles.")
-	}
-	return v
-}
-
 func stoppedClusterCreateVerdict(observed *clusterCreateObservation, err error, keep, token bool) createVerdict {
 	created := observed.createdHere || !token
 	prior := createRecord{UID: observed.uid, Execution: observed.firstExecution}
@@ -229,11 +199,15 @@ func (r *createRecord) saveClusterCreate(ctx context.Context, observed *clusterC
 	if observed.uid == "" || resp.State.Raw.IsNull() {
 		return
 	}
-	r.UID, r.TokenSent = observed.uid, observed.durableToken
+	r.UID, r.TokenSent = observed.uid, observed.tokenConfigured
+	if r.TagDigest == "" {
+		r.TagDigest = tokenDigest(observed.token)
+	}
 	if !r.CompletedAt.IsZero() || keep && observed.createdHere && !observed.createSucceeded {
 		r.Execution = observed.firstExecution
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uid"), types.StringValue(observed.uid))...)
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, observed.uid)...)
 	resp.Diagnostics.Append(r.save(ctx, resp.Private)...)
+	recordTokenDigest(ctx, resp.Private, &resp.State, &resp.Diagnostics)
 }

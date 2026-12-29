@@ -22,7 +22,7 @@ func TestWorkerPoolGuideMatchesApply(t *testing.T) {
 		"A new pool starts with the defaults from the first version on the upgrade path that lists it. Later steps keep those defaults.",
 		"For a pool an upgrade adds, it allows only the defaults from the first version that lists the pool on the upgrade path.",
 		"During an upgrade, a pool missing from a read counts as new only if the cluster's current ClusterType version doesn't list it.",
-		"On a create, the plan knows the ClusterType version's defaults if it already knows the version. This requires that `cluster_type` names a version and no `create_token` could claim an existing cluster.",
+		"On a create, the plan knows the ClusterType version's defaults if it already knows the version. This requires that `cluster_type` names a version and no `create_token` or `adopt_uid` could take over an existing cluster.",
 		"If another client changed them after the plan, apply refuses before sending anything.",
 		"Apply checks them again against the route each step takes.",
 		"Apply refuses that step before sending it.",

@@ -169,18 +169,22 @@ func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
 			// under keep. With the configured create token, no row is
 			// recorded, and the next apply claims the cluster by that token.
 			otherUID := tc.fault == "other-uid"
+			// A 504 response doesn't confirm that this request created the cluster. The
+			// provider treats recovery as a takeover and saves no row if it can't read the
+			// cluster.
+			unconfirmed := tc.name == "accepted-504"
+			wantErrors := 1
+			if unconfirmed {
+				wantErrors = 2
+			}
 			if adopting {
 				settings = keepCreate + "  adopt_only = true\n"
 			}
-			config := createOutcomeConfig(name, display, settings)
-			if adopting {
-				config = clusterImportBlock(name) + config
-			}
-			c.write(config)
-			c.must("plan", "-out=create.tfplan")
+			c.write(createOutcomeConfig(name, display, settings))
+			planned := c.must("plan", "-out=create.tfplan")
 			if adopting {
 				plan := parsePlan(t, c.must("show", "-json", "create.tfplan"))
-				requireAdoptionImport(t, plan, clusterType+".test", original)
+				requireAdoptionPlan(t, planned, pipelineManagedChanges(plan)[0], false, original)
 				requireNoManagedState(t, c)
 			}
 			armed.Store(true)
@@ -189,22 +193,20 @@ func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
 			if adopting && seen.Load() != 2 {
 				t.Fatalf("adoption apply made %d successful cluster reads, want two reads", seen.Load())
 			}
-			if code != wantCode || !injected.Load() || strings.Count(out, "Error:") != wantCode {
+			if code != wantCode || !injected.Load() || strings.Count(out, "Error:") != wantErrors {
 				t.Fatalf("create exit = %d, want %d, fault injected = %t:\n%s", code, wantCode, injected.Load(), out)
 			}
 			if adopting {
-				assertClusterInstance(t, c, original, "active", false)
-				noWrites("import and unverified adoption")
-				state = "active"
+				noWrites("the unverified adoption")
+			} else if unconfirmed {
+				mustSay(t, "accepted 504", out, "its workflow was slow to start", "403 Forbidden",
+					"Could not finish taking over the cluster", "Apply again with the same create token")
 			} else if otherUID {
 				mustSay(t, "identity error", out, "Error: Could not confirm the cluster's identity", "state records no cluster")
 				mustNotSay(t, "identity error", out, "Warning: Could not confirm the cluster after create", "terraform untaint")
 			} else {
 				mustSay(t, "kept create", out, "Warning: Could not confirm the cluster after create")
 				mustSay(t, "kept create", out, "Error: Resource postcondition failed")
-			}
-			if tc.name == "accepted-504" {
-				mustSay(t, "accepted 504", out, "its workflow was slow to start")
 			}
 			if strings.HasSuffix(tc.fault, "-uid") {
 				message := "The create request was sent"
@@ -214,8 +216,11 @@ func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
 				mustSay(t, "identity readback", out, "Could not confirm the cluster's identity", message)
 				mustNotSay(t, "identity readback", out, "The platform failed the cluster create")
 			}
-			if otherUID {
+			if otherUID || unconfirmed || adopting {
 				requireNoManagedState(t, c)
+				if adopting {
+					c.write(createOutcomeConfig(name, display, keepCreate+activeClusterPostcondition))
+				}
 				claimAfterRejectedReadback(t, c, path)
 				return
 			}
@@ -233,9 +238,6 @@ func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
 				assertClusterInstance(t, c, uid, "", false)
 				hideState.Store(false)
 			}
-			if adopting {
-				c.write(createOutcomeConfig(name, display, keepCreate+activeClusterPostcondition))
-			}
 			out = c.must("plan", "-out=resume.tfplan")
 			mustNotSay(t, "resume plan", out, "must be replaced")
 			c.must("apply", "resume.tfplan")
@@ -247,17 +249,17 @@ func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
 
 // claimAfterRejectedReadback runs the next plain plan and apply after a
 // rejected readback left no row. The plan creates, and the apply claims the
-// same cluster by its create token: it transfers the receipt with one PATCH
-// and records that cluster's UID `active`, so nothing replaced it.
+// same cluster by its create token. It sends no writes and records the original
+// UID and `active` status, confirming that the cluster wasn't replaced.
 func claimAfterRejectedReadback(t *testing.T, c *cliRun, path string) {
 	t.Helper()
 	uid := fakeUID(t, path)
-	transfer := clusterWrites(t, path, 1)
+	unchanged := clusterWrites(t, path)
 	out := c.must("plan", "-out=claim.tfplan")
 	mustSay(t, "claim plan", out, "1 to add, 0 to change, 0 to destroy")
 	c.must("apply", "claim.tfplan")
 	assertClusterInstance(t, c, uid, "active", false)
-	transfer("claim")
+	unchanged("claim")
 	if after := fakeUID(t, path); after != uid {
 		t.Errorf("the claim left cluster UID %q, want the same %q", after, uid)
 	}
@@ -307,17 +309,26 @@ func TestAccCluster_CancelSettlesDuringCreateRecovery(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the interrupted apply uses SIGTERM")
 	}
-	for _, timing := range []string{"before-recovery", "during-recovery", "during-recovery-with-change"} {
-		t.Run(timing, func(t *testing.T) {
+	for _, tc := range []struct {
+		timing string
+		kept   bool
+	}{
+		{"before-recovery", false}, {"during-recovery", false}, {"during-recovery-with-change", false},
+		{"before-recovery", true}, {"during-recovery", true},
+	} {
+		timing, name, policy := tc.timing, "acc-create-cancel-"+tc.timing, keepCreate
+		if tc.kept {
+			name, policy = name+"-kept", policy+"  on_failed = \"keep\"\n"
+		}
+		t.Run(strings.TrimPrefix(name, "acc-create-cancel-"), func(t *testing.T) {
 			t.Parallel()
-			name := "acc-create-cancel-" + timing
 			path := clusterAPIPath(name)
 			c := newCLIRun(t)
 			t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
 
 			recorder := newPipelineRecorder(t, endpoint)
 			c.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
-			c.write(createOutcomeConfig(name, createsSlowly, keepCreate))
+			c.write(createOutcomeConfig(name, createsSlowly, policy))
 			killCreateWhen(t, c, func(context.Context) bool {
 				return observedClusterCreatePoll(recorder.snapshot(), path)
 			}, syscall.SIGTERM)
@@ -356,10 +367,14 @@ func TestAccCluster_CancelSettlesDuringCreateRecovery(t *testing.T) {
 				})
 			}
 			if timing == "during-recovery-with-change" {
-				c.write(createOutcomeConfig(name, "a new display name", keepCreate))
+				c.write(createOutcomeConfig(name, "a new display name", policy))
 			}
 
 			out := c.must("plan", "-out=recovery.tfplan")
+			if timing == "before-recovery" && !tc.kept {
+				mustSay(t, "the plan after the cancel", out, "1 to add, 0 to change, 1 to destroy", "after its create failed", uid)
+				return
+			}
 			if timing != "before-recovery" {
 				mustSay(t, "recovery plan", out, "0 to add, 1 to change, 0 to destroy")
 			}
@@ -373,6 +388,15 @@ func TestAccCluster_CancelSettlesDuringCreateRecovery(t *testing.T) {
 					t.Fatalf("applying a change while create was cancelled exited %d, sent PATCH %t:\n%s", code, patched.Load(), out)
 				}
 				mustSay(t, "interrupted recovery with a change", out, "CANCELLED")
+				return
+			}
+			if !tc.kept {
+				if code != 1 {
+					t.Fatalf("recovery of a cancelled create exited %d, want 1:\n%s", code, out)
+				}
+				mustSay(t, "recovery apply", out, "Error: The platform failed the cluster create", "CANCELLED")
+				assertClusterInstance(t, c, uid, "failed", false)
+				mustSay(t, "the plan after it", c.must("plan"), "1 to add, 0 to change, 1 to destroy", uid)
 				return
 			}
 			if code != 0 {

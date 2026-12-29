@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,8 +13,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
-
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/createrun"
 )
 
 func testNetworkState(t *testing.T, id string) tfsdk.State {
@@ -134,9 +131,9 @@ func TestADestroyForgetsAPlatformOwnedObject(t *testing.T) {
 	}
 }
 
-// The lock a delete takes is best effort, so a store that can't open never
-// blocks a destroy.
-func TestLegacyGeneratedNetworkDeleteNeedsNoReservationStore(t *testing.T) {
+// A network that v0.1.0 made under a random name is deleted like any other row
+// that holds a UID.
+func TestLegacyGeneratedNetworkIsDeleted(t *testing.T) {
 	const id = "tf-0123456789abcdef"
 	var deleted atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -152,11 +149,7 @@ func TestLegacyGeneratedNetworkDeleteNeedsNoReservationStore(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	cli := newForCLI("test", func() (*createrun.Run, error) {
-		return nil, errors.New("reservation store unavailable")
-	})
 	meta := testClusterMeta(t, server.URL, time.Minute)
-	meta.derivedIDs = derivedReservations(t, cli())
 	state := testNetworkState(t, id)
 	resp := resource.DeleteResponse{State: state}
 	withMeta(&networkResource{}, meta).Delete(t.Context(), heldDelete(t, state, identityHeld), &resp)

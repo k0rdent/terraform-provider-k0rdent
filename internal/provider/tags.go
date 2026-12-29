@@ -50,12 +50,15 @@ func planTagsAllAtCreation(ctx context.Context, meta *Meta, noun string, req res
 	if !ok || held.IsNull() || want.Equal(held) {
 		return
 	}
-	resp.Diagnostics.AddAttributeWarning(path.Root(tagsAllAttribute),
-		fmt.Sprintf("This %s keeps the tags it was created with", noun),
+	resp.Diagnostics.AddAttributeWarning(path.Root(tagsAllAttribute), tagsKeptSummary(noun),
 		fmt.Sprintf("The provider's %s would give it %s, and it has %s. The API sets a %s's tags only "+
 			"when it's created, so a change to the defaults isn't applied to one that exists. "+
 			"`terraform apply -replace=<address>` recreates it with the new tags.",
 			defaultTagsAttribute, describeTags(want), describeTags(held), noun))
+}
+
+func tagsKeptSummary(noun string) string {
+	return fmt.Sprintf("This %s keeps the tags it was created with", noun)
 }
 
 func holdTagsAll(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) (tags, want, held types.Map, ok bool) {
@@ -124,17 +127,15 @@ func tagsAllSchemaAttribute(note string) schema.MapAttribute {
 
 type reservedTagKey struct{ described }
 
-var reservedTags = reservedTagKey{described("The provider reserves `" + createTokenTag() + "` and `" + derivedOwnershipTag + "`.")}
+var reservedTags = reservedTagKey{described("The provider reserves `" + createTokenTag() + "`.")}
 
 func (reservedTagKey) ValidateMap(_ context.Context, req validator.MapRequest, resp *validator.MapResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	for _, key := range []string{createTokenTag(), derivedOwnershipTag} {
-		if _, ok := req.ConfigValue.Elements()[key]; ok {
-			resp.Diagnostics.AddAttributeError(req.Path, "A tag key the provider reserves",
-				fmt.Sprintf("The provider manages `%s` and removes it from the tags shown in Terraform. Use another key.", key))
-		}
+	if _, ok := req.ConfigValue.Elements()[createTokenTag()]; ok {
+		resp.Diagnostics.AddAttributeError(req.Path, "A tag key the provider reserves",
+			fmt.Sprintf("The provider manages `%s` and removes it from the tags shown in Terraform. Use another key.", createTokenTag()))
 	}
 }
 

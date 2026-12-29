@@ -372,7 +372,7 @@ func TestTheProviderDeclaresNoStateStore(t *testing.T) {
 func TestProtocolBoundaryOverridesEveryDiagnosticRPC(t *testing.T) {
 	frameworkServer := providerserver.NewProtocol6(New("test")())()
 	server := diagnosticProtocolWrapper(frameworkServer)
-	if _, ok := server.(*redactingProtocolServer); !ok {
+	if _, ok := server.(*registeringServer); !ok {
 		t.Fatalf("the protocol factory installed %T, want the diagnostic boundary", server)
 	}
 	interfaces := []reflect.Type{
@@ -688,9 +688,9 @@ func TestProtocolBoundaryKeepsClusterIDEqualToCreateToken(t *testing.T) {
 			aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}, handler: platform.handler(), t: t,
 		}, diagnosticProtocolWrapper)
 	null := tftypes.NewValue(run.obj, nil)
-	got := run.apply(context.Background(), null, run.legacyAdoptCreatePlan())
+	got := run.apply(context.Background(), null, run.directCreatePlan())
 	text := protocolDiagnosticText(got.diags)
-	if !strings.Contains(text, `No cluster "`+id+`"`) || strings.Contains(text, `No cluster "[REDACTED]"`) {
+	if !strings.Contains(text, `There is no cluster "`+id+`"`) || strings.Contains(text, `cluster "[REDACTED]"`) {
 		t.Fatalf("the adopt diagnostic hides the cluster id: %q", text)
 	}
 }

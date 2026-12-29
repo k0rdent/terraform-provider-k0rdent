@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 	"maps"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -14,9 +13,11 @@ import (
 var clusterUnmanagedPoolCountsKey = privateKey[map[string]int64]{"cluster_unmanaged_pool_counts", "the observed counts of unmanaged cluster pools"}
 
 // Refresh keeps unmanaged pools out of node_pool. An empty record certifies
-// that a settled refresh found no unmanaged pool with a positive count.
+// that a refresh found no unmanaged pool with a positive count. While an
+// operation runs, a pool's count is the one from before it.
 func recordUnmanagedPoolCounts(ctx context.Context, private privateWriter, state clusterModel, live *cluster.Observation) diag.Diagnostics {
-	if state.State.ValueString() != settledState || state.NodePool.IsUnknown() {
+	settled := state.State.ValueString() == settledState || state.State.ValueString() == updatingState
+	if !settled || state.NodePool.IsUnknown() {
 		return clusterUnmanagedPoolCountsKey.clear(ctx, private)
 	}
 	counts := make(map[string]int64)
@@ -54,29 +55,6 @@ func (u *clusterUpdate) recordSavedPoolMembership(want, prior, unmanaged map[str
 			u.savedPoolIDs = append(u.savedPoolIDs, id)
 		}
 	}
-}
-
-func (u *clusterUpdate) checkSavedPoolMembership(counts map[string]int64) error {
-	for _, pool := range u.addedPools {
-		live, present := counts[pool.id]
-		if present && pool.known && live == pool.count {
-			continue
-		}
-		if !u.unmanagedPoolCountsKnown {
-			return fmt.Errorf("the cluster's node pool %q changed since the plan or its starting count was not recorded. "+
-				"Plan again with refresh enabled (omit -refresh=false) before applying this change", pool.id)
-		}
-		if live != pool.unmanagedBaseline {
-			return staleClusterPool(pool.id)
-		}
-	}
-	for _, pool := range u.removedPools {
-		// A live pool with an unrecorded prior count has no verifiable base.
-		if live, present := counts[pool.id]; present && (!pool.known || live != pool.count) {
-			return staleClusterPool(pool.id)
-		}
-	}
-	return nil
 }
 
 func (u *clusterUpdate) discardCarriedCounts(want, have map[string]int) {

@@ -2,7 +2,9 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
@@ -37,6 +39,27 @@ func listProjects(ctx context.Context, meta *Meta, params k0rdent.ListProjectsPa
 
 func readProjects(ctx context.Context, meta *Meta, params k0rdent.ListProjectsParams) ([]k0rdent.Project, error) {
 	return readByOffsetAt(projectCatalogPager(), "projects", projectKey, projectPages(ctx, meta, params))
+}
+
+// projectsSeen lists projects for callers that can use a partial catalog. If
+// the list keeps changing between pages, it returns the last value
+// seen for each project.
+func projectsSeen(ctx context.Context, meta *Meta, params k0rdent.ListProjectsParams) ([]k0rdent.Project, bool) {
+	var seen []k0rdent.Project
+	fetch := projectPages(ctx, meta, params)
+	rows, err := readByOffsetAt(projectCatalogPager(), "projects", projectKey, func(offset, limit int32) (page[k0rdent.Project], error) {
+		got, err := fetch(offset, limit)
+		seen = append(seen, got.items...)
+		return got, err
+	})
+	var unsettled errListDidNotSettle
+	if errors.As(err, &unsettled) {
+		slices.Reverse(seen)
+		rows = behavior.FirstOfEach(seen, projectKey)
+		slices.Reverse(rows)
+		return rows, true
+	}
+	return rows, err == nil
 }
 
 // The project and organization APIs can answer one row per request. Allow

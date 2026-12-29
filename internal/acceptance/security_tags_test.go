@@ -53,12 +53,13 @@ func TestAccSecurity_PriorOwnershipTags(t *testing.T) {
 	c.must("apply", "-auto-approve")
 	path := securityGroupPath(map[string]string{"id": id, "region": accRegion, "project": accProject})
 	before := fakeTags(t, path)
-	if before[createTokenKey] == "" || before[receiptTag] == "" {
+	if before[createTokenKey] == "" {
 		t.Fatal("missing ownership", before)
 	}
 
-	// Simulate a prior tags_all that includes the two live ownership keys.
-	// Normal refresh filters them out, so keep this prior for the saved plan.
+	// state simulates a saved tags_all value that includes the live ownership key.
+	// The test skips refresh when saving the plan because refresh filters out that
+	// key.
 	var state map[string]json.RawMessage
 	var resources, instances []map[string]json.RawMessage
 	var attrs map[string]json.RawMessage
@@ -77,7 +78,7 @@ func TestAccSecurity_PriorOwnershipTags(t *testing.T) {
 	c.must("plan", "-refresh=false", "-out=retag")
 	out, code := c.runCode("apply", "retag")
 	got := fakeTags(t, path)
-	if got[createTokenKey] != before[createTokenKey] || got[receiptTag] != before[receiptTag] {
+	if got[createTokenKey] != before[createTokenKey] {
 		if err := patchFake(path, string(mustJSON(t, map[string]any{"tags": before}))); err != nil {
 			t.Error(err)
 		}

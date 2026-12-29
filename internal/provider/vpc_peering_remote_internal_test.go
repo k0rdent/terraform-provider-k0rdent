@@ -115,7 +115,7 @@ func TestRemoteVPCChecksAnIdAsOne(t *testing.T) {
 func TestPeeringCreateSendsAnIdAsItsURI(t *testing.T) {
 	var mu sync.Mutex
 	sent := ""
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(absentUntilCreated(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		mu.Lock()
 		defer mu.Unlock()
@@ -145,7 +145,7 @@ func TestPeeringCreateSendsAnIdAsItsURI(t *testing.T) {
 		if err := json.NewEncoder(w).Encode(peering); err != nil {
 			t.Errorf("write: %v", err)
 		}
-	}))
+	})))
 	t.Cleanup(server.Close)
 
 	r := withMeta(&vpcPeeringResource{}, testClusterMeta(t, server.URL, time.Minute))
@@ -202,7 +202,7 @@ func checkPeeringMismatchState(t *testing.T, state tfsdk.State, wantRemote strin
 
 func createPeeringWithRemoteDisagreement(t *testing.T, receiptRemote string) resource.CreateResponse {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	server := httptest.NewServer(absentUntilCreated(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		peering := map[string]any{
 			"id": "peer", "state": "active", "remoteVpc": "vpc-c",
 			"uid":      "00000000-0000-4000-8000-0000000000e2",
@@ -222,7 +222,7 @@ func createPeeringWithRemoteDisagreement(t *testing.T, receiptRemote string) res
 			return
 		}
 		writeJSON(w, peering)
-	}))
+	})))
 	t.Cleanup(server.Close)
 	r := withMeta(&vpcPeeringResource{}, testClusterMeta(t, server.URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{

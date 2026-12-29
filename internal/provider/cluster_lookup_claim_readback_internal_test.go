@@ -9,17 +9,17 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-func TestClusterLookupFirstClaimRefusesChangedUIDBeforeTransfer(t *testing.T) {
+func TestClusterLookupFirstClaimRefusesAChangedUID(t *testing.T) {
 	t.Parallel()
 	p := hardwarePlatform(t, "cluster")
-	p.body["tags"] = map[string]any{createTokenTag(): "token", derivedOwnershipTag: "original-receipt"}
+	p.body["tags"] = map[string]any{createTokenTag(): "token"}
 	p.settle()
 	run := flipRun(t, "cluster", p)
 	null := tftypes.NewValue(run.obj, nil)
 	plan := run.plan(null, nil)
 
 	// Lookup, claim validation and the active poll agree. Only the final
-	// readback names a different UID, with the same token and receipt.
+	// readback names a different UID, with the same token.
 	var reads atomic.Int32
 	p.setAnswer(func(req *http.Request, body map[string]any) {
 		if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/"+p.id) && reads.Add(1) == 4 {
@@ -31,11 +31,10 @@ func TestClusterLookupFirstClaimRefusesChangedUIDBeforeTransfer(t *testing.T) {
 		t.Errorf("got %d cluster reads during apply, want four through final readback", n)
 	}
 	if !got.state.IsNull() {
-		t.Error("the refused claim recorded a state row before receipt transfer")
+		t.Error("the refused claim recorded a state row")
 	}
 	errs := strings.Join(diagnosticErrors(got.diags), "\n")
-	containsAll(t, "claim refusal", errs, "Could not confirm the cluster's identity",
-		"The cluster claim was refused", "No new state row was recorded. No transfer was sent.")
+	containsAll(t, "claim refusal", errs, "Could not confirm the cluster's identity")
 	checkNullAdvice(t, protoDiagText(got.diags))
 
 	p.mu.Lock()

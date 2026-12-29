@@ -39,6 +39,10 @@ the provider sees the same evidence it would see on a genuine retry.
 Generate a fresh token for each object before its first apply. Keep the token
 outside Terraform state and out of shared logs. Use it for that object alone.
 
+The provider uses the token only to find an object that state doesn't hold.
+Once an object is in state, its UID decides what the provider may change or
+delete.
+
 Cloud APIs also return idempotency tokens on reads. For example, EC2 returns
 the client token when you [read the instance](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstances.html).
 

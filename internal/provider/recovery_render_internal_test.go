@@ -24,10 +24,14 @@ func TestRecoveryBindingInitial(t *testing.T) {
 }
 
 func TestBindingWithoutAnyUIDStaysUnconfirmed(t *testing.T) {
-	server := &bindingServer{t: t, groups: []string{"default"}}
+	server := &bindingServer{t: t, groups: []string{"default"}, posted: make(chan []string, 1)}
 	ps, obj := bindingProvider(t, server)
 	resp := bindingChange(t, ps, obj, nil, nil, []string{"g"})
-	if len(diagnosticErrors(resp.Diagnostics)) == 0 || !r3BindingMarker(t, resp.Private) {
-		t.Fatalf("accepted an unidentified binding: %s", protoDiagText(resp.Diagnostics))
+	unbound, err := resp.NewState.IsNull()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diagnosticErrors(resp.Diagnostics)) == 0 || len(server.posted) != 0 || !unbound {
+		t.Fatalf("sent %d bindings to an unidentified VPC: %s", len(server.posted), protoDiagText(resp.Diagnostics))
 	}
 }

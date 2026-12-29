@@ -82,7 +82,7 @@ func (r *vpcSecurityGroupsResource) Read(ctx context.Context, req resource.ReadR
 }
 
 func (m vpcSecurityGroupsModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.VPC.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, createSettlement{}, "", ""}
+	return scopedFields{m.Region, m.Project, m.VPC.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, createSettlement{}}
 }
 
 type vpcBindingScope struct{ Client *vpcapi.BindingWatch }
@@ -140,11 +140,13 @@ func (r *vpcSecurityGroupsResource) bindingWatch(target clusterTarget, vpc strin
 	return r.meta.vpcScope().Client.WatchBinding(target.region, target.project, vpc, uid)
 }
 
-func (r *vpcSecurityGroupsResource) bindingReader(target clusterTarget, vpc string) stateRead[vpcapi.BindingObservation] {
+// bindingReader reads the VPC. With requireGroups, an answer without a group
+// list is an error.
+func (r *vpcSecurityGroupsResource) bindingReader(target clusterTarget, vpc string, requireGroups bool) stateRead[vpcapi.BindingObservation] {
 	// Compare each read with the original state in deleteTarget. Reusing
 	// a watch here would hide the replacement UID behind an SDK error.
 	return checkedRead(target, vpc, sdkHTTPReader(func(ctx context.Context) (*vpcapi.BindingObservation, behavior.Response, error) {
-		row, answer, err := r.bindingWatch(target, vpc, nil).Read(ctx, true)
+		row, answer, err := r.bindingWatch(target, vpc, nil).Read(ctx, requireGroups)
 		if err != nil || row == nil {
 			return nil, answer, err
 		}
@@ -158,6 +160,9 @@ func (r *vpcSecurityGroupsResource) bindingReader(target clusterTarget, vpc stri
 
 func verifyBinding(owned deleteTarget[vpcapi.BindingObservation]) writePermit {
 	return func(ctx context.Context) error {
+		if owned.identity.uid == "" {
+			return errMissingProof // deleteTarget passes any UID then.
+		}
 		row, gone, err := owned.current(ctx)
 		switch {
 		case gone:
@@ -166,14 +171,24 @@ func verifyBinding(owned deleteTarget[vpcapi.BindingObservation]) writePermit {
 			return err
 		case row != nil && vpcapi.BindingPhaseOf(stateString(row.State)) == vpcapi.BindingRendering:
 			return errVPCRendering
-		case row == nil || !takesBinding(stateString(row.State)):
-			return errors.New("cannot confirm a settled VPC with the recorded ID and UID")
+		case row == nil:
+			return unsettledVPC{}
+		case !takesBinding(stateString(row.State)):
+			return unsettledVPC{state: stateString(row.State)}
 		}
 		return nil
 	}
 }
 
 var errVPCRendering = errors.New("another security group change to the VPC is still being applied")
+
+// unsettledVPC identifies a VPC that can't accept a binding for a reason other
+// than a binding render in progress.
+type unsettledVPC struct{ state string }
+
+func (unsettledVPC) Error() string {
+	return "cannot confirm a settled VPC with the recorded ID and UID"
+}
 
 // takesBinding is SetVPCSecurityGroups' own guard. A binding that failed to
 // render is repaired by the next one.
@@ -230,23 +245,6 @@ var vpcStates = stateKind[vpcapi.BindingObservation]{
 	state:  vpcapi.BindingObservation.LifecycleState,
 	detail: vpcapi.BindingObservation.FailureDetail,
 	settle: vpcSettleTable,
-}
-
-func checkBindingWriteTarget(target clusterTarget, vpc string, watch *vpcapi.BindingWatch, verify func(context.Context) error) writePermit {
-	return func(ctx context.Context) error {
-		if verify != nil {
-			// This last observation also checks the groups before a detach.
-			return verify(ctx)
-		}
-		row, answer, err := watch.Read(ctx, false)
-		if err != nil {
-			return err
-		}
-		if row == nil || !watch.HasUID() || row.Id != vpc || !takesBinding(stateString(row.State)) {
-			return errors.New("cannot confirm a settled VPC with the recorded ID and UID")
-		}
-		return checkWire(ctx, target, vpc, answer.Body, answer.HTTP)
-	}
 }
 
 type bindingTarget struct {

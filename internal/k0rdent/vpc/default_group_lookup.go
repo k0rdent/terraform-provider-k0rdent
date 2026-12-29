@@ -39,12 +39,18 @@ type catalogGroup struct {
 // Find stops when a group identifies the VPC as its owner. A nil page size
 // uses the API default, and a zero page budget uses the shared default.
 func (r DefaultGroupReader) Find(ctx context.Context, region, project string, uid *uuid.UUID, pageSize *int, maxPages int) (bool, error) {
+	id, err := r.FindID(ctx, region, project, uid, pageSize, maxPages)
+	return id != "", err
+}
+
+// FindID reads the same catalog as Find and returns the identified default's ID.
+func (r DefaultGroupReader) FindID(ctx context.Context, region, project string, uid *uuid.UUID, pageSize *int, maxPages int) (string, error) {
 	if maxPages < 0 {
-		return false, k0rdent.NewRequestError(securityGroupCatalogOperation, errors.New("invalid security group catalog page budget"))
+		return "", k0rdent.NewRequestError(securityGroupCatalogOperation, errors.New("invalid security group catalog page budget"))
 	}
 	limit, err := catalogPageLimit(pageSize)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	type page = behavior.OffsetPage[catalogGroup]
 	var pages int
@@ -73,12 +79,15 @@ func (r DefaultGroupReader) Find(ctx context.Context, region, project string, ui
 		}
 		return reply, nil
 	})
-	found, walkErr := HasDefaultGroup(uid, items, func(group catalogGroup) GroupOwner { return group.GroupOwner })
+	group, found, walkErr := firstDefaultGroup(uid, items, func(group catalogGroup) GroupOwner { return group.GroupOwner })
 	// An early end leaves the default group's absence unconfirmed.
 	if walkErr == nil && !found && rows < total {
-		return false, k0rdent.NewRequestError(securityGroupCatalogOperation, errors.New("empty page before the reported total"))
+		return "", k0rdent.NewRequestError(securityGroupCatalogOperation, errors.New("empty page before the reported total"))
 	}
-	return found, walkErr
+	if walkErr == nil && found && group.ID == "" {
+		return "", k0rdent.NewRequestError(securityGroupCatalogOperation, errors.New("the VPC's default group has no ID"))
+	}
+	return group.ID, walkErr
 }
 
 func catalogPageLimit(pageSize *int) (*int32, error) {
@@ -154,6 +163,11 @@ func (p catalogPage) check(region, project string, requestedLimit *int32) error 
 // HasDefaultGroup checks the watched VPC's scoped catalog within the caller's page budget.
 func (w *BindingWatch) HasDefaultGroup(ctx context.Context, pageSize, maxPages int) (bool, error) {
 	return DefaultGroupReader(w.client).Find(ctx, w.target.Region, w.target.Project, w.uid, &pageSize, maxPages)
+}
+
+// DefaultGroupID returns the default group of the VPC observed by this watch.
+func (w *BindingWatch) DefaultGroupID(ctx context.Context, pageSize, maxPages int) (string, error) {
+	return DefaultGroupReader(w.client).FindID(ctx, w.target.Region, w.target.Project, w.uid, &pageSize, maxPages)
 }
 
 // HasDefaultGroupForVPC reads the VPC and then checks whether the catalog holds
