@@ -7,7 +7,7 @@ description: |-
 
 # Support matrix
 
-What CI tests, and the platform API each provider version targets.
+The matrix lists CI checks and the platform API each provider version targets.
 
 ## Terraform and OpenTofu
 
@@ -56,8 +56,8 @@ Some features need a minimum Terraform version, from its changelog:
 From 0.2.0 on, the release process tests each version against platforms
 running its API target, in a local stack and on hardware. Every Terraform and
 OpenTofu version in the acceptance suite above runs the pipeline checks on both.
-On hardware, only Terraform 1.15.5 also runs the state upgrade, storage and
-walkthrough checks. The release workflow refuses to publish
+On hardware, Terraform 1.15.5 also runs the state upgrade. The other versions
+share the storage, network, and walkthrough checks. The release workflow refuses to publish
 a version without signed records of both runs. The version's GitHub release
 notes name any hardware check that was waived or is still waiting for hardware.
 
