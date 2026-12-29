@@ -252,7 +252,6 @@ func (p dependencyPin) record(records []releaseRecord) (releaseRecord, bool) {
 // A new entry here needs a reason as good. An entry nothing pins any more
 // fails TestDependencyPinsAreKnown, so the bump that moves past it deletes it.
 var earlyDependencyAdoptions = map[string]string{
-	"go.mod github.com/getkin/kin-openapi v0.152.0": "pinned 2026-10-23, a day after its release, to clear a security scan's finding, before this check",
 	"go.mod github.com/oapi-codegen/runtime v1.8.0": "pinned 2026-10-29, six days after its release, before this check",
 }
 
@@ -720,7 +719,7 @@ func TestDependencyAgeRefuses(t *testing.T) {
 		{"action", "step-security/harden-runner", sha, "v2.24.0", release},
 		{"action", "golangci/golangci-lint-action", strings.Repeat("b", 40), "v9.3.0", release.Add(-30 * 24 * time.Hour)},
 		{"release", "golangci/golangci-lint", "v2.14.0", "", release},
-		{"module", "github.com/getkin/kin-openapi", "v0.152.0", "", release},
+		{"module", "github.com/oapi-codegen/runtime", "v1.8.0", "", release},
 	}
 	pins, problems := dependencyPins(tree("v0.3.8", "v0.60.0", "v2.20.5", sha, "v2.14.0", "1.27.5"))
 	if len(problems) > 0 {
@@ -794,7 +793,7 @@ func TestDependencyAgeRefuses(t *testing.T) {
 		t.Fatal("a version pinned young with no exception then passed")
 	}
 
-	early, _ := dependencyPins(map[string]string{"go.mod": "module example.com/m\n\ngo 1.26\n\nrequire github.com/getkin/kin-openapi v0.152.0\n"})
+	early, _ := dependencyPins(map[string]string{"go.mod": "module example.com/m\n\ngo 1.26\n\nrequire github.com/oapi-codegen/runtime v1.8.0\n"})
 	check("an early adoption", early, four, four, nil)
 	// Of a version's pins in one file, the earliest is the one judged.
 	twice := append(young(".github/workflows/ci.yml")[:1:1], dependencyPin{file: ".github/workflows/ci.yml", line: 9, kind: "action", name: "step-security/harden-runner", version: sha, tag: "v2.24.0", what: "the same action"})
