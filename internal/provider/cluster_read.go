@@ -35,6 +35,7 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 	defer r.meta.countRefresh(ctx, h.uid, req, resp)()
+	defer r.meta.expectPlan(ctx, projectScoped(clusterResourceSuffix), resp)
 	a := h.get(ctx)
 	refresh := clusterRefresh{r: r, h: h, prior: prior, req: req, resp: resp}
 	if refresh.acceptAnswer(ctx, a) {

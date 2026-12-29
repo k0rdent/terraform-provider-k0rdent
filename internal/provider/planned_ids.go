@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -52,6 +54,9 @@ func planOneAddress(ctx context.Context, req resource.ModifyPlanRequest, resp *r
 		return
 	}
 	prior, had := kind.idIn(ctx, meta, req.State.GetAttribute)
+	if had {
+		meta.plannedIDs.reached(prior)
+	}
 	row := heldRow{plannedID: prior, uid: rowUID(ctx, req, &resp.Diagnostics)}
 	if !had || row.uid == "" || resp.Diagnostics.HasError() {
 		return
@@ -111,6 +116,17 @@ func rowUID(ctx context.Context, req resource.ModifyPlanRequest, diags *diag.Dia
 	return public.ValueString()
 }
 
+// expectPlan tells the plans of this walk that Terraform still has to plan a row
+// that it has refreshed.
+func (m *Meta) expectPlan(ctx context.Context, kind addressedKind, resp *resource.ReadResponse) {
+	if m == nil || kind.resourceType == "" || resp.Diagnostics.HasError() || resp.State.Raw.IsNull() || ctx.Value(legacyAnswerKey{}) != nil {
+		return
+	}
+	if id, ok := kind.idIn(ctx, m, resp.State.GetAttribute); ok {
+		m.plannedIDs.refreshed(id)
+	}
+}
+
 // countRefresh counts a row for the plans of this walk before its object is
 // read. The function it returns records whether a later row took the object
 // over, because that's all the delete of a deposed copy will know.
@@ -160,9 +176,19 @@ func planCreatedID(ctx context.Context, req resource.ModifyPlanRequest, resp *re
 	shared, reused := meta.plannedIDs.create(next, replaced)
 	var configured types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("id"), &configured)...)
+	if swapped := meta.plannedIDs.exchange(next); swapped != nil {
+		addExchangedIDsError(swapped, &resp.Diagnostics)
+		return
+	}
 	if moving, again := meta.plannedIDs.movesAgain(next, replaced); again {
 		addMovingRowGoesError(moving, &resp.Diagnostics)
 		return
+	}
+	if !shared {
+		if open := meta.plannedIDs.awaitExchange(ctx); open != nil {
+			addTaintedExchangeError(open, &resp.Diagnostics)
+			return
+		}
 	}
 	switch derived := configured.IsNull(); {
 	case shared && derived:
@@ -176,6 +202,65 @@ func planCreatedID(ctx context.Context, req resource.ModifyPlanRequest, resp *re
 
 const refusedDestroyAdvice = "`terraform destroy` plans this configuration first, so it's refused too. " +
 	"To destroy without changing the configuration, run `terraform destroy -refresh=false`."
+
+// addExchangedIDsError refuses a plan whose rows pass their IDs around. Each
+// object would lose its old row while the row that takes it over may not have
+// started, and the delete can't tell that from a removal.
+func addExchangedIDsError(ids []plannedID, ds *diag.Diagnostics) {
+	ds.AddAttributeError(path.Root("id"), "This plan exchanges the IDs of existing resources",
+		redactDiagnosticText(fmt.Sprintf("The `%s` IDs %s move between addresses that this state already holds. Terraform would replace each of them, "+
+			"and could delete an object before its new address takes it over. The object would then be lost, although the configuration keeps it. "+
+			"This plan was refused.\n\n"+exchangeInStateAdvice, ResourceName(ids[0].kind), exchangedNames(ids))))
+}
+
+const exchangeInStateAdvice = "Give each address its earlier `id` and `create_token` again. To exchange the addresses, move the objects in the state instead, " +
+	"through an address that nothing uses. For two addresses:\n\n" +
+	"    terraform state mv <address 1> <unused address>\n" +
+	"    terraform state mv <address 2> <address 1>\n" +
+	"    terraform state mv <unused address> <address 2>\n\n" +
+	refusedDestroyAdvice
+
+// addTaintedExchangeError refuses a plan that looks like an exchange with one
+// tainted row. Terraform plans such a row as if it were a new address, so the
+// provider can't tell whether the last ID in the circle is given up or passed on.
+func addTaintedExchangeError(ids []plannedID, ds *diag.Diagnostics) {
+	ds.AddAttributeError(path.Root("id"), "This plan may exchange the IDs of existing resources",
+		redactDiagnosticText(fmt.Sprintf("The `%s` IDs %s move between addresses that this state already holds, and one of those rows is tainted. "+
+			"Terraform doesn't tell the provider which address a tainted row has. If the addresses exchange their IDs, "+
+			"the apply could delete an object that the configuration keeps. This plan was refused.\n\n"+
+			"If they don't exchange them, for example because you added an element to the front of a counted list, "+
+			"run `terraform untaint <address>` for the tainted row and plan again.\n\n"+
+			"If they do: "+exchangeInStateAdvice, ResourceName(ids[0].kind), exchangedNames(ids))))
+}
+
+// exchangedNames names IDs in order. If two are the same, their scopes tell them apart.
+func exchangedNames(ids []plannedID) string {
+	seen := map[string]int{}
+	for _, id := range ids {
+		seen[id.id]++
+	}
+	first, names := ids[0], make([]string, len(ids))
+	for i, id := range ids {
+		names[i] = fmt.Sprintf("%q", id.id)
+		if seen[id.id] == 1 {
+			continue
+		}
+		for _, scope := range []struct {
+			name, own string
+			differs   bool
+		}{
+			{"parent", id.parent, slices.ContainsFunc(ids, func(o plannedID) bool { return o.parent != first.parent })},
+			{nameProject, id.project, slices.ContainsFunc(ids, func(o plannedID) bool { return o.project != first.project })},
+			{nameRegion, id.region, slices.ContainsFunc(ids, func(o plannedID) bool { return o.region != first.region })},
+		} {
+			if scope.differs {
+				names[i] += fmt.Sprintf(" in %s %q", scope.name, scope.own)
+			}
+		}
+	}
+	slices.Sort(names)
+	return strings.Join(names, ", ")
+}
 
 func addSharedIDError(id plannedID, ds *diag.Diagnostics) {
 	ds.AddAttributeError(path.Root("id"), "Two addresses use the same ID",
@@ -241,6 +326,10 @@ func addReusedIDError(id string, ds *diag.Diagnostics) {
 
 func projectScoped(resourceType string) addressedKind {
 	return addressedKind{resourceType: resourceType, project: nameProject}
+}
+
+func organizationScoped(resourceType string) addressedKind {
+	return addressedKind{resourceType: resourceType, project: nameOrganizationID}
 }
 
 func nestedUnder(parent, resourceType string) addressedKind {

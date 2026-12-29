@@ -14,6 +14,7 @@ type scopedOps[M scopedModel, B any] struct {
 	states              stateKind[B]
 	parent, example     string
 	provisioning        string
+	addressed           addressedKind // Unset for a kind without an ID of its own.
 	reader              func(t clusterTarget, at M) stateRead[B]
 	read                func(ctx context.Context, t clusterTarget, at, prior M) (M, bool, diag.Diagnostics)
 	resumeRead          func(ctx context.Context, t clusterTarget, at, prior M) (M, bool, diag.Diagnostics)

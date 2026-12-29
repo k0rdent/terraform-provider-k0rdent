@@ -390,7 +390,7 @@ func (r *subnetResource) Delete(ctx context.Context, req resource.DeleteRequest,
 func (r *subnetResource) ops() scopedOps[subnetModel, network.Subnet] {
 	return scopedOps[subnetModel, network.Subnet]{
 		meta: r.meta, states: subnetStates, provisioning: "the subnet's CIDR to be allocated", ownedBy: nameClusterID,
-		parent: nameNetwork, example: "training-fabric/pods", stops: r.names().stops,
+		parent: nameNetwork, example: "training-fabric/pods", addressed: r.names().addressedKind, stops: r.names().stops,
 		sameFailure: func(_ context.Context, _ privateState, got network.Subnet) bool { return deref(got.Cidr) == "" },
 		reader: func(t clusterTarget, at subnetModel) stateRead[network.Subnet] {
 			return r.reader(t, at.Network.ValueString(), at.ID.ValueString())

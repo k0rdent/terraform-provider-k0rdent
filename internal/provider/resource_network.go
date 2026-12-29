@@ -156,7 +156,7 @@ func (r *networkResource) Delete(ctx context.Context, req resource.DeleteRequest
 
 func (r *networkResource) ops() scopedOps[networkModel, networkView] {
 	return scopedOps[networkModel, networkView]{
-		meta: r.meta, states: networkStates, provisioning: networkProvisioning, ownedBy: nameClusterID, stops: r.names().stops,
+		meta: r.meta, states: networkStates, provisioning: networkProvisioning, ownedBy: nameClusterID, addressed: r.names().addressedKind, stops: r.names().stops,
 		reader: func(t clusterTarget, at networkModel) stateRead[networkView] { return r.reader(t, at.ID.ValueString()) },
 		read: func(ctx context.Context, t clusterTarget, at, prior networkModel) (networkModel, bool, diag.Diagnostics) {
 			got, found, ds := r.read(ctx, t, at.ID.ValueString(), prior)

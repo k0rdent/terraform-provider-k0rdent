@@ -347,7 +347,7 @@ func (r *vpcPeeringResource) Delete(ctx context.Context, req resource.DeleteRequ
 
 func (r *vpcPeeringResource) ops() scopedOps[vpcPeeringModel, k0rdent.VPCPeering] {
 	return scopedOps[vpcPeeringModel, k0rdent.VPCPeering]{
-		meta: r.meta, states: vpcPeeringStates, provisioning: "this side of the peering to be applied", parent: "vpc", example: "vpc-training/to-inference", stops: r.names().stops,
+		meta: r.meta, states: vpcPeeringStates, provisioning: "this side of the peering to be applied", parent: "vpc", example: "vpc-training/to-inference", addressed: r.names().addressedKind, stops: r.names().stops,
 		reader: func(t clusterTarget, at vpcPeeringModel) stateRead[k0rdent.VPCPeering] {
 			return vpcPeeringReader(r.meta, t, at.VPC.ValueString(), at.ID.ValueString())
 		},

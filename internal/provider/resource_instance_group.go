@@ -228,7 +228,7 @@ func (r *instanceGroupResource) ops() scopedOps[instanceGroupModel, instancegrou
 
 func (r *instanceGroupResource) opsWithReadMode(mode instanceGroupReadMode, held string) scopedOps[instanceGroupModel, instancegroup.Group] {
 	return scopedOps[instanceGroupModel, instancegroup.Group]{
-		meta: r.meta, states: instanceGroupStates, provisioning: "the instance group to finish provisioning", stops: r.names().stops,
+		meta: r.meta, states: instanceGroupStates, provisioning: "the instance group to finish provisioning", addressed: r.names().addressedKind, stops: r.names().stops,
 		sameFailure: sameGroupFailure,
 		reader: func(t clusterTarget, at instanceGroupModel) stateRead[instancegroup.Group] {
 			return r.reader(t, at.ID.ValueString())

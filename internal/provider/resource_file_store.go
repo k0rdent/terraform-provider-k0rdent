@@ -61,7 +61,7 @@ type fileStoreOps = scopedOps[fileStoreModel, filestore.FileStore]
 
 func (r *fileStoreResource) ops() fileStoreOps {
 	return fileStoreOps{
-		meta: r.meta, states: fileStoreStates, provisioning: fileStoreProvisioning,
+		meta: r.meta, states: fileStoreStates, provisioning: fileStoreProvisioning, addressed: projectScoped(fileStoreResourceSuffix),
 		reader: func(t clusterTarget, at fileStoreModel) stateRead[filestore.FileStore] {
 			return r.reader(t, at.ID.ValueString())
 		},

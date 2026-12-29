@@ -315,9 +315,12 @@ func (v nameView) warnReplacement(ctx context.Context, req resource.ModifyPlanRe
 				"Plan again once %q is ready and every setting is known.", v.kind, own.id, next.id, live.state, next.id)))
 		return
 	}
-	resp.Diagnostics.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The %s %q already exists and is taken over", v.kind, next.id),
+	resp.Diagnostics.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The %s %q already exists", v.kind, next.id),
 		redactDiagnosticText(fmt.Sprintf("This plan replaces the %s %q. Apply deletes that one first, unless `create_before_destroy` is set. "+
-			"It then takes over %q instead of creating one, because %s.", v.kind, own.id, next.id, key.proves(next.id, live))))
+			"It can then take over %q instead of creating one, because %s. "+
+			"If this plan also deletes or replaces %q at another address, don't apply it. That object can then be deleted with its data and created again. "+
+			"Add a `moved` block, or give each object back its earlier address, and plan again.",
+			v.kind, own.id, next.id, key.proves(next.id, live), next.id)))
 	if v.warnRemovals != nil {
 		v.warnRemovals(ctx, p, live, &resp.Diagnostics)
 	}

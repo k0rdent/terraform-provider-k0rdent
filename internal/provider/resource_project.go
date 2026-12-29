@@ -72,6 +72,7 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 	resp.Diagnostics.Append(restoreUID(ctx, state.UID.ValueString(), req.Private, resp.Private)...)
 	defer recordOwnership(ctx, resp.Private, &resp.State, &resp.Diagnostics)
 	defer r.meta.countRefresh(ctx, state.UID.ValueString(), req, resp)()
+	defer r.meta.expectPlan(ctx, organizationScoped(projectResourceSuffix), resp)
 	id := state.ID.ValueString()
 	scope := clusterTarget{project: id}
 	got, diags := readObject(ctx, nameProject, checkedRead(scope, id, r.reader(state.OrganizationID.ValueString(), id)))
@@ -312,7 +313,7 @@ func matchesProjectRoute(row k0rdent.Project, org, id string) bool {
 }
 
 func (r *projectResource) names() nameView {
-	at := addressedKind{resourceType: projectResourceSuffix, project: nameOrganizationID}
+	at := organizationScoped(projectResourceSuffix)
 	v := viewNames(at, r.meta, projectStates, func(at plannedID) stateRead[k0rdent.Project] {
 		return r.reader(at.project, at.id)
 	}, func(_ plannedID, p *k0rdent.Project) createLookup {

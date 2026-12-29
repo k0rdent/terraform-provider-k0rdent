@@ -1,6 +1,10 @@
 package provider
 
-import "sync"
+import (
+	"context"
+	"sync"
+	"time"
+)
 
 // plannedIDs tracks IDs retained or created during a walk so the provider can
 // detect conflicting addresses. Terraform configures the provider separately
@@ -10,6 +14,14 @@ type plannedIDs struct {
 	mu   sync.Mutex
 	byID map[plannedID]*plannedUse
 	rows map[string]*heldRows // by UID
+	// next has the new ID of each row that this walk replaces by one with another.
+	next map[plannedID]plannedID
+	// unplanned counts the refreshed rows at each ID whose plan hasn't come. The
+	// plan of a tainted row comes as a create that doesn't name the row, so its
+	// count stays.
+	unplanned map[plannedID]int
+	// planned closes when a row leaves unplanned.
+	planned chan struct{}
 }
 
 type plannedID struct {
@@ -20,6 +32,8 @@ type plannedUse struct {
 	uid     string // the row in state that has this ID
 	kept    bool
 	creates int
+	// fresh is a create that names no row, for a new address or a tainted row.
+	fresh bool
 	// moving says that a row gives this ID up again after an earlier apply kept
 	// it, because the object hadn't reached its new address.
 	moving bool
@@ -265,11 +279,108 @@ func (p *plannedIDs) create(id plannedID, replaced string) (shared, reused bool)
 		p.use(prior.id).kept = false
 		if reused = prior.id == id; !reused {
 			p.use(prior.id).moving = p.use(prior.id).moving || prior.moving
+			if p.next == nil {
+				p.next = map[plannedID]plannedID{}
+			}
+			p.next[prior.id] = id
 		}
 	}
 	use.creates++
+	use.fresh = use.fresh || replaced == ""
 	return use.shared(), reused
 }
+
+// exchange follows the new IDs of the replaced rows from this one. It returns
+// the IDs that the rows pass around if that leads back, and nil otherwise. The
+// row that's planned last closes the circle, whatever the order.
+func (p *plannedIDs) exchange(id plannedID) []plannedID {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ids := []plannedID{id}
+	for at, found := p.next[id]; found && len(ids) <= len(p.next); at, found = p.next[at] {
+		if at == id {
+			return ids
+		}
+		ids = append(ids, at)
+	}
+	return nil
+}
+
+// refreshed records a row that this walk's refresh kept at this ID.
+func (p *plannedIDs) refreshed(id plannedID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.unplanned == nil {
+		p.unplanned = map[plannedID]int{}
+	}
+	p.unplanned[id]++
+}
+
+// reached records that the plan of a row at this ID has come.
+func (p *plannedIDs) reached(id plannedID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.unplanned[id] == 0 {
+		return
+	}
+	p.unplanned[id]--
+	if p.planned != nil {
+		close(p.planned)
+		p.planned = nil
+	}
+}
+
+// openExchange looks for an exchange that a tainted row hides. Replaced rows pass
+// their IDs on from a create that names no row to an ID whose own row hasn't
+// been planned. If that row is tainted and such a create is its plan, the IDs go
+// round. It returns those IDs, and changed closes when another row's plan comes.
+func (p *plannedIDs) openExchange() (ids []plannedID, changed <-chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	passedOn := make(map[plannedID]bool, len(p.next))
+	for _, next := range p.next {
+		passedOn[next] = true
+	}
+	for first := range p.next {
+		if passedOn[first] || !p.use(first).fresh {
+			continue
+		}
+		ids = []plannedID{first}
+		for next, found := p.next[first]; found && len(ids) <= len(p.next); next, found = p.next[next] {
+			ids = append(ids, next)
+		}
+		if p.unplanned[ids[len(ids)-1]] > 0 {
+			if p.planned == nil {
+				p.planned = make(chan struct{})
+			}
+			return ids, p.planned
+		}
+	}
+	return nil, nil
+}
+
+// awaitExchange is openExchange once the plans that are under way have come. A
+// row that Terraform has refreshed is planned next, before anything else in its
+// turn, so only a tainted row is still open when the limit ends.
+func (p *plannedIDs) awaitExchange(ctx context.Context) []plannedID {
+	limit, cancel := context.WithTimeout(ctx, plansSettle)
+	defer cancel()
+	for {
+		ids, changed := p.openExchange()
+		if ids == nil {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-limit.Done():
+			return ids
+		}
+	}
+}
+
+// plansSettle is how long the plan of a refreshed row can take to come.
+// Terraform only evaluates the configuration in between.
+const plansSettle = 10 * time.Second
 
 func (p *plannedIDs) creates(id plannedID) bool {
 	p.mu.Lock()

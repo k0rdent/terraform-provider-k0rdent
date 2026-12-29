@@ -1,9 +1,16 @@
 package provider
 
 import (
+	"context"
 	"maps"
+	"math/rand/v2"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -312,4 +319,185 @@ func TestDerivedIDPlansRefuseASharedAndAReusedToken(t *testing.T) {
 	run.plan(made.state, made.private)
 	_, errs = run.tryPlanBeside(null, nil)
 	containsAll(t, "the refusal of a create beside the row", strings.Join(errs, "\n"), "Duplicate create token for ")
+}
+
+// Rows that pass their IDs around are found by the one that's planned last,
+// whatever the order. A list that only shifts, or a replacement under the same
+// ID, isn't an exchange.
+func TestPlannedIDsFindAnExchange(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		moves map[string]string // The new ID of each replaced row.
+		want  []string
+	}{
+		"swap":              {moves: map[string]string{"x": "y", "y": "x"}, want: []string{"x", "y"}},
+		"rotation":          {moves: map[string]string{"x": "y", "y": "z", "z": "x"}, want: []string{"x", "y", "z"}},
+		"swap beside a row": {moves: map[string]string{"x": "y", "y": "x", "z": "w"}, want: []string{"x", "y"}},
+		"shift":             {moves: map[string]string{"x": "y", "y": "z"}},
+		"into a swap's ID":  {moves: map[string]string{"x": "y", "z": "y"}},
+		"same ID":           {moves: map[string]string{"x": "x"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for range 20 { // The map gives the rows in another order each time.
+				var plans plannedIDs
+				var found []string
+				at := func(id string) plannedID { return plannedID{kind: networkResourceSuffix, id: id} }
+				for from, to := range tc.moves {
+					plans.row(at(from), "uid-"+from, "", from == to)
+					plans.create(at(to), "uid-"+from)
+					if ids := plans.exchange(at(to)); ids != nil {
+						found = nil
+						for _, id := range ids {
+							found = append(found, id.id)
+						}
+						slices.Sort(found)
+					}
+				}
+				if !slices.Equal(found, tc.want) {
+					t.Fatalf("found %v, want %v", found, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// Terraform plans a tainted row as a create that doesn't name the row. Every
+// address here refreshes its row and is planned next, side by side with the
+// others or one after the other, in any order.
+func TestPlansFindAnExchangeBesideATaintedRow(t *testing.T) {
+	t.Parallel()
+	type address struct {
+		has, gets string // Its ID in state and in the configuration, or "".
+		tainted   bool
+	}
+	at := func(id string) plannedID { return plannedID{kind: networkResourceSuffix, id: id} }
+	plan := func(ctx context.Context, plans *plannedIDs, a address) (refused bool) {
+		uid := ""
+		if a.has != "" {
+			uid = "uid-" + a.has
+			plans.read(uid, "")
+			plans.refreshed(at(a.has))
+			<-time.After(time.Duration(rand.IntN(1000)) * time.Millisecond)
+		}
+		if a.has != "" && !a.tainted {
+			plans.reached(at(a.has))
+			if a.gets == "" {
+				plans.drop(uid, "", 0)
+				return false
+			}
+			plans.row(at(a.has), uid, "", a.has == a.gets)
+			if a.has == a.gets {
+				return false
+			}
+		} else {
+			uid = ""
+		}
+		plans.create(at(a.gets), uid)
+		return plans.exchange(at(a.gets)) != nil || plans.awaitExchange(ctx) != nil
+	}
+	for name, tc := range map[string]struct {
+		addresses []address
+		refused   bool
+	}{
+		"swap":                          {[]address{{has: "x", gets: "y", tainted: true}, {has: "y", gets: "x"}}, true},
+		"rotation, one tainted":         {[]address{{has: "x", gets: "y", tainted: true}, {has: "y", gets: "z"}, {has: "z", gets: "x"}}, true},
+		"rotation, two tainted":         {[]address{{has: "x", gets: "y", tainted: true}, {has: "y", gets: "z", tainted: true}, {has: "z", gets: "x"}}, true},
+		"both rows of a swap":           {[]address{{has: "x", gets: "y", tainted: true}, {has: "y", gets: "x", tainted: true}}, false},
+		"unchanged IDs":                 {[]address{{has: "x", gets: "x", tainted: true}, {has: "y", gets: "y"}}, false},
+		"unchanged beside a new ID":     {[]address{{has: "x", gets: "x", tainted: true}, {has: "y", gets: "z"}, {gets: "y"}}, false},
+		"shift":                         {[]address{{has: "x", gets: "y"}, {has: "y", gets: "z"}, {has: "z"}}, false},
+		"shift, the first is tainted":   {[]address{{has: "x", gets: "y", tainted: true}, {has: "y", gets: "z"}, {has: "z"}}, false},
+		"shift, the second is tainted":  {[]address{{has: "x", gets: "y"}, {has: "y", gets: "z", tainted: true}, {has: "z"}}, false},
+		"shift, the last is tainted":    {[]address{{has: "x", gets: "y"}, {has: "y", gets: "z"}, {has: "z", tainted: true}}, false},
+		"insert":                        {[]address{{has: "x", gets: "w"}, {has: "y", gets: "x"}, {gets: "y"}}, false},
+		"insert, the second is tainted": {[]address{{has: "x", gets: "w"}, {has: "y", gets: "x", tainted: true}, {gets: "y"}}, false},
+		"rotation with a rename":        {[]address{{has: "x"}, {has: "y", gets: "x"}, {gets: "y"}}, false},
+		// The provider sees the same plans as for a swap beside a new address.
+		"insert, the first is tainted": {[]address{{has: "x", gets: "w", tainted: true}, {has: "y", gets: "x"}, {gets: "y"}}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for i := range 40 {
+				synctest.Test(t, func(t *testing.T) {
+					var plans plannedIDs
+					var refused atomic.Bool
+					var all sync.WaitGroup
+					for _, j := range rand.Perm(len(tc.addresses)) {
+						// Terraform plans an orphan as a delete, tainted or not.
+						a := tc.addresses[j]
+						a.tainted = a.tainted && a.gets != ""
+						one := func() {
+							if plan(t.Context(), &plans, a) {
+								refused.Store(true)
+							}
+						}
+						if i%2 == 0 {
+							one()
+							continue
+						}
+						all.Go(one)
+					}
+					all.Wait()
+					if refused.Load() != tc.refused {
+						t.Fatalf("round %d refused: %t, want %t", i, refused.Load(), tc.refused)
+					}
+				})
+			}
+		})
+	}
+}
+
+// An interrupt ends the wait for the other plans. The plan is refused then.
+func TestAwaitExchangeStopsAtAnInterrupt(t *testing.T) {
+	t.Parallel()
+	at := func(id string) plannedID { return plannedID{kind: networkResourceSuffix, id: id} }
+	var plans plannedIDs
+	plans.refreshed(at("x"))
+	plans.row(at("y"), "uid-y", "", false)
+	plans.create(at("x"), "uid-y")
+	plans.create(at("y"), "")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	began := time.Now()
+	if ids := plans.awaitExchange(ctx); !slices.Equal(ids, []plannedID{at("y"), at("x")}) || time.Since(began) > plansSettle/2 {
+		t.Errorf("found %v after %v", ids, time.Since(began))
+	}
+}
+
+// The refresh of every kind with an ID announces the row under the ID that its
+// plan checks.
+func TestEveryRefreshExpectsAPlan(t *testing.T) {
+	t.Parallel()
+	for got, want := range map[addressedKind]addressedKind{
+		(&networkResource{}).ops().addressed:       projectScoped(networkResourceSuffix),
+		(&subnetResource{}).ops().addressed:        nestedUnder(nameNetwork, subnetResourceSuffix),
+		(&securityGroupResource{}).ops().addressed: projectScoped(securityGroupResourceSuffix),
+		(&vpcPeeringResource{}).ops().addressed:    nestedUnder("vpc", vpcPeeringResourceSuffix),
+		(&instanceGroupResource{}).ops().addressed: projectScoped(instanceGroupResourceSuffix),
+		(&fileStoreResource{}).ops().addressed:     projectScoped(fileStoreResourceSuffix),
+	} {
+		if got != want {
+			t.Errorf("a refresh expects a plan of %+v, want %+v", got, want)
+		}
+	}
+}
+
+// Rows can exchange scopes under one ID. The refusal then names what differs.
+func TestExchangedNamesTellScopesApart(t *testing.T) {
+	t.Parallel()
+	in := func(region, project, parent, id string) plannedID {
+		return plannedID{kind: subnetResourceSuffix, region: region, project: project, parent: parent, id: id}
+	}
+	for want, ids := range map[string][]plannedID{
+		`"x", "y"`:                               {in("r", "p", "", "y"), in("r", "p", "", "x")},
+		`"x" in project "p", "x" in project "q"`: {in("r", "q", "", "x"), in("r", "p", "", "x")},
+		`"x" in region "r", "x" in region "s"`:   {in("s", "p", "", "x"), in("r", "p", "", "x")},
+		`"x" in parent "m" in project "p", "x" in parent "n" in project "q"`: {in("r", "p", "m", "x"), in("r", "q", "n", "x")},
+		`"x" in project "p", "x" in project "q", "y"`:                        {in("r", "p", "", "x"), in("r", "q", "", "x"), in("r", "p", "", "y")},
+	} {
+		if got := exchangedNames(ids); got != want {
+			t.Errorf("names %s, want %s", got, want)
+		}
+	}
 }

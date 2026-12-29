@@ -11,7 +11,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
@@ -310,71 +309,125 @@ func deletesByTheOldCount(c *cliRun, k adoptingKind, id string, destroy []string
 	return false
 }
 
-// TestAccExplicitCreate_SwapDuringATakeoverKeepsBothObjects swaps the IDs of
-// two counted rows with create_before_destroy. The old copy's delete starts
-// while the other row is still looking for the same object or taking it over. It
-// mustn't delete the object. If it left the old copy in state, the next apply
-// could refresh it before the row that has the object, and delete what the
-// configuration keeps. With -parallelism=1 it does.
-func TestAccExplicitCreate_SwapDuringATakeoverKeepsBothObjects(t *testing.T) {
-	fakeOnly(t, "it orders requests in front of the fake")
+// countedIDs is a counted list of objects with these IDs, in this order.
+func countedIDs(k adoptingKind, display string, createFirst bool, ids ...string) string {
+	return fmt.Sprintf("locals {\n  ids = [%s]\n}\nresource %q \"test\" {\n  count = length(local.ids)\n  id = local.ids[count.index]\n"+
+		"  display_name = %q\n  create_token = \"token-${local.ids[count.index]}\"\n%s  lifecycle {\n    create_before_destroy = %t\n  }\n}\n",
+		`"`+strings.Join(ids, `", "`)+`"`, k.resource, display, k.fields, createFirst)
+}
+
+const exchangedIDs = "This plan exchanges the IDs of existing resources"
+
+// TestAccExplicitCreate_RefusesExchangedIDs gives the IDs of existing rows to
+// each other. A delete could go out before the create at the other address has
+// started, so the plan is refused, in whatever order Terraform gets to the rows.
+// The refusal's own steps then exchange the addresses or destroy the objects.
+func TestAccExplicitCreate_RefusesExchangedIDs(t *testing.T) {
+	fakeOnly(t, "it exchanges IDs against the fake")
 	t.Parallel()
 	eachAdoptingKind(t, func(t *testing.T, k adoptingKind) {
-		// The apply of a saved plan reads the object once when it plans the create
-		// again. The create's own search is the second read.
-		for name, held := range map[string]struct {
-			method string
-			nth    int32
-		}{"looking": {http.MethodGet, 2}, "taking": {http.MethodPatch, 1}} {
-			t.Run(name, func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			createFirst bool
+			after       []int
+			args        []string
+			waits       bool
+			taint       string
+		}{
+			{name: "swap", createFirst: true, after: []int{1, 0}},
+			{name: "destroy-first", after: []int{1, 0}},
+			{name: "no-refresh", createFirst: true, after: []int{1, 0}, args: []string{"-refresh=false"}},
+			{name: "serial", createFirst: true, after: []int{1, 0}, args: []string{"-parallelism=1"}},
+			{name: "rotation", createFirst: true, after: []int{1, 2, 0}},
+			{name: "create-not-reached", createFirst: true, after: []int{1, 0}, waits: true},
+			{name: "tainted-first", createFirst: true, after: []int{1, 0}, waits: true, taint: "a"},
+			{name: "tainted-second", createFirst: true, after: []int{1, 0}, waits: true, taint: "b"},
+			{name: "tainted-serial", createFirst: true, after: []int{1, 0}, args: []string{"-parallelism=1"}, taint: "b"},
+			{name: "tainted-rotation", createFirst: true, after: []int{1, 2, 0}, taint: "b"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				swapsDuringATakeover(t, k, name, held.method, held.nth)
+				c := newCLIRun(t)
+				ids, moved := make([]string, len(tc.after)), make([]string, len(tc.after))
+				for i := range ids {
+					ids[i] = fmt.Sprintf("acc-exchange-%s-%s-%d", k.name, tc.name, i)
+				}
+				for i, from := range tc.after {
+					moved[i] = ids[from]
+				}
+				labels := []string{"a", "b", "c"}
+				body := func(step string, ids ...string) string {
+					var all strings.Builder
+					for i, id := range ids {
+						extra := fmt.Sprintf("  lifecycle {\n    create_before_destroy = %t\n  }\n", tc.createFirst)
+						if tc.waits && i > 0 {
+							extra += "  depends_on = [terraform_data.step]\n"
+						}
+						all.WriteString(k.block(labels[i], id, extra))
+					}
+					if tc.waits {
+						fmt.Fprintf(&all, "resource \"terraform_data\" \"step\" {\n  triggers_replace = %q\n  provisioner \"local-exec\" {\n    command = \"sleep 2\"\n  }\n}\n", step)
+					}
+					return all.String()
+				}
+				writeAliased(c, body("one", ids...))
+				c.must("apply", "-auto-approve")
+				uids := map[string]string{}
+				for _, id := range ids {
+					uids[id] = fakeUID(t, k.collection+"/"+id)
+				}
+				kept := func(step string) {
+					t.Helper()
+					for id, uid := range uids {
+						if k.object(t, id) == "" {
+							t.Errorf("%s deleted %s", step, id)
+						} else if live := fakeUID(t, k.collection+"/"+id); live != uid {
+							t.Errorf("%s made %s again, uid %s in place of %s", step, id, live, uid)
+						}
+					}
+				}
+				summary := exchangedIDs
+				if tc.taint != "" {
+					c.must("taint", k.resource+"."+tc.taint)
+					summary = "This plan may exchange the IDs of existing resources"
+				}
+				writeAliased(c, body("two", moved...))
+				for _, command := range []string{"plan", "apply", "destroy"} {
+					args := append([]string{command}, tc.args...)
+					if command != "plan" {
+						args = append(args, "-auto-approve")
+					}
+					if command == "destroy" && tc.name == "no-refresh" {
+						continue // It destroys, which the end of this test checks.
+					}
+					out, code := c.runCode(args...)
+					if code != 1 {
+						t.Errorf("%s exited %d, want a refusal:\n%s", command, code, out)
+					}
+					mustSay(t, command, out, summary, fmt.Sprintf("%q", ids[0]), fmt.Sprintf("%q", ids[1]), "terraform state mv <address 1> <unused address>",
+						"terraform destroy -refresh=false")
+					kept(command)
+				}
+				if len(ids) == 2 {
+					a, b, unused := k.resource+".a", k.resource+".b", k.resource+".unused"
+					for _, move := range [][2]string{{a, unused}, {b, a}, {unused, b}} {
+						c.must("state", "mv", move[0], move[1])
+					}
+					c.must("apply", "-auto-approve")
+					kept("the exchange in the state")
+					c.must("plan", "-detailed-exitcode")
+					writeAliased(c, body("two", ids...))
+				}
+				c.must("destroy", "-auto-approve", "-refresh=false")
+				for _, id := range ids {
+					if k.object(t, id) != "" {
+						t.Errorf("destroy left %s", id)
+					}
+				}
+				requireNoManagedState(t, c)
 			})
 		}
 	})
-}
-
-// swapsDuringATakeover holds the nth request of this method for x until the
-// delete of the old copy of x has begun.
-func swapsDuringATakeover(t *testing.T, k adoptingKind, name, method string, nth int32) {
-	t.Helper()
-	c := newCLIRun(t)
-	x, y := "acc-swap-"+name+"-"+k.name+"-x", "acc-swap-"+name+"-"+k.name+"-y"
-	order := orderInFrontOf(t, c, k.collection+"/"+x)
-	c.destroyOnCleanup() // It runs before the proxy closes.
-	body := func(display string, ids ...string) string {
-		return fmt.Sprintf("locals {\n  ids = [%q, %q]\n}\nresource %q \"test\" {\n  count = 2\n  id = local.ids[count.index]\n"+
-			"  display_name = %q\n  create_token = \"token-${local.ids[count.index]}\"\n%s  lifecycle {\n    create_before_destroy = true\n  }\n}\n",
-			ids[0], ids[1], k.resource, display, k.fields)
-	}
-	writeAliased(c, body("before", x, y))
-	c.must("apply", "-auto-approve")
-	uids := map[string]string{x: fakeUID(t, k.collection+"/"+x), y: fakeUID(t, k.collection+"/"+y)}
-	order.take()
-
-	writeAliased(c, body("after", y, x))
-	c.must("plan", "-out=swap.tfplan")
-	var seen atomic.Int32
-	out, code := order.apply(c, orderGates{deleteWaits: true, claims: func(r *http.Request) bool {
-		return r.Method == method && r.URL.Path == order.object && seen.Add(1) == nth
-	}}, k.resource+".test[0]", k.resource+".test[1]", "swap.tfplan")
-	if code != 0 {
-		t.Errorf("the swap exited %d:\n%s", code, out)
-	}
-	c.must("apply", "-auto-approve", "-parallelism=1")
-	for _, write := range order.take() {
-		if !strings.HasPrefix(write, http.MethodPatch+" ") {
-			t.Errorf("the swap sent %q, want no delete and no create", write)
-		}
-	}
-	for id, uid := range uids {
-		if k.object(t, id) == "" {
-			t.Errorf("the swap deleted %s", id)
-		} else if live := fakeUID(t, k.collection+"/"+id); live != uid {
-			t.Errorf("%s went from uid %s to %s", id, uid, live)
-		}
-	}
-	c.must("plan", "-detailed-exitcode")
 }
 
 // TestAccExplicitCreate_RefusesOneIDAtTwoNewAddresses checks two new addresses
@@ -550,49 +603,59 @@ func derivedIDIsFreeAfterDestroy(t *testing.T, k adoptingKind) {
 	}
 }
 
-// The first element leaves a counted list, so index 0 takes the ID that
-// index 1 gives up, in either order. A reversed list swaps the two.
+// A counted list that loses or gains its first element shifts the others, so an
+// address takes the ID that another gives up, in either order. That's no
+// exchange, and the plan goes through.
 func TestAccExplicitCreate_AllowsShiftedLists(t *testing.T) {
 	fakeOnly(t, "it shifts counted lists against the fake")
 	t.Parallel()
 	eachAdoptingKind(t, func(t *testing.T, k adoptingKind) {
-		for _, change := range []string{"shift", "swap"} {
-			for _, before := range []bool{false, true} {
+		for change, lists := range map[string][2][]string{
+			"shift":  {{"x", "y"}, {"y"}},
+			"longer": {{"x", "y", "z"}, {"y", "z"}},
+			"insert": {{"y"}, {"x", "y"}},
+			// Its first element is tainted, which mustn't look like an exchange.
+			"tainted": {{"x", "y", "z"}, {"y", "z"}},
+		} {
+			for _, createFirst := range []bool{false, true} {
 				for i := range 4 {
-					t.Run(fmt.Sprintf("%s/cbd=%t/%d", change, before, i), func(t *testing.T) {
+					t.Run(fmt.Sprintf("%s/cbd=%t/%d", change, createFirst, i), func(t *testing.T) {
 						t.Parallel()
 						c := newCLIRun(t)
 						c.destroyOnCleanup()
-						x := fmt.Sprintf("acc-%s-id-%s-%t-%d-x", change, k.name, before, i)
-						y := strings.TrimSuffix(x, "x") + "y"
-						body := func(ids ...string) string {
-							return fmt.Sprintf("locals {\n  ids = [%s]\n}\nresource %q \"test\" {\n  count = length(local.ids)\n  id = local.ids[count.index]\n"+
-								"  create_token = \"token-${local.ids[count.index]}\"\n%s  lifecycle {\n    create_before_destroy = %t\n  }\n}\n",
-								`"`+strings.Join(ids, `", "`)+`"`, k.resource, k.fields, before)
-						}
-						writeAliased(c, body(x, y))
-						c.must("apply", "-auto-approve")
-						want := 2
-						if change == "swap" {
-							writeAliased(c, body(y, x))
-						} else {
-							writeAliased(c, body(y))
-							want = 1
-						}
-						// As in a rename, one address can find the object that the
-						// other is deleting. The next apply settles it.
-						if out, ok := c.run("apply", "-auto-approve"); !ok {
-							if strings.Contains(out, "Two addresses use the same ID") {
-								t.Fatalf("the %s was refused as a second address:\n%s", change, out)
+						named := func(list []string) []string {
+							ids := make([]string, len(list))
+							for j, id := range list {
+								ids[j] = fmt.Sprintf("acc-%s-id-%s-%t-%d-%s", change, k.name, createFirst, i, id)
 							}
-							c.must("apply", "-auto-approve")
+							return ids
+						}
+						before, after := named(lists[0]), named(lists[1])
+						writeAliased(c, countedIDs(k, "acceptance", createFirst, before...))
+						c.must("apply", "-auto-approve")
+						if change == "tainted" {
+							c.must("taint", k.resource+".test[0]")
+						}
+						writeAliased(c, countedIDs(k, "acceptance", createFirst, after...))
+						// As in a rename, one address can find the object that the
+						// other is deleting. The next applies settle it.
+						for range len(before) {
+							out, ok := c.run("apply", "-auto-approve")
+							if strings.Contains(out, "Two addresses use the same ID") || strings.Contains(out, "exchange the IDs") || strings.Contains(out, exchangedIDs) {
+								t.Fatalf("the %s was refused:\n%s", change, out)
+							}
+							if ok {
+								break
+							}
 						}
 						c.must("plan", "-detailed-exitcode")
-						if list := strings.Fields(c.must("state", "list")); len(list) != want {
-							t.Errorf("state holds %v, want %d addresses", list, want)
+						if list := strings.Fields(c.must("state", "list")); len(list) != len(after) {
+							t.Errorf("state holds %v, want %d addresses", list, len(after))
 						}
-						if k.object(t, y) == "" || (k.object(t, x) == "") != (want == 1) {
-							t.Errorf("the %s left x %q and y %q", change, k.object(t, x), k.object(t, y))
+						for _, id := range append(before, after...) {
+							if there := k.object(t, id) != ""; there != slices.Contains(after, id) {
+								t.Errorf("the %s left %s on the platform: %t", change, id, there)
+							}
 						}
 					})
 				}

@@ -388,6 +388,25 @@ A counted list has the same problem when its elements shift. If you remove the
 first ID from a list, each address takes the ID of the next one, and an object
 can be deleted and created again. Use `for_each` with the ID as the key.
 
+If addresses exchange their IDs, for example after you reverse a list, the plan
+is refused with "This plan exchanges the IDs of existing resources". Nothing is
+changed. The message gives the `terraform state mv` steps that exchange the
+addresses and keep the objects. While that configuration is in place,
+`terraform destroy` is refused too. `terraform destroy -refresh=false` works.
+The plan can't see an exchange between two provider aliases, with an ID that's
+known only during the apply, or outside a `-target`.
+
+Terraform doesn't tell the provider which address a tainted row has. If one of
+the rows is tainted, the plan is refused with "This plan may exchange the IDs of
+existing resources". That can also happen without an exchange, when you add an
+element to the front of a counted list whose first element is tainted. Run
+`terraform untaint` for that address and plan again. Two cases aren't refused,
+and the apply can then delete an object that the configuration keeps:
+
+- With `-refresh=false`, the plan doesn't see the tainted row. It only warns that
+  the object can be deleted and created again.
+- If every row of the exchange is tainted, Terraform replaces all of them.
+
 ## A `create_before_destroy` replacement that was stopped
 
 With `create_before_destroy` and an unchanged `create_token`, the replacement

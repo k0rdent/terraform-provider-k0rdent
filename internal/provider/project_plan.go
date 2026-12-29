@@ -16,7 +16,7 @@ func (r *projectResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	defer planOneAddress(ctx, req, resp, r.meta, addressedKind{resourceType: projectResourceSuffix, project: nameOrganizationID})
+	defer planOneAddress(ctx, req, resp, r.meta, organizationScoped(projectResourceSuffix))
 	if !req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() {
 		return
 	}

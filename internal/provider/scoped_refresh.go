@@ -26,6 +26,7 @@ func (o scopedOps[M, B]) refresh(ctx context.Context, req resource.ReadRequest, 
 		return prior, state, false
 	}
 	defer o.meta.countRefresh(ctx, p.uid, req, resp)()
+	defer o.meta.expectPlan(ctx, o.addressed, resp)
 	importing := explicitImport(ctx, req.Private)
 	state, found, diags := o.read(ctx, target, prior, prior)
 	resp.Diagnostics.Append(diags...)

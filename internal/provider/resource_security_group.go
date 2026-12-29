@@ -161,7 +161,7 @@ func (r *securityGroupResource) ops() scopedOps[securityGroupModel, securitygrou
 			}
 			return nil
 		},
-		meta: r.meta, states: securityGroupStates, provisioning: securityGroupApply, stops: r.names().stops,
+		meta: r.meta, states: securityGroupStates, provisioning: securityGroupApply, addressed: r.names().addressedKind, stops: r.names().stops,
 		ownedBy: nameOwnerKind, ownedValue: string(k0rdent.SecurityGroupOwnerKindVpc),
 		reader: func(t clusterTarget, at securityGroupModel) stateRead[securitygroup.Group] {
 			return securityGroupReader(r.meta, t, at.ID.ValueString())
