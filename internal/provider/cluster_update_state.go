@@ -35,6 +35,7 @@ type clusterUpdate struct {
 	claimToken               string
 
 	metadataChanged, queued, leftFailed bool
+	scaledUp                            []k0rdent.ClusterNodePoolScaleRequest // The growth this update sent outside an upgrade.
 	metadataOnly                        bool
 	resendGroups                        bool // retry the failed group change
 	groupsExecution                     string

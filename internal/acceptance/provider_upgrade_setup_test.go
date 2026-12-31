@@ -386,7 +386,7 @@ func useRealEndpoint(t *testing.T) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		configureUpgradeAPI(t, landscape, api, source)
+		logUpgradeAPI(t, landscape, api, source)
 	}
 	if landscape == landscapeKind {
 		var out bytes.Buffer
@@ -395,7 +395,7 @@ func useRealEndpoint(t *testing.T) string {
 			t.Fatalf("the kind stack isn't ready to upgrade from. REAL_API_FRESH=1 make real-api-stack rebuilds it clean, "+
 				"and the env file it writes goes in this run's environment: %v\n%s", err, out.String())
 		}
-		configureUpgradeAPI(t, landscape, api, "read from the API's images")
+		logUpgradeAPI(t, landscape, api, "read from the API's images")
 		// cluster-own-project's project needs organizations-admin, so the walkthroughs run as the organization's account.
 		t.Setenv(provider.EnvVar("CLIENT_ID"), os.Getenv("REAL_API_ORG_CLIENT_ID"))
 		t.Setenv(provider.EnvVar("CLIENT_SECRET"), os.Getenv("REAL_API_ORG_CLIENT_SECRET"))
@@ -1130,10 +1130,8 @@ func TestUpgradeLockRequiresArchiveHashes(t *testing.T) {
 	}
 }
 
-// configureUpgradeAPI gives the provider the same API version the run records.
-func configureUpgradeAPI(t *testing.T, landscape, api, source string) {
+func logUpgradeAPI(t *testing.T, landscape, api, source string) {
 	t.Helper()
-	t.Setenv(provider.EnvVar("API_VERSION"), api)
 	t.Logf("upgrading against API %s, %s, on %s", api, source, landscape)
 }
 

@@ -51,7 +51,6 @@ type proofStepFixture struct {
 	PoolGrowth         string `json:"pool_growth,omitempty"`
 	FakeDrift          string `json:"fake_drift,omitempty"`
 	WaitingForHardware bool   `json:"waiting_for_hardware,omitempty"`
-	WaitingForPlatform int    `json:"waiting_for_platform,omitempty"`
 }
 
 func proofFixtures() (proofRecordFixture, proofRecordFixture) {
@@ -253,18 +252,5 @@ func TestReleaseProofUsesTheAcceptanceMatrix(t *testing.T) {
 	}
 	if code, text := proveRelease(t, newCI, kind, hardware); code != 0 {
 		t.Fatalf("updated CLI receipt returned %d\n%s", code, text)
-	}
-}
-
-func TestReleaseProofRecordsOnlyTheVerifiedKindPlatformWait(t *testing.T) {
-	kind, hardware := proofFixtures()
-	step := &kind.Steps[2]
-	step.WaitingForPlatform, step.Reason = 22, "The guard passed and the platform probe reproduced the failure."
-	if code, text := proveRelease(t, proofWorkflowFixture, kind, hardware); code != 0 {
-		t.Fatalf("verified platform wait returned %d\n%s", code, text)
-	}
-	step.Status = "failed"
-	if code, text := proveRelease(t, proofWorkflowFixture, kind, hardware); code == 0 || !strings.Contains(text, "cannot defer") {
-		t.Fatalf("failed kind guard passed as a platform wait: %d %s", code, text)
 	}
 }

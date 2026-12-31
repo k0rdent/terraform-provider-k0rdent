@@ -17,21 +17,21 @@ import (
 // version's.
 func TestClusterCreateUnpinnedPoolMetadata(t *testing.T) {
 	for _, tc := range []struct {
-		name, body, api string
-		status          int
+		name, body string
+		status     int
 	}{
-		{"head advances with stable metadata", "", "", http.StatusOK},
-		{"head advances after an empty catalog", emptyHeadCatalog, "v1.3.2-rc.2", http.StatusOK},
-		{"empty metadata", `{"nodePools":[{"id":"workers","labels":null,"taints":[]}]}`, "", http.StatusOK},
-		{"missing pool", `{"nodePools":[{"id":"other"}]}`, "", http.StatusOK},
-		{"older reply missing labels", `{"nodePools":[{"id":"workers","taints":[]}]}`, "", http.StatusOK},
-		{"older reply missing taints", `{"nodePools":[{"id":"workers","labels":{}}]}`, "", http.StatusOK},
-		{"unreadable reply", `{"nodePools":[{"id":"workers","labels":123}]}`, "", http.StatusOK},
-		{"forbidden", `{}`, "", http.StatusForbidden},
-		{"not found", `{}`, "", http.StatusNotFound},
+		{"head advances with stable metadata", "", http.StatusOK},
+		{"head advances after an empty catalog", emptyHeadCatalog, http.StatusOK},
+		{"empty metadata", `{"nodePools":[{"id":"workers","labels":null,"taints":[]}]}`, http.StatusOK},
+		{"missing pool", `{"nodePools":[{"id":"other"}]}`, http.StatusOK},
+		{"older reply missing labels", `{"nodePools":[{"id":"workers","taints":[]}]}`, http.StatusOK},
+		{"older reply missing taints", `{"nodePools":[{"id":"workers","labels":{}}]}`, http.StatusOK},
+		{"unreadable reply", `{"nodePools":[{"id":"workers","labels":123}]}`, http.StatusOK},
+		{"forbidden", `{}`, http.StatusForbidden},
+		{"not found", `{}`, http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkUnpinnedPoolMetadata(t, tc.status, tc.body, tc.api)
+			checkUnpinnedPoolMetadata(t, tc.status, tc.body)
 		})
 	}
 }
@@ -39,7 +39,7 @@ func TestClusterCreateUnpinnedPoolMetadata(t *testing.T) {
 // emptyHeadCatalog is a head whose pool has no labels or taints.
 const emptyHeadCatalog = `{"nodePools":[{"id":"workers","labels":null}]}`
 
-func checkUnpinnedPoolMetadata(t *testing.T, status int, body, api string) {
+func checkUnpinnedPoolMetadata(t *testing.T, status int, body string) {
 	t.Helper()
 	url, checkPlan, checkApply := changingHeadServer(t, status, body)
 	k := pendingKinds()["cluster"]
@@ -47,11 +47,6 @@ func checkUnpinnedPoolMetadata(t *testing.T, status int, body, api string) {
 	set[nameClusterType] = str(upgradeTypeRef)
 	set[nameNodePool] = workersValue(1)
 	run := newProtocolRun(t, url, clusterResourceSuffix, set, nil)
-	if api != "" {
-		p := &ownedVPCWaitProvider{t: t, aiProvider: &aiProvider{version: "test",
-			lookupEnv: envMap(saEnv(map[string]string{EnvVar(envAPIVersion): api}))}}
-		run = newProtocolRunWithProvider(t, url, clusterResourceSuffix, set, nil, p)
-	}
 	null := tftypes.NewValue(run.obj, nil)
 	plan := run.plan(null, nil)
 	checkPlan()

@@ -7,11 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"net/url"
-	"os"
-	"os/exec"
-	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -19,7 +14,6 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 // A cluster created with an empty pool grows that pool, and shrinks it back
@@ -31,20 +25,12 @@ func TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero(t *testing.T) {
 	fixture := emptyPoolFixture(t)
 	c, grow, path, name := fixture.cli, fixture.grow, fixture.path, fixture.name
 	write := fixture.write
-	if !realAPI {
-		c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
-	}
 
 	want := write(0)
 	appliesSaved(t, c, "create", []string{"create"})
 	uid := assertCreateOutcome(t, c, name, "active", false)
 	platformPoolsAre(t, path, want)
 
-	if realAPI && provider.EmptyPoolScaleAffected(os.Getenv("K0RDENT_API_VERSION")) {
-		assertReservedEmptyPoolGuard(t, fixture, uid, want)
-		destroyEmptyPoolFixture(t, fixture)
-		return
-	}
 	steps := []int{1, 0}
 	if noReservations() {
 		t.Log(noReservationsScaleDown)
@@ -76,146 +62,6 @@ func destroyEmptyPoolFixture(t *testing.T, f emptyPoolCase) {
 	appliesSaved(t, f.cli, "destroy", []string{"delete"}, "-destroy")
 	requireNoManagedState(t, f.cli)
 	awaitFakeGone(t, f.path)
-}
-
-func assertReservedEmptyPoolGuard(t *testing.T, f emptyPoolCase, uid string, want map[string]int) {
-	t.Helper()
-	f.display = "change while growing"
-	f.write(2)
-	trace := assertEmptyPoolRefusal(t, f.cli, f.path, f.grow)
-	assertClusterInstance(t, f.cli, uid, "active", false)
-	platformPoolsAre(t, f.path, want)
-	t.Logf(testmatrix.EmptyPoolGuardOnly+"%s warned and refused before any cluster write", f.grow)
-	if os.Getenv("ACC_REAL_PIPELINE_SCALE_PROBE") == "1" && !noReservations() {
-		probeEmptyPoolOnKind(t, f, trace)
-	}
-}
-
-func probeEmptyPoolOnKind(t *testing.T, f emptyPoolCase, trace string) {
-	t.Helper()
-	gateway, err := url.Parse(os.Getenv("K0RDENT_ENDPOINT"))
-	kube := os.Getenv("REAL_API_KUBE_CONTEXT")
-	if err != nil || gateway.Scheme != "http" || gateway.Hostname() != "localhost" || gateway.User != nil || !strings.HasPrefix(kube, "kind-") {
-		t.Fatal("the platform scale probe requires a disposable kind stack on localhost")
-	}
-	// Only this disposable kind probe deliberately exercises the underlying scale failure.
-	f.cli.addEnv("K0RDENT_API_VERSION", "v1.4.0-dev.10")
-	f.display = "acceptance"
-	f.write(2)
-	const saved = "probe-empty-pool.tfplan"
-	f.cli.must("plan", "-out="+saved)
-	out, code := f.cli.runCode("apply", saved)
-	if code != 1 || !strings.Contains(out, "reason INTERNAL") || !strings.Contains(out, "The cluster did not settle after scaling") {
-		t.Fatalf("the platform probe exited %d, want the item 22 INTERNAL scale failure:\n%s", code, out)
-	}
-	if writes := tracedClusterWrites(t, trace, f.path); !slices.Contains(writes, "POST scale") {
-		t.Fatalf("the platform probe did not send a scale write: %v", writes)
-	}
-	execution := requireMissingPoolExecution(t, f, kube)
-	t.Logf("expected platform failure waiting on item 22: scale execution %s for %s reported the missing rendered pool", execution, f.grow)
-}
-
-func requireMissingPoolExecution(t *testing.T, f emptyPoolCase, kube string) string {
-	t.Helper()
-	status, raw, err := readFake(f.path)
-	var cluster struct {
-		Operation struct {
-			ExecutionID string `json:"executionId"`
-		} `json:"operation"`
-	}
-	if err != nil || status != http.StatusOK || json.Unmarshal(raw, &cluster) != nil || cluster.Operation.ExecutionID == "" {
-		t.Fatalf("could not identify the failed scale execution (HTTP %d)", status)
-	}
-	execution := cluster.Operation.ExecutionID
-	names, err := exec.CommandContext(t.Context(), "kubectl", "--context", kube, "get", "deployments", "--all-namespaces",
-		"--field-selector=metadata.name=workflow-worker", "-o", `jsonpath={.items[*].metadata.namespace}`).Output()
-	namespaces := strings.Fields(string(names))
-	if err != nil || len(namespaces) != 1 {
-		t.Fatalf("expected one workflow worker in the disposable kind stack: %v", err)
-	}
-	logs, err := exec.CommandContext(t.Context(), "kubectl", "--context", kube, "-n", namespaces[0],
-		"logs", "deployment/workflow-worker", "--since=10m").Output()
-	if err != nil {
-		t.Fatalf("could not read the disposable kind workflow worker's logs: %v", err)
-	}
-	want := fmt.Sprintf("workers.pools has no pool named %q", f.grow)
-	for line := range strings.SplitSeq(string(logs), "\n") {
-		var event struct {
-			ExecutionID string `json:"executionId"`
-			Error       string `json:"error"`
-		}
-		if json.Unmarshal([]byte(line), &event) == nil && event.ExecutionID == execution && event.Error == want {
-			return execution
-		}
-	}
-	t.Fatalf("workflow execution %s did not report the missing rendered pool %q", execution, f.grow)
-	return ""
-}
-
-func tracedClusterWrites(t *testing.T, trace, clusterPath string) []string {
-	t.Helper()
-	log, err := os.ReadFile(trace)
-	if err != nil {
-		t.Fatalf("read the Terraform provider request trace: %v", err)
-	}
-	var writes []string
-	collection := path.Dir(clusterPath)
-	seen := false
-	for _, line := range strings.Split(string(log), "\n") {
-		if !strings.Contains(line, "platform request:") || !strings.Contains(line, collection) {
-			continue
-		}
-		seen = seen || strings.Contains(line, clusterPath) && strings.Contains(line, "method=GET")
-		for _, method := range []string{"POST", "PATCH", "PUT", "DELETE"} {
-			if strings.Contains(line, "method="+method) {
-				name := method
-				if strings.Contains(line, clusterPath+"/scale") {
-					name += " scale"
-				}
-				writes = append(writes, name)
-			}
-		}
-	}
-	if !seen {
-		t.Fatal("the provider request trace contains no reads of the cluster under test")
-	}
-	return writes
-}
-
-func assertEmptyPoolRefusal(t *testing.T, c *cliRun, path, pool string, advice ...string) string {
-	t.Helper()
-	dir := t.TempDir()
-	c.addEnv("TF_LOG_PROVIDER", "TRACE")
-	trace := func(step string) string {
-		name := filepath.Join(dir, step+".log")
-		c.addEnv("TF_LOG_PATH", name)
-		return name
-	}
-	noWrites := func(log string) {
-		t.Helper()
-		if writes := tracedClusterWrites(t, log, path); len(writes) != 0 {
-			t.Fatalf("%s includes cluster writes: %v", filepath.Base(log), writes)
-		}
-	}
-	planLog := trace("plan")
-	const plan = "grow-empty-pool.tfplan"
-	out, code := c.runCode("plan", "-detailed-exitcode", "-out="+plan)
-	if code != 2 || !strings.Contains(out, "Warning: Cannot scale a cluster pool up from zero") {
-		t.Fatalf("the plan must warn and allow a saved update, got exit %d:\n%s", code, out)
-	}
-	mustSay(t, "the plan", out, pool, "replace the whole cluster", "positive node count at create", "This destroys the cluster and its workloads", "Apply checks the live count", "If the platform reports zero or omits the pool, apply stops before changing the cluster")
-	mustSay(t, "the plan", out, advice...)
-	noWrites(planLog)
-	applyLog := trace("apply")
-	out, code = c.runCode("apply", plan)
-	if code != 1 {
-		t.Fatalf("the saved apply must refuse, got exit %d:\n%s", code, out)
-	}
-	mustSay(t, "the apply", out, "Error: Cannot scale a cluster pool up from zero", pool,
-		"replace the whole cluster", "positive node count at create", "This destroys the cluster and its workloads", "Apply refused before changing the cluster")
-	mustSay(t, "the apply", out, advice...)
-	noWrites(applyLog)
-	return applyLog
 }
 
 type emptyPoolCase struct {

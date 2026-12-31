@@ -271,13 +271,14 @@ func (u *clusterUpdate) readback(ctx context.Context) bool {
 		)
 		return false
 	}
+	resp.Diagnostics.Append(u.confirmGrownPools(ctx, &next)...)
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, next.uid)...)
 	u.record.observeTag(next.uid, next.createToken)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 	if !resp.Diagnostics.HasError() {
 		resp.Diagnostics.Append(recordUnmanagedPoolCounts(ctx, resp.Private, next, answer.cluster)...)
 	}
-	if u.unconfirmed && next.State.ValueString() == settledState {
+	if u.unconfirmed && next.State.ValueString() == settledState && !resp.Diagnostics.HasError() {
 		resp.Diagnostics.Append(u.checkRecoveryEvidence(ctx, next, false)...)
 	}
 	if deferred, _ := deferredPoolMetadataKey.get(ctx, u.req.Private); deferred && !resp.Diagnostics.HasError() {

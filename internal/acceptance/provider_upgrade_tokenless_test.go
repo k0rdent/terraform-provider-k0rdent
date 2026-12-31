@@ -85,7 +85,6 @@ func TestUpgradeTokenlessWalkthroughs(t *testing.T) {
 			cli := newCLIRun(t)
 			id := "acc-" + check
 			t.Cleanup(func() { cancelAndRemoveFromFake(t, id) })
-			cli.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 			cli.write(fmt.Sprintf(`
 locals {
   workers = { node_count_min = 0 }
@@ -101,7 +100,7 @@ resource %q "this" {
 			cli.must("apply", "-auto-approve")
 			recorder := newPipelineRecorder(t, endpoint)
 			w := walkthroughDir{t: t, dir: cli.dir, env: append(append(quietEnviron(), matrixTestEnv(t)...), "TF_CLI_CONFIG_FILE="+cli.rc,
-				"K0RDENT_API_VERSION=v1.3.2-rc.2", "K0RDENT_ENDPOINT="+recorder.endpoint)}
+				"K0RDENT_ENDPOINT="+recorder.endpoint)}
 			if check == testmatrix.UpgradeDestroy {
 				leftover := true
 				w.destroyWithoutToken(&leftover)

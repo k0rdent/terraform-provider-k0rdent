@@ -314,10 +314,7 @@ command ignores saved Go settings. Each named test must report a pass.
    in TESTING.md has the steps and the access it needs.
 
    For v0.2.0, verify zero-to-one GPU worker growth with the reserved kind
-   pipeline fixture on API v1.3.2-rc.1. This is the first 1.3.x build that
-   supports growth from zero. The fixture expects growth and a return to zero
-   on fixed builds. On affected builds it expects a plan warning, an apply
-   refusal before any write and the separate platform failure probe.
+   pipeline fixture. The fixture expects growth and a return to zero.
    [Release testing](TESTING.md#release-checks) covers the fixture.
 
    The kind and hardware release runners create and destroy a temporary

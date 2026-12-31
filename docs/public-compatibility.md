@@ -179,9 +179,9 @@ interface.
 - An unversioned `cluster_type` stays as written, and the version the
   platform picked is in `cluster_type_resolved`.
 - Naming a different cluster type replaces the cluster.
-- On deployments that implement `upgradeCluster`, a later `available` version
-  of the same cluster type upgrades it in place, one version per step.
-  [Check deployment support before upgrading](guides/cluster-type-upgrades.md).
+- A later `available` version of the same cluster type upgrades it in place,
+  one version per step.
+  [Check the upgrade guide first](guides/cluster-type-upgrades.md).
 - Naming an earlier version normally plans with a warning and fails the
   apply before sending any writes. See
   [cluster version pins from v0.1.0](#cluster-version-pins-from-v010) for the

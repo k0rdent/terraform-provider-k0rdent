@@ -235,18 +235,6 @@ func TestSamePoolMetadataFormKeepsPriorSpelling(t *testing.T) {
 	}
 }
 
-func TestPoolMetadataUnsupportedVersions(t *testing.T) {
-	for version, want := range map[string]bool{
-		"v1.3.0": true, "1.3.1": true, "v1.3.2-rc.1": true, "v1.2.9": true,
-		"v1.3.2-rc.2": false, "v1.3.2-rc.10": false, "v1.3.2": false, "v1.3.3": false, "v1.4.0-dev.3": false,
-		"": false, "invalid": false, "v1.3": false,
-	} {
-		if got := PoolMetadataUnsupported(version); got != want {
-			t.Errorf("PoolMetadataUnsupported(%q) = %t, want %t", version, got, want)
-		}
-	}
-}
-
 func poolMetadataAttributes(t *testing.T) (labels interface{ MapValidators() []validator.Map }, taints interface{ ListValidators() []validator.List }, nested map[string]interface{ StringValidators() []validator.String }) {
 	t.Helper()
 	attrs := registeredAttributes(t)

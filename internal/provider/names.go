@@ -42,7 +42,6 @@ func EnvVar(suffix string) string {
 
 const (
 	envEndpoint         = "ENDPOINT"
-	envAPIVersion       = "API_VERSION"
 	envRegion           = "REGION"
 	envProject          = "PROJECT"
 	envOperationTimeout = "OPERATION_TIMEOUT"

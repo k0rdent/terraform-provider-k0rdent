@@ -23,9 +23,6 @@ import (
 func TestAccCluster_RealPoolMetadataProof(t *testing.T) {
 	t.Parallel()
 	c := newCLIRun(t)
-	if !realAPI {
-		c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
-	}
 	name := "acc-pool-proof-" + strings.ToLower(rand.Text())
 	path := clusterAPIPath(name)
 	ref, ids, counts := realProofPools(t)

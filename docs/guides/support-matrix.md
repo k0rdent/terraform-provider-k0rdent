@@ -49,7 +49,8 @@ Some features need a minimum Terraform version, from its changelog:
 | 0.2.0 | v1.3.3 |
 
 - The client is generated from API v1.3.3.
-- API v1.3.2 and v1.3.1 remain supported. The provider refuses to grow empty worker pools on v1.3.1.
+- The release checks run on API v1.3.3 only. A development build of 0.2.0 passed the local stack's checks on v1.3.2 on 2026-12-25. The released build isn't tested on v1.3.2 or v1.3.1.
+- Growing a worker pool from zero needs v1.3.2 or later.
 - From API v1.3.3 the platform refuses an instance group without `ssh_access` if its machines need SSH access to be set up.
 - CI checks which API version was used to compare the simulator with the platform.
 - The contract version and the provider version change separately.
@@ -64,14 +65,15 @@ notes name any hardware check that was waived or is still waiting for hardware.
 
 The API contract identifies what the client was built against. A deployment on
 that API can still lack an operation. See
-[ClusterType upgrades](cluster-type-upgrades.md) for one whose availability
-depends on the deployed build.
+[ClusterType upgrades](cluster-type-upgrades.md) for one the contract marks as
+not yet applied to some clusters.
 
 ## Version mismatches
 
 The API has no version endpoint or header for the provider to check. Ask the
-platform operator for its deployed API version. Set `api_version` on the
-provider for version-specific checks such as [scaling an empty worker pool](../resources/kubernetes_cluster.md#known-platform-limitations).
+platform operator for its deployed API version. On a platform too old for
+[growing an empty worker pool](../resources/kubernetes_cluster.md#known-platform-limitations),
+the apply fails and names the pool.
 
 ## Platforms the binary is built for
 

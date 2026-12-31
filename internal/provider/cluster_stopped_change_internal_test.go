@@ -26,14 +26,14 @@ type stoppedApply struct {
 	plan    protoPlan
 }
 
-func planOverRunning(t *testing.T, apiVersion string, target, workers int) stoppedApply {
+func planOverRunning(t *testing.T, target, workers int) stoppedApply {
 	t.Helper()
-	return planOverRunningScale(t, apiVersion, 2, target, workers)
+	return planOverRunningScale(t, 2, target, workers)
 }
 
-func planOverRunningScale(t *testing.T, apiVersion string, from, target, workers int) stoppedApply {
+func planOverRunningScale(t *testing.T, from, target, workers int) stoppedApply {
 	t.Helper()
-	run, fixture := newSavedClusterRun(t, apiVersion)
+	run, fixture := newSavedClusterRun(t)
 	fixture.versions = (&upgradeAPI{}).handler(t)
 	fixture.platform.setField("clusterType", verRef(1))
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameClusterType: str(verRef(1))})
@@ -106,18 +106,16 @@ func TestStoppedUpgradeFinishesWithTheNextApply(t *testing.T) {
 		{"three versions", 5, 2, 2},
 		{"three versions and a scale", 5, 3, 2},
 	} {
-		for _, api := range []string{"", "1.4.0"} {
-			t.Run(tc.name+"/landed after the plan/api "+api, func(t *testing.T) {
-				s := planOverRunning(t, api, tc.target, tc.workers)
-				s.fixture.settleOn(stoppedStep, 2, 2)
-				s.finishes(t, tc.target, tc.upgrades, tc.workers)
-			})
-			t.Run(tc.name+"/lands during the apply/api "+api, func(t *testing.T) {
-				s := planOverRunning(t, api, tc.target, tc.workers)
-				s.fixture.platform.interrupt = func() { s.fixture.settleOn(stoppedStep, 2, 2) }
-				s.finishes(t, tc.target, tc.upgrades, tc.workers)
-			})
-		}
+		t.Run(tc.name+"/landed after the plan", func(t *testing.T) {
+			s := planOverRunning(t, tc.target, tc.workers)
+			s.fixture.settleOn(stoppedStep, 2, 2)
+			s.finishes(t, tc.target, tc.upgrades, tc.workers)
+		})
+		t.Run(tc.name+"/lands during the apply", func(t *testing.T) {
+			s := planOverRunning(t, tc.target, tc.workers)
+			s.fixture.platform.interrupt = func() { s.fixture.settleOn(stoppedStep, 2, 2) }
+			s.finishes(t, tc.target, tc.upgrades, tc.workers)
+		})
 	}
 }
 
@@ -147,12 +145,12 @@ func TestStoppedUpgradeStopsForSomebodyElsesChange(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := planOverRunning(t, "", tc.target, 2)
+			s := planOverRunning(t, tc.target, 2)
 			tc.change(s.fixture)
 			s.refuses(t, tc.says)
 		})
 		t.Run(tc.name+", during the apply", func(t *testing.T) {
-			s := planOverRunning(t, "", tc.target, 2)
+			s := planOverRunning(t, tc.target, 2)
 			s.fixture.platform.interrupt = func() { tc.change(s.fixture) }
 			s.refuses(t, tc.says, "Upgrades are forward-only", `node pool "workers" changed since the plan`)
 		})
@@ -186,7 +184,7 @@ func TestVersionBetweenThePlannedAndTheConfigured(t *testing.T) {
 // execution to scale the cluster doesn't invalidate the version reached by the
 // interrupted upgrade.
 func TestStoppedUpgradeGoesOnAfterItsOwnScale(t *testing.T) {
-	s := planOverRunning(t, "", 5, 3)
+	s := planOverRunning(t, 5, 3)
 	s.fixture.scaleExecution = "own-scale"
 	s.fixture.settleOn(stoppedStep, 2, 2)
 	s.finishes(t, 5, 2, 3)
@@ -233,7 +231,7 @@ func TestPlannedOperationBelongsToThePlansRead(t *testing.T) {
 // caller upgrading the cluster between writes. Even if the version advances
 // toward the target, the new execution must stop the apply.
 func TestStoppedUpgradeStopsForAnotherStepBetweenItsWrites(t *testing.T) {
-	s := planOverRunning(t, "", 5, 2)
+	s := planOverRunning(t, 5, 2)
 	s.run.config = withValues(t, s.run.config, map[string]tftypes.Value{nameDisplayName: str("renamed")})
 	s.plan = s.run.plan(s.prior, s.plan.private)
 	s.fixture.settleOn(stoppedStep, 2, 2)
@@ -250,7 +248,7 @@ func TestStoppedUpgradeStopsForAnotherStepBetweenItsWrites(t *testing.T) {
 // A plan made over a settled cluster stays bound to the version it read, even
 // if the last operation is still the same one.
 func TestSettledPlanRefusesALaterVersion(t *testing.T) {
-	s := planOverRunning(t, "", 4, 2)
+	s := planOverRunning(t, 4, 2)
 	s.fixture.settleOn(stoppedStep, 1, 2)
 	s.prior, s.plan.private = s.run.read(s.prior, s.plan.private)
 	s.plan = s.run.plan(s.prior, s.plan.private)
@@ -287,7 +285,7 @@ func TestStoppedScaleThenAnotherSize(t *testing.T) {
 			"during the apply": func(s stoppedApply, settle func()) { s.fixture.platform.interrupt = settle },
 		} {
 			t.Run(tc.name+"/"+when, func(t *testing.T) {
-				s := planOverRunningScale(t, "", tc.from, tc.version, tc.workers)
+				s := planOverRunningScale(t, tc.from, tc.version, tc.workers)
 				land(s, func() { s.fixture.settleOn(tc.execution, 1, tc.live) })
 				if tc.says != "" {
 					s.refuses(t, tc.says, "changed direction at")

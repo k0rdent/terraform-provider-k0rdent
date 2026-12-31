@@ -3,12 +3,10 @@
 package acceptance
 
 import (
-	"maps"
 	"net/http"
 	"testing"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
 func TestAccPipeline_KilledUpdate(t *testing.T) { //nolint:paralleltest // real cases take turns holding capacity
@@ -39,19 +37,14 @@ func TestAccPipeline_KilledScaleFromZero(t *testing.T) { //nolint:paralleltest /
 	if !realAPI {
 		t.Parallel()
 	}
-	runKilledScale(t, "killed-scale", realOr(provider.EnvVar("API_VERSION"), "v1.3.2-rc.2"))
+	runKilledScale(t, "killed-scale")
 }
 
-func runKilledScale(t *testing.T, id, api string) {
+func runKilledScale(t *testing.T, id string) {
 	t.Helper()
 	p := newPipelineRun(t, id)
 	defer p.verifyBackend()
-	p.addEnv(provider.EnvVar("API_VERSION"), api)
-	guarded := provider.EmptyPoolScaleAffected(api)
-	start, target := 0, 1
-	if guarded {
-		start, target = 1, 2
-	}
+	const start, target = 0, 1
 	pools := p.poolsBesideACompanion(start, target)
 	uid := p.createInterruptedWriteFixture(start)
 	p.requireSettledPools("create", uid, pools)
@@ -62,9 +55,6 @@ func runKilledScale(t *testing.T, id, api string) {
 		t.Log(noReservationsScaleDown)
 	} else {
 		recovery.emptyPool(uid, pools)
-		if guarded {
-			recovery.refuseToGrowEmptyPool(uid, pools)
-		}
 	}
 	recovery.destroyRecovered(uid)
 }
@@ -200,18 +190,4 @@ func (p *pipelineRun) emptyPool(uid string, pools map[string]map[string]int) {
 	p.requireWrites(start, "scale to zero write sequence",
 		pipelineRequest{method: http.MethodPost, path: p.path + "/scale", status: http.StatusOK})
 	p.requireSettledPools("scale-to-zero", uid, pools)
-}
-
-// refuseToGrowEmptyPool plans growth the platform can't do, and leaves the
-// configuration as it was.
-func (p *pipelineRun) refuseToGrowEmptyPool(uid string, pools map[string]map[string]int) {
-	p.t.Helper()
-	old := p.observe().DisplayName
-	p.addEnv("TF_VAR_display_name", "change while growing")
-	p.setInterruptedWritePools(interruptedWriteWorkers(maps.Clone(pools), 2))
-	assertEmptyPoolRefusal(p.t, p.cliRun, p.path, accWorkerPool)
-	p.checkDisplay(uid, old)
-	p.addEnv("TF_VAR_display_name", old)
-	p.setInterruptedWritePools(pools)
-	p.requireSettledPools("refused-growth", uid, pools)
 }

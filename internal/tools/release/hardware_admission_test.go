@@ -300,8 +300,10 @@ func TestChildrenWaitForTheQuotaAsLongAsTheRunner(t *testing.T) {
 	evidenceMake(t, d, "#!/bin/sh\necho \"$ACC_REAL_PIPELINE_QUOTA_WAIT $*\" >>$RELEASE_PROOF_DIR/waits\n")
 	want := serverWait.String()
 	for name, start := range map[string]func() error{
-		"pipeline": func() error { return d.runPipelineTest(t.Context(), coreStep, pipelineTestPrefix+"AdoptBeforeDestroy") },
-		"upgrade":  func() error { return d.runHardwareUpgrade(t.Context(), upgradeStep) },
+		"pipeline": func() error {
+			return d.runPipelineTest(t.Context(), coreStep, hardwareCase{name: pipelineTestPrefix + "AdoptBeforeDestroy"})
+		},
+		"upgrade": func() error { return d.runHardwareUpgrade(t.Context(), upgradeStep) },
 	} {
 		if err := start(); err == nil {
 			t.Fatalf("the %s passed without any result", name)

@@ -13,13 +13,9 @@ The provider writes metadata before resizing pools. It sends separate requests f
 
 ### Growing a pool from zero
 
-The live cluster can omit an idle worker pool that the ClusterType lists. A missing count doesn't prove the pool is empty. Ask your operator to check the count and whether compute and the workflow worker both support growth from zero.
+Growing a pool from zero needs a platform with API v1.3.2 or later.
 
-Set `api_version` to the deployed API version with its patch number. Set it per alias or use `K0RDENT_API_VERSION` as a fallback. Provider v0.2.0 can grow empty worker pools on API v1.3.2-rc.1 and later supported 1.3.x builds. The guard applies on the 1.3 line before v1.3.2-rc.1, before v1.4.0-dev.10 on v1.4.0 development builds, and if the version is missing or invalid.
-
-On guarded builds, a plan to grow a pool warns if the last read reports zero or omits the pool. Apply sends the scale request only if it confirms a positive live count.
-
-Set a positive count when creating the cluster for every pool you'll need on a guarded version. If you need capacity in a confirmed empty pool on that version, replace the whole cluster with a positive count for that pool. This destroys the cluster and its workloads.
+After a resize, apply reads the cluster again. If the platform finished the change but the pool has fewer nodes than the plan asked for, or is missing, the apply fails and names the pool. State keeps the count the platform has, so the next plan shows the growth again.
 {{ end -}}
 {{- if .Timeouts }}
 ## Timeouts

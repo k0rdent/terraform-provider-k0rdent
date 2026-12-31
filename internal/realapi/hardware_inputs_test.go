@@ -16,7 +16,7 @@ func TestCallersTerraformSettingsStayOut(t *testing.T) {
 	}
 	settings := map[string]string{"TF_VAR_subnets": "{}", "TF_VAR_quota_checks": "false", "TF_VAR_probe_image": "sh", "TF_CLI_ARGS": "-lock=false",
 		"TF_CLI_ARGS_plan": "-refresh=false", "TF_WORKSPACE": "other", "TF_REATTACH_PROVIDERS": "{}", "TF_DATA_DIR": "/data", "TF_LOG": "off",
-		envVar("API_VERSION"): "v0", envVar("DELETE_NONEMPTY_PROJECTS"): "true", envVar("POLL_INTERVAL"): "7s"}
+		envVar("DELETE_NONEMPTY_PROJECTS"): "true", envVar("POLL_INTERVAL"): "7s"}
 	for name, value := range settings {
 		t.Setenv(name, value)
 	}

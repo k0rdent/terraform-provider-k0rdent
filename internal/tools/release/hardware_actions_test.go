@@ -44,7 +44,6 @@ func TestReleaseMakeVariablesTakeOnlyTheirValues(t *testing.T) {
 		{targetUpgradeReal, "TF_VAR_worker_counts", []string{"{}"}},
 		{targetSmokeReal, "TESTACC_REAL_PARALLEL", []string{"1"}},
 		{targetPipelineReal, "ACC_REAL_PIPELINE_TIMING", []string{"1"}},
-		{targetPipelineReal, "ACC_REAL_PIPELINE_SCALE_PROBE", []string{"0"}},
 		{"live-storage", "LIVE_KEEP", []string{"0"}},
 		{"real-api-check-hardware", "REAL_API_KEEP", []string{"0"}},
 		{"real-api-check-hardware", "REAL_API_BUILD_OFF", []string{""}},
@@ -123,7 +122,7 @@ func TestTheRunnerPassesTheTestsWaits(t *testing.T) {
 	t.Setenv("REAL_API_VERSION", "v1.3.2")
 	evidenceMake(t, d, "#!/bin/sh\necho \"$*\" >$RELEASE_PROOF_DIR/args\n")
 	run := func() (string, error) {
-		err := d.runPipelineTest(t.Context(), coreStep, pipelineTestPrefix+"AdoptBeforeDestroy")
+		err := d.runPipelineTest(t.Context(), coreStep, hardwareCase{name: pipelineTestPrefix + "AdoptBeforeDestroy"})
 		return string(readFile(t, d.directory+"/args")), err
 	}
 	if args, err := run(); err == nil || strings.Contains(args, pipelineAnswerWait) || strings.Contains(args, pipelineRefusalWait) {

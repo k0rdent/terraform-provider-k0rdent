@@ -230,7 +230,7 @@ var releaseMakeVariables = map[string]string{
 	"live-storage":            "LIVE_CONFIRM LIVE_KEEP TF_VAR_cluster_type_id TF_BIN",
 	targetFakeDrift:           "TF_BIN RUN_ID",
 	"real-api-check-hardware": "REAL_API_KEEP REAL_API_BUILD_OFF TF_VAR_worker_counts TF_BIN",
-	targetPipelineReal:        "ACC_REAL_CONFIRM K0RDENT_API_VERSION ACC_REAL_PIPELINE_SCALE_PROBE ACC_REAL_PIPELINE_TIMING ACC_REAL_PIPELINE_CREATE_TIMEOUT ACC_REAL_PIPELINE_WAIT_SECONDS ACC_REAL_PIPELINE_QUOTA_WAIT ACC_REAL_PIPELINE_ANSWER_WAIT ACC_REAL_PIPELINE_REFUSAL_WAIT TESTACC_REAL_PARALLEL TESTACC_REAL_TIMEOUT TF_BIN RUN",
+	targetPipelineReal:        "ACC_REAL_CONFIRM ACC_REAL_PIPELINE_TIMING ACC_REAL_PIPELINE_CREATE_TIMEOUT ACC_REAL_PIPELINE_WAIT_SECONDS ACC_REAL_PIPELINE_QUOTA_WAIT ACC_REAL_PIPELINE_ANSWER_WAIT ACC_REAL_PIPELINE_REFUSAL_WAIT TESTACC_REAL_PARALLEL TESTACC_REAL_TIMEOUT TF_BIN RUN",
 	"sweep":                   "SWEEP_CONFIRM SWEEP_REGION SWEEP_SNAPSHOT TF_BIN",
 	targetUpgradeKind:         "UPGRADE_CLIS UPGRADE_KEEP UPGRADE_RUN DIRS UPGRADE_EXCEPT TESTACC_FLAGS TF_BIN",
 	targetPipelineKind:        "RUN ACC_REAL_CONFIRM TF_BIN",
@@ -258,19 +258,18 @@ func releaseMakeArgs(args []string) ([]string, error) {
 // releaseMakeLiterals lists the allowed values for each variable with a fixed
 // set of choices.
 var releaseMakeLiterals = map[string][]string{
-	"UPGRADE_KEEP":                  {"1"},
-	"TESTACC_REAL_PARALLEL":         {"1"},
-	"ACC_REAL_PIPELINE_TIMING":      {"1"},
-	"LIVE_KEEP":                     {"0"},
-	"REAL_API_KEEP":                 {"0"},
-	"ACC_REAL_PIPELINE_SCALE_PROBE": {"0"},
-	"REAL_API_BUILD_OFF":            {"", buildNeedsServers},
-	"DIRS":                          {"", upgradeCluster, upgradeNetwork},
-	"UPGRADE_EXCEPT":                {"", upgradeCluster, upgradeElsewhere},
-	"UPGRADE_ONE_FULL":              {"", "1"},
-	"SWEEP_SNAPSHOT":                {"1"},
-	"UPGRADE_RUN":                   {"", testmatrix.PipelineUpgradeTest, testmatrix.PipelineUpgradeScaleTest, testmatrix.PipelineOldClusterTest},
-	"TF_VAR_worker_counts":          {"{}"},
+	"UPGRADE_KEEP":             {"1"},
+	"TESTACC_REAL_PARALLEL":    {"1"},
+	"ACC_REAL_PIPELINE_TIMING": {"1"},
+	"LIVE_KEEP":                {"0"},
+	"REAL_API_KEEP":            {"0"},
+	"REAL_API_BUILD_OFF":       {"", buildNeedsServers},
+	"DIRS":                     {"", upgradeCluster, upgradeNetwork},
+	"UPGRADE_EXCEPT":           {"", upgradeCluster, upgradeElsewhere},
+	"UPGRADE_ONE_FULL":         {"", "1"},
+	"SWEEP_SNAPSHOT":           {"1"},
+	"UPGRADE_RUN":              {"", testmatrix.PipelineUpgradeTest, testmatrix.PipelineUpgradeScaleTest, testmatrix.PipelineOldClusterTest},
+	"TF_VAR_worker_counts":     {"{}"},
 }
 
 func releaseMakeValue(name, value string) bool {
@@ -280,7 +279,7 @@ func releaseMakeValue(name, value string) bool {
 	case "LIVE_CONFIRM", "UPGRADE_REAL_CONFIRM", "ACC_REAL_CONFIRM", "SWEEP_CONFIRM":
 		// IPv6 hosts can contain brackets, including a port after the closing bracket.
 		return value == "" || releaseConfirmHost.MatchString(value)
-	case "SWEEP_REGION", "K0RDENT_API_VERSION", "TF_VAR_cluster_type_id":
+	case "SWEEP_REGION", "TF_VAR_cluster_type_id":
 		return releaseMakeAtom.MatchString(strings.TrimPrefix(value, "/"))
 	case "ACC_REAL_PIPELINE_CREATE_TIMEOUT", "TESTACC_REAL_TIMEOUT", pipelineQuotaWait, pipelineAnswerWait, pipelineRefusalWait:
 		duration, err := time.ParseDuration(value)
@@ -533,9 +532,6 @@ func (d *hardwareReleaseDriver) verifyReleaseTestLog(stage string, log io.Reader
 func (d *hardwareReleaseDriver) checkReleaseTestLine(stage, line string, required []string, passed map[string]bool) error {
 	if err := d.checkReleaseStageLine(stage, line); err != nil {
 		return err
-	}
-	if slices.Contains(required, testmatrix.PipelineScaleFromZeroTest) && len(required) == 1 && strings.Contains(line, testmatrix.EmptyPoolGuardOnly) {
-		return fmt.Errorf("%s only saw the refusal of an API that can't grow an empty pool. The growth wasn't checked", testmatrix.PipelineScaleFromZeroTest)
 	}
 	outcome, nameAndTime, ok := strings.Cut(line, ": ")
 	name, _, _ := strings.Cut(nameAndTime, " ")

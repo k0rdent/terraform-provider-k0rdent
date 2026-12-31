@@ -126,7 +126,6 @@ var inputClasses = map[attrRef]inputClass{
 	// The provider block.
 	{"provider", "", "default_tags"}:             free,
 	{"provider", "", "endpoint"}:                 free,
-	{"provider", "", "api_version"}:              free,
 	{"provider", "", "operation_timeout"}:        free,
 	{"provider", "", "poll_interval"}:            free,
 	{"provider", "", "adopt_only"}:               free,

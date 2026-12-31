@@ -10,7 +10,7 @@ import (
 )
 
 func TestClusterCreateRecordsUnmanagedPoolCountsBeforeRefresh(t *testing.T) {
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	fixture.setGPU(1)
 	null := tftypes.NewValue(run.obj, nil)
 	made := run.apply(t.Context(), null, run.plan(null, nil))
@@ -61,7 +61,7 @@ func TestV010AdoptedPoolPlanAfterRefreshGrows(t *testing.T) {
 }
 
 func TestAdoptedPoolPlanWithRefreshDisabledKeepsMissingEvidence(t *testing.T) {
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	prior, private := createSavedCluster(t, run)
 	private = withoutUnmanagedPoolEvidence(t, private)
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(2, 2)})

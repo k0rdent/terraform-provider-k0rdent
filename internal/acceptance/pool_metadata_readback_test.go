@@ -26,7 +26,6 @@ func TestAccCluster_PoolMetadataUpgradeAddsAPoolAtItsFirstVersion(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			name := "acc-pool-metadata-route-" + tc.name
 			p := newPoolRun(t, name)
-			p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 			t.Cleanup(func() { p.command("destroy", "-auto-approve") })
 			base := poolConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 1), 2)
 			p.config(base)
@@ -69,7 +68,6 @@ func TestAccCluster_PoolMetadataUpgradeSparseReadKeepsAnExistingPoolsWrite(t *te
 		t.Run(fmt.Sprintf("read-%d", omitted), func(t *testing.T) {
 			name := fmt.Sprintf("acc-pool-metadata-sparse-upgrade-%d", omitted)
 			p := newPoolRun(t, name)
-			p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 			t.Cleanup(func() {
 				p.tr.setEdit(nil)
 				p.command("destroy", "-auto-approve")
@@ -117,7 +115,6 @@ func TestAccCluster_PoolMetadataClaimRecordsTheClaimedSets(t *testing.T) {
 	t.Parallel()
 	const name = "acc-pool-metadata-claim"
 	p := newPoolRun(t, name)
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 	t.Cleanup(func() { p.command("destroy", "-auto-approve") })
 	p.config(strings.Replace(poolConfig(name, boundsVersion("gpu-chain", "dddddddd", 2), 1),
 		"node_pool = {", "create_token = \"pool-metadata-claim\"\n  node_pool = {\n    control-plane = { node_count = 1 }", 1))
@@ -146,7 +143,6 @@ func TestAccCluster_PoolMetadataSavedUpgradeRefusesChangedSets(t *testing.T) {
 	t.Parallel()
 	const name = "acc-pool-metadata-saved-upgrade"
 	p := newPoolRun(t, name)
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 	t.Cleanup(func() { p.command("destroy", "-auto-approve") })
 	from, to := boundsVersion("gpu-chain", "dddddddd", 1), boundsVersion("gpu-chain", "dddddddd", 2)
 	p.config(strings.Replace(poolConfig(name, from, 1), "node_count = 1", `node_count = 1, labels = { role = "base" }`, 1))

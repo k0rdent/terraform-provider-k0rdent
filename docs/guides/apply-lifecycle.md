@@ -52,28 +52,15 @@ apply records it and sends nothing. If there is no such cluster, the apply
 creates nothing and the destroy has nothing to delete. It needs the original
 cluster ID, region, project and token, and no import.
 
-Ask your platform operator for the full API version, including the patch
-number. Set `api_version` on the provider or use `K0RDENT_API_VERSION` as
-a fallback. With provider v0.2.0, an empty worker pool can grow on API
-v1.3.2-rc.1 and later supported 1.3.x builds. The guard applies on the 1.3 line
-before v1.3.2-rc.1 and on v1.4.0 development builds before v1.4.0-dev.10.
-Confirm that both compute and the workflow worker support growth from zero.
-The live cluster can omit an idle pool listed in the ClusterType.
+Growing a worker pool from zero needs a platform with API v1.3.2 or later.
+After a resize, apply reads the cluster again. If the platform finished the change but
+the pool has fewer nodes than planned, or is missing, the apply fails and names
+the pool. State keeps the count the platform has, so the next plan shows the
+growth again. API v1.3.1 can reject a resize with HTTP 422 if the pool has no
+bound reservation.
 
-On those versions, or if the version is missing or invalid, Terraform warns
-when you plan to grow a pool whose count is zero or missing from state.
-Apply checks the live count. If the platform reports zero or omits the
-pool, the provider stops before sending the scale request. A missing count
-doesn't prove the pool is empty. Even with a positive count, API v1.3.1 can
-reject the request with HTTP 422 if the pool has no bound reservation.
-
-If the count disappears after an earlier change such as a rename, that
-change can still take effect.
-Check the live cluster and run a fresh plan before retrying.
-
-On an affected API version, set a positive `node_count` when creating the cluster. If you need to
-replace a cluster to grow an empty pool, plan for downtime and move your
-workloads first. Replacing the cluster destroys it and its workloads.
+If a resize fails after an earlier change such as a rename, that change can
+still take effect. Check the live cluster and run a fresh plan before retrying.
 
 Project destroy now checks that the project is empty. Destroy its tenant
 resources first, or set `delete_nonempty_projects = true` in the provider

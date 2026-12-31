@@ -63,8 +63,7 @@ func linkedWindow(s string) time.Duration {
 }
 
 type Settings struct {
-	Endpoint   string
-	apiVersion string
+	Endpoint string
 
 	Region string
 
@@ -107,7 +106,6 @@ func (c CredentialSource) build() k0rdent.Credential {
 
 type blockValues struct {
 	Endpoint               string
-	APIVersion             string
 	Region                 string
 	Project                string
 	OperationTimeout       string
@@ -127,10 +125,9 @@ func resolveSettings(block blockValues, getenv func(string) string) (Settings, d
 	}
 
 	s := Settings{
-		Endpoint:   cmp.Or(strings.TrimSpace(block.Endpoint), env(envEndpoint), DefaultEndpoint),
-		apiVersion: cmp.Or(strings.TrimSpace(block.APIVersion), env(envAPIVersion)),
-		Region:     cmp.Or(strings.TrimSpace(block.Region), env(envRegion)),
-		Project:    cmp.Or(strings.TrimSpace(block.Project), env(envProject)),
+		Endpoint: cmp.Or(strings.TrimSpace(block.Endpoint), env(envEndpoint), DefaultEndpoint),
+		Region:   cmp.Or(strings.TrimSpace(block.Region), env(envRegion)),
+		Project:  cmp.Or(strings.TrimSpace(block.Project), env(envProject)),
 	}
 
 	diags.Append(validateEndpoint(s.Endpoint)...)
@@ -300,12 +297,12 @@ func validateEndpoint(endpoint string) diag.Diagnostics {
 		diags.AddError(
 			"API endpoint includes a version segment",
 			fmt.Sprintf(
-				"The endpoint contains the path segment %q, which looks like an API version.\n\n"+
+				"The endpoint's path has a segment that looks like an API version. The value isn't shown here, because it can hold a secret.\n\n"+
 					"Give the base URL only, for example %q. Operation paths — including the "+
 					"version — come from the generated client, so a version here is sent twice and "+
 					"every request 404s.\n\n"+
 					"A base path that is not a version is fine, for a landscape served under one.",
-				segment, DefaultEndpoint,
+				DefaultEndpoint,
 			),
 		)
 		return diags
@@ -432,9 +429,8 @@ func resolveCredential(env func(string) string) (CredentialSource, diag.Diagnost
 }
 
 type Meta struct {
-	Client     *k0rdent.ClientWithResponses
-	apiVersion string
-	adoptOnly  bool
+	Client    *k0rdent.ClientWithResponses
+	adoptOnly bool
 
 	Endpoint string
 

@@ -47,7 +47,6 @@ func TestAccCluster_PoolMetadataSavedUpgradeClearsOwnedTaints(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			name := "acc-pool-metadata-upgrade-clear-" + mode
 			p := newPoolRun(t, name)
-			p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 			version := func(n int) string { return boundsVersion("gpu-chain", "dddddddd", n) }
 			withTaints := strings.Replace(poolConfig(name, version(1), 1), "node_count = 1",
 				`node_count = 1, taints = [{ key = "z", effect = "NoSchedule" }, { key = "a", effect = "NoExecute" }]`, 1)
@@ -96,7 +95,6 @@ func TestAccCluster_PoolMetadataSavedUpgradeSparseReadOfAKeptPool(t *testing.T) 
 	t.Parallel()
 	const name = "acc-pool-metadata-upgrade-sparse-kept"
 	p := newPoolRun(t, name)
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 	t.Cleanup(func() {
 		p.tr.setEdit(nil)
 		p.command("destroy", "-auto-approve")
@@ -139,7 +137,6 @@ func TestAccCluster_PoolMetadataUpgradeRouteChangesBeforeDispatch(t *testing.T) 
 		t.Run(fmt.Sprintf("listed-available-%d-times", available), func(t *testing.T) {
 			name := fmt.Sprintf("acc-pool-metadata-route-change-%d", available)
 			p := newPoolRun(t, name)
-			p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 			version := func(n int) string { return boundsVersion("gpu-poolgrow-skip", "aeaeaeae", n) }
 			base := poolConfig(name, version(1), 2)
 			t.Cleanup(func() {
@@ -194,7 +191,6 @@ func TestAccCluster_PoolMetadataTaintedCreateRecordsTheReadSets(t *testing.T) {
 	t.Parallel()
 	const name = "acc-pool-metadata-tainted-create"
 	p := newPoolRun(t, name)
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 	t.Cleanup(func() { p.command("destroy", "-auto-approve") })
 	p.config(importedFailed(name, createsSlowly, "  timeouts { create = \"2s\" }\n"))
 	if code, out, _ := p.command("apply", "-auto-approve"); code != 1 {
@@ -252,7 +248,6 @@ func TestAccCluster_PoolMetadataUpgradeRetriesAfterARouteRefusal(t *testing.T) {
 	t.Parallel()
 	const name = "acc-pool-metadata-route-retry"
 	p := newPoolRun(t, name)
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 	version := func(n int) string { return boundsVersion("gpu-poolgrow", "eeeeeeee", n) }
 	base := poolConfig(name, version(1), 2)
 	t.Cleanup(func() {
@@ -328,7 +323,6 @@ func TestAccCluster_PoolMetadataSavedUpgradeReadWithoutNodePools(t *testing.T) {
 	t.Parallel()
 	const name = "acc-pool-metadata-upgrade-no-pools"
 	p := newPoolRun(t, name)
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 	t.Cleanup(func() {
 		p.tr.setEdit(nil)
 		p.command("destroy", "-auto-approve")
@@ -369,7 +363,6 @@ func TestAccCluster_PoolMetadataTaintedCreateRecordsSetsBesideAMalformedCA(t *te
 	t.Parallel()
 	const name = "acc-pool-metadata-tainted-bad-ca"
 	p := newPoolRun(t, name)
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 	t.Cleanup(func() {
 		p.tr.setEdit(nil)
 		p.command("destroy", "-auto-approve")

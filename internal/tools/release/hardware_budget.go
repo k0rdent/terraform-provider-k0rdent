@@ -14,7 +14,6 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
@@ -306,16 +305,6 @@ func hardwareScaleNodes(pools []k0rdent.ClusterTypeNodePool, e env, machines mac
 		counts[base] = 1
 	}
 	return hardwarePinnedNodes(pools, counts, machines)
-}
-
-// growingPoolNodes adds a server where the API can't grow an empty pool. The
-// test then grows one that has a server already.
-func growingPoolNodes(ctx context.Context, nodes int64) (int64, error) {
-	version, _, err := realapi.LandscapeAPIVersion(ctx)
-	if err == nil && provider.EmptyPoolScaleAffected(version) {
-		nodes++
-	}
-	return nodes, err
 }
 
 // hardwareTestNodes is a pipeline test's peak. Most hold one cluster at the

@@ -20,7 +20,6 @@ func (u *clusterUpdate) admitChange(ctx context.Context, private privateState) b
 		return false
 	}
 	return u.admitPoolMetadata(ctx) && u.admitSavedScale(ctx) &&
-		!u.refuseEmptyPoolScale(ctx, &resp.Diagnostics) &&
 		!u.r.refuseVersionChange(ctx, u.h, u.plan, u.state, private, &resp.Diagnostics)
 }
 
@@ -52,15 +51,6 @@ func (u *clusterUpdate) admitSavedScale(ctx context.Context) bool {
 		diags.AddError(staleSavedClusterScale, err.Error())
 	}
 	return !diags.HasError()
-}
-
-func (u *clusterUpdate) refuseEmptyPoolScale(ctx context.Context, diags *diag.Diagnostics) bool {
-	if !u.r.guardsEmptyPoolScale() {
-		return false
-	}
-	want, have, poolDiags := u.poolCounts(ctx, u.observed)
-	diags.Append(poolDiags...)
-	return u.r.refusePoolGrowth(want, have, diags, "Apply refused before changing the cluster.")
 }
 
 // Projection preserves a configured count when the platform omits a pool.

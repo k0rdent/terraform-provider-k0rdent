@@ -74,10 +74,8 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					exampleClusterTypeRef +
 					"`. The `/versions/{id}` segment is optional: omit it to bind the ClusterType's current " +
 					"version, include it to pin one. Both a path and an absolute URL are accepted. Changing it to " +
-					"another ClusterType replaces the cluster.\n\nCheck that your deployment supports `upgradeCluster`. API 1.3.1 " +
-					"declares the operation ahead of implementation. See [ClusterType upgrades](../guides/cluster-type-upgrades.md) for deployment requirements. " +
-					"If your deployment supports it, pin a later `available` version of the same " +
-					"ClusterType to upgrade in place. The plan counts the version steps. Apply waits after each " +
+					"another ClusterType replaces the cluster.\n\nPin a later `available` version of the same " +
+					"ClusterType to upgrade in place. See [ClusterType upgrades](../guides/cluster-type-upgrades.md), also for clusters with a hosted control plane. The plan counts the version steps. Apply waits after each " +
 					"step and skips any `draft` or `deprecated` versions in between. The update timeout bounds the " +
 					"whole apply. If a step fails, the apply stops, state records the version the cluster reached, " +
 					"and nothing is deleted. If an apply is stopped or times out during a step, apply again: it waits for that " +

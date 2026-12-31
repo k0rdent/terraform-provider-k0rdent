@@ -121,8 +121,26 @@ func checkScaleCounts(ctx context.Context, got cluster.Observation) error {
 		if target := int64(pool.NodeCount); known && current != target && (target > current) != check.growing {
 			return fmt.Errorf("the resize of pool %q changed direction at %d nodes. Check the live pool and plan again", pool.Id, current)
 		}
-		if check.requirePositive && pool.NodeCount > 0 && current <= 0 {
-			return fmt.Errorf("the last read could not confirm a positive count for pool %q. Check the live pool and plan again", pool.Id)
+	}
+	return nil
+}
+
+// A scale can report success without adding nodes. Recheck the growth on the
+// same live read that allows the shrink, including before any retry.
+func checkGrowthBeforeShrink(ctx context.Context, got cluster.Observation) error {
+	check, scaling := ctx.Value(scaleRequestKey{}).(scaleCheck)
+	if !scaling || len(check.growBeforeShrink) == 0 {
+		return nil
+	}
+	const advice = "The provider stopped the shrink. Run terraform plan and terraform apply again once the platform can add nodes"
+	live := got.SettledSizes().ByID
+	for _, pool := range check.growBeforeShrink {
+		count, present := live[pool.Id]
+		if !present {
+			return fmt.Errorf("%w. %s", omittedSavedPool(pool.Id), advice)
+		}
+		if count < int64(pool.NodeCount) {
+			return fmt.Errorf("pool %q has %d nodes after scaling to %d. %s", pool.Id, count, pool.NodeCount, advice)
 		}
 	}
 	return nil
@@ -131,9 +149,10 @@ func checkScaleCounts(ctx context.Context, got cluster.Observation) error {
 type scaleRequestKey struct{}
 
 type scaleCheck struct {
-	request                  k0rdent.ClusterScaleRequest
-	growing, requirePositive bool
-	sent                     *bool
+	request          k0rdent.ClusterScaleRequest
+	growing          bool
+	sent             *bool
+	growBeforeShrink []k0rdent.ClusterNodePoolScaleRequest
 }
 
 // The permit can find a pool at its planned count after the request was built.

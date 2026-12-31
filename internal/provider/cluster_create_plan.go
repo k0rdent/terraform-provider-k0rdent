@@ -110,13 +110,10 @@ func (r *clusterResource) planCreatePoolMetadata(ctx context.Context, config tfs
 	if source.pin == "" || mayTakeOver(ctx, config, &d) || d.HasError() {
 		return
 	}
-	// From v1.3.2-rc.2 the catalog leaves out a pool's labels or taints only
-	// when it has none, and the new cluster's pool copies that. An earlier
-	// API's catalog may not report them at all.
-	none := r.meta != nil && apiReportsPoolMetadata(r.meta.apiVersion)
+	// The catalog leaves out a pool's labels or taints only when it has none,
+	// and the new cluster's pool copies that.
 	for _, pool := range source.snapshot.NodePools {
 		if fields, ok := pending[pool.Id]; ok {
-			fields.absentIsNone = none
 			fields.fill(ctx, resp, pool)
 		}
 	}
@@ -124,7 +121,6 @@ func (r *clusterResource) planCreatePoolMetadata(ctx context.Context, config tfs
 
 type unknownPoolFields struct {
 	labels, taints bool
-	absentIsNone   bool
 }
 
 func pendingPoolMetadata(pools types.Map) map[string]unknownPoolFields {
@@ -149,17 +145,15 @@ func (r *clusterResource) createPoolSources(ctx context.Context, plan clusterMod
 
 func (fields unknownPoolFields) fill(ctx context.Context, resp *resource.ModifyPlanResponse, source template.ClusterTypeNodePool) {
 	p := path.Root(nameNodePool).AtMapKey(source.Id)
-	if fields.labels && (source.LabelsPresent || fields.absentIsNone) {
+	if fields.labels {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, p.AtName(nameLabels), nodeLabelsFromAPI(source.Labels))...)
 	}
-	if fields.taints && source.TaintsPresent {
+	if fields.taints {
 		taints := nodeTaintsFromAPI(source.Taints)
 		// Cluster reads return taints ordered by key then effect.
 		slices.SortFunc(taints, func(a, b nodeTaintModel) int {
 			return cmp.Or(cmp.Compare(a.Key.ValueString(), b.Key.ValueString()), cmp.Compare(a.Effect.ValueString(), b.Effect.ValueString()))
 		})
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, p.AtName(nameEffectiveTaints), taints)...)
-	} else if fields.taints && fields.absentIsNone {
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, p.AtName(nameEffectiveTaints), types.ListNull(nodeTaintObjectType()))...)
 	}
 }

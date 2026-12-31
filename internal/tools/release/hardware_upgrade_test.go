@@ -395,7 +395,7 @@ func TestPreviousReleaseIsNotTriedAgainElsewhere(t *testing.T) {
 	})
 	t.Run("kind", func(t *testing.T) {
 		driver, calls := previousReleaseMake(t, never, upgradePassLog())
-		if _, err := runKindReleaseStep(t.Context(), driver, "localhost", upgradeStep); err == nil || calls() != 1 {
+		if err := runKindReleaseStep(t.Context(), driver, "localhost", upgradeStep); err == nil || calls() != 1 {
 			t.Fatalf("kind returned %v after %d runs, want one failure", err, calls())
 		}
 	})
@@ -677,7 +677,7 @@ func TestRequestedChecksAreRequiredByName(t *testing.T) {
 }
 
 // The scale from zero runs on a cluster without a create token, and nothing
-// else shows that. An API that can't grow an empty pool leaves it unproven.
+// else shows that.
 func TestTheTokenlessScaleIsRequiredInFull(t *testing.T) {
 	t.Parallel()
 	const test = testmatrix.PipelineScaleFromZeroTest
@@ -694,8 +694,7 @@ func TestTheTokenlessScaleIsRequiredInFull(t *testing.T) {
 		pass:                                     "",
 		strings.Replace(pass, "PASS", "SKIP", 1): "was skipped",
 		"ok\n":                                   "did not report a passing result",
-		"    x_test.go:1: " + testmatrix.EmptyPoolGuardOnly + "workers warned and refused before any cluster write\n" + pass: "growth wasn't checked",
-		"    x_test.go:1: landscape gap no-hosts: the scale back to zero is left out\n" + pass:                               "left out",
+		"    x_test.go:1: landscape gap no-hosts: the scale back to zero is left out\n" + pass: "left out",
 	} {
 		err := new(hardwareReleaseDriver).verifyReleaseTestLog(stepPipeline, strings.NewReader(log), requiredPipelineChecks(test, nil))
 		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {

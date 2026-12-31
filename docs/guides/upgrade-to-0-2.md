@@ -172,61 +172,12 @@ State addresses stay the same. Setting `on_failed` changes only the state entry 
 sends nothing to the platform. Without it, the replacement deletes the failed
 cluster, and the new one has another UID.
 
-## `resource/k0rdent_kubernetes_cluster`
+## Clusters and worker pools
 
-Set `api_version` or `K0RDENT_API_VERSION` to the full deployed version. Choose a positive `node_count` at creation for pools you expect to grow on a guarded API version.
-
-With provider v0.2.0, an empty worker pool can grow on API v1.3.2-rc.1
-and later supported 1.3.x builds. Among v1.3.2 prereleases, only builds
-tagged `rc.N` with N at least 1 support growth. On earlier 1.3.x builds,
-apply refuses growth when the live count is zero or missing. The same guard
-applies on v1.4.0 development builds before v1.4.0-dev.10 and when the API
-version is unknown or invalid. Ask the platform operator for the full deployed version. Use a
-positive initial count on affected deployments. Check that the ClusterType
-permits that count.
-
-**Before**
-
-```hcl
-provider "k0rdent" {}
-
-resource "k0rdent_kubernetes_cluster" "training" {
-  id           = "training-01"
-  cluster_type = var.cluster_type
-
-  node_pool = {
-    workers = { node_count = 0 }
-  }
-}
-```
-
-**After**
-
-```hcl
-provider "k0rdent" {
-  api_version = "v1.3.1"
-}
-
-resource "k0rdent_kubernetes_cluster" "training" {
-  id           = "training-01"
-  cluster_type = var.cluster_type
-
-  node_pool = {
-    workers = { node_count = 1 }
-  }
-}
-```
-
-Set `api_version` to your deployment's version. The example shows an affected
-build. You can also set `K0RDENT_API_VERSION` as a default for all provider
-configurations.
-
-**State impact**
-
-State addresses and cluster identity stay the same. On an affected
-deployment, changing the desired count on an existing empty pool still
-fails at apply. Keep that pool at zero until the platform supports growing
-it. The positive count in the example applies when creating a cluster.
+Growing a worker pool from zero needs a platform with API v1.3.2 or later.
+Change `node_count` and apply. If the platform finishes the change without the
+new nodes, the apply fails and names the pool. State keeps the count the
+platform has, and the next plan shows the growth again.
 
 ### Saved plans and retries
 

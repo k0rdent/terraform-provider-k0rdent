@@ -94,7 +94,7 @@ output:
     | Through version 3, one upgrade per version, each waited out before the next. If a step fails, the apply stops there and state records the version the cluster reached.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: cluster_type_resolved node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels
+    unknown: cluster_type_resolved node_count
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null

@@ -56,7 +56,7 @@ func TestConcurrentClusterSavedPoolMembership(t *testing.T) {
 }
 
 func TestConcurrentClusterKeepsOtherGrowthWhenAnAddedPoolReachesTarget(t *testing.T) {
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	prior, private := createSavedCluster(t, run)
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(3, 2)})
 	plan := run.plan(prior, private)
@@ -69,7 +69,7 @@ func TestConcurrentClusterKeepsOtherGrowthWhenAnAddedPoolReachesTarget(t *testin
 
 func (tc savedPoolMembershipCase) check(t *testing.T) {
 	t.Helper()
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	fixture.setGPU(tc.prior)
 	priorPools := savedClusterPools(2, tc.prior)
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: priorPools})
@@ -175,7 +175,7 @@ func TestSavedPlanRejectsExistingPoolOmittedAtUpgradeReadback(t *testing.T) {
 }
 
 func TestSavedPlanRejectsExistingPoolOmittedAtSameVersionPermit(t *testing.T) {
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	prior, private := createSavedCluster(t, run)
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: workersValue(5)})
 	fixture.workersAtPermit = 3
@@ -366,7 +366,7 @@ func TestSavedPlanGrowsExistingUnmanagedPool(t *testing.T) {
 
 // A plan that adds a pool state counted before may shrink it from that count.
 func TestSavedPlanShrinksExistingUnmanagedPool(t *testing.T) {
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	fixture.setGPU(4)
 	prior, private := createSavedCluster(t, run)
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(2, 2)})
@@ -397,7 +397,7 @@ func TestSavedPlanRefusesConcurrentResizeOfExistingUnmanagedPool(t *testing.T) {
 
 func planExistingUnmanagedPoolGrowth(t *testing.T) (*protocolRun, *savedClusterFixture, tftypes.Value, protoPlan) {
 	t.Helper()
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	fixture.setGPU(1)
 	prior, private := createSavedCluster(t, run)
 	if pools := recoveryValue(t, prior, nameNodePool); !pools.Equal(workersValue(2)) {
@@ -408,7 +408,7 @@ func planExistingUnmanagedPoolGrowth(t *testing.T) (*protocolRun, *savedClusterF
 }
 
 func TestSavedPlanGrowsPlatformDefaultPool(t *testing.T) {
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	fixture.defaultGPU = true
 	fixture.setGPU(0)
 	prior, private := createSavedCluster(t, run)
@@ -423,7 +423,7 @@ func TestSavedPlanGrowsPlatformDefaultPool(t *testing.T) {
 
 func TestSavedPlanRetryAfterAddingPool(t *testing.T) {
 	t.Run("same version", func(t *testing.T) {
-		run, fixture := newSavedClusterRun(t, "1.4.0")
+		run, fixture := newSavedClusterRun(t)
 		prior, private := createSavedCluster(t, run)
 		run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(2, 2)})
 		plan := run.plan(prior, private)
@@ -443,7 +443,7 @@ func TestSavedPlanRetryAfterAddingPool(t *testing.T) {
 }
 
 func TestSavedPlanRechecksAddedPoolBeforeScaleResend(t *testing.T) {
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	prior, private := createSavedCluster(t, run)
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(2, 2)})
 	plan := run.plan(prior, private)
@@ -452,7 +452,7 @@ func TestSavedPlanRechecksAddedPoolBeforeScaleResend(t *testing.T) {
 }
 
 func TestSavedPlanRejectsRemovalWithNullPriorCount(t *testing.T) {
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	fixture.setGPU(2)
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(2, 2)})
 	prior, private := createSavedCluster(t, run)
@@ -480,7 +480,7 @@ func checkSavedPoolApply(t *testing.T, plan protoPlan, got applied, f *savedClus
 
 func newVersionedSavedClusterRun(t *testing.T) (*protocolRun, *savedClusterFixture) {
 	t.Helper()
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	fixture.versions = (&upgradeAPI{gpuPool: true}).handler(t)
 	fixture.platform.setField("clusterType", verRef(1))
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameClusterType: str(verRef(1))})
@@ -497,7 +497,7 @@ func planSavedGPUUpgrade(t *testing.T, run *protocolRun, prior tftypes.Value, pr
 
 func checkSavedPoolGrowthThenShrink(t *testing.T) {
 	t.Helper()
-	run, fixture := newSavedClusterRun(t, "1.4.0")
+	run, fixture := newSavedClusterRun(t)
 	prior, private := createSavedCluster(t, run)
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(1, 2)})
 	got := run.apply(t.Context(), prior, run.plan(prior, private))
@@ -520,7 +520,7 @@ func savedClusterPools(workers, gpu int) tftypes.Value {
 
 func (tc savedClusterCase) check(t *testing.T) {
 	t.Helper()
-	run, fixture := newSavedClusterRun(t, "")
+	run, fixture := newSavedClusterRun(t)
 	prior, private := createSavedCluster(t, run)
 	if tc.planned != "" {
 		run.config = withValues(t, run.config, map[string]tftypes.Value{nameDescription: str(tc.planned)})
@@ -548,7 +548,7 @@ func createSavedCluster(t *testing.T, run *protocolRun) (tftypes.Value, []byte) 
 	return run.read(made.state, made.private)
 }
 
-func newSavedClusterRun(t *testing.T, apiVersion string) (*protocolRun, *savedClusterFixture) {
+func newSavedClusterRun(t *testing.T) (*protocolRun, *savedClusterFixture) {
 	t.Helper()
 	k := pendingKinds()["cluster"]
 	values := k.plan(t, k.build(&Meta{}))
@@ -563,7 +563,7 @@ func newSavedClusterRun(t *testing.T, apiVersion string) (*protocolRun, *savedCl
 	fixture := &savedClusterFixture{t: t, platform: platform}
 	fixture.setPool(2)
 	configured := &protocolHandlerProvider{t: t, handler: fixture,
-		aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(map[string]string{EnvVar("API_VERSION"): apiVersion}))}}
+		aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}}
 	run := newProtocolRunWithProvider(t, "http://127.0.0.1:1", clusterResourceSuffix, values, nil, configured)
 	return run, fixture
 }

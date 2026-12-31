@@ -10,7 +10,7 @@ import (
 // family and branch order so a seed keeps exercising the same failures.
 func orderScaleReplay(m machine) {
 	families := []string{
-		"cluster-mixed-grow", "cluster-mixed-guard", "group-drop-and-grow",
+		"cluster-mixed-grow", "group-drop-and-grow",
 		"group-from-zero-refused", "group-add-replacement", "group-add-and-grow",
 		"group-missing-pool", "group-mixed-replacement", "cluster-to-zero",
 	}

@@ -81,6 +81,7 @@ func TestClusterTemplateKeepsTypeErrorsOutsideK0sConfig(t *testing.T) {
 		kind                        reflect.Kind
 	}{
 		{"standalone args", `["--debug"]`, `12345`, `12345`, reflect.Slice},
+		{"pool bounds", `"nodeCountMax":8`, `"nodeCountMax":"eight"`, `"eight"`, reflect.Int32},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := strings.Replace(legacyTemplate, tc.valid, tc.invalid, 1)

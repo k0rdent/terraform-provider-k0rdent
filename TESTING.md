@@ -226,10 +226,8 @@ under `RELEASE_PROOF_DIR`.
      a destroy whose first two answers get lost. If the platform then refuses the
      third request with a 409 or 504, a second destroy has to succeed. Each
      check reports on its own, and the step fails if any does.
-     The worker pool named by `ACC_REAL_WORKER_POOL` must allow zero nodes. On
-     API v1.3.2-rc.1 and later 1.3.x builds the test requires growth without an
-     empty-pool warning. On affected APIs the killed update grows a pool that
-     has a server, which takes one more node.
+     The worker pool named by `ACC_REAL_WORKER_POOL` must allow zero nodes.
+     The test requires growth from zero without a warning.
   5. Recovery (`pipeline-recovery`) exercises runner loss, a retry while the
      cluster is still creating and a retry after the create settled.
   6. Names and versions (`pipeline-tokens`) checks a reused name, a destroy with
@@ -1287,7 +1285,7 @@ process on loopback with basic auth.
 | Move a singleton cluster to a keyed address without replacement or a platform write | `TestAccPipeline_MoveToTheKeyedAddress` |
 | Refuse a second HTTP state's create on an occupied ID and leave the first state and cluster unchanged | `TestAccPipeline_TakenIDSecondState` |
 | Set and clear ordinary tags through saved plans, preserve the create token and UID, and get an empty re-plan after each change | `TestAccPipeline_TagChangesKeepTheCreateToken` |
-| Scale a GPU pool from zero to one and back through saved plans while preserving the CPU pool count and cluster UID. The fake success case sets `K0RDENT_API_VERSION=v1.3.2-rc.2`. The reserved kind fixture requires growth from API v1.3.2-rc.1 on the 1.3 line. On affected versions it requires the plan warning and pre-write apply refusal and records the separate platform failure probe. | `TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero` |
+| Scale a GPU pool from zero to one and back through saved plans while preserving the CPU pool count and cluster UID. No version is set anywhere, and the plan has no warning | `TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero` |
 | Finish a saved rename and scale update after runner loss without resending the accepted rename | `TestAccPipeline_KilledUpdate` |
 | Kill the update that renames a cluster and grows its empty pool, finish it from a fresh directory, then scale the pool back to zero. On hardware it's the release proof for the two cases above | `TestAccPipeline_KilledScaleFromZero` |
 | Replay the same saved apply when a DELETE or PATCH did not reach the platform | `TestAccPipeline_UnansweredWrite` |
@@ -1298,6 +1296,12 @@ process on loopback with basic auth.
 | Run the two upgrade cases below on one cluster the previous release created. Only a hardware run needs it | `TestAccPipeline_PreviousReleaseCluster` |
 | Upgrade state written by the previous release, plan it clean, set its create token, adopt it with the state gone and destroy the same UID from a saved plan | `TestAccPipeline_UpgradeFromPreviousRelease` |
 | Scale a cluster the previous release created, then set its create token, move the singleton to its keyed address and destroy the same UID in the original state | `TestAccPipeline_ScaleAClusterFromThePreviousRelease` |
+
+`make testacc` also grows a CPU-only cluster's GPU pool to one node and back
+in `TestAccCluster_GrowsAnEmptyPoolWithNothingSet`.
+`TestAccCluster_GrowthThePlatformDropsFailsTheApply` uses a platform that
+accepts the growth and settles without the node. The apply has to fail and the
+next plan has to show the growth again.
 
 On Unix, `make testacc` runs
 `TestAccInstanceGroup_RefusesInterruptedReplacementWithoutToken` with Terraform
@@ -1382,15 +1386,8 @@ pool's metadata.
   from that state with a saved plan.
 - `TestAccPipeline_ScaleAClusterFromThePreviousRelease` upgrades a `cluster/`
   of its own and requests one more worker.
-  For a pool at zero on the API 1.3 line before v1.3.2-rc.1,
-  on affected v1.4.0 development builds, or with a missing or invalid API
-  version, the plan must warn and the saved apply must refuse. The 1.3 line
-  supports growth from API v1.3.2-rc.1 onward.
-  The test checks for zero cluster writes, the original UID and an empty pool
-  before reverting the change. It then sets a create token, moves the
-  cluster to its keyed address in the same state and repeats the refusal check
-  before destroy. A separate test imports a cluster and checks the same saved
-  plan and apply with Terraform against a local read-only fixture.
+  It then sets a create token and moves the cluster to its keyed address in
+  the same state before destroy.
 - A case fails on a planned change, a changed output, a data source read
   left to apply, drift it doesn't list, and old state `show -json` under
   this build can't read: a schema version or an attribute this build
@@ -2044,8 +2041,7 @@ Five rules keep the suite fast to run and easy to trust:
 - **An empty cluster-type list in `make live-preflight`.** A pass. See
   [Seed a cluster type](#seed-a-cluster-type).
 - **`apply ... 0 worker(s)` in `make live`.** The default worker count is
-  zero. The provider refuses to grow an empty pool on API v1.3.1. Growth
-  works from API v1.3.2-rc.1 onward on the 1.3 line. See
+  zero. Growing the pool needs a platform with API v1.3.2 or later. See
   [scaling limits](docs/guides/apply-lifecycle.md).
 - **`SKIP scale` in `make live`.** With `LIVE_WORKERS=1`, the runner tries
   to grow the pool from one worker to two. API v1.3.1 requires a bound

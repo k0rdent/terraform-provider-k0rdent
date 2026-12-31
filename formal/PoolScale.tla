@@ -2,53 +2,49 @@
 EXTENDS Integers, TLC
 
 CONSTANTS Plant, DurableReplacement
-ASSUME /\ Plant \in {"none", "orphan", "double-delete", "convergence", "skip-guard",
-                     "skip-replacement", "trust-carried", "skip-warning", "early-metadata",
-                     "warn-as-zero", "write-adoption", "trust-omission", "trust-preflight", "ignore-direction",
-                     "grow-by-difference", "skip-catalog", "keep-unanswered"}
+ASSUME /\ Plant \in {"none", "orphan", "double-delete", "convergence", "skip-replacement",
+                     "write-adoption", "ignore-direction", "grow-by-difference", "skip-catalog", "keep-unanswered"}
        /\ DurableReplacement \in BOOLEAN
 
 \* A negative demand denotes a pool omitted from the new sparse configuration.
 \* Each row gives the kind, original counts, desired counts, original management
-\* of the GPU pool, whether it exists, and the cluster API's scale-from-zero gate.
-Scenario(kind, cpu, gpu, wantCPU, wantGPU, managed, exists, affected) ==
+\* of the GPU pool, and whether it exists.
+Scenario(kind, cpu, gpu, wantCPU, wantGPU, managed, exists) ==
     [kind |-> kind, cpu |-> cpu, gpu |-> gpu, wantCPU |-> wantCPU, wantGPU |-> wantGPU,
-     managed |-> managed, exists |-> exists, affected |-> affected]
+     managed |-> managed, exists |-> exists]
 
 \* Keep the original replay records stable. These extra cases pair a prior
-\* projection with a settled read. Omission persists through a retry.
-\* -1 means the prior map lacks the key. live is the underlying count,
-\* visible to apply only when confirmed. Unknown versions count as affected.
-ClusterRead(prior, live, want, confirmed, rebind, affected, cpuTarget) ==
+\* projection with a settled read. -1 means the prior map lacks the key. live
+\* is the underlying count, visible to apply only when confirmed.
+ClusterRead(prior, live, want, confirmed, cpuTarget) ==
     [kind |-> "cluster", cpu |-> 1, gpu |-> live, wantCPU |-> cpuTarget,
-     wantGPU |-> want, managed |-> prior >= 0, exists |-> TRUE, affected |-> affected,
-     prior |-> prior, confirmed |-> confirmed, rebind |-> rebind]
+     wantGPU |-> want, managed |-> prior >= 0, exists |-> TRUE,
+     prior |-> prior, confirmed |-> confirmed]
 
-\* TestSparseScaleLosesCountBeforeDispatch sees one worker at preflight
-\* and admission. Only the final GET can lose the count.
+\* Preflight and admission see one worker. Only the final GET can differ.
 SparseResize(result) ==
     [kind |-> "cluster", cpu |-> 1, gpu |-> 1, wantCPU |-> 1, wantGPU |-> 2,
-     managed |-> FALSE, exists |-> TRUE, affected |-> TRUE, prior |-> -1,
-     confirmed |-> TRUE, rebind |-> FALSE, dispatchRead |-> result]
+     managed |-> FALSE, exists |-> TRUE, prior |-> -1,
+     confirmed |-> TRUE, dispatchRead |-> result]
 
 \* Model a completed metadata PATCH on a verified UID. confirmed keeps
 \* these scenarios with the focused Go contracts, outside the scale replay.
 MetadataEdit(kind, busy) ==
     [kind |-> kind, cpu |-> 1, gpu |-> 1, wantCPU |-> 1, wantGPU |-> 1,
-     managed |-> TRUE, exists |-> TRUE, affected |-> FALSE, confirmed |-> TRUE,
+     managed |-> TRUE, exists |-> TRUE, confirmed |-> TRUE,
      metadata |-> busy, resultCPU |-> 0]
 
 \* The original growth answer is lost. The resend is refused, and a read
 \* sees either the target or a short result, whoever's growth it was.
 RefusedGrowth(result) ==
-    Scenario("group", 1, 1, 3, 1, TRUE, TRUE, FALSE) @@
+    Scenario("group", 1, 1, 3, 1, TRUE, TRUE) @@
         ("confirmed" :> TRUE @@ "refusedGrowth" :> result)
 
 \* Plan validation sees only known inputs. A replacement checks the full
 \* create configuration, while an in-place update checks changed overrides.
 \* A null-prior plan with an existing row warns. Its apply is outside this model.
 CatalogCase(kind, path, evidence, gpuTarget) ==
-    Scenario(kind, 1, 1, 2, gpuTarget, TRUE, TRUE, FALSE) @@
+    Scenario(kind, 1, 1, 2, gpuTarget, TRUE, TRUE) @@
         ("catalogPath" :> path @@ "catalogEvidence" :> evidence)
 
 CatalogOutcome(s) ==
@@ -73,29 +69,21 @@ Scenarios == {
     MetadataEdit("cluster", TRUE), MetadataEdit("group", TRUE),
     MetadataEdit("cluster", FALSE), MetadataEdit("group", FALSE),
     SparseResize("positive"),
-    SparseResize("zero"),
-    SparseResize("omitted"),
     \* The final read finds three workers. Sending the target of two would shrink the pool.
     SparseResize("reversed"),
-    \* TestEmptyPoolScaleGuardWithSparseState keeps the system pool at one.
-    ClusterRead(-1, 2, 2, TRUE,  FALSE, TRUE, 1),  \* Adopt the live count
-    ClusterRead(-1, 0, 2, TRUE,  FALSE, TRUE, 1),  \* Confirmed zero
-    ClusterRead(-1, 2, 2, FALSE, FALSE, TRUE, 1),  \* Workers omitted
-    ClusterRead(-1, 0, 1, FALSE, FALSE, TRUE, 1),  \* Import with a metadata edit
-    ClusterRead(1, 1, 2, FALSE, FALSE, TRUE, 1),  \* Carried count
-    ClusterRead(1, 1, 2, TRUE,  FALSE, TRUE, 1),  \* Same resize with live evidence
-    ClusterRead(1, 1, 1, FALSE, TRUE,  TRUE, 1),  \* Binding change alone
-    ClusterRead(1, 1, 1, FALSE, FALSE, TRUE, 2),  \* Only the confirmed CPU pool grows
-    ClusterRead(1, 1, 2, FALSE, FALSE, FALSE, 1), \* Guard disabled
-    Scenario("group",   1, 1, 1, 2, FALSE, TRUE,  FALSE), \* Add a live pool to management
-    Scenario("group",   1, 1, 2, -1, TRUE, TRUE,  FALSE), \* Drop a pool while another grows
-    Scenario("group",   1, 1, 2, 0, TRUE,  TRUE,  FALSE), \* Shrink and grow require replacement
-    Scenario("group",   1, 1, 1, 0, FALSE, TRUE,  FALSE), \* Adding a smaller live pool replaces
-    Scenario("group",   1, 0, 1, 1, TRUE,  TRUE,  FALSE), \* An empty reservation cannot grow
-    Scenario("group",   1, 0, 1, 1, FALSE, FALSE, FALSE), \* Reject a pool missing from the type
-    Scenario("cluster", 1, 1, 1, 0, TRUE,  TRUE,  TRUE),  \* Supported shrink to zero
-    Scenario("cluster", 1, 0, 2, 1, TRUE,  TRUE,  TRUE),  \* Mixed-pool guard before writes
-    Scenario("cluster", 1, 0, 2, 1, TRUE,  TRUE,  FALSE)  \* Fixed API allows the same change
+    ClusterRead(-1, 2, 2, TRUE,  1), \* Adopt the live count
+    ClusterRead(-1, 0, 2, TRUE,  1), \* Grow an unrecorded empty pool
+    ClusterRead(1, 1, 2, TRUE,  1),  \* Resize with live evidence
+    ClusterRead(1, 1, 2, FALSE, 1),  \* Resize whose last read omits the pool
+    ClusterRead(1, 1, 1, FALSE, 2),  \* Only the confirmed CPU pool grows
+    Scenario("group",   1, 1, 1, 2, FALSE, TRUE), \* Add a live pool to management
+    Scenario("group",   1, 1, 2, -1, TRUE, TRUE), \* Drop a pool while another grows
+    Scenario("group",   1, 1, 2, 0, TRUE,  TRUE), \* Shrink and grow require replacement
+    Scenario("group",   1, 1, 1, 0, FALSE, TRUE), \* Adding a smaller live pool replaces
+    Scenario("group",   1, 0, 1, 1, TRUE,  TRUE), \* An empty reservation cannot grow
+    Scenario("group",   1, 0, 1, 1, FALSE, FALSE), \* Reject a pool missing from the type
+    Scenario("cluster", 1, 1, 1, 0, TRUE,  TRUE), \* Shrink to zero
+    Scenario("cluster", 1, 0, 2, 1, TRUE,  TRUE)  \* Grow an empty pool beside another
 }
 
 VARIABLES phase, remote, scenario, intent, late, recovery, written, managed, lostOwnership, answered
@@ -121,38 +109,18 @@ TargetGPU == IF WantsGPU THEN scenario.wantGPU ELSE scenario.gpu
 MissingPool == WantsGPU /\ ~scenario.exists
 GroupEmptyRefusal == scenario.kind = "group" /\ ~MissingPool /\
                      WantsGPU /\ scenario.gpu = 0 /\ scenario.wantGPU > 0
-Prior == IF "prior" \in DOMAIN scenario THEN scenario.prior ELSE scenario.gpu
 Sparse == scenario.kind = "cluster" /\ ~scenario.managed /\ scenario.wantGPU > 0
 Confirmed == IF "confirmed" \in DOMAIN scenario THEN scenario.confirmed ELSE TRUE
-Rebind == IF "rebind" \in DOMAIN scenario THEN scenario.rebind ELSE FALSE
-\* refuseEmptyPoolScale discards a carried count on resize or upgrade.
-Have == IF Confirmed THEN remote.gpu
-        ELSE IF Sparse /\ Plant = "trust-omission" THEN scenario.wantGPU
-        ELSE IF (scenario.wantGPU # Prior \/ Rebind) /\ Plant # "trust-carried"
-             THEN 0 ELSE Prior
-Block == scenario.affected /\ scenario.wantGPU > 0 /\ Have <= 0
-\* Keep expected refusals independent of the implementation fault switches.
-MixedGuard == scenario.kind = "cluster" /\ scenario.affected /\ Confirmed /\
-              scenario.gpu = 0 /\ scenario.wantGPU > 0
-NeedsProof == scenario.affected /\ scenario.wantGPU > 0 /\ ~Confirmed /\
-              (Rebind \/ Prior # scenario.wantGPU)
 ChecksDispatch == "dispatchRead" \in DOMAIN scenario
-LosesCount == IF ChecksDispatch THEN scenario.dispatchRead \in {"zero", "omitted"} ELSE FALSE
 Reverses == IF ChecksDispatch THEN scenario.dispatchRead = "reversed" ELSE FALSE
 RefusedResend == "refusedGrowth" \in DOMAIN scenario
-SafeRefusal == CatalogOutcome(scenario) = "refuse" \/ Reverses \/ LosesCount \/ MissingPool \/ GroupEmptyRefusal \/ MixedGuard \/ NeedsProof
+SafeRefusal == CatalogOutcome(scenario) = "refuse" \/ Reverses \/ MissingPool \/ GroupEmptyRefusal
 Matches == remote.cpu = scenario.wantCPU /\ remote.gpu = TargetGPU
 Max(a, b) == IF a > b THEN a ELSE b
 \* This model covers count-only group changes. The provider sends grown pools only
 \* (resource_instance_group.go#retainedPoolChanges), and the fake refuses a size at or
 \* below the settled count with 422 (fakeapi/main.go#state.scaleInstanceGroup).
 Shrinks == scenario.kind = "group" /\ (remote.cpu > scenario.wantCPU \/ remote.gpu > TargetGPU)
-
-PlanPhase ==
-    IF ~scenario.affected \/ scenario.wantGPU <= 0 \/ Plant = "skip-warning"
-    THEN "preflight"
-    ELSE IF Prior < 0 /\ Plant # "warn-as-zero" THEN "conditional"
-         ELSE IF Prior <= 0 THEN "warned" ELSE "preflight"
 
 Plan ==
     /\ phase = "plan"
@@ -163,30 +131,25 @@ Plan ==
                    [] remote.uid = 2 /\ lostOwnership /\ ~DurableReplacement -> "refuse"
                    [] remote.state # "active" -> "none"
                    [] MissingPool -> "refuse"
-                   [] ~Sparse /\ Matches /\ ~Rebind -> "none"
+                   [] ~Sparse /\ Matches -> "none"
                    [] scenario.kind = "group" /\ WantsGPU /\ remote.gpu > TargetGPU /\
                       (Plant # "skip-replacement" \/ remote.cpu >= scenario.wantCPU) -> "delete"
                    [] OTHER -> "scale"
     /\ phase' = CASE CatalogOutcome(scenario) = "warn" -> "plan-only"
                    [] intent' = "refuse" -> "refused"
-                   [] intent' = "scale" /\ scenario.kind = "cluster" -> PlanPhase
+                   [] intent' = "scale" /\ scenario.kind = "cluster" -> "preflight"
                    [] intent' # "none" -> "send"
                    [] remote.state = "active" -> "commit"
                    [] OTHER -> "observe"
     /\ UNCHANGED <<remote, scenario, late, recovery, written, managed, lostOwnership, answered>>
 
 Preflight ==
-    /\ phase \in {"warned", "conditional", "preflight"}
-    /\ intent' = CASE Block /\ Plant # "skip-guard" -> "refuse"
-                   [] Sparse /\ Confirmed /\ Matches /\ Plant # "write-adoption" -> "none"
-                   [] OTHER -> "scale"
-    /\ phase' = CASE intent' = "refuse" -> "refused"
-                  [] intent' = "none" -> "commit"
+    /\ phase = "preflight"
+    /\ intent' = IF Sparse /\ Confirmed /\ Matches /\ Plant # "write-adoption" THEN "none" ELSE "scale"
+    /\ phase' = CASE intent' = "none" -> "commit"
                   [] intent' = "scale" /\ ChecksDispatch -> "admission"
                   [] OTHER -> "send"
-    \* A premature PATCH still counts if the scale itself never reaches the API.
-    /\ written' = (written \/ (Plant = "early-metadata" /\ ~Confirmed /\ scenario.gpu = 0))
-    /\ UNCHANGED <<remote, scenario, late, recovery, managed, lostOwnership, answered>>
+    /\ UNCHANGED <<remote, scenario, late, recovery, written, managed, lostOwnership, answered>>
 
 \* Admission still sees the preflight count. Read again before any write.
 Admission ==
@@ -196,12 +159,8 @@ Admission ==
 
 DispatchRead ==
     /\ phase = "reread"
-    /\ LET confirmed == scenario.dispatchRead # "omitted"
-           count == CASE scenario.dispatchRead = "zero" -> 0
-                      [] scenario.dispatchRead = "reversed" -> 3
-                      [] OTHER -> remote.gpu
-           sameDirection == count <= scenario.wantGPU \/ Plant = "ignore-direction"
-           allow == (Plant = "trust-preflight" /\ LosesCount) \/ (confirmed /\ count > 0 /\ sameDirection)
+    /\ LET count == IF scenario.dispatchRead = "reversed" THEN 3 ELSE remote.gpu
+           allow == count <= scenario.wantGPU \/ Plant = "ignore-direction"
        IN /\ phase' = IF allow THEN "send" ELSE "refused"
           /\ intent' = IF allow THEN "scale" ELSE "refuse"
     /\ UNCHANGED <<remote, scenario, late, recovery, written, managed, lostOwnership, answered>>
@@ -372,7 +331,7 @@ Next == ClientStep \/ LoseAnswer \/ Interrupt \/ KeepInterruptedReplacement \/ R
 Spec == Init /\ [][Next]_vars /\ WF_vars(ClientStep) /\ WF_vars(FinishOperation) /\ WF_vars(FinishDelete)
 
 TypeOK ==
-    /\ phase \in {"plan", "warned", "conditional", "preflight", "admission", "reread", "send", "wire", "observe", "commit",
+    /\ phase \in {"plan", "preflight", "admission", "reread", "send", "wire", "observe", "commit",
                   "stopped", "done", "refused", "plan-only", "metadata-readback", "growth-answer", "growth-resend", "growth-readback", "growth-correction", "growth-send"}
     /\ remote \in [state : {"active", "scaling", "deleting", "absent", "creating"},
                    uid : 0..2, cpu : 0..7, gpu : 0..2, admissions : 0..3, deletes : 0..2]
@@ -389,27 +348,22 @@ NoOrphan == /\ remote.state = "absent" => remote.cpu = 0 /\ remote.gpu = 0
             /\ remote.uid = 2 /\ lostOwnership => DurableReplacement
 NoDoubleDelete == remote.deletes <= 1
 NoWriteAfterReversal == Reverses => ~written /\ remote.admissions = 0
-NoWriteAfterCountLoss == LosesCount => ~written /\ remote.admissions = 0
 NoGrowthPastTarget == RefusedResend => remote.cpu <= scenario.wantCPU
 NoWriteAfterCatalogRefusal == CatalogOutcome(scenario) = "refuse" =>
     ~written /\ remote.admissions = 0 /\ remote.deletes = 0
 ExistingCreatePlanOnly == CatalogOutcome(scenario) = "warn" =>
     phase \in {"plan", "plan-only"} /\ intent = "none" /\ ~written /\ remote.admissions = 0 /\ remote.deletes = 0
 KeptReplacementAnswered == phase = "stopped" /\ intent = "create" /\ remote.uid = 2 /\ ~lostOwnership => answered
-GuardBeforeWrites == (MixedGuard \/ NeedsProof \/ MissingPool) => ~written
-PlanWarning == phase \in {"warned", "conditional", "preflight"} =>
-    /\ ((phase = "conditional") <=> (Sparse /\ scenario.affected))
-    /\ ((phase = "warned") <=> (scenario.kind = "cluster" /\ scenario.affected /\ scenario.managed /\
-                              Prior = 0 /\ scenario.wantGPU > 0))
+NoWriteForMissingPool == MissingPool => ~written
 AdoptionWithoutWrites == Sparse /\ Confirmed /\ scenario.gpu = scenario.wantGPU /\
-                         scenario.cpu = scenario.wantCPU /\ ~Rebind => ~written
-\* A guarded update must still reach apply, even when the plan warns.
-PlanContinues == [][(phase = "plan" /\ (MixedGuard \/ NeedsProof \/ Sparse) /\ phase' # "stopped")
-                    => IF ChecksDispatch /\ written /\ phase' = "plan"
+                         scenario.cpu = scenario.wantCPU => ~written
+\* A plan for a pool that state doesn't record must still reach apply.
+PlanContinues == [][(phase = "plan" /\ Sparse /\ phase' # "stopped")
+                    => IF written /\ phase' = "plan"
                        THEN FinishOperation \/ DeliverLate
-                       ELSE IF ChecksDispatch /\ written /\ remote.state = "scaling"
+                       ELSE IF written /\ remote.state = "scaling"
                        THEN phase' = "observe" /\ intent' = "none"
-                       ELSE phase' \in {"warned", "conditional", "preflight"}]_vars
+                       ELSE phase' = "preflight"]_vars
 ProjectionMatches == phase = "done" =>
     IF MetadataOnly THEN scenario.resultCPU = scenario.wantCPU ELSE Matches /\ managed = WantsGPU
 MetadataLeavesResizeAlone == MetadataOnly =>

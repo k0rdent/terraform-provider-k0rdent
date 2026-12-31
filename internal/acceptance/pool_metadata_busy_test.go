@@ -108,7 +108,6 @@ func TestAccCluster_PoolMetadataSavedUpgradeWaitsOutAChangeToAKeptSet(t *testing
 	t.Parallel()
 	const name = "acc-pool-metadata-saved-upgrade-busy"
 	p := newPoolRun(t, name)
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 	t.Cleanup(func() {
 		p.tr.setIntercept(nil)
 		p.command("destroy", "-auto-approve")
@@ -146,7 +145,6 @@ func TestAccCluster_PoolMetadataUpgradeWaitCountsAgainstTheUpdateTimeout(t *test
 func testPoolUpgradeSharedWait(t *testing.T) {
 	const name, held = "acc-pool-metadata-upgrade-wait-timeout", 6 * time.Second
 	p := newPoolRun(t, name)
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 	t.Cleanup(func() {
 		p.tr.setIntercept(nil)
 		p.tr.setEdit(nil)
@@ -408,7 +406,6 @@ func TestAccCluster_PoolMetadataSavedUpgradeRechecksKeptSetsBeforeDispatch(t *te
 func savedPoolUpgrade(t *testing.T, name, timeout string) *poolRun {
 	t.Helper()
 	p := newPoolRun(t, name)
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2")
 	t.Cleanup(func() {
 		p.tr.setEdit(nil)
 		p.tr.setIntercept(nil)

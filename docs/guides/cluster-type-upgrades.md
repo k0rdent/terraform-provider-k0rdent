@@ -7,11 +7,21 @@ description: |-
 
 # ClusterType upgrades
 
-The API v1.3.2 contract
-declares `upgradeCluster` and marks it "Not yet applied: declared ahead of its implementation."
-Ask your platform operator whether the deployed build supports it before
-planning an in-place upgrade. See the [support matrix](support-matrix.md)
-for release pairings tested on hardware.
+The platform API has `upgradeCluster` from v1.3.0, and the provider uses it to
+move a running cluster to a later version of its ClusterType.
+
+The API v1.3.3 contract describes upgrades for clusters with a hosted
+control plane as declared ahead of implementation. If
+your ClusterType uses one, ask your platform operator whether its clusters can
+be upgraded.
+
+Release checks exercise an upgrade on a local stack running the real API.
+The hardware checks also upgrade a cluster when its ClusterType has more
+than one available version. See the release notes for the hardware result.
+The local stack has no servers, so it can't measure upgrade times or show
+whether an upgrade reprovisions a server. Ask your platform operator what the
+next version changes before you upgrade a cluster in use. See the
+[support matrix](support-matrix.md) for how each release is tested.
 
 ## What the API declares
 
@@ -28,7 +38,8 @@ cluster reports `updating`. On success it returns to `active` bound to the
 target version. On failure it settles in `failed` with the previous version
 still bound. The operation rejects a retry from `failed` with HTTP 409.
 The declared workflow preserves node counts, reservations and network topology.
-Hosted control planes follow the same workflow and keep their HCPConfig settings.
+The contract says hosted control planes will follow the same workflow and keep
+their HCPConfig settings.
 
 ## Upgrade refusals in API v1.3.2
 
@@ -44,7 +55,7 @@ Hosted control planes follow the same workflow and keep their HCPConfig settings
 
 ## What to do in Terraform
 
-On a deployment that implements the operation, pin the next available version
+Pin the next available version
 of the same ClusterType with Kubernetes configuration. Review the plan, keep
 counts within the target pool bounds and apply. The resource reference describes
 how the provider handles multiple steps and interrupted upgrades.
@@ -64,7 +75,7 @@ with that configuration. If an older configuration sets
 `ignore_changes = [cluster_type]`, remove that setting to let Terraform act
 on later pin edits.
 
-On a deployment where the operation is unavailable, keep the existing cluster
+If a cluster can't be upgraded in place, keep the existing cluster
 on its pinned version. To move to another version, create a separate cluster
 at the target version with a different cluster ID and its own Terraform state.
 Move workloads and data before destroying the old cluster. In API v1.3.1, `createCluster` can bind a new

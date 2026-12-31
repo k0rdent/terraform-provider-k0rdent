@@ -88,6 +88,10 @@ func TestAccCluster_UpgradeKeepsNodePoolLabelsAndTaints(t *testing.T) {
 	})
 }
 
+// API v1.3.1 replaced a pool's labels and taints on an upgrade. The plan
+// expects an upgrade to keep them, so the apply records the kept sets without
+// an inconsistent result, and the next refresh records the platform's. No
+// further change is planned.
 func TestAccCluster_UpgradeOnV131ChangesNodePoolLabelsAndTaints(t *testing.T) {
 	fakeOnly(t, "it upgrades through versions with different pool metadata")
 	t.Parallel()
@@ -113,6 +117,13 @@ func TestAccCluster_UpgradeOnV131ChangesNodePoolLabelsAndTaints(t *testing.T) {
 				ConfigPlanChecks: inPlace(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", to),
+					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.workers.labels.workload"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.effective_taints.0.effect", "PreferNoSchedule"),
+				),
+			},
+			{
+				RefreshState: true,
+				Check: resource.ComposeAggregateTestCheckFunc(
 					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.labels.workload", "training"),
 					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.effective_taints.0.effect", "NoSchedule"),
 				),

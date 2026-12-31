@@ -14,15 +14,14 @@ import (
 func TestClusterUpgradeAddsPoolDuringRecovery(t *testing.T) {
 	const (
 		missingWorkers = "omitted pool \"workers\""
-		missingSystem  = "omitted pool \"system\""
+		missingSystem  = "doesn't list pool \"system\""
 	)
 	for _, tc := range []poolUpgradeCase{
-		{"active cluster", "active", true, "", false, 2, ""},
-		{"recover with default pool", creatingState, false, "", false, 2, ""},
-		{"recover with explicit pool", creatingState, true, "", false, 2, ""},
-		{"existing pool disappeared after plan", creatingState, false, "workers", false, 1, missingWorkers},
-		{"new pool still missing after upgrade", creatingState, true, "system", false, 2, missingSystem},
-		{"guarded API refuses missing count", creatingState, true, "", true, 1, "Cannot confirm the live pool count"},
+		{"active cluster", "active", true, "", 2, ""},
+		{"recover with default pool", creatingState, false, "", 2, ""},
+		{"recover with explicit pool", creatingState, true, "", 2, ""},
+		{"existing pool disappeared after plan", creatingState, false, "workers", 1, missingWorkers},
+		{"new pool still missing after upgrade", creatingState, true, "system", 2, missingSystem},
 	} {
 		t.Run(tc.name, tc.run)
 	}
@@ -33,7 +32,6 @@ type poolUpgradeCase struct {
 	initial      string
 	manageSystem bool
 	omit         string
-	guarded      bool
 	wantVersion  int
 	wantError    string
 }
@@ -51,12 +49,8 @@ func (tc poolUpgradeCase) run(t *testing.T) {
 			}
 		}
 	}
-	version := "v1.4.0-dev.10"
-	if tc.guarded {
-		version = "v1.3.1"
-	}
 	var writes []string
-	p := scaleGuardProvider(t, version, api, &writes)
+	p := recordedScaleProvider(t, api, &writes)
 	p.handler = withSystemPoolInVersionTwo(p.handler)
 	cfg := map[string]tftypes.Value{"id": str("c1"), nameClusterType: str(verRef(1)), nameNodePool: workersValue(2)}
 	cfg[onCreateTimeoutAttribute] = str(createTimeoutKeeps)

@@ -202,6 +202,5 @@ func (f *resizeOrder) resource(t *testing.T) *clusterResource {
 	}
 	meta := testClusterMeta(t, "https://test.invalid", time.Second)
 	meta.Client = client
-	meta.apiVersion = "v1.3.1"
 	return withMeta(&clusterResource{}, meta)
 }

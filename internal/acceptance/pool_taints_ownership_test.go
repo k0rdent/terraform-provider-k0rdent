@@ -247,7 +247,7 @@ func TestAccCluster_PoolTaintsOwnership(t *testing.T) {
 // A pool that never writes taints sends none and plans none, through a
 // create, a refresh, a provider-only setting, a rename and a scale.
 func taintsOmitted(s *taintsScenario) {
-	s.step(taintStep{label: "create", config: "", action: "create", taints: "null", effective: unknownPlan,
+	s.step(taintStep{label: "create", config: "", action: "create", taints: "null", effective: "null",
 		writes: []string{createBody(s.pool, "")}, platform: []string{}})
 	if code, writes := s.command("plan", "-refresh-only", "-detailed-exitcode"); code != 0 || len(writes) != 0 {
 		s.t.Errorf("refresh-only plan exited %d and sent %v", code, writes)
@@ -267,7 +267,7 @@ func taintsOmitted(s *taintsScenario) {
 // Written taints removed from the configuration are cleared by one PATCH
 // that sends only them, and the pool's labels stay.
 func taintsRemoveWritten(s *taintsScenario) {
-	s.step(taintStep{label: "create", config: "", action: "create", taints: "null", effective: unknownPlan,
+	s.step(taintStep{label: "create", config: "", action: "create", taints: "null", effective: "null",
 		writes: []string{createBody(s.pool, "")}, platform: []string{}})
 	s.step(taintStep{label: "write", config: writtenTaints, action: "update", taints: writtenJSON, effective: writtenJSON,
 		writes: []string{taintsPatch(s.name, s.pool, writtenJSON)}, platform: []string{"dedicated=cpu:NoSchedule"}})
@@ -364,7 +364,7 @@ func taintsUnknownOnCreate(s *taintsScenario) {
 // plans after it are empty.
 func taintsEmptyValue(s *taintsScenario) {
 	const valueless = `[{"effect":"NoSchedule","key":"dedicated","value":null}]`
-	s.step(taintStep{label: "create", config: "", action: "create", taints: "null", effective: unknownPlan,
+	s.step(taintStep{label: "create", config: "", action: "create", taints: "null", effective: "null",
 		writes: []string{createBody(s.pool, "")}, platform: []string{}})
 	if err := changePoolMetadataOutOfBand(s.name, `{"nodePools":[{"id":"`+s.pool+`","taints":[{"key":"dedicated","value":"","effect":"NoSchedule"}]}]}`); err != nil {
 		s.t.Fatal(err)

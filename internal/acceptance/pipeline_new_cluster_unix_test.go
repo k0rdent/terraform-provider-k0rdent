@@ -19,7 +19,6 @@ import (
 	tfjson "github.com/hashicorp/terraform-json"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
@@ -39,7 +38,6 @@ func TestAccPipeline_NewReleaseCluster(t *testing.T) { //nolint:paralleltest // 
 type newCluster struct {
 	*sharedCluster
 	turn         *hardwareturn.Turn
-	api          string
 	pools        map[string]map[string]int
 	start, grown int
 	recovered    *pipelineRun // the state the cluster gets destroyed from, nil if its recovery failed
@@ -53,9 +51,7 @@ func runNewCluster(t *testing.T, broken map[string]func(*newCluster)) {
 	p := newPipelineRun(t, "one")
 	defer p.verifyBackend()
 	n := &newCluster{turn: hardwareturn.FromEnv(), broken: broken,
-		api:           realOr(provider.EnvVar("API_VERSION"), "v1.3.2-rc.2"),
 		sharedCluster: &sharedCluster{pipelineRun: p, held: p, old: p.token, display: p.name}}
-	p.addEnv(provider.EnvVar("API_VERSION"), n.api)
 	n.configure()
 	n.uid = p.create()
 	n.tags = p.observe().Tags
@@ -91,13 +87,10 @@ func subtestNames(test string, checks []string) []string {
 }
 
 // configure sets what the create asks for: an absolute cluster type, and an
-// empty worker pool where the API can grow one.
+// empty worker pool.
 func (n *newCluster) configure() {
 	p := n.pipelineRun
 	n.grown = 1
-	if provider.EmptyPoolScaleAffected(n.api) {
-		n.start, n.grown = 1, 2
-	}
 	if realAPI {
 		var companions []string
 		if base := realOr("ACC_REAL_PIPELINE_SCALE_BASE_POOL", ""); base != "" {
@@ -273,9 +266,6 @@ func (n *newCluster) onTwoServers(t *testing.T) {
 		}
 		p.emptyPool(n.uid, n.pools)
 		n.pools = interruptedWriteWorkers(n.pools, 0)
-		if provider.EmptyPoolScaleAffected(n.api) {
-			p.refuseToGrowEmptyPool(n.uid, n.pools)
-		}
 		p.addEnv("TF_VAR_cluster_type", clusterTypeRef)
 		n.adoptOnlyOff()
 	}})
