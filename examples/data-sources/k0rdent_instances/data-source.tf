@@ -9,11 +9,12 @@ data "k0rdent_instances" "trainers" {
 }
 
 locals {
-  # Every Ethernet MAC address in the group, keyed by instance id.
+  # Ethernet MAC addresses by instance ID. `compact()` drops null and empty
+  # addresses, and `sort()` orders the remaining address strings.
   ethernet_macs = {
-    for i in data.k0rdent_instances.trainers.instances : i.id => [
+    for i in data.k0rdent_instances.trainers.instances : i.id => sort(compact([
       for nic in i.network_interfaces : nic.mac_address if nic.type == "ethernet"
-    ]
+    ]))
   }
 }
 
@@ -27,7 +28,8 @@ resource "k0rdent_file_store" "datasets" {
       type = "instanceGroup"
       network = {
         type = "ethernet"
-        # The first Ethernet MAC of the group's first host.
+        # Use the first sorted Ethernet MAC for the first host in `ids`.
+        # The group must have a host, and that host must have an Ethernet MAC.
         mac_address = local.ethernet_macs[data.k0rdent_instances.trainers.ids[0]][0]
       }
     }

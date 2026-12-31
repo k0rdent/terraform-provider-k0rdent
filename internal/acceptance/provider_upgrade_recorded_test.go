@@ -26,7 +26,7 @@ import (
 func (w walkthroughDir) applyRecorded() ([]byte, error) {
 	w.t.Helper()
 	endpointKey := provider.EnvVar("ENDPOINT")
-	recorder := newPipelineRecorder(w.t, os.Getenv(endpointKey))
+	recorder := newPipelineRecorderWith(w.t, os.Getenv(endpointKey), w.destroyReceipts != nil || hardwareSweepPath() != "", nil, func(err error) { w.t.Error(err) })
 	recorder.setResponseEdit(w.noteMade)
 	return w.withRecorder(recorder).try("apply", "-auto-approve", "-input=false")
 }
@@ -41,19 +41,31 @@ func (w walkthroughDir) paceUpgradeMints() walkthroughDir {
 }
 
 func (w walkthroughDir) withRecorder(recorder *pipelineRecorder) walkthroughDir {
+	return w.withEndpoint(recorder.endpoint)
+}
+
+func (w walkthroughDir) withEndpoint(endpoint string) walkthroughDir {
 	if w.env == nil {
 		w.env = quietEnviron()
 	}
-	w.env = append(slices.Clip(w.env), provider.EnvVar("ENDPOINT")+"="+recorder.endpoint)
+	w.env = append(slices.Clip(w.env), provider.EnvVar("ENDPOINT")+"="+endpoint)
 	return w
 }
 
 func (w walkthroughDir) noteMade(resp *http.Response) error {
-	made, err := realapi.CreatedObject(resp)
-	if err == nil && made.Kind == "cluster" && made.UID != "" {
+	record := walkthroughCreateResponse(resp)
+	made, err := realapi.CreatedObject(record)
+	resp.Body = record.Body
+	if err != nil {
+		return err
+	}
+	if made.Kind == "cluster" && made.UID != "" {
 		*w.madeUID = made.UID
 	}
-	return err
+	if w.destroyReceipts != nil && made.ID != "" && realapi.ValidSweepUID(made.UID) {
+		w.destroyReceipts.remember(resp.Request.URL, made)
+	}
+	return nil
 }
 
 // requireMade fails unless the cluster at path is the one that applyRecorded

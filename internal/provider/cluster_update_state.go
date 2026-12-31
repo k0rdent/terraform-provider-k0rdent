@@ -24,7 +24,6 @@ type clusterUpdate struct {
 	confirmedPoolCounts      map[string]int64
 	savedPoolIDs             []string
 	addedPools, removedPools []savedPoolCount
-	unmanagedPoolCountsKnown bool
 	upgradePools             *upgradePoolBase
 	sawBinding               bool
 	// built is set for a cluster marked as once active, sawActive when this
@@ -362,6 +361,7 @@ type savedPoolCount struct {
 	count             int64
 	known             bool
 	unmanagedBaseline int64
+	baselineKnown     bool
 }
 
 // updateContext starts the single budget for preflight, admission, and writes.

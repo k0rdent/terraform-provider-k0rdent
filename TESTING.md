@@ -1488,6 +1488,12 @@ pool's metadata.
   case's state, or be in `notUpgraded` with a reason for that landscape.
 - A walkthrough case is destroyed with whichever release last installed, so
   the previous release destroys what this build can't plan.
+  On hardware, `full-everything` has its own names for the store, network
+  and subnets. If its only failure is the file store and scoped reads confirm
+  the server holders are gone, the remaining directories run and the step
+  still fails. A resumed release sweeps first. If a store was removed by hand,
+  the sweep accepts the service's 404 for that address and the failed step
+  can run again.
 - `PREVIOUS=0.1.0-rc.2` selects that release from the same cache or
   registries. Accepted findings from other releases
   aren't read, so read such a run, don't gate on it.

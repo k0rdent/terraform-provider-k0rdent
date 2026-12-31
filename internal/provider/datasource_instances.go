@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"cmp"
 	"context"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
@@ -105,7 +107,9 @@ func instanceAttributes() map[string]schema.Attribute {
 			"service reports them now. Empty until the host is provisioned. An Ethernet "+
 			"interface carries `mac_address` and an InfiniBand one carries `guid`, the two "+
 			"values a `"+ResourceName(fileStoreResourceSuffix)+"` grant's "+
-			"`consumers.network` takes to narrow it to one interface.",
+			"`consumers.network` takes to narrow it to one interface. Sorted by type, MAC address, "+
+			"GUID and IP addresses. Interfaces can move when the host's network details change. "+
+			"Use a MAC address or GUID to pick a specific interface.",
 			map[string]schema.Attribute{
 				"type": computedString("`ethernet` or `infiniband`."),
 				nameMACAddress: computedString("Hardware address of an Ethernet interface, in the " +
@@ -113,7 +117,7 @@ func instanceAttributes() map[string]schema.Attribute {
 					"on InfiniBand."),
 				"guid": computedString("GUID of an InfiniBand interface, in the `0x`-prefixed " +
 					"form a file store grant's `guid` takes. Null on Ethernet."),
-				"ip_addresses": computedStringList("Addresses assigned to the interface now."),
+				"ip_addresses": computedStringList("Addresses assigned to the interface now, sorted as text."),
 			}),
 	}
 }
@@ -139,7 +143,7 @@ func instanceEntryOf(in instance.Observation) instanceEntryModel {
 	}
 	for _, nic := range derefOrNil(in.NetworkConfiguration) {
 		ips := []types.String{}
-		for _, ip := range derefOrNil(nic.IpAddresses) {
+		for _, ip := range slices.Sorted(slices.Values(derefOrNil(nic.IpAddresses))) {
 			ips = append(ips, types.StringValue(ip))
 		}
 		e.NetworkInterfaces = append(e.NetworkInterfaces, instanceInterfaceModel{
@@ -149,7 +153,30 @@ func instanceEntryOf(in instance.Observation) instanceEntryModel {
 			IPAddresses: ips,
 		})
 	}
+	slices.SortFunc(e.NetworkInterfaces, compareInstanceInterfaces)
 	return e
+}
+
+func compareInstanceInterfaces(a, b instanceInterfaceModel) int {
+	if order := cmp.Or(cmp.Compare(a.Type.ValueString(), b.Type.ValueString()),
+		compareInterfaceIdentifier(a.MacAddress, b.MacAddress), compareInterfaceIdentifier(a.GUID, b.GUID)); order != 0 {
+		return order
+	}
+	return slices.CompareFunc(a.IPAddresses, b.IPAddresses, func(a, b types.String) int {
+		return cmp.Compare(a.ValueString(), b.ValueString())
+	})
+}
+
+func compareInterfaceIdentifier(a, b types.String) int {
+	av, bv := a.ValueString(), b.ValueString()
+	switch {
+	case av == "" && bv != "", a.IsNull() && !b.IsNull():
+		return 1
+	case bv == "" && av != "", b.IsNull() && !a.IsNull():
+		return -1
+	default:
+		return cmp.Compare(av, bv)
+	}
 }
 
 func (d *instancesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {

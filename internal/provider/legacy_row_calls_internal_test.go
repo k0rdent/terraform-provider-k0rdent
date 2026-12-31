@@ -263,7 +263,7 @@ func TestLegacyWarningIsGivenOnce(t *testing.T) {
 	l, row := &legacyRows{}, legacyRow{suffix: networkResourceSuffix, values: rowValues{"id": str("n")}}
 	var said []*tfprotov6.Diagnostic
 	for _, uid := range []string{"u", "u", "v"} {
-		l.warn(&said, row, uid)
+		l.warn(&said, row, uid, nil)
 	}
 	if len(said) != 2 {
 		t.Errorf("%d warnings for two objects", len(said))

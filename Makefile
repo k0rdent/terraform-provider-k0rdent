@@ -521,7 +521,7 @@ walkthrough-api-test: ## Follow docs/guides/walkthrough-api.md against the fake,
 UPGRADE_CLIS ?= terraform tofu
 upgrade_cases := TestAccPipeline_UpgradeFromPreviousRelease|TestAccPipeline_ScaleAClusterFromThePreviousRelease
 ifneq ($(UPGRADE_REAL),1)
-upgrade_cases := $(upgrade_cases)|TestAccCluster_UpgradeFromV010KeepsPoolMetadataWithoutRefresh|TestAccCluster_UpgradeFromV010AfterExternalAdvance|TestAccKubeconfig_UpgradeMetadata|TestAccOldCluster_AFailedCheckHidesNoOther
+upgrade_cases := $(upgrade_cases)|TestAccCluster_UpgradeFromV010KeepsPoolMetadataWithoutRefresh|TestAccCluster_UpgradeFromV010AddsAnExistingPoolWithoutRefresh|TestAccCluster_UpgradeFromV010AfterExternalAdvance|TestAccKubeconfig_UpgradeMetadata|TestAccOldCluster_AFailedCheckHidesNoOther|TestAccRowWithoutUID_FromTheReleaseWarnsOfAnotherObject|TestAccNetwork_EVPNDHCPUpgradeFromV010
 endif
 .PHONY: upgrade-test
 upgrade-test: ## State from the previous release plans empty under this build, under terraform and tofu

@@ -51,7 +51,31 @@ func (r legacyRow) contradiction(live legacyRow, seen *legacyAnswer) error {
 			return fmt.Errorf("its `%s` differs from the one in state, and that can't change in place", name)
 		}
 	}
+	if r.suffix == securityGroupResourceSuffix && len(r.differing(live, []string{nameIngress, nameEgress})) > 0 {
+		return errLegacySecurityGroupRules
+	}
 	return nil
+}
+
+var errLegacySecurityGroupRules = errors.New("its ingress or egress rules differ from the rules in state")
+
+// legacySettings are the settings that an update can change, and that no
+// platform answer fills in by itself.
+var legacySettings = []string{nameDescription, nameDisplayName, "egress", "ingress", "tags"}
+
+// differing keeps the names whose value isn't the same in both rows. Such a
+// setting is a hint and no contradiction, because the stopped change may have
+// set it.
+func (r legacyRow) differing(other legacyRow, names []string) []string {
+	var differ []string
+	for _, name := range names {
+		mine, known := r.values[name]
+		theirs := other.values[name]
+		if known && theirs.IsFullyKnown() && !mine.Equal(theirs) {
+			differ = append(differ, name)
+		}
+	}
+	return differ
 }
 
 func (r legacyRow) wireContradiction(w *wireOwner) error {

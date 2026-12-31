@@ -10,6 +10,7 @@ func TestUpgradeSelection(t *testing.T) {
 	const upgrade = "TestAccPipeline_UpgradeFromPreviousRelease"
 	const pipeline = upgrade + "|TestAccPipeline_ScaleAClusterFromThePreviousRelease"
 	const metadata = "TestAccCluster_UpgradeFromV010KeepsPoolMetadataWithoutRefresh"
+	const addedPool = "TestAccCluster_UpgradeFromV010AddsAnExistingPoolWithoutRefresh"
 	const advance = "TestAccCluster_UpgradeFromV010AfterExternalAdvance"
 	for _, cli := range []string{"terraform", "tofu"} {
 		for _, target := range []string{"test-fake-upgrade", "upgrade-test-real"} {
@@ -18,7 +19,8 @@ func TestUpgradeSelection(t *testing.T) {
 				args := []string{"-n", target, "UPGRADE_CLIS=" + cli, "TESTACC_HCL=1", "UPGRADE_TEST="}
 				if target == "test-fake-upgrade" {
 					args = append(args, "UPGRADE_REAL=1")
-					cases += "|" + metadata + "|" + advance + "|TestAccKubeconfig_UpgradeMetadata|TestAccOldCluster_AFailedCheckHidesNoOther"
+					cases += "|" + metadata + "|" + addedPool + "|" + advance + "|TestAccKubeconfig_UpgradeMetadata|TestAccOldCluster_AFailedCheckHidesNoOther|TestAccRowWithoutUID_FromTheReleaseWarnsOfAnotherObject" +
+						"|TestAccNetwork_EVPNDHCPUpgradeFromV010"
 					mode = "upgrade-test ACC_REAL_CONFIRM= UPGRADE_REAL=\n"
 				}
 				code, out := runReleaseTool(t, root, "make", args...)

@@ -474,18 +474,37 @@ func (up upgradeRun) workDir(t *testing.T) string {
 func (up upgradeRun) runWalkthroughs(t *testing.T, cover func(*tfjson.State)) int {
 	t.Helper()
 	ran := 0
+	var stores []string
 	// Walkthrough lists and outputs read resources across the landscape.
 	for _, dir := range up.dirs {
+		job := up.walkthroughWithOwnNetwork(dir)
+		var fileStoreFailure bool
 		passed := t.Run("walkthrough/"+dir, func(t *testing.T) {
-			up.walkthroughCase(t, dir, cover)
+			job.walkthroughCase(t, dir, cover, &fileStoreFailure)
 			if !t.Skipped() {
 				ran++
 			}
 		})
-		// Run returns after cleanup. A failure can leave resources behind.
-		if !passed && up.landscape != landscapeFake {
-			break
+		// Run returns after cleanup. Only a confirmed file-store failure can
+		// leave the parent failed while the next hardware directory runs.
+		if passed || up.landscape == landscapeFake {
+			continue
 		}
+		if !fileStoreFailure {
+			if len(stores) > 0 {
+				t.Logf("what the walkthroughs built may still be there after %s", strings.Join(stores, ", "))
+			}
+			return ran
+		}
+		store, err := job.checkWalkthroughFileStore(t, dir)
+		if err != nil {
+			t.Errorf("%s after %s failed: %v", realapi.WalkthroughCleanupUnconfirmed, store, err)
+			return ran
+		}
+		stores = append(stores, store)
+	}
+	if len(stores) > 0 {
+		up.reportWalkthroughFileStores(t, stores)
 	}
 	return ran
 }
@@ -495,7 +514,7 @@ func (up upgradeRun) runWalkthroughs(t *testing.T, cover func(*tfjson.State)) in
 // then this build reads its state with show -json, plans it, and destroys it.
 // Four of the commands sign in, as there. What it built is destroyed with
 // whichever release last installed, whatever happened.
-func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjson.State)) {
+func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjson.State), fileStoreFailure *bool) {
 	t.Helper()
 	w := copyWalkthrough(t, up.walkthrough, dir, up.workDir(t), upgradeEnv(dir)).paceUpgradeMints()
 	vars := up.vars(dir)
@@ -518,6 +537,7 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 	}
 	if up.landscape == landscapeHardware {
 		w.edit("main.tf", longerTimeouts)
+		w.destroyReceipts = &walkthroughDestroyReceipts{byPath: map[string]realapi.SweepObject{}}
 	}
 	if dir == "full-everything" && (merged || up.landscape == landscapeHardware) {
 		w.edit("main.tf", nameEveryGroupPool)
@@ -533,19 +553,21 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 		w.run("init", "-upgrade", "-input=false")
 	}
 	leftover := true
-	// The previous release can delete by name. The random prefix from upgradePrefix
-	// reduces the risk of a name collision.
 	t.Cleanup(func() {
 		if !leftover {
 			return
 		}
+		applyStoreFailure := *fileStoreFailure
+		*fileStoreFailure = false
 		if err := up.settleLeftover(t, dir); err != nil {
 			t.Errorf("what %s built may still be there, and nothing was destroyed: %v", dir, err)
 			return
 		}
-		if _, err := w.try("destroy", "-auto-approve", "-input=false"); err != nil {
+		output, err := w.tryCleanupDestroy(up.landscape)
+		if err != nil {
 			t.Errorf("what %s built may still be there: %v", dir, err)
 		}
+		*fileStoreFailure = applyStoreFailure && (err == nil || onlyUpgradeFileStoreError(output, err))
 	})
 	w.run("init", "-input=false")
 	if merged {
@@ -554,6 +576,7 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 	output, err := w.applyRecorded()
 	if err != nil {
 		if dir != changedWalkthrough || !failedClusterCreate(output, err) {
+			*fileStoreFailure = up.landscape == landscapeHardware && dir == "full-everything" && !t.Failed() && onlyUpgradeFileStoreError(output, err)
 			t.Fatalf("%s: %v", dir, err)
 		}
 		cleanupErr := up.confirmNothingLeft(t, w, err)
@@ -575,6 +598,7 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 	}
 	switch {
 	case dir == "full-everything" && (merged || up.landscape == landscapeHardware):
+		passedSoFar := !t.Failed()
 		step(t, testmatrix.UpgradeDestroy, func(t *testing.T) {
 			w := w
 			w.t = t
@@ -583,7 +607,11 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 				leftover = false // A refused destroy must leave the cluster for the sweep.
 				t.Fatalf("nothing was destroyed: %v", err)
 			}
-			w.destroyWithoutToken(&leftover)
+			output, err := w.destroyWithoutToken(&leftover)
+			if err != nil {
+				*fileStoreFailure = up.landscape == landscapeHardware && passedSoFar && onlyUpgradeFileStoreError(output, err)
+				t.Fatalf("what %s built may still be there: %v", dir, err)
+			}
 		})
 	case dir == changedWalkthrough:
 		t.Run(up.change.name, func(t *testing.T) {
@@ -651,7 +679,7 @@ func (up upgradeRun) confirmNothingLeft(t *testing.T, w walkthroughDir, createEr
 			return fmt.Errorf("the previous release's create failed: %v\nCleanup stopped: %w", createErr, err)
 		}
 	}
-	if _, err := w.try("destroy", "-auto-approve", "-input=false"); err != nil {
+	if _, err := w.tryCleanupDestroy(up.landscape); err != nil {
 		t.Fatalf("the previous release's create failed: %v\nIts destroy failed too, so a leftover may remain: %v", createErr, err)
 	}
 	if status, body := landscapeAnswer(t, path, http.StatusNotFound); !k0rdent.NewAPIError(&http.Response{StatusCode: status}, body).IsServiceNotFound() {

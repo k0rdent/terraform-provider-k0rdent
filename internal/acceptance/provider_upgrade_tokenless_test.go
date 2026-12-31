@@ -54,14 +54,21 @@ func (w walkthroughDir) resizeWithoutToken(c madeByPrevious, reservations bool) 
 
 // Run the usual cleanup as a required check. Keep the fallback cleanup until
 // the destroy command itself starts.
-func (w walkthroughDir) destroyWithoutToken(leftover *bool) {
+func (w walkthroughDir) destroyWithoutToken(leftover *bool) ([]byte, error) {
 	w.t.Helper()
 	c := upgradedCluster(w.t, w, w.fullClusterAddress())
 	path := c.path()
 	w.requireNoToken(path)
 	*leftover = false
-	w.run("destroy", "-auto-approve", "-input=false")
-	landscapeRead(w.t, path, http.StatusNotFound)
+	destroy := func() ([]byte, error) { return w.try("destroy", "-auto-approve", "-input=false") }
+	if w.destroyReceipts != nil {
+		destroy = func() ([]byte, error) { return w.tryCleanupDestroy(landscapeHardware) }
+	}
+	output, err := destroy()
+	if err == nil {
+		landscapeRead(w.t, path, http.StatusNotFound)
+	}
+	return output, err
 }
 
 // fullClusterAddress identifies the cluster in full/. Unlike v0.1.0, this
@@ -103,7 +110,9 @@ resource %q "this" {
 				"K0RDENT_ENDPOINT="+recorder.endpoint)}
 			if check == testmatrix.UpgradeDestroy {
 				leftover := true
-				w.destroyWithoutToken(&leftover)
+				if _, err := w.destroyWithoutToken(&leftover); err != nil {
+					t.Fatal(err)
+				}
 				if leftover || len(recorder.writesSince(0)) != 1 {
 					t.Fatal("expected the walkthrough to destroy its cluster")
 				}

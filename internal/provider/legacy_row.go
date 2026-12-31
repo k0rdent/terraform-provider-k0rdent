@@ -31,6 +31,9 @@ var (
 	// Core drops refresh warnings during destroy, so the destroy plan
 	// repeats the warning.
 	assumedUIDKey = privateKey[bool]{"assumed_uid", "the UID taken for a row from v0.1.0"}
+	// assumedDiffersKey carries the settings in which that object differed from
+	// the row. Only the plan can compare them with the configuration.
+	assumedDiffersKey = privateKey[[]string]{"assumed_uid_differs", "how the object taken for a row from v0.1.0 differs from it"}
 	// noUIDKey passes the missing UID marker from plan to delete for a destroy
 	// or replacement of an empty row. The delete for a tainted row doesn't
 	// receive the marker.
@@ -149,7 +152,7 @@ func (l *legacyRows) withUID(ctx context.Context, server tfprotov6.ProviderServe
 
 func (l *legacyRows) read(ctx context.Context, server tfprotov6.ProviderServer, req *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
 	ask := *req
-	ask.Private = withoutPrivateKeys(req.Private, assumedUIDKey.name)
+	ask.Private = withoutPrivateKeys(req.Private, assumedUIDKey.name, assumedDiffersKey.name)
 	row, ok := l.row(ctx, server, req.TypeName, req.CurrentState)
 	if !ok || !row.lost(ctx, req.Private) {
 		resp, err := server.ReadResource(ctx, &ask)
@@ -177,8 +180,14 @@ func (l *legacyRows) read(ctx context.Context, server tfprotov6.ProviderServer, 
 	if err != nil || protocolFailed(resp.Diagnostics) {
 		return resp, err
 	}
-	l.warn(&resp.Diagnostics, row, uid)
-	resp.Private, err = setPrivateKey(resp.Private, assumedUIDKey.name)
+	var differs []string
+	if live, exists := l.row(ctx, server, req.TypeName, resp.NewState); exists {
+		differs = row.differing(live, legacySettings)
+	}
+	l.warn(&resp.Diagnostics, row, uid, differs)
+	if resp.Private, err = setPrivateKey(resp.Private, assumedUIDKey.name); err == nil && len(differs) > 0 {
+		resp.Private, err = setPrivateValue(resp.Private, assumedDiffersKey.name, differs)
+	}
 	return resp, err
 }
 
@@ -210,11 +219,15 @@ func (l *legacyRows) plan(ctx context.Context, server tfprotov6.ProviderServer, 
 	if changes := !kept || !next.values["uid"].IsKnown(); changes && row.lost(ctx, req.PriorPrivate) && l.once(row.warningKey()) {
 		resp.Diagnostics = append(resp.Diagnostics, row.uncheckedWarning())
 	}
+	differs, _ := assumedDiffersKey.get(ctx, rawPrivate(req.PriorPrivate))
 	if kept {
+		if foreign := row.differing(next, differs); len(foreign) > 0 {
+			resp.Diagnostics = append(resp.Diagnostics, row.foreignWarning(foreign))
+		}
 		return resp, nil
 	}
 	if assumed, _ := assumedUIDKey.get(ctx, rawPrivate(req.PriorPrivate)); assumed {
-		l.warn(&resp.Diagnostics, row, row.text("uid"))
+		l.warn(&resp.Diagnostics, row, row.text("uid"), differs)
 	}
 	if row.unidentified(ctx, req.PriorPrivate) {
 		resp.PlannedPrivate, err = setPrivateKey(resp.PlannedPrivate, noUIDKey.name)
@@ -252,7 +265,7 @@ func (l *legacyRows) apply(ctx context.Context, server tfprotov6.ProviderServer,
 	}
 	resp, err := server.ApplyResourceChange(ctx, &ask)
 	if err == nil {
-		l.warn(&resp.Diagnostics, row, uid)
+		l.warn(&resp.Diagnostics, row, uid, nil)
 	}
 	return resp, err
 }
@@ -290,9 +303,9 @@ func (l *legacyRows) create(ctx context.Context, server tfprotov6.ProviderServer
 
 // warn reports once per UID that the provider assumed the live object was the
 // one recorded in state.
-func (l *legacyRows) warn(diags *[]*tfprotov6.Diagnostic, row legacyRow, uid string) {
+func (l *legacyRows) warn(diags *[]*tfprotov6.Diagnostic, row legacyRow, uid string, differs []string) {
 	if l.once("took " + uid) {
-		*diags = append(*diags, row.assumedWarning(uid))
+		*diags = append(*diags, row.assumedWarning(uid, differs))
 	}
 }
 
@@ -335,17 +348,25 @@ func (r legacyRow) uncheckedWarning() *tfprotov6.Diagnostic {
 }
 
 func (r legacyRow) refusal(why error) *tfprotov6.Diagnostic {
+	recovery := "The next refresh tries again. If the object is yours, run " + removeRowCommand + " and import it. If it isn't, only run the state removal command."
+	if errors.Is(why, errLegacySecurityGroupRules) {
+		recovery = "Run " + removeRowCommand + " to forget the group. If you've verified it's yours, keep the resource in the configuration and run " +
+			shellCommands("terraform import '<address>' '<region>/<project>/<id>'") + ". Then make a new plan or run `terraform destroy`. Otherwise, remove the resource from the configuration."
+	}
 	return &tfprotov6.Diagnostic{
 		Severity: tfprotov6.DiagnosticSeverityWarning,
 		Summary:  "Could not recover a row from v0.1.0",
 		Detail: fmt.Sprintf("Provider v0.1.0 was stopped during a change and left %q in state without its UID. "+
 			"The object under that ID can't be taken for it: %s.\n\nThe provider won't change or delete the object. "+
-			"The next refresh tries again. If the object is yours, run `terraform state rm '<address>'` and import it. If it isn't, only run `terraform state rm '<address>'`.",
-			r.objectID(), why),
+			"%s", r.objectID(), why, recovery),
 	}
 }
 
-func (r legacyRow) assumedWarning(uid string) *tfprotov6.Diagnostic {
+func (r legacyRow) assumedWarning(uid string, differs []string) *tfprotov6.Diagnostic {
+	hint := ""
+	if len(differs) > 0 {
+		hint = fmt.Sprintf("\n\nState recorded another value for its %s. The stopped change can have set the new value, or this is another object.", quotedNames(differs))
+	}
 	return &tfprotov6.Diagnostic{
 		Severity: tfprotov6.DiagnosticSeverityWarning,
 		Summary:  "Took the object under this ID for the one in state",
@@ -353,9 +374,26 @@ func (r legacyRow) assumedWarning(uid string) *tfprotov6.Diagnostic {
 			"The object under that ID matches everything state recorded that can't change in place, so the "+
 			"provider takes it for the same one and records its UID, %s. If someone deleted the original since then and "+
 			"made another with the same ID and settings, this is theirs. In that case, don't apply. "+
-			"Run `terraform state rm '<address>'` instead.", r.objectID(), uid),
+			"Run "+removeRowCommand+" instead.%s", r.objectID(), uid, hint),
 	}
 }
+
+// foreignWarning names the settings that neither state nor the configuration
+// explains. The stopped change would have left one of those two values.
+func (r legacyRow) foreignWarning(names []string) *tfprotov6.Diagnostic {
+	return &tfprotov6.Diagnostic{
+		Severity: tfprotov6.DiagnosticSeverityWarning,
+		Summary:  "The object under this ID may not be yours",
+		Detail: fmt.Sprintf("Provider v0.1.0 was stopped during a change and left %q in state without its UID. For the %s of the object under that ID, "+
+			"the platform has a value that is neither in state nor in the configuration. Someone may have deleted your object and made this one. "+
+			"It's also possible that the configuration, or the object itself, was edited after the stopped run.\n\n"+
+			"Check whose object it is before you apply. This plan changes or replaces it, and a later destroy deletes it. "+
+			"If it isn't yours, run "+removeRowCommand+". Then choose another `id`, or take the resource out of the configuration.",
+			r.objectID(), quotedNames(names)),
+	}
+}
+
+func quotedNames(names []string) string { return "`" + strings.Join(names, "`, `") + "`" }
 
 func protocolFailed(diags []*tfprotov6.Diagnostic) bool {
 	for _, d := range diags {

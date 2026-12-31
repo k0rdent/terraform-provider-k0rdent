@@ -120,16 +120,3 @@ func RecordSweepCreateAnswer(resp *http.Response) error {
 	}
 	return nil
 }
-
-// BindSweepRecorder gives the run a private path on its loopback recorder.
-func BindSweepRecorder(handler http.Handler) (string, http.Handler) {
-	prefix := "/sweep-" + rand.Text()
-	stripped := http.StripPrefix(prefix, handler)
-	return prefix, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if !strings.HasPrefix(req.URL.EscapedPath(), prefix+"/") {
-			http.Error(w, "request refused by the sweep recorder", http.StatusForbidden)
-			return
-		}
-		stripped.ServeHTTP(w, req)
-	})
-}

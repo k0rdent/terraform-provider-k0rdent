@@ -247,22 +247,30 @@ func newPipelineRecorder(t *testing.T, upstreamURL string) *pipelineRecorder {
 
 func newPipelineRecorderWithGuard(t *testing.T, upstreamURL string, guard func(*http.Request) error) *pipelineRecorder {
 	t.Helper()
-	return newPipelineRecorderWith(t, upstreamURL, guard, func(err error) { t.Error(err) })
+	return newPipelineRecorderWith(t, upstreamURL, hardwareSweepPath() != "" || guard != nil, guard, func(err error) { t.Error(err) })
 }
 
 func newPipelineRecorderWithReporter(t *testing.T, upstreamURL string, lost func(error)) *pipelineRecorder {
 	t.Helper()
-	return newPipelineRecorderWith(t, upstreamURL, nil, lost)
+	return newPipelineRecorderWith(t, upstreamURL, hardwareSweepPath() != "", nil, lost)
 }
 
-func newPipelineRecorderWith(t *testing.T, upstreamURL string, guard func(*http.Request) error, lost func(error)) *pipelineRecorder {
+func newPipelineRecorderWith(t *testing.T, upstreamURL string, private bool, guard func(*http.Request) error, lost func(error)) *pipelineRecorder {
+	t.Helper()
+	return newPipelineProxy(t, upstreamURL, private, true, guard, lost)
+}
+
+func newPipelineProxy(t *testing.T, upstreamURL string, private, recordsSweep bool, guard func(*http.Request) error, lost func(error)) *pipelineRecorder {
 	t.Helper()
 	upstream, err := url.Parse(upstreamURL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	recorder := &pipelineRecorder{lost: lost}
-	list := pipelineSweepList(upstream)
+	var list realapi.SweepList
+	if recordsSweep {
+		list = pipelineSweepList(upstream)
+	}
 	answerLimit := max(harnessCallLimit, createAnswerWait(t))
 	proxy := &httputil.ReverseProxy{
 		Rewrite:        func(req *httputil.ProxyRequest) { req.SetURL(upstream) },
@@ -270,7 +278,7 @@ func newPipelineRecorderWith(t *testing.T, upstreamURL string, guard func(*http.
 		ModifyResponse: recorder.recordResponse,
 		ErrorHandler:   recorder.recordProxyError,
 	}
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if !pipelineRecorderClient(req) {
 			http.Error(w, "the pipeline recorder serves only its own loopback host and doesn't serve browsers", http.StatusForbidden)
 			return
@@ -314,12 +322,12 @@ func newPipelineRecorderWith(t *testing.T, upstreamURL string, guard func(*http.
 			return
 		}
 		proxy.ServeHTTP(w, tracked)
-	}))
+	})
 	var prefix string
-	if list.Path != "" {
-		prefix, server.Config.Handler = realapi.BindSweepRecorder(server.Config.Handler)
+	if private {
+		prefix, handler = realapi.ProtectSweepRecorder(handler)
 	}
-	server.Start()
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	recorder.origin = server.URL
 	recorder.endpoint = recorder.origin + prefix

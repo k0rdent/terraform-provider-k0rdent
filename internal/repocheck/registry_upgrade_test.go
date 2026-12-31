@@ -42,3 +42,17 @@ func TestRegistryMinorUpgradeCoversBreakingChanges(t *testing.T) {
 		}
 	}
 }
+
+func TestRegistryUpgradeDescribesInfiniBandRollback(t *testing.T) {
+	root := repoRoot(t)
+	page := requirePageText(t, root, "docs/guides/upgrade-to-1-0.md")
+	for _, want := range []string{
+		"set both `infiniband.index0` and `infiniband.ip_over_ib` when you create it",
+		"Keep the workspace on v0.2.0",
+		"restore the v0.2.0 configuration, version constraint, and lock file",
+	} {
+		if !strings.Contains(strings.Join(strings.Fields(page), " "), want) {
+			t.Errorf("the upgrade guide must say %q", want)
+		}
+	}
+}

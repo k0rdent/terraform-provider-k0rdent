@@ -166,16 +166,24 @@ explicit permission denial, a refused write and a refresh still fail at once.
 
 v0.1.0 loses the object's recorded UID when a pipeline sends SIGTERM to
 Terraform and the provider together during a change. SIGKILL can do the same.
-v0.2.0 recovers such a row in the next plan, apply or destroy. You don't have to
-go back to v0.1.0 or import anything.
+v0.2.0 can recover such a row in the next plan, apply, or destroy.
 
 The provider reads the object under the row's ID and compares it with
 everything the row recorded that can't change in place, such as the VPC, the
-cluster type or the share type. If it all matches, the provider records the
+cluster type or the share type. For security groups, it also checks the saved
+ingress and egress rules. If it all matches, the provider records the
 object's UID and warns "Took the object under this ID for the one in state".
 Read that warning before you apply. If someone deleted your object after the
 stopped run and made another with the same ID and the same settings, the
 provider can't tell the two apart.
+
+v0.1.0 recorded no creation time or version that could tell them apart either.
+The provider names the settings that can change in place and aren't as state
+recorded them, for example a display name. If a value is neither in state nor in
+the configuration, the plan warns "The object under this ID may not be yours".
+With `ignore_changes` on that setting, the plan only names it.
+A plan with `-refresh=false` can't compare anything, so make one with a refresh
+before you apply or destroy.
 
 If something differs, or the object has a create token that v0.1.0 doesn't
 write, the provider doesn't change or delete it and gives the reason. If the
@@ -248,6 +256,22 @@ Use the `self_link` of the `k0rdent_address_pool` data source, for example
 `address_pool = data.k0rdent_address_pool.tenant.self_link`. You can also write
 the path itself, `/v1/regions/us-texas-1/networking/address-pools/tenant`. The
 same path with `compute` instead of `networking` works too.
+
+## File store grants to one network interface
+
+Both instance data sources now sort a host's `network_interfaces` and their IP
+addresses. The v0.1.0 example of `k0rdent_instances` took the first Ethernet
+interface. After upgrading, that expression selects the lowest MAC address.
+The current example also selects the lowest address and skips empty addresses.
+
+Check the first plan after upgrading if you use the v0.1.0 expression:
+
+- If the interface you granted has the host's lowest MAC address, the plan shows no
+  change.
+- If it doesn't, the plan shows an in-place update of the file store that moves
+  the grant to the interface with the lowest address. The old interface then loses
+  its access. To keep the grant where it is, set `mac_address` to the value it has
+  now, as `terraform state show` prints it.
 
 ## New plan warnings
 
