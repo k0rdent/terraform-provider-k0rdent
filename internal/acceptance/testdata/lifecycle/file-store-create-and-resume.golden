@@ -41,6 +41,7 @@ state:
     export_locations[1].server = "10.97.0.20"
     id = "lc-file-store-create-and-resume-fresh"
     on_create_timeout = null
+    planned_capacity_decrease = null
     preferred_export_location.options = "vers=4.1,hard"
     preferred_export_location.path = "/exports/lc-file-store-create-and-resume-fresh"
     preferred_export_location.protocol = "nfs"
@@ -113,6 +114,7 @@ state:
     export_locations = null
     id = "lc-file-store-create-and-resume"
     on_create_timeout = null
+    planned_capacity_decrease = null
     preferred_export_location = null
     project = "demo"
     region = "us-texas-1"
@@ -145,6 +147,7 @@ state:
     export_locations = null
     id = "lc-file-store-create-and-resume"
     on_create_timeout = null
+    planned_capacity_decrease = null
     preferred_export_location = null
     project = "demo"
     region = "us-texas-1"
@@ -184,6 +187,7 @@ state:
     export_locations = null
     id = "lc-file-store-create-and-resume"
     on_create_timeout = null
+    planned_capacity_decrease = null
     preferred_export_location = null
     project = "demo"
     region = "us-texas-1"
@@ -223,6 +227,7 @@ state:
     export_locations = []
     id = "lc-file-store-create-and-resume"
     on_create_timeout = null
+    planned_capacity_decrease = null
     preferred_export_location = null
     project = "demo"
     region = "us-texas-1"
@@ -263,6 +268,7 @@ state:
     export_locations = []
     id = "lc-file-store-create-and-resume"
     on_create_timeout = null
+    planned_capacity_decrease = null
     preferred_export_location = null
     project = "demo"
     region = "us-texas-1"
@@ -310,6 +316,7 @@ state:
     export_locations[1].server = "10.97.0.20"
     id = "lc-file-store-create-and-resume"
     on_create_timeout = null
+    planned_capacity_decrease = null
     preferred_export_location.options = "vers=4.1,hard"
     preferred_export_location.path = "/exports/lc-file-store-create-and-resume"
     preferred_export_location.protocol = "nfs"
@@ -360,6 +367,7 @@ state:
     export_locations[1].server = "10.97.0.20"
     id = "lc-file-store-create-and-resume"
     on_create_timeout = null
+    planned_capacity_decrease = null
     preferred_export_location.options = "vers=4.1,hard"
     preferred_export_location.path = "/exports/lc-file-store-create-and-resume"
     preferred_export_location.protocol = "nfs"
