@@ -154,7 +154,9 @@ func (d *clusterDelete) cancelOperation(ctx context.Context, now clusterNow) boo
 			return false
 		case clusterCancelUnanswered:
 			reportDeleteOutcome(ctx, diags, nameCluster, cause, func() {
-				addAPIError(diags, "cancel the cluster's in-flight operation", nil, nil, cause)
+				if !reportReplacementTokenRefusal(diags, cause) {
+					addAPIError(diags, "cancel the cluster's in-flight operation", nil, nil, cause)
+				}
 			})
 			return false
 		case clusterCancelConflict:
@@ -293,6 +295,7 @@ type clusterDelete struct {
 	onBusy string
 	keep   bool
 	mark   createRecord
+	token  replacementToken
 	diags  *diag.Diagnostics
 	read   clusterNowRead
 

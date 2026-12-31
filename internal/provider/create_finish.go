@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -33,11 +34,10 @@ func nestedCreateFinish[M scopedModel](target clusterTarget, plan M, attr, paren
 }
 
 func (f createFinish[M]) run(ctx context.Context, create convergingCreate, recording createRecording) (M, bool) {
-	diags := recording.diags
 	var none M
-	outcome, made, createDiags := create.run(ctx)
-	diags.Append(createDiags...)
-	if outcome == createFailed {
+	outcome, made, diags := create.runReserved(ctx, recording, func(createdAs) bool { return f.claimed != nil }, nil)
+	recording.diags.Append(diags...)
+	if outcome == createFailed || made.rejectsUID(create.kind, made.uid, recording.diags) {
 		return none, false
 	}
 	if made.claimed && f.claimed != nil {
@@ -47,12 +47,72 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, recor
 		if !made.keptAtStop(ctx, f.keepOnTimeout, f.matchesAtStop(made)) {
 			return f.takeOver(ctx, create, made, recording)
 		}
-		if !recording.taken.take(ctx, made.uid, recording.private, diags) {
-			addDeletedElsewhere(create.kind, made.id, diags)
-			return none, false
-		}
 	}
 	return f.finish(ctx, create, made, recording)
+}
+
+// runReserved settles a takeover reservation before the caller uses its UID.
+// Only a lookup before any create request can start over after a local delete.
+func (c convergingCreate) runReserved(ctx context.Context, recording createRecording, claim func(createdAs) bool, reset func()) (createOutcome, createdAs, diag.Diagnostics) {
+	var checked *reservedDeletes
+	var excluded *map[string]struct{}
+	outcome, made, diags := c.run(ctx)
+	for outcome == createDone && made.claimed && made.uid != "" && claim(made) {
+		taken, deleting := recording.reserveTakeover(ctx, c.kind, made, checked, &diags)
+		if taken {
+			made.reserved = true
+			break
+		}
+		checked = deleting
+		switch c.awaitLocalDelete(ctx, made.lookedAt, deleting) {
+		case leavesObject:
+			resumeSearch(ctx)
+		case goesOut:
+			if excluded == nil {
+				excluded = new(make(map[string]struct{}))
+			}
+			(*excluded)[deleting.uid] = struct{}{}
+			if reset != nil {
+				reset()
+			}
+			resumeSearch(ctx)
+			outcome, made, diags = c.run(ctx)
+		default:
+			addDeletedElsewhere(c.kind, made.id, &diags)
+			return createFailed, createdAs{}, diags
+		}
+	}
+	made.excludedUIDs = excluded
+	return outcome, made, diags
+}
+
+func (r createRecording) reserveTakeover(ctx context.Context, kind string, made createdAs, checked *reservedDeletes, diags *diag.Diagnostics) (bool, *reservedDeletes) {
+	// A project takeover uses the create's context even after a recovery read.
+	if kind != nameProject {
+		var release func()
+		ctx, release = createReservationContext(ctx)
+		defer release()
+	}
+	return r.taken.reserve(ctx, made.uid, made.lookedAt, checked, r.private, diags)
+}
+
+// awaitLocalDelete releases the search before waiting. The delete already
+// holds its reservation and the create holds neither a search nor a claim.
+func (c convergingCreate) awaitLocalDelete(ctx context.Context, lookedAt time.Time, deleting *reservedDeletes) deleteFate {
+	if lookedAt.IsZero() || deleting == nil {
+		return deleteUnfinished
+	}
+	ctx, cancel := c.retryWait.takeoverWait(ctx)
+	defer cancel()
+	takesNothing(ctx)
+	select {
+	case <-ctx.Done():
+	case <-deleting.ended:
+		if ctx.Err() == nil {
+			return deleting.fate
+		}
+	}
+	return deleteUnfinished
 }
 
 func (f createFinish[M]) finish(ctx context.Context, create convergingCreate, made createdAs, recording createRecording) (M, bool) {
@@ -158,7 +218,7 @@ func (f createFinish[M]) confirmIdentity(ctx context.Context, create convergingC
 	id := made.id
 	if made.uid == "" {
 		made.uid = create.proveAfterWait(ctx, id, diags)
-		if made.uid == "" {
+		if made.uid == "" || made.rejectsUID(create.kind, made.uid, diags) {
 			state.Raw = tftypes.NewValue(state.Raw.Type(), nil)
 			return none, false
 		}

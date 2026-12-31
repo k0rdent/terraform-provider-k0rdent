@@ -491,6 +491,24 @@ func TestClusterDesignDocumentsRecoveryAndDeleteResends(t *testing.T) {
 	requirePageText(t, root, "docs/adr/0003-provider-owned-lifecycle.md", "maxDeleteAsks", "transport's own confirmation read")
 }
 
+func TestKnownLimitationsWarnAboutTwoTakeoverMarks(t *testing.T) {
+	const page = "docs/guides/known-limitations.md"
+	text := guideText(t, page)
+	if !strings.Contains(text, "This plan can delete an object with two takeover marks") ||
+		!strings.Contains(text, "applying it will delete the object for both addresses") {
+		t.Errorf("%s must explain the warning and what happens if the plan deletes a different marked address", page)
+	}
+}
+
+func TestKnownLimitationsWarnAboutAliasReplacement(t *testing.T) {
+	const page = "docs/guides/known-limitations.md"
+	text := guideText(t, page)
+	if !strings.Contains(text, "A replacement can delete an object that two provider aliases hold") ||
+		!strings.Contains(text, "A targeted destroy can omit the address under the other alias and delete the object without a warning.") {
+		t.Errorf("%s must describe the replacement warning and the targeted destroy limit", page)
+	}
+}
+
 func TestProjectDestroyDocsRequireRegionAndGraphEdges(t *testing.T) {
 	root := repoRoot(t)
 	requirePageText(t, root, "docs/public-compatibility.md", "resource references or `depends_on`", "graph dependencies",

@@ -123,6 +123,7 @@ var stateHistories = map[string]stateHistory{
 				"create_token":                   stateTypeString,
 				adoptUIDAttribute:                stateTypeString,
 				tokenDigestAttribute:             stateTypeString,
+				ownedTokenDigestAttribute:        stateTypeString,
 				takeoverShrinkAttribute:          stateTypeString,
 				doubtfulCreateAttribute:          stateTypeString,
 				"adopt_only":                     `"bool"`,

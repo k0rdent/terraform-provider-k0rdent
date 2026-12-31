@@ -20,15 +20,6 @@ import (
 
 const mintTokenOperation = "mintToken"
 
-// mintAttemptTimeout bounds one token request. Every operation waits on the same
-// request, so one that never answers would otherwise hold them all until their deadlines.
-const mintAttemptTimeout = 30 * time.Second
-
-var (
-	errMintTimeout    = errors.New("the token endpoint didn't answer within " + mintAttemptTimeout.String())
-	errMintUnreadable = errors.New("the token endpoint's 200 answer wasn't complete JSON")
-)
-
 // mintInterrupted reports a token request that ended without a usable answer.
 func mintInterrupted(err error) bool {
 	var network net.Error

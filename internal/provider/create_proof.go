@@ -114,12 +114,14 @@ func (s *createSubmission) claim(l createLookup, why string, a createAnswer) (cr
 		return createFailed, createdAs{}, *diags
 	}
 	diags.AddWarning(
-		fmt.Sprintf("The %s was created, though the create did not say so", c.kind),
+		"The "+c.kind+recoveredCreateWarning,
 		fmt.Sprintf("The create for %s %q %s. Reading it back found it, and %s, so this apply "+
 			"carries on with it rather than creating another.", c.kind, id, why, proof),
 	)
 	return createDone, createdAs{id: id, uid: l.uid, claimed: c.madeEarlier(l)}, *diags
 }
+
+const recoveredCreateWarning = " was created, though the create did not say so"
 
 func (c convergingCreate) proof(id string, l createLookup) string {
 	proof, _ := c.provenance(id, l)
@@ -411,10 +413,15 @@ func madeUpTokenBy(token string) string {
 	if legacyToken.MatchString(token) {
 		return "Version 0.1.0 made up"
 	}
-	if generated, found := strings.CutPrefix(token, randomTokenPrefix); found && legacyToken.MatchString(generated) {
+	if currentGeneratedToken(token) {
 		return "The provider made up"
 	}
 	return ""
+}
+
+func currentGeneratedToken(token string) bool {
+	generated, found := strings.CutPrefix(token, randomTokenPrefix)
+	return found && legacyToken.MatchString(generated)
 }
 
 // adoptAdvice says how to take over an object whose UID may be unknown. If the

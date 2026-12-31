@@ -159,8 +159,8 @@ func refusesAnotherToken(c *cliRun, k adoptingKind, id string, order *claimDelet
 //
 // In two cases, b's plan can't see a, so b adopts the object without writing.
 // If the ID becomes known only during apply, the next plan rejects the
-// duplicate rows. With separate provider configurations, later plans show no
-// change. `terraform state rm` can remove one row while preserving the object.
+// duplicate rows. A saved plan can create duplicate rows through two aliases.
+// `terraform state rm` can remove one row while preserving the object.
 // A different token still blocks adoption.
 func TestAccExplicitCreate_RefusesAnIDHeldAtAnotherAddress(t *testing.T) {
 	fakeOnly(t, "it reuses an ID held in state against the fake")
@@ -205,7 +205,7 @@ func checkHeldAtAnotherAddress(t *testing.T, k adoptingKind, mode string) {
 	switch mode {
 	case "alias":
 		sent := c.sendsNothingTo(k.collection + "/" + id)
-		c.must(args...)
+		applySavedAliasSharing(c)
 		requireShared(t, c, k, id, before)
 		c.must("plan", "-detailed-exitcode")
 		sent("the second address")
@@ -249,7 +249,7 @@ func checkHeldAtAnotherAddress(t *testing.T, k adoptingKind, mode string) {
 	}
 	writeAliased(c, first, second)
 	if mode == "alias" {
-		c.must(args...)
+		applySavedAliasSharing(c)
 		deletesTheSharedObject(t, c, k, id, first)
 		writeAliased(c, first, second)
 	}
@@ -268,6 +268,15 @@ func checkHeldAtAnotherAddress(t *testing.T, k adoptingKind, mode string) {
 	}
 	requireNoManagedState(t, c)
 	writeAliased(c)
+}
+
+// Seed a duplicate to test how deletes and replacements handle state entries
+// that already share an object. When applying the saved plan, the provider
+// can't see what the planning command learned about the entry being kept.
+func applySavedAliasSharing(c *cliRun) {
+	c.t.Helper()
+	c.must("plan", "-out=sharing.tfplan")
+	c.must("apply", "sharing.tfplan")
 }
 
 // deletesByTheOldCount runs destroy without refresh after removing b from state.

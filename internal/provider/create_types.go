@@ -67,6 +67,12 @@ type createdAs struct {
 	id, uid string
 	// claimed is set for an object that an earlier run can have made.
 	claimed bool
+	// reserved says the claim already holds the reservation for this UID.
+	reserved     bool
+	excludedUIDs *map[string]struct{}
+	// lookedAt is when the initial lookup that found the object began. Zero
+	// means that the create may already have sent a POST.
+	lookedAt time.Time
 	// lookUntil is set for an object that only the read after a stop proved. It's
 	// when the reads after that stop have to end.
 	lookUntil time.Time

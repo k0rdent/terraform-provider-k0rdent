@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -78,12 +77,12 @@ type checkedPackage struct {
 	pkg   *types.Package
 }
 
-// checkedProvider type-checks every non-test file in this package against the
+// checkedProvider type-checks every file in the provider build against the
 // export data `go list` builds for its imports.
 func checkedProvider(t *testing.T) checkedPackage {
 	t.Helper()
-	out, err := exec.Command("go", "list", "-export", "-deps",
-		"-f", "{{if .Export}}{{.ImportPath}}={{.Export}}{{end}}", ".").Output()
+	out, err := exec.Command("go", "list", "-compiled", "-export", "-deps", "-f",
+		`{{if .DepOnly}}{{if .Export}}{{.ImportPath}}={{.Export}}{{end}}{{else}}{{range .CompiledGoFiles}}{{printf "=%s\n" .}}{{end}}{{end}}`, ".").Output()
 	if err != nil {
 		var failed *exec.ExitError
 		if errors.As(err, &failed) {
@@ -92,26 +91,24 @@ func checkedProvider(t *testing.T) checkedPackage {
 		t.Fatalf("list the export data for this package's imports: %v", err)
 	}
 	exports := map[string]string{}
-	for line := range strings.Lines(string(out)) {
-		if importPath, file, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
-			exports[importPath] = file
-		}
-	}
-
-	paths, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
 	c := checkedPackage{fset: token.NewFileSet()}
-	for _, p := range paths {
-		if strings.HasSuffix(p, "_test.go") {
+	for line := range strings.Lines(string(out)) {
+		importPath, file, ok := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
+		if !ok {
 			continue
 		}
-		f, parseErr := parser.ParseFile(c.fset, p, nil, 0)
+		if importPath != "" {
+			exports[importPath] = file
+			continue
+		}
+		f, parseErr := parser.ParseFile(c.fset, file, nil, 0)
 		if parseErr != nil {
 			t.Fatal(parseErr)
 		}
 		c.files = append(c.files, f)
+	}
+	if len(c.files) == 0 {
+		t.Fatal("go list found no compiled provider files")
 	}
 	c.info = destroyRuleTypeInfo()
 	conf := types.Config{Importer: importer.ForCompiler(c.fset, "gc", func(importPath string) (io.ReadCloser, error) {

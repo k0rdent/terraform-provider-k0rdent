@@ -110,7 +110,8 @@ func Serve(address string, newProvider func() fwprovider.Provider, file, test st
 	if debug {
 		opts = append(opts, tf6server.WithManagedDebug())
 	}
-	s, err := wrap(providerserver.NewProtocol6(newProvider())(), file, test, true)
+	protocol := provider.WrapCLIProtocolServer(providerserver.NewProtocol6(newProvider())(), debug)
+	s, err := wrap(protocol, file, test, true)
 	if err != nil {
 		return err
 	}
@@ -124,7 +125,8 @@ func ServePlannedPrivateToken(address string, newProvider func() fwprovider.Prov
 	if debug {
 		opts = append(opts, tf6server.WithManagedDebug())
 	}
-	s, err := WrapPlannedPrivateToken(providerserver.NewProtocol6(newProvider())(), token)
+	protocol := provider.WrapCLIProtocolServer(providerserver.NewProtocol6(newProvider())(), debug)
+	s, err := WrapPlannedPrivateToken(protocol, token)
 	if err != nil {
 		return err
 	}

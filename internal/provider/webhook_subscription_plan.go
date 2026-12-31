@@ -46,7 +46,7 @@ func planNewWebhook(ctx context.Context, adoptUID, secret types.String, resp *re
 	if adoptUID.IsNull() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("secret_version"), initialWebhookSecretVersion)...)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("rotated_at"), types.StringNull())...)
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("previous_secret_expires_at"), types.StringNull())...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(previousSecretExpiresAtAttribute), types.StringNull())...)
 	}
 	if secret.IsNull() {
 		// The plan `terraform destroy` makes first plans a tainted
@@ -142,7 +142,7 @@ func (r *webhookSubscriptionResource) planMoveIsOver(ctx context.Context, req re
 	}
 	resp.Diagnostics.Append(movingKey.clear(ctx, resp.Private)...)
 	resp.Diagnostics.Append(movingDeposedKey.clear(ctx, resp.Private)...)
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("previous_secret_expires_at"), types.StringUnknown())...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(previousSecretExpiresAtAttribute), types.StringUnknown())...)
 }
 
 // webhookDeposedAdvice is for the old copy of a create_before_destroy replacement.

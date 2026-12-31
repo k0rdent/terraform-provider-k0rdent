@@ -20,9 +20,9 @@ func (p *plannedIDs) showsItself(ctx context.Context, uid, mark string) {
 	}
 }
 
-// hidden reports whether this plan deletes an older row of the object that may
-// not know of the latest one, which has this mark. If a refreshed row has no plan
-// yet, it waits for that. Two rows that both stay need nothing.
+// hidden reports whether this plan deletes a row of the object that may not
+// know of the row that stays. If a refreshed row has no plan yet, it waits for
+// that. Two rows that both stay need nothing.
 func (p *plannedIDs) hidden(ctx context.Context, uid, mark string) bool {
 	limit, cancel := context.WithTimeout(ctx, plansSettle)
 	defer cancel()
@@ -43,7 +43,9 @@ func (p *plannedIDs) hiddenNow(uid, mark string) (hidden bool, changed <-chan st
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	rows := p.held(uid, mark)
-	if mark == "" || mark != rows.latest || rows.seen()-1 <= rows.told {
+	// When both rows have marks, clocks can reverse their order. The count of
+	// rows told about the greater mark then says nothing about the deposed copy.
+	if mark == "" || !rows.twoMarks && (mark != rows.latest || rows.seen()-1 <= rows.told) {
 		return false, nil
 	}
 	if rows.deleted > 0 || rows.read <= rows.kept {

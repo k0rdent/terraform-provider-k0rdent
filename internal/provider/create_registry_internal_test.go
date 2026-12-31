@@ -67,7 +67,7 @@ func TestEveryCreateWithAnAdoptUIDIsRegistered(t *testing.T) {
 			meta := &Meta{takeovers: &marks, failedCreates: failedCreates{}}
 			fate := func() deleteFate {
 				done, got := marks.startDelete(deletedObject{uid: uid}, "", meta.failedCreates)
-				done()
+				done(got)
 				return got
 			}
 			server := &adoptingServer{}

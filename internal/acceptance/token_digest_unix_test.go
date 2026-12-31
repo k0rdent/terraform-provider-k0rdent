@@ -46,6 +46,10 @@ func TestAccTokenDigest_FollowsTheTag(t *testing.T) {
 		}
 		c.must("state", "rm", address)
 		c.must("import", address, scopedImport(k.id))
+		if k.typ == clusterType {
+			want := fmt.Sprintf("%x", sha256.Sum256([]byte(fakeTags(t, k.path)[createTokenKey])))
+			mustSay(t, "imported cluster ownership", c.must("state", "show", address), fmt.Sprintf("owned_create_token_digest = %q", want))
+		}
 		if out := c.must("plan", "-refresh=false"); strings.Contains(out, tokenDigestAttr) {
 			t.Errorf("the plan after the import changes the digest:\n%s", out)
 		}

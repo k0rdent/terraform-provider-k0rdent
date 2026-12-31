@@ -26,7 +26,9 @@ type deleteAnswers struct {
 	carried int
 	// accepted counts the answers that took the delete.
 	accepted int
-	lost     []lostDeleteAnswer
+	// A refusal can precede a poll of a delete that's already under way.
+	polling bool
+	lost    []lostDeleteAnswer
 	// cutOff is the attempt that the end of the context left without an answer.
 	cutOff int
 }
@@ -64,10 +66,34 @@ func deleteRequestPath(req *http.Request, err error) (string, error) {
 }
 
 func watchDeleteAnswers(ctx context.Context, targetPath string, wait outageWait) context.Context {
-	if _, ok := ctx.Value(deleteAnswersKey{}).(*deleteAnswers); ok {
+	if seen, ok := ctx.Value(deleteAnswersKey{}).(*deleteAnswers); ok {
+		if seen.path == "" {
+			seen.path = targetPath
+		}
 		return ctx
 	}
 	return context.WithValue(ctx, deleteAnswersKey{}, &deleteAnswers{path: targetPath, wait: wait})
+}
+
+func noteDeletePoll(ctx context.Context) {
+	if seen, ok := ctx.Value(deleteAnswersKey{}).(*deleteAnswers); ok {
+		seen.mu.Lock()
+		defer seen.mu.Unlock()
+		seen.polling = true
+	}
+}
+
+// deleteLeftObject reports whether a failed delete surely left the object: the
+// delete had begun, and each request it sent got a refusal. A read that fails
+// before the first request sends nothing.
+func deleteLeftObject(ctx context.Context) bool {
+	seen, ok := ctx.Value(deleteAnswersKey{}).(*deleteAnswers)
+	if !ok {
+		return false
+	}
+	seen.mu.Lock()
+	defer seen.mu.Unlock()
+	return seen.path != "" && !seen.unreachable && seen.accepted == 0 && len(seen.lost) == 0 && seen.cutOff == 0 && !seen.polling
 }
 
 func noteDeleteAnswer(ctx context.Context, req *http.Request, resp *http.Response, err error) {

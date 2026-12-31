@@ -2,11 +2,32 @@ package provider
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"sync/atomic"
+	"time"
 )
+
+// mintAttemptTimeout bounds one token request. Every operation waits on the same
+// request, so one that never answers would otherwise hold them all until their deadlines.
+const mintAttemptTimeout = 30 * time.Second
+
+var (
+	errMintTimeout    = errors.New("the token endpoint didn't answer within " + mintAttemptTimeout.String())
+	errMintUnreadable = errors.New("the token endpoint's 200 answer wasn't complete JSON")
+)
+
+const planSignInLimit = 6 * time.Minute
+
+type planSignInKey struct{}
+
+// The plan lookups for one configured provider share the time spent trying to
+// sign in. A completed token answer starts a new budget for later renewals.
+type planSignInBudget struct{ spent atomic.Int64 }
+
+var errPlanSignInLimit = errors.New("the plan ran out of time to get an access token")
 
 type mintBody struct {
 	io.Closer
@@ -44,18 +65,4 @@ func unreadableMint(resp *http.Response) error {
 		return errMintUnreadable
 	}
 	return nil
-}
-
-// retryUnreadableMint waits to repeat a token request whose 200 can't be
-// decoded. Without a retry left, the caller gets the answer to report.
-func (t rateLimitTransport) retryUnreadableMint(ctx context.Context, req *http.Request, resp *http.Response, cause error, attempt int) (bool, error) {
-	if !t.mayResend(req, attempt) {
-		return false, nil
-	}
-	wait := t.jitter(t.backoff(attempt))
-	if t.stopsAtDeadline(ctx, wait) {
-		return false, nil
-	}
-	_ = resp.Body.Close()
-	return true, t.sleepAfterDrop(ctx, req, cause, wait)
 }

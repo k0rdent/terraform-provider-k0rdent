@@ -148,7 +148,7 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 				PlanModifiers:       []planmodifier.String{keepUnlessChanged("secret_wo_version")},
 			},
 			// The overlap also closes on its own, so only a null is sure to read back the same.
-			"previous_secret_expires_at": schema.StringAttribute{
+			previousSecretExpiresAtAttribute: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "When the previous secret stops being accepted, as RFC 3339. Only " +
 					"set while a rotation's overlap is open, so a refresh after it closes reads null.",

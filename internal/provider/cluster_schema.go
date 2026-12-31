@@ -69,6 +69,13 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			tokenDigestAttribute:    tokenDigestSchema(nameCluster),
 			takeoverShrinkAttribute: takeoverShrinkSchema(),
 			doubtfulCreateAttribute: doubtfulCreateSchema(),
+
+			ownedTokenDigestAttribute: schema.StringAttribute{
+				Computed: true, CustomType: ownershipDigestType{},
+				MarkdownDescription: "Digest of the create token this state last accepted or wrote. The provider keeps it when a refresh reads a different tag so a replacement can check who holds the cluster.",
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
+			},
+
 			nameClusterType: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Reference to the ClusterType to create this cluster from, as returned in a cluster type's " +

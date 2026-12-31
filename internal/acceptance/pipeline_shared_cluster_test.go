@@ -127,8 +127,8 @@ func (s *sharedCluster) recoverWithNewToken() {
 	s.tags = p.observe().Tags
 }
 
-// The token is write-only. Only its digest and the resulting tags can
-// change in the saved plan. A second edit could mask a missing token update.
+// The token is write-only. Only the live and owned token digests and the
+// resulting tags can change. A second edit could mask a missing token update.
 func (p *pipelineRun) requireTokenOnlyChange(plan *tfjson.Plan) {
 	p.t.Helper()
 	change := p.onlyChange(plan).Change
@@ -137,13 +137,22 @@ func (p *pipelineRun) requireTokenOnlyChange(plan *tfjson.Plan) {
 	if !hadBefore || !hadAfter || before["adopt_only"] != false || after["adopt_only"] != false {
 		p.t.Fatal("retag needs adopt_only off before and after the token change")
 	}
+	unknown, ok := change.AfterUnknown.(map[string]any)
+	if !ok {
+		p.t.Fatal("retag plan does not report which attributes it will recompute")
+	}
+	for _, key := range []string{"create_token_digest", "owned_create_token_digest"} {
+		if digest, ok := before[key].(string); !ok || digest == "" || unknown[key] != true {
+			p.t.Errorf("retag should recompute the recorded %s", key)
+		}
+	}
 	before, after = maps.Clone(before), maps.Clone(after)
-	for _, key := range []string{"create_token_digest", "tags_all"} {
+	for _, key := range []string{"create_token_digest", "owned_create_token_digest", "tags_all"} {
 		delete(before, key)
 		delete(after, key)
 	}
 	if !reflect.DeepEqual(before, after) {
-		p.t.Fatal("retag changed more than the token digest and tags_all")
+		p.t.Fatal("retag changed more than the token digests and tags_all")
 	}
 }
 

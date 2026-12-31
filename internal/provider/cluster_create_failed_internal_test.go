@@ -486,15 +486,14 @@ func TestAKeptCreateSavesTheExecutionItsPollLearned(t *testing.T) {
 	if !ok {
 		t.Fatal("the platform fixture has no UID")
 	}
-	// The kept create also records the digest of the token tag it read, as a
-	// refresh would, but no durable token mark.
+	// The kept create records the tag digest and that no token was configured.
 	tags, ok := platform.body["tags"].(map[string]any)
 	token := createTokenOfFreeform(&tags)
 	if !ok || token == "" {
 		t.Fatal("the platform fixture has no create token")
 	}
 	pending := protocolCreateRecord(t, got.private)
-	if want := (createRecord{UID: uid, Execution: "original", TagDigest: tokenDigest(token)}); pending != want {
+	if want := (createRecord{UID: uid, Execution: "original", TagDigest: tokenDigest(token), Tokenless: true}); pending != want {
 		t.Errorf("pending create = %+v, want %+v: the polled execution without a durable token mark", pending, want)
 	}
 }

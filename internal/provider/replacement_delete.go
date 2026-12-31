@@ -189,6 +189,8 @@ func (v nameView) checkOccupant(ctx context.Context, mark replacementMark, next 
 		return mark.Refused, nil
 	case live.owner != "", extraReplacementTags(mark.TagKeys, live):
 		return v.unjudged(next.id, live), nil
+	case v.replacementHeldByAlias(mark, next, live):
+		return heldAliasRefusal(v.kind, next.id), nil
 	case v.settling(live):
 		return v.unjudged(next.id, live), nil
 	}
@@ -205,6 +207,10 @@ func (v nameView) checkOccupant(ctx context.Context, mark replacementMark, next 
 		return v.unjudged(next.id, live), nil
 	}
 	return v.checkReleases(ctx, next, live, mark.Releases)
+}
+
+func (v nameView) replacementHeldByAlias(mark replacementMark, next plannedID, live createLookup) bool {
+	return mark.AliasTokenPlanner != "" && v.meta.aliasKeepsObject(live.uid, next.kind, mark.AliasTokenPlanner, "")
 }
 
 func (v nameView) checkReleases(ctx context.Context, next plannedID, live createLookup, hosts map[string]string) (createRefusal, error) {

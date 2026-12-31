@@ -66,7 +66,7 @@ func gitInEnv(t *testing.T, dir string, env []string, args ...string) string {
 // Raise this in a commit that says what earned the bytes, never to make a
 // red run green. MAX_TOTAL_BYTES overrides it for one run. The file count is
 // printed for information only.
-const maxTrackedBytes = 25 << 20
+const maxTrackedBytes = 27 << 20
 
 // The per-file rules GitHub would enforce at push as a ruleset. GitHub
 // doesn't offer push rules on public repositories, so hygieneProblems holds

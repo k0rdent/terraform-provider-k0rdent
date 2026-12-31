@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"time"
 
@@ -20,10 +21,41 @@ type createRecord struct {
 	TokenSent   bool      `json:"tokenSent,omitempty"`
 	// TagDigest is the token the last read showed, whoever wrote it.
 	TagDigest string `json:"tagDigest,omitempty"`
+	// PendingGeneratedDigest is the generated tag a verified create sent
+	// when its readback showed no tag. The first nonempty tag resolves it.
+	PendingGeneratedDigest string `json:"pendingGeneratedDigest,omitempty"`
 	// OwnDigest is the configured token this row last wrote or proved, and
 	// SentDigest one whose write may have landed without a confirmation.
 	OwnDigest  string `json:"ownDigest,omitempty"`
 	SentDigest string `json:"sentDigest,omitempty"`
+	// Tokenless records a create without a configured token, a UID takeover
+	// without a configured token and with an empty or current generated tag,
+	// or an untagged import. It applies only while TagDigest stays the same.
+	Tokenless bool `json:"tokenless,omitempty"`
+}
+
+func tokenlessClusterTag(token string) bool {
+	return token == "" || currentGeneratedToken(token)
+}
+
+// ownedTokenOf prefers evidence that survives taint. For older state, a
+// tokenless record's digest counts only while it still has its original tag.
+func ownedTokenOf(state clusterModel, record createRecord) string {
+	owned := cmp.Or(record.OwnDigest, state.OwnedCreateTokenDigest.ValueString())
+	if record.Tokenless && record.OwnDigest == "" {
+		return cmp.Or(owned, record.TagDigest)
+	}
+	return owned
+}
+
+func legacyOwnedTokenDigest(token, previous string) string {
+	// v0.1.0 saved no token digest, but an upgrade without refresh can
+	// already have seen a tag. Only a compatible, unchanged tag can count.
+	digest := tokenDigest(token)
+	if madeUpTokenBy(token) == "" || previous != "" && digest != previous {
+		return tokenDigest("")
+	}
+	return digest
 }
 
 func loadCreateRecord(ctx context.Context, private privateState, held string) createRecord {
@@ -140,7 +172,7 @@ func (r createRecord) saveSuccess(ctx context.Context, private privateWriter) di
 }
 
 func (r createRecord) save(ctx context.Context, private privateWriter) diag.Diagnostics {
-	hasContent := r.Execution != "" || r.TokenSent || r.TagDigest != ""
+	hasContent := r.Execution != "" || r.TokenSent || r.Tokenless || r.TagDigest != ""
 	// A UID-only record blocks the fallback to stale legacy keys.
 	if r.UID != "" && (hasContent || holdsLegacyCreateKeys(ctx, private)) {
 		return createRecordKey.set(ctx, private, r)
@@ -193,7 +225,14 @@ func (r *createRecord) forgetFailure() {
 
 func (r *createRecord) observeTag(uid, token string) {
 	if uid != "" && r.UID == uid {
-		r.TagDigest = tokenDigest(token)
+		digest := tokenDigest(token)
+		if r.TagDigest != "" && r.TagDigest != digest && r.PendingGeneratedDigest != digest {
+			r.Tokenless = false
+		}
+		if token != "" {
+			r.PendingGeneratedDigest = ""
+		}
+		r.TagDigest = digest
 	}
 }
 

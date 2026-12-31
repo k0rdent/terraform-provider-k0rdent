@@ -101,11 +101,18 @@ func (u *clusterUpdate) preflight(ctx context.Context) bool {
 			return false
 		}
 		u.record.observeTag(u.observed.uid, u.remoteToken)
+		u.rememberLegacyToken()
 		// The read proved the row's UID, which private data can have lost.
 		u.resp.Diagnostics.Append(restoreUID(ctx, u.h.uid, u.resp.Private)...)
 	}
 	u.recordObserved(ctx)
 	return true
+}
+
+func (u *clusterUpdate) rememberLegacyToken() {
+	if u.plan.OwnedCreateTokenDigest.IsUnknown() && u.prior.OwnedCreateTokenDigest.IsNull() && u.record.OwnDigest == "" {
+		u.record.OwnDigest = legacyOwnedTokenDigest(u.remoteToken, u.prior.CreateTokenDigest.ValueString())
+	}
 }
 
 func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {

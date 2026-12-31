@@ -144,7 +144,7 @@ func notePendingVPCOwner(ctx context.Context, meta *Meta, req resource.ModifyPla
 		return
 	}
 	if target, _, ok := plannedTargetWithUnknownID(ctx, meta, resp.Plan, true); ok {
-		meta.caches.pendingVPCOwners.Store(target, struct{}{})
+		meta.notePendingVPCOwner(ctx, target)
 	}
 }
 
@@ -498,7 +498,7 @@ func (r *vpcPeeringResource) names() nameView {
 				return createLookup{state: stateString(got.State)}
 			})
 		},
-		pendingOwner: r.pendingVPCOwner,
+		pendingOwner: r.meta.localPendingVPCOwner,
 	}
 	return comparing(v, vpcPeeringStates, comparison[k0rdent.VPCPeering]{r.refusesTakeover, peeringTakeoverSettings})
 }

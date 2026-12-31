@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 )
@@ -31,6 +32,8 @@ type plannedIDs struct {
 	adoptions map[string][]namedCreate
 	going     map[string]goingRow
 	present   map[string]goingRow
+	// live has the new IDs of replacements that the platform already has.
+	live map[plannedID]bool
 }
 
 type plannedID struct {
@@ -55,9 +58,15 @@ type heldRows struct {
 	id plannedID
 	// latest is the greatest takeover mark among the rows.
 	latest string
+	// latestDrop is the greatest takeover mark among planned deletes.
+	latestDrop string
+	// twoMarks records distinct takeover marks for the object.
+	twoMarks bool
 	// read counts rows refreshed during this walk. kept and deleted count rows
 	// the plan retains or removes.
 	read, kept, deleted int
+	// droppedMarks distinguishes the planned deletes of different rows for one UID.
+	droppedMarks map[string]struct{}
 	// A replacement can delete the object without a planned delete.
 	replaced bool
 	// settled counts the kept rows whose plan is final, and changed says that one
@@ -104,15 +113,19 @@ func (p *plannedIDs) held(uid, mark string) *heldRows {
 	if p.rows[uid] == nil {
 		p.rows[uid] = &heldRows{}
 	}
-	p.rows[uid].latest = max(p.rows[uid].latest, mark)
-	return p.rows[uid]
+	rows := p.rows[uid]
+	rows.twoMarks = rows.twoMarks || mark != "" && rows.latest != "" && mark != rows.latest
+	rows.latest = max(rows.latest, mark)
+	return rows
 }
 
 // read records the refresh of a row with this UID and takeover mark.
-func (p *plannedIDs) read(uid, mark string) {
+func (p *plannedIDs) read(uid, mark string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.held(uid, mark).read++
+	rows := p.held(uid, mark)
+	rows.read++
+	return rows.read
 }
 
 // holds reports whether a row this walk has met has the object.
@@ -149,15 +162,17 @@ func (p *plannedIDs) confirmed(uid string) bool {
 	return rows.read > 0 || rows.seen() > 1
 }
 
-// others is how many other rows have the object, if a later one took it over.
-func (p *plannedIDs) others(uid, mark string) int {
+// others counts other rows when a takeover mark shows the object is shared.
+// With two marks, either row can be the one that took over last. The count is
+// useful during this command, but either row could be the sole survivor later.
+func (p *plannedIDs) others(uid, mark string) (count int, currentOnly bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if rows := p.held(uid, mark); rows.latest > mark {
+	if rows := p.held(uid, mark); rows.twoMarks || rows.latest > mark {
 		rows.told++
-		return rows.seen() - 1
+		return rows.seen() - 1, rows.twoMarks
 	}
-	return 0
+	return 0, false
 }
 
 type rowConflict uint8
@@ -184,6 +199,9 @@ const (
 	// movingRowGoes is a delete of a row that an earlier apply kept, because it
 	// couldn't tell whether the object had reached its new address.
 	movingRowGoes
+	// markedRowGoes is a delete planned before it counted the row that stays.
+	// Both rows have marks, and their order doesn't warrant a refusal.
+	markedRowGoes
 )
 
 // row records the plan of a row in state that isn't deleted. kept says that its ID
@@ -204,12 +222,28 @@ func (p *plannedIDs) row(id plannedID, uid, mark string, kept bool) rowConflict 
 		if kept && rows.moving {
 			return movingRowGoes
 		}
+		if rows.twoMarks {
+			if kept && mark != "" && mark < rows.latestDrop && !takeoverMarkInFuture(rows.latestDrop) {
+				return laterRowGoes
+			}
+			return markedRowGoes
+		}
 		if kept && mark < rows.latest {
 			return laterRowGoes
 		}
 		return objectGoes
 	}
 	return noConflict
+}
+
+const takeoverTimeLayout = "20060102T150405.000000000"
+
+// A timestamp ahead of this runner is evidence of clock skew. Past timestamps
+// are compared in their recorded order.
+func takeoverMarkInFuture(mark string) bool {
+	stamp, _, _ := strings.Cut(mark, "-")
+	takenAt, err := time.Parse(takeoverTimeLayout, stamp)
+	return err == nil && takenAt.After(time.Now())
 }
 
 // stopped records that an earlier apply kept a row with this UID, because the
@@ -258,6 +292,11 @@ func (p *plannedIDs) drop(uid, mark string, recorded int) (leave int, conflict r
 	defer p.mu.Unlock()
 	rows := p.held(uid, mark)
 	rows.deleted++
+	if rows.droppedMarks == nil {
+		rows.droppedMarks = make(map[string]struct{})
+	}
+	rows.droppedMarks[mark] = struct{}{}
+	rows.latestDrop = max(rows.latestDrop, mark)
 	p.wake()
 	known := recorded + 1
 	if rows.latest == mark {
@@ -282,11 +321,14 @@ func (p *plannedIDs) drop(uid, mark string, recorded int) (leave int, conflict r
 
 // replanned reports whether this walk planned a delete of the object's row. In an
 // apply, Terraform does that for a deposed copy alone.
-func (p *plannedIDs) replanned(uid string) bool {
+func (p *plannedIDs) replanned(uid, mark string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	rows := p.rows[uid]
-	return rows != nil && rows.deleted > 0
+	if rows := p.rows[uid]; rows != nil {
+		_, dropped := rows.droppedMarks[mark]
+		return dropped
+	}
+	return false
 }
 
 // settle records the final plan of a row that row recorded. The last row of an
@@ -324,6 +366,8 @@ const (
 	beingTaken
 	// takeoverFailed is a delete in an apply whose create of the object failed.
 	takeoverFailed
+	// deleteUnfinished is a reserved delete with an unconfirmed outcome.
+	deleteUnfinished
 )
 
 // deletes determines the outcome of a row deletion and counts it. others is

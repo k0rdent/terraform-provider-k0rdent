@@ -209,7 +209,10 @@ func (r *vpcPeeringResource) checkRemoteVPC(ctx context.Context, target clusterT
 	r.meta.caches.missingRemoteVPCs.Store(remoteVPCURI(target, remote), struct{}{})
 	// A pending owner in this project can provide even a literal VPC ID.
 	// Keep the apply-time check, when an explicit dependency has already run.
-	if r.pendingVPCOwner(target) {
+	if r.meta.pendingVPCOwner(ctx, target) {
+		diags.AddAttributeWarning(path.Root(nameRemoteVPC), "This plan could not verify the remote VPC",
+			fmt.Sprintf("VPC %q is absent at plan time. A cluster or instance group planned in this project may create it. "+
+				"Check the literal ID, or reference the owner's `vpc` attribute so Terraform orders the creates.", remote))
 		return
 	}
 	diags.AddAttributeWarning(path.Root(nameRemoteVPC), why.Summary,
@@ -221,18 +224,13 @@ func (r *vpcPeeringResource) checkRemoteVPC(ctx context.Context, target clusterT
 func (r *vpcPeeringResource) planRemoteVPCCheck(diags *diag.Diagnostics) func(context.Context, plannedID, string) (createRefusal, error) {
 	return func(ctx context.Context, next plannedID, remote string) (createRefusal, error) {
 		why, err := r.missingRemoteVPC(ctx, next, remote)
-		if err != nil || why.none() || !r.pendingVPCOwner(next.target()) {
+		if err != nil || why.none() || !r.meta.localPendingVPCOwner(next.target()) {
 			return why, err
 		}
 		diags.AddAttributeWarning(path.Root(nameRemoteVPC), why.Summary,
 			"If this VPC is still missing when the replacement is applied, the existing peering stays. "+why.Detail)
 		return createRefusal{}, nil
 	}
-}
-
-func (r *vpcPeeringResource) pendingVPCOwner(target clusterTarget) bool {
-	_, pending := r.meta.caches.pendingVPCOwners.Load(target)
-	return pending
 }
 
 // missingRemoteVPC refuses a remote VPC in the peering's own project that isn't

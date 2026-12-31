@@ -16,6 +16,7 @@ func (k stateKind[T]) awaitDeleted(ctx context.Context, cfg waitConfig, what str
 
 func (k stateKind[T]) awaitDeleteCurrent(ctx context.Context, cfg waitConfig, what string,
 	read func(context.Context) (*T, bool, error)) error {
+	noteDeletePoll(ctx)
 	var last string
 	read = outlasting(read)
 	err := waitFor(ctx, cfg, what, func(ctx context.Context) (bool, error) {

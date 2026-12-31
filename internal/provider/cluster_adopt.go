@@ -106,6 +106,7 @@ func (r *clusterResource) planAdoption(ctx context.Context, req resource.ModifyP
 	}
 	resp.Diagnostics.Append(adoptOnlyPlanKey.set(ctx, resp.Private, mark)...)
 	if !known {
+		warnLateCreateID(ctx, nameCluster, req, resp)
 		return
 	}
 	a := readPlannedCluster(ctx, heldCluster{client: r.meta.Client, target: target, id: id})

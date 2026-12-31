@@ -15,7 +15,7 @@ func (t *takeovers) settled(ctx context.Context, held deletedObject, failed fail
 	for fate == beingTaken && t.await(ctx, held) {
 		done, fate = t.startDelete(held, "", failed)
 	}
-	done()
+	done(fate)
 	return fate
 }
 
@@ -38,7 +38,7 @@ func TestSettleFollowsTheTakeover(t *testing.T) {
 			var marks takeovers
 			failed := failedCreates{}
 			for i := range tc.saved {
-				if !marks.begin(uid, string(rune('a'+i))) {
+				if marks.begin(uid, string(rune('a'+i)), time.Time{}, nil) != nil {
 					t.Fatal("the takeover didn't begin")
 				}
 			}
@@ -64,7 +64,7 @@ func TestSettleFollowsTheTakeover(t *testing.T) {
 func TestSettleStopsWaiting(t *testing.T) {
 	t.Parallel()
 	var marks takeovers
-	marks.begin("uid", "a")
+	marks.begin("uid", "a", time.Time{}, nil)
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
 	late, stop := context.WithTimeout(t.Context(), 10*time.Millisecond)
@@ -96,12 +96,12 @@ func TestSettleFollowsTheSearch(t *testing.T) {
 			looks.fail(failed)
 		}, want: goesOut},
 		"takes the object": {end: func(marks *takeovers, looks *search, failed failedCreates) {
-			marks.begin(uid, "a")
+			marks.begin(uid, "a", time.Time{}, nil)
 			marks.end("a", true, failed)
 			looks.end()
 		}, want: leavesObject},
 		"fails to take the object": {end: func(marks *takeovers, looks *search, failed failedCreates) {
-			marks.begin(uid, "a")
+			marks.begin(uid, "a", time.Time{}, nil)
 			marks.end("a", false, failed)
 			looks.fail(failed)
 		}, want: takeoverFailed},
@@ -113,7 +113,7 @@ func TestSettleFollowsTheSearch(t *testing.T) {
 			looks := marks.lookFor(t.Context(), at)
 			for place, want := range map[string]deleteFate{at: beingTaken, "network/region/project//another": goesOut, "": goesOut} {
 				done, fate := marks.startDelete(deletedObject{uid: uid, at: place}, "", failed)
-				if done(); fate != want {
+				if done(fate); fate != want {
 					t.Errorf("a delete at %q is %d during the search, want %d", place, fate, want)
 				}
 			}
@@ -209,14 +209,14 @@ func TestASearchByUIDTakesThePlaceToo(t *testing.T) {
 func TestTakeoverWaitIsBounded(t *testing.T) {
 	t.Parallel()
 	m := &Meta{Wait: waitConfig{Timeout: time.Minute}}
-	ctx, cancel := m.takeoverWait(t.Context())
+	ctx, cancel := m.Wait.takeoverWait(t.Context())
 	defer cancel()
 	if deadline, bounded := ctx.Deadline(); !bounded || time.Until(deadline) > time.Minute {
 		t.Errorf("the wait ends at %v, bounded: %t, want within a minute", deadline, bounded)
 	}
 	short, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
-	kept, done := m.takeoverWait(short)
+	kept, done := m.Wait.takeoverWait(short)
 	defer done()
 	if deadline, _ := kept.Deadline(); time.Until(deadline) > time.Second {
 		t.Errorf("the wait ends at %v, want the delete's own second", deadline)

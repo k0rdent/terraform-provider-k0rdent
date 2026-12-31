@@ -36,9 +36,10 @@ type claimDeleteOrder struct {
 	object   string
 	upstream *url.URL
 
-	mu    sync.Mutex
-	gates orderGates
-	sent  []*sentWrite
+	mu        sync.Mutex
+	gates     orderGates
+	sent      []*sentWrite
+	claimRead *claimReadGate
 }
 
 // sentWrite is a write and the status that the platform answered it with.
@@ -58,9 +59,9 @@ type orderGates struct {
 	// deleteWaits holds the claim only until the delete has begun and had time to
 	// fail or to send its request. The delete mustn't end before the claim.
 	deleteWaits bool
-	// deleteFirst writes the file delete-started when the DELETE comes, and holds
-	// the DELETE until the claim has ended. The new address waits for the file.
-	deleteFirst bool
+	// deleteFirst is the status to return on the first DELETE, after the new
+	// address has read the object. The new address waits for delete-started.
+	deleteFirst int
 	// goneFirst writes the file delete-started once the DELETE has removed the
 	// object.
 	goneFirst bool
@@ -69,8 +70,39 @@ type orderGates struct {
 	// at the new one has failed.
 	claimFails bool
 
-	dir                                string
-	deleteBegan, deleteEnded, claimEnd <-chan struct{}
+	dir                      string
+	deleteBegan, deleteEnded <-chan struct{}
+	claimRead                *claimReadGate
+}
+
+type claimReadGate struct {
+	began chan time.Time
+	reads chan time.Time
+	done  chan struct{}
+}
+
+// The CLI event and the HTTP request travel independently. Compare when they
+// happened, since the proxy can receive the read before the CLI output arrives.
+func (g *claimReadGate) wait() bool {
+	limit := time.NewTimer(gateLimit)
+	defer limit.Stop()
+	defer close(g.done)
+	var began time.Time
+	select {
+	case began = <-g.began:
+	case <-limit.C:
+		return false
+	}
+	for {
+		select {
+		case read := <-g.reads:
+			if !read.Before(began) {
+				return true
+			}
+		case <-limit.C:
+			return false
+		}
+	}
 }
 
 const (
@@ -114,11 +146,29 @@ func (o *claimDeleteOrder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			o.await(gates.deleteEnded, "the delete at the old address never ended")
 		}
 	}
-	if opens && gates.deleteFirst {
+	if opens && gates.deleteFirst != 0 {
 		o.tell(gates.dir, deleteStarted)
-		o.await(gates.claimEnd, "the claim at the new address never ended")
+		if !gates.claimRead.wait() {
+			o.t.Error("the claim did not read the object during the delete")
+		}
+		if gates.deleteFirst == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "3")
+		}
+		o.mu.Lock()
+		write.status = gates.deleteFirst
+		o.mu.Unlock()
+		http.Error(w, `{"message":"delete refused"}`, gates.deleteFirst)
+		return
 	}
+	read := o.readForClaim(r)
+	readAt := time.Now()
 	o.forward(w, r, write)
+	if read != nil {
+		select {
+		case read.reads <- readAt:
+		case <-read.done:
+		}
+	}
 	if opens && gates.goneFirst {
 		if !testwait.Within(context.WithoutCancel(r.Context()), gateLimit, 20*time.Millisecond, func(context.Context) bool {
 			status, _, err := readFake(o.object)
@@ -128,6 +178,15 @@ func (o *claimDeleteOrder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		o.tell(gates.dir, deleteStarted)
 	}
+}
+
+func (o *claimDeleteOrder) readForClaim(r *http.Request) *claimReadGate {
+	if r.Method != http.MethodGet || r.URL.Path != o.object {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.claimRead
 }
 
 // forward sends the request on, and records the answer to a write.
@@ -162,6 +221,9 @@ func (o *claimDeleteOrder) arrives(r *http.Request) (gates orderGates, write *se
 		opens = r.Method == http.MethodDelete && r.URL.Path == o.object
 	}
 	if opens && !gates.claimFails {
+		if gates.deleteFirst != 0 {
+			o.claimRead = gates.claimRead
+		}
 		o.gates = orderGates{}
 	}
 	return gates, write, opens
@@ -171,8 +233,9 @@ func (o *claimDeleteOrder) arrives(r *http.Request) (gates orderGates, write *se
 func (o *claimDeleteOrder) arrange(gates orderGates) (unopened bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	unopened = o.gates.claims != nil || o.gates.deleteFirst || o.gates.goneFirst
+	unopened = o.gates.claims != nil || o.gates.deleteFirst != 0 || o.gates.goneFirst
 	o.gates = gates
+	o.claimRead = nil
 	return unopened
 }
 
@@ -222,6 +285,8 @@ type applyStream struct {
 	// began and ended track one channel per change, as an address and an action.
 	// Each closes when that change starts, or finishes in success or failure.
 	began, ended map[string]chan struct{}
+	claim        string
+	claimBegan   chan<- time.Time
 }
 
 func (s *applyStream) Write(p []byte) (int, error) {
@@ -238,7 +303,8 @@ func (s *applyStream) Write(p []byte) (int, error) {
 
 func (s *applyStream) read(line []byte) {
 	var m struct {
-		Message    string `json:"@message"`
+		Message    string    `json:"@message"`
+		At         time.Time `json:"@timestamp"`
 		Type       string
 		Diagnostic struct{ Detail string }
 		Hook       struct {
@@ -253,6 +319,10 @@ func (s *applyStream) read(line []byte) {
 	switch change := m.Hook.Resource.Addr + " " + m.Hook.Action; m.Type {
 	case "apply_start":
 		closeOnce(s.began, change)
+		if change == s.claim {
+			s.claimBegan <- m.At
+			s.claim = ""
+		}
 	case "apply_complete", "apply_errored":
 		closeOnce(s.ended, change)
 	}
@@ -387,11 +457,14 @@ func (r rename) apply(t *testing.T, gates orderGates, args ...string) renameEnd 
 func (o *claimDeleteOrder) apply(c *cliRun, gates orderGates, deletes, claims string, args ...string) (out string, code int) {
 	o.t.Helper()
 	began, ended, claimed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	read := &claimReadGate{began: make(chan time.Time, 1), reads: make(chan time.Time, 16), done: make(chan struct{})}
 	stream := &applyStream{
 		began: map[string]chan struct{}{deletes + " delete": began},
 		ended: map[string]chan struct{}{deletes + " delete": ended, claims + " create": claimed},
+		claim: claims + " create", claimBegan: read.began,
 	}
-	gates.dir, gates.deleteBegan, gates.deleteEnded, gates.claimEnd = c.dir, began, ended, claimed
+	gates.dir, gates.deleteBegan, gates.deleteEnded = c.dir, began, ended
+	gates.claimRead = read
 	o.arrange(gates)
 	if gates.claimFails {
 		go func() {
@@ -755,18 +828,36 @@ func TestAccExplicitCreate_AFailedShiftKeepsTheObjects(t *testing.T) {
 	})
 }
 
-// TestAccExplicitCreate_RenameDuringTheDeleteClaimsNothing checks that the
-// provider rejects a claim while deletion is pending. The next apply recreates
-// the object.
-func TestAccExplicitCreate_RenameDuringTheDeleteClaimsNothing(t *testing.T) {
+// The claim reads the old UID while the delete is pending. Once DELETE returns
+// 403, the claim can take over that UID and the next apply drops the old row.
+func TestAccExplicitCreate_RenameTakesOverAfterARefusedDelete(t *testing.T) {
 	fakeOnly(t, "it orders requests in front of the fake")
 	t.Parallel()
 	eachAdoptingKind(t, func(t *testing.T, k adoptingKind) {
 		r := startRename(t, newCLIRun(t), k, "acc-order-delete-first-"+k.name, "")
 		writeAliased(r.c, k.block("b", r.id, afterTheDelete), newAddressWaits())
-		end := r.apply(t, orderGates{deleteFirst: true}, "-auto-approve")
-		end.ended(t, r.deleteWasUnderWay())
-		end.recovers(t, r.creates())
+		end := r.apply(t, orderGates{deleteFirst: http.StatusForbidden}, "-auto-approve")
+		held := []heldRow{{uid: r.uid}}
+		want := wantedEnd{code: 1, a: held, b: held, live: r.uid,
+			sent: []string{r.deletes() + " answered 403"}, says: []string{"403 Forbidden"}}
+		end.ended(t, want)
+		r.apply(t, orderGates{}, "-auto-approve").inEitherOrder(t, nil)
+	})
+}
+
+// The first DELETE is rate limited after the claim reads the old UID. The
+// create waits through Retry-After and uses a new UID once deletion finishes.
+func TestAccExplicitCreate_RenameWaitsForARateLimitedDelete(t *testing.T) {
+	fakeOnly(t, "it orders requests in front of the fake")
+	t.Parallel()
+	eachAdoptingKind(t, func(t *testing.T, k adoptingKind) {
+		r := startRename(t, newCLIRun(t), k, "acc-order-delete-retry-"+k.name, "")
+		writeAliased(r.c, k.block("b", r.id, afterTheDelete), newAddressWaits())
+		end := r.apply(t, orderGates{deleteFirst: http.StatusTooManyRequests}, "-auto-approve")
+		want := end.deleteWasFinished(t)
+		want.sent = append([]string{r.deletes() + " answered 429"}, want.sent...)
+		end.ended(t, want)
+		end.recovers(t)
 		end.settled(t)
 	})
 }

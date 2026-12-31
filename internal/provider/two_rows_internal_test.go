@@ -332,6 +332,41 @@ func TestADestroyOfTwoRowsDeletesTheirObjectOnce(t *testing.T) {
 	})
 }
 
+func TestSavedPlanKeepsAnObjectWithTwoTakeoverMarks(t *testing.T) {
+	t.Parallel()
+	s := takenOver(t, ownership.Subnet)
+	var err error
+	s.old.private, err = setPrivateValue(s.old.private, takenOverKey.name, "20250101T000000.000000000-older")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.w.command = "plan"
+	planning := s.w.core().start()
+	s.refreshes(planning)
+	now, errs := planning.tryPlanBeside(s.now.value, s.now.private)
+	if len(errs) > 0 || !now.state.Equal(s.now.value) {
+		t.Fatalf("the current row should stay with no change: %v", errs)
+	}
+	plan := planning.planDelete(s.old)
+	containsAll(t, "the saved plan's warning", strings.Join(plan.warnings, "\n"),
+		"This plan drops the older of two addresses for one object", s.uid)
+
+	s.w.command = "apply"
+	applying := s.w.core().start()
+	s.leaves(applying.apply(t.Context(), s.old.value, applying.planDelete(s.old)))
+
+	s.w.command = "destroy"
+	destroy := s.w.core().start().planDelete(s.now)
+	s.w.p.forget()
+	done := s.w.core().start().apply(t.Context(), s.now.value, destroy)
+	if errs := diagnosticErrors(done.diags); len(errs) > 0 || !done.state.IsNull() {
+		t.Fatalf("destroy without refresh failed: %v", errs)
+	}
+	if got := s.w.sent(); got != "delete" {
+		t.Fatalf("sent %q, want one delete", got)
+	}
+}
+
 func TestAPlanRefusesToDeleteWhatTheOlderRowKeeps(t *testing.T) {
 	t.Parallel()
 	eachTakenOver(t, func(t *testing.T, kind string) {

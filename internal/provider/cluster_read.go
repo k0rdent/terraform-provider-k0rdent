@@ -59,8 +59,13 @@ func (c clusterRefresh) record(ctx context.Context, a clusterAnswer) {
 	}
 	c.refreshVersionIntent(ctx, &state)
 	state.CreateTokenDigest = types.StringValue(tokenDigest(state.createToken))
+	state.OwnedCreateTokenDigest = ownershipDigestValue{c.refreshedOwnedToken(state.createToken, record)}
 	state.TakeoverShrink = types.StringNull()
 	c.refreshDoubt(ctx, &state)
+	// An import of an untagged cluster carries no token another state can match.
+	if c.uidTakeoverWithoutToken || prior.ClusterType.IsNull() && state.createToken == "" {
+		record.Tokenless = tokenlessClusterTag(state.createToken)
+	}
 	if prior.ClusterType.IsNull() {
 		state.ClusterType = importedClusterTypeRef(ctx, r.meta, c.h.target.region, state.ClusterType)
 	}
@@ -105,6 +110,17 @@ func (c clusterRefresh) refreshSSHAccess(ctx context.Context, state *clusterMode
 	if reported {
 		resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
 	}
+}
+
+func (c clusterRefresh) refreshedOwnedToken(token string, record createRecord) types.String {
+	if digest := ownedTokenOf(c.prior, record); digest != "" {
+		return types.StringValue(digest)
+	}
+	previous := c.prior.CreateTokenDigest.ValueString()
+	if !c.fromOld && previous == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(legacyOwnedTokenDigest(token, previous))
 }
 
 func (c clusterRefresh) acceptAnswer(ctx context.Context, a clusterAnswer) bool {

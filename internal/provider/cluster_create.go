@@ -62,15 +62,25 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 }
 
 func (r *clusterResource) createScoped(ctx context.Context, target clusterTarget, plan clusterModel, req resource.CreateRequest, resp *resource.CreateResponse) {
-	if !allowsReplace(ctx, req.Plan, &resp.Diagnostics) {
+	allowed := allowsReplace(ctx, req.Plan, &resp.Diagnostics)
+	if !allowed {
 		r.meta.doubtful.creates()
 	}
+	var configuredDigest string
+	defer func() {
+		if !resp.Diagnostics.HasError() {
+			r.meta.doubtful.recordCreate(target, configuredDigest, allowed)
+		}
+	}()
 	if plan.AdoptOnly.ValueBool() {
 		r.adopt(ctx, target, plan, req, resp)
 		return
 	}
 	resp.Diagnostics.Append(doubtfulPlanKey.clear(ctx, resp.Private)...) // It arrives with the plan.
 	key := clusterCreateKey(ctx, req.Config, plan, &resp.Diagnostics)
+	if token := key.configuredToken(); token != "" {
+		configuredDigest = tokenDigest(token)
+	}
 	// The plan of a tainted cluster only warns about these.
 	resp.Diagnostics.Append(explained(r.createSetRefusals(ctx, req.Plan, req.Config), "Nothing was sent.")...)
 	if resp.Diagnostics.HasError() {
@@ -84,6 +94,7 @@ func (r *clusterResource) createScoped(ctx context.Context, target clusterTarget
 	unsent := clusterCreateObservation{sshAccess: body.SshAccess, token: key.token, durableToken: key.durableToken,
 		tokenConfigured: key.durableToken, poolMetadata: createdPoolMetadata(body)}
 	observed := unsent
+	reset := func() { observed = unsent }
 	timeoutID := timeoutMetadataID("clusterId")
 	create := clusterStates.newCreate(operationCreateCluster, key, scopedImportID(target))
 	create.send = func(ctx context.Context) createAnswer {
@@ -98,14 +109,14 @@ func (r *clusterResource) createScoped(ctx context.Context, target clusterTarget
 	create.waitDeleting = func(ctx context.Context, id string) error {
 		err := clusterReadStates.awaitNameFree(ctx, r.meta.Wait,
 			heldCluster{client: r.meta.Client, target: target, id: id}.reader("wait before create"))
-		observed = unsent // Discard observations about the previous cluster.
+		reset() // Discard observations about the previous cluster.
 		return err
 	}
 	create.timeoutID = timeoutID
 	create.freed = newFreedRetry(r.meta, target, true)
 	create.retryOn = []string{conflictVersion}
 	create.retryWait = r.meta.Wait
-	clusterCreate{r: r, model: plan, observed: &observed, resp: resp}.finish(ctx, create, target, req.Plan)
+	clusterCreate{r: r, model: plan, observed: &observed, resp: resp}.finish(ctx, create, target, req.Plan, reset)
 	keepDestroySettings(ctx, plan, &resp.State, &resp.Diagnostics)
 	rememberClusterVersionIntent(ctx, req.Plan, resp.Private, (*resource.UpdateResponse)(resp))
 	markDoubtfulCreate(ctx, &observed, resp)

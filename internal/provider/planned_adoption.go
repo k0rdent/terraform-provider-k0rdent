@@ -17,7 +17,7 @@ import (
 // create starts, so only the plan can see both in time.
 
 // planAdoption compares a new address with the rows that this plan removes.
-func planAdoption(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, next plannedID, placed bool) {
+func planAdoption(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, kind string, next plannedID, placed bool) {
 	if deletesReplaced(ctx) || !choosesID(req) {
 		return
 	}
@@ -29,6 +29,13 @@ func planAdoption(ctx context.Context, req resource.ModifyPlanRequest, resp *res
 	if row, goes := meta.plannedIDs.adopts(uid, by); goes {
 		addMissedAdoption(row, by, uid, &resp.Diagnostics)
 	}
+	report := aliasAdopts
+	if !placed {
+		report, next = aliasAdoptsUnknown, plannedID{kind: kind}
+	}
+	if meta.aliasPlan(ctx, uid, next, report, aliasGivesUp) != 0 {
+		addAliasAdoption(uid, false, placed, &resp.Diagnostics)
+	}
 }
 
 // planAdoptedRowGoes compares a row that this plan removes with the new addresses.
@@ -36,13 +43,11 @@ func planAdoptedRowGoes(ctx context.Context, req resource.ModifyPlanRequest, res
 	if deletesReplaced(ctx) || !hasAdoptUID(req) {
 		return
 	}
-	planRowGoes(row.uid, goingRowOf(ctx, req, resp, row), resp, meta)
+	planRowGoes(ctx, row.uid, goingRowOf(ctx, req, resp, row), resp, meta)
 }
 
 func planAdoptedRowStays(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, row heldRow) {
-	if hasAdoptUID(req) {
-		meta.plannedIDs.remember(row.uid, goingRowOf(ctx, req, resp, row))
-	}
+	meta.rememberAliasRow(ctx, row, goingRowOf(ctx, req, resp, row))
 }
 
 // planAdoptedRowReplaced does the same for a row that this plan replaces. An
@@ -50,21 +55,51 @@ func planAdoptedRowStays(ctx context.Context, req resource.ModifyPlanRequest, re
 func planAdoptedRowReplaced(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta) {
 	uid := heldUID(ctx, req.Private)
 	if row, met := meta.plannedIDs.remembered(uid); met {
-		row.replaced = true
-		planRowGoes(uid, row, resp, meta)
+		if !row.replaced {
+			meta.refuseAliasReplacement(ctx, heldRow{plannedID: row.at, uid: uid}, &resp.Diagnostics)
+		}
+		if hasAdoptUID(req) {
+			row.replaced = true
+			planRowGoes(ctx, uid, row, resp, meta)
+		}
 	}
 }
 
 func goingRowOf(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, row heldRow) goingRow {
 	var own types.String
-	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(adoptUIDAttribute), &own)...)
+	if hasAdoptUID(req) {
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(adoptUIDAttribute), &own)...)
+	}
 	return goingRow{at: row.plannedID, leftover: own.ValueString() == row.uid}
 }
 
-func planRowGoes(uid string, going goingRow, resp *resource.ModifyPlanResponse, meta *Meta) {
+func planRowGoes(ctx context.Context, uid string, going goingRow, resp *resource.ModifyPlanResponse, meta *Meta) {
 	for _, by := range meta.plannedIDs.goes(uid, going) {
 		addMissedAdoption(going, by, uid, &resp.Diagnostics)
 	}
+	if match := meta.aliasPlan(ctx, uid, going.at, aliasGivesUp, aliasAdopts, aliasAdoptsUnknown); match != 0 {
+		addAliasAdoption(uid, going.replaced, match == aliasAdopts, &resp.Diagnostics)
+	}
+}
+
+func addAliasAdoption(uid string, replacementPlan, placed bool, ds *diag.Diagnostics) {
+	at := path.Root(adoptUIDAttribute)
+	warning, refusal := "This plan deletes the object in `adopt_uid`", "This plan would delete the object in `adopt_uid`"
+	lookup := "and looks for it at a different ID or scope. Applying this plan deletes the existing object."
+	if !placed {
+		warning, refusal = "This plan can delete the object in `adopt_uid`", "This plan may delete the object in `adopt_uid`"
+		lookup = "but its ID or scope is known only during apply. The apply can delete the existing object before it knows where to look."
+	}
+	detail := redactDiagnosticText(fmt.Sprintf("This plan removes or replaces the address that holds UID %q. The new address under a different provider alias names that UID in `adopt_uid` %s "+
+		"To keep it, give the new address the old address's `id`, scope, and `create_token`, and add a `moved` block from the old address to the new one. "+
+		"If this plan replaces the old address, first give that resource block a different address. Plan again before applying.", uid, lookup))
+	if replacementPlan {
+		// Core discards warnings from the second plan of a replacement. Only
+		// this planning walk has seen its old row, so this can't stop an apply.
+		ds.AddAttributeError(at, refusal, detail+"\n\n"+refusedDestroyAdvice)
+		return
+	}
+	ds.AddAttributeWarning(at, warning, detail)
 }
 
 func hasAdoptUID(req resource.ModifyPlanRequest) bool {

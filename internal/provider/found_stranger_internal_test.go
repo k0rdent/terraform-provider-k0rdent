@@ -162,15 +162,16 @@ func TestATakeoverThatChangesTagsLeavesTheToken(t *testing.T) {
 }
 
 // TestATakeoverLeavesAnObjectThatThisRunDeletes checks that a takeover by
-// token saves no row if another address in the same run is
-// deleting the object.
+// token saves no row if it is stopped while another address in the same run
+// is deleting the object.
 func TestATakeoverLeavesAnObjectThatThisRunDeletes(t *testing.T) {
 	t.Parallel()
 	for _, k := range strangerKinds() {
 		t.Run(k.kind, func(t *testing.T) {
 			t.Parallel()
 			w := start(t, k.kind, ownership.ReadyRow, ownership.Ready, ownership.TokenProof)
-			p := w.core().start()
+			applying := w.provider()
+			p := startAs(w, applying)
 			null := tftypes.NewValue(p.obj, nil)
 			drop, take := p.planDelete(w.row), p.plan(null, nil)
 
@@ -186,7 +187,17 @@ func TestATakeoverLeavesAnObjectThatThisRunDeletes(t *testing.T) {
 			dropped := make(chan applied, 1)
 			go func() { dropped <- p.apply(context.Background(), w.row.value, drop) }()
 			<-reading
-			done := p.apply(t.Context(), null, take)
+			looks := applying.takeovers.lookForUID(w.uid)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			go func() {
+				select {
+				case <-looks.ended:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+			done := p.apply(withSearch(ctx, looks), null, take)
 			if !done.state.IsNull() || !strings.Contains(strings.Join(diagnosticErrors(done.diags), "\n"), "also deletes it") {
 				t.Errorf("want no row and an error that names the delete, got %s and %q", done.state, diagnosticErrors(done.diags))
 			}

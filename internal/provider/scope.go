@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -37,21 +36,6 @@ func projectAttribute() schema.StringAttribute {
 			"`project`. It's part of the resource's API path, so a resource can't move between " +
 			"projects.",
 		Validators: []validator.String{urlSafeIdentifier},
-	}
-}
-
-type clusterTarget struct {
-	region  k0rdent.RegionPathParam
-	project k0rdent.ProjectPathParam
-}
-
-func scopedImportID(target clusterTarget) func(string) string {
-	return func(id string) string { return target.region + "/" + target.project + "/" + id }
-}
-
-func nestedScopedImportID(target clusterTarget, parent string) func(string) string {
-	return func(id string) string {
-		return target.region + "/" + target.project + "/" + parent + "/" + id
 	}
 }
 
@@ -178,10 +162,4 @@ func setImportedScope(ctx context.Context, meta *Meta, region, project string, s
 func setCreatedScope(ctx context.Context, target clusterTarget, state *tfsdk.State, diags *diag.Diagnostics) {
 	diags.Append(state.SetAttribute(ctx, path.Root(nameRegion), target.region)...)
 	diags.Append(state.SetAttribute(ctx, path.Root(nameProject), target.project)...)
-}
-
-// placeOf names an object by its kind, scope and ID. A create knows it before it
-// knows the UID of what's there.
-func placeOf(kind string, target clusterTarget, parent, id string) string {
-	return strings.Join([]string{kind, target.region, target.project, parent, id}, "/")
 }

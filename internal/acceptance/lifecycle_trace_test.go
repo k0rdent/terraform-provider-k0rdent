@@ -611,6 +611,12 @@ func (tr *lifecycleTrace) writeState() {
 						if json.Unmarshal(private[k], &encoded) == nil {
 							v = string(encoded)
 						}
+						if k == "cluster_create" {
+							// Sharing tests check this marker separately from the lifecycle trace.
+							if record, ok := strings.CutSuffix(v, `,"tokenless":true}`); ok {
+								v = record + "}"
+							}
+						}
 						tr.out.WriteString("    private " + k + " = " + tr.normalize(v) + "\n")
 					}
 				}

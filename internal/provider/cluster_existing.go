@@ -217,7 +217,11 @@ func (r *clusterResource) checkExistingCreate(ctx context.Context, plan tfsdk.Pl
 // reportClusterReplacement says why a refresh drops the row, and remembers the
 // other cluster for the plan.
 func reportClusterReplacement(h heldCluster, a clusterAnswer, ds *diag.Diagnostics) {
-	addAnotherObject(ds, nameCluster, h.id, h.uid, a.uid)
+	ds.AddWarning(fmt.Sprintf("The cluster %q is another cluster now", h.id),
+		fmt.Sprintf(replacedObjectDetail, nameCluster, h.id, h.uid, nameCluster, a.uid)+
+			"The old row was dropped from state in the refresh result, and nothing was sent to the replacement. "+
+			"A destroy can report no changes while the replacement keeps running. Run `terraform plan` before a destroy and look for this warning. "+
+			"The guide \"Known limitations\" says how to manage or remove the replacement.")
 	droppedFor.Store(foundInstead{h.id, a.uid}, h.uid)
 }
 

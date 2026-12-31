@@ -79,7 +79,7 @@ func (g *gatewayOutage) destroy(t *testing.T, timeout, stop time.Duration) diag.
 	}
 	var diags diag.Diagnostics
 	h := heldTestCluster(r, identityHeld)
-	ctx = clusterDeleteContext(ctx, h, heldPin(ctx, nil, h.target, h.id, h.uid), createRecord{}, false)
+	ctx = clusterDeleteContext(ctx, h, heldPin(ctx, nil, h.target, h.id, h.uid), createRecord{}, false, replacementToken{})
 	(&clusterDelete{r: r, h: h, onBusy: destroyCancels, keep: true, diags: &diags}).destroy(ctx)
 	return diags
 }

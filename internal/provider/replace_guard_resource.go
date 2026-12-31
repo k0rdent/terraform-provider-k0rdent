@@ -8,7 +8,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // guardPlan returns what the plan of a create found under its name.
@@ -47,22 +46,6 @@ func recordUpdatedOptIn(ctx context.Context, meta *Meta, req resource.UpdateRequ
 
 func onlyOptIn(req resource.UpdateRequest) bool {
 	return sameButOptIn(req.Plan.Raw, req.State.Raw)
-}
-
-func sameButOptIn(a, b tftypes.Value) bool {
-	if a.IsNull() || b.IsNull() || !a.IsKnown() || !b.IsKnown() {
-		return a.Equal(b)
-	}
-	var x, y map[string]tftypes.Value
-	if a.As(&x) != nil || b.As(&y) != nil || len(x) != len(y) {
-		return a.Equal(b)
-	}
-	for name, v := range x {
-		if name != allowReplaceAttribute && !v.Equal(y[name]) {
-			return false
-		}
-	}
-	return true
 }
 
 type attributeGetter interface {

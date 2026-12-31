@@ -185,7 +185,7 @@ func (c adoption) record(ctx context.Context, key createKey, released string) {
 		addClusterIdentityError(ctx, diags)
 		return
 	case a.uid == released, key.proves(c.h.id, a.lookup()) != "":
-		c.recordCluster(ctx, a)
+		c.recordCluster(ctx, a, key.adoptUID == a.uid && !key.durableToken)
 		return
 	default:
 		c.r.meta.adoptions.leaveUnproven(a.uid)
@@ -208,7 +208,7 @@ func (c adoption) recordPlanned(ctx context.Context) {
 
 // recordCluster records the cluster as a refresh does. The settings that the
 // configuration has stay as planned, so the next plan shows what differs.
-func (c adoption) recordCluster(ctx context.Context, a clusterAnswer) {
+func (c adoption) recordCluster(ctx context.Context, a clusterAnswer, uidTakeoverWithoutToken bool) {
 	resp, h := c.resp, c.h
 	h.uid = a.uid
 	if !c.r.meta.takeovers.take(ctx, a.uid, resp.Private, &resp.Diagnostics) {
@@ -220,9 +220,10 @@ func (c adoption) recordCluster(ctx context.Context, a clusterAnswer) {
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	prior.OwnedCreateTokenDigest = ownershipDigestValue{types.StringValue(tokenDigest(createTokenOf(&a.cluster.Tags)))}
 	req := resource.ReadRequest{State: resp.State, Private: resp.Private, ProviderMeta: c.req.ProviderMeta}
 	read := resource.ReadResponse{State: resp.State, Private: resp.Private}
-	clusterRefresh{r: c.r, h: h, prior: prior, req: req, resp: &read}.record(ctx, a)
+	clusterRefresh{r: c.r, h: h, prior: prior, req: req, resp: &read, uidTakeoverWithoutToken: uidTakeoverWithoutToken}.record(ctx, a)
 	resp.State = read.State
 	resp.Diagnostics.Append(read.Diagnostics...)
 	state := stateString(a.cluster.State)

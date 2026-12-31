@@ -9,6 +9,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
+// addressedKind is a resource type, with the attributes that qualify its ID.
+type addressedKind struct {
+	resourceType, project, parent string
+}
+
 type scopedOps[M scopedModel, B any] struct {
 	meta                *Meta
 	states              stateKind[B]

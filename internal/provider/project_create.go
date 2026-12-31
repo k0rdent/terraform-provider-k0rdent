@@ -77,10 +77,15 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 			return l
 		})
 	}
-	outcome, made, diags := create.run(ctx)
+	recording := createRecordingOf(r.meta, req, resp)
+	outcome, made, diags := create.runReserved(ctx, recording, func(createdAs) bool { return true }, nil)
 	resp.Diagnostics.Append(diags...)
+	uid := made.uid
+	if got != nil {
+		uid = uidOf(got.Uid)
+	}
 	switch {
-	case outcome == createFailed:
+	case outcome == createFailed || made.rejectsUID(nameProject, uid, &resp.Diagnostics):
 		return
 	case got == nil:
 		resp.Diagnostics.Append(recordUnconfirmed(ctx, req.Plan, &resp.State, made.id)...)
@@ -90,10 +95,6 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 	if made.claimed {
-		if !r.meta.takeovers.take(ctx, made.uid, resp.Private, &resp.Diagnostics) {
-			addDeletedElsewhere(nameProject, made.id, &resp.Diagnostics)
-			return
-		}
 		if got = r.takeOver(ctx, plan, *got, made.uid, &resp.Diagnostics); got == nil {
 			return
 		}

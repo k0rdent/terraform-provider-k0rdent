@@ -24,6 +24,8 @@ type clusterModel struct {
 	OnFailed        types.String `tfsdk:"on_failed"`
 	OnCreateTimeout types.String `tfsdk:"on_create_timeout"`
 
+	OwnedCreateTokenDigest ownershipDigestValue `tfsdk:"owned_create_token_digest"`
+
 	ID                  types.String   `tfsdk:"id"`
 	UID                 types.String   `tfsdk:"uid"`
 	CreateTokenDigest   types.String   `tfsdk:"create_token_digest"`

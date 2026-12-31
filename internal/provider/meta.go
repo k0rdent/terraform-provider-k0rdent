@@ -21,6 +21,8 @@ type Meta struct {
 
 	Wait waitConfig
 
+	planSignIn planSignInBudget
+
 	regionList memo[struct{}, k0rdent.RegionPage]
 
 	projectRegions memo[string, projectRegionAnswer]

@@ -31,7 +31,7 @@ func CredentialViolations(surface SchemaSurface, schema any) []string {
 		switch {
 		case surface == PersistedSurface && a.writeOnly && !a.computed:
 			// Write-only inputs stay out of state and saved plans. See ADR 7.
-		case surface == PersistedSurface && path == tokenDigestAttribute && a.computed && !a.configurable:
+		case surface == PersistedSurface && (path == tokenDigestAttribute || a.ownershipDigest && !a.sensitive) && a.computed && !a.configurable:
 			// The attribute stores a SHA-256 digest of the create token. The
 			// platform can return the token in a tag.
 		case surface == PersistedSurface && credential:
@@ -49,7 +49,7 @@ func CredentialViolations(surface SchemaSurface, schema any) []string {
 }
 
 type attributeFlags struct {
-	sensitive, configurable, computed, field, writeOnly bool
+	sensitive, configurable, computed, field, writeOnly, ownershipDigest bool
 }
 
 func walkSchemaAttributes(v reflect.Value, prefix string, fn func(path string, a attributeFlags)) {
@@ -83,8 +83,10 @@ func visitSchemaAttribute(child reflect.Value, path string, fn func(path string,
 	if !ok {
 		return
 	}
+	_, digest := a.GetType().(ownershipDigestType)
 	flags := attributeFlags{
-		sensitive: a.IsSensitive(), configurable: a.IsOptional() || a.IsRequired(), computed: a.IsComputed(),
+		ownershipDigest: digest,
+		sensitive:       a.IsSensitive(), configurable: a.IsOptional() || a.IsRequired(), computed: a.IsComputed(),
 	}
 	if wo, ok := child.Interface().(interface{ IsWriteOnly() bool }); ok {
 		flags.writeOnly = wo.IsWriteOnly()
