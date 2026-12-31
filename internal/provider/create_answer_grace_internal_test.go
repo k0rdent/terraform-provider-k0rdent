@@ -157,3 +157,51 @@ func TestCreateAnswerNeverSendsAfterAnInterrupt(t *testing.T) {
 		t.Errorf("%d creates were sent after an interrupt, want 0", n)
 	}
 }
+
+// roundTrip is a RoundTripper made of a function.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// The interrupt can come at the moment of the send. Either the body isn't sent,
+// or the interrupt waits for the answer.
+func TestCreateAnswerAtTheMomentOfTheSend(t *testing.T) {
+	t.Parallel()
+	for name, sendsFirst := range map[string]bool{"interrupt first": false, "send first": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, interrupt := context.WithCancel(t.Context())
+			defer interrupt()
+			sent := ""
+			base := roundTrip(func(req *http.Request) (*http.Response, error) {
+				part := make([]byte, 1)
+				if sendsFirst {
+					if _, err := io.ReadFull(req.Body, part); err != nil {
+						return nil, err
+					}
+					sent = string(part)
+				}
+				interrupt()
+				select {
+				case <-req.Context().Done():
+				case <-time.After(50 * time.Millisecond):
+				}
+				rest, err := io.ReadAll(req.Body)
+				if sent += string(rest); err != nil {
+					return nil, err
+				}
+				if err := req.Context().Err(); err != nil {
+					return nil, err
+				}
+				return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("made"))}, nil
+			})
+			body, err := sendCreate(ctx, t, "http://127.0.0.1", createAnswerTransport{base: base, grace: time.Minute}, false)
+			if sendsFirst && (err != nil || body != "made" || sent != "{}") {
+				t.Errorf("sent %q and got %q and error %v, want the whole body and its answer", sent, body, err)
+			}
+			if !sendsFirst && (!errors.Is(err, context.Canceled) || sent != "") {
+				t.Errorf("sent %q and got error %v, want nothing sent and context.Canceled", sent, err)
+			}
+		})
+	}
+}

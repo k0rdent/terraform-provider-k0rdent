@@ -42,11 +42,11 @@ func (s *createSubmission) recoverExisting(ctx context.Context) (createEnd, bool
 		c.addUnread(&s.diags, id, l)
 		return s.failed()
 	case !l.found:
-		takesNothing(ctx)
+		missesUID(ctx)
 		c.place.warnLeftovers(ctx, id, &s.diags)
 		return createEnd{}, false
 	case c.proof(id, l) == "":
-		takesNothing(ctx)
+		missesUID(ctx)
 		c.addNotOurs(&s.diags, id, l, "was stopped before sending it", createAnswer{})
 		return s.failed()
 	case refuseAdoptionWithoutUID(&s.diags, c.kind, l.uid):

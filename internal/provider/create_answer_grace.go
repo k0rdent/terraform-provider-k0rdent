@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http/httptrace"
 	"sync/atomic"
 	"time"
 )
@@ -25,11 +24,13 @@ func awaitsCreateAnswer(ctx context.Context, operation string) context.Context {
 }
 
 // outliveInterrupt returns a context that keeps ctx's deadline and ends grace
-// after ctx is interrupted, or at once if the request wasn't sent yet.
-func outliveInterrupt(ctx context.Context, grace time.Duration) (context.Context, func()) {
-	var sent atomic.Bool
-	detached := httptrace.WithClientTrace(context.WithoutCancel(ctx),
-		&httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }})
+// after ctx is interrupted, or at once if send wasn't called yet. The sender
+// calls send before the first byte that lets the platform act. It reports false
+// if the interrupt came first, and nothing may be sent then.
+func outliveInterrupt(ctx context.Context, grace time.Duration) (sendCtx context.Context, send func() bool, done func()) {
+	const sending, stopped = 1, 2
+	var first atomic.Int32
+	detached := context.WithoutCancel(ctx)
 	sendCtx, cancel := context.WithCancel(detached)
 	if deadline, ok := ctx.Deadline(); ok {
 		cancel() // Replaced by one with the deadline.
@@ -39,7 +40,7 @@ func outliveInterrupt(ctx context.Context, grace time.Duration) (context.Context
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return // sendCtx has the same deadline.
 		}
-		if sent.Load() {
+		if !first.CompareAndSwap(0, stopped) {
 			timer := time.NewTimer(grace)
 			defer timer.Stop()
 			select {
@@ -49,10 +50,25 @@ func outliveInterrupt(ctx context.Context, grace time.Duration) (context.Context
 		}
 		cancel()
 	})
-	return sendCtx, func() {
+	send = func() bool { return first.CompareAndSwap(0, sending) || first.Load() == sending }
+	return sendCtx, send, func() {
 		stop()
 		cancel()
 	}
+}
+
+// sendingBody is the body of a create. Without all of it the platform makes
+// nothing, so its first read decides between the send and an interrupt.
+type sendingBody struct {
+	io.ReadCloser
+	send func() bool
+}
+
+func (b sendingBody) Read(p []byte) (int, error) {
+	if !b.send() {
+		return 0, context.Canceled
+	}
+	return b.ReadCloser.Read(p)
 }
 
 // cancelOnClose ends a request's context once its answer has been read.

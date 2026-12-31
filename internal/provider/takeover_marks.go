@@ -47,7 +47,12 @@ func (f failedCreates) add(keys ...string) {
 	}
 }
 
-func (f failedCreates) hit(held deletedObject) bool { return f[held.uid] || f[held.at] }
+func (f failedCreates) hit(held deletedObject) bool {
+	return f[held.uid] || f[held.at] || !held.deposed && f[missed+held.uid]
+}
+
+// missed goes before the UID that a create named and didn't find at its place.
+const missed = "missed "
 
 // begin reports false while this process deletes the object for another row.
 func (t *takeovers) begin(uid, mark string) bool {
@@ -90,8 +95,13 @@ func (t *takeovers) saved(uid, mark string) bool {
 }
 
 // deletedObject is the object of a row that's deleted. at is its place, as placeOf
-// names it, or "" for a kind whose creates don't register one.
-type deletedObject struct{ uid, at string }
+// names it, or "" for a kind whose creates don't register one. deposed is set for
+// the old copy of a create_before_destroy replacement. Its configuration can
+// still name the object in `adopt_uid` after an earlier takeover.
+type deletedObject struct {
+	uid, at string
+	deposed bool
+}
 
 // lookFor registers a create that is about to look for its object at this place.
 // Until the search ends, a delete of what's there waits, because the create may
@@ -131,6 +141,8 @@ type search struct {
 	of      *takeovers
 	at, uid string
 	ended   chan struct{}
+	// failed belongs to the walk of a create that names a UID.
+	failed failedCreates
 }
 
 func (s *search) meets(held deletedObject) bool {
@@ -169,6 +181,22 @@ func takesNothing(ctx context.Context) {
 	if s, ok := ctx.Value(searchKey{}).(*search); ok {
 		s.end()
 	}
+}
+
+// missesUID is takesNothing for a create whose place doesn't have the object that
+// it names by UID. If this apply deletes that object for another address, the
+// delete has to keep it.
+func missesUID(ctx context.Context) {
+	s, ok := ctx.Value(searchKey{}).(*search)
+	if !ok || s == nil {
+		return
+	}
+	if s.uid != "" {
+		s.of.mu.Lock()
+		s.failed.add(missed + s.uid)
+		s.of.mu.Unlock()
+	}
+	s.end()
 }
 
 // startDelete says whether the delete of a row goes out. If it does, nothing

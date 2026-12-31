@@ -133,11 +133,13 @@ type createAnswerTransport struct {
 func (t createAnswerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
 	operation, _ := k0rdent.OperationIDFromContext(ctx)
-	if marked, ok := ctx.Value(createAnswerKey{}).(string); !ok || marked != operation || ctx.Err() != nil {
+	if marked, ok := ctx.Value(createAnswerKey{}).(string); !ok || marked != operation || ctx.Err() != nil || req.Body == nil {
 		return t.base.RoundTrip(req)
 	}
-	ctx, release := outliveInterrupt(ctx, t.grace)
-	resp, err := t.base.RoundTrip(req.WithContext(ctx))
+	ctx, send, release := outliveInterrupt(ctx, t.grace)
+	req = req.WithContext(ctx)
+	req.Body = sendingBody{req.Body, send}
+	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil || resp.Body == nil {
 		release()
 		return resp, err

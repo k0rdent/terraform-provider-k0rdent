@@ -81,9 +81,9 @@ BUG FIXES:
 * provider: Cancel reads and plans that start as Ctrl-C interrupts the run. Previously, the run could retry for minutes and then report a token endpoint error.
 * provider: Retry token requests after a 502, 503, 504, dropped connection, timeout, or incomplete answer. Before, one of these during create could fail it and taint the object. The 429 advice says each provider block that calls the API asks for its own token. A request can continue when another operation cancels its token request or stops waiting for a shared subscription lookup.
 * provider: Refresh a rejected cached access token and retry a read once after a 401. A write returns its 401.
-* provider: Include `terraform untaint` steps in the error if a read fails while the provider waits for a create or a VPC security group binding, for example on HTTP 500. Applying again without untainting can replace the object.
 * provider: Refuse a plan that would put one object at two addresses of a provider configuration. Removing either address would delete the object for both.
 * provider: Stop retrying a request at the operation's deadline or after 5m. Reject platform API responses larger than 32MiB.
+* provider: Keep polling through HTTP 5xx responses until the create deadline. If a read ends the create with an error, follow its `terraform untaint` steps before applying again to avoid replacement.
 * provider: Reject endpoints that contain `@` in `endpoint` or `K0RDENT_ENDPOINT` to prevent embedded usernames or passwords. Omit the rejected endpoint from the error.
 * resource/k0rdent_kubernetes_cluster: Add the computed `create_token_digest`, a digest of the create token that the cluster carries. After an upgrade, a refresh fills it.
 * resource/k0rdent_kubernetes_cluster: Write the new `create_token` in the same apply if the cluster recovers from `failed`. If it stays `failed`, the error gives the platform's reason and the next step.

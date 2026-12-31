@@ -76,3 +76,11 @@ func keptReadbackWarning(kind, refresh string) diag.Diagnostic {
 			"State records it untainted with its UID and no `state`, and nothing was cancelled or deleted. %s"+
 			"Until a refresh confirms readiness, the next plan proposes an in-place update whose apply waits for this same %s.", kind, refresh, kind))
 }
+
+// updatingReadbackWarning records the state the same object reported after
+// the create wait saw it active.
+func updatingReadbackWarning(kind string) diag.Diagnostic {
+	return diag.NewWarningDiagnostic(fmt.Sprintf("The %s is updating after create", kind),
+		fmt.Sprintf("The platform reported the %s active, then updating. State records its UID and the updating state. "+
+			"Run `terraform plan` to refresh it. A postcondition can require `self.state == \"active\"`.", kind))
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -237,4 +238,137 @@ func TestInterruptedInstanceGroupFinalReadbackRejectsForeignUID(t *testing.T) {
 			checkRejectedReadback(t, got, rejectedRow{id: platform.id, uid: created}, "The object changed identity", foreignReadbackUID)
 		})
 	}
+}
+
+func TestCreateFinalReadbackKeepsUpdatingHardware(t *testing.T) {
+	for _, kind := range []string{"cluster", "instance group"} {
+		t.Run(kind+"/still updating", func(t *testing.T) {
+			platform, run, got := keptWhileUpdating(t, kind)
+			got = waitsForTheUpdate(t, platform, run, got)
+			deletesTheKeptObject(t, platform, run, got, 0)
+		})
+		t.Run(kind+"/settled by the next plan", func(t *testing.T) {
+			platform, run, got := keptWhileUpdating(t, kind)
+			state, private := run.read(got.state, got.private)
+			next := run.plan(state, private)
+			if len(next.replace) != 0 || !next.state.Equal(state) || r3Marker(t, private) {
+				t.Fatalf("the plan after the object settled isn't empty: replace=%v, state=%v, unfinished=%t", next.replace, stateOf(t, next.state), r3Marker(t, private))
+			}
+			deletesTheKeptObject(t, platform, run, applied{state: state, private: private}, 0)
+		})
+		t.Run(kind+"/destroyed while updating", func(t *testing.T) {
+			platform, run, got := keptWhileUpdating(t, kind)
+			deletesTheKeptObject(t, platform, run, got, 3)
+		})
+	}
+}
+
+// keptWhileUpdating creates an object that the wait sees active and the final
+// read sees updating.
+func keptWhileUpdating(t *testing.T, kind string) (*slowPlatform, *protocolRun, applied) {
+	t.Helper()
+	platform := hardwarePlatform(t, kind)
+	var created string
+	p := newFinalReadbackProvider(platform, func(resp *http.Response) (*http.Response, error) {
+		var body map[string]any
+		if err := errors.Join(json.NewDecoder(resp.Body).Decode(&body), resp.Body.Close()); err != nil {
+			return nil, err
+		}
+		uid, isText := body["uid"].(string)
+		if !isText {
+			t.Errorf("the created object has the UID %v", body["uid"])
+		}
+		created = uid
+		body["state"] = updatingState
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		resp.ContentLength = int64(len(raw))
+		return resp, nil
+	})
+	k := pendingKinds()[kind]
+	run := newProtocolRunWithProvider(t, "http://127.0.0.1", hardwareKinds[kind].suffix,
+		k.plan(t, k.build(&Meta{})), map[string]string{"create": "5s", "update": "5s", "delete": "5s"}, p)
+	null := tftypes.NewValue(run.obj, nil)
+	plan := run.plan(null, nil)
+	got := run.apply(t.Context(), null, plan)
+	if created == "" || p.reads.Load() != 2 {
+		t.Fatalf("did not reach the updating final readback: %s", protoDiagText(got.diags))
+	}
+	if errs := diagnosticErrors(got.diags); len(errs) != 0 {
+		t.Fatalf("create returned an error that taints the row: %s", protoDiagText(got.diags))
+	}
+	conforms(t, plan.state, got.state)
+	if gotUID := heldUIDOf(t, got); gotUID != created || protocolPrivateUID(t, got.private) != created {
+		t.Fatalf("state did not keep the created UID %q: %s", created, protoDiagText(got.diags))
+	}
+	if state := stateOf(t, got.state); state != updatingState {
+		t.Errorf("create recorded %q, want %q", state, updatingState)
+	}
+	return platform, run, got
+}
+
+// deletesTheKeptObject destroys the row. The object still updates for that many
+// reads, the refresh before the destroy included.
+func deletesTheKeptObject(t *testing.T, platform *slowPlatform, run *protocolRun, row applied, updatesFor int32) {
+	t.Helper()
+	if n := platform.sent(http.MethodDelete, "/"+platform.id); n != 0 {
+		t.Fatalf("deleted the object %d times before destroy", n)
+	}
+	var reads atomic.Int32
+	platform.setAnswer(func(req *http.Request, body map[string]any) {
+		switch {
+		case req.Method == http.MethodDelete:
+			platform.reap()
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/"+platform.id) && reads.Add(1) <= updatesFor:
+			body["state"] = updatingState
+		}
+	})
+	state, private := run.read(row.state, row.private)
+	destroyed := run.destroy(state, private)
+	if n := platform.sent(http.MethodDelete, "/"+platform.id); n != 1 || !destroyed.state.IsNull() || len(diagnosticErrors(destroyed.diags)) != 0 {
+		t.Fatalf("destroy sent %d deletes, state null=%t: %s", n, destroyed.state.IsNull(), protoDiagText(destroyed.diags))
+	}
+}
+
+// waitsForTheUpdate runs the same configuration again while the object still
+// updates. A postcondition on `state` can only pass if that plan leaves the
+// state to the apply, and the apply waits for the same object.
+func waitsForTheUpdate(t *testing.T, platform *slowPlatform, run *protocolRun, got applied) applied {
+	t.Helper()
+	const updatesFor = 3
+	var reads atomic.Int32
+	platform.setAnswer(func(req *http.Request, body map[string]any) {
+		if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/"+platform.id) && reads.Add(1) <= updatesFor {
+			body["state"] = updatingState
+		}
+	})
+	state, private := run.read(got.state, got.private)
+	if stateOf(t, state) != updatingState {
+		t.Fatalf("the refresh shows %q, want %q", stateOf(t, state), updatingState)
+	}
+	plan := run.plan(state, private)
+	var planned map[string]tftypes.Value
+	if err := plan.state.As(&planned); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.replace) != 0 || planned[nameState].IsKnown() {
+		t.Fatalf("the plan replaces %v and knows the state (%t), want an update that waits", plan.replace, planned[nameState].IsKnown())
+	}
+	posts := platform.sent(http.MethodPost, "")
+	reads.Store(0)
+	again := run.apply(t.Context(), state, plan)
+	if errs := diagnosticErrors(again.diags); len(errs) != 0 || stateOf(t, again.state) != settledState || heldUIDOf(t, again) != heldUIDOf(t, got) {
+		t.Fatalf("the apply didn't wait for the same object: state %q, %s", stateOf(t, again.state), protoDiagText(again.diags))
+	}
+	if now := platform.sent(http.MethodPost, ""); now != posts || reads.Load() <= updatesFor {
+		t.Errorf("sent %d creates and read %d times, want none and more than %d", now-posts, reads.Load(), updatesFor)
+	}
+	if r3Marker(t, again.private) {
+		t.Error("the create still counts as unfinished after the object settled")
+	}
+	platform.setAnswer(nil)
+	return again
 }

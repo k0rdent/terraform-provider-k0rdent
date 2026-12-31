@@ -130,8 +130,9 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 			}
 			return got, claim.differs(ctx, got), failed
 		},
-		target:        target,
-		keepOnTimeout: keepsOnTimeout(plan.OnCreateTimeout),
+		target:               target,
+		keepOnTimeout:        keepsOnTimeout(plan.OnCreateTimeout),
+		keepUpdatingReadback: true,
 		reportWait: func(diags *diag.Diagnostics, summary string, err error) {
 			addAdvisedError(diags, summary, missingSSHAccessAdvice(plan.SSHAccess, last), err)
 		},

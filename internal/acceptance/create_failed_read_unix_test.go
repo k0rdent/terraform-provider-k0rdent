@@ -12,8 +12,8 @@ import (
 	"testing"
 )
 
-// One read answers 500 after the platform accepted the create, during the
-// wait or after it. Following the error's advice keeps the same object.
+// A read is denied after the platform accepted the create, during the wait
+// or after it. Following the error's advice keeps the same object.
 func TestAccCreate_FailedReadKeepsTheObject(t *testing.T) {
 	fakeOnly(t, "it changes the fake's answer to a read")
 	t.Parallel()
@@ -45,7 +45,7 @@ func failedReadKeepsTheObject(t *testing.T, tc interruptedPostCase, skip int32) 
 		if !posted.Load() || r.Method != http.MethodGet || r.URL.Path != tc.api || reads.Add(1) != skip+1 {
 			return false
 		}
-		answerServerError(t, w)
+		answerDeniedRead(t, w)
 		return true
 	})
 	if tc.parent != "" {
@@ -70,6 +70,15 @@ func failedReadKeepsTheObject(t *testing.T, tc interruptedPostCase, skip int32) 
 	c.must("apply", "-auto-approve")
 	if rows := c.rowsAt(tc.address); !slices.Equal(rows, []heldRow{{uid: uid}}) || c.holds(tc.address, tc.api) != uid {
 		t.Errorf("state holds %+v after the advised steps, want the same object %s", rows, uid)
+	}
+}
+
+func answerDeniedRead(t *testing.T, w http.ResponseWriter) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	if _, err := io.WriteString(w, `{"error":{"code":403,"reason":"PERMISSION_DENIED","message":"fixture: missing read permission"}}`); err != nil {
+		t.Errorf("answering the read: %v", err)
 	}
 }
 

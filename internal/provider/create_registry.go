@@ -102,6 +102,7 @@ func (c *createRegistry) start(ctx context.Context, server tfprotov6.ProviderSer
 		}
 	}
 	looks := meta.takeovers.lookForUID(uid)
+	looks.failed = meta.failedCreates
 	return withSearch(ctx, looks), func(resp *tfprotov6.ApplyResourceChangeResponse) {
 		if resp == nil || hasProtocolError(resp.Diagnostics) {
 			looks.fail(meta.failedCreates)

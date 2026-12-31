@@ -124,7 +124,7 @@ func (c clusterCreate) verdict(ctx context.Context, h heldCluster, record *creat
 	h.uid = observed.uid
 	record.UID = observed.uid
 	intent := createReadbackIntent{state: observed.state, keep: recovery.keep, created: observed.createdHere,
-		durableToken: observed.durableToken}
+		durableToken: observed.durableToken, sawActive: observed.sawActive}
 	m, v := c.readCreated(ctx, h, createEvidence(*record), intent)
 	if keptReadback(ctx, v, observed.uid) {
 		return createVerdict{unresolved: true, diagnostics: diag.Diagnostics{keptReadbackWarning(nameCluster, clusterRefreshOutcome)}}

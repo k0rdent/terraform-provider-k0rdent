@@ -146,6 +146,9 @@ type createFinish[M scopedModel] struct {
 	// keepOnTimeout is `on_create_timeout = "keep"`: a create whose wait
 	// times out keeps its row untainted, as an interrupted one does.
 	keepOnTimeout bool
+	// keepUpdatingReadback records an update that starts after a successful
+	// create wait. The final read must still prove the created object's UID.
+	keepUpdatingReadback bool
 	// held is the last answer that proved the created object, for a wait
 	// that stops: the failure it showed, and what a kept row records.
 	held heldCreate[M]

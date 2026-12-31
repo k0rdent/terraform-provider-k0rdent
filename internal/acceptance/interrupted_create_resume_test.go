@@ -346,8 +346,8 @@ func requireResumed(t *testing.T, c *cliRun, w waitingCreate, uid string) {
 // returned its UID. For every resource whose create waits, through the real
 // CLI and with no opt-in:
 //
-//  1. the interrupted apply exits nonzero, warning that the object is still
-//     being created and that state records it untainted
+//  1. the interrupted apply warns that the object is still being created and
+//     that state records it untainted, even if the CLI reports completion
 //  2. `terraform state pull` shows the row untainted, `creating`, with a UID
 //  3. a refresh-only plan changes nothing but the gap keptRefreshGaps names
 //  4. a plain `terraform apply` with no edits plans "0 to add, 1 to change",
@@ -368,8 +368,6 @@ func TestAccLifecycle_InterruptedCreateResumesByDefault(t *testing.T) {
 			c.write(w.config(name, createsSlowly, `"2m"`, ""))
 
 			out := interruptAcceptedCreate(t, c, watch)
-			mustSay(t, "the interrupted apply", out, "is still being created", "The run was interrupted while the",
-				"State records it untainted", "execution halted")
 			if strings.Contains(out, "terraform untaint") {
 				t.Errorf("the interrupted apply still advises an untaint:\n%s", out)
 			}
@@ -421,7 +419,7 @@ func (w *interruptedCreateWatch) holdFirstRead(_ http.ResponseWriter, req *http.
 }
 
 // interruptAcceptedCreate sends SIGINT once the provider starts reading the
-// object after a successful create response. It returns the failed apply's output.
+// object after a successful create response. It returns the apply's output.
 func interruptAcceptedCreate(t *testing.T, c *cliRun, watch *interruptedCreateWatch) string {
 	t.Helper()
 	var out bytes.Buffer
@@ -444,11 +442,31 @@ func interruptAcceptedCreate(t *testing.T, c *cliRun, watch *interruptedCreateWa
 		waitErr := apply.Wait()
 		t.Fatalf("interrupt: %v (kill: %v, wait: %v)", err, killErr, waitErr)
 	}
-	var exited *exec.ExitError
-	if err := apply.Wait(); !errors.As(err, &exited) {
-		t.Fatalf("the interrupted apply ended with %v, not a failure:\n%s", err, out.String())
+	if err := checkInterruptedCreateResult(apply.Wait(), out.String()); err != nil {
+		t.Fatalf("%v:\n%s", err, out.String())
 	}
 	return out.String()
+}
+
+func checkInterruptedCreateResult(err error, out string) error {
+	var exited *exec.ExitError
+	var ending string
+	switch {
+	case err == nil:
+		// The CLI can finish the apply as it handles the interrupt.
+		ending = "Apply complete!"
+	case errors.As(err, &exited):
+		ending = "execution halted"
+	default:
+		return fmt.Errorf("could not wait for the interrupted apply: %w", err)
+	}
+	flat := strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " ")
+	for _, want := range []string{"is still being created", "The run was interrupted while the", "State records it untainted", ending} {
+		if !strings.Contains(flat, want) {
+			return fmt.Errorf("the interrupted apply did not say %q", want)
+		}
+	}
+	return nil
 }
 
 // `on_create_timeout` is local. Changing it on a settled object of every
