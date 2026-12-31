@@ -32,9 +32,12 @@ func (r *webhookSubscriptionResource) planNewWebhookAddress(ctx context.Context,
 		return
 	}
 	// The create half of a replacement also ends the plan of the row it replaces.
-	address := webhookAddress(adopted)
-	shared := r.meta.plannedIDs.create(address, heldUID(ctx, private))
+	address, replaced := webhookAddress(adopted), heldUID(ctx, private)
+	shared := r.meta.plannedIDs.create(address, replaced)
+	at, beside := r.meta.plannedIDs.replacesBeside(replaced)
 	switch {
+	case beside:
+		addTwoRowsError(heldRow{plannedID: at, uid: replaced}, ds)
 	case adopted == "" || !shared:
 	case r.meta.plannedIDs.keeps(address):
 		addHeldWebhookError(adopted, ds)
@@ -59,6 +62,9 @@ func (r *webhookSubscriptionResource) planWebhookRow(ctx context.Context, req re
 		var leave int
 		leave, conflict = r.meta.plannedIDs.drop(uid, mark, recorded)
 		resp.Diagnostics.Append(leaveObjectKey.set(ctx, resp.Private, leave)...)
+		if conflict == noConflict && leave == 0 {
+			warnSharedGoes(ctx, req, row, &resp.Diagnostics)
+		}
 	} else {
 		conflict = r.meta.plannedIDs.row(row.plannedID, uid, mark, true)
 	}
@@ -68,6 +74,9 @@ func (r *webhookSubscriptionResource) planWebhookRow(ctx context.Context, req re
 		return
 	}
 	addRowConflict(conflict, row, &resp.Diagnostics)
+	if !resp.Plan.Raw.IsNull() {
+		r.meta.plannedIDs.showsItself(ctx, row.uid, row.mark)
+	}
 }
 
 // adoptsAlone lets the first create of an apply take a subscription over, and

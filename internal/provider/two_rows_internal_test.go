@@ -26,24 +26,6 @@ var takenOverKinds = map[string]ownership.Proof{
 	ownership.InstanceGroup: ownership.UIDProof, ownership.Webhook: ownership.UIDProof,
 }
 
-// createsAnother runs apply after the object has been deleted. A webhook
-// subscription has no name, so if the listed subscriptions don't include the
-// configured `adopt_uid`, the provider refuses creation until the
-// configuration removes it.
-func (w *ownedWorld) createsAnother() {
-	w.t.Helper()
-	if w.cell.Kind.Name == ownership.Webhook {
-		w.p.forget()
-		done := w.apply()
-		containsAll(w.t, "the refusal", strings.Join(done.applyErrs, "\n"), "remove `adopt_uid` to create another")
-		if got := w.sent(); got != "" || done.row != nil {
-			w.t.Fatalf("the refused create sent %q and left the row %+v", got, done.row)
-		}
-		w.set(map[string]any{adoptUIDAttribute: nil})
-	}
-	w.applies()
-}
-
 // twoRows is an object that two rows hold.
 type twoRows struct {
 	w        *ownedWorld
@@ -218,8 +200,8 @@ func (s twoRows) refreshes(p *protocolRun) {
 
 func (s twoRows) warnsOfTheDelete(plan protoPlan) {
 	s.w.t.Helper()
-	containsAll(s.w.t, "the plan's warning", strings.Join(plan.warnings, "\n"), "This plan can delete an object that another row keeps",
-		s.w.at, s.uid, "-refresh=false", "`terraform state rm`", "same `create_token`")
+	containsAll(s.w.t, "the plan's warning", strings.Join(plan.warnings, "\n"), "This plan can delete an object that another address keeps",
+		s.w.at, s.uid, "-refresh=false", "`terraform state rm`", "check that the plan replaces nothing else")
 }
 
 func (r *protocolRun) planDelete(row *coreRow) protoPlan {
@@ -274,9 +256,8 @@ func TestAPlanLeavesTheObjectTwoRowsHold(t *testing.T) {
 			s.leaves(p.apply(t.Context(), s.old.value, p.planDelete(s.old)))
 		})
 		// If the old row is planned for deletion before the provider sees the
-		// new row, the delete can remove their shared object. Planning the new
-		// row warns about the risk. The next apply must
-		// handle the missing object.
+		// new row, its refresh has no sign of that row. The new row then plans an
+		// update, and Terraform plans that again in the apply before the delete.
 		t.Run("the old row can't see the new one", func(t *testing.T) {
 			t.Parallel()
 			s := takenOver(t, kind)
@@ -289,19 +270,15 @@ func TestAPlanLeavesTheObjectTwoRowsHold(t *testing.T) {
 				t.Fatalf("the plan of the new row failed: %q", errs)
 			}
 			s.warnsOfTheDelete(now)
+			if now.state.Equal(s.now.value) {
+				t.Fatal("the new row plans no change, so the apply wouldn't plan it again")
+			}
 			last := s.w.core().start()
-			if errs := diagnosticErrors(last.apply(t.Context(), s.old.value, last.planDelete(s.old)).diags); len(errs) > 0 {
-				t.Fatalf("the old row's delete failed: %q", errs)
+			again, errs := last.tryPlanBeside(s.now.value, s.now.private)
+			if len(errs) > 0 || !again.state.Equal(s.now.value) {
+				t.Fatalf("the apply's own plan of the new row still has a change, or failed: %q", errs)
 			}
-			if got := s.w.sent(); got != "delete" {
-				t.Errorf("sent %q, want one delete", got)
-			}
-			s.w.row = s.now
-			s.w.createsAnother()
-			if uid := s.w.boundTo(s.w.row); uid == s.uid {
-				t.Errorf("the next apply kept %s, which is gone", uid)
-			}
-			s.w.settled()
+			s.leaves(last.apply(t.Context(), s.old.value, last.planDelete(s.old)))
 		})
 		t.Run("no refresh, the new row first", func(t *testing.T) {
 			t.Parallel()
@@ -389,10 +366,12 @@ func inOrder(oldFirst bool, old, now *coreRow) []*coreRow {
 	return []*coreRow{now, old}
 }
 
-// Two addresses of one configuration can hold one object after an import. Both
-// would manage it, so the plan refuses them, with or without private data.
-func TestAPlanRefusesTwoRowsForOneObject(t *testing.T) {
+// Two addresses of one configuration can hold one object after an import. A plan
+// that changes neither warns, because Terraform makes the same plan before a
+// destroy. A row that still gets its `adopt_uid` changes, so that one is refused.
+func TestAPlanOfTwoRowsForOneObject(t *testing.T) {
 	t.Parallel()
+	const said = "Two addresses in state hold one object"
 	eachTakenOver(t, func(t *testing.T, kind string) {
 		for name, private := range map[string]bool{"recorded UID": true, "public UID alone": false} {
 			t.Run(name, func(t *testing.T) {
@@ -403,8 +382,15 @@ func TestAPlanRefusesTwoRowsForOneObject(t *testing.T) {
 				}
 				p := s.w.core().start()
 				p.plan(s.old.value, s.old.private)
-				_, errs := p.tryPlanBeside(s.now.value, s.now.private)
-				containsAll(t, "the refusal", strings.Join(errs, "\n"), "Two rows in state hold one object", s.w.at, s.uid)
+				planned, errs := p.tryPlanBeside(s.now.value, s.now.private)
+				if takenOverKinds[kind] == ownership.UIDProof {
+					containsAll(t, "the refusal", strings.Join(errs, "\n"), said, s.w.at, s.uid, "terraform state rm '<address>'", "terraform destroy -refresh=false")
+					return
+				}
+				if len(errs) > 0 {
+					t.Fatalf("a refusal would block a destroy: %v", errs)
+				}
+				containsAll(t, "the warning", strings.Join(planned.warnings, "\n"), said, s.w.at, s.uid, "terraform state rm '<address>'")
 			})
 		}
 	})

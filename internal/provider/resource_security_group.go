@@ -50,7 +50,9 @@ func (r *securityGroupResource) createPlace(target clusterTarget) scopedCreateTa
 }
 
 func (r *securityGroupResource) createScoped(ctx context.Context, target clusterTarget, plan securityGroupModel, req resource.CreateRequest, resp *resource.CreateResponse) {
-	md, diags := plan.metadata().create(ctx)
+	metadata := plan.metadata()
+	metadata.TagsAll = r.meta.createTagsAll(ctx, plan.Tags, plan.TagsAll, &resp.Diagnostics)
+	md, diags := metadata.create(ctx)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -298,9 +300,10 @@ func (r *securityGroupResource) names() nameView {
 	})
 	v.tagged, v.ownedBy, v.ownedValue = true, nameOwnerKind, owned
 	v.planTakeover = takeoverWarnings(r.warnTakeoverRemovals)
-	// The takeover can change every setting of a group, once it has settled.
 	return comparing(v, securityGroupStates, comparison[securitygroup.Group]{
-		func(context.Context, *plannedCreate, plannedID, *securitygroup.Group) diag.Diagnostics { return nil },
-		func(context.Context, plannedID, *securitygroup.Group, bool) (any, error) { return nil, nil },
+		refusesSecurityGroupTakeover,
+		func(_ context.Context, _ plannedID, got *securitygroup.Group, _ bool) (any, error) {
+			return got.Rules, nil
+		},
 	})
 }

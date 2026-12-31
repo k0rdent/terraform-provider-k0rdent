@@ -118,6 +118,19 @@ var securityGroupStates = stateKind[securitygroup.Group]{
 	),
 }
 
+// takeoverRules are the rules that a takeover wants the group to have. A
+// direction without a block in the configuration is left out, so it keeps the
+// rules that the last read showed. The API replaces both directions at once.
+func (m securityGroupModel) takeoverRules(live securityGroupModel) securitygroup.Rules {
+	if len(m.Ingress) == 0 {
+		m.Ingress = live.Ingress
+	}
+	if len(m.Egress) == 0 {
+		m.Egress = live.Egress
+	}
+	return rulesRequest(m)
+}
+
 func rulesRequest(m securityGroupModel) securitygroup.Rules {
 	return securitygroup.Rules{Ingress: ruleRequests(m.Ingress), Egress: ruleRequests(m.Egress)}
 }

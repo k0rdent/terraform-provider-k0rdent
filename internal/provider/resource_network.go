@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
@@ -62,7 +63,9 @@ func (r *networkResource) createScoped(ctx context.Context, target clusterTarget
 	if !ok {
 		return
 	}
-	body := networkCreateRequest(ctx, plan, &key, &resp.Diagnostics)
+	createPlan := plan
+	createPlan.TagsAll = r.meta.createTagsAll(ctx, plan.Tags, plan.TagsAll, &resp.Diagnostics)
+	body := networkCreateRequest(ctx, createPlan, &key, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -111,7 +114,18 @@ func (r *networkResource) createScoped(ctx context.Context, target clusterTarget
 		}
 		return got, differs, failed
 	}
-	finish.run(ctx, create, createRecordingOf(r.meta, req, resp))
+	recording := createRecordingOf(r.meta, req, resp)
+	if plan.EVPN != nil && leftOut(plan.EVPN.DHCPEnabled) {
+		// Apply sends false for an omitted value. Record it if this create
+		// needs a provisional row before readback.
+		submitted := req.Plan
+		resp.Diagnostics.Append(submitted.SetAttribute(ctx, path.Root(nameEVPNFabric).AtName("dhcp_enabled"), types.BoolValue(false))...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		recording.submittedPlan = &submitted
+	}
+	finish.run(ctx, create, recording)
 }
 
 func (r *networkResource) submitNetworkCreate(ctx context.Context, target clusterTarget, body k0rdent.NetworkCreateRequest, held *heldAnswer[networkView]) createAnswer {
@@ -203,7 +217,7 @@ func networkCreateRequest(ctx context.Context, plan networkModel, key *createKey
 		}
 		kind = "EVPN"
 		settings := network.EVPNOptions{
-			ServiceType: plan.EVPN.ServiceType.ValueString(), DHCPEnabled: optionalBool(plan.EVPN.DHCPEnabled),
+			ServiceType: plan.EVPN.ServiceType.ValueString(), DHCPEnabled: new(plan.EVPN.DHCPEnabled.ValueBool()),
 			MTU: optionalInt64(plan.EVPN.MTU), DNSServers: servers, VLANID: optionalString(plan.EVPN.VlanID),
 		}
 		build = func() (k0rdent.NetworkCreateRequest, error) { return network.NewEVPNCreate(options, settings) }
@@ -251,6 +265,9 @@ func listNetworks(ctx context.Context, meta *Meta, target clusterTarget, diags *
 }
 
 func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	if refuseFixedOmissions(ctx, req, &resp.Diagnostics, path.Root(nameEVPNFabric).AtName("dhcp_enabled")) {
+		return
+	}
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordUpdatedOwnership(ctx, resp)
 	defer recordUpdatedOptIn(ctx, r.meta, req, resp)

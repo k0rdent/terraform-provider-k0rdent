@@ -60,6 +60,8 @@ func planOneAddress(ctx context.Context, req resource.ModifyPlanRequest, resp *r
 		if has {
 			planCreatedID(ctx, req, resp, meta, next, heldUID(ctx, req.Private))
 		}
+		planAdoption(ctx, req, resp, meta, next, has)
+		planAdoptedRowReplaced(ctx, req, resp, meta)
 		return
 	}
 	prior, had := kind.idIn(ctx, meta, req.State.GetAttribute)
@@ -78,19 +80,48 @@ func planOneAddress(ctx context.Context, req resource.ModifyPlanRequest, resp *r
 		meta.plannedIDs.stopped(row.uid)
 	}
 	if resp.Plan.Raw.IsNull() {
-		recorded, _ := leaveObjectKey.get(ctx, req.Private)
-		leave, conflict := meta.plannedIDs.drop(row.uid, row.mark, recorded)
-		resp.Diagnostics.Append(leaveObjectKey.set(ctx, resp.Private, leave)...)
-		meta.markOldCount(ctx, row.uid, resp)
-		if moving && meta.plannedIDs.givesUp(prior) {
-			conflict = movingRowGoes
-		}
-		addRowConflict(conflict, row, &resp.Diagnostics)
+		planRowDelete(ctx, req, resp, meta, row, moving)
 		return
 	}
 	addRowConflict(meta.plannedIDs.row(prior, row.uid, row.mark, has && next == prior), row, &resp.Diagnostics)
+	planAdoptedRowStays(ctx, req, resp, meta, row)
+	meta.plannedIDs.showsItself(ctx, row.uid, row.mark)
 	// If this becomes a replacement, its delete gets this private data.
 	meta.markOldCount(ctx, row.uid, resp)
+}
+
+// planRowDelete plans the delete of a row. moving is set if an earlier apply kept
+// the row because its object was moving to another address.
+func planRowDelete(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, row heldRow, moving bool) {
+	recorded, _ := leaveObjectKey.get(ctx, req.Private)
+	leave, conflict := meta.plannedIDs.drop(row.uid, row.mark, recorded)
+	resp.Diagnostics.Append(leaveObjectKey.set(ctx, resp.Private, leave)...)
+	meta.markOldCount(ctx, row.uid, resp)
+	if moving && meta.plannedIDs.givesUp(row.plannedID) {
+		conflict = movingRowGoes
+	}
+	addRowConflict(conflict, row, &resp.Diagnostics)
+	if conflict == noConflict && leave == 0 {
+		warnSharedGoes(ctx, req, row, &resp.Diagnostics)
+	}
+	planAdoptedRowGoes(ctx, req, resp, meta, row)
+}
+
+// settleRow compares the plan of a row that stays with its state. Defer it first
+// in ModifyPlan, so that it runs last: some steps change a plan late, as the
+// provider's default tags do.
+func settleRow(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if meta == nil || req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() {
+		return
+	}
+	uid := rowUID(ctx, req, &resp.Diagnostics)
+	if uid == "" {
+		return
+	}
+	id, conflict := meta.plannedIDs.settle(uid, !resp.Plan.Raw.Equal(req.State.Raw))
+	if conflict == twoRowsStay || !resp.Diagnostics.HasError() {
+		addRowConflict(conflict, heldRow{plannedID: id, uid: uid}, &resp.Diagnostics)
+	}
 }
 
 // markOldCount marks a planned row whose count of other rows is from the
@@ -102,13 +133,6 @@ func (m *Meta) markOldCount(ctx context.Context, uid string, resp *resource.Modi
 		return
 	}
 	resp.Diagnostics.Append(oldCountKey.clear(ctx, resp.Private)...)
-}
-
-// heldRow is a row in state, as the plans of one walk compare it.
-type heldRow struct {
-	plannedID
-
-	uid, mark string
 }
 
 // rowUID is the UID a row has in private data, or else in its attributes. A
@@ -155,6 +179,11 @@ func (m *Meta) countRefresh(ctx context.Context, public string, req resource.Rea
 		if moving, _ := movingKey.get(ctx, req.Private); moving {
 			resp.Diagnostics.Append(readByKey.set(ctx, resp.Private, m.command)...)
 		}
+		if m.plannedIDs.met(uid) > 1 {
+			resp.Diagnostics.Append(sharedObjectKey.set(ctx, resp.Private, true)...)
+		} else {
+			resp.Diagnostics.Append(sharedObjectKey.clear(ctx, resp.Private)...)
+		}
 		if others := m.plannedIDs.others(uid, mark); others > 0 {
 			resp.Diagnostics.Append(leaveObjectKey.set(ctx, resp.Private, others)...)
 			resp.Diagnostics.Append(readByKey.set(ctx, resp.Private, m.command)...)
@@ -175,6 +204,8 @@ func addRowConflict(conflict rowConflict, row heldRow, diags *diag.Diagnostics) 
 		addSharedIDError(row.plannedID, diags)
 	case twoRowsStay:
 		addTwoRowsError(row, diags)
+	case twoRowsSame:
+		warnTwoRows(row, diags)
 	case objectGoes:
 		warnObjectGoes(row, diags)
 	case objectStays:
@@ -196,6 +227,10 @@ func (k addressedKind) plannedIn(ctx context.Context, meta *Meta, plan tfsdk.Pla
 
 func planCreatedID(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, next plannedID, replaced string) {
 	shared := meta.plannedIDs.create(next, replaced)
+	if at, beside := meta.plannedIDs.replacesBeside(replaced); beside {
+		addTwoRowsError(heldRow{plannedID: at, uid: replaced}, &resp.Diagnostics)
+		return
+	}
 	var configured types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("id"), &configured)...)
 	if swapped := meta.plannedIDs.exchange(next); swapped != nil {
@@ -232,28 +267,40 @@ func addExchangedIDsError(ids []plannedID, ds *diag.Diagnostics) {
 
 var exchangeInStateAdvice = "Give each address its earlier `id` and `create_token` again. To exchange the addresses, move the objects in the state instead, " +
 	"through an address that nothing uses. For two addresses:\n\n" +
-	"    terraform state mv '<address 1>' '<unused address>'\n" +
+	exchangeCommands + "\n\n" + refusedDestroyAdvice
+
+var exchangeCommands = shellCommands("    terraform state mv '<address 1>' '<unused address>'\n" +
 	"    terraform state mv '<address 2>' '<address 1>'\n" +
-	"    terraform state mv '<unused address>' '<address 2>'\n\n" +
-	refusedDestroyAdvice
+	"    terraform state mv '<unused address>' '<address 2>'")
 
 // addTaintedExchangeError refuses a plan that looks like an exchange with one
-// tainted row. Terraform plans such a row as if it were a new address, so the
+// row that has no plan. Terraform plans a tainted row as if it were a new
+// address, and OpenTofu never plans a row that a `removed` block forgets, so the
 // provider can't tell whether the last ID in the circle is given up or passed on.
 func addTaintedExchangeError(ids []plannedID, ds *diag.Diagnostics) {
+	last, moving := ids[len(ids)-1:], ids[:len(ids)-1]
 	ds.AddAttributeError(path.Root("id"), "This plan may exchange the IDs of existing resources",
-		redactDiagnosticText(fmt.Sprintf("The `%s` IDs %s move between addresses that this state already holds, and one of those rows is tainted. "+
-			"Terraform doesn't tell the provider which address a tainted row has. If the addresses exchange their IDs, "+
-			"the apply could delete an object that the configuration keeps. This plan was refused.\n\n"+
-			"Don't run `terraform untaint` yet. The next plan could then delete or replace these objects.\n\n"+
-			exchangeInStateAdvice+"\n\n"+
-			"If you added an element to a counted list, put it at the end of the list, so that the others keep their addresses.\n\n"+
-			"When each address has its own object again, Terraform still replaces the tainted one. "+
-			"To keep that one too, run `terraform untaint '<address>'` for it then, and plan again.", ResourceName(ids[0].kind), exchangedNames(ids))))
+		redactDiagnosticText(fmt.Sprintf("The `%s` IDs %s move between addresses that this state already holds, and the address with the ID %s is tainted, "+
+			"is forgotten by a `removed` block, or has another error in this output. "+
+			"The apply could delete an object that the configuration keeps, so this plan was refused.\n\n"+
+			"Fix any other error first. If a `removed` block forgets the address, keep the block, run this command for each of these IDs in this order, %s, and plan again:\n\n"+
+			shellCommands("    terraform state mv '<address that has the ID now>' '<address that gets it>'")+"\n\n"+
+			"`terraform destroy` ignores that block and deletes the object too, unless you first run "+shellCommands("terraform state rm '<address>'", " for it.")+"\n\n"+
+			"If the address is tainted, don't untaint it yet. "+exchangeInStateAdvice+"\n\n"+
+			"Once each address has its own object again, run "+shellCommands("terraform untaint '<address>'")+" to keep the tainted one too.\n\n"+
+			"The section \"Two addresses for one object\" of the guide \"Known limitations\" has more on this.",
+			ResourceName(ids[0].kind), exchangedNames(ids), exchangedNames(last), strings.Join(idNames(moving), ", "))))
 }
 
-// exchangedNames names IDs in order. If two are the same, their scopes tell them apart.
+// exchangedNames names IDs alphabetically.
 func exchangedNames(ids []plannedID) string {
+	names := idNames(ids)
+	slices.Sort(names)
+	return strings.Join(names, ", ")
+}
+
+// idNames keeps the order of the IDs. If two are the same, their scopes tell them apart.
+func idNames(ids []plannedID) []string {
 	seen := map[string]int{}
 	for _, id := range ids {
 		seen[id.id]++
@@ -277,8 +324,7 @@ func exchangedNames(ids []plannedID) string {
 			}
 		}
 	}
-	slices.Sort(names)
-	return strings.Join(names, ", ")
+	return names
 }
 
 func addSharedIDError(id plannedID, ds *diag.Diagnostics) {
@@ -291,17 +337,32 @@ func addSharedIDError(id plannedID, ds *diag.Diagnostics) {
 			"If you renamed the resource, remove the old block instead, and add a `moved` block from the old address to the new one.\n\n"+refusedDestroyAdvice, ResourceName(id.kind), id.id))
 }
 
+// twoAddressesHold takes the resource type, the ID and the UID.
+const twoAddressesHold = "Two addresses in this state hold the `%s` %q with the UID %q. "
+
 func addTwoRowsError(row heldRow, ds *diag.Diagnostics) {
-	ds.AddAttributeError(path.Root("id"), "Two rows in state hold one object",
-		redactDiagnosticText(fmt.Sprintf("Two addresses in this state hold the `%s` %q with the UID %q. "+
+	ds.AddAttributeError(path.Root("id"), "Two addresses in state hold one object",
+		redactDiagnosticText(fmt.Sprintf(twoAddressesHold+
 			"Replacing or removing either row can delete the object while the other address still holds it. "+
-			"Keep one address, and take the other out of the state with `terraform state rm` and out of the configuration. "+
-			"This plan was refused.", ResourceName(row.kind), row.id, row.uid)))
+			"This plan was refused.\n\n"+keepOneRowAdvice+"\n\n"+refusedDestroyAdvice, ResourceName(row.kind), row.id, row.uid)))
+}
+
+var keepOneRowAdvice = "To keep the object, keep one address. Take the other one out of the state, and then out of the configuration, before you plan again:\n\n" +
+	shellCommands("    terraform state rm '<address>'")
+
+// warnTwoRows is for two addresses that this plan leaves alone. Terraform plans
+// the configuration like that before a destroy too, and doesn't say which it is.
+// An error would block the destroy, and applying this plan sends nothing.
+func warnTwoRows(row heldRow, ds *diag.Diagnostics) {
+	ds.AddAttributeWarning(path.Root("id"), "Two addresses in state hold one object",
+		redactDiagnosticText(fmt.Sprintf(twoAddressesHold+
+			"This plan changes neither of them. A plan that changes or replaces one is refused, and removing one from the configuration can delete the object for both.\n\n"+
+			keepOneRowAdvice+"\n\n`terraform destroy` deletes the object for both addresses.", ResourceName(row.kind), row.id, row.uid)))
 }
 
 func addLaterRowGoesError(row heldRow, ds *diag.Diagnostics) {
 	ds.AddAttributeError(path.Root("id"), "This plan would delete an object that this address keeps",
-		redactDiagnosticText(fmt.Sprintf("Two addresses in this state hold the `%s` %q with the UID %q. "+
+		redactDiagnosticText(fmt.Sprintf(twoAddressesHold+
 			"The other address took it over later. This plan deletes that address, usually because the configuration no longer has it. "+
 			"That would delete the object for this address too. This plan was refused. "+
 			"To keep the object, take the other address out of the state and apply again:\n\n"+
@@ -322,14 +383,37 @@ func addMovingRowGoesError(id plannedID, ds *diag.Diagnostics) {
 // from a newer one. That happens after a stopped create_before_destroy
 // replacement, and when the older of two addresses leaves the configuration.
 // Terraform refreshes the old row before the new row's dependencies, so it can
-// plan the old row's deletion before discovering the new row.
+// plan the old row's deletion before discovering the new row. The new row then
+// plans an update, which protects the object from the delete of a deposed copy
+// (see showsItself). Another address looks the same here, but its delete can
+// come first.
 func warnObjectGoes(row heldRow, ds *diag.Diagnostics) {
-	ds.AddAttributeWarning(path.Root("id"), "This plan can delete an object that another row keeps",
-		redactDiagnosticText(fmt.Sprintf("Two rows in this state hold the `%s` %q with the UID %q. An earlier apply took the object over for the newer row, "+
-			"and didn't drop the older one. The delete of the older row can remove the object, and the apply after that creates a new one. "+
-			"To keep the object, don't apply this plan. If it used `-refresh=false`, plan again without that. "+
-			"Otherwise run `terraform state rm` for the address that this plan destroys, not for another address that it keeps. "+
-			"Then apply with the same `create_token`. If no address holds the object any more, that takes it over again.",
+	ds.AddAttributeWarning(path.Root("id"), "This plan can delete an object that another address keeps",
+		redactDiagnosticText(fmt.Sprintf(twoAddressesHold+"An earlier apply gave it to the newer one and stopped before it dropped the older one.\n\n"+
+			"If this plan destroys a deposed object, which is the old copy of a stopped replacement, and updates the same address in place, apply it. The object stays. "+
+			"But first check that the plan replaces nothing else. "+
+			"It can replace a resource that takes a value from a data source with `depends_on` on this address, or that has this whole address in `replace_triggered_by`. Name the `id` of this address there instead.\n\n"+
+			"If this plan destroys another address, or doesn't update the one it keeps, it can delete the object, so don't apply it. "+
+			"If it used `-refresh=false`, plan again without that. "+
+			"If refresh was enabled, run `terraform state rm` for the address that this plan destroys and leave the other address in state. Then plan again. "+
+			"The section \"Two addresses for one object\" of the guide \"Known limitations\" has the details.",
+			ResourceName(row.kind), row.id, row.uid)))
+}
+
+// warnSharedGoes warns about the delete of a row whose refresh met another row for
+// the object. `terraform destroy` with `-target` can delete it and keep the other
+// one. Terraform doesn't show the warnings of the refresh before a destroy, and a
+// refusal here would also block a full destroy.
+func warnSharedGoes(ctx context.Context, req resource.ModifyPlanRequest, row heldRow, ds *diag.Diagnostics) {
+	if shared, _ := sharedObjectKey.get(ctx, req.Private); !shared {
+		return
+	}
+	ds.AddAttributeWarning(path.Root("id"), "This plan deletes an object that two addresses hold",
+		redactDiagnosticText(fmt.Sprintf("When Terraform last refreshed this state, two addresses held the `%s` %q with the UID %q. "+
+			"This plan deletes the object, also if it keeps the other address, as `-target` can. "+
+			"To keep the object, don't apply this plan. Take the address that this plan destroys out of the state, and then out of the configuration:\n\n"+
+			shellCommands("    terraform state rm '<address>'")+"\n\n"+
+			"If this plan destroys both addresses, this warning needs no action.",
 			ResourceName(row.kind), row.id, row.uid)))
 }
 
@@ -338,12 +422,12 @@ func warnObjectGoes(row heldRow, ds *diag.Diagnostics) {
 // out of the state loses the object. This only holds for this plan: the next one
 // can read the rows in the other order, and then its delete can remove the object.
 func warnObjectStays(row heldRow, ds *diag.Diagnostics) {
-	ds.AddAttributeWarning(path.Root("id"), "This plan drops the older of two rows for one object",
-		redactDiagnosticText(fmt.Sprintf("Two rows in this state hold the `%s` %q with the UID %q. This plan destroys the older one. "+
-			"Applying this plan from a saved file sends no delete, as long as it keeps the newer one. "+
-			"Don't run `terraform apply` without the file. It makes its own plan, and the delete in that one can remove the object. "+
-			"If you have no file, don't apply. The section \"Two addresses for one object\" of the guide \"Known limitations\" has the steps that keep the object.\n\n"+
-			"Don't take the newer one out of the state. The older one would then be the only one, and its delete would remove the object.",
+	ds.AddAttributeWarning(path.Root("id"), "This plan drops the older of two addresses for one object",
+		redactDiagnosticText(fmt.Sprintf(twoAddressesHold+"This plan destroys the older one. "+
+			"If that's a deposed object, which is the old copy of a stopped replacement, apply as usual. The object stays.\n\n"+
+			"If it's another address, only apply this plan from a saved file. `terraform apply` without the file makes a new plan, which can delete the object. "+
+			"Don't take the newer address out of the state. "+
+			"The section \"Two addresses for one object\" of the guide \"Known limitations\" has the steps that keep the object.",
 			ResourceName(row.kind), row.id, row.uid)))
 }
 

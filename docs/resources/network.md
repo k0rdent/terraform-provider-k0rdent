@@ -115,7 +115,7 @@ Required:
 
 Optional:
 
-- `dhcp_enabled` (Boolean) Whether DHCP serves addresses on this network. When the platform reports no value, as for a network created without one, state holds `false`, the fabric's default. Defaults to `false`.
+- `dhcp_enabled` (Boolean) Whether DHCP serves addresses on this network. When the platform reports no value, as for a network created without one, state holds `false`, the fabric's default. Left out, a takeover keeps the network's current setting. Set `dhcp_enabled = true` to keep DHCP enabled in later plans.
 - `dns_servers` (List of String) Resolver addresses, in order. A List rather than a Set because resolver order is significant. Removing it from configuration keeps the current servers.
 - `mtu` (Number) Maximum transmission unit. The platform applies its own when unset. Removing it from configuration keeps the current value. **Constraints:** Value must be between 68 and 65535.
 - `vlan_id` (String) VLAN id as a string, e.g. `"100"`, or `"auto"` to let the platform allocate one. The API doesn't report the id it allocates. Removing it from configuration keeps the current id. **Constraints:** Use "auto" or a VLAN number from 1 to 4094 with no leading zero.

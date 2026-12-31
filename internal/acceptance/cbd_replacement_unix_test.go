@@ -95,7 +95,7 @@ func checkUnchangedCBDReplacement(t *testing.T, tc cbdReplacementCase, token boo
 		r.keepsTheTakenObject()
 	case tc.parent != "":
 		r.takesItBack()
-		r.losesTheTakenObject()
+		r.keepsTheObjectWithAParent()
 	default:
 		r.keepsTheTakenObject()
 	}
@@ -238,8 +238,8 @@ func (r *cbdRun) stopsAfterTheTakeover() string {
 // keepsTheTakenObject runs the next apply after a stopped replacement. Its new
 // provider process has to leave the object to the row that took it over. Unless
 // it's an ordinary run, the two rows are refreshed side by side, so the old one is
-// sure to see the new one. An ordinary run can plan the old copy first. Then it
-// may lose the object, but only after the plan's warning.
+// sure to see the new one. An ordinary run can plan the old copy first. Then the
+// new row's update has to keep the object.
 func (r *cbdRun) keepsTheTakenObject() {
 	r.t.Helper()
 	taken := r.stopsAfterTheTakeover()
@@ -250,10 +250,6 @@ func (r *cbdRun) keepsTheTakenObject() {
 	}
 	out := r.must("apply", "-auto-approve")
 	paired()
-	if r.ordinary && strings.Contains(out, olderRowWarning) {
-		r.checkLoss(mark, out)
-		return
-	}
 	mustSay(r.t, "the apply after the stopped replacement", out, "The replacement adopted the same")
 	r.settles(mark, out)
 	if marks := cbdMarks(r.t, r.cliRun, r.address, r.id, r.uid, false); marks[false] != taken {
@@ -261,38 +257,31 @@ func (r *cbdRun) keepsTheTakenObject() {
 	}
 }
 
-// takesItBack tests the recovery suggested by the plan for a resource with a
-// parent. While the new row waits for its parent, Terraform can plan deletion
-// of the old copy without seeing the new row. See checkUnseenRow.
+// takesItBack takes the new row out of the state, as an older version of the plan's
+// warning said. The next apply takes the object over again.
 func (r *cbdRun) takesItBack() {
 	r.t.Helper()
 	r.stopsAfterTheTakeover()
 	mark := r.recorder.mark()
-	mustSay(r.t, "the plan after the stopped replacement", r.must("plan"),
-		"This plan can delete an object that another row keeps", r.uid, "terraform state rm", "the same `create_token`")
 	r.must("state", "rm", r.address)
 	r.settles(mark, r.must("apply", "-auto-approve"))
 }
 
-// losesTheTakenObject runs apply despite the warning. It expects one delete
-// followed by recreation on the subsequent apply.
-func (r *cbdRun) losesTheTakenObject() {
+// keepsTheObjectWithAParent follows the plan's advice after a stopped
+// replacement, regardless of when the current copy's parent finishes refreshing.
+func (r *cbdRun) keepsTheObjectWithAParent() {
 	r.t.Helper()
-	r.stopsAfterTheTakeover()
+	taken := r.stopsAfterTheTakeover()
+	r.must("state", "rm", "terraform_data.after")
+	r.dependents = ""
+	r.write(r.config("original", ""))
 	mark := r.recorder.mark()
-	r.checkLoss(mark, r.must("apply", "-auto-approve"))
-}
-
-// checkLoss checks an apply whose plan couldn't see both rows.
-func (r *cbdRun) checkLoss(mark int, out string) {
-	r.t.Helper()
-	deletes := 0
-	for _, row := range r.recorder.snapshot()[mark:] {
-		if row.method == http.MethodDelete && row.path == r.api {
-			deletes++
-		}
+	out := applyDeposedCleanupPlan(r.cliRun, r.address, r.uid)
+	mustSay(r.t, "the apply after the stopped replacement", out, "The replacement adopted the same")
+	r.settles(mark, out)
+	if marks := cbdMarks(r.t, r.cliRun, r.address, r.id, r.uid, false); marks[false] != taken {
+		r.t.Errorf("the row that's left has mark %q, want %q of the one that took the object over", marks[false], taken)
 	}
-	checkUnseenRow(r.t, r.cliRun, r.address, r.api, r.uid, out, deletes)
 }
 
 // settles checks that one row is left with the original object, that a later

@@ -318,6 +318,19 @@ func TestAccPlanKnown_FileStoreRenamePlansOnlyTheNameAndRevision(t *testing.T) {
 	})
 }
 
+func TestAccPlanKnown_OmittedSubnetMetadataIsUnknownOnCreate(t *testing.T) {
+	t.Parallel()
+	c := newCLIRun(t)
+	c.write(subnetConfig("acc-subnet-metadata-net", "acc-subnet-metadata"))
+	c.must("plan", "-out=subnet.tfplan")
+	change := networkResumePlan(t, c, "subnet.tfplan")[subnetAddr]
+	for _, field := range []string{"display_name", "description"} {
+		if change.Unknown[field] != true {
+			t.Errorf("%s = %v, want unknown before the first apply", field, change.After[field])
+		}
+	}
+}
+
 func TestAccPlanKnown_SubnetTimeoutsPlanOnlyTheTimeouts(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-known-subnet-net", "acc-known-subnet"

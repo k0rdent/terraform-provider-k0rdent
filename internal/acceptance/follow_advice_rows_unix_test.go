@@ -131,7 +131,7 @@ func TestAccAdviceRows_OlderAddressLeaves(t *testing.T) {
 				said := flatText(c.must(args("plan", "-out=rows.tfplan")...))
 				// A serial plan reads b first in about one of fifty runs.
 				for try := 0; serial && try < 5 && !strings.Contains(said, olderRowWarning); try++ {
-					mustSay(t, "the plan", said, "This plan drops the older of two rows for one object")
+					mustSay(t, "the plan", said, "This plan drops the older of two addresses for one object")
 					said = flatText(c.must(args("plan", "-out=rows.tfplan")...))
 				}
 				apply := []string{"apply", "-auto-approve"}
@@ -148,8 +148,9 @@ func TestAccAdviceRows_OlderAddressLeaves(t *testing.T) {
 				case serial:
 					t.Fatalf("the serial plan doesn't say %q:\n%s", olderRowWarning, said)
 				default:
-					mustSay(t, "the plan", said, "This plan drops the older of two rows for one object", "Don't take the newer one out of the state",
-						"Applying this plan from a saved file sends no delete", "Don't run `terraform apply` without the file")
+					mustSay(t, "the plan", said, "This plan drops the older of two addresses for one object", "Don't take the newer address out of the state.",
+						"If it's another address, only apply this plan from a saved file.",
+						"`terraform apply` without the file makes a new plan, which can delete the object.")
 					apply = []string{"apply", "rows.tfplan"}
 				}
 				if t.Failed() {

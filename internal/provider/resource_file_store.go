@@ -124,6 +124,8 @@ func (r *fileStoreResource) refuseExisting(ctx context.Context, plan tfsdk.Plan,
 	if known {
 		foundObject{kind: fileStoreKind, key: key, live: live, importID: seen.importID,
 			takes: "Apply adopts the file store and updates its size, consumers, display name and description."}.warn(diags)
+	} else if !diags.HasError() {
+		foundObject{kind: fileStoreKind, key: key, live: live}.warnUndecided(diags)
 	}
 	return seen
 }
@@ -179,13 +181,15 @@ func refusesFileStoreTakeover(ctx context.Context, p *plannedCreate, _ plannedID
 		fileStoreFixedSetting(plan, fileStoreModel{ShareType: types.StringValue(got.ShareType)}))...)
 	if p.decides(ctx, path.Root(nameConsumers)) {
 		ds.Append(grantsRefusedBy(got, configuredRefs(plan.Consumers))...)
+		have := fileStoreConsumersFrom(ctx, *got, plan.Consumers, &ds)
+		ds.Append(fileStoreConsumerOmissions(ctx, plan.Consumers, have)...)
 	}
 	return ds
 }
 
 func fileStoreTakeoverSettings(_ context.Context, _ plannedID, got *filestore.FileStore, _ bool) (any, error) {
 	ungrantable := got.ConsumerStatus.UngrantableGroups(sortedKeys(got.ConsumerStatus.ByRef()))
-	return []any{got.ShareType, got.CapacityGiB, ungrantable}, nil
+	return []any{got.ShareType, got.CapacityGiB, ungrantable, got.Consumers}, nil
 }
 
 var fileStoreStates = stateKind[filestore.FileStore]{

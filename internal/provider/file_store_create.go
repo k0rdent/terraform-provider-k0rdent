@@ -123,6 +123,7 @@ func (r *fileStoreResource) finishFileStoreClaim(ctx context.Context, target clu
 		return ds
 	}
 	refuseDifferentSettings(&ds, fileStoreKind, fileStoreFixedSetting(plan, prior))
+	ds.Append(fileStoreConsumerOmissions(ctx, plan.Consumers, prior.Consumers)...)
 	md, changed, d := plan.metadata().takeover(ctx, prior.metadata())
 	ds.Append(d...)
 	held, err := setPrivateValue(nil, uidKey.name, made.uid)

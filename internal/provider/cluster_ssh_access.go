@@ -41,7 +41,8 @@ func clusterSSHAccessRequiresReplace(ctx context.Context, req planmodifier.SetRe
 		return
 	}
 	resp.RequiresReplace = sshAccessRecorded(ctx, req.Private) &&
-		(!noSSHUsers(req.PlanValue) || !noSSHUsers(req.StateValue))
+		(!noSSHUsers(req.PlanValue) || !noSSHUsers(req.StateValue)) &&
+		!deferSSHTextOmission(ctx, req, &resp.Diagnostics, nameCluster)
 }
 
 func warnUnrecordedSSHAccess(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -108,4 +109,17 @@ func (r *clusterResource) readSSHAccess(ctx context.Context, target clusterTarge
 			"succeeds replaces it with what the platform reports.")
 	}
 	return prior, false, diags
+}
+
+func warnKeptTakeoverSSHUsers(ctx context.Context, access types.Set, ds *diag.Diagnostics) {
+	if noSSHUsers(access) || access.IsUnknown() {
+		return
+	}
+	var users []sshUserModel
+	if access.ElementsAs(ctx, &users, false).HasError() {
+		return
+	}
+	ds.AddAttributeWarning(path.Root(nameSSHAccess), "The takeover keeps the cluster's SSH users",
+		redactDiagnosticText(fmt.Sprintf("The configuration leaves out `ssh_access`. The cluster keeps these users: %s.",
+			quoteEach(sortedKeys(sshUsersByName(users))))))
 }

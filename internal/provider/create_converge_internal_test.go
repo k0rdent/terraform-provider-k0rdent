@@ -678,6 +678,7 @@ func TestPlanAndApplyRecoveryAdviceMatch(t *testing.T) {
 				t.Fatal("resource does not implement createGuard")
 			}
 			guard.refuseExisting(context.Background(), plan, config, &planDiags)
+			warnsBeforeALateUID(t, guard, tc.kind, plan, config)
 			if tc.exactPlan {
 				checkExactPlanDetail(t, planDiags, "It's `active`, and nothing shows that this configuration created it: "+aKindMidSentence(tc.kind)+
 					" has no tags to carry a create token, and its id was set in configuration.\n\n"+
@@ -1843,4 +1844,21 @@ func TestACreateKeyMakesUpOnlyAMissingID(t *testing.T) {
 	if key.id != "mine" || key.derived || key.token != "" {
 		t.Errorf("a configured id became %+v", key)
 	}
+}
+
+// warnsBeforeALateUID plans the create again with an `adopt_uid` that's known only
+// during the apply. The plan can't tell whose the object is, and still has to warn
+// that another address could lose it.
+func warnsBeforeALateUID(t *testing.T, guard createGuard, kind string, plan tfsdk.Plan, config tfsdk.Config) {
+	t.Helper()
+	late := tfsdk.State(config)
+	if d := late.SetAttribute(context.Background(), path.Root(adoptUIDAttribute), types.StringUnknown()); d.HasError() {
+		t.Fatal(d)
+	}
+	var diags diag.Diagnostics
+	guard.refuseExisting(context.Background(), plan, tfsdk.Config(late), &diags)
+	if diags.HasError() {
+		t.Errorf("a refusal would block a destroy: %v", diags.Errors())
+	}
+	containsAll(t, "a late adopt_uid", diagText(diags), "If this plan also destroys or replaces the "+kind+" at another address, also under another provider alias, don't apply it", "Add a `moved` block")
 }

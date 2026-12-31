@@ -12,6 +12,7 @@ import (
 )
 
 func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer settleRow(ctx, r.meta, req, resp)
 	rememberChangedPoolCounts(ctx, req, resp, "size", nil)
 	defer func() { r.names().plan(ctx, req, resp, guardPlan(ctx, r, instanceGroupTenantState, req, resp)) }()
 	modifyScopePlan(ctx, r.meta, req, resp)

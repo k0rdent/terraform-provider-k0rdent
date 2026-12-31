@@ -79,7 +79,7 @@ var impossibles = []impossible{
 	{match{kind: Kind.rowProvesIt, rows: []Row{UnfinishedRow, TaintedRow}, lives: []Live{FailedUnknown}}, "its row recorded the execution of its create"},
 	{match{kind: not(named(Cluster)), lives: []Live{CancelledCreate}}, "only a cluster's create can be cancelled"},
 	{match{kind: not(named(Cluster)), lives: []Live{FailingCreate}}, "its failure is final"},
-	{match{kind: named(FileStore), lives: otherFailures}, "only its create leaves it `failed`"},
+	{match{kind: named(FileStore), lives: []Live{FailedUnknown}}, "a failed change leaves the store `active`"},
 	{match{kind: named(Subnet), lives: []Live{FailedUnknown}}, "its CIDR shows whether it was ready"},
 	{match{kind: named(Network, SecurityGroup, VPCPeering), rows: []Row{NoRow, UnfinishedRow, TaintedRow}, lives: []Live{FailedLater}}, "only a ready row shows that it was ready"},
 	{match{rows: []Row{ReadyRow}, lives: slices.Concat(failedCreates, []Live{FailedUnknown})}, "the row shows that it was ready"},

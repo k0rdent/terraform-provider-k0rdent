@@ -80,12 +80,6 @@ func planClusterCreateDefaults(ctx context.Context, req resource.ModifyPlanReque
 	}
 }
 
-// mayTakeOver reports whether the configuration can identify an existing
-// cluster, even if the identifying value is unknown at plan time.
-func mayTakeOver(ctx context.Context, config tfsdk.Config, ds *diag.Diagnostics) bool {
-	return !configuredCreateToken(ctx, config, ds).IsNull() || !configuredAdoptUID(ctx, config, ds).IsNull()
-}
-
 func (r *clusterResource) planCreatePoolMetadata(ctx context.Context, config tfsdk.Config, resp *resource.ModifyPlanResponse) {
 	if resp.Diagnostics.HasError() {
 		return

@@ -235,18 +235,26 @@ func warnOwnedCreate(ctx context.Context, meta *Meta, k ownedKind, read ownedBy,
 	if found.id == id {
 		seen = seenCreate{key: key, undecided: !known, live: live, importID: found.importID}
 	}
+	warnOwnedCreateDecision(k, found, id, key, known, live, &resp.Diagnostics)
+	return seen
+}
+
+// warnOwnedCreateDecision reports what the planned identity means for the object found.
+func warnOwnedCreateDecision(k ownedKind, found ownedCreate, id string, key createKey, known bool, live createLookup, ds *diag.Diagnostics) {
 	if !known && found.owner == "" {
-		return seen
+		if found.id == id {
+			foundObject{kind: k.kind, key: key, live: live}.warnUndecided(ds)
+		}
+		return
 	}
 	if found.advise != nil && (found.id != id || key.proves(id, live) == "") {
-		found.advise(&resp.Diagnostics, key, found, false)
-		return seen
+		found.advise(ds, key, found, false)
+		return
 	}
-	foundObject{kind: k.kind, key: key, live: live, importID: found.importID, takes: k.takes}.warn(&resp.Diagnostics)
+	foundObject{kind: k.kind, key: key, live: live, importID: found.importID, takes: k.takes}.warn(ds)
 	if found.taken != nil && found.state != failedState && key.proves(id, live) != "" {
-		found.taken(&resp.Diagnostics)
+		found.taken(ds)
 	}
-	return seen
 }
 
 // takesOverUnchanged is what the plan says of a kind the API can't update.

@@ -12,11 +12,27 @@ import (
 )
 
 func sshAccessRequiresReplace(ctx context.Context, req planmodifier.SetRequest, resp *setplanmodifier.RequiresReplaceIfFuncResponse) {
-	if keysOnlyMoved(ctx, req, &resp.Diagnostics) {
+	if keysOnlyMoved(ctx, req, &resp.Diagnostics) || deferSSHTextOmission(ctx, req, &resp.Diagnostics, nameInstanceGroup) {
 		return
 	}
 	none := req.ConfigValue.IsNull() || (!req.ConfigValue.IsUnknown() && len(req.ConfigValue.Elements()) == 0)
 	resp.RequiresReplace = !none || !wasReleased(ctx, req.Private)
+}
+
+func deferSSHTextOmission(ctx context.Context, req planmodifier.SetRequest, ds *diag.Diagnostics, kind string) bool {
+	if req.Config.Raw.IsNull() || replacementAllowed(ctx, req.Config) {
+		return false
+	}
+	restored, removed := sshTextBeforeOmissions(ctx, req.ConfigValue, req.PlanValue, req.StateValue)
+	if !removed {
+		return false
+	}
+	req.PlanValue = restored
+	if !restored.Equal(req.StateValue) && !keysOnlyMoved(ctx, req, ds) {
+		return false
+	}
+	warnFixedOmission(ds, req.Path, kind)
+	return true
 }
 
 func keysUnknown(keys types.List) bool {

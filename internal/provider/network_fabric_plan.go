@@ -19,6 +19,24 @@ func (networkTypeFromFabric) PlanModifyString(ctx context.Context, req planmodif
 	}
 }
 
+type managedEVPNDefaults struct{ described }
+
+func (managedEVPNDefaults) PlanModifyObject(ctx context.Context, req planmodifier.ObjectRequest, resp *planmodifier.ObjectResponse) {
+	const dhcp = "dhcp_enabled"
+	if req.State.Raw.IsNull() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+	configured, ok := req.ConfigValue.Attributes()[dhcp]
+	if !ok || !configured.IsNull() {
+		return
+	}
+	fields := req.PlanValue.Attributes()
+	fields[dhcp] = types.BoolValue(false)
+	plan, ds := types.ObjectValue(req.PlanValue.AttributeTypes(ctx), fields)
+	resp.Diagnostics.Append(ds...)
+	resp.PlanValue = plan
+}
+
 // "auto" is satisfied by any allocated id, and a configured id by the same one reached through "auto".
 func evpnRequiresReplace(ctx context.Context, req planmodifier.ObjectRequest, resp *objectplanmodifier.RequiresReplaceIfFuncResponse) {
 	if fabricChanged(req) {
@@ -34,7 +52,25 @@ func evpnRequiresReplace(ctx context.Context, req planmodifier.ObjectRequest, re
 	if v := plan.VlanID; !v.IsUnknown() && (v.ValueString() == "auto" || v.Equal(state.VlanIDResolved)) {
 		plan.VlanID = state.VlanID
 	}
+	// v0.1.0 could record null when the API omitted the flag. Without
+	// refresh, a plan can still normalize that state to false in place.
+	if state.DHCPEnabled.IsNull() && plan.DHCPEnabled.Equal(types.BoolValue(false)) {
+		plan.DHCPEnabled = state.DHCPEnabled
+	}
 	resp.RequiresReplace = !sameObject(ctx, plan, req, &resp.Diagnostics)
+	if resp.RequiresReplace && omittedEVPNDHCP(ctx, req, plan, state) {
+		plan.DHCPEnabled = state.DHCPEnabled
+		resp.RequiresReplace = !sameObject(ctx, plan, req, &resp.Diagnostics)
+		if !resp.RequiresReplace {
+			warnFixedOmission(&resp.Diagnostics, req.Path.AtName("dhcp_enabled"), nameNetwork)
+		}
+	}
+}
+
+func omittedEVPNDHCP(ctx context.Context, req planmodifier.ObjectRequest, plan, state networkEVPNModel) bool {
+	dhcp, ok := req.ConfigValue.Attributes()["dhcp_enabled"]
+	return ok && dhcp.IsNull() && state.DHCPEnabled.ValueBool() && plan.DHCPEnabled.Equal(types.BoolValue(false)) &&
+		!req.Config.Raw.IsNull() && !replacementAllowed(ctx, req.Config)
 }
 
 // An import records no pkey, so the first one configured is recorded rather than replaced.

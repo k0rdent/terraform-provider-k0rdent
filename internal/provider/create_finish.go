@@ -57,6 +57,9 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, recor
 
 func (f createFinish[M]) finish(ctx context.Context, create convergingCreate, made createdAs, recording createRecording) (M, bool) {
 	plan, state, private, diags := recording.plan, recording.state, recording.private, recording.diags
+	if !made.claimed && recording.submittedPlan != nil {
+		plan = *recording.submittedPlan
+	}
 	id := made.id
 	diags.Append(recordUnconfirmed(ctx, plan, state, id)...)
 	if f.parentAttr != "" {

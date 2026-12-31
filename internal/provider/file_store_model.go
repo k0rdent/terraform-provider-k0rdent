@@ -10,6 +10,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 )
 
+const nameMountPath = "mount_path"
+
 type fileStoreModel struct {
 	UID         types.String `tfsdk:"uid"`
 	settlement  createSettlement
@@ -79,7 +81,7 @@ func fileStoreConsumerType() attr.Type {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
 		"type":         types.StringType,
 		"access_level": types.StringType,
-		"mount_path":   types.StringType,
+		nameMountPath:  types.StringType,
 		nameNetwork: types.ObjectType{AttrTypes: map[string]attr.Type{
 			"type":         types.StringType,
 			nameMACAddress: types.StringType,

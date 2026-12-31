@@ -62,6 +62,33 @@ func planCreateTokenTag(ctx context.Context, req resource.ModifyPlanRequest, res
 			"token finds it. The tags are sent with it, so `tags_all` shows as known after apply.", createTokenTag()))
 }
 
+// warnOnAnothersToken says that a plan deletes a cluster whose token tag holds
+// a token this state didn't write. The row's UID still authorizes the delete:
+// a killed run of this configuration can have written the token too, and a
+// read can't tell that from another deployment's claim. A replacement still
+// has the configuration, and the token in it is this deployment's own.
+func warnOnAnothersToken(ctx context.Context, req resource.ModifyPlanRequest, record createRecord, diags *diag.Diagnostics) {
+	if !record.carriesAnother() {
+		return
+	}
+	if !req.Plan.Raw.IsNull() {
+		if token, stale := record.tokenTagStale(ctx, req.Config); token != "" && !stale {
+			return
+		}
+	}
+	var id types.String
+	if req.State.GetAttribute(ctx, path.Root("id"), &id).HasError() {
+		return
+	}
+	diags.AddWarning("The cluster carries a create token this state didn't write",
+		redactDiagnosticText(fmt.Sprintf("The `%s` tag of cluster %q, UID %s, no longer holds the token this state wrote. Another deployment "+
+			"may have imported the cluster or taken it over. The token can also come from an edit of the tag, or from a run of "+
+			"this configuration that was killed or whose state wasn't saved. Applying this plan deletes the cluster for every deployment that uses it.\n\n"+
+			"To keep the cluster, don't apply this plan. Instead, take its block or its `for_each` key out of the configuration and run "+
+			"`terraform state rm '<address>'`, %s. That only removes the row from this state, and sends nothing.",
+			createTokenTag(), id.ValueString(), record.UID, addressHint(ResourceName(clusterResourceSuffix)))))
+}
+
 // recordTokenDigest copies the digest of the token the cluster holds from
 // private data into the row. Null means no read or write has shown it, as in
 // state from v0.1.0 before its first refresh.

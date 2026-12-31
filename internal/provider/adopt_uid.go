@@ -51,6 +51,12 @@ func configuredAdoptUID(ctx context.Context, config tfsdk.Config, ds *diag.Diagn
 	return uid
 }
 
+// mayTakeOver reports whether the configuration can identify an existing
+// object, even if the identifying value is unknown at plan time.
+func mayTakeOver(ctx context.Context, config tfsdk.Config, ds *diag.Diagnostics) bool {
+	return !configuredCreateToken(ctx, config, ds).IsNull() || !configuredAdoptUID(ctx, config, ds).IsNull()
+}
+
 // adoptLine is the line that lets the next apply take an object over.
 func adoptLine(uid string) string {
 	return fmt.Sprintf("    %s = %q", adoptUIDAttribute, uid)

@@ -37,7 +37,9 @@ an object with it first. The API gives no proof of who created the object, so
 the provider sees the same evidence it would see on a genuine retry.
 
 Generate a fresh token for each object before its first apply. Keep the token
-outside Terraform state and out of shared logs. Use it for that object alone.
+outside Terraform state and out of shared logs. Use it for that object alone. State never holds the token of a cluster, but
+it holds a SHA-256 digest of it. A short or common token can be guessed from its
+digest, so use a long random one.
 
 The provider uses the token only to find an object that state doesn't hold.
 Once an object is in state, its UID decides what the provider may change or

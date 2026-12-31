@@ -47,7 +47,7 @@ func TestTwoRowsRefuseAnInstanceGroupReplacement(t *testing.T) {
 					t.Errorf("plan accepted row a's replacement beside row b. Delete diagnostics: %v", out.applyErrs)
 				} else {
 					containsAll(t, "the refusal", strings.Join(out.planErrs, "\n"),
-						"Two rows in state hold one object", "pig", identityHeld)
+						"Two addresses in state hold one object", "pig", identityHeld)
 				}
 				if *deletes != 0 {
 					t.Errorf("sent %d DELETE requests, want none", *deletes)

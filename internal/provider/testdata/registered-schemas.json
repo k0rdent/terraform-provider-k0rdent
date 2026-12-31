@@ -11993,11 +11993,11 @@
           "NestedObject": {
             "Attributes": {
               "display_name": {
-                "Computed": false,
+                "Computed": true,
                 "DeprecationMessage": "",
                 "Description": "",
                 "Kind": "StringAttribute",
-                "MarkdownDescription": "Human-friendly name for this entry. **Constraints:** String length must be at most 255.",
+                "MarkdownDescription": "Human-friendly name for this entry. Left out, a takeover keeps the user's current setting. Set it in configuration to keep it in later plans. **Constraints:** String length must be at most 255.",
                 "Optional": true,
                 "PlanModifiers": [],
                 "Required": false,
@@ -12058,11 +12058,11 @@
                 "WriteOnly": false
               },
               "sudo": {
-                "Computed": false,
+                "Computed": true,
                 "DeprecationMessage": "",
                 "Description": "",
                 "Kind": "StringAttribute",
-                "MarkdownDescription": "A sudo fragment granting this user privileges, such as `ALL=(ALL) NOPASSWD:ALL`. **Constraints:** String length must be at most 4096.",
+                "MarkdownDescription": "A sudo fragment granting this user privileges, such as `ALL=(ALL) NOPASSWD:ALL`. Left out, a takeover keeps the user's current setting. Set it in configuration to keep it in later plans. **Constraints:** String length must be at most 4096.",
                 "Optional": true,
                 "PlanModifiers": [],
                 "Required": false,
@@ -12953,11 +12953,11 @@
           "NestedObject": {
             "Attributes": {
               "display_name": {
-                "Computed": false,
+                "Computed": true,
                 "DeprecationMessage": "",
                 "Description": "",
                 "Kind": "StringAttribute",
-                "MarkdownDescription": "Human-friendly name for this entry. **Constraints:** String length must be at most 255.",
+                "MarkdownDescription": "Human-friendly name for this entry. Left out, a takeover keeps the user's current setting. Set it in configuration to keep it in later plans. **Constraints:** String length must be at most 255.",
                 "Optional": true,
                 "PlanModifiers": [],
                 "Required": false,
@@ -13018,11 +13018,11 @@
                 "WriteOnly": false
               },
               "sudo": {
-                "Computed": false,
+                "Computed": true,
                 "DeprecationMessage": "",
                 "Description": "",
                 "Kind": "StringAttribute",
-                "MarkdownDescription": "A sudo fragment granting this user privileges, such as `ALL=(ALL) NOPASSWD:ALL`. **Constraints:** String length must be at most 4096.",
+                "MarkdownDescription": "A sudo fragment granting this user privileges, such as `ALL=(ALL) NOPASSWD:ALL`. Left out, a takeover keeps the user's current setting. Set it in configuration to keep it in later plans. **Constraints:** String length must be at most 4096.",
                 "Optional": true,
                 "PlanModifiers": [],
                 "Required": false,
@@ -13425,11 +13425,10 @@
           "Attributes": {
             "dhcp_enabled": {
               "Computed": true,
-              "Default": "`false`",
               "DeprecationMessage": "",
               "Description": "",
               "Kind": "BoolAttribute",
-              "MarkdownDescription": "Whether DHCP serves addresses on this network. When the platform reports no value, as for a network created without one, state holds `false`, the fabric's default. Defaults to `false`.",
+              "MarkdownDescription": "Whether DHCP serves addresses on this network. When the platform reports no value, as for a network created without one, state holds `false`, the fabric's default. Left out, a takeover keeps the network's current setting. Set `dhcp_enabled = true` to keep DHCP enabled in later plans.",
               "Optional": true,
               "PlanModifiers": [
                 {
@@ -13560,6 +13559,10 @@
           "MarkdownDescription": "An Ethernet fabric network. Sets `type` to `evpn`. **Can force replacement** (needs `allow_replace = true`): replaces the network unless the only difference is a `vlan_id` the allocated id satisfies.",
           "Optional": true,
           "PlanModifiers": [
+            {
+              "Description": "DHCP defaults to false on a managed network",
+              "MarkdownDescription": "DHCP defaults to false on a managed network"
+            },
             {
               "Description": "Replaces the network unless the only difference is a `vlan_id` the allocated id satisfies.",
               "MarkdownDescription": "Replaces the network unless the only difference is a `vlan_id` the allocated id satisfies."
@@ -15009,13 +15012,16 @@
         },
         "allocate_gateway": {
           "Computed": true,
-          "Default": "`false`",
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "BoolAttribute",
-          "MarkdownDescription": "Ask the platform to populate `gateway` with the last usable host address. Only takes effect when the AddressPool is routable. **Can force replacement** (needs `allow_replace = true`): a change replaces the subnet when the prior value is known. The platform doesn't return `allocate_gateway`. If the provider can't infer it on import, the first apply records the configured value without replacing the subnet. Defaults to `false`.",
+          "MarkdownDescription": "Ask the platform to populate `gateway` with the last usable host address. Only takes effect when the AddressPool is routable. Defaults to `false`. During takeover, leaving this out keeps the existing setting. Set `allocate_gateway = true` to keep the gateway in later plans. **Can force replacement** (needs `allow_replace = true`): a change replaces the subnet when the prior value is known. The platform doesn't return `allocate_gateway`. If the provider can't infer it on import, the first apply records the configured value without replacing the subnet.",
           "Optional": true,
           "PlanModifiers": [
+            {
+              "Description": "A managed subnet defaults to no gateway",
+              "MarkdownDescription": "A managed subnet defaults to no gateway"
+            },
             {
               "Description": "a change replaces the subnet when the prior value is known. The platform doesn't return `allocate_gateway`. If the provider can't infer it on import, the first apply records the configured value without replacing the subnet",
               "MarkdownDescription": "a change replaces the subnet when the prior value is known. The platform doesn't return `allocate_gateway`. If the provider can't infer it on import, the first apply records the configured value without replacing the subnet"
@@ -15099,16 +15105,20 @@
           "WriteOnly": true
         },
         "description": {
-          "Computed": false,
+          "Computed": true,
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Free-form text describing it, for people to read. **Forces replacement** (needs `allow_replace = true`).",
+          "MarkdownDescription": "Free-form text describing it, for people to read. Left out, a takeover keeps the platform's value. Set it in configuration to keep it in later plans. **Can force replacement** (needs `allow_replace = true`): changing or removing this setting requires replacing the subnet.",
           "Optional": true,
           "PlanModifiers": [
             {
-              "Description": "If the value of this attribute changes, Terraform will destroy and recreate the resource.",
-              "MarkdownDescription": "If the value of this attribute changes, Terraform will destroy and recreate the resource."
+              "Description": "A managed subnet clears omitted text",
+              "MarkdownDescription": "A managed subnet clears omitted text"
+            },
+            {
+              "Description": "Changing or removing this setting requires replacing the subnet.",
+              "MarkdownDescription": "Changing or removing this setting requires replacing the subnet."
             }
           ],
           "Required": false,
@@ -15118,16 +15128,20 @@
           "WriteOnly": false
         },
         "display_name": {
-          "Computed": false,
+          "Computed": true,
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Human-friendly name. The API has no update for a subnet, so even this can't change in place. **Forces replacement** (needs `allow_replace = true`).",
+          "MarkdownDescription": "Human-friendly name for the subnet. Left out, a takeover keeps the platform's value. Set it in configuration to keep it in later plans. **Can force replacement** (needs `allow_replace = true`): changing or removing this setting requires replacing the subnet.",
           "Optional": true,
           "PlanModifiers": [
             {
-              "Description": "If the value of this attribute changes, Terraform will destroy and recreate the resource.",
-              "MarkdownDescription": "If the value of this attribute changes, Terraform will destroy and recreate the resource."
+              "Description": "A managed subnet clears omitted text",
+              "MarkdownDescription": "A managed subnet clears omitted text"
+            },
+            {
+              "Description": "Changing or removing this setting requires replacing the subnet.",
+              "MarkdownDescription": "Changing or removing this setting requires replacing the subnet."
             }
           ],
           "Required": false,
@@ -15447,7 +15461,7 @@
       "DeprecationMessage": "",
       "Description": "",
       "Kind": "Schema",
-      "MarkdownDescription": "A CIDR block allocated inside a `k0rdent_network` from a regional AddressPool.\n\n**Every attribute replaces the subnet.** The API offers no update operation, so a change to anything, a display name included, is a destroy and recreate with a new CIDR. `exclude_ranges` is compared as addresses, so writing the same addresses another way is not a change. The API does not report `allocate_gateway`, so after an import that cannot infer it, the first apply records the configured value in place.\n\nSubnets created by a cluster are not managed here. They carry a `cluster_id`, and `DELETE` against one answers `409`.\n\nRequires `region` and `project` on the provider.\n\n**What replaces it.** Changing `description`, `display_name`, `id`, `network`, `prefix_length` or `project` cannot be done in place and replaces the subnet. Some changes to `address_pool`, `allocate_gateway`, `exclude_ranges` or `region` replace it too. `address_pool`: when the pool changes, except when first recording an omitted pool on a cluster-owned subnet. `allocate_gateway`: a change replaces the subnet when the prior value is known. The platform doesn't return `allocate_gateway`. If the provider can't infer it on import, the first apply records the configured value without replacing the subnet. `exclude_ranges`: replaces the subnet when the excluded addresses change. To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. `allow_replace = true` doesn't change that. A subnet holds the address allocation the workloads on it use. The API can't update a subnet. A change deletes it and allocates another from the pool. The new subnet can have a different CIDR or gateway. So a plan that would replace it fails and names the attribute, unless `allow_replace = true` is set on the resource. Everything else changes in place.",
+      "MarkdownDescription": "A CIDR block allocated inside a `k0rdent_network` from a regional AddressPool.\n\nThe API allocates a new CIDR when a change to a subnet requires replacing it. The provider compares the addresses in `exclude_ranges`, so equivalent spellings don't trigger a change. The API doesn't report `allocate_gateway`. If the provider can't infer it during import, the first apply records the configured value without replacing the subnet.\n\nSubnets created by a cluster are not managed here. They carry a `cluster_id`, and `DELETE` against one answers `409`.\n\nRequires `region` and `project` on the provider.\n\n**What replaces it.** Changing `id`, `network`, `prefix_length` or `project` cannot be done in place and replaces the subnet. Some changes to `address_pool`, `allocate_gateway`, `description`, `display_name`, `exclude_ranges` or `region` replace it too. `address_pool`: when the pool changes, except when first recording an omitted pool on a cluster-owned subnet. `allocate_gateway`: a change replaces the subnet when the prior value is known. The platform doesn't return `allocate_gateway`. If the provider can't infer it on import, the first apply records the configured value without replacing the subnet. `description`: changing or removing this setting requires replacing the subnet. `display_name`: changing or removing this setting requires replacing the subnet. `exclude_ranges`: replaces the subnet when the excluded addresses change. To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. `allow_replace = true` doesn't change that. A subnet holds the address allocation the workloads on it use. The API can't update a subnet. A change deletes it and allocates another from the pool. The new subnet can have a different CIDR or gateway. So a plan that would replace it fails and names the attribute, unless `allow_replace = true` is set on the resource. Everything else changes in place.",
       "Type": "types.ObjectType[\"address_pool\":basetypes.StringType, \"adopt_uid\":basetypes.StringType, \"allocate_gateway\":basetypes.BoolType, \"allow_replace\":basetypes.BoolType, \"cidr\":basetypes.StringType, \"cluster_id\":basetypes.StringType, \"create_token\":basetypes.StringType, \"description\":basetypes.StringType, \"display_name\":basetypes.StringType, \"exclude_ranges\":types.ListType[basetypes.StringType], \"gateway\":basetypes.StringType, \"id\":basetypes.StringType, \"ip_version\":basetypes.StringType, \"network\":basetypes.StringType, \"on_create_timeout\":basetypes.StringType, \"prefix_length\":basetypes.Int64Type, \"project\":basetypes.StringType, \"region\":basetypes.StringType, \"self_link\":basetypes.StringType, \"state\":basetypes.StringType, \"timeouts\":timeouts.Type, \"uid\":basetypes.StringType]",
       "Version": 1
     },

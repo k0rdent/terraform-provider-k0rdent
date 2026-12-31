@@ -4,7 +4,6 @@ package acceptance
 
 import (
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -48,22 +47,22 @@ func checkSplitDeposed(t *testing.T, tc generatedCreateCase, mode, id string) {
 	address := tc.resource + ".test"
 	leaveSplitDeposed(t, c, base, address, mode)
 
+	var out string
 	if tc.parent == "" {
 		defer recorder.pairReads(t, api)()
-	}
-	out, code := c.runCode("apply", "-auto-approve", "-no-color")
-	if code != 0 {
-		t.Fatalf("cleanup apply exited %d:\n%s", code, out)
+		out = c.must("apply", "-auto-approve", "-no-color")
+	} else {
+		// The failed provisioner has left the deposed copy. Remove the fixture
+		// so its tainted row doesn't require a replacement in the cleanup plan.
+		c.must("state", "rm", "terraform_data.dep")
+		c.write(base)
+		out = applyDeposedCleanupPlan(c, address, uid)
 	}
 	deletes := 0
 	for _, r := range recorder.snapshot() {
 		if r.method == http.MethodDelete && r.path == api {
 			deletes++
 		}
-	}
-	if tc.parent != "" {
-		checkUnseenRow(t, c, address, api, uid, out, deletes)
-		return
 	}
 	status, _, err := readFake(api)
 	if status != http.StatusOK || err != nil || deletes != 0 {
@@ -80,6 +79,67 @@ func checkSplitDeposed(t *testing.T, tc generatedCreateCase, mode, id string) {
 	c.must("destroy", "-auto-approve", "-no-color")
 	if status, _, err := readFake(api); status != http.StatusNotFound || err != nil {
 		t.Fatalf("genuine destroy left %s reading HTTP %d, %v", api, status, err)
+	}
+}
+
+// applyDeposedCleanupPlan follows the warning for the order in which the plan
+// saw the two copies. Applying the saved file keeps that decision.
+func applyDeposedCleanupPlan(c *cliRun, address, uid string) string {
+	c.t.Helper()
+	const file = "cleanup.tfplan"
+	const (
+		dropsOlder = "This plan drops the older of two addresses for one object"
+		twoMarks   = "This plan can delete an object with two takeover marks"
+	)
+	plan := c.must("plan", "-no-color", "-out="+file)
+	requireUpdate := true
+	switch {
+	case strings.Contains(plan, olderRowWarning):
+		mustSay(c.t, "the cleanup plan", plan, olderRowWarning, uid,
+			"If this plan destroys a deposed object", "updates the same address in place, apply it",
+			"first check that the plan replaces nothing else")
+		c.t.Log(olderRowWarning)
+	case strings.Contains(plan, dropsOlder):
+		requireUpdate = false
+		mustSay(c.t, "the cleanup plan", plan, dropsOlder, uid,
+			"If that's a deposed object, which is the old copy of a stopped replacement, apply as usual. The object stays.")
+		c.t.Log(dropsOlder)
+	case strings.Contains(plan, twoMarks):
+		mustSay(c.t, "the cleanup plan", plan, twoMarks, uid,
+			"If this plan destroys a deposed copy of this same address after a stopped replacement, leave the state alone and apply again.")
+		c.t.Log(twoMarks)
+	default:
+		c.t.Fatalf("the cleanup plan gave no recognized warning:\n%s", plan)
+	}
+	if c.t.Failed() {
+		c.t.FailNow()
+	}
+	checkDeposedCleanupPlan(c, address, file, requireUpdate)
+	return c.must("apply", "-no-color", file)
+}
+
+func checkDeposedCleanupPlan(c *cliRun, address, file string, requireUpdate bool) {
+	c.t.Helper()
+	plan := parsePlan(c.t, c.must("show", "-json", file))
+	deletes, updates := 0, 0
+	for _, change := range plan.ResourceChanges {
+		actions := change.Change.Actions
+		switch {
+		case actions.Replace():
+			c.t.Fatalf("the cleanup plan replaces %s", change.Address)
+		case actions.Delete():
+			if change.Address != address || change.DeposedKey == "" {
+				c.t.Fatalf("the cleanup plan deletes %s with deposed key %q, want only the old copy of %s",
+					change.Address, change.DeposedKey, address)
+			}
+			deletes++
+		case actions.Update() && change.Address == address && change.DeposedKey == "":
+			updates++
+		}
+	}
+	if deletes != 1 || requireUpdate && updates != 1 {
+		c.t.Fatalf("the cleanup plan has %d deposed deletes and %d in-place updates of %s (update required: %t)",
+			deletes, updates, address, requireUpdate)
 	}
 }
 
@@ -109,35 +169,6 @@ func leaveSplitDeposed(t *testing.T, c *cliRun, base, address, mode string, flag
 		t.Fatal("adopting apply did not leave a deposed copy")
 	}
 	c.write(base + dep("true"))
-}
-
-// checkUnseenRow tests a deletion risk during recovery. While the current row
-// waits for its parent, Terraform can refresh the deposed copy and plan its
-// deletion. The plan warns, but apply deletes the object. The current row
-// remains, so the next plan detects the loss and the next apply recreates the
-// object.
-func checkUnseenRow(t *testing.T, c *cliRun, address, api, uid, out string, deletes int) {
-	t.Helper()
-	mustSay(t, "the plan that can't keep the object", out, "This plan can delete an object that another row keeps", uid, "terraform state rm")
-	if deletes != 1 {
-		t.Fatalf("cleanup sent %d DELETEs, want 1", deletes)
-	}
-	if status, _, err := readFake(api); status != http.StatusNotFound || err != nil {
-		t.Fatalf("right after the cleanup %s reads HTTP %d, %v, want it gone", api, status, err)
-	}
-	if rows := c.rowsAt(address); !slices.Equal(rows, []heldRow{{uid: uid}}) {
-		t.Fatalf("right after the cleanup state holds %+v, want the current row of %s alone", rows, uid)
-	}
-	c.must("apply", "-auto-approve", "-no-color")
-	if got := fakeUID(t, api); got == uid {
-		t.Fatalf("the platform still has %s, which the cleanup deleted", uid)
-	}
-	c.holds(address, api)
-	c.must("plan", "-detailed-exitcode", "-no-color")
-	c.must("destroy", "-auto-approve", "-no-color")
-	if status, _, err := readFake(api); status != http.StatusNotFound || err != nil {
-		t.Fatalf("genuine destroy left %s reading HTTP %d, %v", api, status, err)
-	}
 }
 
 func TestAccGeneratedCreate_DeletesObjectsWithoutAToken(t *testing.T) {

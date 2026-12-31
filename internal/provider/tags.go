@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -30,6 +31,33 @@ func planTagsAll(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest
 	all, diags := meta.defaultTags().merge(ctx, tags)
 	resp.Diagnostics.Append(diags...)
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(tagsAllAttribute), all)...)
+}
+
+func (m *Meta) createTagsAll(ctx context.Context, tags, planned types.Map, ds *diag.Diagnostics) types.Map {
+	if !planned.IsUnknown() {
+		return planned
+	}
+	all, d := m.defaultTags().merge(ctx, tags)
+	ds.Append(d...)
+	return all
+}
+
+func (m *Meta) claimTagsAll(ctx context.Context, plan, live tenantMetadata, ds *diag.Diagnostics) types.Map {
+	if plan.Tags.IsNull() && !plan.TagsAll.IsUnknown() && hasExtraTags(stringElements(plan.TagsAll), stringElements(live.sent())) {
+		ds.AddAttributeError(path.Root(tagsAllAttribute), "The takeover found tags that the plan could not record",
+			"The object has additional tags that the takeover keeps. Nothing was sent to update it. "+
+				"Make a new plan with `terraform plan`, then run `terraform apply`.")
+	}
+	return m.createTagsAll(ctx, plan.Tags, plan.TagsAll, ds)
+}
+
+func hasExtraTags(planned, live map[string]string) bool {
+	for tag := range live {
+		if _, exists := planned[tag]; !exists {
+			return true
+		}
+	}
+	return false
 }
 
 func planTagsAllAtCreation(ctx context.Context, meta *Meta, noun string, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {

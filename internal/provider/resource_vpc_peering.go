@@ -120,6 +120,7 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 }
 
 func (r *vpcPeeringResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer settleRow(ctx, r.meta, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	_, derived := planScopedID(ctx, req, resp, r.meta, nestedUnder("vpc", vpcPeeringResourceSuffix))
 	warnHeldVPCWrite(ctx, r.meta, req, resp, localVPC, remoteVPC)

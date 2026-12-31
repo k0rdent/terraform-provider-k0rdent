@@ -14,6 +14,10 @@ type createRecording struct {
 	private privateWriter
 	diags   *diag.Diagnostics
 	taken   *takeovers
+
+	// submittedPlan includes defaults sent when creating an object. Earlier
+	// creates may have used different settings.
+	submittedPlan *tfsdk.Plan
 }
 
 func createRecordingOf(meta *Meta, req resource.CreateRequest, resp *resource.CreateResponse) createRecording {

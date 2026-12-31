@@ -356,10 +356,27 @@ exceptions:
   apply. If the state already holds the object at both addresses, changing them
   on one address would delete the object. Run `terraform state rm '<address>'`
   for one address first, and then give that one its own `id` and `create_token`.
+- **Two states.** If two states use the same `create_token` for one `id`, both
+  hold the same object, and a destroy in either state deletes it for both. The
+  provider can't tell the second state from a run that recovers after its state
+  was lost, so it doesn't warn. Give each state its own `create_token` before its
+  first apply. If two states already hold the object, take the block out of one
+  configuration and run `terraform state rm '<address>'` there.
+
+  Another state can also import your cluster and set its own `create_token`.
+  Your next plan that deletes or replaces the cluster then warns. It's only a
+  warning, so applying that plan deletes the cluster for both states. There's no
+  warning if the plan replaces a tainted cluster, if you use `-replace`, or if
+  your state has no record of writing a `create_token` to the cluster. With
+  `-refresh=false`, the plan warns only if an earlier refresh saved the other
+  token in state.
 - **An `id` that's known only during the apply.** The plan can't compare it. If
   the token matches, the second address takes the object over. If both addresses
-  stay in the configuration, the next plan is refused with "Two rows in state
-  hold one object". If you only remove the newer address from the configuration,
+  stay in the configuration, the next plan says "Two addresses in state hold one
+  object". It's a warning if the plan changes neither address, and
+  `terraform destroy` then works. Otherwise the plan is refused, and so is a
+  plain `terraform destroy`. `terraform destroy -refresh=false` works. The
+  message has the steps that keep the object. If you only remove the newer address from the configuration,
   the plan either leaves the object to the address that stays or is refused
   with "This plan would delete an object that this address keeps". Run
   `terraform state rm '<address>'` for the removed address, then apply again.
@@ -374,7 +391,10 @@ exceptions:
   `terraform state rm '<address>'` for the older address, which is the one that
   the plan destroys, and plan again. You can also do that before you remove it
   from the configuration.
-- **A plan with `-target`.** It can miss the second address.
+- **A plan with `-target`.** It can miss the second address. If the address that
+  `terraform destroy -target` removes depends on the other one, the plan warns
+  "This plan deletes an object that two addresses hold". Otherwise there may be
+  no warning.
 
 A rename without a `moved` block is a delete at the old address and a create at
 the new one. Terraform runs both at once, and either can come first, even when
@@ -391,7 +411,14 @@ both addresses have the same `create_token`:
   delete fails with "is moving to another address" and keeps its row, so the
   apply fails too.
 
-Don't run the same configuration again after that error. The next plan is
+A create can also fail before the provider starts it, because a `precondition` or
+a value that's known only during the apply is refused. That doesn't stop the
+delete at the old address, in either order, and the object is gone. So act on the
+plan: it warns that an object already has the ID, as long as the new `id` is known
+by then. A webhook subscription gets no warning if its `adopt_uid` is known only
+during the apply.
+
+Don't run the same configuration again after "is moving to another address". The next plan is
 refused if it would delete the object. It can also find that the new address has
 the object, and then it only drops the old row. The error gives the steps that
 keep the object in every case:
@@ -421,6 +448,19 @@ moved {
   to   = k0rdent_kubernetes_cluster.new
 }
 ```
+
+### A deposed object and an update of the same address
+
+A deposed object is the old copy that a stopped `create_before_destroy`
+replacement leaves in the state. If the plan destroys it and updates the same
+address in place, the apply only drops the old copy, and the object stays. Two
+things in that plan can still replace another resource, so read it first:
+
+- A resource that names this whole address in `replace_triggered_by` is
+  replaced, also if only `state`, `status` or `created_at` changes. Name the `id`
+  of the address there instead.
+- A data source with `depends_on` on this address is read during the apply instead of the plan.
+  A resource that takes a value from it can be replaced.
 
 ### The plan still destroys the object with a `moved` block
 
@@ -460,7 +500,9 @@ changed. The message gives the `terraform state mv` steps that exchange the
 addresses and keep the objects. While that configuration is in place,
 `terraform destroy` is refused too. `terraform destroy -refresh=false` works.
 The plan can't see an exchange between two provider aliases, with an ID that's
-known only during the apply, or outside a `-target`.
+known only during the apply, or outside a `-target`. With two aliases or a
+`-target`, it warns that the object with the new ID already exists. Don't apply
+that plan if another address gets the old ID. The steps below exchange them.
 
 Terraform doesn't tell the provider which address a tainted row has. If one of
 the rows is tainted, the plan is refused with "This plan may exchange the IDs of
@@ -472,31 +514,36 @@ put a new element at the end of the list. Terraform still replaces the tainted
 object. To keep that one too, run `terraform untaint '<address>'` for it then, and
 plan again.
 
+On OpenTofu, a `removed` block with `destroy = false` for one of the rows gives the
+same refusal. The message says which objects to move in the state first.
+
 To exchange the objects of two addresses, keep the new configuration and move
 the objects in the state, through an address that nothing uses. Then plan again:
 
 - With `-refresh=false`, the plan doesn't see the tainted row. It only warns that
-  the object can be deleted and created again.
+  the object can be deleted, and gives the steps that keep it.
 - If every row of the exchange is tainted, Terraform replaces all of them.
 
 ## A `create_before_destroy` replacement that was stopped
 
 With `create_before_destroy` and an unchanged `create_token`, the replacement
 takes the same object over. If the run stops before the old copy leaves state,
-two rows hold the object. The next plan destroys the old copy. If it saw both
-rows, it warns "This plan drops the older of two rows for one object". A saved
-file of that plan leaves the object alone, but `terraform apply` without the file
-makes a plan of its own. It can't always see both rows:
+two rows hold the object. The next plan drops the old copy, and its apply leaves
+the object alone. If the old copy is planned before the new row, for example
+with `-parallelism=1` or for a subnet that waits for its parent, the plan also
+updates `state`, `status` or `created_at` of the new row. This update sends
+nothing. It makes Terraform look at the new row again before it drops the old
+copy. The plan warns "This plan can delete an object that another row keeps" or
+"This plan drops the older of two rows for one object". Three things to look for:
 
-- The old copy can be planned before the new row, for example for a subnet or a
-  VPC peering that waits for its parent, or with `-parallelism=1`.
-- With `-refresh=false`, the plan has only an older count of the rows.
-
-The plan then warns "This plan can delete an object that another row keeps". If
-you apply it, the object is deleted and the apply after that creates a new one.
-To keep the object after either warning, run `terraform state rm '<address>'` and
-apply with the same `create_token`. Both rows have the same address, so this
-takes out both. The apply takes the object over again.
+- With `-refresh=false`, the plan may leave the new row unchanged. That plan can
+  delete the object, and the apply after that creates a new one. Plan again
+  without `-refresh=false`.
+- The update replaces a resource that names the whole address in
+  `replace_triggered_by`. To avoid that, name the `id` of the address there.
+- Terraform reads a data source with `depends_on` on the address only during the
+  apply, as for any update. The plan can then replace a resource that takes a
+  value from it. Check the plan for replacements before you apply it.
 
 Three more cases can follow such a stop:
 
