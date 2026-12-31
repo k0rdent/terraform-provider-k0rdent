@@ -208,7 +208,7 @@ func checkWorkersUpgradeAdmission(t *testing.T, want int) {
 }
 
 func TestSavedPlanUpgradeChecksExistingPoolBeforeScalingAnotherPool(t *testing.T) {
-	run, fixture := newVersionedSavedClusterRun(t)
+	run, fixture := newSavedClusterWithEmptyUpgradePool(t)
 	prior, private := createSavedCluster(t, run)
 	plan := planSavedGPUUpgrade(t, run, prior, private)
 	fixture.workersAtPermit = 3
@@ -431,7 +431,7 @@ func TestSavedPlanRetryAfterAddingPool(t *testing.T) {
 		checkSavedPoolApply(t, plan, run.apply(t.Context(), prior, plan), fixture, 1)
 	})
 	t.Run("upgrade", func(t *testing.T) {
-		run, fixture := newVersionedSavedClusterRun(t)
+		run, fixture := newSavedClusterWithEmptyUpgradePool(t)
 		prior, private := createSavedCluster(t, run)
 		plan := planSavedGPUUpgrade(t, run, prior, private)
 		checkSavedPoolApply(t, plan, run.apply(t.Context(), prior, plan), fixture, 1)
@@ -482,8 +482,27 @@ func newVersionedSavedClusterRun(t *testing.T) (*protocolRun, *savedClusterFixtu
 	t.Helper()
 	run, fixture := newSavedClusterRun(t)
 	fixture.versions = (&upgradeAPI{gpuPool: true}).handler(t)
+	fixture.gpuAfterUpgrade = true
 	fixture.platform.setField("clusterType", verRef(1))
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameClusterType: str(verRef(1))})
+	return run, fixture
+}
+
+// The cluster already has an empty GPU pool. Version 1 caps it at zero, so
+// even though the pool exists, its growth must follow the upgrade.
+func newSavedClusterWithEmptyUpgradePool(t *testing.T) (*protocolRun, *savedClusterFixture) {
+	t.Helper()
+	run, fixture := newVersionedSavedClusterRun(t)
+	fixture.gpuAfterUpgrade = false
+	fixture.defaultGPU = true
+	fixture.setGPU(0)
+	fixture.versions = (&upgradeAPI{decorateVersion: func(bound int, body map[string]any) {
+		gpu := map[string]any{"id": "gpu", "role": "worker", "nodeCountDefault": 0}
+		if bound == 1 {
+			gpu["nodeCountMax"] = 0
+		}
+		appendUpgradeTestPool(t, body, gpu)
+	}}).handler(t)
 	return run, fixture
 }
 
@@ -628,6 +647,7 @@ type savedClusterFixture struct {
 	omitWorkersAfterUpgrade bool
 	gpuAtPermit             int
 	defaultGPU              bool
+	gpuAfterUpgrade         bool
 	versions                http.Handler
 	upgrades                int
 	deferScale              bool
@@ -773,6 +793,10 @@ func (f *savedClusterFixture) upgrade(w http.ResponseWriter, req *http.Request) 
 	}
 	if !f.suppressFirstUpgrade || f.upgrades != 1 {
 		f.platform.setField("clusterType", upgradeTypeRef+"/versions/"+body.ClusterTypeVersionId.String())
+		if f.gpuAfterUpgrade {
+			f.defaultGPU = true
+			f.setGPU(f.gpu)
+		}
 	}
 	execution := fmt.Sprintf("upgrade-%d", f.upgrades)
 	if f.upgrades == 1 && f.firstUpgradeExecution != nil {

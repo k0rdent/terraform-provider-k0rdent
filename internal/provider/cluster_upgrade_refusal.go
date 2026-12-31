@@ -3,8 +3,9 @@ package provider
 import (
 	"context"
 	"fmt"
+	"maps"
+	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
@@ -40,27 +41,57 @@ func upgradesFrom(ctx context.Context, private privateState, state, onFailed typ
 	return k0rdent.ClusterState(state.ValueString())
 }
 
-func (r *clusterResource) refuseVersionChange(ctx context.Context, h heldCluster, plan, state clusterModel, private privateState, diags *diag.Diagnostics) bool {
+func (u *clusterUpdate) refuseVersionChange(ctx context.Context, private privateState) bool {
+	plan, state, diags := u.plan, u.state, &u.resp.Diagnostics
 	want, bound := plan.ClusterType.ValueString(), boundRef(state)
 	change, refusal := classifyRefChange(want, bound, upgradesFrom(ctx, private, state.State, plan.OnFailed))
-	if change == refUpgrade {
-		wantPools, d := clusterPoolsFromModel(ctx, plan.NodePool)
-		diags.Append(d...)
-		if diags.HasError() {
-			return true
-		}
-		have, ok := r.settledCounts(ctx, h, diags)
-		if !ok {
-			return true
-		}
-		if _, _, refusal, ok = r.checkRoute(ctx, h.target, want, bound, have, wantPools, diags); !ok {
-			return true
-		}
+	if change == refUpgrade || change == refUnchanged && classifiedAsUpgrade(want, boundRef(u.prior)) {
+		refusal = u.refuseUpgradePools(ctx, want, bound)
 	}
-	if refusal == "" {
-		return false
+	if diags.HasError() || refusal == "" {
+		return diags.HasError()
 	}
-	waits := change == refRefused && advisesKeep(ctx, private, plan.OnFailed)
-	diags.AddAttributeError(path.Root(nameClusterType), versionRefusal, redactDiagnosticText(refusal+sentNothing(bound, waits)))
+	advice := " This apply sent nothing that changes the cluster."
+	if !strings.Contains(refusal, missingUpgradePool) {
+		advice = sentNothing(bound, change == refRefused && advisesKeep(ctx, private, plan.OnFailed))
+	}
+	diags.AddAttributeError(path.Root(nameClusterType), versionRefusal, redactDiagnosticText(refusal+advice))
 	return true
+}
+
+func (u *clusterUpdate) refuseUpgradePools(ctx context.Context, want, bound string) string {
+	diags, h := &u.resp.Diagnostics, u.h
+	wantPools, d := clusterPoolsFromModel(ctx, u.plan.NodePool)
+	diags.Append(d...)
+	if diags.HasError() {
+		return ""
+	}
+	answer := h.readUpgradePools(ctx, h.get(ctx), wantPools)
+	if answer.accepted() && stillSettling(clusterReadStates, *answer.cluster) &&
+		upgradeReadOmittedPool(ctx, answer.cluster.SettledSizes().ByID, wantPools) {
+		if u.resumesCreate() && u.state.State.ValueString() != settledState {
+			// Recovery repeats this check once the cluster is active.
+			reported := answer.cluster.SettledSizes().ByID
+			maps.DeleteFunc(wantPools, func(id string, _ int) bool {
+				_, present := reported[id]
+				return !present
+			})
+		} else {
+			if !u.awaitRunningOperation(ctx, "The cluster didn't settle before the node pool check", "Nothing was sent.") {
+				return ""
+			}
+			bound = boundRef(u.state)
+			answer = h.readUpgradePools(ctx, h.classifyAnswer(clusterAnswer{cluster: &u.live}), wantPools)
+		}
+	}
+	have, ok := nodeCountsOf(ctx, answer, diags)
+	if !ok {
+		return ""
+	}
+	if clusterTypeRefEquivalent(want, bound) != refMismatch ||
+		clusterTypeRefEquivalent(want, deref(answer.cluster.ClusterType)) != refMismatch {
+		return (upgradeRoute{}).refuseMissingPool(have, wantPools)
+	}
+	_, _, refusal, _ := u.r.checkRoute(ctx, h.target, want, bound, have, wantPools, diags)
+	return refusal
 }

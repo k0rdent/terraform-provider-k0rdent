@@ -7,16 +7,31 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
+
+// partialScaleReads is how often the counts are read after a scale that didn't
+// settle. The failure can be a read that is refused for only a short time.
+const partialScaleReads = 6
 
 func (u *clusterUpdate) recordPartialScale(ctx context.Context) {
 	readCtx, cancel := outliveOperation(ctx, time.Minute)
 	defer cancel()
 	answer := u.h.get(readCtx)
+	for reads := 1; reads < partialScaleReads && answer.kind == clusterUnreadable && !answer.refused; reads++ {
+		if sleepOrCancel(readCtx, u.r.meta.Wait.pollInterval()) != nil {
+			break
+		}
+		answer = u.h.get(readCtx)
+	}
 	switch answer.kind {
 	case clusterSame:
 		if u.storeScaleCounts(ctx, answer.cluster.SettledSizes()) {
+			if answer.snapshot().state == k0rdent.ClusterStateUpdating {
+				u.resp.Diagnostics.AddWarning("The scale is still running",
+					"State records the node counts the platform reported while the scale was running. The next plan reads them again.")
+			}
 			return
 		}
 	case clusterGone, clusterUnreadable:

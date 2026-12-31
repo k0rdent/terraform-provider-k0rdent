@@ -50,7 +50,7 @@ func TestUpgradeOverATemplateChangeRefusesAReservedKey(t *testing.T) {
 	}
 }
 
-// An upgrade that adds a pool gives it the sets of the version it first
+// A simulated upgrade that adds a pool gives it the sets of the version it first
 // appears at, and every pool the cluster already had keeps its own. On
 // gpu-poolgrow-skip, version 2 is deprecated, so the `system` pool first
 // appears at version 3 with `role = "v3"`.
@@ -58,6 +58,7 @@ func TestUpgradeGivesAnAddedPoolItsSetsAndKeepsTheOthers(t *testing.T) {
 	const skip = "aeaeaeae-0000-4000-8000-00000000000"
 	s := newState()
 	createOf(t, s, "gpu-poolgrow-skip", skip+"1", 2)
+	s.scopes[scope{"r", "p"}].clusters[at{id: "c"}].displayName = new("fake-upgrade-adds-pools")
 	body := `{"nodePools":[{"id":"workers","labels":{"role":"kept"},"taints":[{"key":"dedicated","effect":"NoSchedule"}]}]}`
 	if code, out := call(t, s.updateCluster, http.MethodPatch, "c", body); code != http.StatusAccepted {
 		t.Fatalf("update returned %d %v, want 202", code, out)

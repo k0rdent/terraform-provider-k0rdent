@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -41,7 +42,7 @@ func (r *clusterResource) upgrade(ctx context.Context, recording clusterRecordin
 
 	busy := &upgradeBusy{}
 	for {
-		bound, have, ok := r.recordPass(ctx, recording, added, &diags)
+		bound, have, ok := r.recordPass(ctx, recording, added, wantPools, &diags)
 		if !ok {
 			return diags
 		}
@@ -63,7 +64,6 @@ func (r *clusterResource) upgrade(ctx context.Context, recording clusterRecordin
 		if reached == "" {
 			return diags
 		}
-		recording.completedStepTo(rt.catalogs[1])
 		ctx = withReachedUpgradeVersion(ctx, reached)
 	}
 }
@@ -77,9 +77,9 @@ func withReachedUpgradeVersion(ctx context.Context, binding string) context.Cont
 	return context.WithValue(ctx, clusterVersionBaseKey{}, base)
 }
 
-func (r *clusterResource) recordPass(ctx context.Context, recording clusterRecording, added []savedPoolCount, diags *diag.Diagnostics) (string, map[string]int, bool) {
+func (r *clusterResource) recordPass(ctx context.Context, recording clusterRecording, added []savedPoolCount, want map[string]int, diags *diag.Diagnostics) (string, map[string]int, bool) {
 	h, st := recording.h, recording.state
-	answer := h.readUpgradePools(ctx)
+	answer := h.readUpgradePools(ctx, h.get(ctx), want)
 	if base, ok := ctx.Value(clusterVersionBaseKey{}).(clusterVersionBase); ok && answer.kind == clusterSame {
 		if err := base.check(ctx, *answer.cluster); err != nil {
 			addStaleClusterBinding(diags, err)
@@ -111,14 +111,17 @@ func (r *clusterResource) recordPass(ctx context.Context, recording clusterRecor
 			return "", nil, false
 		}
 	}
-	// Projection can fill an omitted pool from the plan. New pools use the
-	// platform's count for upgrade scheduling and for the final scale.
-	for _, pool := range added {
-		if _, present := live[pool.id]; !present {
-			delete(have, pool.id)
-		}
+	// Projection can carry an omitted pool forward. For pools newly managed
+	// by the plan, only the live response can authorize a scale.
+	for id := range recording.unadded {
+		delete(have, id)
 	}
-	return bound, have, true
+	for _, pool := range added {
+		delete(have, pool.id)
+	}
+	actual, ok := nodeCountsOf(ctx, answer, diags)
+	maps.Copy(have, actual)
+	return bound, have, ok
 }
 
 func (r *clusterResource) checkRoute(ctx context.Context, target clusterTarget, want, bound string, have, wantPools map[string]int, diags *diag.Diagnostics) (upgradeRoute, map[string]int, string, bool) {
@@ -133,7 +136,7 @@ func (r *clusterResource) checkRoute(ctx context.Context, target clusterTarget, 
 		refusal = fmt.Sprintf("`cluster_type` names %s, the version in state, under a "+
 			"different origin than state's %s.", want, bound)
 	default:
-		at, refusal = schedulePools(have, wantPools, rt.bounds)
+		at, refusal = schedulePools(have, wantPools, rt)
 	}
 	return rt, at, refusal, true
 }

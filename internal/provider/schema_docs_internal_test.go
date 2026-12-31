@@ -480,6 +480,9 @@ func checkDocumentedTimeoutDefaults(t *testing.T, page, got string, s schemadocs
 		if hardware && (op.name == "create" || op.name == "delete") {
 			def = DefaultLongOperationTimeout
 		}
+		if s.Kind == "resource" && s.Name == ResourceName(clusterResourceSuffix) && op.name == "update" {
+			def = DefaultClusterUpdateTimeout
+		}
 		if want := "- `" + op.name + "` (default `" + schemaprose.ShortDuration(def) + "`)"; !strings.Contains(got, want) {
 			t.Errorf("%s: Timeouts section doesn't contain %q", page, want)
 		}

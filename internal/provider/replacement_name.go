@@ -202,7 +202,7 @@ func (v nameView) judge(ctx context.Context, mark *replacementMark, req resource
 		}
 		if mark.Refused = why; !why.none() {
 			resp.Diagnostics.AddAttributeWarning(path.Root("id"), why.Summary,
-				redactDiagnosticText("Apply refuses this create and sends nothing.\n\n"+why.Detail))
+				redactDiagnosticText(cmp.Or(missingUpgradePoolWarning(why.Detail), "Apply refuses this create and sends nothing.\n\n"+why.Detail)))
 		}
 		digest, err := v.settings(ctx, mark.at(v.resourceType), live, p.users)
 		if err != nil {

@@ -15,9 +15,8 @@ import (
 )
 
 // An upgrade that stops records the cluster as it read it. A pool its plan
-// adds is recorded once the cluster has it. That is when a read reports the
-// pool, or when a step this apply completed reached a version that lists it,
-// even if a later read leaves it out. Until then state doesn't hold the pool,
+// adds is recorded once a read reports the pool, even if a later read leaves
+// it out. Until then state doesn't hold the pool,
 // whichever way the upgrade stopped: a route that no longer gives the pool
 // its sets, or a step the platform refuses. Here the route is version 1 to 2
 // to 4, and version 2 adds the `system` pool.
@@ -57,7 +56,7 @@ func (tc stoppedUpgradeCase) check(t *testing.T) {
 	api := &upgradeAPI{bound: 1, state: "active", workers: 2, decorateVersion: systemPoolFrom(2, 5),
 		refuse: map[int]int{tc.refuse: http.StatusUnprocessableEntity}}
 	api.decorateRead = func(bound int, body map[string]any) {
-		if pools, ok := body["nodePools"].([]any); ok && bound >= 2 && !tc.sparse {
+		if pools, ok := body["nodePools"].([]any); ok && bound >= 2 && (!tc.sparse || len(api.calls) == 1) {
 			body["nodePools"] = append(pools, map[string]any{"id": "system", "nodeCount": 1})
 		}
 	}
@@ -82,6 +81,7 @@ func (tc stoppedUpgradeCase) check(t *testing.T) {
 func stoppedUpgrade(t *testing.T, api *upgradeAPI, introduced map[string]poolMetadata) (clusterModel, diag.Diagnostics) {
 	t.Helper()
 	r := withMeta(&clusterResource{}, testClusterMeta(t, api.serve(t).URL, time.Minute))
+	r.meta.syntheticUpgradePoolGrowth = true
 	stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "active"))
 	planned := clusterValues(verRef(4), "", 2, "")
 	planned[nameNodePool] = withValues(t, workersValue(2), map[string]tftypes.Value{"system": clusterPoolTFValue(1)})

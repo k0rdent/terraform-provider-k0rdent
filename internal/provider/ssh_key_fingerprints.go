@@ -57,14 +57,26 @@ func holdPlatformFingerprints(ctx context.Context, meta *Meta, private privateRe
 	slices.Sort(revoked)
 	var diags diag.Diagnostics
 	diags.Append(saveFingerprints(ctx, private, held)...)
-	diags.Append(sshKeysUncheckedKey.set(ctx, private, unchecked)...)
-	diags.Append(sshKeysRevokedKey.set(ctx, private, revoked)...)
+	diags.Append(saveSSHKeyChecks(ctx, private, unchecked, revoked)...)
 	if imported && len(unchecked) > 0 {
 		diags.AddWarning("The SSH keys can't be checked",
 			fmt.Sprintf("The platform answers the keys of %s only as references, and the provider couldn't "+
 				"read their fingerprints: %s. An apply that configures keys for them will stop until it can, "+
 				"since it couldn't tell a changed key from the one on the nodes. %s",
 				strings.Join(slices.Sorted(maps.Keys(unchecked)), ", "), describeUnchecked(unchecked), keysNeedRole))
+	}
+	return diags
+}
+
+// An absent check already means there are no findings. Keep that form on
+// the first refresh so the CLI sees the same state it saved at create.
+func saveSSHKeyChecks(ctx context.Context, private privateReadWriter, unchecked map[string]string, revoked []string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if prior, _ := sshKeysUncheckedKey.get(ctx, private); len(unchecked) != 0 || len(prior) != 0 {
+		diags.Append(sshKeysUncheckedKey.set(ctx, private, unchecked)...)
+	}
+	if prior, _ := sshKeysRevokedKey.get(ctx, private); len(revoked) != 0 || len(prior) != 0 {
+		diags.Append(sshKeysRevokedKey.set(ctx, private, revoked)...)
 	}
 	return diags
 }

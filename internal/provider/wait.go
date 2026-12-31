@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +19,10 @@ func (c waitConfig) long() time.Duration {
 		return c.Long
 	}
 	return c.Timeout
+}
+
+func (c waitConfig) clusterUpdate() time.Duration {
+	return cmp.Or(c.ClusterUpdate, c.Timeout)
 }
 
 // The contract says a failed cluster may still return to active. See docs/design/shared-lifecycle.md.

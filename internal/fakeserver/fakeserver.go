@@ -65,6 +65,7 @@ type Options struct {
 	Detach           bool
 	Owned            bool
 	VPCWaitTestTypes bool
+	WorkloadNodes    bool // serve the Nodes of each cluster
 }
 
 type Fake struct {
@@ -83,6 +84,9 @@ func (o Options) args() []string {
 	}
 	if o.VPCWaitTestTypes {
 		args = append(args, "-test-vpc-wait-types")
+	}
+	if o.WorkloadNodes {
+		args = append(args, "-workload-nodes")
 	}
 	return args
 }

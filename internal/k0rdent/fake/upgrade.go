@@ -122,6 +122,11 @@ func settleUpgrade(c *cluster) {
 	}
 	c.version = target
 	c.clusterType = versionRef(regionOf(c.clusterType), c.ct, target)
+	// The platform preserves pool topology. A few provider tests inject a
+	// different result to exercise recovery when the observed pool set changes.
+	if !nameCarries(c.displayName, "fake-upgrade-adds-pools") {
+		return
+	}
 	for _, p := range c.ct.pools {
 		if _, held := c.pools[p.id]; held || !p.at(target.version) {
 			continue

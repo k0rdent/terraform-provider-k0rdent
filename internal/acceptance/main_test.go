@@ -150,6 +150,7 @@ func TestMain(m *testing.M) {
 
 func runWithCLIProvider(m *testing.M) int {
 	defer acceptanceProviderBuild.cleanup()
+	defer syntheticPoolGrowthBuild.cleanup()
 	return m.Run()
 }
 
@@ -254,8 +255,11 @@ func run(m *testing.M) (int, error) {
 	return code, nil
 }
 
-func startAcceptanceFake(dir string) (*fakeserver.Fake, error) {
+func startAcceptanceFake(dir string, with ...func(*fakeserver.Options)) (*fakeserver.Fake, error) {
 	options := fakeOptions
+	for _, set := range with {
+		set(&options)
+	}
 	options.SecretsFile = filepath.Join(dir, "fake-secrets.env")
 	options.URLFile = filepath.Join(dir, "fake-url")
 	return fakeserver.Start(options)

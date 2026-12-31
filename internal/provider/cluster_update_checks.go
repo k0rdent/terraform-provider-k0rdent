@@ -22,7 +22,7 @@ func (u *clusterUpdate) admitChange(ctx context.Context, private privateState) b
 		return false
 	}
 	return u.admitInPlace(ctx) && u.admitPoolMetadata(ctx) && u.admitSavedScale(ctx) &&
-		!u.r.refuseVersionChange(ctx, u.h, u.plan, u.state, private, &resp.Diagnostics)
+		!u.refuseVersionChange(ctx, private)
 }
 
 const staleSavedClusterScale = "The saved cluster scale plan is stale"

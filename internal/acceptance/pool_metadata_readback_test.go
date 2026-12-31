@@ -25,19 +25,19 @@ func TestAccCluster_PoolMetadataUpgradeAddsAPoolAtItsFirstVersion(t *testing.T) 
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "acc-pool-metadata-route-" + tc.name
-			p := newPoolRun(t, name)
+			p := newSyntheticPoolGrowthRun(t, name)
 			t.Cleanup(func() { p.command("destroy", "-auto-approve") })
-			base := poolConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 1), 2)
+			base := poolGrowthConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 1), 2)
 			p.config(base)
 			p.must("apply", "-auto-approve")
-			p.config(strings.Replace(poolConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 3), 2),
+			p.config(strings.Replace(poolGrowthConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 3), 2),
 				"node_pool = {", "node_pool = {\n    system = { node_count = 1, labels = "+tc.labels+", taints = [] }", 1))
 			code, out, writes := p.command("plan", "-out=route.tfplan", "-detailed-exitcode")
 			if tc.refused {
-				if code != 2 || len(writes) != 0 || !strings.Contains(out, "pool the upgrade adds") {
+				if code != 2 || len(writes) != 0 || !strings.Contains(out, "Labels and taints need an existing node pool") {
 					t.Fatalf("the upgrade plan exited %d and sent %v, want a warning about the added pool:\n%s", code, writes, out)
 				}
-				if code, out, writes = p.command("apply", "route.tfplan"); code != 1 || len(writes) != 0 || !strings.Contains(out, "pool the upgrade adds") {
+				if code, out, writes = p.command("apply", "route.tfplan"); code != 1 || len(writes) != 0 || !strings.Contains(out, "Labels and taints need an existing node pool") {
 					t.Fatalf("the upgrade exited %d and sent %v, want a refusal for the added pool:\n%s", code, writes, out)
 				}
 				return

@@ -297,16 +297,22 @@ func fakeBoundVersion(t *testing.T, objectPath string) string {
 func fakeOwnedVPC(t *testing.T, objectPath string) string {
 	t.Helper()
 	uid := fakeUID(t, objectPath)
-	var list struct {
-		VPCs []struct {
-			ID      string `json:"id"`
-			OwnerID string `json:"ownerId"`
-		} `json:"vpcs"`
-	}
-	readFakeJSON(t, accProjectPath+"/networking/vpcs", &list)
-	for _, vpc := range list.VPCs {
-		if vpc.OwnerID == uid {
-			return vpc.ID
+	const limit = 500
+	for offset := 0; ; offset += limit {
+		var list struct {
+			VPCs []struct {
+				ID      string `json:"id"`
+				OwnerID string `json:"ownerId"`
+			} `json:"vpcs"`
+		}
+		readFakeJSON(t, fmt.Sprintf("%s/networking/vpcs?offset=%d&limit=%d", accProjectPath, offset, limit), &list)
+		for _, vpc := range list.VPCs {
+			if vpc.OwnerID == uid {
+				return vpc.ID
+			}
+		}
+		if len(list.VPCs) < limit {
+			break
 		}
 	}
 	t.Fatalf("the fake lists no VPC owned by %s (UID %s)", objectPath, uid)

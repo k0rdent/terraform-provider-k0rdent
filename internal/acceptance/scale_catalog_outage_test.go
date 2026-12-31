@@ -3,6 +3,7 @@ package acceptance
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -61,9 +62,20 @@ func checkApplyCatalogOutage(t *testing.T, kind, collection, count string) {
 		t.Errorf("apply exit %d, failed catalog reads %d, writes %d, want 1, at least one read and no writes:\n%s",
 			code, catalogReads.Load(), resizeWrites.Load(), out)
 	}
-	mustSay(t, "apply", out, "Could not check the node pool bounds", "terraform destroy")
-	c.write(config("3", ""))
+	mustSay(t, "apply", out, "Could not check the node pool bounds", "restore the previous pool counts", "Plan and apply again once the catalog returns the node pool bounds", "terraform destroy")
+	if strings.Contains(strings.Join(strings.Fields(out), " "), "Run `terraform apply` again") {
+		t.Errorf("the refusal recommends a retry for an unavailable catalog entry:\n%s", out)
+	}
+	c.write(config("2", `display_name = "renamed"`))
 	c.must("apply", "-auto-approve")
+	if got := resizeWrites.Load(); got != 1 {
+		t.Fatalf("restoring the previous counts sent %d writes, want only the metadata update", got)
+	}
+	c.write(config("3", `display_name = "renamed"`))
+	c.must("apply", "-auto-approve")
+	if got := resizeWrites.Load(); got != 2 {
+		t.Fatalf("separate resize sent %d total writes, want a metadata update and a resize", got)
+	}
 	requirePoolPlanExit(t, c, 2, "-destroy")
 	c.must("destroy", "-auto-approve")
 	requireNoManagedState(t, c)

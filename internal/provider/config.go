@@ -37,6 +37,9 @@ const clusterTypeRefRegionsPrefix = "/v1/regions/"
 const (
 	DefaultOperationTimeout     = 2 * time.Hour
 	DefaultLongOperationTimeout = 3 * time.Hour
+	// The platform stops watching a cluster upgrade or scale after 6h. Waiting a
+	// little longer reports its verdict instead of a timeout.
+	DefaultClusterUpdateTimeout = 6*time.Hour + 30*time.Minute
 	DefaultPollInterval         = 10 * time.Second
 
 	MinPollInterval = time.Second
@@ -72,6 +75,7 @@ type Settings struct {
 	OperationTimeout     time.Duration
 	PollInterval         time.Duration
 	LongOperationTimeout time.Duration
+	ClusterUpdateTimeout time.Duration
 
 	DeleteNonemptyProjects bool
 
@@ -139,8 +143,10 @@ func resolveSettings(block blockValues, getenv func(string) string) (Settings, d
 		"operation_timeout", envOperationTimeout, operationTimeout, DefaultOperationTimeout, &diags,
 	)
 	s.LongOperationTimeout = DefaultLongOperationTimeout
+	s.ClusterUpdateTimeout = DefaultClusterUpdateTimeout
 	if operationTimeout != "" {
 		s.LongOperationTimeout = s.OperationTimeout
+		s.ClusterUpdateTimeout = s.OperationTimeout
 	}
 	s.PollInterval = resolveDuration(
 		"poll_interval", envPollInterval,
@@ -460,6 +466,9 @@ type Meta struct {
 	plannedShrinks plannedShrinks
 
 	DeleteNonemptyProjects bool
+
+	// Only the synthetic upgrade tests enable this policy.
+	syntheticUpgradePoolGrowth bool
 }
 
 func (m *Meta) RequireRegion() (string, diag.Diagnostics) {
@@ -542,12 +551,26 @@ type defaultTags struct {
 type waitConfig struct {
 	Timeout                  time.Duration
 	Long                     time.Duration
+	ClusterUpdate            time.Duration
 	Interval                 time.Duration
 	ProvisionalFailureWindow time.Duration
 	LeftoverWindow           time.Duration
 	OwnedVPCWindow           time.Duration
 	OwnedVPCInterval         time.Duration
 	Raise                    string
+}
+
+func (s Settings) wait() waitConfig {
+	return waitConfig{
+		Timeout:                  s.OperationTimeout,
+		Long:                     s.LongOperationTimeout,
+		ClusterUpdate:            s.ClusterUpdateTimeout,
+		Interval:                 s.PollInterval,
+		ProvisionalFailureWindow: ProvisionalFailureWindow,
+		LeftoverWindow:           DefaultLeftoverWindow,
+		OwnedVPCWindow:           DefaultOwnedVPCWindow,
+		OwnedVPCInterval:         DefaultOwnedVPCInterval,
+	}
 }
 
 type projectRegionAnswer struct {

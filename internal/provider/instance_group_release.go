@@ -153,6 +153,15 @@ func (g heldGroup) planNamedRelease(ctx context.Context, req resource.ModifyPlan
 		// add one at that point.
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameState), types.StringUnknown())...)
 		resp.Diagnostics.AddWarning("Instance group will release named hosts", "Instance IDs to release "+quoteEach(sortedKeys(release))+".")
+		late, err := g.lateCompetitor(ctx, group, loadUnansweredReleases(ctx, req.Private), release)
+		if err != nil {
+			addWaitError(&resp.Diagnostics, nameReleasePlan, err)
+			return false
+		}
+		if late != nil {
+			resp.Diagnostics.AddAttributeWarning(path.Root(nameGroupReleaseInstances), "The apply waits for an earlier release",
+				"The platform "+late.outcome()+". The apply waits until then or until those instances are gone. It releases the ones named now only if their pools still hold more hosts than `node_pool` asks for.")
+		}
 	}
 	// A decrease that the live group already made needs no replacement.
 	_, shrinks := retainedPoolChanges(want, have)
@@ -212,10 +221,11 @@ func warnKeptHosts(kept releasedHosts, diags *diag.Diagnostics) {
 }
 
 // releaseHosts sends the named hosts and waits until they have left the group.
-func (g heldGroup) releaseHosts(ctx context.Context, release releasedHosts, want map[string]int64) error {
+// scale records whether a send got no answer.
+func (g heldGroup) releaseHosts(ctx context.Context, release releasedHosts, want map[string]int64, scale *groupScaleAttempt) error {
 	ids := sortedKeys(release)
-	scale := groupScaleAttempt{fits: func(group *instancegroup.Group) error { return release.fits(group, want) }}
-	if err := g.sendScale(ctx, k0rdent.InstanceGroupScaleRequest{InstancesToDelete: &ids}, &scale); err != nil && !errors.Is(err, errReleaseReached) {
+	scale.fits = func(group *instancegroup.Group) error { return release.fits(group, want) }
+	if err := g.sendScale(ctx, k0rdent.InstanceGroupScaleRequest{InstancesToDelete: &ids}, scale); err != nil && !errors.Is(err, errReleaseReached) {
 		return err
 	}
 	return waitFor(ctx, g.r.meta.Wait, "the named instances to leave the group", func(ctx context.Context) (bool, error) {

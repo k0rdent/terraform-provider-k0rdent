@@ -19,6 +19,7 @@ type groupScaleAttempt struct {
 	fits           func(*instancegroup.Group) error // checks the live group before each send
 	previousReason *string
 	blocked        string // the state that refused the scale
+	unanswered     bool   // a send got no answer, so the platform can still carry it out
 }
 
 func (g heldGroup) scaleOnce(ctx context.Context, body k0rdent.InstanceGroupScaleRequest, scale *groupScaleAttempt) diag.Diagnostics {
@@ -41,7 +42,9 @@ func (g heldGroup) sendScale(ctx context.Context, body k0rdent.InstanceGroupScal
 				return g.r.meta.instanceGroupScope().Client.ScaleInstanceGroup(ctx, g.target.region, g.target.project, g.held.id, body)
 			})
 			admitted = result.Decoded()
-			return sdkHTTPResult(result.Answer, sendErr)
+			resp, raw, err := sdkHTTPResult(result.Answer, sendErr)
+			scale.unanswered = scale.unanswered || scaleUnanswered(resp, err)
+			return resp, raw, err
 		},
 		func(ctx context.Context, resp *http.Response, raw []byte) (bool, *k0rdent.APIError, error) {
 			if admitted {
@@ -49,6 +52,23 @@ func (g heldGroup) sendScale(ctx context.Context, body k0rdent.InstanceGroupScal
 			}
 			return g.checkGroupScaleAdmission(ctx, body, scale, groupScaleReply{response: resp, raw: raw})
 		})
+}
+
+// scaleUnanswered reports a scale request whose outcome is unknown. A check
+// that stops the request, or a token that never came, means nothing was sent.
+func scaleUnanswered(resp *http.Response, err error) bool {
+	if err != nil {
+		var stopped sendRefused
+		return !errors.As(err, &stopped) && !errors.Is(err, errAdmissionBusy) && !errors.Is(err, k0rdent.ErrTokenMint)
+	}
+	if resp == nil {
+		return true
+	}
+	switch resp.StatusCode {
+	case http.StatusRequestTimeout, http.StatusBadGateway, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }
 
 // permitScale runs before every send. Another group can take over the ID, and

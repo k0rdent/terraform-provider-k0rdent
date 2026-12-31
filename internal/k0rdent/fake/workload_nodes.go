@@ -22,6 +22,14 @@ type fakeWorkloadNode struct {
 	Spec struct {
 		Taints []fakeTaint `json:"taints"`
 	} `json:"spec"`
+	Status struct {
+		Conditions []fakeNodeCondition `json:"conditions"`
+	} `json:"status"`
+}
+
+type fakeNodeCondition struct {
+	Type   string `json:"type"`
+	Status string `json:"status"`
 }
 
 // nodeTaintEdit is what a client changed on a Node, apart from its pool's set.
@@ -54,6 +62,7 @@ func (s *state) serveWorkloadNodes(w http.ResponseWriter, r *http.Request, c *cl
 	for _, pool := range sortedMapKeys(c.pools) {
 		for i := range c.pools[pool] {
 			node := fakeWorkloadNode{APIVersion: "v1", Kind: "Node"}
+			node.Status.Conditions = []fakeNodeCondition{{Type: "Ready", Status: "True"}}
 			node.Metadata.Name = fmt.Sprintf("%s-%s-%d", c.id, pool, i)
 			node.Metadata.UID = c.uid + "/" + node.Metadata.Name
 			metadata := c.readPoolMetadata(pool)
@@ -110,7 +119,7 @@ func writeWorkloadNode(w http.ResponseWriter, node fakeWorkloadNode) {
 }
 
 func walkthroughPoolType() fakeClusterType {
-	ct := boundsType("walkthrough-two-workers", "afafafaf", "Two worker pools for the release walkthrough.", fakeVersion{})
+	ct := boundsType("walkthrough-two-workers", "afafafaf", "Two worker pools for the release walkthrough.", fakeVersion{}, fakeVersion{})
 	ct.ownControlPlane = true
 	ct.pools[1].min = i32(0)
 	ct.pools = append(ct.pools, fakePool{id: "system-workers", role: "worker", def: i32(0), min: i32(0), max: i32(1)})
@@ -122,7 +131,7 @@ func walkthroughPoolType() fakeClusterType {
 }
 
 func walkthroughOneWorkerType() fakeClusterType {
-	ct := boundsType("walkthrough-one-worker", "aeaeaeae", "One worker pool for the release walkthrough.", fakeVersion{})
+	ct := boundsType("walkthrough-one-worker", "aeaeaeae", "One worker pool for the release walkthrough.", fakeVersion{}, fakeVersion{})
 	ct.ownControlPlane = true
 	ct.pools[1].id, ct.pools[1].min, ct.pools[1].def = "gpu-workers", i32(0), i32(0)
 	return ct

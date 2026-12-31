@@ -107,9 +107,9 @@ func TestAdmitPoolMetadataForAPoolTheReadLeavesOut(t *testing.T) {
 		says   string
 		broken bool
 	}{
-		{"other sets", 2, "system", labelSet(map[string]string{"role": "system"}), "pool the upgrade adds", false},
+		{"other sets", 2, "system", labelSet(map[string]string{"role": "system"}), "Labels and taints need an existing node pool", false},
 		{"first version's defaults", 4, "system", none, "", false},
-		{"target's defaults only", 4, "system", v4, "pool the upgrade adds", false},
+		{"target's defaults only", 4, "system", v4, "Labels and taints need an existing node pool", false},
 		{"existing pool", 4, "workers", none, "didn't report the node pools", false},
 		{"same version", 1, "system", none, "didn't report the node pools", false},
 		{"unreadable route", 4, "system", none, "Could not read", true},
@@ -444,8 +444,8 @@ func TestRouteGivesIntroducedSets(t *testing.T) {
 		says     string
 	}{
 		{"first listing gives the sets", []template.ClusterType{v1, v2, v3}, ""},
-		{"route skips that version", []template.ClusterType{v1, v3}, "pool the upgrade adds"},
-		{"route no longer lists the pool", []template.ClusterType{v1, v1}, "pool the upgrade adds"},
+		{"route skips that version", []template.ClusterType{v1, v3}, "Labels and taints need an existing node pool"},
+		{"route no longer lists the pool", []template.ClusterType{v1, v1}, "Labels and taints need an existing node pool"},
 		{"pool already appeared", []template.ClusterType{v3, v3}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

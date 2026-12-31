@@ -400,7 +400,7 @@ func (u *clusterUpdate) checkPoolMetadataBase(ctx context.Context, live cluster.
 
 func addUnreportedPoolsError(diags *diag.Diagnostics, pools []string, when string) {
 	diags.AddError("The platform didn't report the node pools to change",
-		fmt.Sprintf("The cluster's read didn't report pools %s %s Plan again to read the pools the platform reports, then apply the new plan.",
+		fmt.Sprintf("The cluster's read didn't report pools %s %s Plan again to read the pools the platform reports, then apply the new plan. If a pool stays missing, remove it from `node_pool`.",
 			strings.Join(pools, ", "), when))
 }
 

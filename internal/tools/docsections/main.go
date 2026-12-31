@@ -47,9 +47,10 @@ func run(dir string) error {
 	}
 	defer root.Close()
 	sections, err := schemadocs.PageSections(context.Background(), provider.New("docs")(), os.DirFS("templates/_partials"), schemaprose.Timeouts{
-		Default:     schemaprose.ShortDuration(provider.DefaultOperationTimeout),
-		LongDefault: schemaprose.ShortDuration(provider.DefaultLongOperationTimeout),
-		Env:         provider.EnvVar("OPERATION_TIMEOUT"),
+		Default:              schemaprose.ShortDuration(provider.DefaultOperationTimeout),
+		LongDefault:          schemaprose.ShortDuration(provider.DefaultLongOperationTimeout),
+		ClusterUpdateDefault: schemaprose.ShortDuration(provider.DefaultClusterUpdateTimeout),
+		Env:                  provider.EnvVar("OPERATION_TIMEOUT"),
 	})
 	if err != nil {
 		return err

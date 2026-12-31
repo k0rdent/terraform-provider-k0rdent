@@ -110,6 +110,7 @@ func (p *aiProvider) Schema(ctx context.Context, _ provider.SchemaRequest, resp 
 					fallsBack(envOperationTimeout, DefaultOperationTimeout.String()) +
 					".\n\nWhen unset, cluster and instance group creates and deletes wait up to `" +
 					shortDuration(DefaultLongOperationTimeout) +
+					"`, and cluster updates up to `" + shortDuration(DefaultClusterUpdateTimeout) +
 					"`. Building or freeing hardware can take more than 2 hours. Set, it applies to those too.\n\nA " +
 					"wait that runs out stops nothing on the platform. An interrupted create with a verified UID keeps its row untainted by default, and the next apply waits for it. A create that times out taints a retained row by default. To keep a tainted object that hasn't failed, verify its UID and run `terraform untaint <address>` before applying. A takeover that stopped leaves no row. Apply again with the same `create_token` or `adopt_uid`. " +
 					"With `on_create_timeout = \"keep\"`, an accepted create can also retain its UID and last observed lifecycle state, normally `creating`, after a timeout without taint. " +
@@ -353,15 +354,7 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 		Region:                 s.Region,
 		Project:                s.Project,
 		DeleteNonemptyProjects: s.DeleteNonemptyProjects,
-		Wait: waitConfig{
-			Timeout:                  s.OperationTimeout,
-			Long:                     s.LongOperationTimeout,
-			Interval:                 s.PollInterval,
-			ProvisionalFailureWindow: ProvisionalFailureWindow,
-			LeftoverWindow:           DefaultLeftoverWindow,
-			OwnedVPCWindow:           DefaultOwnedVPCWindow,
-			OwnedVPCInterval:         DefaultOwnedVPCInterval,
-		},
+		Wait:                   s.wait(),
 	}
 	mismatch.lookup = meta.projectRegion
 	return meta, nil

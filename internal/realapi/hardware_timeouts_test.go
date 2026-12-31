@@ -30,10 +30,11 @@ func TestHardwareWalkthroughGetsTheRunsTimeLimit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, operation := range []string{"create", "update", "delete"} {
+		// The cluster sets no update timeout. A run's provider setting gives it the limit.
+		for operation, times := range map[string]int{"create": 2, "update": 1, "delete": 2} {
 			want := operation + ` = "` + tc.want + `"`
-			if got := strings.Count(string(raised), want); got != 2 {
-				t.Errorf("with a limit of %q, %s stands %d times, want 2 for the cluster and the instance group", tc.limit, want, got)
+			if got := strings.Count(string(raised), want); got != times {
+				t.Errorf("with a limit of %q, %s stands %d times, want %d", tc.limit, want, got, times)
 			}
 		}
 	}

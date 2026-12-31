@@ -192,6 +192,9 @@ func nodeTaintsAttribute() schema.ListNestedAttribute {
 			"Import leaves it null. " +
 			"A change is made in place. The platform reports taints sorted by key and effect. " +
 			"Reordering them in the configuration plans an update that sends nothing. " +
+			"If a controller or `kubectl` removes one from a node, the plan stays empty. The provider doesn't send it again until you change this set. " +
+			"The taint can still come back on that node, because the pool's set still has it, and nodes that join later start with it. " +
+			"No argument limits a taint to a node's start. " +
 			"See [Pool labels and taints](#pool-labels-and-taints).",
 		NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 			nameTaintKey: schema.StringAttribute{

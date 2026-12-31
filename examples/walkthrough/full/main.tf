@@ -396,10 +396,10 @@ resource "k0rdent_kubernetes_cluster" "this" {
   # only if you mean it.
   allow_replace = false
 
-  # Building or freeing hardware can take more than 2 hours.
+  # Building or freeing hardware can take more than 2 hours. Updates use the
+  # provider's `operation_timeout` setting when supplied and `6h30m` otherwise.
   timeouts {
     create = "3h"
-    update = "3h"
     delete = "3h"
   }
 

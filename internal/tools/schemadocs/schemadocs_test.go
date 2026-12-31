@@ -46,7 +46,7 @@ func TestPageSectionsRendersRegisteredSchemas(t *testing.T) {
 	for _, tc := range []struct{ page, want string }{
 		{clusterResource, `resource k0rdent_kubernetes_cluster resource importable=true
 create=3h Bounds the whole create, including the wait until the platform reports it ready.
-update=2h Bounds the whole update, including the wait until the platform settles.
+update=6h30m Bounds the whole update, including the wait until the platform settles.
 delete=3h Bounds the whole destroy, including the wait until the platform reports it gone.
 hardware=true create=true
 data-sources/kubernetes_cluster data source k0rdent_kubernetes_cluster read-existing
@@ -113,7 +113,7 @@ func pageFiles(template, links string) fstest.MapFS {
 }
 
 func timeoutDefaults() schemaprose.Timeouts {
-	return schemaprose.Timeouts{Default: "2h", LongDefault: "3h", Env: "K0RDENT_OPERATION_TIMEOUT"}
+	return schemaprose.Timeouts{Default: "2h", LongDefault: "3h", ClusterUpdateDefault: "6h30m", Env: "K0RDENT_OPERATION_TIMEOUT"}
 }
 
 func TestRelatedLinksExplainsClusterRecoveryAndAdoption(t *testing.T) {

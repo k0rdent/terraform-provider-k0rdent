@@ -1,19 +1,30 @@
 package provider
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
+
+type poolUpgradeProvider struct{ *protocolHandlerProvider }
+
+func (p poolUpgradeProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
+	p.protocolHandlerProvider.Configure(ctx, req, resp)
+	if !resp.Diagnostics.HasError() {
+		p.meta.syntheticUpgradePoolGrowth = true
+	}
+}
 
 // Version 2 introduces system at its only allowed count. The upgrade creates
 // that pool, so even an explicit count of one needs no scale request.
 func TestClusterUpgradeAddsPoolDuringRecovery(t *testing.T) {
 	const (
-		missingWorkers = "omitted pool \"workers\""
+		missingWorkers = "reports no pool \"workers\""
 		missingSystem  = "doesn't list pool \"system\""
 	)
 	for _, tc := range []poolUpgradeCase{
@@ -54,7 +65,7 @@ func (tc poolUpgradeCase) run(t *testing.T) {
 	p.handler = withSystemPoolInVersionTwo(p.handler)
 	cfg := map[string]tftypes.Value{"id": str("c1"), nameClusterType: str(verRef(1)), nameNodePool: workersValue(2)}
 	cfg[onCreateTimeoutAttribute] = str(createTimeoutKeeps)
-	run := newProtocolRunWithProvider(t, "http://127.0.0.1", clusterResourceSuffix, cfg, nil, p)
+	run := newProtocolRunWithProvider(t, "http://127.0.0.1", clusterResourceSuffix, cfg, nil, poolUpgradeProvider{p})
 	prior := withValues(t, run.config.Copy(), clusterValues(verRef(1), verRef(1), 2, tc.initial))
 	prior, private := run.read(prior, nil)
 	if !recoveryValue(t, prior, "state").Equal(str(tc.initial)) || protocolPrivateUID(t, private) != identityHeld {

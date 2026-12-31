@@ -50,7 +50,7 @@ resource "k0rdent_kubernetes_cluster" "inference" {
   cluster_type = data.k0rdent_cluster_type_version.inference.self_link
 
   timeouts {
-    update = "2h"
+    update = "6h30m"
   }
 }
 

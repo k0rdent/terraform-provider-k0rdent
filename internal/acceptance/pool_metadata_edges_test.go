@@ -161,12 +161,12 @@ func TestAccCluster_PoolMetadataUpgradeAddsAPoolAtItsDefaults(t *testing.T) {
 	fakeOnly(t, "it uses a fake type whose second version adds a pool")
 	t.Parallel()
 	const name = "acc-pool-metadata-upgrade-defaults"
-	p := newPoolRun(t, name)
+	p := newSyntheticPoolGrowthRun(t, name)
 	// An earlier or unknown version can't confirm the added pool's count.
 	t.Cleanup(func() { p.command("destroy", "-auto-approve") })
-	p.config(poolConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 1), 2))
+	p.config(poolGrowthConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 1), 2))
 	p.must("apply", "-auto-approve")
-	p.config(strings.Replace(poolConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 2), 2),
+	p.config(strings.Replace(poolGrowthConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 2), 2),
 		"node_pool = {", "node_pool = {\n    system = { node_count = 1, labels = {}, taints = [] }", 1))
 	if code, out, _ := p.command("plan", "-detailed-exitcode"); code != 2 {
 		t.Fatalf("the upgrade plan exited %d, want 2:\n%s", code, out)

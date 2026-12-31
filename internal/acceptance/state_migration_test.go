@@ -118,9 +118,13 @@ func TestCLIProviderBuildReusesAnArtifactAcrossWorkspaces(t *testing.T) {
 // buildProviderBinary builds a binary that waits the same provisional window
 // as the provider served in process.
 func buildProviderBinary(bin string) error {
+	return buildCLIProviderBinary(bin, "")
+}
+
+func buildCLIProviderBinary(bin, extraLinkFlags string) error {
 	window := fmt.Sprintf("-X %s.linkedProvisionalFailureWindow=%s",
 		reflect.TypeFor[provider.Settings]().PkgPath(), provider.ProvisionalFailureWindow)
-	if out, err := exec.Command("go", "build", "-tags=testmatrix", "-ldflags", window, "-o", bin, "../..").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-tags=testmatrix", "-ldflags", window+extraLinkFlags, "-o", bin, "../..").CombinedOutput(); err != nil {
 		return fmt.Errorf("building the provider: %w: %s", err, out)
 	}
 	return nil

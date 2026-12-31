@@ -9,13 +9,13 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
 )
 
 type upgradeStepPlan struct {
@@ -38,37 +38,41 @@ type clusterRecording struct {
 	plan    clusterModel
 	state   *tfsdk.State
 	private privateWriter
-	// unadded is the pools an upgrade's plan adds to `node_pool` that no step
-	// it completed has given the cluster yet.
+	// unadded is the pools an upgrade plan adds to `node_pool` that prior
+	// state did not manage. Record them only when the platform reports them.
 	unadded map[string]bool
 }
 
-// over is the plan a readback of c projects over: recordedOver's, without
-// each pool in unadded that c doesn't report. Projection fills a pool the read
-// leaves out from the plan, so an upgrade that stops before the step that adds
-// a pool would otherwise record one the platform never created, and the next
-// apply would look for that pool's sets on a cluster without it.
+// over keeps the recorded binding and gives omitted pools their last
+// confirmed values. A planned count doesn't show that a scale ran.
 func (rec clusterRecording) over(ctx context.Context, c *cluster.Observation) clusterModel {
 	plan := recordedOver(ctx, rec.plan, rec.state)
-	if len(rec.unadded) == 0 || c == nil || !hasKnownValue(plan.NodePool) {
+	if c == nil || !hasKnownValue(plan.NodePool) {
 		return plan
 	}
 	reported, pools := livePools(*c), plan.NodePool.Elements()
-	for id := range rec.unadded {
-		if _, has := reported[id]; !has {
+	var recorded types.Map
+	rec.state.GetAttribute(ctx, path.Root(nameNodePool), &recorded)
+	held := recorded.Elements()
+	for id, planned := range pools {
+		if _, has := reported[id]; has {
+			continue
+		}
+		switch {
+		case held[id] != nil:
+			pools[id] = held[id]
+		case rec.unadded[id]:
 			delete(pools, id)
+		default:
+			if pool, ok := planned.(types.Object); ok && hasKnownValue(pool) {
+				fields := pool.Attributes()
+				fields[nameNodeCount] = types.Int64Null()
+				pools[id] = types.ObjectValueMust(pool.AttributeTypes(ctx), fields)
+			}
 		}
 	}
 	plan.NodePool = types.MapValueMust(plan.NodePool.ElementType(ctx), pools)
 	return plan
-}
-
-// completedStepTo notes a step that completed to version. It gave the cluster
-// every pool that version lists, so none of them is unadded any longer.
-func (rec clusterRecording) completedStepTo(version template.ClusterType) {
-	for _, listed := range version.NodePools {
-		delete(rec.unadded, listed.Id)
-	}
 }
 
 func (r *clusterResource) takeStep(ctx context.Context, recording clusterRecording, step upgradeStepPlan, busy *upgradeBusy, diags *diag.Diagnostics) (reached string, again bool) {
@@ -242,8 +246,23 @@ func verifiedUpgradeBinding(settled *cluster.Observation, bound string, next k0r
 }
 
 func (r *clusterResource) finishUpgradeScale(ctx context.Context, recording clusterRecording, want, have map[string]int) diag.Diagnostics {
+	for _, id := range sortedKeys(want) {
+		if _, found := have[id]; found {
+			continue
+		}
+		if want[id] > 0 {
+			var diags diag.Diagnostics
+			diags.AddAttributeError(path.Root(nameNodePool).AtMapKey(id), "Could not confirm the node pool count after the upgrade",
+				fmt.Sprintf("The platform doesn't list pool %q. Plan again when the platform reports the pool.", id))
+			return diags
+		}
+		delete(want, id)
+	}
 	up, down := poolChanges(want, have)
-	_, _, diags := r.applyScale(ctx, recording, up, down)
+	recorded, partial, diags := r.applyScale(ctx, recording, up, down)
+	if partial && !recorded {
+		r.recordReached(ctx, recording)
+	}
 	return diags
 }
 

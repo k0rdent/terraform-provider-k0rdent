@@ -65,7 +65,7 @@ func refusedEdits() []refusedEdit {
 		refusedEdit{"acc-refused-new-pool", clusterType,
 			cluster("acc-refused-new-pool", one, workers, ""),
 			cluster("acc-refused-new-pool", two, workers+`, system = { node_count = 1, labels = { role = "system" } }`, renamed),
-			"Labels and taints can't be set on a pool the upgrade adds", true},
+			"Labels and taints need an existing node pool", true},
 		refusedEdit{"acc-refused-role", clusterType,
 			cluster("acc-refused-role", clusterTypeRef, `"`+accWorkerPool+`" = { node_count = 1 }`, ""),
 			cluster("acc-refused-role", clusterTypeRef, `"`+accWorkerPool+`" = { node_count = 2 }, "control-plane" = { node_count = 1, labels = { role = "system" } }`, renamed),

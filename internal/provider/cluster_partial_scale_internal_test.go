@@ -70,6 +70,8 @@ func TestOrdinaryScaleRefusalRecordsOnlyConfirmedProgress(t *testing.T) {
 			wantReads := int32(1)
 			if tc.refuse == 1 {
 				wantReads = 0
+			} else if tc.readback == "unavailable" {
+				wantReads = partialScaleReads
 			}
 			if got := api.afterRefusal.Load(); got != wantReads || api.posts.Load() != tc.refuse {
 				t.Errorf("got %d writes and %d reads after refusal, want %d writes and %d reads", api.posts.Load(), got, tc.refuse, wantReads)

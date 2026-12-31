@@ -2,6 +2,8 @@ package provider
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -10,8 +12,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
-// A resize keeps no record between applies. Each apply waits until the group
-// is settled, then compares the hosts each pool holds with the configuration.
+// A resize keeps no record between applies, except of a release without an
+// answer (see unansweredRelease). Each apply waits until the group is settled, then compares the hosts each pool holds with the configuration.
 // If the response is lost, the next apply can check the result after the group
 // settles. The platform moves the group to `updating` before responding.
 //
@@ -28,6 +30,7 @@ type groupResize struct {
 	correct instancegroup.PoolTargets // pools whose desired size differs from the hosts they hold
 	grow    instancegroup.PoolTargets
 	release releasedHosts
+	waited  bool // the group can have changed since the metadata update
 }
 
 // resizes reports whether this update has pool sizes to settle. Leftover names
@@ -169,10 +172,65 @@ func (u groupUpdate) planResize(group *instancegroup.Group, want, prior map[stri
 	return resize
 }
 
+// planResizeAfterLateReleases plans the resize. If an earlier release can still
+// compete with it, it waits for the outcome and plans again.
+func (u groupUpdate) planResizeAfterLateReleases(group *instancegroup.Group, want, prior map[string]int64, names map[string]string) groupResize {
+	diags := &u.resp.Diagnostics
+	earlier := loadUnansweredReleases(u.ctx, u.resp.Private)
+	for waited := false; ; waited = true {
+		left, err := u.keepNamedHosts(group, earlier, want, prior, names)
+		if err != nil {
+			addWaitError(diags, releaseRefusal, err)
+			return groupResize{}
+		}
+		resize := u.planResize(group, want, prior, left)
+		resize.waited = waited
+		competes := func(r unansweredRelease) bool { return r.competesWith(resize.release) }
+		if waited || diags.HasError() || !slices.ContainsFunc(earlier, competes) {
+			return resize
+		}
+		if group, err = u.group.awaitLateReleases(u.ctx, earlier, resize.release); err != nil {
+			addAdvisedError(diags, releaseRefusal, releaseAdvice(err), err)
+			return resize
+		}
+	}
+}
+
+// keepNamedHosts drops the names in each pool that an earlier release without
+// an answer has brought to its size.
+func (u groupUpdate) keepNamedHosts(group *instancegroup.Group, earlier []unansweredRelease, want, prior map[string]int64, names map[string]string) (map[string]string, error) {
+	reached := releasedHosts{}
+	for host, id := range names {
+		pool, _ := groupPool(group, id)
+		if held, known := pool.HeldCount(); known && held == want[id] && prior[id] > want[id] {
+			reached[host] = groupHost{pool: id}
+		}
+	}
+	if !slices.ContainsFunc(earlier, func(r unansweredRelease) bool { return r.competesWith(reached) }) {
+		return names, nil
+	}
+	kept, err := u.group.presentHosts(u.ctx, group, reached.pools())
+	if err != nil {
+		return nil, err
+	}
+	if len(kept) != 0 {
+		u.resp.Diagnostics.AddAttributeWarning(path.Root(nameGroupReleaseInstances), "Named instances stay in the instance group",
+			"The platform carried out an earlier release that it hadn't answered. The pools have their configured size now, so this apply doesn't release instances "+
+				quoteEach(sortedKeys(kept))+".")
+	}
+	left := maps.Clone(names)
+	maps.DeleteFunc(left, func(host, _ string) bool { _, done := reached[host]; return done })
+	return left, nil
+}
+
 func (u groupUpdate) resizeGroup(resize groupResize) {
 	ctx, resp, g := u.ctx, u.resp, u.group
 	if len(resize.release) != 0 {
-		if err := g.releaseHosts(ctx, resize.release, resize.want); err != nil {
+		var scale groupScaleAttempt
+		if err := g.releaseHosts(ctx, resize.release, resize.want, &scale); err != nil {
+			if scale.unanswered {
+				resp.Diagnostics.Append(recordUnansweredRelease(ctx, resp.Private, resize.release)...)
+			}
 			addAdvisedError(&resp.Diagnostics, releaseRefusal, releaseAdvice(err), err)
 			return
 		}
@@ -243,12 +301,12 @@ func (u groupUpdate) updateGroupSizeAndMetadata() (synchronous, leftFailed bool)
 	if diags.HasError() {
 		return synchronous, leftFailed
 	}
-	resize := u.planResize(group, want, prior, names)
+	resize := u.planResizeAfterLateReleases(group, want, prior, names)
 	if diags.HasError() {
 		return synchronous, leftFailed
 	}
 	u.resizeGroup(resize)
-	return synchronous && len(resize.release) == 0 && resize.grow.Len() == 0, leftFailed
+	return synchronous && !resize.waited && len(resize.release) == 0 && resize.grow.Len() == 0, leftFailed
 }
 
 func (u groupUpdate) updateGroupMetadataOnly(diags *diag.Diagnostics) (synchronous, leftFailed bool) {

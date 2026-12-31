@@ -68,8 +68,14 @@ type lifecycleTrace struct {
 
 func newLifecycleTrace(t *testing.T, name string) *lifecycleTrace {
 	t.Helper()
-	tr := &lifecycleTrace{t: t, c: newCLIRun(t), name: name, names: map[string]string{}, count: map[string]int{}}
-	upstream, err := url.Parse(endpoint)
+	return newLifecycleTraceOf(t, name, newCLIRun(t), endpoint)
+}
+
+// newLifecycleTraceOf records what c sends to the fake at target.
+func newLifecycleTraceOf(t *testing.T, name string, c *cliRun, target string) *lifecycleTrace {
+	t.Helper()
+	tr := &lifecycleTrace{t: t, c: c, name: name, names: map[string]string{}, count: map[string]int{}}
+	upstream, err := url.Parse(target)
 	if err != nil {
 		t.Fatal(err)
 	}

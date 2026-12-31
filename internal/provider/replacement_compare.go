@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -99,10 +100,15 @@ func refusePoolBounds(ctx context.Context, meta *Meta, region, bound string, cou
 	if bounds, known := source.bounds(); ok && known {
 		bounds.check(changed, countAttr, "", &ds)
 	} else if requireBounds {
-		ds.AddError("Could not check the node pool bounds",
-			"The platform did not provide the bounds of the ClusterType version for this resize. "+
-				"Run `terraform apply` again once the bounds can be read, or restore the previous pool counts before applying other edits. "+
-				"You can still run `terraform destroy`.")
+		detail := "The platform didn't return the bounds of the ClusterType version for this resize. "
+		if answer, ok := errors.AsType[*k0rdent.APIError](source.readErr); ok &&
+			(answer.StatusCode == http.StatusUnauthorized || answer.StatusCode == http.StatusForbidden) {
+			detail += "Check that the provider's credential can read that ClusterType version. "
+		}
+		ds.AddError("Could not check the node pool bounds", detail+
+			"Plan and apply again once the catalog returns the node pool bounds. "+
+			"To apply other edits while the bounds are unavailable, restore the previous pool counts. "+
+			"You can still run `terraform destroy`.")
 	}
 	return ds
 }

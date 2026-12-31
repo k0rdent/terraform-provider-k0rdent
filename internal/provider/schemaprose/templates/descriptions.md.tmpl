@@ -14,7 +14,7 @@
 {{- end }}
 
 {{ define "timeouts" -}}
-How long each operation may take before it fails. {{ if .Hardware }}By default, `create` and `delete` each wait up to `{{ .LongDefault }}`. Every other operation defaults{{ else }}Each operation left out defaults{{ end }} to the provider's `operation_timeout`. That timeout is `{{ .Default }}` unless the provider block or `{{ .Env }}` sets it.
+How long each operation may take before it fails. {{ if and .Hardware .Cluster }}By default, `create` and `delete` each wait up to `{{ .LongDefault }}`, and `update` up to `{{ .ClusterUpdateDefault }}`. The provider's `operation_timeout` replaces all three once the provider block or `{{ .Env }}` sets it.{{ else }}{{ if .Hardware }}By default, `create` and `delete` each wait up to `{{ .LongDefault }}`. Every other operation defaults{{ else }}Each operation left out defaults{{ end }} to the provider's `operation_timeout`. That timeout is `{{ .Default }}` unless the provider block or `{{ .Env }}` sets it.{{ end }}
 {{- end }}
 {{ define "timeout-operation" -}}
 {{ if eq . "create" -}}Bounds the whole create, including the wait until the platform reports it ready.
@@ -27,6 +27,9 @@ How long each operation may take before it fails. {{ if .Hardware }}By default, 
 {{- end }}
 {{ define "timeout-default" -}}
 Left out, it defaults to the provider's `operation_timeout`, which is `{{ .Default }}` unless the provider block or `{{ .Env }}` sets it.
+{{- end }}
+{{ define "timeout-cluster-update-default" -}}
+Left out, it defaults to `{{ .ClusterUpdateDefault }}`, or to the provider's `operation_timeout` once the provider block or `{{ .Env }}` sets it.
 {{- end }}
 {{ define "timeout-long-default" -}}
 Left out, it defaults to `{{ .LongDefault }}`, or to the provider's `operation_timeout` once the provider block or `{{ .Env }}` sets it.

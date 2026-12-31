@@ -304,7 +304,7 @@ func TestAccCluster_PoolMetadataOnPoolTheUpgradeAdds(t *testing.T) {
 	t.Parallel()
 	const name = "acc-pool-metadata-upgrade-adds"
 	later := func(system string) string {
-		return formatHCL(strings.Replace(poolConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 2), 2),
+		return formatHCL(strings.Replace(poolGrowthConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 2), 2),
 			"node_pool = {", "node_pool = {\n    system = { "+system+" }", 1))
 	}
 	labelled := later(`node_count = 1, labels = { role = "system" }`)
@@ -312,9 +312,9 @@ func TestAccCluster_PoolMetadataOnPoolTheUpgradeAdds(t *testing.T) {
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
-			{Config: formatHCL(poolConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 1), 2))},
-			{Config: labelled, ExpectError: regexp.MustCompile(`Labels and taints can't be set on a pool the upgrade\s+adds`)},
-			{Config: formatHCL(poolConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 2), 2))},
+			{Config: formatHCL(poolGrowthConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 1), 2))},
+			{Config: labelled, ExpectError: regexp.MustCompile(`Labels and taints need an existing node pool`)},
+			{Config: formatHCL(poolGrowthConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 2), 2))},
 			{
 				Config:           labelled,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: inPlace().PreApply, PostApplyPostRefresh: refreshedEmpty().PostApplyPostRefresh},
