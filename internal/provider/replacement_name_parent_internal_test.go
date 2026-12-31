@@ -189,6 +189,43 @@ func TestReplacementAllowsOnlyThePlannedDestinationNetwork(t *testing.T) {
 	}
 }
 
+// The plan creates the network, so a subnet's replacement doesn't need to find it.
+// It still doesn't delete the subnet in an outage of the network's reads.
+func TestReplacementKeepsSubnetWhenItsNewNetworkCannotBeReached(t *testing.T) {
+	t.Parallel()
+	f := newParentReplacementFixture(t, subnetResourceSuffix)
+	f.status = http.StatusNotFound
+	network := newProtocolRunWithProvider(t, replacementEndpoint, networkResourceSuffix, map[string]tftypes.Value{
+		"id":   str("new-parent"),
+		"evpn": nestedValue(t, &networkResource{}, "evpn", map[string]tftypes.Value{"service_type": str("l3vpn")}),
+	}, nil, f.provider)
+	network.plan(tftypes.NewValue(network.obj, nil), nil)
+	plan, _ := f.plan(t)
+	f.run.configure()
+	f.status = http.StatusBadGateway
+	containsAll(t, "delete refusal", f.checkDeleteRefused(t, plan), "Could not check whether the subnet can be replaced", "502", "apply again")
+	f.status = http.StatusNotFound
+	done := f.run.destroy(f.prior, plan.private)
+	if errs := diagnosticErrors(done.diags); len(errs) != 0 || f.deletes != 1 || !done.state.IsNull() {
+		t.Errorf("after the outage: %d DELETEs, state dropped %t, errors %v", f.deletes, done.state.IsNull(), errs)
+	}
+}
+
+func TestRemoteVPCReadInAnOutageIsAnError(t *testing.T) {
+	t.Parallel()
+	for status, fails := range map[int]bool{
+		http.StatusForbidden: false, http.StatusInternalServerError: true, http.StatusBadGateway: true, http.StatusServiceUnavailable: true,
+	} {
+		meta := &Meta{Client: testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeTestError(t, w, status, http.StatusText(status))
+		}))}
+		why, err := readMissingVPC(t.Context(), meta, clusterTarget{region: "test", project: "test"}, "remote")
+		if !why.none() || (err != nil) != fails || fails && !unserved(err) {
+			t.Errorf("%d: refusal %+v, error %v, want an error %t", status, why, err, fails)
+		}
+	}
+}
+
 func TestReplacementPendingVPCOwnerOnlySuppressesWarning(t *testing.T) {
 	t.Parallel()
 	f := newParentReplacementFixture(t, vpcPeeringResourceSuffix)

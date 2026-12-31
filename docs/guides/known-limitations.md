@@ -583,12 +583,42 @@ provider compares the other object with the configuration. These cases remain:
 
 - **The new `id` is known only during the apply.** The provider can't look under
   that name before the delete. The old object is deleted first, and the create can
-  still be refused afterwards. The other object isn't touched. Use an `id` that
-  the plan knows when you replace an object you can't lose. You can also set
-  `create_before_destroy` if both objects can exist side by side.
+  still be refused afterwards. The other object isn't touched. The plan warns
+  about this. Use an `id` that the plan knows when you replace an object you can't
+  lose. You can also set `create_before_destroy` if both objects can exist side by
+  side.
+- **Something the new object needs is known only during the apply.** Examples are
+  an unknown `cluster_type`, `security_groups`, or `address_pool`. Terraform deletes
+  the old object before it evaluates these, so a bad value leaves you with neither
+  object. The plan warns and names each one. Set `create_before_destroy` with a new
+  `id`, or apply what the values come from first. Terraform shows no such warning
+  for a tainted object or for `-replace`.
+- **The same apply creates something the new object needs.** Examples are a new
+  security group, instance group, network, or VPC. If the configuration refers to
+  the new one, such as `k0rdent_security_group.new.id`, Terraform creates it only
+  after the delete. The delete waits 2 seconds for that create to start, then
+  deletes the old object without it. A create that fails later leaves you with
+  neither. The same can happen with `-parallelism=1`. If the configuration has the
+  ID as text, both can start together. The delete then waits up to 30 seconds for a
+  create that has started. If the new one isn't there by then, nothing is deleted
+  and you apply again. If you can't lose the old object, apply what the new one
+  needs first.
+- **`create_token` is ephemeral and changes between the plan and the apply.** The
+  provider learns the new token only after the delete, so the create can be
+  refused with the old object gone. If the `id` is derived from the token, the
+  apply stops with `Provider produced inconsistent final plan`, also after the
+  delete. The plan warns when the new `id` comes from another token than the old
+  one. Give both steps the same token, or set an `id`.
 - **A setting is known only during the apply, or the other object is still
   changing.** The plan warns that it can't compare the two. The apply refuses and
   deletes nothing. Plan again once the object is ready and every setting is known.
+- **The platform doesn't answer for something the new object needs.** If a read
+  gets a 5xx or no answer, the apply stops and deletes nothing. Apply again once
+  the platform answers. If it never does, put the changed arguments back to keep
+  the old object, or run `terraform untaint '<address>'` if it's tainted. If the
+  object that doesn't answer is in this state too, every plan that refreshes it
+  fails. Take it out of the configuration and run
+  `terraform state rm '<address>'` for it. That deletes nothing.
 - **The other object changed after the plan.** The comparison holds for the object
   as the plan saw it. If a compared setting is different by then, the apply
   refuses, also if the object would still fit. It deletes nothing and asks for a
@@ -725,7 +755,9 @@ existing cluster or instance group, that covers:
 
 The same goes for a cluster whose create failed and for a tainted one, when the
 replacement can't use those pool counts, labels, or taints. The apply then
-deletes nothing and keeps the row.
+deletes nothing and keeps the row. An instance group whose create failed or whose
+row is tainted is also kept when the plan can see that the replacement counts
+are out of bounds.
 
 If you force a replacement with `-replace` or `replace_triggered_by`, the plan is
 refused when the replacement can't use those pool counts, labels, or taints. The

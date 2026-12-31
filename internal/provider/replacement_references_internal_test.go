@@ -1,12 +1,16 @@
 package provider
 
 import (
+	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -254,6 +258,45 @@ func TestReplacementKeepsObjectWhenReferenceReadFails(t *testing.T) {
 	}
 }
 
+// A group that the same apply creates may not be there yet, and a caller may lack
+// the permission to read it. Neither stops the delete. An outage does, because the
+// create that follows would meet it too.
+func TestReplacementKeepsObjectWhenItsNewReferenceCannotBeReached(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{
+		http.StatusForbidden, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout, droppedRead,
+	} {
+		for name, id := range map[string]any{"known name": "new-object", "unknown name": tftypes.UnknownValue} {
+			t.Run(fmt.Sprintf("%d/%s", status, name), func(t *testing.T) {
+				t.Parallel()
+				f := newReferenceReplacement(t, ownership.Cluster, securityGroupRef)
+				run := f.run(t, ownership.Cluster, map[string]any{"id": id, nameSecurityGroups: []any{missingReference}})
+				group := f.run(t, ownership.SecurityGroup, map[string]any{"id": missingReference})
+				group.plan(tftypes.NewValue(group.obj, nil), nil)
+				plan, _ := f.plan(t, run)
+				run.configure()
+				f.readStatus.Store(int32(status))
+				done := run.destroy(f.prior.value, plan.private)
+				errs := strings.Join(diagnosticErrors(done.diags), "\n")
+				if status != http.StatusForbidden {
+					containsAll(t, "delete refusal", errs, "Could not check whether the cluster can be replaced",
+						"Nothing was sent", "row stays in state", "apply again")
+					if f.deletes.Load() != 0 || !done.state.Equal(f.prior.value) {
+						t.Fatalf("sent %d DELETEs, row kept %t", f.deletes.Load(), done.state.Equal(f.prior.value))
+					}
+					f.readStatus.Store(0)
+					done = run.destroy(f.prior.value, plan.private)
+					errs = strings.Join(diagnosticErrors(done.diags), "\n")
+				}
+				if errs != "" || f.deletes.Load() != 1 || !done.state.IsNull() {
+					t.Errorf("sent %d DELETEs, row gone %t, errors %s", f.deletes.Load(), done.state.IsNull(), errs)
+				}
+			})
+		}
+	}
+}
+
 func TestReplacementReferenceDoesNotBlockPlainDestroy(t *testing.T) {
 	t.Parallel()
 	f := newReferenceReplacement(t, ownership.FileStore, ownedRegionPath+"/storage/share-types/"+missingReference)
@@ -294,7 +337,7 @@ func TestReplacementReferenceCanBeCreatedInTheSameApply(t *testing.T) {
 				return
 			}
 			if strings.Contains(warnings, "Destination security group not found") || len(errs) != 0 ||
-				!done.state.IsNull() || f.deletes.Load() != 1 || f.reads.Load() != ownerReads {
+				!done.state.IsNull() || f.deletes.Load() != 1 || f.reads.Load() != ownerReads+1 {
 				t.Fatalf("planned group: warnings %q, errors %q, %d replacement reference reads, %d DELETEs",
 					warnings, errs, f.reads.Load()-ownerReads, f.deletes.Load())
 			}
@@ -337,6 +380,9 @@ func TestReplacementReferenceSkipsUnknownAndNonReplacement(t *testing.T) {
 	})
 }
 
+// droppedRead ends the connection before an answer.
+const droppedRead = 1
+
 type referenceReplacement struct {
 	provider      inProcessGroupProvider
 	prior         *coreRow
@@ -362,6 +408,9 @@ func newReferenceReplacement(t *testing.T, kind, refPath string) *referenceRepla
 		if req.Method == http.MethodGet && req.URL.Path == refPath {
 			f.reads.Add(1)
 			if status := int(f.readStatus.Load()); status != 0 {
+				if status == droppedRead {
+					return nil, io.ErrUnexpectedEOF
+				}
 				w := httptest.NewRecorder()
 				switch status {
 				case http.StatusOK:
@@ -429,4 +478,50 @@ func (f *referenceReplacement) plan(t *testing.T, run *protocolRun) (protoPlan, 
 		t.Fatalf("expected replacement, got %q with errors %q", next.action, out.planErrs)
 	}
 	return next.plan, strings.Join(out.planWarns, "\n")
+}
+
+func TestReplacementWaitsOnceForAllItsGroups(t *testing.T) {
+	t.Parallel()
+	const window = 10 * time.Second
+	next := plannedID{region: "r", project: "p", id: "new"}
+	for _, tc := range []struct {
+		name             string
+		planned, reached bool
+		appears          time.Duration
+		takes            time.Duration
+		refused          string
+		looks            int
+	}{
+		{name: "there", takes: 0, looks: 3},
+		{name: "never there", appears: time.Hour, takes: window, refused: "g0", looks: 11},
+		{name: "planned, not reached", planned: true, appears: time.Hour, takes: window / 5, looks: 5},
+		{name: "planned, reached, fails", planned: true, reached: true, appears: time.Hour, takes: 3 * window, refused: "g0", looks: 31},
+		{name: "planned, reached, one after another", planned: true, reached: true, appears: window, takes: 2 * window, looks: 23},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				m := &Meta{Wait: waitConfig{ReferenceWindow: window}}
+				var refs []referenceGroup
+				appears := map[string]time.Duration{"g0": tc.appears, "g1": tc.appears * 2, "g2": 0}
+				for _, id := range []string{"g0", "g1", "g2"} {
+					refs = append(refs, referenceGroup{ID: id, Created: tc.planned})
+					if tc.reached {
+						m.plannedIDs.create(plannedID{kind: securityGroupResourceSuffix, region: "r", project: "p", id: id}, "")
+					}
+				}
+				start, looks := time.Now(), 0
+				why, err := m.awaitGroups(t.Context(), next, securityGroupResourceSuffix, "security group", refs, func(_ context.Context, id string) createLookup {
+					looks++
+					return createLookup{found: time.Since(start) >= appears[id]}
+				})
+				if err != nil || why.none() != (tc.refused == "") || !strings.Contains(why.Detail, tc.refused) {
+					t.Errorf("refusal %+v, error %v, want one for %q", why, err, tc.refused)
+				}
+				if took := time.Since(start); took != tc.takes || looks != tc.looks {
+					t.Errorf("took %s and %d looks, want %s and %d", took, looks, tc.takes, tc.looks)
+				}
+			})
+		})
+	}
 }

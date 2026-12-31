@@ -47,7 +47,7 @@ func TestAccTakeoverPlan_ReplacementNamesRemovedEntries(t *testing.T) {
 				}
 				current.write(config)
 				plan := current.must("plan")
-				mustSay(t, "the plan", plan, tc.resource+".test must be replaced", "already exists", "It can then take over", "can then be deleted with its data and created again", "`moved` block")
+				mustSay(t, "the plan", plan, tc.resource+".test must be replaced", "already exists", "It then takes over", "It can delete both objects", "terraform state rm '<other address>'")
 				summary := "Taking over removes entries from " + tc.field
 				if keepAll {
 					if strings.Contains(plan, summary) {

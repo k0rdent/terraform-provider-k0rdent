@@ -42,19 +42,33 @@ func comparing[B any](v nameView, states stateKind[B], c comparison[B]) nameView
 		ds := c.refuses(ctx, p, at, got)
 		return ds, ds.HasError() || !p.open
 	}
-	v.settings = func(ctx context.Context, at plannedID, live createLookup, users bool) (string, error) {
-		got, isKind := live.object.(*B)
-		if !isKind || got == nil {
-			return "", errors.New("the read of the object showed no settings")
+	v.settings = c.settingsDigest
+	if states.settle.states != nil {
+		v.checkTakeoverState = func(live createLookup) error {
+			got, ok := live.object.(*B)
+			if ok && got != nil {
+				if outcome, err := states.decide(states.settle, *got); outcome == unrecognised {
+					return err
+				}
+			}
+			return nil
 		}
-		values, err := c.settings(ctx, at, got, users)
-		if err != nil {
-			return "", err
-		}
-		raw, err := json.Marshal(values)
-		return tokenDigest(string(raw)), err
 	}
 	return v
+}
+
+// settingsDigest identifies the settings that refuses accepted.
+func (c comparison[B]) settingsDigest(ctx context.Context, at plannedID, live createLookup, users bool) (string, error) {
+	got, isKind := live.object.(*B)
+	if !isKind || got == nil {
+		return "", errors.New("the read of the object showed no settings")
+	}
+	values, err := c.settings(ctx, at, got, users)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(values)
+	return tokenDigest(string(raw)), err
 }
 
 // stillSettling reports an object that a takeover would wait for. A project has

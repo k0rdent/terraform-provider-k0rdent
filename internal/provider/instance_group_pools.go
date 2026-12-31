@@ -13,6 +13,45 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
+func invalidGroupCreate(ctx context.Context, req resource.ModifyPlanRequest, plan tfsdk.Plan) createRefusal {
+	if req.State.Raw.IsNull() {
+		return invalidGroupCreatePlan(ctx, req.Config, plan)
+	}
+	// ignore_changes can hide a pool in this request that the create receives.
+	var pools types.Map
+	if req.Config.GetAttribute(ctx, path.Root(nameNodePool), &pools).HasError() || pools.IsUnknown() || len(pools.Elements()) != 0 {
+		return createRefusal{}
+	}
+	return createRefusal{
+		Summary: noGroupCreatePools().Summary(),
+		Detail:  "If the new group has no pool, apply stops and keeps the original.",
+	}
+}
+
+func invalidGroupCreatePlan(ctx context.Context, config tfsdk.Config, plan tfsdk.Plan) createRefusal {
+	var pools types.Map
+	attribute := path.Root(nameNodePool)
+	if plan.GetAttribute(ctx, attribute, &pools).HasError() {
+		return createRefusal{}
+	}
+	// A pool map left out of the create can be unknown because it's computed.
+	if pools.IsUnknown() && config.GetAttribute(ctx, attribute, &pools).HasError() {
+		return createRefusal{}
+	}
+	if pools.IsUnknown() || len(pools.Elements()) != 0 {
+		return createRefusal{}
+	}
+	return refusalOf(diag.Diagnostics{noGroupCreatePools()})
+}
+
+func noGroupCreatePools() diag.Diagnostic {
+	return diag.NewAttributeErrorDiagnostic(path.Root(nameNodePool),
+		"An instance group needs at least one node pool",
+		"`node_pool` is empty. The platform creates every pool on the ClusterType, but "+
+			"refuses a create that names none. Name at least one, with its size. "+
+			"Pool ids come from the bound ClusterType version.")
+}
+
 func groupPoolCounts(ctx context.Context, planned, prior types.Map) (want, have map[string]int64, diags diag.Diagnostics) {
 	want = instanceGroupPoolsFrom(ctx, planned, &diags)
 	have = instanceGroupPoolsFrom(ctx, prior, &diags)

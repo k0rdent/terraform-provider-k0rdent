@@ -6,6 +6,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
@@ -22,6 +23,43 @@ type groupCreate struct {
 }
 
 var groupCreateKey = privateKey[groupCreate]{"group_create", "the instance group's unfinished create"}
+
+func (r *instanceGroupResource) groupCreateBoundsRefusals(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config) (found diag.Diagnostics) {
+	poolBoundsPlan{meta: r.meta, plan: plan, config: config, countAttr: "size"}.checkCreatePoolCounts(ctx,
+		" Set valid pool sizes and run `terraform plan` again, or run `terraform destroy` to remove the existing group.", &found)
+	return found
+}
+
+// A refused automatic replacement becomes an update, so destroy can plan
+// and `create_before_destroy` can't set aside the failed resource instance.
+func (r *instanceGroupResource) keepsRefusedGroupCreate(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) bool {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || priorState(ctx, req.State) != failedState {
+		return false
+	}
+	if replacements, known := plannedReplacements(ctx, req, resp); !known || len(replacements) != 0 {
+		return false
+	}
+	found := r.groupCreateBoundsRefusals(ctx, resp.Plan, req.Config)
+	if !found.HasError() {
+		return false
+	}
+	refuseAtApply(ctx, instanceGroupKind, req, resp, found)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, failedCreateReplacementPath, types.StringUnknown())...)
+	return true
+}
+
+func (r *instanceGroupResource) refusesFailedGroupEdit(ctx context.Context, req resource.UpdateRequest, diags *diag.Diagnostics) bool {
+	made, _ := groupCreateKey.get(ctx, req.Private)
+	if !made.Failed || priorState(ctx, req.State) != failedState {
+		return false
+	}
+	found := r.groupCreateBoundsRefusals(ctx, req.Plan, req.Config)
+	if !found.HasError() {
+		return false
+	}
+	diags.Append(explained(found, "This apply sent nothing that changes the instance group.")...)
+	return true
+}
 
 // failedIn reports whether the group is still at the create on record.
 func (c groupCreate) failedIn(got instancegroup.Group) bool {

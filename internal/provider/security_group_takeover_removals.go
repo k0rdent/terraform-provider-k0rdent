@@ -87,26 +87,30 @@ func equalTakeoverRule(a, b k0rdent.SecurityGroupRule) bool {
 
 func refuseTakeoverRuleOmissions(ds *diag.Diagnostics, before, after securitygroup.Rules) {
 	for _, direction := range takeoverRuleDirections(before, after) {
-		// Pair unchanged rules first. A new rule cannot omit a setting
-		// from an existing rule that the configuration already keeps.
-		remaining, kept := matchKeptTakeoverRules(direction.before, direction.after)
-		for i, rule := range direction.after {
-			if kept[i] {
-				continue
+		refuseDirectionOmissions(ds, direction.name, direction.before, direction.after)
+	}
+}
+
+func refuseDirectionOmissions(ds *diag.Diagnostics, name string, before, after []k0rdent.SecurityGroupRule) {
+	// Pair unchanged rules first. A new rule cannot omit a setting
+	// from an existing rule that the configuration already keeps.
+	remaining, kept := matchKeptTakeoverRules(before, after)
+	for i, rule := range after {
+		if kept[i] {
+			continue
+		}
+		fields := omittedTakeoverRuleFields(rule, remaining)
+		for _, field := range sortedKeys(fields) {
+			at := path.Root(name).AtListIndex(i).AtName(field)
+			label := "unnamed " + name + " rule"
+			if ruleName := fields[field]; ruleName != "" {
+				label = fmt.Sprintf("%s rule %q", name, ruleName)
 			}
-			fields := omittedTakeoverRuleFields(rule, remaining)
-			for _, field := range sortedKeys(fields) {
-				at := path.Root(direction.name).AtListIndex(i).AtName(field)
-				label := "unnamed " + direction.name + " rule"
-				if name := fields[field]; name != "" {
-					label = fmt.Sprintf("%s rule %q", direction.name, name)
-				}
-				ds.AddAttributeError(at, "The takeover leaves out a security group rule setting", redactDiagnosticText(fmt.Sprintf(
-					"The existing %s has `%s`. Nothing was sent to update the security group. Copy the current value "+
-						"into the rule and run `terraform apply` again. After the takeover succeeds, you can remove the setting, "+
-						"review the change with `terraform plan` and run `terraform apply`.",
-					label, field)))
-			}
+			ds.AddAttributeError(at, "The takeover leaves out a security group rule setting", redactDiagnosticText(fmt.Sprintf(
+				"The existing %s has `%s`. Nothing was sent to update the security group. Copy the current value "+
+					"into the rule and run `terraform apply` again. After the takeover succeeds, you can remove the setting, "+
+					"review the change with `terraform plan`, and run `terraform apply`.",
+				label, field)))
 		}
 	}
 }
@@ -159,14 +163,25 @@ func sameTakeoverRule(a, b k0rdent.SecurityGroupRule) bool {
 }
 
 func refusesSecurityGroupTakeover(ctx context.Context, p *plannedCreate, _ plannedID, got *securitygroup.Group) diag.Diagnostics {
-	var want securityGroupModel
-	for name, rules := range map[string]*[]ruleModel{nameIngress: &want.Ingress, nameEgress: &want.Egress} {
-		where := path.Root(name)
-		if p.decides(ctx, where) && p.plan.GetAttribute(ctx, where, rules).HasError() {
-			p.open = true
-		}
-	}
 	var ds diag.Diagnostics
-	refuseTakeoverRuleOmissions(&ds, got.Rules, rulesRequest(want))
+	for _, direction := range takeoverRuleDirections(got.Rules, securitygroup.Rules{}) {
+		compareTakeoverRuleOmissions(ctx, p, direction, &ds)
+	}
 	return ds
+}
+
+func compareTakeoverRuleOmissions(ctx context.Context, p *plannedCreate, direction takeoverRuleDirection, ds *diag.Diagnostics) {
+	at := path.Root(direction.name)
+	// Even with named rules, an unknown value can fail validation after
+	// the old group is deleted. Compare omissions only with known rules.
+	if !p.decides(ctx, at) {
+		return
+	}
+
+	var planned []ruleModel
+	if p.plan.GetAttribute(ctx, at, &planned).HasError() {
+		p.open = true
+		return
+	}
+	refuseDirectionOmissions(ds, direction.name, direction.before, ruleRequests(planned))
 }

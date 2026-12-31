@@ -41,6 +41,9 @@ func (d *clusterDelete) observe(_ context.Context, a clusterAnswer) (clusterNow,
 		return clusterNow{}, nil
 	}
 	now := a.snapshot()
+	if d.mark.failed() && !d.waitOnly && a.kind == clusterSame && now.state == "" {
+		return clusterNow{}, errors.New("the platform returned no state for the cluster. Nothing was deleted. Plan again once the platform reports its state")
+	}
 	if d.mark.failed() && !d.waitOnly && (a.kind != clusterSame || !d.mark.matchesOperation(now)) {
 		return clusterNow{}, errors.New("the cluster changed since the plan. Plan again before deleting it")
 	}
