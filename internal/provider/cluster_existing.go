@@ -24,6 +24,7 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 		switch {
 		case answer.kind == clusterGone:
 			check.checkCreatePoolCounts(ctx, "", diags)
+			warnRefusedClusterType(ctx, plan, diags)
 		case answer.accepted():
 			check.warnExistingCreatePoolCounts(ctx, diags)
 		}
@@ -155,6 +156,15 @@ func (r *clusterResource) found(ctx context.Context, req resource.ModifyPlanRequ
 	return seenCreate{key: key, undecided: !known, live: live, importID: scopedImportID(target)(id)}
 }
 
+func warnUnknownClusterKey(id string, configuredToken types.String, advice string, diags *diag.Diagnostics) {
+	unknown := "The create token"
+	if !configuredToken.IsUnknown() {
+		unknown = "The `adopt_uid`"
+	}
+	diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("%s for cluster %q isn't known at plan time", unknown, id),
+		"If this plan lists a create for it, the apply takes the cluster over only if `create_token` turns out to be the cluster's own, or if `adopt_uid` is its UID and the cluster has no other token. If it lists a replace, check the order. "+advice)
+}
+
 func (r *clusterResource) checkExistingCreate(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
 	configuredToken := configuredCreateToken(ctx, config, diags)
 	if diags.HasError() {
@@ -178,13 +188,12 @@ func (r *clusterResource) checkExistingCreate(ctx context.Context, plan tfsdk.Pl
 	}
 	id, token := found.id, createTokenOf(presentMap(a.cluster.Tags))
 	found.tagged, found.keeps = true, onCreate.ValueString() == createTimeoutKeeps
-	if configuredToken.IsUnknown() {
-		diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The create token for cluster %q isn't known at plan time", id),
-			"If this plan lists a create for it, the apply takes the cluster over only if `create_token` turns out to be the cluster's own, or if `adopt_uid` is its UID and the cluster has no other token. If it lists a replace, check the order. "+found.replacementAdvice())
+	key, known := plannedKey(ctx, config, id, false, true, diags)
+	if diags.HasError() {
 		return
 	}
-	key, known := plannedKey(ctx, config, id, false, true, diags)
 	if !known {
+		warnUnknownClusterKey(id, configuredToken, found.replacementAdvice(), diags)
 		return
 	}
 	found.key, found.live = key, createLookup{found: true, uid: a.uid, token: token, state: found.state}
