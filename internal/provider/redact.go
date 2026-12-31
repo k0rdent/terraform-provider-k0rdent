@@ -143,7 +143,7 @@ func (s *redactingProtocolServer) readPlanContext(parent context.Context) (conte
 }
 
 func (s *redactingProtocolServer) ValidateResourceConfig(ctx context.Context, req *tfprotov6.ValidateResourceConfigRequest) (*tfprotov6.ValidateResourceConfigResponse, error) {
-	resp, err := s.server.ValidateResourceConfig(ctx, req)
+	resp, err := s.server.ValidateResourceConfig(hideSSHTracePaths(ctx, req.TypeName), req)
 	if resp != nil {
 		resp.Diagnostics = s.platformDiagnostics(resp.Diagnostics)
 	}
@@ -161,7 +161,7 @@ func (s *redactingProtocolServer) UpgradeResourceState(ctx context.Context, req 
 func (s *redactingProtocolServer) ReadResource(ctx context.Context, req *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
 	ctx, done := s.readPlanContext(ctx)
 	defer done()
-	resp, err := s.legacy.read(s.deprecations.context(ctx), s.server, req)
+	resp, err := s.legacy.read(hideSSHTracePaths(s.deprecations.context(ctx), req.TypeName), s.server, req)
 	if resp != nil {
 		resp.Diagnostics = s.readPlanDiagnostics(ctx, resp.Diagnostics)
 	}
@@ -171,7 +171,7 @@ func (s *redactingProtocolServer) ReadResource(ctx context.Context, req *tfproto
 func (s *redactingProtocolServer) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
 	ctx, done := s.readPlanContext(ctx)
 	defer done()
-	resp, err := s.legacy.planRow(s.deprecations.context(ctx), s.server, req)
+	resp, err := s.legacy.planRow(hideSSHTracePaths(s.deprecations.context(ctx), req.TypeName), s.server, req)
 	if resp != nil {
 		resp.Diagnostics = s.readPlanDiagnostics(ctx, resp.Diagnostics)
 	}
@@ -179,7 +179,7 @@ func (s *redactingProtocolServer) PlanResourceChange(ctx context.Context, req *t
 }
 
 func (s *redactingProtocolServer) ApplyResourceChange(ctx context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
-	resp, err := s.legacy.apply(s.deprecations.context(ctx), s.server, req)
+	resp, err := s.legacy.apply(hideSSHTracePaths(s.deprecations.context(ctx), req.TypeName), s.server, req)
 	if resp != nil {
 		resp.Diagnostics = s.platformDiagnostics(resp.Diagnostics)
 	}
@@ -229,7 +229,7 @@ func (s *redactingProtocolServer) ValidateDataResourceConfig(ctx context.Context
 func (s *redactingProtocolServer) ReadDataSource(ctx context.Context, req *tfprotov6.ReadDataSourceRequest) (*tfprotov6.ReadDataSourceResponse, error) {
 	ctx, done := s.readPlanContext(ctx)
 	defer done()
-	resp, err := s.server.ReadDataSource(s.deprecations.context(ctx), req)
+	resp, err := s.server.ReadDataSource(hideSSHTracePaths(s.deprecations.context(ctx), req.TypeName), req)
 	if resp != nil {
 		resp.Diagnostics = s.readPlanDiagnostics(ctx, resp.Diagnostics)
 	}

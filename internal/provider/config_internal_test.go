@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"crypto/rand"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -592,7 +593,7 @@ func TestCleartextIsRejectedExceptToLoopback(t *testing.T) {
 func TestEndpointRefusesAPasswordWithoutPrintingIt(t *testing.T) {
 	t.Parallel()
 
-	const password = "made-up-pa55"
+	password := rand.Text()
 	for _, endpoint := range []string{
 		"https://someone:" + password + "@api.k0rdent.example",
 		"https://someone:" + password + "@api.k0rdent.example/v1",
@@ -618,7 +619,7 @@ func TestEndpointRefusesAPasswordWithoutPrintingIt(t *testing.T) {
 func TestRefusedEndpointIsNotPrinted(t *testing.T) {
 	t.Parallel()
 
-	const secret = "made-up-pa55"
+	secret := rand.Text()
 	for _, endpoint := range []string{
 		"https://api.k0rdent.example?token=" + secret,
 		"https://api.k0rdent.example/#access_token=" + secret,

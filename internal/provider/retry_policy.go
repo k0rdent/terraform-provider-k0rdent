@@ -199,7 +199,7 @@ func (t rateLimitTransport) waitAfterAnswer(ctx context.Context, req *http.Reque
 	logWait(ctx, what+", waiting before retrying", wait, withRequestID(map[string]any{
 		nameStatus:       resp.StatusCode,
 		nameMethod:       req.Method,
-		"path":           req.URL.EscapedPath(),
+		"path":           redactDiagnosticText(req.URL.EscapedPath()),
 		"wait":           wait.String(),
 		"platform_asked": asked,
 	}, resp, body))
@@ -225,7 +225,7 @@ func (t rateLimitTransport) sleepAfterDrop(ctx context.Context, req *http.Reques
 	}
 	logWait(ctx, what+", waiting before retrying", wait, requestAttemptFields(map[string]any{
 		nameMethod: req.Method,
-		"path":     req.URL.EscapedPath(),
+		"path":     redactDiagnosticText(req.URL.EscapedPath()),
 		"wait":     wait.String(),
 		nameError:  redactDiagnosticText(dropped.Error()),
 	}, req))

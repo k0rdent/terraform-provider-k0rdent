@@ -34,6 +34,8 @@ type webhookRedactionCase struct {
 	shows, fixed string
 	summary      string
 	run          func(*testing.T, *webhookSubscriptionResource, tfsdk.Config) diag.Diagnostics
+	// numbered sends through the retry layer, whose errors carry an operation id.
+	numbered bool
 }
 
 const webhookTestSecret = "fixture-webhook-secret-0123456789"
@@ -70,20 +72,23 @@ func TestAWebhookRefusalHidesASecretSplitAcrossDiagnosticParts(t *testing.T) {
 		{name: "message and request id", secret: "AAAA11111111\n\nRequest id: BBBB22222222",
 			message: "x AAAA11111111", requestID: "BBBB22222222"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := webhookRedactionCase{
-				serve: func(w http.ResponseWriter, _ *http.Request) {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusUnprocessableEntity)
-					writeJSON(w, map[string]any{"error": map[string]any{
-						"code": 422, "message": tc.message, "reason": tc.reason, "requestId": tc.requestID,
-					}})
-				},
-				shows: "x [REDACTED]", fixed: "The platform answered ",
-				summary: "Could not create the webhook subscription", run: runWebhookCreate,
-			}
-			runWebhookRedactionCase(t, c, tc.secret)
-		})
+		for _, numbered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, operation id %t", tc.name, numbered), func(t *testing.T) {
+				c := webhookRedactionCase{
+					numbered: numbered,
+					serve: func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						writeJSON(w, map[string]any{"error": map[string]any{
+							"code": 422, "message": tc.message, "reason": tc.reason, "requestId": tc.requestID,
+						}})
+					},
+					shows: "x [REDACTED]", fixed: "The platform answered ",
+					summary: "Could not create the webhook subscription", run: runWebhookCreate,
+				}
+				runWebhookRedactionCase(t, c, tc.secret)
+			})
+		}
 	}
 }
 
@@ -372,7 +377,11 @@ func runWebhookRedactionCase(t *testing.T, c webhookRedactionCase, secret string
 		c.serve(w, r)
 	}))
 	defer server.Close()
-	r := withMeta(&webhookSubscriptionResource{}, testDirectMeta(t, server.URL, time.Minute))
+	meta := testDirectMeta(t, server.URL, time.Minute)
+	if c.numbered {
+		meta = testClusterMeta(t, server.URL, time.Minute)
+	}
+	r := withMeta(&webhookSubscriptionResource{}, meta)
 	raw, s := testValue(t, r, map[string]tftypes.Value{
 		"url": str("https://hooks.example.test/x"), "secret_wo_version": num(2), "secret_wo": str(secret),
 	})

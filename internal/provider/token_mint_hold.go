@@ -26,7 +26,7 @@ func (t rateLimitTransport) awaitMintHold(ctx context.Context, req *http.Request
 		return &own
 	}
 	logWait(ctx, whyNoToken+", waiting before asking again", wait, map[string]any{
-		nameMethod: req.Method, "path": req.URL.EscapedPath(), "wait": wait.String(),
+		nameMethod: req.Method, "path": redactDiagnosticText(req.URL.EscapedPath()), "wait": wait.String(),
 	})
 	return t.sleep(ctx, wait)
 }

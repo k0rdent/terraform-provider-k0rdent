@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"strconv"
@@ -532,6 +534,26 @@ func TestRedactDiagnosticTextTrimsSecretWhitespace(t *testing.T) {
 			const text = "secret abcdefghijkl rejected"
 			if got, want := RedactDiagnosticText(text), "secret [REDACTED] rejected"; got != want {
 				t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", text, got, want)
+			}
+		})
+	}
+}
+
+func TestRedactDiagnosticTextReadsPastOperationIDs(t *testing.T) {
+	const line = "\n\nOperation id: AWJSRRPZHF (attempt 1)"
+	for _, tc := range []struct{ name, secret, text, want string }{
+		{name: "split secret", secret: "AAAA11111111\n\nRequest id: BBBB22222222",
+			text: "x AAAA11111111" + line + "\n\nRequest id: BBBB22222222 y", want: "x [REDACTED] y"},
+		{name: "secret in one part", secret: "AAAA11111111",
+			text: "x AAAA11111111" + line + "\n\nRequest id: r-1", want: "x [REDACTED]" + line + "\n\nRequest id: r-1"},
+		{name: "no secret", secret: "CCCC33333333",
+			text: "x" + line + "\n\nRequest id: r-1", want: "x" + line + "\n\nRequest id: r-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			freshDiagnosticSecrets(t)
+			RegisterDiagnosticSecret(tc.secret)
+			if got := RedactDiagnosticText(tc.text); got != tc.want {
+				t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", tc.text, got, tc.want)
 			}
 		})
 	}
@@ -1105,5 +1127,58 @@ func TestAPIErrorWithMessage(t *testing.T) {
 	failure = NewAPIErrorWithMessage(response(http.StatusOK, raw, nil), []byte(raw), "read", message)
 	if failure.Message != message || len(failure.Body) != 0 {
 		t.Fatalf("failed validation retained a success body: %+v", *failure)
+	}
+}
+
+func TestEndpointPathIsHiddenWithoutItsHost(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	if _, err := New("https://h.example/gate%2Dway/x", WithBearerToken("made-up-bearer")); err != nil {
+		t.Fatal(err)
+	}
+	for text, want := range map[string]string{
+		"GET /gate%2Dway/x/v1/regions":        "GET /[REDACTED]/v1/regions",
+		`"/gate-way/x/v1/a /gate-way/x/v1/b"`: `"/[REDACTED]/v1/a /[REDACTED]/v1/b"`,
+		"GET /v1/regions":                     "GET /v1/regions",
+		"b/gate-way/x/v1/regions":             "b/gate-way/x/v1/regions",
+		"see /gate-way/x/docs":                "see /gate-way/x/docs",
+	} {
+		if got := RedactDiagnosticText(text); got != want {
+			t.Errorf("got  %s\nwant %s", got, want)
+		}
+	}
+}
+
+func TestEndpointPathIsHiddenInRequestErrors(t *testing.T) {
+	for name, tc := range map[string]struct{ endpoint, sent, shown string }{
+		"path":              {"https://h.example/made-up", "https://h.example/made-up/v1/regions", "https://h.example/[REDACTED]/v1/regions"},
+		"trailing slash":    {"https://h.example/a/made-up/", "https://h.example/a/made-up/v1/regions", "https://h.example/[REDACTED]/v1/regions"},
+		"escaped":           {"https://h.example/x/../made%2Dup%2F1", "https://h.example/made%2Dup%2F1/v1/regions", "https://h.example/[REDACTED]/v1/regions"},
+		"no path":           {"https://h.example/", "https://h.example/v1/regions", "https://h.example/v1/regions"},
+		"another host":      {"https://h.example/api", "https://other.example/api/v1/regions", "https://other.example/api/v1/regions"},
+		"longer first name": {"https://h.example/api", "https://h.example/apiary/v1", "https://h.example/apiary/v1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			freshDiagnosticSecrets(t)
+			if _, err := New(tc.endpoint, WithBearerToken("made-up-bearer")); err != nil {
+				t.Fatal(err)
+			}
+			text := func(u string) string {
+				return (&url.Error{Op: "Get", URL: u, Err: io.EOF}).Error() + ", the api answered /api/v1"
+			}
+			if got := RedactDiagnosticText(text(tc.sent)); got != text(tc.shown) {
+				t.Errorf("got  %s\nwant %s", got, text(tc.shown))
+			}
+			sent, err := url.Parse(tc.sent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shown, err := url.Parse(tc.shown)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := RequestPathWithoutEndpoint(sent); got != shown.Path {
+				t.Errorf("logged path = %s, want %s", got, shown.Path)
+			}
+		})
 	}
 }

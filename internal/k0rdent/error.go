@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -440,6 +441,9 @@ func (e *APIError) formatCause(withRequestID bool) string {
 var (
 	diagnosticSecretsMu sync.RWMutex
 	diagnosticSecrets   = map[string]registeredSecret{}
+	// endpointBases holds each configured base URL that has a path, with a
+	// trailing slash. A gateway's path can carry a token.
+	endpointBases = map[string]url.URL{}
 )
 
 var diagnosticBearerValue = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}`)
@@ -448,7 +452,93 @@ var diagnosticBearerValue = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]{1
 func ResetDiagnosticSecrets() {
 	diagnosticSecretsMu.Lock()
 	diagnosticSecrets = map[string]registeredSecret{}
+	endpointBases = map[string]url.URL{}
 	diagnosticSecretsMu.Unlock()
+}
+
+// registerEndpointPath hides the endpoint's own path in the URLs of request
+// errors. The host and the API route after the path stay readable.
+func registerEndpointPath(endpoint *url.URL) {
+	// Resolve the base the way the generated client resolves its routes.
+	server := endpoint.String()
+	if !strings.HasSuffix(server, "/") {
+		server += "/"
+	}
+	parsed, err := url.Parse(server)
+	if err != nil {
+		return
+	}
+	base := parsed.ResolveReference(&url.URL{Path: "./"})
+	if strings.Trim(base.Path, "/") == "" {
+		return
+	}
+	diagnosticSecretsMu.Lock()
+	endpointBases[base.String()] = *base
+	diagnosticSecretsMu.Unlock()
+}
+
+// endpointPathRanges finds the endpoint path in every request URL in text, and
+// in front of an API route that stands without its host.
+func endpointPathRanges(text string) []diagnosticRange {
+	diagnosticSecretsMu.RLock()
+	defer diagnosticSecretsMu.RUnlock()
+	var ranges []diagnosticRange
+	for base, parsed := range endpointBases {
+		pathStart := len(base) - len(parsed.EscapedPath())
+		for from := 0; ; {
+			at := strings.Index(text[from:], base)
+			if at < 0 {
+				break
+			}
+			from += at
+			// Leave the slashes on both sides of the path.
+			ranges = append(ranges, diagnosticRange{start: from + pathStart + 1, end: from + len(base) - 1})
+			from += len(base)
+		}
+		for _, path := range []string{parsed.EscapedPath(), parsed.Path} {
+			ranges = appendBarePathRanges(ranges, text, path)
+		}
+	}
+	return ranges
+}
+
+// appendBarePathRanges finds path where it starts a path and an API route
+// follows it. Other text can hold a short path such as /api/ by chance.
+func appendBarePathRanges(ranges []diagnosticRange, text, path string) []diagnosticRange {
+	for from := 0; ; {
+		at := strings.Index(text[from:], path+"v1/")
+		if at < 0 {
+			return ranges
+		}
+		at += from
+		from = at + len(path)
+		if at > 0 && strings.ContainsRune("/%._~-", rune(text[at-1])) || at > 0 && isASCIIAlphanumeric(text[at-1]) {
+			continue
+		}
+		ranges = append(ranges, diagnosticRange{start: at + 1, end: from - 1})
+	}
+}
+
+func isASCIIAlphanumeric(b byte) bool {
+	return '0' <= b && b <= '9' || 'a' <= b|0x20 && b|0x20 <= 'z'
+}
+
+// RequestPathWithoutEndpoint returns the request's path with the endpoint's own
+// path hidden, for a log line.
+func RequestPathWithoutEndpoint(request *url.URL) string {
+	diagnosticSecretsMu.RLock()
+	defer diagnosticSecretsMu.RUnlock()
+	longest := ""
+	for _, base := range endpointBases {
+		if base.Scheme == request.Scheme && base.Host == request.Host &&
+			strings.HasPrefix(request.Path, base.Path) && len(base.Path) > len(longest) {
+			longest = base.Path
+		}
+	}
+	if longest == "" {
+		return request.Path
+	}
+	return "/[REDACTED]/" + request.Path[len(longest):]
 }
 
 // RegisterDiagnosticSecret remembers a credential and the forms an error can
@@ -519,7 +609,7 @@ func RedactDiagnosticText(text string) string {
 		secrets = append(secrets, entry.secret)
 	}
 	diagnosticSecretsMu.RUnlock()
-	var ranges []diagnosticRange
+	ranges := endpointPathRanges(text)
 	for _, secret := range secrets {
 		if !usableDiagnosticSecret(secret.forms[0]) {
 			ranges = appendDiagnosticMatches(ranges, text, secret.text, nil)
@@ -528,7 +618,35 @@ func RedactDiagnosticText(text string) string {
 	layer := identityDiagnostic(text)
 	scratch := newNormalizedDiagnostic(len(text))
 	ranges = scanDiagnosticLayers(layer, secrets, &scratch, ranges, maxDiagnosticUnescapeLayers)
+	if joined, cut := withoutOperationIDs(layer); cut {
+		ranges = scanDiagnosticLayers(joined, secrets, &scratch, ranges, maxDiagnosticUnescapeLayers)
+	}
 	return RedactDiagnosticBearer(replaceDiagnosticRanges(text, ranges))
+}
+
+var diagnosticOperationID = regexp.MustCompile(`\n\nOperation id: [A-Za-z0-9-]+ \(attempt [0-9]+\)`)
+
+// withoutOperationIDs drops the provider's own operation id lines. One can
+// stand between two parts of an answer that together hold a secret.
+func withoutOperationIDs(layer normalizedDiagnostic) (normalizedDiagnostic, bool) {
+	lines := diagnosticOperationID.FindAllStringIndex(layer.text, -1)
+	if len(lines) == 0 {
+		return layer, false
+	}
+	out := newNormalizedDiagnostic(len(layer.text))
+	keep := func(from, to int) {
+		out.builder.WriteString(layer.text[from:to])
+		out.starts = append(out.starts, layer.starts[from:to]...)
+		out.ends = append(out.ends, layer.ends[from:to]...)
+	}
+	from := 0
+	for _, line := range lines {
+		keep(from, line[0])
+		from = line[1]
+	}
+	keep(from, len(layer.text))
+	out.text = out.builder.String()
+	return out, true
 }
 
 type diagnosticCodec uint8

@@ -172,6 +172,7 @@ func newClient(endpoint string, forSDK bool, opts ...Option) (*ClientWithRespons
 	if err != nil {
 		return nil, nil, err
 	}
+	registerEndpointPath(origin)
 
 	auth, err := o.authentication(endpoint, origin, httpClient)
 	if err != nil {
