@@ -959,7 +959,7 @@ func TestOwnershipFlipTransfer(t *testing.T) {
 				f := field()
 				t.Run(k+"/cleanup/"+f, func(t *testing.T) {
 					t.Parallel()
-					flipPrior(t, k, f, false)
+					synctest.Test(t, func(t *testing.T) { flipPrior(t, k, f, false) })
 				})
 			}
 			f := boundFields[rng.Intn(3)] // Adoption can proceed during deletion.
@@ -972,7 +972,7 @@ func TestOwnershipFlipTransfer(t *testing.T) {
 }
 
 func flipPrior(t *testing.T, k, field string, adopt bool) {
-	p, _ := resumableRun(t, k)
+	p, _ := resumablePlatform(t, k)
 	p.createState = "active"
 	r := flipRun(t, k, p)
 	null := tftypes.NewValue(r.obj, nil)

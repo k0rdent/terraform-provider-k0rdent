@@ -3,10 +3,10 @@ package provider
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -283,19 +283,25 @@ func TestADerivedTokenCreatedClusterReplacedWithoutTokenAdvisesAdoptUID(t *testi
 }
 
 // A destroy has no configuration, so its busy-wait timeout reads the token
-// mark to leave out the untaint advice.
+// mark to leave out the untaint advice. The platform answers in process and the
+// timeout runs on the bubble's clock, so it can only end the busy wait, never
+// the delete or the read before it.
 func TestATokenCreatedClusterDestroyTimeoutAdvisesNoUntaint(t *testing.T) {
 	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	synctest.Test(t, checkDestroyTimeoutAdvice)
+}
+
+func checkDestroyTimeoutAdvice(t *testing.T) {
+	client := testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			writeTestError(t, w, http.StatusConflict, "fixture: the cluster is creating")
 			return
 		}
 		writeTestJSON(t, w, http.StatusOK, map[string]any{"id": "c1", "uid": identityHeld, "state": "creating"})
 	}))
-	t.Cleanup(server.Close)
 	for _, marked := range []bool{false, true} {
-		r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, 300*time.Millisecond))
+		r := withMeta(&clusterResource{}, &Meta{Client: client, Region: "test", Project: "test",
+			Wait: waitConfig{Timeout: 300 * time.Millisecond, Interval: 10 * time.Millisecond}})
 		raw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"uid": str(identityHeld), "state": str("creating"),
 			onDestroyBusyAttribute: str(destroyWaits)}))
 		req := resource.DeleteRequest{State: tfsdk.State{Raw: raw, Schema: s.Schema}}

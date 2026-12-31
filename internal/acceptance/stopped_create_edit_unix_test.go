@@ -46,6 +46,12 @@ func withControlPlane(config string) string {
 	return formatted(strings.Replace(config, "  node_pool = {\n", "  node_pool = {\n    \"control-plane\" = { node_count = 1 }\n", 1))
 }
 
+// groupFirst creates the security group before the cluster. Otherwise the stop
+// can lose the answer to the group's create, and the next apply is refused.
+func groupFirst(config string) string {
+	return formatted(strings.Replace(config, "  cluster_type ", "  depends_on = ["+securityGroupType+".a]\n  cluster_type ", 1))
+}
+
 // stopTheCreate interrupts the first apply after the platform accepts the
 // create request. answered indicates whether the provider received the
 // response.
@@ -54,7 +60,7 @@ func (tc stoppedCreate) stopTheCreate(t *testing.T, name string, answered, twoPo
 	before := beforeTokenChange()
 	after := before
 	tc.change(&after)
-	config, next := before.config(name), after.config(name)
+	config, next := groupFirst(before.config(name)), groupFirst(after.config(name))
 	if twoPools {
 		config, next = withControlPlane(config), withControlPlane(next)
 	}

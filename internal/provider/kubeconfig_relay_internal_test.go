@@ -1218,6 +1218,10 @@ func TestTheRelayWaitsAQuarterOfAShortTokensLifetimeBetweenFetches(t *testing.T)
 	if code, body := relayDo(t, client, http.MethodGet, r.host+"/api", "Bearer "+r.secret, ""); code != http.StatusOK {
 		t.Fatalf("with 5 seconds left: got %d %s", code, body)
 	}
+	// That request started a fetch in the background, and the 5s gap runs from
+	// when it fails. Let it fail before the clock moves, or a slow start would
+	// put the failure at `exp`.
+	waitForRelayFetchErr(t, r)
 	f.set(nil, second)
 	clock.advance(5 * time.Second)
 	cl.revoke(first)

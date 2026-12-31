@@ -1300,6 +1300,12 @@ func resumableRun(t *testing.T, kind string) (*slowPlatform, *protocolRun) {
 
 func resumableRunWithTimeouts(t *testing.T, kind string, timeouts map[string]string) (*slowPlatform, *protocolRun) {
 	t.Helper()
+	platform, set := resumablePlatform(t, kind)
+	return platform, newProtocolRun(t, platform.serve().URL, resumableKinds[kind], set, timeouts)
+}
+
+func resumablePlatform(t *testing.T, kind string) (*slowPlatform, map[string]tftypes.Value) {
+	t.Helper()
 	k := pendingKinds()[kind]
 	body := maps.Clone(k.body)
 	if hw, ok := hardwareKinds[kind]; ok {
@@ -1315,8 +1321,7 @@ func resumableRunWithTimeouts(t *testing.T, kind string, timeouts map[string]str
 	if err := set[k.idAttr].As(&id); err != nil {
 		t.Fatal(err)
 	}
-	platform := &slowPlatform{t: t, id: id, body: body}
-	return platform, newProtocolRun(t, platform.serve().URL, resumableKinds[kind], set, timeouts)
+	return &slowPlatform{t: t, id: id, body: body}, set
 }
 
 const (

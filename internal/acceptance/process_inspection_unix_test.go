@@ -14,35 +14,29 @@ import (
 )
 
 func interruptedReplacementProcessGroupPIDs(pgid int) ([]int, error) {
-	out, err := exec.Command("pgrep", "-g", strconv.Itoa(pgid)).Output()
+	// Read the group and state together so membership and liveness refer to
+	// the same process, even if a process exits while the group is inspected.
+	out, err := exec.Command("ps", "-e", "-o", "pid=", "-o", "pgid=", "-o", "stat=").Output()
 	if err != nil {
-		var exited *exec.ExitError
-		if errors.As(err, &exited) && exited.ExitCode() == 1 && len(strings.TrimSpace(string(out))) == 0 {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("list process group %d: %w", pgid, err)
 	}
+	group := strconv.Itoa(pgid)
 	var pids []int
-	for line := range strings.Lines(strings.TrimSpace(string(out))) {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	for line := range strings.Lines(string(out)) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
 			continue
 		}
-		pid, err := strconv.Atoi(line)
-		if err != nil {
-			return nil, fmt.Errorf("parse process group %d member %q: %w", pgid, line, err)
-		}
-		stat, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "stat=").Output()
-		if err != nil {
-			var exited *exec.ExitError
-			if errors.As(err, &exited) && exited.ExitCode() == 1 && len(strings.TrimSpace(string(stat))) == 0 {
-				continue
-			}
-			return nil, fmt.Errorf("check process group %d member %d: %w", pgid, pid, err)
+		if len(fields) != 3 {
+			return nil, fmt.Errorf("parse process group %d listing: unexpected row %q", pgid, line)
 		}
 		// Orphaned Linux providers can remain zombies until init reaps them.
-		if strings.HasPrefix(strings.TrimSpace(string(stat)), "Z") {
+		if fields[1] != group || strings.HasPrefix(fields[2], "Z") {
 			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil {
+			return nil, fmt.Errorf("parse process group %d member %q: %w", pgid, fields[0], err)
 		}
 		pids = append(pids, pid)
 	}

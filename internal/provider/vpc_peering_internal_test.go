@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -244,11 +245,14 @@ func TestPeeringDeleteFinal504PollsCommittedDelete(t *testing.T) {
 		}
 		return http.StatusGatewayTimeout
 	}
-	run := c.destroy(t, read, answer)
-	run.checkDestroyed(t, 7)
-	if finalReads != 2 {
-		t.Errorf("reads after the final 504 = %d, want a deleting observation and a later 404", finalReads)
-	}
+	// Run the retry backoffs on the test clock, with the same delete limit.
+	synctest.Test(t, func(t *testing.T) {
+		run := c.destroyInBubble(t, read, answer)
+		run.checkDestroyed(t, 7)
+		if finalReads != 2 {
+			t.Errorf("reads after the final 504 = %d, want a deleting observation and a later 404", finalReads)
+		}
+	})
 }
 
 func TestPeeringCreateKeepsScopeWhenTheWaitFails(t *testing.T) {

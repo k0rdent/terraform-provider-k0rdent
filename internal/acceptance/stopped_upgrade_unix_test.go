@@ -183,13 +183,16 @@ func (h *heldOperation) stop(t *testing.T, c *cliRun, config string, how syscall
 	case <-time.After(2 * time.Minute):
 		t.Fatal("the operation never started")
 	}
+	var out string
 	if how == syscall.SIGKILL {
-		run.awaitStateWrites(t)
+		out = run.kill(t)
+	} else {
+		if how != 0 {
+			run.signal(how)
+		}
+		out = <-run.done
 	}
-	if how != 0 {
-		run.signal(how)
-	}
-	if out := <-run.done; strings.Contains(out, "Apply complete") {
+	if strings.Contains(out, "Apply complete") {
 		t.Fatalf("the apply wasn't stopped:\n%s", out)
 	}
 }
