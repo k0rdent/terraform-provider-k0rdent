@@ -620,6 +620,8 @@ type fakePool struct {
 	since       int32
 	labels      map[string]string
 	taints      []fakeTaint
+	// nico marks hosts that are provisioned with host-login SSH access.
+	nico bool
 }
 
 type fakeTaint struct {
@@ -898,6 +900,19 @@ var vpcWaitTestCatalog = []fakeClusterType{
 		displayName: "Bare metal with an unreadable type version v1", status: "available",
 		createdAt: "2026-11-03T09:00:00Z", bmaasOnly: true, vpcs: []string{"fabric"},
 	}),
+	{
+		id: "bare-metal-nico", displayName: "Bare metal that needs SSH access",
+		description: "Its machine type is provisioned with host-login SSH access.",
+		status:      "available", version: 1,
+		pools: []fakePool{
+			{id: "workers", role: "worker", displayName: "Workers", def: i32(1), min: i32(1), max: i32(8), nico: true},
+		},
+		versions: []fakeVersion{{
+			versionID: "aeadaead-0000-4000-8000-000000000001", version: 1,
+			displayName: "Bare metal that needs SSH access v1", status: "available",
+			createdAt: "2026-12-22T09:00:00Z", bmaasOnly: true, vpcs: []string{},
+		}},
+	},
 }
 
 func singleWorkerType(ct fakeClusterType, version fakeVersion) fakeClusterType {
@@ -1035,6 +1050,11 @@ const (
 )
 
 func regionPath(region string) string { return "/v1/regions/" + region }
+
+// fakeMachineTypePath names the machine type that the fake gives a node pool.
+func fakeMachineTypePath(region, pool string) string {
+	return regionPath(region) + "/compute/machine-types/fake-" + pool
+}
 
 func projectPath(region, project string) string { return regionPath(region) + "/projects/" + project }
 
@@ -1315,7 +1335,7 @@ func clusterTypeJSON(region string, ct fakeClusterType, version fakeVersion) map
 			"uid":               uidFor(loc, "cluster-type-node-pool", ct.id+"/"+p.id),
 			"role":              p.role,
 			"displayName":       p.displayName,
-			"machineType":       regionPath(region) + "/compute/machine-types/fake-" + p.id,
+			"machineType":       fakeMachineTypePath(region, p.id),
 			"networkAttachment": map[string]any{},
 			"versionIntroduced": max(1, p.since),
 		}
@@ -2483,18 +2503,15 @@ func (s *state) createInstanceGroup(w http.ResponseWriter, r *http.Request) {
 		}
 		sizes[p.NodePool] = p.Size
 	}
-	pools := make(map[string]int32, len(versionPools))
-	for _, cp := range versionPools {
-		switch size := sizes[cp.id]; {
-		case size != nil:
-			pools[cp.id] = *size
-		case cp.def != nil:
-			pools[cp.id] = *cp.def
-		default:
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-				"nodePools: pool "+cp.id+" has no nodeCountDefault, so nodeCount must be supplied")
-			return
-		}
+	pools, msg := groupPoolSizes(sizes, versionPools)
+	if msg != "" {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", msg)
+		return
+	}
+
+	if msg := missingSSHAccess(region, body.SSHAccess, versionPools); msg != "" {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", msg)
+		return
 	}
 
 	g := &instanceGroup{
@@ -2516,6 +2533,40 @@ func (s *state) createInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	instanceGroupKind.put(o, "", id, g)
 	o.instanceGroupVPC(version, id, g.uid)
 	writeJSON(w, http.StatusCreated, groupBody(o, g))
+}
+
+// groupPoolSizes gives every pool its requested size or its default, or says
+// which pool has neither.
+func groupPoolSizes(sizes map[string]*int32, versionPools []fakePool) (map[string]int32, string) {
+	pools := make(map[string]int32, len(versionPools))
+	for _, cp := range versionPools {
+		switch size := sizes[cp.id]; {
+		case size != nil:
+			pools[cp.id] = *size
+		case cp.def != nil:
+			pools[cp.id] = *cp.def
+		default:
+			return nil, "nodePools: pool " + cp.id + " has no nodeCountDefault, so nodeCount must be supplied"
+		}
+	}
+	return pools, ""
+}
+
+// missingSSHAccess refuses a group without sshAccess when a pool's hosts are
+// provisioned with it, as API v1.3.3 does before it reserves anything. Earlier
+// versions accepted the create and failed minutes later.
+func missingSSHAccess(region string, access []sshUser, pools []fakePool) string {
+	if len(access) > 0 {
+		return ""
+	}
+	for _, pool := range pools {
+		if pool.nico {
+			return fmt.Sprintf("sshAccess: required: node pool %q uses machine type %q (infrastructureProvider nico), "+
+				"whose hosts are provisioned with host-login SSH access",
+				pool.id, fakeMachineTypePath(region, pool.id))
+		}
+	}
+	return ""
 }
 
 func (s *state) getInstanceGroup(w http.ResponseWriter, r *http.Request) {
@@ -3016,7 +3067,7 @@ func groupPoolBody(o *objects, g *instanceGroup, id string) map[string]any {
 	pool := map[string]any{
 		"nodePool": id, "desiredCount": g.pools[id],
 		"id":          g.instanceOwner().poolUID(scope{region, g.project}, id),
-		"machineType": regionPath(region) + "/compute/machine-types/fake-" + id,
+		"machineType": fakeMachineTypePath(region, id),
 	}
 	if held, ok := g.held[id]; ok {
 		idle := g.idleHosts(o, id)

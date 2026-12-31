@@ -262,6 +262,12 @@ const (
 	ClusterTypeNodePoolNodeCountMinMinimum = 0
 )
 
+// ClusterTypeNodePool.profile
+const (
+	ClusterTypeNodePoolProfilePattern   = `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	ClusterTypeNodePoolProfileMaxLength = 63
+)
+
 // ClusterTypeNodePool.taints
 const (
 	ClusterTypeNodePoolTaintsMaxItems = 32
@@ -305,6 +311,12 @@ const (
 // Consumer.network.macAddress
 const (
 	ConsumerNetworkMacAddressPattern = `^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$`
+)
+
+// ControlPlaneBootstrapConfig.k0sConfig.workerProfiles[].name
+const (
+	ControlPlaneBootstrapConfigK0sConfigWorkerProfilesItemNamePattern   = `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	ControlPlaneBootstrapConfigK0sConfigWorkerProfilesItemNameMaxLength = 63
 )
 
 // ControlPlaneOpConfig.hcp.service.apiPort

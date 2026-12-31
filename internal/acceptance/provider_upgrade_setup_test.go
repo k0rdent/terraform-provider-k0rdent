@@ -149,6 +149,7 @@ func requireRunNames(t *testing.T, state *tfjson.State, prefix string) {
 	if state == nil || state.Values == nil || state.Values.RootModule == nil {
 		return
 	}
+	ownVPCs := runVPCs(state.Values.RootModule.Resources, prefix)
 	for _, r := range state.Values.RootModule.Resources {
 		// The platform picks a webhook subscription's ID. A hardware run makes none.
 		if r.Mode != tfjson.ManagedResourceMode || r.Type == webhookType || !strings.HasPrefix(r.Type, provider.ProviderTypeName+"_") {
@@ -157,10 +158,50 @@ func requireRunNames(t *testing.T, state *tfjson.State, prefix string) {
 		id, ok := r.AttributeValues["id"]
 		if !ok {
 			id = r.AttributeValues["vpc"] // a VPC's security groups have no ID
+			// The platform picks a VPC's ID too, so its owner has to be this run's.
+			if vpc, named := id.(string); named && ownVPCs[vpc] {
+				continue
+			}
 		}
 		if !strings.Contains(fmt.Sprint(id), prefix+"-") {
 			t.Errorf("%s has ID %q without this run's %q, so the previous release's destroy can reach somebody else's object", r.Address, id, prefix)
 		}
+	}
+}
+
+// runVPCs are the VPCs of the clusters and instance groups with the run's prefix.
+func runVPCs(resources []*tfjson.StateResource, prefix string) map[string]bool {
+	own := map[string]bool{}
+	for _, r := range resources {
+		if r.Mode != tfjson.ManagedResourceMode || r.Type != clusterType && r.Type != instanceGroupType {
+			continue
+		}
+		id, named := r.AttributeValues["id"].(string)
+		if vpc, owned := r.AttributeValues["vpc"].(string); named && owned && vpc != "" && strings.Contains(id, prefix+"-") {
+			own[vpc] = true
+		}
+	}
+	return own
+}
+
+func TestUpgradeVPCBelongsToTheRun(t *testing.T) {
+	t.Parallel()
+	owner := func(kind, id, vpc string) *tfjson.StateResource {
+		return &tfjson.StateResource{Mode: tfjson.ManagedResourceMode, Type: kind, AttributeValues: map[string]any{"id": id, "vpc": vpc}}
+	}
+	data := owner(clusterType, "up-tofu-1-data", "vpc-data")
+	data.Mode = tfjson.DataResourceMode
+	own := runVPCs([]*tfjson.StateResource{
+		owner(clusterType, "up-tofu-1-walkthrough", "vpc-a1"),
+		owner(instanceGroupType, "up-tofu-1-hosts", "vpc-b2"),
+		owner(clusterType, "somebody-else", "vpc-c3"),
+		owner(clusterType, "up-tofu-12-walkthrough", "vpc-d4"),
+		owner(clusterType, "up-tofu-1-empty", ""),
+		owner(networkType, "up-tofu-1-net", "vpc-e5"),
+		data,
+	}, "up-tofu-1")
+	if want := map[string]bool{"vpc-a1": true, "vpc-b2": true}; !maps.Equal(own, want) {
+		t.Errorf("the run's VPCs = %v, want %v", own, want)
 	}
 }
 

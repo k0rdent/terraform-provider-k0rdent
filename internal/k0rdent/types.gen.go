@@ -453,6 +453,31 @@ func ConsumerTypeValues() []ConsumerType {
 	}
 }
 
+// Defines values for ControlPlaneBootstrapConfigK0sConfigStorageType.
+const (
+	ControlPlaneBootstrapConfigK0sConfigStorageTypeEtcd ControlPlaneBootstrapConfigK0sConfigStorageType = "etcd"
+)
+
+// Valid indicates whether the value is a known member of the ControlPlaneBootstrapConfigK0sConfigStorageType enum.
+func (e ControlPlaneBootstrapConfigK0sConfigStorageType) Valid() bool {
+	switch e {
+	case ControlPlaneBootstrapConfigK0sConfigStorageTypeEtcd:
+		return true
+	default:
+		return false
+	}
+}
+
+// ControlPlaneBootstrapConfigK0sConfigStorageTypeValues returns every member of the enum, in the contract's
+// order. A null member is left out: the generator turns it into a "<nil>"
+// constant that Valid accepts, and no client ever sends that string. The slice
+// is new on each call, so a caller may keep or change it.
+func ControlPlaneBootstrapConfigK0sConfigStorageTypeValues() []ControlPlaneBootstrapConfigK0sConfigStorageType {
+	return []ControlPlaneBootstrapConfigK0sConfigStorageType{
+		ControlPlaneBootstrapConfigK0sConfigStorageTypeEtcd,
+	}
+}
+
 // Defines values for ControlPlaneOpConfigHcpServiceType.
 const (
 	ControlPlaneOpConfigHcpServiceTypeClusterIP    ControlPlaneOpConfigHcpServiceType = "ClusterIP"
@@ -5677,6 +5702,14 @@ type ClusterTypeNodePool struct {
 	// override it. Invariant across versions.
 	NodeNetwork *ClusterTypeNodeNetwork `json:"nodeNetwork,omitempty"`
 
+	// Profile The `k8s.controlPlane.bootstrapConfig.k0sConfig.workerProfiles` entry
+	// this worker pool's kubelets use, passed to each node's k0s worker as
+	// `--profile`. Absent when the pool keeps the k0s default kubelet
+	// configuration. Invariant across versions. Needs a ClusterTemplate
+	// built from the `cluster-nico` chart 0.11.10 or later (see
+	// `k0sConfig`); with an older one the pool's workers never join.
+	Profile *string `json:"profile,omitempty"`
+
 	// Role Role of a node pool. `control-plane` pools host the cluster's control
 	// plane components; `worker` pools host application workloads. Standalone
 	// Control Plane (SCP) topologies require exactly one `control-plane` pool.
@@ -6130,16 +6163,13 @@ type ConsumerType string
 // ControlPlaneBootstrapConfig Install-time bootstrap configuration for the control plane. Two
 // branches:
 //
-//   - `k0sConfig.*` — k0s `ClusterConfig.spec` material (mode-agnostic).
-//     **Accepted and stored, but not currently applied.** It is validated
-//     and persisted on the ClusterType, and it is intended for
-//     `K0smotronControlPlane.spec.k0sConfig.spec` /
-//     `K0sControlPlane.spec.k0sConfigSpec.k0s.spec`, but nothing maps it
-//     to a chart destination today, so setting it has no effect on a
-//     created cluster. Do not rely on it until this note is removed. The
-//     settings it describes are configured on the cluster template
-//     itself; `featureGates.DynamicResourceAllocation` in particular is
-//     already enabled by the `cluster-nico` template's own default.
+//   - `k0sConfig.*` — k0s `ClusterConfig.spec` material (mode-agnostic),
+//     rendered into `K0smotronControlPlane.spec.k0sConfig.spec` /
+//     `K0sControlPlane.spec.k0sConfigSpec.k0s.spec`. Applied:
+//     `api.extraArgs`, `scheduler.extraArgs`, `controllerManager.extraArgs`,
+//     `workerProfiles` and, on a `standalone` control plane only,
+//     `storage.etcd.extraArgs`. Every other key is accepted and stored but
+//     **not currently applied**, as marked on its own description.
 //   - `standalone.*` — CABPK install-time hooks. Forwarded to
 //     `K0sControlPlane.spec.k0sConfigSpec.*`. Ignored when
 //     `ClusterType.controlPlaneType=hcp` (HCP runs the control plane as
@@ -6157,71 +6187,65 @@ type ConsumerType string
 // Schema is open: unknown keys are accepted and stored on the
 // ClusterType -- but accepted is not applied, and stored is not
 // forwarded. The create path decodes this object into typed Go shapes
-// and folds only the `standalone.*` branch, so an unknown key at the
-// top level or directly under `standalone` is dropped on the way to the
-// chart. Pass-through survives in one place only: `standalone.files[]`
-// entries are carried verbatim, so an unknown member of a file entry
-// does reach the chart values and is subject to the chart's own schema.
-// Being declared here is no guarantee of being applied either --
-// `k0sConfig` above is declared, validated and stored, yet reaches no
-// chart destination; every such declared-but-unwired field is marked
-// **not currently applied** on its own description. Structurally
-// invariant: cannot change after the ClusterType is created (no new
-// version is produced from a change here).
+// and folds only the applied `k0sConfig` keys above and the
+// `standalone.*` branch, so an unknown key anywhere else is dropped on
+// the way to the chart. Pass-through survives in two places:
+// `standalone.files[]` entries are carried verbatim, so an unknown
+// member of a file entry does reach the chart values and is subject to
+// the chart's own schema; and `k0sConfig.workerProfiles[].values` is
+// carried verbatim to the kubelet configuration. Some parts are closed,
+// and any other member is refused with 422: a
+// `k0sConfig.workerProfiles[]` entry holds only `name` and `values`, as
+// the `cluster-nico` chart requires; and `k0sConfig.storage` only `type`
+// and `etcd.extraArgs`. Being declared here is
+// no guarantee of being applied either: every declared-but-unwired
+// field is marked **not currently applied** on its own description.
+// The applied `k0sConfig` keys and `standalone.args` are validated when
+// the ClusterType is created; a value that breaks a rule below is refused
+// with 422. A ClusterType stored before these rules may hold such a value:
+// a Cluster created from it, or upgraded to one of its versions, is
+// rendered without its `k0sConfig`, as before `k0sConfig` was applied,
+// rather than refused. A stored `storage` alone breaking a rule is left
+// out, and the rest of `k0sConfig` is rendered. Structurally invariant:
+// cannot change after the ClusterType is created (no new version is
+// produced from a change here).
 type ControlPlaneBootstrapConfig struct {
-	// K0sConfig k0s `ClusterConfig.spec` material. **Accepted and stored, but not
-	// currently applied** — see the note on this object's description.
-	// Keys mirror upstream so a controller can forward them verbatim
-	// into `K0smotronControlPlane.spec.k0sConfig.spec` /
-	// `K0sControlPlane.spec.k0sConfigSpec.k0s.spec` once that mapping
-	// exists. Network shape lives on `ClusterType.networkSchema`;
-	// storage and other ClusterConfig sub-sections are accepted as
-	// passthrough (schema is open).
+	// K0sConfig k0s `ClusterConfig.spec` material, rendered into
+	// `K0smotronControlPlane.spec.k0sConfig.spec` /
+	// `K0sControlPlane.spec.k0sConfigSpec.k0s.spec` for both control
+	// plane types. Keys mirror upstream. `api.extraArgs`,
+	// `scheduler.extraArgs`, `controllerManager.extraArgs`,
+	// `workerProfiles` and, on a `standalone` control plane,
+	// `storage.etcd.extraArgs` are applied; the other keys below, and any
+	// undeclared key, are **not currently applied**. Network shape lives
+	// on `ClusterType.networkSchema`.
+	//
+	// The applied keys need a ClusterTemplate built from the
+	// `cluster-nico` chart 0.11.10 or later, named in
+	// `k8s.clusterTemplateName` of every version of the ClusterType. An
+	// older template ignores `scheduler`, `controllerManager` and
+	// `workerProfiles`, and renders `api.extraArgs` next to its own
+	// `runtime-config`, `feature-gates` and `authentication-config`, so a
+	// key it also sets appears twice. The workers of a pool with a
+	// `profile` then never join: they start with a profile that template
+	// does not define. The platform does not check the template's chart
+	// version.
+	//
+	// In the three `extraArgs` maps, keys are flag names as Kubernetes
+	// spells them, without leading dashes: lower-case letters, digits and
+	// `-`, starting with a letter or digit (`feature-gates`, not
+	// `feature_gates` or `--feature-gates`). Each key is matched exactly,
+	// and each value is a string.
+	//
+	// The applied keys are matched exactly too, case included: a key
+	// spelled otherwise (`API`, `controller-manager`) is an undeclared
+	// key, stored and not applied.
 	//
 	// **Not modelled here:** `extensions` (k0s helm extension —
 	// auto-installed charts and their repositories). Helm-extension
 	// lifecycle is managed outside the ClusterDeployment by a
 	// separate services API surface, not via this catalog.
-	K0sConfig *struct {
-		// Api kube-apiserver settings (`ClusterConfig.spec.api`).
-		Api *struct {
-			// ExtraArgs Extra kube-apiserver CLI arguments (`map[string]string`).
-			// Keys are flag names without leading dashes; values are
-			// flag values. Merged with k0s defaults.
-			ExtraArgs *map[string]string `json:"extraArgs,omitempty"`
-
-			// RawArgs Raw flag strings appended after `extraArgs`. Use for
-			// flags that don't take a value or must repeat.
-			RawArgs *[]string `json:"rawArgs,omitempty"`
-		} `json:"api,omitempty"`
-
-		// FeatureGates Kubernetes feature gates in the upstream k0s shape (array of
-		// `{name, enabled, components[]}`). When `components` is
-		// omitted the gate applies to every k0s-managed component.
-		//
-		// Recognized today by the cluster-nico template:
-		//   - `DynamicResourceAllocation` — chart enables it on
-		//     `kube-apiserver`, `kube-scheduler`,
-		//     `kube-controller-manager`, and `kubelet`, and adds the
-		//     `feature-gates=DynamicResourceAllocation=true` entry to
-		//     `api.extraArgs`.
-		FeatureGates *[]struct {
-			// Components Subset of k0s-managed components the gate applies to.
-			// Valid values today: `kube-apiserver`,
-			// `kube-controller-manager`, `kube-scheduler`,
-			// `kubelet`, `kube-proxy`.
-			Components *[]string `json:"components,omitempty"`
-			Enabled    bool      `json:"enabled"`
-			Name       string    `json:"name"`
-		} `json:"featureGates,omitempty"`
-
-		// Telemetry k0s telemetry settings (`ClusterConfig.spec.telemetry`).
-		Telemetry *struct {
-			// Enabled Send anonymous telemetry to k0sproject. k0s default
-			// `true`; most templates set this to `false`.
-			Enabled *bool `json:"enabled,omitempty"`
-		} `json:"telemetry,omitempty"`
-	} `json:"k0sConfig,omitempty"`
+	K0sConfig *ControlPlaneK0sConfig `json:"k0sConfig,omitempty"`
 
 	// Standalone Standalone-mode install-time hooks (CABPK). Forwarded to
 	// `K0sControlPlane.spec.k0sConfigSpec.*`. Ignored when
@@ -6232,7 +6256,11 @@ type ControlPlaneBootstrapConfig struct {
 		// controller-binary flag — including
 		// `--disable-components=<csv>` (the contract intentionally
 		// does not split that into a separate structured field, to
-		// stay close to the upstream CLI surface).
+		// stay close to the upstream CLI surface). For a standalone
+		// control plane, a `--profile` flag is refused with 422: worker
+		// profiles apply to worker pools only (`nodePools[].profile`),
+		// and the control-plane nodes keep the k0s default kubelet
+		// configuration.
 		Args *[]string `json:"args,omitempty"`
 
 		// DownloadURL Full URL the controller would fetch the k0s controller binary
@@ -6290,6 +6318,159 @@ type ControlPlaneBootstrapConfig struct {
 		UseSudo *bool `json:"useSudo,omitempty"`
 	} `json:"standalone,omitempty"`
 }
+
+// ControlPlaneK0sConfig holds the k0s settings of a ClusterType.
+type ControlPlaneK0sConfig struct {
+	// Api kube-apiserver settings (`ClusterConfig.spec.api`).
+	Api *struct {
+		// ExtraArgs Extra kube-apiserver arguments: flag name without leading
+		// dashes to flag value. Combined with the arguments the
+		// platform sets itself, each rendered once:
+		// `runtime-config` replaces the platform's
+		// `resource.k8s.io/v1beta1` default; `feature-gates` gets
+		// `DynamicResourceAllocation=true` added (or an existing
+		// `DynamicResourceAllocation` entry set to `true`).
+		// `authentication-config` is refused: the platform sets it
+		// from the cluster's authentication configuration.
+		ExtraArgs *map[string]string `json:"extraArgs,omitempty"`
+
+		// RawArgs Raw flag strings appended after `extraArgs`. **Accepted and
+		// stored, but not currently applied.**
+		RawArgs *[]string `json:"rawArgs,omitempty"`
+	} `json:"api,omitempty"`
+
+	// ControllerManager kube-controller-manager settings
+	// (`ClusterConfig.spec.controllerManager`).
+	ControllerManager *struct {
+		// ExtraArgs Extra kube-controller-manager arguments: flag name without
+		// leading dashes to flag value. With
+		// `k8s.controlPlane.hcpConfig`, `cluster-signing-duration` is
+		// refused: it is reserved for the HCPConfig's certificate lifetime.
+		ExtraArgs *map[string]string `json:"extraArgs,omitempty"`
+	} `json:"controllerManager,omitempty"`
+
+	// FeatureGates Kubernetes feature gates in the upstream k0s shape (array of
+	// `{name, enabled, components[]}`). **Accepted and stored, but
+	// not currently applied.** The `cluster-nico` template enables
+	// `DynamicResourceAllocation` by its own default.
+	FeatureGates *[]struct {
+		// Components Subset of k0s-managed components the gate applies to.
+		// Valid values today: `kube-apiserver`,
+		// `kube-controller-manager`, `kube-scheduler`,
+		// `kubelet`, `kube-proxy`.
+		Components *[]string `json:"components,omitempty"`
+		Enabled    bool      `json:"enabled"`
+		Name       string    `json:"name"`
+	} `json:"featureGates,omitempty"`
+
+	// Scheduler kube-scheduler settings (`ClusterConfig.spec.scheduler`).
+	Scheduler *struct {
+		// ExtraArgs Extra kube-scheduler arguments: flag name without leading
+		// dashes to flag value.
+		ExtraArgs *map[string]string `json:"extraArgs,omitempty"`
+	} `json:"scheduler,omitempty"`
+
+	// Storage The datastore of a `standalone` control plane
+	// (`ClusterConfig.spec.storage`): the etcd that k0s runs on each
+	// controller. Only `etcd.extraArgs` is applied, rendered into
+	// `K0sControlPlane.spec.k0sConfigSpec.k0s.spec.storage.etcd.extraArgs`
+	// when a Cluster is created from the ClusterType or upgraded to
+	// one of its versions.
+	//
+	// k0s reads these flags when a controller is bootstrapped, so a
+	// controller already running keeps the etcd flags it started with.
+	// What reaches the controllers depends on k0smotron:
+	//
+	// - k0smotron v2.3.5 or later gives the flags to every controller
+	//   it creates: each controller of a Cluster created from the
+	//   ClusterType, and a controller added or replaced later. A
+	//   change to the control plane's `storage`, such as the upgrade
+	//   of a Cluster created before `storage` was applied, makes
+	//   k0smotron replace the Cluster's controllers one at a time,
+	//   and installing v2.3.5 does the same for a Cluster whose
+	//   control plane already has flags its controllers were
+	//   bootstrapped without. On bare metal each replacement
+	//   provisions a server again, and needs a free one: the new
+	//   controller is created before the old one is removed, except
+	//   on a control plane of 3 or more controllers with k0smotron's
+	//   `InPlaceVersionWithDeleteFirst` feature gate enabled.
+	// - k0smotron v2.3.4 or earlier gives each controller, replaced
+	//   ones included, only the etcd `name` flag, so these flags
+	//   reach no controller. They are recorded in the control plane,
+	//   and moving to v2.3.5 later replaces the controllers as above.
+	//
+	// Refused with 422: `storage` on an `hcp` control plane, whose
+	// etcd is set by the HCPConfig the ClusterType names in
+	// `hcpConfig`, or by `opConfig.hcp.etcd`; any key here but `type` and
+	// `etcd`, `kine` included, since a kine data source would be
+	// written into the cluster's configuration in plaintext.
+	//
+	// Needs a ClusterTemplate built from the `cluster-nico` chart
+	// 0.4.0 or later.
+	Storage *struct {
+		// Etcd etcd settings. `peerAddress`, `externalCluster` and
+		// `rawArgs` are refused with 422: k0s takes each
+		// controller's own address, a standalone control plane runs
+		// its own etcd, and etcd flags go in `extraArgs`.
+		Etcd *struct {
+			// ExtraArgs Extra etcd arguments, the same on every controller:
+			// flag name without leading dashes to flag value, as in
+			// the other `extraArgs` maps. Refused with 422: the
+			// flags k0s sets for each controller, which one value
+			// for every controller would break: `name`, `data-dir`,
+			// `listen-client-urls`, `advertise-client-urls`,
+			// `listen-peer-urls`, `initial-advertise-peer-urls`,
+			// `initial-cluster`, `initial-cluster-state`,
+			// `client-cert-auth`, `peer-client-cert-auth`,
+			// `trusted-ca-file`, `cert-file`, `key-file`,
+			// `peer-trusted-ca-file`, `peer-cert-file`,
+			// `peer-key-file`, `auth-token` and `enable-pprof`.
+			// Other flag names and values are not checked against
+			// etcd: a misspelled flag name or a value etcd refuses
+			// passes ClusterType create, and etcd then does not
+			// start on the controller.
+			ExtraArgs *map[string]string `json:"extraArgs,omitempty"`
+		} `json:"etcd,omitempty"`
+
+		// Type The k0s datastore type. Only `etcd`, the k0s default, is
+		// accepted; it is not rendered.
+		Type *ControlPlaneBootstrapConfigK0sConfigStorageType `json:"type,omitempty"`
+	} `json:"storage,omitempty"`
+
+	// Telemetry k0s telemetry settings (`ClusterConfig.spec.telemetry`).
+	// **Accepted and stored, but not currently applied.**
+	Telemetry *struct {
+		// Enabled Send anonymous telemetry to k0sproject. k0s default
+		// `true`; most templates set this to `false`.
+		Enabled *bool `json:"enabled,omitempty"`
+	} `json:"telemetry,omitempty"`
+
+	// WorkerProfiles Named kubelet configurations (k0s worker profiles), rendered as
+	// `ClusterConfig.spec.workerProfiles`. A worker node pool uses one
+	// by naming it in `ClusterTypeNodePool.profile`; pools without a
+	// profile, and the control-plane nodes, keep the k0s default
+	// kubelet configuration. A node reads its profile when its k0s
+	// worker starts.
+	WorkerProfiles *[]struct {
+		// Name Profile name, unique within the list. `default` and
+		// `default-windows` are refused: they would replace the k0s
+		// built-in profile every node uses.
+		Name string `json:"name"`
+
+		// Values `KubeletConfiguration` fragment that k0s merges over its
+		// default kubelet configuration, carried verbatim. k0s sets
+		// `clusterDNS`, `clusterDomain` and `staticPodURL` itself, so
+		// they are refused with 422; `apiVersion` and `kind`, when set,
+		// must be `kubelet.config.k8s.io/v1beta1` and
+		// `KubeletConfiguration`. These keys are matched ignoring case,
+		// as k0s matches them.
+		Values map[string]interface{} `json:"values"`
+	} `json:"workerProfiles,omitempty"`
+}
+
+// ControlPlaneBootstrapConfigK0sConfigStorageType The k0s datastore type. Only `etcd`, the k0s default, is
+// accepted; it is not rendered.
+type ControlPlaneBootstrapConfigK0sConfigStorageType string
 
 // ControlPlaneOpConfig CR-level / runtime operational configuration for the control plane.
 // Mode-specific knobs live in symmetric branches keyed by
@@ -6360,7 +6541,7 @@ type ControlPlaneOpConfig struct {
 
 			// Image etcd container image (with tag). Forwarded to
 			// `K0smotronControlPlane.spec.storage.etcd.image`. k0smotron
-			// default `quay.io/k0sproject/etcd:v3.7.1`.
+			// default `quay.io/k0sproject/etcd:v3.7.4` (k0smotron v2.3.3).
 			Image *string `json:"image,omitempty"`
 
 			// Persistence Disk backing the etcd StatefulSet. Forwarded to
@@ -8595,7 +8776,7 @@ type InstanceGroupCreateRequest struct {
 	// unresolvable id at once; a group already being deleted does not resolve.
 	SecurityGroups *[]string `json:"securityGroups,omitempty"`
 
-	// SshAccess Optional host-login SSH access for the group — one or more Linux users, each with one or more authorized public keys and an optional sudo grant. Same `SshUser` shape and behavior as a cluster create: keys may be supplied inline (`sshPublicKeys`) or as `sshPublicKeyCredentials` references to `ssh_public_key` credentials in the request's region and project. Inline keys are registered as managed credentials and read back as references. Rendered into every host's login configuration. Immutable after create.
+	// SshAccess Host-login SSH access for the group — one or more Linux users, each with one or more authorized public keys and an optional sudo grant. Required when any node pool's machine type has `infrastructureProvider: nico`: such hosts are provisioned with this access, and a create without it is refused with `422` naming `sshAccess` and the pool, before anything is reserved. Optional otherwise. Same `SshUser` shape and behavior as a cluster create: keys may be supplied inline (`sshPublicKeys`) or as `sshPublicKeyCredentials` references to `ssh_public_key` credentials in the request's region and project. Inline keys are registered as managed credentials and read back as references. Rendered into every host's login configuration. Immutable after create.
 	SshAccess *[]SshUser `json:"sshAccess,omitempty"`
 }
 

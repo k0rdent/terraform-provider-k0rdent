@@ -46,10 +46,11 @@ Some features need a minimum Terraform version, from its changelog:
 
 | Provider version | API target |
 | --- | --- |
-| 0.2.0 | v1.3.2 |
+| 0.2.0 | v1.3.3 |
 
-- The client is generated from API v1.3.2.
-- API v1.3.1 remains supported. The provider refuses to grow empty worker pools on that API.
+- The client is generated from API v1.3.3.
+- API v1.3.2 and v1.3.1 remain supported. The provider refuses to grow empty worker pools on v1.3.1.
+- From API v1.3.3 the platform refuses an instance group without `ssh_access` if its machines need SSH access to be set up.
 - CI checks which API version was used to compare the simulator with the platform.
 - The contract version and the provider version change separately.
 

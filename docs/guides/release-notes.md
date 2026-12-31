@@ -28,7 +28,7 @@ NOTES:
 * provider: Warn when a platform API operation advertises a deprecation or sunset date in its HTTP response.
 * provider: Document version constraints before 1.0. Publish the [0.2 upgrade guide](upgrade-to-0-2.md), examples, support information, and release verification on the registries.
 * provider: Check the live object's UID before each write, delete, and write retry. If the UID has changed, skip the write or delete.
-* provider: Target API v1.3.2 and build the client from its OpenAPI spec. API v1.3.1 remains supported. Building the provider from source requires Go 1.26.12 or later.
+* provider: Target API v1.3.3 and build the client from its OpenAPI spec. API v1.3.1 and v1.3.2 remain supported. Building the provider from source requires Go 1.26.12 or later.
 * data-source/k0rdent_cluster_kubeconfig: Deprecated. API 1.4 removes kubeconfig records, and provider v1.0.0 removes this data source. Read `raw` from the `k0rdent_cluster_kubeconfig` ephemeral resource and use the cluster's `state` to check readiness.
 * action/k0rdent_cluster_cancel_operation: Check that the same cluster still runs the same execution before retrying a cancel. On API v1.3.1, cancelling a scale can leave the cluster `active` at its old size or with any nodes that already joined. Cancelling a create or upgrade leaves the cluster `failed`.
 

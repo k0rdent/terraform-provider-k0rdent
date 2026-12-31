@@ -1,10 +1,10 @@
 {
-  "preparedSHA256": "f73714afa2567710a744b8223ece5945b660c3de590eda0aced9796df38d6dec",
-  "providerSpecSHA256": "95d1db43515485b077a4c110477476bb39e38efddc67df11cc5399a471bdfa14",
+  "preparedSHA256": "13f18a638428aad78a2775daa9990ccdc334c1cc56d24a2396f293bc44134a85",
+  "providerSpecSHA256": "3057f4dded7bcbc3f53cad9223426c73ae6bf32fde1f04a76b88ae0ce5181e1e",
   "contract": {
-    "releaseTag": "v1.3.2",
-    "sourceCommit": "6d37caa68c4b6d2b0b3608cf50ee7e3187f6f130",
-    "sha256": "da66441fadc184f804f5fc4c74f36cab3f2c25cffe14ef5efa68f3d92a28a67a",
+    "releaseTag": "v1.3.3",
+    "sourceCommit": "8fd9a77fd8914ca05f56a504896246a319778b4c",
+    "sha256": "993d0e8bd6a182b6c3b8289cc51561812e4a220dafd5e8002c0b20b18c8c6c42",
     "provenance": "OpenAPI bundle from the tagged API source."
   },
   "operations": 78,
