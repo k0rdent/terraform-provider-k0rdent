@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -11,9 +12,12 @@ import (
 )
 
 func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	rememberChangedPoolCounts(ctx, req, resp, "size", nil)
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	defer func() { r.names().plan(ctx, req, resp, guardPlan(ctx, r, instanceGroupTenantState, req, resp)) }()
 	modifyScopePlan(ctx, r.meta, req, resp)
+	warnLateReplacementPoolCounts(ctx, req, resp, "size")
+	refuseForcedPoolCounts(ctx, r.meta, req, resp, "size")
 	notePendingVPCOwner(ctx, r.meta, req, resp)
 	made, _ := groupCreateKey.get(ctx, req.Private)
 	planFailedCreate(ctx, req, resp, r.meta, instanceGroupKind, made.Failed)
@@ -47,46 +51,49 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 		return
 	}
 	r.planRetainedPoolReplacement(ctx, req, resp)
-	held := r.planAddedPools(ctx, req, resp)
-	r.planGroupPoolCounts(ctx, req, resp, held)
+	if held, found := r.planAddedPools(ctx, req, resp); found.HasError() {
+		refuseAtApply(ctx, instanceGroupKind, req, resp, found)
+	} else {
+		r.planGroupPoolCounts(ctx, req, resp, held)
+	}
 }
 
 // If the group can't be read here, the apply reads it again and decides there.
-func (r *instanceGroupResource) planAddedPools(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) map[string]int64 {
+func (r *instanceGroupResource) planAddedPools(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) (held map[string]int64, found diag.Diagnostics) {
 	planned, prior, known := groupPoolAttributes(ctx, resp.Plan, req.State)
 	if !known || planned.IsNull() || planned.IsUnknown() {
-		return nil
+		return nil, nil
 	}
 	wanted := planned.Elements()
 	added := addedPoolIDs(wanted, prior.Elements())
 	if len(added) == 0 {
-		return nil
+		return nil, nil
 	}
 	state, target, ok := existingGroupForPoolPlan(ctx, req, resp.Plan, r.meta)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	held, err := r.platformPools(ctx, target, state.ID.ValueString())
 	if err != nil {
 		tflog.Debug(ctx, "could not read the instance group's pools to plan an added pool",
 			map[string]any{nameInstanceGroup: state.ID.ValueString(), nameError: redactDiagnosticText(err.Error())})
-		return nil
+		return nil, nil
 	}
 	shrink := false
 	for _, id := range added {
 		current, ok := held[id]
 		if !ok {
-			addNoPoolError(&resp.Diagnostics, state.ID.ValueString(), id, held)
+			addNoPoolError(&found, state.ID.ValueString(), id, held)
 			continue
 		}
 		if size, known := poolSize(wanted[id]); known && size < current {
 			shrink = true
 		}
 	}
-	if shrink && !resp.Diagnostics.HasError() {
+	if shrink && !found.HasError() {
 		resp.RequiresReplace.Append(path.Root(nameNodePool))
 	}
-	return held
+	return held, found
 }
 
 func groupPoolAttributes(ctx context.Context, plan tfsdk.Plan, state tfsdk.State) (planned, prior types.Map, known bool) {

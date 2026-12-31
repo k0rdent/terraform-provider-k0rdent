@@ -102,10 +102,21 @@ terraform plan
 terraform apply
 ```
 
-The plan fails if a worker pool is missing, a pool ID is unknown, a count is
-outside its bounds or the platform doesn't accept a label or taint. Terraform
-sends each worker pool's count, and the labels and taints you set. The
-platform uses its defaults for the control plane.
+The example's plan checks for missing worker pools, unrecognized pool IDs, and
+counts outside the pinned ClusterType's bounds. Label or taint keys with
+invalid syntax fail validation, including during destroy planning.
+
+Reserved keys fail the plan for a new cluster. For an in-place edit, a forced
+replacement (`-replace`), or a tainted cluster, the plan warns about reserved
+keys and apply rejects them. For a forced replacement or a tainted cluster,
+apply stops before deleting the existing cluster.
+
+Terraform sends each worker pool's count and the labels and taints you set.
+The platform uses its defaults for the control plane.
+
+The example needs the pinned ClusterType version to plan a create or an edit.
+If that catalog read fails during `terraform destroy`, the run warns and can
+still delete the cluster.
 
 The apply exposes the cluster's `uid`, `api_endpoint` and
 `cluster_ca_certificate`. The CA is PEM when the platform supplies it. A

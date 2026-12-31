@@ -78,12 +78,16 @@ func (r *clusterResource) liveUsers(ctx context.Context, users []k0rdent.SshUser
 	return out
 }
 
+type poolResizeCounts struct {
+	want, have map[string]int64
+}
+
 // refusePoolBounds refuses the counts that the takeover would have to change
 // and that the object's own ClusterType doesn't allow.
-func refusePoolBounds(ctx context.Context, meta *Meta, region, bound string, want, have map[string]int64, countAttr string) diag.Diagnostics {
+func refusePoolBounds(ctx context.Context, meta *Meta, region, bound string, counts poolResizeCounts, countAttr string, requireBounds bool) diag.Diagnostics {
 	changed := map[string]int64{}
-	for id, count := range want {
-		if now, there := have[id]; !there || now != count {
+	for id, count := range counts.want {
+		if now, there := counts.have[id]; !there || now != count {
 			changed[id] = count
 		}
 	}
@@ -91,10 +95,14 @@ func refusePoolBounds(ctx context.Context, meta *Meta, region, bound string, wan
 		return nil
 	}
 	var ds diag.Diagnostics
-	if source, ok := readPoolCatalog(ctx, meta, types.StringValue(region), types.StringValue(bound)); ok {
-		if bounds, known := source.bounds(); known {
-			bounds.check(changed, countAttr, "", &ds)
-		}
+	source, ok := readPoolCatalog(ctx, meta, types.StringValue(region), types.StringValue(bound))
+	if bounds, known := source.bounds(); ok && known {
+		bounds.check(changed, countAttr, "", &ds)
+	} else if requireBounds {
+		ds.AddError("Could not check the node pool bounds",
+			"The platform did not provide the bounds of the ClusterType version for this resize. "+
+				"Run `terraform apply` again once the bounds can be read, or restore the previous pool counts before applying other edits. "+
+				"You can still run `terraform destroy`.")
 	}
 	return ds
 }

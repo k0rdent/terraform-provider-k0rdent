@@ -25,18 +25,20 @@ func TestAccGPUCluster_Example(t *testing.T) {
 	const clusterID = "acc-gpu-cluster-example"
 	path := clusterAPIPath(clusterID)
 	t.Cleanup(func() { cancelAndRemoveFromFake(t, clusterID) })
+	const pinned = "abababab-0000-4000-8000-000000000001"
+	version := pinned
 	fill := func(workers string) {
 		writeFile(t, filepath.Join(c.dir, "terraform.tfvars"), fmt.Sprintf(`
 region                  = %q
 project                 = %q
 cluster_id              = %q
 cluster_type_id         = "mixed-cpu-gpu"
-cluster_type_version_id = "abababab-0000-4000-8000-000000000001"
+cluster_type_version_id = %q
 system_pool_id          = "cpu-workers"
 worker_pools = {
 %s
 }
-`, accRegion, accProject, clusterID, workers))
+`, accRegion, accProject, clusterID, version, workers))
 	}
 
 	const system = `cpu-workers = { node_count = 2 }`
@@ -77,6 +79,8 @@ worker_pools = {
 		t.Fatalf("uid output = %q, want %q", got, uid)
 	}
 	platformPoolsAre(t, path, map[string]int{"cpu-workers": 2, "gpu-workers": 0})
+	checkGPUExampleKeyDiagnostics(c, fill, system, gpu)
+	checkGPUExampleReservedLabelReplacement(t, c, fill, system, path, uid)
 
 	fill(`cpu-workers = { node_count = 3 }` + "\n" + gpu)
 	c.must("apply", "-input=false", "-auto-approve")
@@ -109,7 +113,70 @@ worker_pools = {
 		}
 	}
 	c.must("plan", "-detailed-exitcode", "-input=false")
-	c.must("destroy", "-input=false", "-auto-approve")
+
+	// A version the catalog lacks stops a normal plan. The cluster can still be
+	// destroyed without a change to the configuration.
+	version = "dddddddd-0000-4000-8000-00000000dead"
+	fill(system + "\n" + gpu)
+	c.must("plan", "-destroy", "-out=destroy.tfplan", "-input=false")
+	out, code = c.runCode("plan", "-input=false")
+	if code != 1 {
+		t.Fatalf("absent version: plan exited %d, want 1:\n%s", code, out)
+	}
+	mustSay(t, "absent version", out, "Error: Resource precondition failed", "Can't resolve ClusterType", "version "+version)
+	c.must("apply", "-input=false", "destroy.tfplan")
 	requireNoManagedState(t, c)
 	awaitFakeGone(t, path)
+}
+
+func checkGPUExampleKeyDiagnostics(c *cliRun, fill func(string), system, gpu string) {
+	for _, tc := range []struct {
+		name, metadata, diagnostic string
+		reserved                   bool
+	}{
+		{"reserved label", `labels = { "cluster.x-k8s.io/role" = "gpu" }`, "Invalid node label key", true},
+		{"reserved taint", `taints = [{ key = "node.kubernetes.io/not-ready", effect = "NoSchedule" }]`, "Invalid node taint key", true},
+		{"malformed label", `labels = { "bad key" = "gpu" }`, "Invalid node label key", false},
+		{"malformed taint", `taints = [{ key = "bad key", effect = "NoSchedule" }]`, "Invalid node taint key", false},
+	} {
+		fill(system + "\n" + `gpu-workers = {
+  node_count = 0
+	` + tc.metadata + "\n}")
+		if tc.reserved {
+			c.step(tc.name, 0, "Warning: "+tc.diagnostic, "plan")
+			c.step(tc.name, 1, "Error: "+tc.diagnostic, "apply", "-auto-approve")
+			c.must("plan", "-destroy")
+		} else {
+			c.step(tc.name, 1, "Error: "+tc.diagnostic, "plan")
+			c.step(tc.name, 1, "Error: "+tc.diagnostic, "plan", "-destroy")
+		}
+	}
+	fill(system + "\n" + gpu)
+	c.must("plan", "-detailed-exitcode")
+}
+
+func checkGPUExampleReservedLabelReplacement(t *testing.T, c *cliRun, fill func(string), system, path, uid string) {
+	t.Helper()
+	const address = "k0rdent_kubernetes_cluster.pipeline"
+	fill(system + "\n" + `gpu-workers = {
+  node_count = 0
+  labels = { "cluster.x-k8s.io/role" = "gpu" }
+}`)
+	check := func(replacement string, flags ...string) {
+		t.Helper()
+		args := append([]string{"plan", "-out=replace.tfplan"}, flags...)
+		out := c.must(args...)
+		mustSay(t, "replacement plan", out, replacement, "Warning: Invalid node label key", "1 to add, 0 to change, 1 to destroy")
+		sentNothing := c.sendsNothingTo(path)
+		c.step("apply replacement", 1, "Error: Invalid node label key", "apply", "replace.tfplan")
+		sentNothing("apply replacement")
+		if got := fakeUID(t, path); got != uid {
+			t.Fatalf("cluster UID = %q after refused replacement, want %q", got, uid)
+		}
+		mustSay(t, "cluster state after refused replacement", c.must("state", "show", address), fmt.Sprintf("uid = %q", uid))
+	}
+	check("will be replaced, as requested", "-replace="+address)
+	c.must("taint", address)
+	check(taintedReplaced(t))
+	c.must("untaint", address)
 }

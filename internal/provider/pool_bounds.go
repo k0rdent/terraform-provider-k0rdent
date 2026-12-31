@@ -40,7 +40,6 @@ func (b poolBounds) guidance() string {
 	return detail
 }
 
-const poolBoundsDestroyGuidance = " To destroy this object, first undo the `node_pool` edit, or run `terraform destroy -refresh=false`."
 const replacementPoolBoundsDestroyGuidance = " To destroy this object, first undo the change that forces the replacement, or run `terraform destroy -refresh=false`."
 
 func (b poolBounds) check(counts map[string]int64, countAttr, recovery string, diags *diag.Diagnostics) {

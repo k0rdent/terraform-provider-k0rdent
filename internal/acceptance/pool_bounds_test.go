@@ -166,9 +166,12 @@ func TestAccCompute_ExistingPoolBoundsAtPlan(t *testing.T) {
 			c.write(config(2))
 			requirePoolPlanExit(t, c, 0, "-refresh-only")
 			requirePoolRequestCount(t, api, owner, http.MethodGet, bound, initialReads)
-			requirePoolPlanError(t, c, "Node pool count is outside the ClusterType bounds", "allows 3 to 8",
-				"The configured count is 2.", "k0rdent_cluster_type_version",
-				"first undo the `node_pool` edit, or run `terraform destroy -refresh=false`")
+			out, code := c.runCode("plan", "-detailed-exitcode")
+			if code != 2 {
+				t.Errorf("plan exited %d, want 2:\n%s", code, out)
+			}
+			mustSay(t, "pool plan", out, "Warning: "+poolBoundsSummary, "allows 3 to 8",
+				"The configured count is 2.", "k0rdent_cluster_type_version", "`terraform destroy` isn't affected")
 			requirePoolRequestCount(t, api, owner, http.MethodGet, bound, initialReads+1)
 			c.write(config(1))
 			requirePoolPlanExit(t, c, 2, "-destroy")

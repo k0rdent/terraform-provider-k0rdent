@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -219,12 +220,7 @@ func (u groupUpdate) updateGroupSizeAndMetadata() (synchronous, leftFailed bool)
 		return false, false
 	}
 	if !u.resizes(want, prior, names) {
-		synchronous, leftFailed = u.patchGroupMetadata(diags)
-		if u.changed && !leftFailed && !synchronous && !diags.HasError() {
-			_, settled := u.group.settleAfterChange(u.ctx, groupScaleAttempt{})
-			diags.Append(settled...)
-		}
-		return synchronous, leftFailed
+		return u.updateGroupMetadataOnly(diags)
 	}
 
 	changed := poolsToSettle(want, prior, names)
@@ -235,6 +231,9 @@ func (u groupUpdate) updateGroupSizeAndMetadata() (synchronous, leftFailed bool)
 			addWaitError(diags, "Could not read the settled instance group before resizing it", err)
 			return false, false
 		}
+	}
+	if !u.admitPools(group, want, prior, u.changed || len(names) != 0) {
+		return false, false
 	}
 	// Metadata updates can proceed even if a pool can't reach
 	// its configured size.
@@ -248,4 +247,39 @@ func (u groupUpdate) updateGroupSizeAndMetadata() (synchronous, leftFailed bool)
 	}
 	u.resizeGroup(resize)
 	return synchronous && len(resize.release) == 0 && resize.grow.Len() == 0, leftFailed
+}
+
+func (u groupUpdate) updateGroupMetadataOnly(diags *diag.Diagnostics) (synchronous, leftFailed bool) {
+	synchronous, leftFailed = u.patchGroupMetadata(diags)
+	if u.changed && !leftFailed && !synchronous && !diags.HasError() {
+		_, settled := u.group.settleAfterChange(u.ctx, groupScaleAttempt{})
+		diags.Append(settled...)
+	}
+	return synchronous, leftFailed
+}
+
+// admitPools makes the plan's pool checks again before the first write.
+func (u groupUpdate) admitPools(group *instancegroup.Group, want, prior map[string]int64, requireBounds bool) bool {
+	var found diag.Diagnostics
+	held := group.DesiredPoolSizes()
+	for _, id := range addedPoolIDs(want, prior) {
+		if _, ok := groupPool(group, id); !ok {
+			addNoPoolError(&found, u.group.held.id, id, held)
+		}
+	}
+	if !found.HasError() {
+		have := map[string]int64{}
+		for id := range want {
+			if size, managed := prior[id]; managed {
+				have[id] = size
+			} else if size, there := held[id]; there {
+				have[id] = size
+			}
+		}
+		// A resize on its own can let the platform check the bounds.
+		// A metadata or release request can have changed the group first.
+		found.Append(refusePoolBounds(u.ctx, u.group.r.meta, u.target.region, u.prior.ClusterTypeResolved.ValueString(), poolResizeCounts{want: want, have: have}, "size", requireBounds)...)
+	}
+	u.resp.Diagnostics.Append(explained(found, "This apply sent nothing that changes the instance group.")...)
+	return !found.HasError()
 }

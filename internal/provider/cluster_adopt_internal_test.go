@@ -96,20 +96,3 @@ func TestOnlyNormalPlansReplaceForADifferentClusterType(t *testing.T) {
 		}
 	}
 }
-
-func TestOnlyNormalPlansRefuseALowerStorageCeiling(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	for _, adopt := range []bool{false, true} {
-		cfg := testClusterState(t, "c1", "/v1/regions/test/compute/cluster-types/test")
-		if d := cfg.SetAttribute(ctx, path.Root(adoptOnlyAttribute), types.BoolValue(adopt)); d.HasError() {
-			t.Fatal(d)
-		}
-		req := planmodifier.Int64Request{Config: tfsdk.Config(cfg), StateValue: types.Int64Value(100), PlanValue: types.Int64Value(50)}
-		resp := planmodifier.Int64Response{PlanValue: req.PlanValue}
-		neverLowered{}.PlanModifyInt64(ctx, req, &resp)
-		if resp.Diagnostics.HasError() == adopt {
-			t.Errorf("adopt_only = %v: got %v", adopt, resp.Diagnostics)
-		}
-	}
-}

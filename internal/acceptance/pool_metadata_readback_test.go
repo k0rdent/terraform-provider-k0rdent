@@ -12,7 +12,7 @@ import (
 // pool first appears with no labels. The pool keeps those through the step to
 // version 3, whose default is `role = "v3"`. Sets equal to version 2's write
 // nothing and plan and apply cleanly; sets equal only to version 3's are
-// refused at plan, since the pool would never get them.
+// refused at apply, since the pool would never get them.
 func TestAccCluster_PoolMetadataUpgradeAddsAPoolAtItsFirstVersion(t *testing.T) {
 	fakeOnly(t, "it uses a fake type whose second version adds a pool and third relabels it")
 	t.Parallel()
@@ -34,11 +34,12 @@ func TestAccCluster_PoolMetadataUpgradeAddsAPoolAtItsFirstVersion(t *testing.T) 
 				"node_pool = {", "node_pool = {\n    system = { node_count = 1, labels = "+tc.labels+", taints = [] }", 1))
 			code, out, writes := p.command("plan", "-out=route.tfplan", "-detailed-exitcode")
 			if tc.refused {
-				if code != 1 || len(writes) != 0 || !strings.Contains(out, "pool the upgrade adds") {
-					t.Fatalf("the upgrade plan exited %d and sent %v, want a refusal for the added pool:\n%s", code, writes, out)
+				if code != 2 || len(writes) != 0 || !strings.Contains(out, "pool the upgrade adds") {
+					t.Fatalf("the upgrade plan exited %d and sent %v, want a warning about the added pool:\n%s", code, writes, out)
 				}
-				// Destroy plans the configuration it's given.
-				p.config(base)
+				if code, out, writes = p.command("apply", "route.tfplan"); code != 1 || len(writes) != 0 || !strings.Contains(out, "pool the upgrade adds") {
+					t.Fatalf("the upgrade exited %d and sent %v, want a refusal for the added pool:\n%s", code, writes, out)
+				}
 				return
 			}
 			if code != 2 {

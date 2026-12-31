@@ -65,7 +65,10 @@ that pool and leaves its hosts in place. When you add an entry for a pool
 the group already has, the provider compares the requested size with the
 live size. An equal size adopts the pool without a write. Growth scales
 the pool in place. Shrinking a pool replaces the whole group and requires
-`allow_replace = true`. Naming a pool the group lacks fails the plan.
+`allow_replace = true`. Adding a pool the existing group lacks warns at plan
+and fails at apply for an in-place update. If the same change shrinks a pool
+Terraform already manages, the missing pool is an error at plan, including
+during destroy planning.
 
 ### 6. A file store's capacity isn't a hard limit
 
@@ -568,6 +571,9 @@ so a refusal at apply would come after the delete.
 
 - A change that replaces a cluster, instance group, file store, subnet,
   network or project, without `allow_replace = true`
+- A replacement of a cluster or instance group with `allow_replace = true`, if
+  the new ClusterType doesn't allow the pool counts, labels, or taints, or a new
+  SSH user has no keys
 - A smaller `capacity_gib` on a file store, unless its last change failed
 - A new `url` or `event_types` on a webhook subscription whose configuration
   has no `secret_wo`
@@ -606,8 +612,22 @@ because Terraform validates the configuration first. `-refresh=false` doesn't
 help there. Restore a valid reference, or remove the resource block and then
 run the destroy.
 
-A cluster's `cluster_type` version change is made in place, so its refusal
-waits for the apply and doesn't stop a destroy.
+A change that's made in place doesn't stop a destroy. The plan warns, and the
+apply refuses the whole change before it sends anything for that object. On an
+existing cluster or instance group, that covers:
+
+- A pool count the ClusterType doesn't allow, or a pool it doesn't have
+- A lower `storage_ceiling_gib`
+- Pool labels or taints the cluster can't take, including a reserved key
+- A `cluster_type` version the cluster can't move to
+
+The same goes for a cluster whose create failed and for a tainted one, when the
+replacement can't use those pool counts, labels, or taints. The apply then
+deletes nothing and keeps the row.
+
+If you force a replacement with `-replace` or `replace_triggered_by`, the plan is
+refused when the replacement can't use those pool counts, labels, or taints. The
+delete would come before the create fails.
 
 ## A VPC read after an interrupted destroy
 

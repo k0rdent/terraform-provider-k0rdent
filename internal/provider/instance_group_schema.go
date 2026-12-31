@@ -84,7 +84,7 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 					"release specific deprovisioned hosts in place. " +
 					"The plan compares a newly listed " +
 					"pool with its size on the platform. An unchanged size sends nothing. A larger size scales the " +
-					"pool, and a smaller size requires a named shrink or replacement. A pool the group doesn't have fails the plan. " +
+					"pool, and a smaller size requires a named shrink or replacement. The plan warns about a pool the group doesn't have, and the apply refuses it. " +
 					"Create a pool at a positive size if you expect to grow it. A pool created at zero has no " +
 					"reservation to extend. The API can reserve hosts again after a pool has been drained, " +
 					"except when the group counts against organization limits. " +

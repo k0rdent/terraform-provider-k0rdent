@@ -37,6 +37,8 @@ type replacementMark struct {
 	Users    bool   `json:"users,omitempty"`
 	// Refused is why the create doesn't take that object over.
 	Refused createRefusal `json:"refused"`
+	// Unfit is why the platform would refuse the create itself.
+	Unfit createRefusal `json:"unfit,omitzero"`
 }
 
 var replacementKey = privateKey[replacementMark]{"replacement", "the name of the new object"}
@@ -81,6 +83,8 @@ type nameView struct {
 	blocked func(ctx context.Context, next, own plannedID, needs string) (createRefusal, error)
 	// unmet says why the platform wouldn't make the object, whatever its name.
 	unmet func(ctx context.Context, next plannedID, needs string) (createRefusal, error)
+	// unfit says why the platform would refuse a create with this configuration.
+	unfit func(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config) createRefusal
 	// unmetAtApply checks requirements only before the replacement deletes the old object.
 	unmetAtApply func(ctx context.Context, next plannedID, needs string) (createRefusal, error)
 	parentCheck  *replacementParent
@@ -161,6 +165,9 @@ func (v nameView) mark(ctx context.Context, req resource.ModifyPlanRequest, resp
 	case known:
 		mark = replacementMark{Region: next.region, Project: next.project, Parent: next.parent, ID: next.id,
 			Needs: v.needsOf(ctx, resp.Plan, req.Config, next), ParentCreated: v.createsParent(next)}
+		if v.unfit != nil {
+			mark.Unfit = v.unfit(ctx, resp.Plan, req.Config)
+		}
 		if seen.live.found {
 			v.judge(ctx, &mark, req, resp, seen)
 		}
@@ -442,6 +449,9 @@ func (v nameView) inTheWay(ctx context.Context, mark replacementMark, own planne
 	}
 	if err != nil || !why.none() || takesOver {
 		return why, err
+	}
+	if !mark.Unfit.none() {
+		return mark.Unfit, nil
 	}
 	if v.unmetAtApply != nil && mark.Needs != "" {
 		if why, err := v.unmetAtApply(ctx, next, mark.Needs); err != nil || !why.none() {

@@ -53,6 +53,7 @@ output "worker_pools" {
 
 ### Optional
 
+- `allow_unavailable` (Boolean) Warn and return null details if the version cannot be read. Use `self_link` to check whether the read succeeded. This lets a resource precondition require the result for plan and apply while allowing destroy to proceed. The default is false.
 - `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only

@@ -114,12 +114,16 @@ func planCeiling(t *testing.T, state, config types.Int64) planmodifier.Int64Resp
 	return resp
 }
 
-func TestLoweringTheStorageCeilingIsRefusedAtPlan(t *testing.T) {
-	resp := planCeiling(t, types.Int64Value(500), types.Int64Value(100))
-	if !resp.Diagnostics.HasError() {
-		t.Fatal("lowering the ceiling planned")
+func TestLoweringTheStorageCeilingWarnsAtPlan(t *testing.T) {
+	prior, next := clusterValues(verRef(1), verRef(1), 2, "active"), clusterValues(verRef(1), verRef(1), 2, "active")
+	prior["storage_ceiling_gib"] = tftypes.NewValue(tftypes.Number, 500)
+	next["storage_ceiling_gib"] = tftypes.NewValue(tftypes.Number, 100)
+	api := &upgradeAPI{bound: 1, workers: 2, state: "active", ceiling: 500}
+	planned := planWith(t, testClusterMeta(t, api.serve(t).URL, time.Minute), prior, next)
+	if planned.Diagnostics.HasError() || planned.Diagnostics.WarningsCount() != 1 {
+		t.Fatalf("lowering the ceiling should only warn: %v", planned.Diagnostics)
 	}
-	text := resp.Diagnostics.Errors()[0].Summary() + "\n" + resp.Diagnostics.Errors()[0].Detail()
+	text := planned.Diagnostics.Warnings()[0].Summary() + "\n" + planned.Diagnostics.Warnings()[0].Detail()
 	for _, want := range []string{"lowered", "500", "100"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic does not say %q:\n%s", want, text)
@@ -134,7 +138,7 @@ func TestLoweringTheStorageCeilingIsRefusedAtPlan(t *testing.T) {
 	}
 	// Left out of configuration, the ceiling the cluster has stays: nothing
 	// can lower or clear it.
-	resp = planCeiling(t, types.Int64Value(500), types.Int64Null())
+	resp := planCeiling(t, types.Int64Value(500), types.Int64Null())
 	if resp.Diagnostics.HasError() || resp.PlanValue.ValueInt64() != 500 {
 		t.Errorf("removed from configuration: plan %s, %v", resp.PlanValue, resp.Diagnostics)
 	}

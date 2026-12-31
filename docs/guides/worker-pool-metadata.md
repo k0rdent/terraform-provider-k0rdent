@@ -121,7 +121,7 @@ Later steps keep those defaults. When you upgrade from version 1 to 3, a pool th
 keeps version 2's defaults even if version 3 has different defaults.
 
 During an upgrade, a pool missing from a read counts as new only if the cluster's current ClusterType version doesn't list it.
-The plan refuses another set of labels or taints in the apply that adds the pool.
+In the apply that adds the pool, another set of labels or taints is refused. The plan warns about it, and the apply sends nothing.
 The upgrade can't carry those sets, so the pool's first nodes would join without them.
 Sets that equal the defaults need no write and can plan with the upgrade.
 Examples are `{}` and `[]` for a pool with no defaults.
@@ -144,10 +144,13 @@ A saved plan that only scales sends no labels or taints.
 ## What the plan refuses
 
 The plan refuses null label values and keys or values that Kubernetes refuses.
-It also refuses keys reserved for Kubernetes or the platform's machines.
 A pool can have up to 64 labels and 32 taints. Two taints can't share a key and effect.
 If the platform refuses a set, the apply shows the platform's reason.
 
+The checks below fail the plan of a new or replaced cluster. For a change to an existing cluster the plan only warns,
+and the apply refuses the whole change before it sends anything. `terraform destroy` still works with that configuration.
+
+Keys reserved for Kubernetes or the platform's machines are refused.
 When the plan can read the ClusterType, it refuses labels or taints on pools other than worker pools
 and on a ClusterType without Kubernetes. For a pool an upgrade adds, it allows only the defaults
 from the first version that lists the pool on the upgrade path.

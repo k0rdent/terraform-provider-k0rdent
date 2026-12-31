@@ -123,11 +123,21 @@ func (r *clusterResource) planClusterRecovery(ctx context.Context, req resource.
 	policy := failedCreatePlanPolicy{onFailed: onFailed, onCreateTimeout: onCreateTimeout, window: window, wait: wait,
 		groupsAdvice: r.plannedGroupsAdvice(ctx, req, resp, id.ValueString())}
 	v := policy.planCreateVerdict(id.ValueString(), remoteDetail, failure, event, record)
+	r.planVerdict(ctx, req, resp, v, record.failed())
+}
+
+func (r *clusterResource) planVerdict(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, v createVerdict, failedCreate bool) {
+	if v.replace && r.keepsFailedCreate(ctx, req, resp) {
+		return
+	}
 	resp.Diagnostics.Append(v.diagnostics...)
 	if v.replace {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, failedCreateReplacementPath, types.StringUnknown())...)
 		resp.RequiresReplace = append(resp.RequiresReplace, failedCreateReplacementPath)
 	} else if v.resume {
+		if failedCreate {
+			r.warnRefusedResumeEdit(ctx, req, resp)
+		}
 		planClusterWait(ctx, req, resp, failedState)
 	}
 }

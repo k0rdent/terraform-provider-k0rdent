@@ -42,6 +42,9 @@ func groupProtocol(t *testing.T, wire http.RoundTripper, timeout time.Duration) 
 	pool := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"size": tftypes.Number}}
 	return func(config groupConfig) *protocolRun {
 		cfg := opsGroup("active")
+		if _, resize := wire.(*resizePlatform); resize {
+			cfg["cluster_type_resolved"] = str(resizeClusterType)
+		}
 		delete(cfg, "ssh_access")
 		cfg["uid"] = str(identityHeld)
 		pools := make(map[string]tftypes.Value, len(config.sizes))

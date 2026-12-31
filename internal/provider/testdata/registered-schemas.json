@@ -1061,6 +1061,18 @@
     },
     "k0rdent_cluster_type_version": {
       "Attributes": {
+        "allow_unavailable": {
+          "Computed": false,
+          "DeprecationMessage": "",
+          "Description": "",
+          "Kind": "BoolAttribute",
+          "MarkdownDescription": "Warn and return null details if the version cannot be read. Use `self_link` to check whether the read succeeded. This lets a resource precondition require the result for plan and apply while allowing destroy to proceed. The default is false.",
+          "Optional": true,
+          "Required": false,
+          "Sensitive": false,
+          "Type": "basetypes.BoolType",
+          "Validators": []
+        },
         "cluster_type": {
           "Computed": false,
           "DeprecationMessage": "",
@@ -1394,7 +1406,7 @@
       "Description": "",
       "Kind": "Schema",
       "MarkdownDescription": "One version of a ClusterType, as it was at that version.\n\nThe difference from `k0rdent_cluster_type` is that this reads a named version rather than the latest, and its `self_link` is version-scoped. A cluster created against that link stays on this version when a newer one is published. The head link can resolve to a later version.",
-      "Type": "types.ObjectType[\"cluster_type\":basetypes.StringType, \"control_plane_type\":basetypes.StringType, \"description\":basetypes.StringType, \"display_name\":basetypes.StringType, \"k0s_network_provider\":basetypes.StringType, \"kubernetes_version\":basetypes.StringType, \"network_operator_profile\":basetypes.StringType, \"node_pools\":types.ListType[types.ObjectType[\"display_name\":basetypes.StringType, \"id\":basetypes.StringType, \"labels\":types.MapType[basetypes.StringType], \"machine_type\":basetypes.StringType, \"node_count_default\":basetypes.Int64Type, \"node_count_max\":basetypes.Int64Type, \"node_count_min\":basetypes.Int64Type, \"role\":basetypes.StringType, \"taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]]]], \"region\":basetypes.StringType, \"self_link\":basetypes.StringType, \"status\":basetypes.StringType, \"version\":basetypes.Int64Type, \"version_id\":basetypes.StringType]"
+      "Type": "types.ObjectType[\"allow_unavailable\":basetypes.BoolType, \"cluster_type\":basetypes.StringType, \"control_plane_type\":basetypes.StringType, \"description\":basetypes.StringType, \"display_name\":basetypes.StringType, \"k0s_network_provider\":basetypes.StringType, \"kubernetes_version\":basetypes.StringType, \"network_operator_profile\":basetypes.StringType, \"node_pools\":types.ListType[types.ObjectType[\"display_name\":basetypes.StringType, \"id\":basetypes.StringType, \"labels\":types.MapType[basetypes.StringType], \"machine_type\":basetypes.StringType, \"node_count_default\":basetypes.Int64Type, \"node_count_max\":basetypes.Int64Type, \"node_count_min\":basetypes.Int64Type, \"role\":basetypes.StringType, \"taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]]]], \"region\":basetypes.StringType, \"self_link\":basetypes.StringType, \"status\":basetypes.StringType, \"version\":basetypes.Int64Type, \"version_id\":basetypes.StringType]"
     },
     "k0rdent_cluster_type_versions": {
       "Attributes": {
@@ -11829,7 +11841,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "MapNestedAttribute",
-          "MarkdownDescription": "Host counts per pool, keyed by the ClusterType node pool's id.\n\nAs on a cluster, this is a **sparse override set**, not the full pool list. The platform creates every pool on the bound ClusterType version. Omit a pool to use its default size. Supply a size for every pool whose `node_count_default` is null. Only the pools named here are in state and drift-checked. The `k0rdent_instance_group` data source's `node_pools` lists them all.\n\nGrowing a pool scales in place. A count-only decrease requires guarded replacement because the API's scale-down request needs specific instance IDs. Set `release_instances` on this resource to release specific deprovisioned hosts in place. The plan compares a newly listed pool with its size on the platform. An unchanged size sends nothing. A larger size scales the pool, and a smaller size requires a named shrink or replacement. A pool the group doesn't have fails the plan. Create a pool at a positive size if you expect to grow it. A pool created at zero has no reservation to extend. The API can reserve hosts again after a pool has been drained, except when the group counts against organization limits. Removing a pool from this map stops managing it and leaves it on the group. An import reads every pool, so a configuration that names fewer plans an update that drops the rest from state.\n\nA scale waits, within the `update` timeout, while another operation on the group finishes or its quota accounting settles. The platform can't scale a pool when its desired size differs from the hosts it holds. If a scale adds only some of its hosts, apply again. The provider sets the desired size to the number held, which provisions nothing, then grows from there. To keep the hosts already held, set the size to that number. **Known gap.** The platform exposes the machine type by name only. To choose a pool for its hardware, write the pool ID as a literal. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Can force replacement** (needs `allow_replace = true`): replaced when a pool shrinks without named instances, and scaled in place when a pool grows. **Constraints:** Must name at least one pool. Each pool id must use lowercase letters, digits and hyphens. Start with a letter. End with a letter or digit. Use at most 63 characters.",
+          "MarkdownDescription": "Host counts per pool, keyed by the ClusterType node pool's id.\n\nAs on a cluster, this is a **sparse override set**, not the full pool list. The platform creates every pool on the bound ClusterType version. Omit a pool to use its default size. Supply a size for every pool whose `node_count_default` is null. Only the pools named here are in state and drift-checked. The `k0rdent_instance_group` data source's `node_pools` lists them all.\n\nGrowing a pool scales in place. A count-only decrease requires guarded replacement because the API's scale-down request needs specific instance IDs. Set `release_instances` on this resource to release specific deprovisioned hosts in place. The plan compares a newly listed pool with its size on the platform. An unchanged size sends nothing. A larger size scales the pool, and a smaller size requires a named shrink or replacement. The plan warns about a pool the group doesn't have, and the apply refuses it. Create a pool at a positive size if you expect to grow it. A pool created at zero has no reservation to extend. The API can reserve hosts again after a pool has been drained, except when the group counts against organization limits. Removing a pool from this map stops managing it and leaves it on the group. An import reads every pool, so a configuration that names fewer plans an update that drops the rest from state.\n\nA scale waits, within the `update` timeout, while another operation on the group finishes or its quota accounting settles. The platform can't scale a pool when its desired size differs from the hosts it holds. If a scale adds only some of its hosts, apply again. The provider sets the desired size to the number held, which provisions nothing, then grows from there. To keep the hosts already held, set the size to that number. **Known gap.** The platform exposes the machine type by name only. To choose a pool for its hardware, write the pool ID as a literal. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Can force replacement** (needs `allow_replace = true`): replaced when a pool shrinks without named instances, and scaled in place when a pool grows. **Constraints:** Must name at least one pool. Each pool id must use lowercase letters, digits and hyphens. Start with a letter. End with a letter or digit. Use at most 63 characters.",
           "NestedObject": {
             "Attributes": {
               "size": {
@@ -12610,7 +12622,7 @@
                 "DeprecationMessage": "",
                 "Description": "",
                 "Kind": "MapAttribute",
-                "MarkdownDescription": "Kubernetes labels this worker pool's nodes register with. Left out, the provider sends none and reads the pool's labels without planning a change. A new cluster's pool then takes its ClusterType's defaults, and a cluster that the apply takes over keeps its own. Set, Terraform owns the pool's whole set, and `{}` removes them all. Removing the argument leaves the labels as they are. A change is made in place. See [Pool labels and taints](#pool-labels-and-taints). Labels require a ClusterTemplate built with the `cluster-nico` chart 0.11.2 or later. **Constraints:** Map must contain at most 64 elements. Each key uses Kubernetes label key syntax, and isn't reserved for the platform or refused to a node. No value is null. Each value uses Kubernetes label value syntax.",
+                "MarkdownDescription": "Kubernetes labels this worker pool's nodes register with. Left out, the provider sends none and reads the pool's labels without planning a change. A new cluster's pool then takes its ClusterType's defaults, and a cluster that the apply takes over keeps its own. Set, Terraform owns the pool's whole set, and `{}` removes them all. Removing the argument leaves the labels as they are. A change is made in place. A key that's reserved for the platform, or that a node can't register with, is refused. See [Pool labels and taints](#pool-labels-and-taints). Labels require a ClusterTemplate built with the `cluster-nico` chart 0.11.2 or later. **Constraints:** Map must contain at most 64 elements. Each key uses Kubernetes label key syntax. No value is null. Each value uses Kubernetes label value syntax.",
                 "Optional": true,
                 "PlanModifiers": [
                   {
@@ -12627,8 +12639,8 @@
                     "MarkdownDescription": "map must contain at most 64 elements"
                   },
                   {
-                    "Description": "each key uses Kubernetes label key syntax, and isn't reserved for the platform or refused to a node",
-                    "MarkdownDescription": "each key uses Kubernetes label key syntax, and isn't reserved for the platform or refused to a node"
+                    "Description": "each key uses Kubernetes label key syntax",
+                    "MarkdownDescription": "each key uses Kubernetes label key syntax"
                   },
                   {
                     "Description": "no value is null",
@@ -12692,7 +12704,7 @@
                       "DeprecationMessage": "",
                       "Description": "",
                       "Kind": "StringAttribute",
-                      "MarkdownDescription": "Taint key, in Kubernetes label key syntax. **Constraints:** String length must be at most 317. Use Kubernetes label key syntax. An optional prefix is a DNS subdomain of at most 253 characters, then `/`. The name is 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit. Isn't a key Kubernetes or the platform sets itself.",
+                      "MarkdownDescription": "Taint key, in Kubernetes label key syntax. A key that Kubernetes or the platform sets itself is refused. **Constraints:** String length must be at most 317. Use Kubernetes label key syntax. An optional prefix is a DNS subdomain of at most 253 characters, then `/`. The name is 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit. Keeps an optional prefix within 253 characters.",
                       "Optional": false,
                       "PlanModifiers": [],
                       "Required": true,
@@ -12708,8 +12720,8 @@
                           "MarkdownDescription": "Use Kubernetes label key syntax. An optional prefix is a DNS subdomain of at most 253 characters, then `/`. The name is 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit."
                         },
                         {
-                          "Description": "isn't a key Kubernetes or the platform sets itself",
-                          "MarkdownDescription": "isn't a key Kubernetes or the platform sets itself"
+                          "Description": "keeps an optional prefix within 253 characters",
+                          "MarkdownDescription": "keeps an optional prefix within 253 characters"
                         }
                       ],
                       "WriteOnly": false
@@ -13112,16 +13124,12 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "Int64Attribute",
-          "MarkdownDescription": "Storage the cluster declares, in GiB. It's charged against the organization's and the project's `storage_gib` quota, and isn't enforced on the storage array. From 1 to 1048576.\n\nIt can be raised in place and never lowered: a lower value is refused at plan time, since the platform refuses it too. Left out, the cluster keeps whatever ceiling it has, and removing it from configuration doesn't clear it. The provider sends an increase once the cluster is `active`. If the API refuses it while the cluster or its quota accounting settles, the provider retries after the cluster settles. A raise past a quota is refused with the amount that would be admitted. **Constraints:** Value must be between 1 and 1048576.",
+          "MarkdownDescription": "Storage the cluster declares, in GiB. It's charged against the organization's and the project's `storage_gib` quota, and isn't enforced on the storage array. From 1 to 1048576.\n\nIt can be raised in place and never lowered: the plan warns about a lower value, and the apply refuses it, as the platform does. Left out, the cluster keeps whatever ceiling it has, and removing it from configuration doesn't clear it. The provider sends an increase once the cluster is `active`. If the API refuses it while the cluster or its quota accounting settles, the provider retries after the cluster settles. A raise past a quota is refused with the amount that would be admitted. **Constraints:** Value must be between 1 and 1048576.",
           "Optional": true,
           "PlanModifiers": [
             {
               "Description": "Once set, the value of this attribute in state will not change.",
               "MarkdownDescription": "Once set, the value of this attribute in state will not change."
-            },
-            {
-              "Description": "The storage ceiling can be raised and never lowered.",
-              "MarkdownDescription": "The storage ceiling can be raised and never lowered."
             }
           ],
           "Required": false,
