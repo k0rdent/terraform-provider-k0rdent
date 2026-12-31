@@ -2,7 +2,9 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -337,5 +339,65 @@ func TestAKeptFailureIsNeverWaitedOn(t *testing.T) {
 		if strings.Contains(text, waits) == kept || strings.Contains(text, "It changed since the plan, so plan again.") != kept {
 			t.Errorf("on_failed = %q: %s", policy, text)
 		}
+	}
+}
+
+func TestFailedClusterTakeoverReportsARefusedFinalRead(t *testing.T) {
+	for status, next := range map[int]string{
+		http.StatusForbidden:           "Check that this credential can read the cluster",
+		http.StatusNotFound:            "the next apply creates it",
+		http.StatusInternalServerError: "Apply again later",
+	} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var last atomic.Int32
+			wire := retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodGet || req.URL.Query().Get("includeStages") != "true" {
+					t.Errorf("unexpected request: %s %s", req.Method, req.URL)
+				}
+				last.Add(1)
+				reply := httptest.NewRecorder()
+				writeTestError(t, reply, status, "read refused")
+				return reply.Result(), nil
+			})
+			meta := resendMetaWithTransport(t, "https://example.test", wire)
+			h := heldCluster{client: meta.Client, target: clusterTarget{region: "test", project: "test"}, id: "c1"}
+			create := clusterCreate{r: withMeta(&clusterResource{}, meta), observed: &clusterCreateObservation{uid: identityHeld}}
+			got := create.finishFailedTakeover(t.Context(), h, createVerdict{failure: "the cluster failed"}, failedClusterWait{})
+			if !got.clear || !got.diagnostics.HasError() || last.Load() != 1 {
+				t.Fatalf("want one read and an error with no state, got %d reads and %+v", last.Load(), got)
+			}
+			detail := diagText(got.diagnostics)
+			if strings.Contains(detail, "doesn't show whether") {
+				t.Errorf("the diagnostic assumes the read succeeded: %s", detail)
+			}
+			containsAll(t, "the takeover", detail, "Could not read the failed cluster", fmt.Sprint(status), "read refused", "No state was recorded",
+				"reported it as failed: the cluster failed", next)
+			if status == http.StatusNotFound && strings.Contains(detail, "on_failed") {
+				t.Errorf("the diagnostic offers to keep a cluster that's gone: %s", detail)
+			}
+		})
+	}
+}
+
+func TestFailedClusterPlanDoesNotPromiseToWaitForAResize(t *testing.T) {
+	wire := retryTransportFunc(func(_ *http.Request) (*http.Response, error) {
+		reply := httptest.NewRecorder()
+		writeTestError(t, reply, http.StatusNotFound, "not found")
+		return reply.Result(), nil
+	})
+	meta := resendMetaWithTransport(t, "https://example.test", wire)
+	r := withMeta(&clusterResource{}, meta)
+	prior := clusterValues(verRef(2), verRef(2), 2, failedState)
+	raw, schema := testValue(t, r, prior)
+	prior[nameNodePool] = workersValue(3)
+	proposed, _ := testValue(t, r, prior)
+	plan := tfsdk.Plan{Raw: proposed, Schema: schema.Schema}
+	req := resource.ModifyPlanRequest{Config: tfsdk.Config(plan), Plan: plan, State: tfsdk.State{Raw: raw, Schema: schema.Schema}}
+	resp := resource.ModifyPlanResponse{Plan: plan}
+	r.planClusterRecovery(t.Context(), req, &resp, identityHeld, createRecord{TokenSent: true})
+	detail := diagText(resp.Diagnostics)
+	if resp.Diagnostics.HasError() || strings.Contains(detail, "waits up to") || strings.Contains(detail, "wait again") ||
+		!strings.Contains(detail, "once the cluster is active") {
+		t.Fatalf("unexpected resize warning: %s", detail)
 	}
 }

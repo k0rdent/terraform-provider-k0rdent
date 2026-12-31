@@ -119,7 +119,8 @@ var instanceGroupStates = stateKind[instancegroup.Group]{
 	long:     true,
 	deleting: string(k0rdent.InstanceGroupStateDeleting),
 	// A delete of a creating group cancels the create, so only an updating one is waited out.
-	busy: []string{string(k0rdent.InstanceGroupStateUpdating)},
+	busy:             []string{string(k0rdent.InstanceGroupStateUpdating)},
+	waitsOutRefusals: true,
 	released: []string{string(k0rdent.InstanceGroupStateDeleting), string(k0rdent.InstanceGroupStateFailed),
 		string(k0rdent.InstanceGroupStateDeleted)},
 	state: func(g instancegroup.Group) (string, bool) {

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -95,6 +97,34 @@ func (d *clusterDelete) reportRefused(ctx context.Context) {
 	})
 }
 
+// afterRefusal adds what the platform said to an earlier delete to an error that
+// ended the destroy later.
+func (d *clusterDelete) afterRefusal(ctx context.Context, later diag.Diagnostics) {
+	if d.refused.HTTP == nil {
+		if deleteCutOff(ctx) {
+			d.diags.Append(explained(later, "The platform didn't answer the delete request before the run stopped. The cluster may still be deleting. "+deleteCommandAdvice)...)
+			return
+		}
+		d.diags.Append(later...)
+		return
+	}
+	said := ""
+	if deleteCutOff(ctx) {
+		said = "The platform didn't answer the last delete request before this apply stopped, so the request may already have taken effect. " + deleteCommandAdvice + "\n\n"
+	}
+	d.diags.Append(explained(later, said+d.earlierRefusal())...)
+}
+
+func (d *clusterDelete) earlierRefusal() string {
+	var refused diag.Diagnostics
+	addAPIError(&refused, opDeleteCluster, d.refused.HTTP, d.refused.Body, nil)
+	var said string
+	for _, r := range refused {
+		said += "An earlier delete was refused. " + r.Detail()
+	}
+	return said
+}
+
 func (d *clusterDelete) send(ctx context.Context) deleteNext {
 	answer, sendErr := managedWrite(ctx, func(ctx context.Context) (behavior.Response, error) {
 		return d.r.meta.clusterScope().Client.DeleteCluster(ctx, d.h.target.region, d.h.target.project, d.h.id)
@@ -112,9 +142,16 @@ func (d *clusterDelete) send(ctx context.Context) deleteNext {
 	}
 	switch {
 	case err != nil:
-		reportDeleteAnswer(ctx, d.diags, nameCluster, err, func() {
-			addAPIError(d.diags, opDeleteCluster, nil, nil, err)
-		})
+		var later diag.Diagnostics
+		if reportDeleteAnswer(ctx, &later, nameCluster, err, func() {
+			addAPIError(&later, opDeleteCluster, nil, nil, err)
+			d.afterRefusal(ctx, later)
+		}) {
+			if deleteCutOff(ctx) && d.refused.HTTP != nil {
+				later = explained(later, d.earlierRefusal())
+			}
+			d.diags.Append(later...)
+		}
 		return deleteNextStop
 	case isNotFound(resp, raw):
 		return deleteNextStop
@@ -146,6 +183,9 @@ func (d *clusterDelete) confirmUnanswered(ctx context.Context, answer *http.Resp
 	case current.state == k0rdent.ClusterStateDeleting:
 		return deleteNextWait, true
 	case settled && d.asked+1 < maxDeleteAsks:
+		if d.pauseUnanswered(ctx, answer) != nil {
+			return deleteNextStop, false
+		}
 		d.asked++
 		return deleteNextAsk, true
 	case settled:
@@ -161,11 +201,37 @@ func (d *clusterDelete) confirmUnanswered(ctx context.Context, answer *http.Resp
 	return deleteNextStop, false
 }
 
+// pauseUnanswered gives the gateway time to recover, so a short outage doesn't
+// use up every ask. The next send reads the cluster again first. Half of the
+// time left stays for that send and its answer, so a Retry-After beyond it isn't
+// waited out.
+func (d *clusterDelete) pauseUnanswered(ctx context.Context, answer *http.Response) error {
+	pause, after := backoffCeiling(d.r.meta.Wait, d.asked, time.Minute), time.Duration(0)
+	if answer != nil {
+		after, _ = retryAfter(answer.Header, time.Now())
+	}
+	if deadline, bounded := ctx.Deadline(); bounded {
+		half := time.Until(deadline) / 2
+		if after > half {
+			after = 0
+		}
+		pause = min(pause, half)
+	}
+	pause = max(pause, after)
+	return sleepOrCancel(ctx, pause)
+}
+
 func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	current, err := d.read(ctx)
 	if err != nil {
 		reportDeleteOutcome(ctx, d.diags, nameCluster, err, func() {
-			addWaitError(d.diags, "Could not read the cluster after the platform refused to delete it", err)
+			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+				addWaitError(d.diags, "Could not read the cluster after the platform refused to delete it", err)
+				return
+			}
+			var later diag.Diagnostics
+			addWaitError(&later, summaryClusterNotDeleted, err)
+			d.afterRefusal(ctx, later)
 		})
 		return deleteNextStop
 	}
@@ -176,7 +242,15 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	case deleteWaits:
 		return deleteNextWait
 	case deleteAsksAgain:
-		d.asked++
+		if !refusalClears(d.refused.HTTP, d.refused.Body) {
+			d.asked++
+			break
+		}
+		if pauseRefusedDelete(ctx, d.r.meta.Wait, d.waits, d.refused.HTTP) != nil {
+			d.reportRefused(ctx)
+			return deleteNextStop
+		}
+		d.waits++
 	case deleteGivesUp:
 		d.reportRefused(ctx)
 		return deleteNextStop

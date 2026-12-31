@@ -15,6 +15,8 @@ type deleteAnswers struct {
 	mu   sync.Mutex
 	sent int
 	lost []lostDeleteAnswer
+	// cutOff is the attempt that the end of the context left without an answer.
+	cutOff int
 }
 
 type lostDeleteAnswer struct {
@@ -57,12 +59,32 @@ func noteDeleteAnswer(ctx context.Context, req *http.Request, resp *http.Respons
 	seen.mu.Lock()
 	defer seen.mu.Unlock()
 	seen.sent++
+	if ctx.Err() != nil && err != nil {
+		seen.cutOff = seen.sent
+		// Other resources keep their existing cutoff diagnostics.
+		operation, _ := k0rdent.OperationIDFromContext(ctx)
+		if operation != "deleteCluster" {
+			return
+		}
+	}
 	switch {
 	case err != nil && gatewayOrDrop(nil, err):
 		seen.lost = append(seen.lost, lostDeleteAnswer{seen.sent, err.Error()})
 	case err == nil && gatewayOrDrop(resp, nil):
 		seen.lost = append(seen.lost, lostDeleteAnswer{seen.sent, resp.Status})
 	}
+}
+
+// deleteCutOff reports whether the last delete got no answer because the time
+// ran out or the run was stopped.
+func deleteCutOff(ctx context.Context) bool {
+	seen, ok := ctx.Value(deleteAnswersKey{}).(*deleteAnswers)
+	if !ok {
+		return false
+	}
+	seen.mu.Lock()
+	defer seen.mu.Unlock()
+	return seen.cutOff != 0 && seen.cutOff == seen.sent
 }
 
 func lostDeleteAnswers(ctx context.Context, callerReportsLast bool) (listed []string, anyLost bool) {

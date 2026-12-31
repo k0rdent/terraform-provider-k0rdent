@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	vpcapi "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/vpc"
 )
 
@@ -68,7 +69,7 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	resp.Diagnostics.Append(restoreDiags...)
 	if restored {
 		release()
-		if err := r.waitForBinding(ctx, watch); err != nil {
+		if err := r.waitForBinding(ctx, watch); err != nil && !errors.Is(err, k0rdent.ErrNotFound) {
 			addWaitError(&resp.Diagnostics, "The VPC did not settle after its groups were detached", err)
 		}
 	}

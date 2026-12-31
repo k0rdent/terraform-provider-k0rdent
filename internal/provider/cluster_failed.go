@@ -121,7 +121,8 @@ func (r *clusterResource) planClusterRecovery(ctx context.Context, req resource.
 	var onCreateTimeout types.String
 	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreateTimeout)...)
 	policy := failedCreatePlanPolicy{onFailed: onFailed, onCreateTimeout: onCreateTimeout, window: window, wait: wait,
-		groupsAdvice: r.plannedGroupsAdvice(ctx, req, resp, id.ValueString())}
+		groupsAdvice: r.plannedGroupsAdvice(ctx, req, resp, id.ValueString()),
+		resizing:     len(changedClusterPoolCounts(ctx, req, resp)) != 0}
 	v := policy.planCreateVerdict(id.ValueString(), remoteDetail, failure, event, record)
 	r.planVerdict(ctx, req, resp, v, record.failed())
 }
@@ -165,6 +166,7 @@ type failedCreatePlanPolicy struct {
 	window                    time.Duration
 	wait                      time.Duration // The window, cut short by the resource's own timeouts.
 	groupsAdvice              string
+	resizing                  bool
 }
 
 // failedRecoveryLimit is the timeout that stops an apply's wait for a failed
@@ -209,6 +211,10 @@ func (policy failedCreatePlanPolicy) planCreateVerdict(id, remoteDetail string, 
 		what = fmt.Sprintf("The create operation failed. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits until it recovers or stays `failed` for %s after its operation completed. "+
 			"If it stays `failed` that long, the apply fails, and the next plan replaces the cluster while it's still `failed`. "+
 			"If the create timeout ends first, nothing is deleted and the next plan tries again.", shortDuration(policy.window))
+	case policy.resizing:
+		v.diagnostics.AddWarning(summary, redactDiagnosticText(fmt.Sprintf(
+			"The platform reports the cluster `failed`%s. If apply refuses the resize, plan again once the cluster is active.", failure.Detail)))
+		return v
 	default:
 		what = fmt.Sprintf("The provider couldn't confirm that the original create operation failed. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits up to %s for it to recover. If it doesn't, the apply fails and nothing is deleted.", shortDuration(policy.wait))
 	}

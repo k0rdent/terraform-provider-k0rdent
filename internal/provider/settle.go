@@ -59,6 +59,9 @@ type stateKind[T any] struct {
 
 	busy []string
 
+	// waitsOutRefusals sends a settled object's delete again while refusalClears.
+	waitsOutRefusals bool
+
 	released []string
 
 	resource string

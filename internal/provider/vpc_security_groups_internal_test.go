@@ -1652,3 +1652,37 @@ func bindingDetachRace(t *testing.T, change string, reads, posts *atomic.Int32) 
 		writeJSON(w, row)
 	}))
 }
+
+func TestBindingDeleteWhenTheVPCDisappearsAfterDetach(t *testing.T) {
+	for _, service := range []bool{true, false} {
+		name := "gateway 404"
+		if service {
+			name = "service 404"
+		}
+		t.Run(name, func(t *testing.T) {
+			backend := &bindingServer{t: t, groups: []string{"g"}, uid: identityHeld, withDefault: true, posted: make(chan []string, 2)}
+			polls := 0
+			handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/vpcs/v1") && len(backend.posted) != 0 {
+					polls++
+					if service {
+						writeTestError(t, w, http.StatusNotFound, "vpc not found")
+					} else {
+						http.Error(w, "gateway route not found", http.StatusNotFound)
+					}
+					return
+				}
+				backend.ServeHTTP(w, req)
+			})
+			r := withMeta(&vpcSecurityGroupsResource{}, &Meta{Client: testHandlerClient(t, handler), Region: "test", Project: "test",
+				Wait: waitConfig{Timeout: time.Second, Interval: time.Millisecond}})
+			raw, schema := testValue(t, r, bindingValues("v1", "g"))
+			state := tfsdk.State{Raw: raw, Schema: schema.Schema}
+			resp := resource.DeleteResponse{State: state}
+			r.Delete(t.Context(), heldDelete(t, state, identityHeld), &resp)
+			if len(backend.posted) != 1 || polls != 1 || resp.Diagnostics.HasError() == service {
+				t.Fatalf("detach writes=%d, polls=%d, diagnostics=%v", len(backend.posted), polls, resp.Diagnostics)
+			}
+		})
+	}
+}

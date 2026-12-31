@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -311,4 +312,163 @@ func TestADeleteRefusedForAnotherReasonIsStillReported(t *testing.T) {
 	if api.reads != 3 {
 		t.Errorf("%d reads, want the two before the delete and the one that told the refusal apart", api.reads)
 	}
+}
+
+func TestInterruptedClusterDeleteWithoutAnAnswerSaysHowToRetry(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	deletes, goneReads := 0, 0
+	wire := noWaitRetry(retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		reply := httptest.NewRecorder()
+		if req.Method == http.MethodDelete {
+			deletes++
+			if deletes == 1 {
+				cancel()
+				return nil, req.Context().Err()
+			}
+			reply.WriteHeader(http.StatusNoContent)
+		} else if deletes == 2 {
+			goneReads++
+			writeTestError(t, reply, http.StatusNotFound, "not found")
+		} else {
+			writeTestJSON(t, reply, http.StatusOK, map[string]any{"id": "x1", "uid": identityHeld, "state": settledState})
+		}
+		return reply.Result(), nil
+	}))
+	meta := resendMetaWithTransport(t, "https://example.test", wire)
+	meta.Endpoint = "https://example.test"
+	r := withMeta(&clusterResource{}, meta)
+	raw, schema := testValue(t, r, map[string]tftypes.Value{"id": str("x1")})
+	prior := tfsdk.State{Raw: raw, Schema: schema.Schema}
+	req := heldDelete(t, prior, identityHeld)
+	stopped := resource.DeleteResponse{State: prior}
+	r.Delete(ctx, req, &stopped)
+	if !stopped.Diagnostics.HasError() || stopped.State.Raw.IsNull() || deletes != 1 {
+		t.Fatalf("stopped destroy sent %d deletes and left %v: %s", deletes, stopped.State.Raw, diagText(stopped.Diagnostics))
+	}
+
+	retried := resource.DeleteResponse{State: stopped.State}
+	r.Delete(t.Context(), req, &retried)
+	if retried.Diagnostics.HasError() || deletes != 2 || goneReads == 0 {
+		t.Fatalf("retried destroy sent %d deletes and read absence %d times: %s", deletes, goneReads, diagText(retried.Diagnostics))
+	}
+	containsAll(t, "the interrupted destroy", diagText(stopped.Diagnostics), "didn't answer the delete request", "may still be deleting", "terraform destroy")
+}
+
+func TestFirstClusterDeleteCutOffKeepsLostAnswer(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	deletes, afterCancel := 0, 0
+	wire := noWaitRetry(retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if ctx.Err() != nil {
+			afterCancel++
+		}
+		if req.Method == http.MethodDelete {
+			deletes++
+			cancel()
+			return nil, io.EOF
+		}
+		reply := httptest.NewRecorder()
+		writeTestJSON(t, reply, http.StatusOK, map[string]any{"id": "x1", "uid": identityHeld, "state": settledState})
+		return reply.Result(), nil
+	}))
+	meta := resendMetaWithTransport(t, "https://example.test", wire)
+	meta.Endpoint = "https://example.test"
+	r := withMeta(&clusterResource{}, meta)
+	raw, schema := testValue(t, r, map[string]tftypes.Value{"id": str("x1")})
+	prior := tfsdk.State{Raw: raw, Schema: schema.Schema}
+	stopped := resource.DeleteResponse{State: prior}
+	r.Delete(ctx, heldDelete(t, prior, identityHeld), &stopped)
+
+	detail := diagText(stopped.Diagnostics)
+	if !stopped.Diagnostics.HasError() || !stopped.State.Raw.Equal(prior.Raw) || deletes != 1 || afterCancel != 0 {
+		t.Fatalf("stopped destroy sent %d DELETEs and %d requests after cancel, and left %v: %s",
+			deletes, afterCancel, stopped.State.Raw, detail)
+	}
+	containsAll(t, "the unanswered DELETE", detail, "context canceled", "The platform didn't say whether it took the delete", "stays in state", "terraform destroy")
+}
+
+func TestClusterDeleteCutOffAfterRefusalKeepsBothAnswers(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	deletes, afterCancel := 0, 0
+	wire := noWaitRetry(retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if ctx.Err() != nil {
+			afterCancel++
+		}
+		reply := httptest.NewRecorder()
+		if req.Method == http.MethodDelete {
+			deletes++
+			switch deletes {
+			case 1:
+				reply.WriteHeader(http.StatusBadGateway)
+			case 2:
+				writeTestJSON(t, reply, http.StatusConflict, map[string]any{"error": map[string]any{
+					"code": http.StatusConflict, "message": "another operation was finishing", "requestId": "delete-refusal-id",
+				}})
+			case 3:
+				cancel()
+				return nil, io.EOF
+			}
+		} else {
+			writeTestJSON(t, reply, http.StatusOK, map[string]any{"id": "x1", "uid": identityHeld, "state": settledState})
+		}
+		return reply.Result(), nil
+	}))
+	meta := resendMetaWithTransport(t, "https://example.test", wire)
+	meta.Endpoint = "https://example.test"
+	r := withMeta(&clusterResource{}, meta)
+	raw, schema := testValue(t, r, map[string]tftypes.Value{"id": str("x1")})
+	prior := tfsdk.State{Raw: raw, Schema: schema.Schema}
+	stopped := resource.DeleteResponse{State: prior}
+	r.Delete(ctx, heldDelete(t, prior, identityHeld), &stopped)
+
+	detail := diagText(stopped.Diagnostics)
+	t.Logf("DELETEs=%d requests after cancellation=%d diagnostic=%s", deletes, afterCancel, detail)
+	if !stopped.Diagnostics.HasError() || !stopped.State.Raw.Equal(prior.Raw) || deletes != 3 || afterCancel != 0 {
+		t.Fatalf("stopped destroy sent %d DELETEs and %d requests after cancel, and left %v: %s",
+			deletes, afterCancel, stopped.State.Raw, detail)
+	}
+	containsAll(t, "the interrupted destroy", detail, "The platform didn't say whether it took the delete",
+		"An earlier delete was refused", "delete-refusal-id", "terraform destroy")
+}
+
+func TestWebhookDeleteKeepsItsDiagnosticWhenCutOff(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	deletes, afterCancel := 0, 0
+	wire := noWaitRetry(retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if ctx.Err() != nil {
+			afterCancel++
+		}
+		if req.Method == http.MethodDelete {
+			deletes++
+			cancel()
+			return nil, io.EOF
+		}
+		reply := httptest.NewRecorder()
+		writeHeldSubscription(reply)
+		return reply.Result(), nil
+	}))
+	meta := resendMetaWithTransport(t, "https://example.test", wire)
+	meta.Endpoint = "https://example.test"
+	r := withMeta(&webhookSubscriptionResource{}, meta)
+	raw, schema := testValue(t, r, map[string]tftypes.Value{
+		"id": str(testSubscriptionID), "url": str("https://hooks.example.test/x"),
+	})
+	prior := tfsdk.State{Raw: raw, Schema: schema.Schema}
+	stopped := resource.DeleteResponse{State: prior}
+	r.Delete(ctx, resource.DeleteRequest{State: prior}, &stopped)
+
+	detail := diagText(stopped.Diagnostics)
+	t.Logf("DELETEs=%d requests after cancellation=%d diagnostic=%s", deletes, afterCancel, detail)
+	if !stopped.Diagnostics.HasError() || !stopped.State.Raw.Equal(prior.Raw) || deletes != 1 || afterCancel != 0 {
+		t.Fatalf("stopped destroy sent %d DELETEs and %d requests after cancel, and left %v: %s",
+			deletes, afterCancel, stopped.State.Raw, detail)
+	}
+	if strings.Contains(detail, "didn't say whether it took the delete") {
+		t.Errorf("webhook got the cluster cutoff diagnostic: %s", detail)
+	}
+	containsAll(t, "the interrupted webhook delete", detail, "context canceled")
 }

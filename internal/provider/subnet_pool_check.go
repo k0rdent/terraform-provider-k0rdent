@@ -61,11 +61,13 @@ func ofThePlatform(ctx context.Context, req resource.ModifyPlanRequest, resp *re
 	return owned
 }
 
-func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+// checkSubnetFitsPool refuses a pool that can't give the planned subnet. found
+// is set if a subnet already has the name.
+func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, found bool) {
 	if req.Plan.Raw.IsNull() || ofThePlatform(ctx, req, resp) {
 		return
 	}
-	if !checkSubnetPoolURI(ctx, req, resp) || meta == nil || meta.Client == nil {
+	if !checkSubnetPoolURI(ctx, req, resp, found) || meta == nil || meta.Client == nil {
 		return
 	}
 	pool, region, length, ok := plannedSubnetAllocation(ctx, resp.Plan)
@@ -115,6 +117,22 @@ func subnetNeeds(ctx context.Context, plan tfsdk.Plan) string {
 	return fmt.Sprintf("%s/%s/%d", poolRegion, id, length.ValueInt64())
 }
 
+// unsendablePool starts the needs of a subnet whose pool reference the API
+// doesn't take in a create.
+const unsendablePool = "invalid:"
+
+const invalidPoolURISummary = "Invalid address_pool URI"
+
+func subnetCreateNeeds(ctx context.Context, plan tfsdk.Plan) string {
+	needs := subnetNeeds(ctx, plan)
+	if pool, known := knownPlanString(ctx, plan, nameAddressPool); known && needs != "" {
+		if _, ok := addresspool.ParseSubnetCreateReference(pool); !ok {
+			return unsendablePool + needs
+		}
+	}
+	return needs
+}
+
 // noteHeldSize remembers the pool and the size of a subnet in state. Terraform
 // plans the create of a replacement without the row.
 func noteHeldSize(ctx context.Context, meta *Meta, row tfsdk.Plan) {
@@ -126,6 +144,10 @@ func noteHeldSize(ctx context.Context, meta *Meta, row tfsdk.Plan) {
 // poolWithoutTheSize reads the pool again and refuses a size that it doesn't
 // give any more, before a replacement deletes the subnet that has it.
 func (r *subnetResource) poolWithoutTheSize(ctx context.Context, _ plannedID, needs string) (createRefusal, error) {
+	needs, bare := strings.CutPrefix(needs, unsendablePool)
+	if bare {
+		return createRefusal{invalidPoolURISummary, poolURIAdvice()}, nil
+	}
 	parts := strings.Split(needs, "/")
 	length, err := strconv.ParseInt(parts[len(parts)-1], 10, 64)
 	if err != nil || len(parts) != 3 {
@@ -148,7 +170,11 @@ func (r *subnetResource) poolWithoutTheSize(ctx context.Context, _ plannedID, ne
 // checkSubnetPoolURI rejects new references the API won't accept, even if the
 // network or prefix length is unknown. An alternate reference to the same pool
 // doesn't trigger replacement, so the provider never sends it.
-func checkSubnetPoolURI(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) bool {
+//
+// Terraform plans the create of a tainted subnet as if there were no row, also
+// for `terraform destroy`. So a create under a name that exists gets a warning,
+// and the delete of a replacement refuses instead (poolWithoutTheSize).
+func checkSubnetPoolURI(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, found bool) bool {
 	at := path.Root(nameAddressPool)
 	var pool types.String
 	if resp.Plan.GetAttribute(ctx, at, &pool).HasError() || !hasKnownValue(pool) {
@@ -164,15 +190,23 @@ func checkSubnetPoolURI(ctx context.Context, req resource.ModifyPlanRequest, res
 	if _, ok := addresspool.ParseSubnetCreateReference(pool.ValueString()); ok {
 		return true
 	}
-	detail := fmt.Sprintf("Use the pool's `self_link` from the `%s` or `%s` data source. "+
+	switch detail := poolURIAdvice(); {
+	case held || heldUID(ctx, req.Private) != "":
+		resp.Diagnostics.AddAttributeError(at, invalidPoolURISummary, detail+"\n\n"+refusedDestroyAdvice)
+	case found:
+		resp.Diagnostics.AddAttributeWarning(at, invalidPoolURISummary, detail+"\n\nA subnet with this ID exists. "+
+			"If the subnet is tainted in this state, apply keeps its state entry and refuses replacement before sending a write request. `terraform destroy` still works.")
+	default:
+		resp.Diagnostics.AddAttributeError(at, invalidPoolURISummary, detail)
+	}
+	return false
+}
+
+func poolURIAdvice() string {
+	return fmt.Sprintf("Use the pool's `self_link` from the `%s` or `%s` data source. "+
 		"Use the networking or compute address pool path, which starts with a slash and includes the region and pool ID. "+
 		"Omit the scheme, host, trailing slash, query, and fragment.",
 		ResourceName(addressPoolDataSourceSuffix), ResourceName(addressPoolsDataSourceSuffix))
-	if held || heldUID(ctx, req.Private) != "" {
-		detail += "\n\n" + refusedDestroyAdvice
-	}
-	resp.Diagnostics.AddAttributeError(at, "Invalid address_pool URI", detail)
-	return false
 }
 
 func plannedSubnetAllocation(ctx context.Context, plan tfsdk.Plan) (types.String, types.String, types.Int64, bool) {

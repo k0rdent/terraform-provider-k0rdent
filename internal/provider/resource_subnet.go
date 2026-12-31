@@ -156,7 +156,7 @@ func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	checkSubnetFitsPool(ctx, r.meta, req, resp)
+	checkSubnetFitsPool(ctx, r.meta, req, resp, seen.live.found)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -194,7 +194,7 @@ func (r *subnetResource) names() nameView {
 	})
 	v.tagged, v.ownedBy = true, nameClusterID
 	v.needs = func(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, _ plannedID) string {
-		return subnetNeeds(ctx, plan)
+		return subnetCreateNeeds(ctx, plan)
 	}
 	v.unmet = r.poolWithoutTheSize
 	v.parentCheck = &replacementParent{
