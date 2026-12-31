@@ -142,7 +142,8 @@ type walkthroughDir struct {
 	initAttempt func(context.Context)
 	// madeUID stores the cluster UID from the create response. All copies of this
 	// value share it.
-	madeUID *string
+	madeUID         *string
+	destroyReceipts *walkthroughDestroyReceipts
 }
 
 // copyWalkthrough copies root's directory name, or full/ for full-everything,

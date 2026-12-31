@@ -96,9 +96,8 @@ func (u *clusterUpdate) checkSavedPoolMembership(observed cluster.Observation) e
 		if present && pool.known && live == pool.count {
 			continue
 		}
-		if !u.unmanagedPoolCountsKnown {
-			return fmt.Errorf("the cluster's node pool %q changed since the plan, or the plan has no starting count for it. "+
-				"Plan again once the cluster is `active`. A plan made with `-refresh=false` can lack the count", pool.id)
+		if !pool.baselineKnown {
+			return unrecordedPoolError(pool, live, present)
 		}
 		moved := u.landedOnPlannedWay(observed, pool.id, pool.count, pool.unmanagedBaseline, live)
 		if live != pool.unmanagedBaseline && !moved {
@@ -112,4 +111,16 @@ func (u *clusterUpdate) checkSavedPoolMembership(observed cluster.Observation) e
 		}
 	}
 	return nil
+}
+
+// unrecordedPoolError refuses a joining pool that has no earlier count to
+// check the live one against.
+func unrecordedPoolError(pool savedPoolCount, live int64, present bool) error {
+	if present && pool.known && live > pool.count {
+		return fmt.Errorf("node pool %q has %d nodes and the plan sets %d, which removes nodes. The state has no earlier count for this pool, "+
+			"so the plan can't be checked against it. To keep the nodes, set `node_count` to %d. To remove them, plan again without "+
+			"`-refresh=false` once the cluster is `active`, then apply", pool.id, live, pool.count, live)
+	}
+	return fmt.Errorf("the cluster's node pool %q changed since the plan, or the plan has no starting count for it. "+
+		"Plan again once the cluster is `active`. A plan made with `-refresh=false` can lack the count", pool.id)
 }

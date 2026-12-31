@@ -2871,7 +2871,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "ListNestedAttribute",
-          "MarkdownDescription": "The host's runtime network interfaces, as the infrastructure service reports them now. Empty until the host is provisioned. An Ethernet interface carries `mac_address` and an InfiniBand one carries `guid`, the two values a `k0rdent_file_store` grant's `consumers.network` takes to narrow it to one interface.",
+          "MarkdownDescription": "The host's runtime network interfaces, as the infrastructure service reports them now. Empty until the host is provisioned. An Ethernet interface carries `mac_address` and an InfiniBand one carries `guid`, the two values a `k0rdent_file_store` grant's `consumers.network` takes to narrow it to one interface. Sorted by type, MAC address, GUID and IP addresses. Interfaces can move when the host's network details change. Use a MAC address or GUID to pick a specific interface.",
           "NestedObject": {
             "Attributes": {
               "guid": {
@@ -2891,7 +2891,7 @@
                 "DeprecationMessage": "",
                 "Description": "",
                 "Kind": "ListAttribute",
-                "MarkdownDescription": "Addresses assigned to the interface now.",
+                "MarkdownDescription": "Addresses assigned to the interface now, sorted as text.",
                 "Optional": false,
                 "Required": false,
                 "Sensitive": false,
@@ -3978,7 +3978,7 @@
                 "DeprecationMessage": "",
                 "Description": "",
                 "Kind": "ListNestedAttribute",
-                "MarkdownDescription": "The host's runtime network interfaces, as the infrastructure service reports them now. Empty until the host is provisioned. An Ethernet interface carries `mac_address` and an InfiniBand one carries `guid`, the two values a `k0rdent_file_store` grant's `consumers.network` takes to narrow it to one interface.",
+                "MarkdownDescription": "The host's runtime network interfaces, as the infrastructure service reports them now. Empty until the host is provisioned. An Ethernet interface carries `mac_address` and an InfiniBand one carries `guid`, the two values a `k0rdent_file_store` grant's `consumers.network` takes to narrow it to one interface. Sorted by type, MAC address, GUID and IP addresses. Interfaces can move when the host's network details change. Use a MAC address or GUID to pick a specific interface.",
                 "NestedObject": {
                   "Attributes": {
                     "guid": {
@@ -3998,7 +3998,7 @@
                       "DeprecationMessage": "",
                       "Description": "",
                       "Kind": "ListAttribute",
-                      "MarkdownDescription": "Addresses assigned to the interface now.",
+                      "MarkdownDescription": "Addresses assigned to the interface now, sorted as text.",
                       "Optional": false,
                       "Required": false,
                       "Sensitive": false,

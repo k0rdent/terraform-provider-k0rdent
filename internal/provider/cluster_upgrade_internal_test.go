@@ -770,7 +770,7 @@ func checkScaleComparesWithThePlatformsCount(t *testing.T, savedKey bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	if !savedKey {
-		if got := diagText(resp.Diagnostics); !strings.Contains(got, `node pool "workers" changed since the plan`) || len(sent) != 0 {
+		if got := diagText(resp.Diagnostics); !strings.Contains(got, `node pool "workers" has 2 nodes and the plan sets 1, which removes nodes`) || len(sent) != 0 {
 			t.Fatalf("update: %s, scale requests %v, want stale plan and zero writes", got, sent)
 		}
 		return

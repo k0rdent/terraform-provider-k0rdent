@@ -24,7 +24,7 @@ data "k0rdent_instance" "head" {
 # Its InfiniBand GUIDs, for a file store grant's `guid`.
 output "infiniband_guids" {
   description = "GUIDs reported by the host's InfiniBand interfaces."
-  value       = [for nic in data.k0rdent_instance.head.network_interfaces : nic.guid if nic.type == "infiniband"]
+  value       = sort(compact([for nic in data.k0rdent_instance.head.network_interfaces : nic.guid if nic.type == "infiniband"]))
 }
 ```
 
@@ -49,7 +49,7 @@ output "infiniband_guids" {
 - `instance_group` (String) Id of the instance group that holds this host, the value a file store grant's `ref` takes. Null for a cluster host.
 - `inventory` (Attributes) Hardware reported by the host's latest inventory snapshot. Null when omitted by the API. An empty snapshot has all fields null. Individual fields are null when omitted. (see [below for nested schema](#nestedatt--inventory))
 - `last_power_action_error` (String) The reported reason the most recent machine power operation failed, when a failure is known. It can cover an action from `k0rdent_instance_power`, a direct operator action or an operator reset of the BMC. So a failure here can be one this configuration never asked for. Null when the outcome is unknown or the operation succeeded. The platform doesn't report success. Separate from `state`.
-- `network_interfaces` (Attributes List) The host's runtime network interfaces, as the infrastructure service reports them now. Empty until the host is provisioned. An Ethernet interface carries `mac_address` and an InfiniBand one carries `guid`, the two values a `k0rdent_file_store` grant's `consumers.network` takes to narrow it to one interface. (see [below for nested schema](#nestedatt--network_interfaces))
+- `network_interfaces` (Attributes List) The host's runtime network interfaces, as the infrastructure service reports them now. Empty until the host is provisioned. An Ethernet interface carries `mac_address` and an InfiniBand one carries `guid`, the two values a `k0rdent_file_store` grant's `consumers.network` takes to narrow it to one interface. Sorted by type, MAC address, GUID and IP addresses. Interfaces can move when the host's network details change. Use a MAC address or GUID to pick a specific interface. (see [below for nested schema](#nestedatt--network_interfaces))
 - `node_pool` (String) ID of the node pool in the owning cluster or instance group.
 - `node_pool_uid` (String) UUID of this owner's node pool. Null when the platform omits it. Pool names can repeat across owners.
 - `self_link` (String) Platform-defined reference to this instance.
@@ -146,7 +146,7 @@ Read-Only:
 Read-Only:
 
 - `guid` (String) GUID of an InfiniBand interface, in the `0x`-prefixed form a file store grant's `guid` takes. Null on Ethernet.
-- `ip_addresses` (List of String) Addresses assigned to the interface now.
+- `ip_addresses` (List of String) Addresses assigned to the interface now, sorted as text.
 - `mac_address` (String) Hardware address of an Ethernet interface, in the colon-separated form a file store grant's `mac_address` takes. Null on InfiniBand.
 - `type` (String) `ethernet` or `infiniband`.
 

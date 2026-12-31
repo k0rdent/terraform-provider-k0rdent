@@ -670,11 +670,17 @@ except in these cases:
 - **A tainted or replaced resource with `-refresh=false`** can fail with "This
   resource needs a refresh before it's replaced", because Terraform doesn't tell the provider
   which UID state recorded. Run the command again without `-refresh=false`.
-- **An object that v0.2.0 created and v0.1.0 changed after a downgrade** can
-  keep a create token that only v0.2.0 writes. v0.1.0 doesn't save the token in state, so
-  nothing shows that the object is yours, and the provider refuses it. Check
-  that it is. Then run `terraform state rm '<address>'` and
-  [import](import.md) it.
+- **A security group whose live rules differ from its saved rules** keeps its
+  row without a UID. An apply that would change or delete it stops before sending
+  a change. Run `terraform state rm '<address>'`. If you verified the group is
+  yours, keep its resource block and run
+  `terraform import '<address>' '<region>/<project>/<id>'`. Then plan again or
+  run `terraform destroy`. To leave the live group in place, remove its resource
+  block after forgetting the row.
+- **A row that loses its UID during a v0.1.0 change after a downgrade** can
+  point to an object that still holds a v0.2.0 create token. Without the UID,
+  the provider refuses to change or delete the object. Verify that you own the
+  live object, run `terraform state rm '<address>'`, then [import](import.md) it.
 
 ## A run cancelled while the platform is slow to answer
 

@@ -37,8 +37,8 @@ func (u *clusterUpdate) admitSavedScale(ctx context.Context) bool {
 	diags.Append(d...)
 	diags.Append(d2...)
 	unmanaged, present := clusterUnmanagedPoolCountsKey.get(ctx, u.req.Private)
-	u.unmanagedPoolCountsKnown = present && unmanaged != nil
-	u.recordSavedPoolMembership(want, prior, unmanaged)
+	u.recordSavedPoolMembership(want, prior, unmanaged, present && unmanaged != nil)
+	u.readMissingBaselines(prior)
 	if err := u.checkSavedPoolMembership(u.live); err != nil {
 		diags.AddError(staleSavedClusterScale, err.Error())
 		return false

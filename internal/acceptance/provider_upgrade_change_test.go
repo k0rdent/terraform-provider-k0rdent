@@ -89,7 +89,7 @@ func clusterMadeByPrevious(t *testing.T, up upgradeRun, w walkthroughDir) madeBy
 	if want := up.clusterPath(); path != want {
 		t.Fatalf("the cluster is at %s, and a failed create would have looked for its leftover at %s", path, want)
 	}
-	// The previous release stored no uid, so the cluster it made is the one the platform holds now.
+	// The previous release stored no UID. Use the one from its create response.
 	read := landscapeRead(t, path, http.StatusOK)
 	pools, err := poolCounts(read)
 	var made struct {
@@ -101,6 +101,9 @@ func clusterMadeByPrevious(t *testing.T, up upgradeRun, w walkthroughDir) madeBy
 	if err != nil || made.UID == "" {
 		t.Fatalf("reading the cluster the previous release made: %v: %s", err, read)
 	}
+	if *w.madeUID == "" || made.UID != *w.madeUID {
+		t.Fatalf("the cluster at %s has UID %q, and the platform answered the create with %q", path, made.UID, *w.madeUID)
+	}
 	if len(before.pools) != 1 {
 		t.Fatalf("the walkthrough's cluster names pools %v, want one", before.pools)
 	}
@@ -109,7 +112,7 @@ func clusterMadeByPrevious(t *testing.T, up upgradeRun, w walkthroughDir) madeBy
 	if _, ok := pools[pool]; !ok {
 		t.Fatalf("the platform did not report pool %s on cluster %s", pool, before.id)
 	}
-	return madeByPrevious{upgradedClusterRow: before, addr: addr, path: path, madeUID: made.UID, pool: pool, sizes: pools}
+	return madeByPrevious{upgradedClusterRow: before, addr: addr, path: path, madeUID: *w.madeUID, pool: pool, sizes: pools}
 }
 
 // scaleAfterPreviousRelease checks scaling with a saved plan on the previous

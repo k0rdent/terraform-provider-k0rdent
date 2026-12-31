@@ -30,11 +30,12 @@ data "k0rdent_instances" "trainers" {
 }
 
 locals {
-  # Every Ethernet MAC address in the group, keyed by instance id.
+  # Ethernet MAC addresses by instance ID. `compact()` drops null and empty
+  # addresses, and `sort()` orders the remaining address strings.
   ethernet_macs = {
-    for i in data.k0rdent_instances.trainers.instances : i.id => [
+    for i in data.k0rdent_instances.trainers.instances : i.id => sort(compact([
       for nic in i.network_interfaces : nic.mac_address if nic.type == "ethernet"
-    ]
+    ]))
   }
 }
 
@@ -48,7 +49,8 @@ resource "k0rdent_file_store" "datasets" {
       type = "instanceGroup"
       network = {
         type = "ethernet"
-        # The first Ethernet MAC of the group's first host.
+        # Use the first sorted Ethernet MAC for the first host in `ids`.
+        # The group must have a host, and that host must have an Ethernet MAC.
         mac_address = local.ethernet_macs[data.k0rdent_instances.trainers.ids[0]][0]
       }
     }
@@ -110,7 +112,7 @@ Read-Only:
 - `instance_group` (String) Id of the instance group that holds this host, the value a file store grant's `ref` takes. Null for a cluster host.
 - `inventory` (Attributes) Hardware reported by the host's latest inventory snapshot. Null when omitted by the API. An empty snapshot has all fields null. Individual fields are null when omitted. (see [below for nested schema](#nestedatt--instances--inventory))
 - `last_power_action_error` (String) The reported reason the most recent machine power operation failed, when a failure is known. It can cover an action from `k0rdent_instance_power`, a direct operator action or an operator reset of the BMC. So a failure here can be one this configuration never asked for. Null when the outcome is unknown or the operation succeeded. The platform doesn't report success. Separate from `state`.
-- `network_interfaces` (Attributes List) The host's runtime network interfaces, as the infrastructure service reports them now. Empty until the host is provisioned. An Ethernet interface carries `mac_address` and an InfiniBand one carries `guid`, the two values a `k0rdent_file_store` grant's `consumers.network` takes to narrow it to one interface. (see [below for nested schema](#nestedatt--instances--network_interfaces))
+- `network_interfaces` (Attributes List) The host's runtime network interfaces, as the infrastructure service reports them now. Empty until the host is provisioned. An Ethernet interface carries `mac_address` and an InfiniBand one carries `guid`, the two values a `k0rdent_file_store` grant's `consumers.network` takes to narrow it to one interface. Sorted by type, MAC address, GUID and IP addresses. Interfaces can move when the host's network details change. Use a MAC address or GUID to pick a specific interface. (see [below for nested schema](#nestedatt--instances--network_interfaces))
 - `node_pool` (String) ID of the node pool in the owning cluster or instance group.
 - `node_pool_uid` (String) UUID of this owner's node pool. Null when the platform omits it. Pool names can repeat across owners.
 - `self_link` (String) Platform-defined reference to this instance.
@@ -207,7 +209,7 @@ Read-Only:
 Read-Only:
 
 - `guid` (String) GUID of an InfiniBand interface, in the `0x`-prefixed form a file store grant's `guid` takes. Null on Ethernet.
-- `ip_addresses` (List of String) Addresses assigned to the interface now.
+- `ip_addresses` (List of String) Addresses assigned to the interface now, sorted as text.
 - `mac_address` (String) Hardware address of an Ethernet interface, in the colon-separated form a file store grant's `mac_address` takes. Null on InfiniBand.
 - `type` (String) `ethernet` or `infiniband`.
 

@@ -137,9 +137,7 @@ var oldClusterFailures = map[string]struct {
 // recorder writes the sweep's list, so this one has no create to report.
 func newFixtureProxy(t *testing.T) *pipelineRecorder {
 	t.Helper()
-	proxy := newPipelineRecorder(t, endpoint)
-	proxy.lost = func(error) {}
-	return proxy
+	return newPipelineProxy(t, endpoint, hardwareSweepPath() != "", false, nil, func(err error) { t.Error(err) })
 }
 
 // resizeSettlesLate puts a proxy before the fake. Once the resize check has

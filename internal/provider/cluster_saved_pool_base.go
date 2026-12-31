@@ -16,8 +16,7 @@ var clusterUnmanagedPoolCountsKey = privateKey[map[string]int64]{"cluster_unmana
 // that a refresh found no unmanaged pool with a positive count. While an
 // operation runs, a pool's count is the one from before it.
 func recordUnmanagedPoolCounts(ctx context.Context, private privateWriter, state clusterModel, live *cluster.Observation) diag.Diagnostics {
-	settled := state.State.ValueString() == settledState || state.State.ValueString() == updatingState
-	if !settled || state.NodePool.IsUnknown() {
+	if !listsEveryPool(state) || state.NodePool.IsUnknown() {
 		return clusterUnmanagedPoolCountsKey.clear(ctx, private)
 	}
 	counts := make(map[string]int64)
@@ -30,13 +29,62 @@ func recordUnmanagedPoolCounts(ctx context.Context, private privateWriter, state
 	return clusterUnmanagedPoolCountsKey.set(ctx, private, counts)
 }
 
+// A cluster that's being created may not list every pool yet.
+func listsEveryPool(state clusterModel) bool {
+	return state.State.ValueString() == settledState || state.State.ValueString() == updatingState
+}
+
+// readMissingBaselines takes the live count as the starting count of each
+// pool the plan adds and grows, when the state has no record of unmanaged
+// pools. v0.1.0 wrote none, and `-refresh=false` skips the read that would.
+//
+// A pool the plan would shrink gets no baseline, because the plan never
+// showed that nodes go away.
+func (u *clusterUpdate) readMissingBaselines(prior map[string]int64) {
+	live := u.live.SettledSizes()
+	if !u.unmanagedTotalUnchanged(prior, live) {
+		return
+	}
+	for i := range u.addedPools {
+		pool := &u.addedPools[i]
+		if current := live.ByID[pool.id]; !pool.baselineKnown && pool.known && current < pool.count {
+			pool.unmanagedBaseline, pool.baselineKnown = current, true
+		}
+	}
+}
+
+// unmanagedTotalUnchanged reports whether the pools outside the saved
+// `node_pool` still have as many nodes together as they had in the state.
+// The state's `node_count` covers every pool, so it's the one trace v0.1.0
+// left of them.
+func (u *clusterUpdate) unmanagedTotalUnchanged(prior map[string]int64, live cluster.SettledSizes) bool {
+	if !listsEveryPool(u.prior) || !hasKnownValue(u.prior.NodeCount) {
+		return false
+	}
+	before, now := u.prior.NodeCount.ValueInt64(), live.Total
+	for id := range u.prior.NodePool.Elements() {
+		saved, known := prior[id]
+		current, present := live.ByID[id]
+		if !known || !present {
+			return false
+		}
+		before, now = before-saved, now-current
+	}
+	var listed int64
+	for _, count := range live.ByID {
+		listed += count
+	}
+	// A total above the listed pools means that the answer left out a pool.
+	return before == now && listed == live.Total
+}
+
 func (u *clusterUpdate) hasSavedPlanBase() bool {
 	return u.h.uid != "" && u.ownershipSettled()
 }
 
 // Pool membership comes from the saved maps. A member with an unknown count
 // still belongs to the map, and an unknown map cannot establish membership.
-func (u *clusterUpdate) recordSavedPoolMembership(want, prior, unmanaged map[string]int64) {
+func (u *clusterUpdate) recordSavedPoolMembership(want, prior, unmanaged map[string]int64, recorded bool) {
 	if u.plan.NodePool.IsUnknown() || u.prior.NodePool.IsUnknown() {
 		return
 	}
@@ -44,7 +92,7 @@ func (u *clusterUpdate) recordSavedPoolMembership(want, prior, unmanaged map[str
 	for _, id := range sortedKeys(planned) {
 		if _, existed := before[id]; !existed {
 			count, known := want[id]
-			u.addedPools = append(u.addedPools, savedPoolCount{id: id, count: count, known: known, unmanagedBaseline: unmanaged[id]})
+			u.addedPools = append(u.addedPools, savedPoolCount{id: id, count: count, known: known, unmanagedBaseline: unmanaged[id], baselineKnown: recorded})
 		}
 	}
 	for _, id := range sortedKeys(before) {

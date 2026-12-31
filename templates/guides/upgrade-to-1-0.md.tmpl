@@ -76,8 +76,11 @@ to somebody else. So clean up the state with v0.2.0 first:
 v0.1.0 doesn't know `create_token`, `adopt_uid`, `adopt_only` or
 `on_create_timeout`. Take them out of the configuration, then change the version
 and run `terraform init -upgrade`. Run `terraform plan` before you apply or
-destroy anything. An object whose UID is in state keeps its entry. You can return
-to v0.2.0 later without importing anything.
+destroy anything. An object whose UID is still in state keeps its entry when
+you return to v0.2.0. If a row loses its UID during a v0.1.0 change, v0.2.0 can
+refuse to change or delete an object that still has a v0.2.0 create token.
+Verify that you own the live object, run `terraform state rm '<address>'`,
+then [import](import.md) it before you apply or destroy again.
 
 A state backup from before the upgrade can hold entries without a UID too. Before
 you use one with v0.1.0, check that each object in it still belongs to this
@@ -88,6 +91,25 @@ import the objects it held.
 
 Pinning an older provider cannot restore an operation the platform has
 retired. Check the deployed API version when deciding whether to downgrade.
+
+### Roll back to v0.1.0 with InfiniBand networks
+
+If an InfiniBand network needs to work with v0.1.0, set both `infiniband.index0`
+and `infiniband.ip_over_ib` when you create it. Choose `true` or `false` for each
+to match the fabric. The [network example](../resources/network.md#example-usage)
+shows both settings. If you omit either one, the platform can leave it unset.
+v0.1.0 then refreshes it as null, plans false, and refuses both plan and destroy with
+"Changing `infiniband` would replace this network."
+
+Keep the workspace on v0.2.0 if it manages an affected network. If you've
+already downgraded, restore the v0.2.0 configuration, version constraint,
+and lock file. Run `terraform init` and `terraform plan` with v0.2.0. You can
+keep managing the network there or run `terraform destroy` when you're ready
+to remove it.
+Adding a missing setting to the configuration doesn't update the existing
+fabric in place. If you need to roll this workspace back, move workloads off
+the affected network and remove it with v0.2.0 first. Set both flags when you
+create its replacement, before rolling back.
 
 ## Deprecations
 
