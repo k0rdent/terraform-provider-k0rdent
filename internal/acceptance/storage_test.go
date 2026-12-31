@@ -144,9 +144,9 @@ func TestAccStorage_FileStore(t *testing.T) {
 	})
 }
 
-// A shrink is refused before the apply, and deliberately not by replacing the
-// store: replacing it would destroy the data it holds.
-func TestAccStorage_FileStoreShrinkIsRefusedAtPlanTime(t *testing.T) {
+// A smaller size goes to the platform in place. Replacing the store for it
+// would destroy the data it holds.
+func TestAccStorage_FileStoreShrinksInPlace(t *testing.T) {
 	t.Parallel()
 	const name = "acc-shrink"
 
@@ -158,9 +158,9 @@ func TestAccStorage_FileStoreShrinkIsRefusedAtPlanTime(t *testing.T) {
 				Config: fileStoreConfig(name, "acceptance", 2048, oneConsumer),
 			},
 			{
-				Config:      fileStoreConfig(name, "acceptance", 1024, oneConsumer),
-				PlanOnly:    true,
-				ExpectError: regexp.MustCompile(`cannot be shrunk`),
+				Config:           fileStoreConfig(name, "acceptance", 1024, oneConsumer),
+				ConfigPlanChecks: expect(fileStoreAddr, plancheck.ResourceActionUpdate),
+				Check:            recordTestCheckResourceAttr(fileStoreAddr, "capacity_gib", "1024"),
 			},
 		},
 	})

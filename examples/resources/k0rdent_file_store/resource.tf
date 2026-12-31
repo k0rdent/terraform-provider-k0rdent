@@ -17,7 +17,8 @@ resource "k0rdent_file_store" "datasets" {
   display_name = "Training datasets"
   share_type   = try(one(local.performance_share_types), null)
 
-  # Can only grow. The plan refuses a lower value.
+  # Changes in place, up or down. A lower value plans with a warning. The
+  # platform may accept a size below what the store holds, so check that first.
   capacity_gib = 4096
 
   consumers = {

@@ -43,7 +43,7 @@ func (r *clusterResource) names() nameView {
 	}
 	v.needs, v.unmet = r.replacementNeeds, r.unmetReplacement
 	v.unmetAtApply = r.unmetReplacementClusterType
-	v.warnRemovals = takeoverWarnings(r.warnTakeoverRemovals)
+	v.planTakeover = takeoverWarnings(r.warnTakeoverRemovals)
 	return comparing(v, clusterReadStates, comparison[cluster.Observation]{r.refusesTakeover, r.takeoverSettings})
 }
 

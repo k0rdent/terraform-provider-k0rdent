@@ -160,10 +160,10 @@ requests wait concurrently and a benchmark charges for extra requests.
 
 - Every 409 and 422 carries its reason under `details[].reason`, not at the
   top level (`storageError`).
-- Capacity goes up or down, as in API v1.3.2. A size below measured usage is a
+- Capacity goes up or down. A size below measured usage is a
   409 `CONFLICT_CAPACITY_BELOW_USAGE`, and an unmeasured store takes any size.
   Only a test measures one, with `POST .../file-stores/{id}/usage/{gib}` under
-  `/_harness`, because API v1.3.2 has the columns and nothing that fills them.
+  `/_harness`.
   A new size shows in `capacityGiB` at once while the backing storage catches
   up.
 - An update is checked in this order: `shareType` present (409

@@ -122,9 +122,6 @@ func (r *fileStoreResource) refuseExisting(ctx context.Context, plan tfsdk.Plan,
 	key, known := plannedKey(ctx, config, id, derived, false, diags)
 	seen = seenCreate{key: key, undecided: !known, live: live, importID: scopedImportID(target)(id)}
 	if known {
-		var capacity types.Int64
-		diags.Append(plan.GetAttribute(ctx, path.Root(nameCapacityGiB), &capacity)...)
-		warnShrinkingTakeover(got.CapacityGiB, capacity, id, diags)
 		foundObject{kind: fileStoreKind, key: key, live: live, importID: seen.importID,
 			takes: "Apply adopts the file store and updates its size, consumers, display name and description."}.warn(diags)
 	}
@@ -140,8 +137,19 @@ func (r *fileStoreResource) names() nameView {
 		return l
 	})
 	v.needs, v.unmet = r.replacementNeeds, r.unmetReplacement
-	v.warnRemovals = takeoverWarnings(warnFileStoreConsumerRemovals)
+	v.planTakeover = planTakeoverOf(planFileStoreTakeover)
 	return comparing(v, fileStoreStates, comparison[filestore.FileStore]{refusesFileStoreTakeover, fileStoreTakeoverSettings})
+}
+
+// planFileStoreTakeover shows what a takeover takes away from the store.
+func planFileStoreTakeover(ctx context.Context, p *plannedCreate, got *filestore.FileStore, resp *resource.ModifyPlanResponse) {
+	var capacity types.Int64
+	if !p.plan.GetAttribute(ctx, path.Root(nameCapacityGiB), &capacity).HasError() {
+		if decrease := planFileStoreDecrease(ctx, types.Int64Value(got.CapacityGiB), capacity, got.Id, uidOf(got.Uid), resp); decrease != "" {
+			resp.Diagnostics.Append(fileStoreDecreaseKey.set(ctx, resp.Private, decrease)...)
+		}
+	}
+	warnFileStoreConsumerRemovals(ctx, p, got, &resp.Diagnostics)
 }
 
 func warnFileStoreConsumerRemovals(ctx context.Context, p *plannedCreate, got *filestore.FileStore, diags *diag.Diagnostics) {
@@ -169,12 +177,6 @@ func refusesFileStoreTakeover(ctx context.Context, p *plannedCreate, _ plannedID
 	}
 	refuseDifferentSettings(&ds, fileStoreKind, p.decided(ctx,
 		fileStoreFixedSetting(plan, fileStoreModel{ShareType: types.StringValue(got.ShareType)}))...)
-	size, asked := path.Root(nameCapacityGiB), plan.CapacityGiB.ValueInt64()
-	if p.decides(ctx, size) && observedSettlement(fileStoreStates, *got).outcome == settled && got.CapacityGiB > asked {
-		ds.AddAttributeError(size, "A takeover can't shrink the file store", redactDiagnosticText(fmt.Sprintf(
-			"The file store %q has %d GiB, and `capacity_gib` is %d. The provider doesn't shrink a settled store. "+
-				"Set `capacity_gib` to %d or more.", got.Id, got.CapacityGiB, asked, got.CapacityGiB)))
-	}
 	if p.decides(ctx, path.Root(nameConsumers)) {
 		ds.Append(grantsRefusedBy(got, configuredRefs(plan.Consumers))...)
 	}
@@ -183,7 +185,7 @@ func refusesFileStoreTakeover(ctx context.Context, p *plannedCreate, _ plannedID
 
 func fileStoreTakeoverSettings(_ context.Context, _ plannedID, got *filestore.FileStore, _ bool) (any, error) {
 	ungrantable := got.ConsumerStatus.UngrantableGroups(sortedKeys(got.ConsumerStatus.ByRef()))
-	return []any{got.ShareType, got.CapacityGiB, observedSettlement(fileStoreStates, *got).outcome, ungrantable}, nil
+	return []any{got.ShareType, got.CapacityGiB, ungrantable}, nil
 }
 
 var fileStoreStates = stateKind[filestore.FileStore]{

@@ -19,9 +19,9 @@ type fileStorePatch struct {
 	id          string
 	body        k0rdent.FileStoreUpdateRequest
 	grants      grantChange
+	resize      fileStoreResize
 	restChanged bool
 	settled     bool
-	takeover    bool
 	prior       fileStoreModel
 	private     privateWriter
 	watch       *filestore.StoreWatch
@@ -110,10 +110,7 @@ func (p *fileStorePatch) refusedBy(live *filestore.FileStore, diags *diag.Diagno
 		diags.Append(refusal...)
 		return true
 	}
-	if p.takeover && refuseShrinkingTakeover(live.CapacityGiB, *p.body.CapacityGiB, p.id, diags) {
-		return true
-	}
-	return refuseGrownStore(observedSettlement(fileStoreStates, *live), live.CapacityGiB, *p.body.CapacityGiB, p.id, diags)
+	return p.resize.refuses(live.CapacityGiB, p.id, diags)
 }
 
 func etagAfterWait(ctx context.Context, fresh *filestore.FileStore, prior fileStoreModel, sent *string) *string {

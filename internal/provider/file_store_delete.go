@@ -37,6 +37,9 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 	}
 	ctx = watchDeleteAnswers(ctx, path)
 	identity := deleteIdentity{id: id, uid: heldUID(ctx, req.Private), at: placeOf(fileStoreStates.name, target, "", id)}
+	if decrease, planned := fileStoreDecreaseKey.get(ctx, req.Private); planned {
+		r.meta.plannedShrinks.keep(identity.at, decrease)
+	}
 	done, ours := r.meta.startDelete(ctx, fileStoreStates.name, identity, req, resp)
 	defer done()
 	if !ours {
@@ -70,7 +73,7 @@ func (r *fileStoreResource) deleteOwned(ctx context.Context, target clusterTarge
 
 	detached := consumersBlockDelete(*live)
 	if detached {
-		patched, proceed, ds := r.detachConsumers(ctx, target, owned, live.CapacityGiB, func() {
+		patched, proceed, ds := r.detachConsumers(ctx, target, owned, func() {
 			warnOnUnlistedConsumers(ctx, state, *live, &resp.Diagnostics)
 		})
 		resp.Diagnostics.Append(ds...)

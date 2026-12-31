@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -16,11 +17,17 @@ import (
 const takeoverRemovalSummary = "Taking over removes entries from "
 
 // takeoverWarnings uses the object the create plan already read.
-func takeoverWarnings[B any](warn func(context.Context, *plannedCreate, *B, *diag.Diagnostics)) func(context.Context, *plannedCreate, createLookup, *diag.Diagnostics) {
-	return func(ctx context.Context, p *plannedCreate, live createLookup, diags *diag.Diagnostics) {
+func takeoverWarnings[B any](warn func(context.Context, *plannedCreate, *B, *diag.Diagnostics)) func(context.Context, *plannedCreate, createLookup, *resource.ModifyPlanResponse) {
+	return planTakeoverOf(func(ctx context.Context, p *plannedCreate, got *B, resp *resource.ModifyPlanResponse) {
+		warn(ctx, p, got, &resp.Diagnostics)
+	})
+}
+
+func planTakeoverOf[B any](plan func(context.Context, *plannedCreate, *B, *resource.ModifyPlanResponse)) func(context.Context, *plannedCreate, createLookup, *resource.ModifyPlanResponse) {
+	return func(ctx context.Context, p *plannedCreate, live createLookup, resp *resource.ModifyPlanResponse) {
 		if live.state != failedState {
 			if got, ok := live.object.(*B); ok && got != nil {
-				warn(ctx, p, got, diags)
+				plan(ctx, p, got, resp)
 			}
 		}
 	}

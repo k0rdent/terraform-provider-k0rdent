@@ -156,7 +156,7 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	if shrink, planned := plannedShrinkKey.get(ctx, req.Private); planned {
-		r.meta.plannedShrinks.keep(scopedImportID(target)(h.id), shrink)
+		r.meta.plannedShrinks.keep(placeOf(nameCluster, target, "", h.id), shrink)
 	}
 	held := deleteIdentity{id: h.id, uid: h.uid, at: placeOf(nameCluster, target, "", h.id)}
 	done, ours := r.meta.startDelete(ctx, nameCluster, held, req, resp)

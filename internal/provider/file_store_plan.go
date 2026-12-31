@@ -127,7 +127,10 @@ func (r *fileStoreResource) validateConsumerNetwork(n fileStoreConsumerNetworkMo
 
 func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
-	defer func() { r.names().plan(ctx, req, resp, guardPlan(ctx, r, fileStoreTenantState, req, resp)) }()
+	defer func() {
+		resp.Diagnostics.Append(fileStoreDecreaseKey.clear(ctx, resp.Private)...)
+		r.planFileStoreName(ctx, req, resp, guardPlan(ctx, r, fileStoreTenantState, req, resp))
+	}()
 	modifyScopePlan(ctx, r.meta, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
@@ -147,8 +150,22 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		}
 		return
 	}
-	planResumeWithLink(ctx, req, resp)
+	planResumeWithLink(ctx, req, resp, nameCapacityDecrease)
 	planFileStoreChange(ctx, req, resp)
+}
+
+func (r *fileStoreResource) planFileStoreName(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, seen seenCreate) {
+	r.names().plan(ctx, req, resp, seen)
+	if seen.live.found || !isCreatePlan(req, resp) || resp.Diagnostics.HasError() || r.meta == nil {
+		return
+	}
+	target, id, known := plannedTarget(ctx, r.meta, resp.Plan)
+	if !known {
+		return
+	}
+	if decrease := r.meta.plannedShrinks.of(placeOf(fileStoreKind, target, "", id)); decrease != "" {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameCapacityDecrease), decrease)...)
+	}
 }
 
 // planFileStoreChange plans a store that exists and stays in the configuration.
@@ -158,9 +175,12 @@ func planFileStoreChange(ctx context.Context, req resource.ModifyPlanRequest, re
 		return
 	}
 
-	replacing, allowed := planFileStoreReplacement(ctx, req.Private, resp, plan, state)
-	if !allowed {
-		return
+	replacing := len(resp.RequiresReplace) > 0 || !plan.ShareType.Equal(state.ShareType) ||
+		(!plan.ID.IsUnknown() && !plan.ID.Equal(state.ID))
+	if replacing {
+		warnOnDestroyingABoundStore(ctx, state, &resp.Diagnostics)
+	} else {
+		planFileStoreDecrease(ctx, state.CapacityGiB, plan.CapacityGiB, state.ID.ValueString(), "", resp)
 	}
 
 	verdicts := judgeGrants(grantReportOf(ctx, state.ConsumerStatus, &resp.Diagnostics),
@@ -193,44 +213,11 @@ func planFileStoreChange(ctx context.Context, req resource.ModifyPlanRequest, re
 }
 
 func warnFileStoreRepair(plan, state fileStoreModel, diags *diag.Diagnostics) {
-	id, from, to := state.ID.ValueString(), state.CapacityGiB.ValueInt64(), plan.CapacityGiB.ValueInt64()
-	warnRepairPlanned(diags, fileStoreKind, id)
-	switch {
-	case lowered(state.CapacityGiB, plan.CapacityGiB):
-		diags.AddAttributeWarning(path.Root(nameCapacityGiB), "The file store's size goes down", redactDiagnosticText(fmt.Sprintf(
-			"`capacity_gib` goes from %d to %d on %q. The plan allows this only because the store's last change failed. "+
-				"API v1.3.2 may accept any smaller size, because it doesn't record how much a store holds. "+
-				"Check that the store holds less than %d GiB before you apply.", from, to, id, to)))
-	case plan.CapacityGiB.Equal(state.CapacityGiB):
+	warnRepairPlanned(diags, fileStoreKind, state.ID.ValueString())
+	if plan.CapacityGiB.Equal(state.CapacityGiB) {
 		diags.AddAttributeWarning(path.Root(nameCapacityGiB), "The failed change may include an expansion",
 			"The provider can't tell if an expansion or a consumer change failed. "+
 				"If you raised `capacity_gib` and that keeps failing, set it back to the size before the expansion. "+
 				"If you didn't raise it, leave it as it is.")
 	}
-}
-
-func planFileStoreReplacement(ctx context.Context, private privateState, resp *resource.ModifyPlanResponse, plan, state fileStoreModel) (replacing, allowed bool) {
-	replacing = len(resp.RequiresReplace) > 0 || !plan.ShareType.Equal(state.ShareType) ||
-		(!plan.ID.IsUnknown() && !plan.ID.Equal(state.ID))
-	if replacing {
-		warnOnDestroyingABoundStore(ctx, state, &resp.Diagnostics)
-	} else if lowered(state.CapacityGiB, plan.CapacityGiB) && stoppedChange(ctx, private) {
-		// Terraform also plans before destroy. After a failed expansion, state
-		// can show the larger size, so let the platform decide whether to
-		// accept the smaller request.
-		return false, true
-	} else if lowered(state.CapacityGiB, plan.CapacityGiB) {
-		resp.Diagnostics.AddAttributeError(path.Root(nameCapacityGiB),
-			"A file store cannot be shrunk",
-			fmt.Sprintf("`capacity_gib` goes from %[1]d to %[2]d. To keep or destroy this store, set `capacity_gib` "+
-				"to %[1]d first, the store's current size. After that, apply and destroy both work.\n\n"+
-				"Capacity is expand-only: shrinking a filesystem that already holds data is not a "+
-				"safe online operation, so the provider refuses it.\n\nReleasing capacity means provisioning a smaller store "+
-				"and migrating the data. Terraform will not do that for you, and this resource "+
-				"deliberately does not replace the store on a shrink, because that would destroy "+
-				"the data it holds.",
-				state.CapacityGiB.ValueInt64(), plan.CapacityGiB.ValueInt64()))
-		return false, false
-	}
-	return replacing, true
 }

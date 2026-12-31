@@ -200,7 +200,7 @@ func TestAccRepairGuard_NewerSettingsAreKept(t *testing.T) {
 		c.step("the expansion that fails", 1, "", "apply", "-auto-approve")
 		saved := saveRepair(c)
 		mustSend(t, http.MethodPatch, path, `{"capacityGiB":2048}`)
-		c.step("apply the stale repair", 1, "has settled at 2048 GiB", "apply", saved)
+		c.step("apply the stale repair", 1, "has 2048 GiB of capacity and the plan asks for 1024 GiB", "apply", saved)
 		if got := rowOf(t, path).CapacityGiB; got != 2048 {
 			t.Errorf("the store holds %d GiB", got)
 		}
@@ -411,7 +411,7 @@ func TestAccRepairGuard_ExpansionThatNeverLands(t *testing.T) {
 		c.step("apply the old size", 0, "", "apply", "-auto-approve")
 		c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
 		c.write(fileStoreConfig(name, never, 256, oneConsumer))
-		c.step("a real shrink", 1, "cannot be shrunk", "plan")
+		c.step("a smaller size on the settled store", 2, "`capacity_gib` goes from 512 to 256", "plan", "-detailed-exitcode")
 		c.write(fileStoreConfig(name, never, 512, oneConsumer))
 		c.must("destroy", "-auto-approve")
 	})

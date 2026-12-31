@@ -4,12 +4,11 @@ package acceptance
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os/exec"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -252,10 +251,9 @@ func TestAccFileStoreResize_KilledSecondGrowth(t *testing.T) {
 	}
 }
 
-// TestAccFileStoreResize_SettledStoreIsNotShrunkByAnOldPlan checks that an old
-// plan can't shrink a store when an expansion succeeds after the plan or state
-// recorded it as failed.
-func TestAccFileStoreResize_SettledStoreIsNotShrunkByAnOldPlan(t *testing.T) {
+// TestAccFileStoreResize_OldPlanGoesBackAfterTheGrowthLands applies a decrease
+// that the plan showed, after the expansion it goes back from has landed.
+func TestAccFileStoreResize_OldPlanGoesBackAfterTheGrowthLands(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"no refresh", "saved plan"} {
 		t.Run(mode, func(t *testing.T) {
@@ -271,22 +269,41 @@ func TestAccFileStoreResize_SettledStoreIsNotShrunkByAnOldPlan(t *testing.T) {
 				saved := filepath.Join(r.dir, "back")
 				args = []string{"apply", saved}
 				r.config(expansionFailsOnce, 512, oneConsumer)
-				r.must("plan", "-out="+saved)
+				r.step("plan the way back", 0, "`capacity_gib` goes from 1024 to 512", "plan", "-out="+saved)
 				mustSend(t, http.MethodPatch, r.path, `{"capacityGiB":1024}`)
 			} else {
 				r.killedApply()
 				r.config(expansionFailsOnce, 512, oneConsumer)
 			}
 			r.untilOperation("succeeded")
+			r.step("go back", 0, "", args...)
+			r.settledAt(512)
+		})
+	}
+}
+
+// TestAccFileStoreResize_OldPlanKeepsAStoreThatGrew checks that a plan made
+// before the store grew can't shrink it, because the plan never showed that.
+func TestAccFileStoreResize_OldPlanKeepsAStoreThatGrew(t *testing.T) {
+	t.Parallel()
+	for mode, tc := range map[string]struct{ from, to int }{"rename": {512, 512}, "smaller": {1024, 512}} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			r := newResizeRun(t, "rs-stale-"+mode)
+			r.config("plain", tc.from, oneConsumer)
+			r.must("apply", "-auto-approve")
+			saved := filepath.Join(r.dir, "stale")
+			r.config("renamed", tc.to, oneConsumer)
+			r.must("plan", "-out="+saved)
+			mustSend(t, http.MethodPatch, r.path, `{"capacityGiB":2048}`)
+			r.untilOperation("succeeded")
 			before := r.sent(512)
-			r.step("go back", 1, "has settled at 1024 GiB, and the provider doesn't shrink a settled store. Nothing was changed.", args...)
+			r.step("the old plan", 1, "has 2048 GiB of capacity and the plan asks for 512 GiB. Nothing was changed.", "apply", saved)
 			if r.sent(512) != before {
 				t.Error("the smaller size was sent")
 			}
-			r.step("plan again", 1, "cannot be shrunk", "plan")
-			r.config(expansionFailsOnce, 1024, oneConsumer)
-			r.apply("the size that landed", 0, "")
-			r.settledAt(1024)
+			r.step("plan again", 0, "`capacity_gib` goes from 2048 to 512", "plan")
+			r.step("destroy", 0, "", "destroy", "-auto-approve")
 		})
 	}
 }
@@ -337,20 +354,48 @@ func TestAccFileStoreResize_PlatformDecidesAfterAFailure(t *testing.T) {
 	})
 }
 
-func TestAccFileStoreResize_SettledStoreRefusesAtPlan(t *testing.T) {
+func TestAccFileStoreResize_SettledStoreShrinks(t *testing.T) {
 	t.Parallel()
-	r := newResizeRun(t, "rs-settled")
-	r.config("plain", 1024, oneConsumer)
-	r.must("apply", "-auto-approve")
-	r.config("plain", 512, oneConsumer)
-	for _, args := range [][]string{{"plan"}, {"plan", "-refresh=false"}, {"apply", "-auto-approve", "-refresh=false"}} {
-		r.step("a smaller size", 1, "cannot be shrunk", args...)
+	for _, mode := range []string{"refresh", "stale"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			r := newResizeRun(t, "rs-settled-"+mode)
+			r.config("plain", 1024, oneConsumer)
+			r.must("apply", "-auto-approve")
+			r.measured("600")
+			r.config("plain", 512, oneConsumer)
+			r.refusedBelowUsage()
+			r.config("plain", 700, oneConsumer)
+			args := map[string][]string{"stale": {"-refresh=false"}}[mode]
+			r.step("plan", 2, "`capacity_gib` goes from 1024 to 700", append([]string{"plan", "-detailed-exitcode"}, args...)...)
+			r.step("apply", 0, "", append([]string{"apply", "-auto-approve"}, args...)...)
+			r.settledAt(700)
+		})
 	}
-	if r.sent(512) != 0 {
-		t.Error("the smaller size was sent")
+}
+
+// TestAccFileStoreResize_DestroyWithASmallerSize checks that the warning about
+// a smaller size doesn't stop the plan Terraform makes before a destroy.
+func TestAccFileStoreResize_DestroyWithASmallerSize(t *testing.T) {
+	t.Parallel()
+	for _, refused := range []bool{false, true} {
+		for _, args := range [][]string{{"destroy", "-auto-approve"}, {"destroy", "-auto-approve", "-refresh=false"}} {
+			name := fmt.Sprintf("rs-gone-%t-%d", refused, len(args))
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				r := newResizeRun(t, name)
+				r.config("plain", 1024, twoConsumers)
+				r.must("apply", "-auto-approve")
+				r.config("plain", 512, twoConsumers)
+				if refused {
+					r.measured("600")
+					r.refusedBelowUsage()
+				}
+				r.step("plan", 0, "`capacity_gib` goes from 1024 to 512", "plan")
+				r.step("destroy", 0, "", args...)
+			})
+		}
 	}
-	r.config("plain", 1024, oneConsumer)
-	r.settledAt(1024)
 }
 
 // grantFails simulates a successful expansion to 1024 followed by a failed
@@ -422,27 +467,9 @@ func TestAccFileStoreResize_GrowthBesideAnotherChange(t *testing.T) {
 	}
 }
 
-var sizeToSetFirst = regexp.MustCompile("set `capacity_gib` to ([0-9]+) first")
-
-// sizeAdvised runs a refused command and returns the size its error says to set.
-func (r *resizeRun) sizeAdvised(args ...string) int {
-	r.t.Helper()
-	out, code := r.runCode(args...)
-	flat := strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " ")
-	advice := sizeToSetFirst.FindStringSubmatch(flat)
-	if code != 1 || !strings.Contains(flat, "cannot be shrunk") || advice == nil {
-		r.t.Fatalf("terraform %v exited %d, want a refused shrink that says which size to set first:\n%s", args, code, out)
-	}
-	size, err := strconv.Atoi(advice[1])
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	return size
-}
-
 // TestAccFileStoreResize_KilledGrowthThatLands reverts the configured size
-// while an expansion is running or after it completes. The error must give a
-// size that permits both apply and destroy.
+// while an expansion is running or after it completes. Both apply and destroy
+// work from there.
 func TestAccFileStoreResize_KilledGrowthThatLands(t *testing.T) {
 	t.Parallel()
 	for _, growth := range []string{"landed", "running"} {
@@ -458,16 +485,12 @@ func TestAccFileStoreResize_KilledGrowthThatLands(t *testing.T) {
 					r.untilOperation("succeeded")
 				}
 				r.config("plain", 512, oneConsumer)
-				size := r.sizeAdvised(command, "-auto-approve")
-				if size != 1024 || r.sent(512) != 0 {
-					t.Errorf("the error says to set %d and 512 was sent %d times, want 1024 and none", size, r.sent(512))
-				}
-				r.config("plain", size, oneConsumer)
-				r.must(command, "-auto-approve")
 				if command == "apply" {
-					r.untilOperation("succeeded")
-					r.settledAt(1024)
+					r.step("go back", 0, "`capacity_gib` goes from 1024 to 512", command, "-auto-approve")
+					r.settledAt(512)
+					return
 				}
+				r.step("destroy", 0, "", command, "-auto-approve")
 			})
 		}
 	}

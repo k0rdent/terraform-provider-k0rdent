@@ -81,7 +81,7 @@ func (r *clusterResource) shrinkOfThisCreate(ctx context.Context, req resource.M
 	h := heldCluster{client: r.meta.Client, target: target, id: id}
 	live := readPlannedCluster(ctx, h)
 	if !live.accepted() {
-		return r.meta.plannedShrinks.of(scopedImportID(target)(id))
+		return r.meta.plannedShrinks.of(placeOf(nameCluster, target, "", id))
 	}
 	held := createTokenOf(presentMap(live.cluster.Tags))
 	if goingAway(stateString(live.cluster.State)) || !mayTakeOverLive(token, adopt, id, createLookup{found: true, uid: live.uid, token: held}) {

@@ -66,10 +66,10 @@ func addDetachedNote(id string, diags *diag.Diagnostics) {
 
 // detachConsumers sends the detach. A nil observation with proceed set means
 // the store disappeared and there is no detach to record or wait for.
-func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterTarget, owned deleteTarget[filestore.FileStore], capacity int64, sending func()) (*filestore.FileStore, bool, diag.Diagnostics) {
+func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterTarget, owned deleteTarget[filestore.FileStore], sending func()) (*filestore.FileStore, bool, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	const action = "detach the file store's consumers before deleting it"
-	// The contract wants an updatable field, so capacity goes unchanged. No etag: a stale one would refuse an approved destroy.
+	// A detach sends only the empty grant list. The store can grow while destroy waits.
 	id := owned.identity.id
 	pin := &objectPin{target: target, id: id, uid: owned.identity.uid}
 	ctx = withPermit(ctx, func(ctx context.Context) error {
@@ -88,8 +88,7 @@ func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterT
 		return managedExchange(ctx, func(ctx context.Context) (filestore.FileStore, behavior.Response, error) {
 			return r.meta.fileStoreScope().Client.UpdateFileStore(owned.withConfirmation(ctx), target.region, target.project, id,
 				k0rdent.FileStoreUpdateRequest{
-					CapacityGiB: &capacity,
-					Consumers:   &[]k0rdent.Consumer{},
+					Consumers: &[]k0rdent.Consumer{},
 				})
 		})
 	})

@@ -25,6 +25,8 @@ type fileStoreModel struct {
 	DisplayName types.String `tfsdk:"display_name"`
 	Description types.String `tfsdk:"description"`
 
+	CapacityDecrease types.String `tfsdk:"planned_capacity_decrease"`
+
 	// Framework collections rather than Go ones: a Go map or slice cannot hold
 	// unknown, and `consumers` is unknown whenever configuration builds a key
 	// from another resource's attributes. Read it through consumersOf.
