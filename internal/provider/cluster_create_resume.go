@@ -36,18 +36,22 @@ func (u *clusterUpdate) finishPending(ctx context.Context, editContext func() co
 		classify:        u.classifyClusterResume,
 		afterRead:       u.afterResumeRead,
 		resumeUnknown:   u.unconfirmed && u.state.State.IsNull(),
-		replace:         u.unknownFailureAdvice() + failedAdvice(u.record.recoversUnattended(plan.OnCreateTimeout)),
+		replace: func(ctx context.Context) string {
+			return u.unknownFailureAdvice(ctx) + failedAdvice(u.record.recoversUnattended(plan.OnCreateTimeout))
+		},
 		reportWait: func(err error) bool {
 			if failureWatch.state == stateDeleting {
 				resp.Diagnostics.Append(tearingDownCluster(failureWatch.state).diagnostics...)
 				return true
 			}
-			event := stoppedCreateWait{err: err, latest: failureWatch.latest, sawActive: failureWatch.sawActive || u.createSucceeded}
+			event := stoppedCreateWait{err: err, latest: failureWatch.latest, sawActive: u.wasBuilt() || u.createSucceeded}
 			advanced := advance(createEvidence(u.record), event)
 			classified = u.record.pending() && advanced.finding == createProvenFailed
 			u.record = advanced.record
 			v := resumedFailureVerdict(event, advanced, classified, resumedFailure{sent: writtenSoFar(ctx),
-				window: r.meta.Wait.ProvisionalFailureWindow, kept: plan.OnFailed.ValueString() == failedKept})
+				window: r.meta.Wait.ProvisionalFailureWindow, kept: plan.OnFailed.ValueString() == failedKept,
+				timeout: configuredTimeout(ctx, plan.Timeouts.Create, clusterStates.timeout(r.meta.Wait), &resp.Diagnostics),
+				needed:  wholeWindowTimeout(r.meta.Wait)})
 			resp.Diagnostics.Append(v.diagnostics...)
 			return len(v.diagnostics) != 0
 		},
@@ -103,6 +107,7 @@ func (u *clusterUpdate) waitForCreateRecovery(ctx context.Context, watch *cluste
 	}
 	err := u.r.waitForCluster(ctx, u.h, what, afterAcceptedWrite(u.r.meta.Wait, watch.read(u.h)))
 	u.sawBinding = u.sawBinding || watch.sawBinding
+	u.sawActive = u.sawActive || watch.sawActive
 	if watch.createSucceeded && watch.firstExecution == u.successExecution {
 		u.createSucceeded = true
 	}

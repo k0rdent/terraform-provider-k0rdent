@@ -14,8 +14,9 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
-// createStages are the stages that the provider takes as proof of a create. The
-// API contract lists them without saying that no other operation has them.
+// createStages are the stages that a create has. The API contract lists them
+// without saying that no other operation has them, so they prove a create only
+// together with its start time.
 var createStages = map[string]bool{
 	string(k0rdent.ClusterRuntimeEventStageDeployingCluster):     true,
 	string(k0rdent.ClusterRuntimeEventStageBootstrappingCluster): true,
@@ -48,7 +49,7 @@ func (h heldCluster) readFailed(ctx context.Context) failedCluster {
 // group changes have no stages and the platform discards
 // old operation records.
 func (f failedCluster) inCreate(execution string) bool {
-	if f.Observation == nil || execution != "" && deref(f.Operation.ExecutionId) != execution {
+	if !f.startedWithTheCluster() || execution != "" && deref(f.Operation.ExecutionId) != execution {
 		return false
 	}
 	for _, stage := range derefOrNil(f.Operation.Stages) {
@@ -59,13 +60,25 @@ func (f failedCluster) inCreate(execution string) bool {
 	return false
 }
 
+// ranStages reports whether the last operation lists stages. A security group
+// change never does.
+func (f failedCluster) ranStages() bool {
+	return f.Observation != nil && len(derefOrNil(f.Operation.Stages)) != 0
+}
+
 // neverLeftItsCreate reports whether the cluster's last operation is its create
-// although the platform no longer lists that operation's stages. The platform
-// writes `createdAt` and the create's `startedAt` with one clock reading, and
-// every later operation starts later. The contract doesn't promise this, so
-// listed stages come first, and a missing or different time proves nothing.
+// although the platform no longer lists that operation's stages. Listed stages
+// come first.
 func (f failedCluster) neverLeftItsCreate() bool {
-	if f.Observation == nil || len(derefOrNil(f.Operation.Stages)) > 0 {
+	return f.startedWithTheCluster() && len(derefOrNil(f.Operation.Stages)) == 0
+}
+
+// startedWithTheCluster checks whether the last operation's `startedAt` matches
+// the cluster's `createdAt`. A match is evidence of the create operation.
+// The API contract doesn't guarantee matching timestamps, so a missing or
+// different timestamp leaves the operation unidentified by this check.
+func (f failedCluster) startedWithTheCluster() bool {
+	if f.Observation == nil {
 		return false
 	}
 	started, created := f.Operation.StartedAt, f.CreatedAt
@@ -76,6 +89,25 @@ func (f failedCluster) neverLeftItsCreate() bool {
 // Only a create leaves a cluster `creating`.
 func (o *clusterCreateObservation) sawFailedCreate() bool {
 	return o.firstExecution != "" && o.latest.uid == o.uid && o.latest.state == k0rdent.ClusterStateFailed && o.latest.execution == o.firstExecution
+}
+
+// needsWholeWindow reports whether the takeover of a failed cluster reached
+// `timeouts.create` without learning when the cluster failed. The recovery
+// window then counts from this run's first read, and no row carries that time
+// to the next apply. With a timeout shorter than the window, every apply would
+// end the same way. This machine's clock can't date the failure, because a
+// clock that's ahead would end the window early.
+func (c clusterCreate) needsWholeWindow(waitErr error) bool {
+	var failed failedClusterWait
+	return c.model.OnFailed.ValueString() != failedKept && errors.As(waitErr, &failed) && failed.undated &&
+		failedWhenStopped(waitErr) && !waitInterrupted(waitErr)
+}
+
+func (c clusterCreate) warnWholeWindow(id string) {
+	window := c.r.meta.Wait.ProvisionalFailureWindow
+	c.resp.Diagnostics.AddWarning("The apply waited longer than `timeouts.create`", redactDiagnosticText(fmt.Sprintf(
+		"An earlier apply created cluster %q, and the platform reports it as `failed`. This apply couldn't tell when it failed. "+
+			"The platform can bring a failed cluster back within %s, so this apply waited up to %s more to learn whether the failure is final.", id, shortDuration(window), shortDuration(wholeWindowLimit(window)))))
 }
 
 // finishFailedTakeover decides whether to record a failed cluster from an
@@ -95,7 +127,7 @@ func (c clusterCreate) finishFailedTakeover(ctx context.Context, h heldCluster, 
 	}
 	h.uid = c.observed.uid
 	live := h.readFailed(ctx)
-	if c.observed.sawFailedCreate() || live.inCreate("") || live.neverLeftItsCreate() {
+	if !c.observed.sawActive && (c.observed.sawFailedCreate() || live.inCreate("") || live.neverLeftItsCreate()) {
 		failed := createVerdict{state: failedState}
 		addFailedCreateError(&failed.diagnostics, nameCluster, h.id, v.failure)
 		return failed
@@ -144,7 +176,7 @@ func addFailingTakeoverError(ctx context.Context, diags *diag.Diagnostics, id, f
 }
 
 func (c clusterCreate) groupsAdvice(ctx context.Context, h heldCluster, live failedCluster) string {
-	if live.Observation == nil {
+	if live.Observation == nil || live.ranStages() {
 		return ""
 	}
 	held, diags := types.ListValueFrom(ctx, types.StringType, live.SecurityGroups)

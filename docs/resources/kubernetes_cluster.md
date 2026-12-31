@@ -295,7 +295,7 @@ Optional:
 
 Optional:
 
-- `create` (String) Bounds the whole create, including the wait until the platform reports it ready. Left out, it defaults to `3h`, or to the provider's `operation_timeout` once the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. **Constraints:** Must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`.
+- `create` (String) Bounds the whole create, including the wait until the platform reports it ready. Left out, it defaults to `3h`, or to the provider's `operation_timeout` once the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. An earlier apply's create can have failed at a time that this apply can't tell. This apply then waits up to `2m30s` more, once, to learn whether the failure is final. **Constraints:** Must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`.
 - `delete` (String) Bounds the whole destroy, including the wait until the platform reports it gone. Left out, it defaults to `3h`, or to the provider's `operation_timeout` once the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. **Constraints:** Must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`.
 - `update` (String) Bounds the whole update, including the wait until the platform settles. Left out, it defaults to `6h30m`, or to the provider's `operation_timeout` once the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. **Constraints:** Must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`.
 

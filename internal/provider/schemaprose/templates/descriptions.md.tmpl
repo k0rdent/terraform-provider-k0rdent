@@ -31,6 +31,9 @@ Left out, it defaults to the provider's `operation_timeout`, which is `{{ .Defau
 {{ define "timeout-cluster-update-default" -}}
 Left out, it defaults to `{{ .ClusterUpdateDefault }}`, or to the provider's `operation_timeout` once the provider block or `{{ .Env }}` sets it.
 {{- end }}
+{{ define "timeout-cluster-create-default" -}}
+{{ template "timeout-long-default" . }} An earlier apply's create can have failed at a time that this apply can't tell. This apply then waits up to `{{ .CreateOverrun }}` more, once, to learn whether the failure is final.
+{{- end }}
 {{ define "timeout-long-default" -}}
 Left out, it defaults to `{{ .LongDefault }}`, or to the provider's `operation_timeout` once the provider block or `{{ .Env }}` sets it.
 {{- end }}

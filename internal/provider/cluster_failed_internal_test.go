@@ -333,9 +333,9 @@ func TestAKeptFailureIsNeverWaitedOn(t *testing.T) {
 	const waits = "Plan and apply the same configuration to wait again"
 	live := *decodeAs[cluster.Observation](t, map[string]any{"id": "c1", "state": failedState})
 	for policy, kept := range map[string]bool{failedKept: true, failedWaits: false} {
-		u := &clusterUpdate{record: createRecord{UID: "u", Execution: "create"}, state: clusterModel{NodePool: pools}, plan: clusterModel{NodePool: pools,
+		u := &clusterUpdate{record: createRecord{UID: "u", Execution: "create"}, state: clusterModel{NodePool: pools}, plan: clusterModel{NodePool: pools, SecurityGroups: types.ListUnknown(types.StringType),
 			OnFailed: types.StringValue(policy), OnCreateTimeout: types.StringValue(createTimeoutKeeps)}}
-		text := u.failedWriteRefusal(live).Error()
+		text := u.failedWriteRefusal(t.Context(), live).Error()
 		if strings.Contains(text, waits) == kept || strings.Contains(text, "It changed since the plan, so plan again.") != kept {
 			t.Errorf("on_failed = %q: %s", policy, text)
 		}

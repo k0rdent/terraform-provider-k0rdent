@@ -93,7 +93,13 @@ var (
 		deletingAgainOK: true,
 		rows:            func(o *objects) table[*fakeSecurityGroup] { return o.groupsSec },
 		advance: func(_ *objects, g *fakeSecurityGroup) (bool, error) {
-			g.render.settle(&g.state, &g.reads, g.displayName)
+			name := g.displayName
+			if g.repaired {
+				// The update applies the whole group again, so a create that
+				// failed once doesn't fail every later write.
+				name = nil
+			}
+			g.render.settle(&g.state, &g.reads, name)
 			return false, nil
 		},
 		duplicate: alreadyExists("security group", ""),

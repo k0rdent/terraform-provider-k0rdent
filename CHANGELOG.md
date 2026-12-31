@@ -131,6 +131,7 @@ BUG FIXES:
 * action/k0rdent_instance_power: Check the live instance's identity before retrying a power request. Refuse a response that names a different instance, region, or project.
 * ephemeral-resource/k0rdent_cluster_kubeconfig: Fail to open with a CA bundle without a valid certificate. Cluster and kubeconfig reads keep the valid certificates from mixed bundles.
 * resource/k0rdent_webhook_subscription: Omit the JSON `Content-Type` header when secret rotation sends an empty request.
+* resource/k0rdent_kubernetes_cluster: Omit the JSON `Content-Type` header when an upgrade sends no options.
 
 DOCUMENTATION:
 

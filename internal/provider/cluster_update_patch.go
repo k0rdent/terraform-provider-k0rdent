@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
@@ -92,11 +93,11 @@ func (u *clusterUpdate) writeSecurityGroups(ctx context.Context) bool {
 	if u.resp.Diagnostics.Append(diags...); u.resp.Diagnostics.HasError() {
 		return false
 	}
-	before, heldBefore := u.confirmation, u.observed.SecurityGroups
+	before, heldBefore, asked := u.confirmation, u.observed.SecurityGroups, time.Now()
 	patchCtx := context.WithValue(ctx, clusterGroupsPatchKey{}, true)
 	if _, sent := u.patch(patchCtx, "change the cluster's security groups", "security group update",
 		k0rdent.ClusterUpdateRequest{SecurityGroups: groups}); !sent {
-		u.recordUnansweredGroups(ctx, before, heldBefore)
+		u.recordUnansweredGroups(ctx, before, heldBefore, asked)
 		return false
 	}
 	if err := u.r.waitForCluster(ctx, u.h, "the cluster to apply its security groups", u.afterWrites(u.updateReader("security group poll"))); err != nil {
@@ -128,6 +129,7 @@ func (u *clusterUpdate) patch(ctx context.Context, what apiCall, sent string, bo
 		// Recorded before the wait, so a stopped apply still leaves it.
 		u.groupsExecution = execution
 		u.resp.Diagnostics.Append(clusterGroupsExecutionKey.set(ctx, u.resp.Private, execution)...)
+		u.resp.Diagnostics.Append(clusterGroupsUnansweredKey.clear(ctx, u.resp.Private)...)
 	}
 	if statusOf(httpResp) == http.StatusAccepted {
 		return nil, true

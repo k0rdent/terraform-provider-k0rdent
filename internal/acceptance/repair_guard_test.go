@@ -19,7 +19,7 @@ import (
 const markerOnly = "only the fake fails a change on request"
 
 type fakeRow struct {
-	State          string
+	UID, State     string
 	CapacityGiB    int64
 	SecurityGroups []string
 	Operation      struct{ ExecutionID, Status string }
@@ -335,6 +335,39 @@ func TestAccRepairGuard_FailedOutsideIsRefused(t *testing.T) {
 	untilState(t, path, "active")
 	c.step("change them once it's active", 0, "", "apply", "-auto-approve")
 	c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
+	c.must("destroy", "-auto-approve")
+}
+
+// TestAccRepairGuard_FailedUpgradeOffersNoGroupRequest checks a failed upgrade
+// of a cluster that has groups. The request that repairs a group change would
+// make the platform report this cluster `active` without repairing it.
+func TestAccRepairGuard_FailedUpgradeOffersNoGroupRequest(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, markerOnly)
+	const name = "rg-up-groups"
+	path, group := clusterAPIPath(name), projectAPIPath("/networking/security-groups/"+name+"-sg")
+	config := func(version int) string {
+		return strings.Replace(inferenceConfig(name, version, 2), "  }\n}\n",
+			"  }\n  security_groups = ["+securityGroupType+".x.id]\n}\n", 1) +
+			fmt.Sprintf("\nresource %q \"x\" {\n  id = %q\n}\n", securityGroupType, name+"-sg")
+	}
+	c := newCLIRun(t)
+	c.write(config(4))
+	c.must("apply", "-auto-approve")
+	c.write(config(5))
+	c.step("the upgrade that fails", 1, "did not reconcile", "apply", "-auto-approve")
+	failed, held := rowOf(t, path).Operation, rowOf(t, group)
+	c.write(config(4))
+	for _, args := range [][]string{{"plan"}, {"apply", "-auto-approve"}} {
+		out, _ := c.runCode(args...)
+		mustSay(t, args[0], out, "can still bring it back to `active`", "terraform destroy")
+		if strings.Contains(out, "PATCH ") || strings.Contains(out, "change is what failed") {
+			t.Errorf("terraform %s offers the group request for a failed upgrade:\n%s", args[0], out)
+		}
+	}
+	if rowOf(t, path).Operation != failed || rowOf(t, group).UID != held.UID {
+		t.Error("the cluster or its group was written")
+	}
 	c.must("destroy", "-auto-approve")
 }
 

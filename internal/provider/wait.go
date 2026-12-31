@@ -272,6 +272,23 @@ func configuredTimeout(ctx context.Context, get func(context.Context, time.Durat
 	return d
 }
 
+// undatedFailureReads is the time a wait for the whole recovery window has for
+// its reads and for the reads that decide the create's outcome after it.
+const undatedFailureReads = 30 * time.Second
+
+// undatedFailurePoll caps `poll_interval` in that wait, so that a read lands
+// between the end of the window and the end of the wait.
+const undatedFailurePoll = undatedFailureReads / 2
+
+// wholeWindowLimit is the most that a takeover waits after `timeouts.create`.
+func wholeWindowLimit(window time.Duration) time.Duration { return window + undatedFailureReads }
+
+// wholeWindowTimeout is a `timeouts.create` that lasts for the whole window
+// from an apply's first read, whatever `poll_interval` is.
+func wholeWindowTimeout(cfg waitConfig) time.Duration {
+	return (wholeWindowLimit(cfg.ProvisionalFailureWindow) + cfg.pollInterval() + time.Second - 1).Truncate(time.Second)
+}
+
 func backoffCeiling(cfg waitConfig, n int, most time.Duration) time.Duration {
 	return doubledUpTo(cfg.pollInterval(), n, most)
 }

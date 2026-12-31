@@ -121,7 +121,7 @@ func (r *clusterResource) planClusterRecovery(ctx context.Context, req resource.
 	var onCreateTimeout types.String
 	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreateTimeout)...)
 	policy := failedCreatePlanPolicy{onFailed: onFailed, onCreateTimeout: onCreateTimeout, window: window, wait: wait,
-		groupsAdvice: r.plannedGroupsAdvice(ctx, req, resp, id.ValueString()),
+		groupsAdvice: func() string { return r.plannedGroupsAdvice(ctx, req, resp, id.ValueString()) },
 		resizing:     len(changedClusterPoolCounts(ctx, req, resp)) != 0}
 	v := policy.planCreateVerdict(id.ValueString(), remoteDetail, failure, event, record)
 	r.planVerdict(ctx, req, resp, v, record.failed())
@@ -165,7 +165,7 @@ type failedCreatePlanPolicy struct {
 	onFailed, onCreateTimeout types.String
 	window                    time.Duration
 	wait                      time.Duration // The window, cut short by the resource's own timeouts.
-	groupsAdvice              string
+	groupsAdvice              func() string // It reads the cluster, so call it only to print it.
 	resizing                  bool
 }
 
@@ -220,7 +220,7 @@ func (policy failedCreatePlanPolicy) planCreateVerdict(id, remoteDetail string, 
 	}
 	detail := fmt.Sprintf("The platform reports the cluster `failed`%s. %s", failure.Detail, what)
 	if !createFailed && v.resume {
-		detail += " " + policy.groupsAdvice + failedAdvice(advanced.record.recoversUnattended(policy.onCreateTimeout))
+		detail += " " + policy.groupsAdvice() + failedAdvice(advanced.record.recoversUnattended(policy.onCreateTimeout))
 	}
 	if v.resume {
 		detail += " To skip recovery, set `on_failed = \"keep\"`."
@@ -238,15 +238,15 @@ func failedAdvice(keepsCreates bool) string {
 
 // failedWriteRefusal describes why the provider stopped a write to a failed
 // cluster. It includes the platform's reason and the available recovery steps.
-func (u *clusterUpdate) failedWriteRefusal(live cluster.Observation) error {
+func (u *clusterUpdate) failedWriteRefusal(ctx context.Context, live cluster.Observation) error {
 	kept := u.plan.OnFailed.ValueString() == failedKept
 	return fmt.Errorf("the cluster has not settled. It's `failed`%s. No further change was sent. %s %s%s",
-		clusterReadStates.detail(live), u.changesOnAFailedCluster(kept), u.unknownFailureAdvice(),
+		clusterReadStates.detail(live), u.changesOnAFailedCluster(kept), u.unknownFailureAdvice(ctx),
 		failedAdvice(!kept && u.record.recoversUnattended(u.plan.OnCreateTimeout)))
 }
 
 // changesOnAFailedCluster explains how to update a failed cluster and
-// identifies any planned pool or storage changes that block the update.
+// identifies the planned changes that block the update.
 func (u *clusterUpdate) changesOnAFailedCluster(kept bool) string {
 	var refused []string
 	if !u.plan.NodePool.Equal(u.state.NodePool) {
@@ -254,6 +254,9 @@ func (u *clusterUpdate) changesOnAFailedCluster(kept bool) string {
 	}
 	if storageRaised(u.plan, u.state) {
 		refused = append(refused, "`"+nameStorageCeiling+"`")
+	}
+	if u.changesSecurityGroups() {
+		refused = append(refused, "`"+nameSecurityGroups+"`")
 	}
 	const taken = "To change its `tags`, `display_name`, `description` or `create_token` as it is, "
 	takeOut := "take the change to " + strings.Join(refused, " and ") + " out of the configuration"
@@ -285,15 +288,34 @@ func repairsGroups(ctx context.Context, private privateState, state, onFailed ty
 	return execution != "" && state.ValueString() == failedState && onFailed.ValueString() != failedKept && lastFailed(ctx, private).waits()
 }
 
+func (u *clusterUpdate) unknownFailureAdvice(ctx context.Context) string {
+	if ownCreateFailure(u.record, u.confirmation, u.wasBuilt()) {
+		return ""
+	}
+	return u.h.ruleOutGroups(ctx, unknownFailureAdvice(u.h.target, u.h.id, !u.plan.SecurityGroups.IsUnknown(), u.observed.SecurityGroups))
+}
+
+// ruleOutGroups drops the group advice if the failed operation can't be a group
+// change. Without a client, or if the read fails, the advice stays.
+func (h heldCluster) ruleOutGroups(ctx context.Context, advice string) string {
+	if advice != "" && h.client != nil && h.readFailed(ctx).ranStages() {
+		return ""
+	}
+	return advice
+}
+
 func (r *clusterResource) plannedGroupsAdvice(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, id string) string {
 	target, _, ok := plannedTarget(ctx, r.meta, tfsdk.Plan(req.State))
 	if !ok {
 		return ""
 	}
 	var configured, held types.List
+	var uid types.String
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("uid"), &uid)...)
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(nameSecurityGroups), &configured)...)
 	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(nameSecurityGroups), &held)...)
-	return unknownFailureAdvice(target, id, !configured.IsNull(), held)
+	h := heldCluster{r.meta.Client, target, id, uid.ValueString()}
+	return h.ruleOutGroups(ctx, unknownFailureAdvice(target, id, !configured.IsNull(), held))
 }
 
 func (r *clusterResource) planGroupsRepair(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, id string, onFailed types.String) bool {
