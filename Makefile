@@ -609,13 +609,17 @@ live-storage-validate: ## Init and validate examples/live/storage. Creates nothi
 doctor-script-test: ## Verify doctor rejects golangci-lint v1 and a too-old linter Go
 	go test ./internal/tools/doctor/ -count=1
 
-# The module's tracked sources, so `make fmt` and `make fmt-check` read the
-# same files.
-GO_SOURCE_FILES := $(shell git ls-files '*.go')
+# Batch the tracked sources so their paths fit in the formatter's arguments.
+define gofmt-tracked
+	files=$$(mktemp) || exit; \
+	trap 'rm -f "$$files"' EXIT; \
+	git ls-files -z -- '*.go' > "$$files" || exit; \
+	if [ -s "$$files" ]; then xargs -0 gofmt $(1) -- < "$$files"; fi
+endef
 
 .PHONY: fmt
 fmt: ## Format Go sources and Terraform examples
-	@if [ -n "$(GO_SOURCE_FILES)" ]; then gofmt -w $(GO_SOURCE_FILES); fi
+	@$(call gofmt-tracked,-w)
 	terraform fmt -recursive examples
 
 .PHONY: examples-fmt-check
@@ -624,7 +628,7 @@ examples-fmt-check: ## Check Terraform formatting throughout examples
 
 .PHONY: fmt-check
 fmt-check: ## Fail when sources are unformatted
-	@unformatted=$$(if [ -n "$(GO_SOURCE_FILES)" ]; then gofmt -l $(GO_SOURCE_FILES); fi); \
+	@unformatted=$$($(call gofmt-tracked,-l)) || exit; \
 	if [ -n "$$unformatted" ]; then \
 		echo "gofmt needed:"; echo "$$unformatted"; exit 1; \
 	fi

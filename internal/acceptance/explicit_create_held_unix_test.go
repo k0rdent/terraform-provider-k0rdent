@@ -639,7 +639,7 @@ func TestAccExplicitCreate_AllowsShiftedLists(t *testing.T) {
 						writeAliased(c, countedIDs(k, "acceptance", createFirst, after...))
 						// As in a rename, one address can find the object that the
 						// other is deleting. The next applies settle it.
-						for range len(before) {
+						for range max(len(before), len(after)) {
 							out, ok := c.run("apply", "-auto-approve")
 							if strings.Contains(out, "Two addresses use the same ID") || strings.Contains(out, "exchange the IDs") || strings.Contains(out, exchangedIDs) {
 								t.Fatalf("the %s was refused:\n%s", change, out)

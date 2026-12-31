@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -46,43 +47,66 @@ func killedChange(t *testing.T, name, before, after string) *cliRun {
 	return c
 }
 
-// kill ends the run at once, but not in the middle of a state write.
-func (p *interruptedPost) kill(t *testing.T) {
+// kill stops the apply process before inspecting the local state file. The
+// CLI writes it in place, so checking while the process runs leaves a race.
+func (p *interruptedPost) kill(t *testing.T) string {
 	t.Helper()
-	p.awaitStateWrites(t)
+	file := filepath.Join(p.c.dir, "terraform.tfstate")
+	if !testwait.Within(t.Context(), 30*time.Second, 20*time.Millisecond, func(context.Context) bool {
+		p.stopForStateCheck(t)
+		raw, err := os.ReadFile(file)
+		if os.IsNotExist(err) || err == nil && json.Valid(raw) {
+			return true
+		}
+		p.signal(syscall.SIGCONT)
+		return false
+	}) {
+		p.signal(syscall.SIGKILL)
+		t.Fatalf("the run never finished writing its state file:\n%s", <-p.done)
+	}
 	p.signal(syscall.SIGKILL)
-	<-p.done
+	return <-p.done
 }
 
-// awaitStateWrites waits until nothing has touched the state file for a second.
-// Call it before a SIGKILL, while the answer to a write is held. The CLI may
-// still be recording the other resources then, and it empties terraform.tfstate
-// before it writes the new content. A kill between the two leaves an empty file
-// whatever the provider did.
-func (p *interruptedPost) awaitStateWrites(t *testing.T) {
+func (p *interruptedPost) stopForStateCheck(t *testing.T) {
 	t.Helper()
-	const quiet = time.Second
-	file := filepath.Join(p.c.dir, "terraform.tfstate")
-	since := time.Now()
-	if !testwait.Within(t.Context(), 30*time.Second, 20*time.Millisecond, func(context.Context) bool {
-		info, err := os.Stat(file)
-		if errors.Is(err, os.ErrNotExist) {
-			return time.Since(since) >= quiet // A first apply may have recorded nothing yet.
+	p.signal(syscall.SIGSTOP)
+	var status syscall.WaitStatus
+	if !testwait.Within(t.Context(), 5*time.Second, 5*time.Millisecond, func(context.Context) bool {
+		pid, err := syscall.Wait4(p.pid, &status, syscall.WUNTRACED|syscall.WNOHANG, nil)
+		if err != nil && err != syscall.EINTR {
+			t.Fatalf("could not wait for the apply process to stop: %v", err)
 		}
-		if err != nil {
-			return false
-		}
-		if written := info.ModTime(); written.After(since) {
-			since = written
-		}
-		if time.Since(since) < quiet {
-			return false
-		}
-		raw, err := os.ReadFile(file)
-		return err == nil && json.Valid(raw)
+		// Go's BSD decoder calls a SIGSTOP report continued. Wait4 didn't
+		// request continued events.
+		return pid == p.pid && (status.Stopped() || status.Continued())
 	}) {
-		t.Fatal("the run never finished writing its state file")
+		p.signal(syscall.SIGKILL)
+		t.Fatal("the apply process did not stop before the state check")
 	}
+}
+
+func TestStopForStateCheck(t *testing.T) {
+	t.Parallel()
+	cmd := exec.CommandContext(t.Context(), "sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	p := interruptedPost{pid: cmd.Process.Pid, signal: func(sig syscall.Signal) {
+		if err := cmd.Process.Signal(sig); err != nil {
+			t.Errorf("could not send %v to the child: %v", sig, err)
+		}
+	}}
+	t.Cleanup(func() {
+		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Errorf("could not kill the child: %v", err)
+		}
+		var exited *exec.ExitError
+		if err := cmd.Wait(); err != nil && !errors.As(err, &exited) {
+			t.Errorf("could not wait for the child: %v", err)
+		}
+	})
+	p.stopForStateCheck(t)
 }
 
 func tokenLine(token string) string {

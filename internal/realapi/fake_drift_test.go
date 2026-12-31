@@ -89,7 +89,13 @@ func checkDriftDoesNotFailTheRun(t *testing.T, sc *scenario) {
 
 func (sc *scenario) judgeAgain(ids ...string) (string, error) {
 	cmd := exec.Command(filepath.Join(sc.work, "realapi"), append([]string{"fake-drift"}, ids...)...)
-	cmd.Dir, cmd.Env = sc.repo, env(map[string]string{envVar("POLL_INTERVAL"): sc.poll}, envVar("ENDPOINT"), envVar("CLIENT_ID"), envVar("CLIENT_SECRET"), envVar("API_KEY"))
+	cmd.Dir = sc.repo
+	// Each replay starts its own fake. Use the same polling cadence as the
+	// original stand-in run.
+	cmd.Env = env(map[string]string{
+		"REAL_API_HARDWARE_TEST_LOOPBACK": "1",
+		envVar("POLL_INTERVAL"):           sc.poll,
+	}, envVar("ENDPOINT"), envVar("CLIENT_ID"), envVar("CLIENT_SECRET"), envVar("API_KEY"))
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }

@@ -32,7 +32,7 @@ type stoppingPlatform struct {
 
 	mu             sync.Mutex
 	armed, stopped bool
-	gaveUp         atomic.Bool
+	heldFirst      atomic.Bool // whether slow has held its first answer
 	held           chan string
 	release        chan struct{}
 }
@@ -63,10 +63,12 @@ func (p *stoppingPlatform) hold(request context.Context) {
 	switch {
 	case p.slow == 0:
 		<-p.release
-	case !p.gaveUp.Load():
+	// The first answer to get here is the one held. The provider's next read can
+	// arrive before this proxy sees that the first was abandoned, so waiting for
+	// that would hold the next read too.
+	case p.heldFirst.CompareAndSwap(false, true):
 		select {
 		case <-request.Done():
-			p.gaveUp.Store(true)
 		case <-p.release:
 		}
 	default:

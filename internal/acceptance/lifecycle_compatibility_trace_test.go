@@ -371,6 +371,7 @@ func addLifecycleTimeout(config, budget string) string {
 
 func traceSharedCreate(tr *lifecycleTrace, resourceType string, config func(name, display, budget string) string) {
 	name := "lc-" + tr.name
+	tr.ownProject()
 	tr.config("initial create through readiness", config(name+"-fresh", "fresh", `"2m"`))
 	tr.expect(0, "apply", "-auto-approve")
 	tr.expect(0, "destroy", "-auto-approve")

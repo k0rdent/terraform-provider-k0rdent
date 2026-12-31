@@ -12,7 +12,6 @@ k0rdent_file_store consumers.network import
 k0rdent_file_store consumers.network.guid import
 k0rdent_file_store consumers.network.guid update
 k0rdent_file_store consumers.network.mac_address import
-k0rdent_file_store consumers.network.mac_address update
 k0rdent_file_store consumers.network.type import
 k0rdent_file_store create_token import
 k0rdent_file_store create_token update
@@ -57,7 +56,6 @@ k0rdent_network adopt_uid import
 k0rdent_network allow_replace import
 k0rdent_network cluster_id import
 k0rdent_network description import
-k0rdent_network evpn.dhcp_enabled update
 k0rdent_network evpn.dns_servers import
 k0rdent_network evpn.dns_servers update
 k0rdent_network infiniband.index0 update

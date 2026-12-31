@@ -855,23 +855,15 @@ func formalClusterRun(t *testing.T, endpoint, id string, p *formalProxy, display
 	}
 }
 
-// Terraform plans a tainted row as a fresh create. The delete still gets
-// the old state and its UID, but the plan drops the private failure record.
+// Terraform plans a tainted row as a fresh create. Its delete gets the old
+// state and the private data from the new plan.
 func destroyTainted(run *protocolRun, prior applied) applied {
-	return run.destroy(prior.state, nil)
-}
-
-func TestTaintedReplacementDropsPrivateData(t *testing.T) {
-	t.Parallel()
-	server := &legacyServer{t: t}
-	obj := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"uid": tftypes.String}}
-	state := tftypes.NewValue(obj, map[string]tftypes.Value{"uid": str("held")})
-	run := &protocolRun{t: t, ps: server, typeName: ResourceName(clusterResourceSuffix), obj: obj, config: state}
-	destroyTainted(run, applied{state: state, private: []byte("failed create")})
-	req := server.applied
-	if req == nil || !run.value(req.PriorState).Equal(state) || !run.value(req.PlannedState).IsNull() || len(req.PlannedPrivate) != 0 {
-		t.Fatalf("want a delete with the held UID and no private data, got %+v", req)
+	run.t.Helper()
+	plan, errs := run.replanTainted()
+	if len(errs) != 0 {
+		run.t.Fatalf("the tainted replacement plan failed: %v", errs)
 	}
+	return run.destroy(prior.state, plan.private)
 }
 
 // In the name reuse trace a different actor takes the ID before the modeled destroy.

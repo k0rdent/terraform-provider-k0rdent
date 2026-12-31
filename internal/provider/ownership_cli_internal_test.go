@@ -75,8 +75,9 @@ func cellsForTheCLI() []ownership.Cell {
 // terraformCLI runs commands on the real CLI, each on a provider of its own
 // that the test serves.
 type terraformCLI struct {
-	w   *ownedWorld
-	dir string
+	w    *ownedWorld
+	dir  string
+	wrap func(tfprotov6.ProviderServer) tfprotov6.ProviderServer
 }
 
 // providerSource is the address the configuration and the state name.
@@ -280,6 +281,9 @@ func (c terraformCLI) serve(ctx context.Context) string {
 	c.w.t.Helper()
 	config, closed := make(chan *plugin.ReattachConfig), make(chan struct{})
 	server := c.server()
+	if c.wrap != nil {
+		server = c.wrap(server)
+	}
 	go func() {
 		err := tf6server.Serve(providerSource, func() tfprotov6.ProviderServer { return server },
 			tf6server.WithDebug(ctx, config, closed), tf6server.WithoutLogStderrOverride(),

@@ -50,6 +50,7 @@ type lifecycleTrace struct {
 	t           *testing.T
 	c           *cliRun
 	name        string
+	project     string // set by ownProject
 	step        int
 	configLabel string
 
@@ -663,7 +664,19 @@ var (
 // normalize renames the values the stand-in mints, in order of first
 // appearance across the whole trace, so a trace that reuses a UID shows the
 // same name and one that mints a new one shows a new name.
+// ownProject runs the trace in a project of its own, which the golden shows as
+// accProject. The plan of a create names what a stopped create left in the same
+// project, and other tests leave such objects on purpose.
+func (tr *lifecycleTrace) ownProject() {
+	tr.t.Helper()
+	tr.project = ownProject(tr.t, "trace-"+tr.name)
+	tr.c.addEnv(provider.EnvVar("PROJECT"), tr.project)
+}
+
 func (tr *lifecycleTrace) normalize(s string) string {
+	if tr.project != "" {
+		s = strings.ReplaceAll(s, tr.project, accProject)
+	}
 	s = traceEndpoint.ReplaceAllString(s, "<endpoint>")
 	s = traceTempDir.ReplaceAllString(s, "<tmp>")
 	s = traceUUID.ReplaceAllStringFunc(s, func(v string) string { return tr.rename("uid", v) })
