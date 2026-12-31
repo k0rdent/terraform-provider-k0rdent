@@ -10,7 +10,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 )
 
-// Without `id` or `create_token`, v0.1.0 generated a random ID. If a run
+// Without `id` or `create_token`, v0.1.0 generated a random ID, of another form
+// than this version's (see madeUpID). If a run
 // stopped before saving state, a retry could create a second object. Another
 // state may still manage the original object, so plan and apply identify
 // possible duplicates without blocking creation.
@@ -58,5 +59,5 @@ func (s scopedCreateTarget) warnLeftovers(ctx context.Context, id string, ds *di
 	ds.AddAttributeWarning(path.Root("id"), fmt.Sprintf("A stopped create may have left a %s here", s.kind),
 		redactDiagnosticText(fmt.Sprintf("Version 0.1.0 made up a name like these when neither `id` nor `create_token` was set, and a run "+
 			"that stopped too early left the %s without a state that holds it:\n\n%s%s"+
-			"If another state holds it, leave it alone.", s.kind, lines.String(), advice)))
+			"If this state or another one holds it, leave it alone.", s.kind, lines.String(), advice)))
 }

@@ -42,8 +42,8 @@ By default, apply deletes the existing resource before creating another.
 The `lifecycle` block's `create_before_destroy = true` setting reverses that
 order when the replacement has a distinct destination ID. For a file store,
 either order deletes the old store's data.
-For a derived ID, change `create_token` before replacing the object, for
-example by adding a revision. Use a new token with either replacement order.
+For a derived ID, `create_before_destroy` needs a new `create_token`, for
+example with a revision added. With the same token, it keeps the object.
 
 ## Three ways to import
 

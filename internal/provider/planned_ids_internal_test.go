@@ -25,41 +25,41 @@ func TestPlannedIDsTellAReplacementFromASecondAddress(t *testing.T) {
 	t.Parallel()
 	const old, deposed = "uid-old", "uid-deposed"
 	id := plannedID{kind: networkResourceSuffix, region: "r", project: "p", id: "n1"}
-	keeps := func(p *plannedIDs) (bool, bool) { return p.row(id, old, "", true) == sharedID, false }
-	drops := func(uid string) func(*plannedIDs) (bool, bool) {
-		return func(p *plannedIDs) (bool, bool) {
+	keeps := func(p *plannedIDs) bool { return p.row(id, old, "", true) == sharedID }
+	drops := func(uid string) func(*plannedIDs) bool {
+		return func(p *plannedIDs) bool {
 			_, conflict := p.drop(uid, "", 0)
-			return conflict == sharedID, false
+			return conflict == sharedID
 		}
 	}
-	creates := func(replaced string) func(*plannedIDs) (bool, bool) {
-		return func(p *plannedIDs) (bool, bool) { return p.create(id, replaced) }
+	creates := func(replaced string) func(*plannedIDs) bool {
+		return func(p *plannedIDs) bool { return p.create(id, replaced) }
 	}
 	for name, tc := range map[string]struct {
-		steps          []func(*plannedIDs) (shared, reused bool)
-		shared, reused bool
+		steps  []func(*plannedIDs) bool
+		shared bool
 	}{
-		"kept row":                               {steps: []func(*plannedIDs) (bool, bool){keeps}},
-		"tainted row":                            {steps: []func(*plannedIDs) (bool, bool){creates("")}},
-		"tainted row beside a deposed copy":      {steps: []func(*plannedIDs) (bool, bool){drops(deposed), creates("")}},
-		"row that goes and a create":             {steps: []func(*plannedIDs) (bool, bool){drops(old), creates("")}},
-		"replacement that keeps the ID":          {steps: []func(*plannedIDs) (bool, bool){keeps, creates(old)}, reused: true},
-		"second address after the kept row":      {steps: []func(*plannedIDs) (bool, bool){keeps, creates("")}, shared: true},
-		"second address before the kept row":     {steps: []func(*plannedIDs) (bool, bool){creates(""), keeps}, shared: true},
-		"two creates":                            {steps: []func(*plannedIDs) (bool, bool){creates(""), creates("")}, shared: true},
-		"second address beside a replaced row":   {steps: []func(*plannedIDs) (bool, bool){keeps, creates(old), creates("")}, shared: true},
-		"replacement of a row nobody planned":    {steps: []func(*plannedIDs) (bool, bool){creates(old)}},
-		"second address beside a deposed object": {steps: []func(*plannedIDs) (bool, bool){drops(deposed), creates(""), creates("")}, shared: true},
+		"kept row":                               {steps: []func(*plannedIDs) bool{keeps}},
+		"tainted row":                            {steps: []func(*plannedIDs) bool{creates("")}},
+		"tainted row beside a deposed copy":      {steps: []func(*plannedIDs) bool{drops(deposed), creates("")}},
+		"row that goes and a create":             {steps: []func(*plannedIDs) bool{drops(old), creates("")}},
+		"replacement that keeps the ID":          {steps: []func(*plannedIDs) bool{keeps, creates(old)}},
+		"second address after the kept row":      {steps: []func(*plannedIDs) bool{keeps, creates("")}, shared: true},
+		"second address before the kept row":     {steps: []func(*plannedIDs) bool{creates(""), keeps}, shared: true},
+		"two creates":                            {steps: []func(*plannedIDs) bool{creates(""), creates("")}, shared: true},
+		"second address beside a replaced row":   {steps: []func(*plannedIDs) bool{keeps, creates(old), creates("")}, shared: true},
+		"replacement of a row nobody planned":    {steps: []func(*plannedIDs) bool{creates(old)}},
+		"second address beside a deposed object": {steps: []func(*plannedIDs) bool{drops(deposed), creates(""), creates("")}, shared: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			var plans plannedIDs
-			var shared, reused bool
+			var shared bool
 			for _, step := range tc.steps {
-				shared, reused = step(&plans)
+				shared = step(&plans)
 			}
-			if shared != tc.shared || reused != tc.reused {
-				t.Errorf("shared = %t and reused = %t, want %t and %t", shared, reused, tc.shared, tc.reused)
+			if shared != tc.shared {
+				t.Errorf("shared = %t, want %t", shared, tc.shared)
 			}
 			for _, other := range []plannedID{
 				{kind: subnetResourceSuffix, region: "r", project: "p", id: id.id},
@@ -68,7 +68,7 @@ func TestPlannedIDsTellAReplacementFromASecondAddress(t *testing.T) {
 				{kind: id.kind, region: "r", project: "p", parent: "n2", id: id.id},
 				{kind: id.kind, region: "r", project: "p", id: "n2"},
 			} {
-				if shared, _ := plans.create(other, ""); shared {
+				if plans.create(other, "") {
 					t.Errorf("a plan of %+v counted against %+v", id, other)
 				}
 			}
@@ -142,8 +142,8 @@ func TestPlannedRowsDecideWhoLeavesTheObject(t *testing.T) {
 				case "create":
 					next := id
 					next.id = "n2"
-					if shared, reused := plans.create(next, uid); shared || reused {
-						t.Errorf("step %d, create: shared = %t and reused = %t, want neither", i, shared, reused)
+					if plans.create(next, uid) {
+						t.Errorf("step %d: the create shares its ID", i)
 					}
 				case "drop":
 					leave, conflict = plans.drop(uid, s.mark, s.recorded)
@@ -289,9 +289,9 @@ func TestExplicitIDPlansTellAReplacementFromASecondAddress(t *testing.T) {
 	}
 }
 
-// With a derived ID the plan sees both mistakes a token allows: one token at two
-// addresses, and a replacement that would find the object it has to replace.
-func TestDerivedIDPlansRefuseASharedAndAReusedToken(t *testing.T) {
+// With a derived ID the plan refuses one token at two addresses. The replacement
+// of the object at one address keeps its ID.
+func TestDerivedIDPlansRefuseOnlyASharedToken(t *testing.T) {
 	t.Parallel()
 	const token = "one-derived-network"
 	id := sdk.DeriveCreateID("elsewhere", "test", networkResourceSuffix, token)
@@ -313,8 +313,9 @@ func TestDerivedIDPlansRefuseASharedAndAReusedToken(t *testing.T) {
 		t.Fatal(errs)
 	}
 	kept := run.plan(made.state, made.private)
-	_, errs = run.tryPlanBeside(null, kept.private)
-	containsAll(t, "the refusal of a replacement", strings.Join(errs, "\n"), "The create token derives an ID already held in state")
+	if _, errs = run.tryPlanBeside(null, kept.private); len(errs) != 0 {
+		t.Errorf("the replacement was refused: %v", errs)
+	}
 
 	run.plan(made.state, made.private)
 	_, errs = run.tryPlanBeside(null, nil)

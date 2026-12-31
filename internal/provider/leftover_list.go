@@ -8,7 +8,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
-// madeUpID is the form of every ID v0.1.0 made up, and of a derived one.
+// madeUpID is the form of every ID v0.1.0 made up, and of a derived one. This
+// version makes up longer ones (see newCreateKey). An apply can't tell which
+// objects its state holds, so in the shorter form it would report every object
+// that another address made this way as a leftover.
 var madeUpID = regexp.MustCompile(`^tf-[0-9a-f]{16}$`)
 
 const maxNamedLeftovers = 5

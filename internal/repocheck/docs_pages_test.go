@@ -470,9 +470,9 @@ func TestLifecycleDocsCoverKeptCreatesAndPowerDeferrals(t *testing.T) {
 
 func TestOwnershipADRScopesUnresolvedCreateRecovery(t *testing.T) {
 	page := requirePageText(t, repoRoot(t), "docs/adr/0004-create-ownership.md",
-		"Its create checks the list for an identical URL and event set first", "A random ID when the configuration names none.",
+		"Its create checks the list for an identical URL and event set first", "Refusing a create that has neither `id` nor `create_token`.",
 		"For a resource that accepts an `id`, every create names it", "configured ID", "server-assigned UUID",
-		"With neither, the plan warns and the apply sends nothing", "taken over only with proof", "its UID in `adopt_uid`", "saves its row last")
+		"With neither, the provider makes up a random one for this create", "taken over only with proof", "its UID in `adopt_uid`", "saves its row last")
 	if strings.Contains(page, "Every create names an id") {
 		t.Error("the ADR still applies the configured-or-generated ID rule to webhooks")
 	}

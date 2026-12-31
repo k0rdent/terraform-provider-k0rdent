@@ -10,7 +10,7 @@ A run can stop at any request. What it saved until then has to be right for the 
 
 ## Decision
 
-For a resource that accepts an `id`, every create names it, and the name comes from the configuration. It's the configured ID, or one derived from `create_token`. With neither, the plan warns and the apply sends nothing. A webhook has a server-assigned UUID. Its create checks the list for an identical URL and event set first.
+For a resource that accepts an `id`, every create names it. It's the configured ID, or one derived from `create_token`. With neither, the provider makes up a random one for this create, as v0.1.0 did. Within the run, that ID finds the object after a lost answer. A webhook has a server-assigned UUID. Its create checks the list for an identical URL and event set first.
 
 1. A row belongs to one UID. Every write and every delete checks it first. The create token isn't checked again after that. If another UID has the id, the row goes and nothing is sent.
 2. An object that state doesn't hold is taken over only with proof. That's the exact `create_token` in its tag, the ID derived from the token for a kind without tags, or its UID in `adopt_uid`. If `create_token` is set and the object carries another token, `adopt_uid` doesn't help.
@@ -38,7 +38,7 @@ Blind create retries, adoption by display name and immediate failure after a los
 
 A second tag that each takeover rewrites, so that an older copy of the state loses the object. A run that was stopped after it wrote the tag and before it saved state left an object that no state could change or delete. The UID ties a row to its object without a write.
 
-A random ID when the configuration names none. The next run can't compute it after a lost state, so it makes a second object.
+Refusing a create that has neither `id` nor `create_token`. The next run can't compute a random ID after a lost state, so it makes a second object. But the platform takes such a create, v0.1.0 did too, and whoever needs the recovery can set either one.
 
 A row saved before the takeover is finished. Terraform taints it when the apply fails, and the next apply deletes a healthy object.
 

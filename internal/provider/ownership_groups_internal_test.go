@@ -280,22 +280,34 @@ var unnamedKinds = []string{
 	ownership.FileStore, ownership.Network, ownership.Subnet, ownership.SecurityGroup, ownership.VPCPeering, ownership.Project,
 }
 
-// TestOwnershipGroup_SecondObject checks that the provider refuses an unnamed
-// create. A retry couldn't locate the original object and
-// could create a duplicate.
+// TestOwnershipGroup_SecondObject creates objects without a name. The row holds
+// the one that was made. After a lost state nothing finds it, so the next apply
+// makes another one and leaves the first alone.
 func TestOwnershipGroup_SecondObject(t *testing.T) {
 	t.Parallel()
 	each(t, unnamedKinds, func(t *testing.T, kind string) {
 		w := start(t, kind, ownership.NoRow, ownership.Absent, ownership.Unnamed)
-		for range 2 {
+		create := func() (id, uid string) {
+			t.Helper()
+			w.p.forget()
+			w.row = nil
 			done := w.apply()
-			if len(done.applyErrs) == 0 || len(done.planErrs) > 0 {
-				t.Errorf("want a refusal of the apply alone, got %q %q", done.planErrs, done.applyErrs)
+			if done.failed() || done.row == nil || w.sent() != "create" {
+				t.Fatalf("want one create and a row, sent %q: %q %q", w.sent(), done.planErrs, done.applyErrs)
 			}
-			containsAll(t, "the plan's warnings", strings.Join(done.planWarns, "\n"), "create_token")
-			if got := w.sent(); got != "" {
-				t.Errorf("sent %q for an object without a name", got)
-			}
+			w.at = rowText(t, done.row, "id")
+			return w.at, w.liveUID()
+		}
+		first, uid := create()
+		w.p.forget()
+		if w.applies(); w.sent() != "" {
+			t.Errorf("the next apply sent %q", w.sent())
+		}
+		if second, other := create(); second == first || other == uid || other == "" {
+			t.Errorf("made %q with the UID %q after %q with %q", second, other, first, uid)
+		}
+		if w.at = first; w.liveUID() != uid {
+			t.Errorf("the first object now has the UID %q, want %q", w.liveUID(), uid)
 		}
 	})
 }

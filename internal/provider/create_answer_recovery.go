@@ -51,7 +51,7 @@ func (s *createSubmission) reportUnidentifiedReceipt(l createLookup, why string)
 		detail += " The platform accepted the request but the lookup found no object. The provider did not send another create."
 	}
 	detail += " Nothing is recorded in state.\n\n"
-	detail += fmt.Sprintf("Look for %s. %s", c.at(id), adoptAdvice(c.kind, l.uid, c.key.durableToken))
+	detail += fmt.Sprintf("Look for %s. %s", c.at(id), c.adoptAdvice(l.uid))
 	s.diags.AddError(fmt.Sprintf("Could not confirm the %s was created", c.kind), redactDiagnosticText(detail))
 	return s.failed()
 }

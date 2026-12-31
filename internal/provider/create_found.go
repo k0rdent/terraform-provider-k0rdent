@@ -20,6 +20,12 @@ import (
 func (s *createSubmission) recoverExisting(ctx context.Context) (createEnd, bool) {
 	c := s.c
 	id := c.key.id
+	if c.key.madeUp {
+		// Nothing of an earlier run can be found under a new random ID.
+		takesNothing(ctx)
+		c.place.warnLeftovers(ctx, id, &s.diags)
+		return createEnd{}, false
+	}
 	l := c.lookup(ctx, id)
 	for l.found && !l.failed() && goingAway(l.state) && c.waitDeleting != nil {
 		takesNothing(ctx)

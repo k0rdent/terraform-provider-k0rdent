@@ -64,7 +64,7 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 		return projectStates.awaitNameFree(ctx, r.meta.Wait, r.reader(org, id))
 	}
 	create.send = func(ctx context.Context) (answer createAnswer) {
-		answer, got = r.sendProjectCreate(ctx, org, body, key.derived)
+		answer, got = r.sendProjectCreate(ctx, org, body, key.derived || key.madeUp)
 		return answer
 	}
 	create.lookup = func(ctx context.Context, id string) createLookup {
@@ -138,7 +138,7 @@ func (r *projectResource) takeOver(ctx context.Context, plan projectModel, live 
 // sendProjectCreate rejects a successful response that lacks a project ID or
 // UID unless the ID was derived. For a derived ID, the caller can verify the
 // project with a read.
-func (r *projectResource) sendProjectCreate(ctx context.Context, org string, body k0rdent.ProjectCreateRequest, derived bool) (createAnswer, *k0rdent.Project) {
+func (r *projectResource) sendProjectCreate(ctx context.Context, org string, body k0rdent.ProjectCreateRequest, provesByID bool) (createAnswer, *k0rdent.Project) {
 	receipt, sendErr := managedWrite(ctx, func(ctx context.Context) (project.Receipt, error) {
 		return r.meta.projectScope().Client.CreateProjectInOrg(ctx, org, body)
 	})
@@ -151,7 +151,7 @@ func (r *projectResource) sendProjectCreate(ctx context.Context, org string, bod
 		return answer, nil
 	}
 	if sendErr != nil || answer.id == "" || answer.uid == "" {
-		if derived {
+		if provesByID {
 			return answer, nil
 		}
 		missing := answeredWithout(receipt.Answer.HTTP, "confirmed project ID and UID in the create's answer")

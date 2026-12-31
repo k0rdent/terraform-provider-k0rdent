@@ -160,10 +160,10 @@ var endings = []ending{
 	{match{kind: binding, rows: []Row{NoRow}, lives: failures}, noRule, End{ApplyFails, binds, BoundTainted, Untouched, quiet}},
 	{match{kind: binding, rows: []Row{NoRow}}, noRule, End{Succeeds, binds, Bound, Untouched, quiet}},
 
-	// Without a row, a create needs a name, and an object under it needs proof.
-	{match{rows: []Row{NoRow}, lives: []Live{Leftover}, proofs: []Proof{Unnamed}}, nameRule, End{ApplyFails, "", Dropped, Untouched, both(sayAdopt)}},
-	{match{rows: []Row{NoRow}, proofs: []Proof{Unnamed}}, nameRule, End{ApplyFails, "", Dropped, Untouched, both(sayToken)}},
+	// Without a row, an object under the name of a create needs proof. A create
+	// without a name makes up a new one, so nothing can be under it.
 	{match{rows: []Row{NoRow}, lives: []Live{Leftover}}, nameRule, End{Succeeds, creates, Bound, New, both(sayAdopt)}},
+	{match{rows: []Row{NoRow}, proofs: []Proof{Unnamed}}, nameRule, End{Succeeds, creates, Bound, New, quiet}},
 	// A webhook has no name to look up. If the recorded UID is missing on the
 	// platform, another create could duplicate the subscription.
 	{match{kind: webhook, rows: []Row{NoRow}, lives: []Live{Absent}, proofs: []Proof{UIDProof, OtherUID}}, proofRule, End{ApplyFails, "", Dropped, Untouched, both(sayAdopt)}},
@@ -189,7 +189,6 @@ var endings = []ending{
 	{match{commands: destroys}, uidRule, End{Succeeds, deletes, Dropped, Gone, quiet}},
 
 	// Terraform replaces what is tainted.
-	{match{rows: []Row{TaintedRow}, proofs: []Proof{Unnamed}}, nameRule, End{ApplyFails, "", BoundTainted, Untouched, both(sayToken)}},
 	{match{kind: binding, rows: []Row{TaintedRow}, lives: []Live{Deleting}}, uidRule, End{ApplyFails, "", Dropped, Untouched, quiet}},
 	{match{kind: binding, rows: []Row{TaintedRow}}, noRule, End{Succeeds, bindsWhenBusy, Bound, Untouched, quiet}},
 	{match{kind: webhook, rows: []Row{TaintedRow}, proofs: []Proof{OtherUID}}, proofRule, End{ApplyFails, "", BoundTainted, Untouched, both(sayAdopt)}},
@@ -204,7 +203,6 @@ var endings = []ending{
 	// Only a create that provably failed is replaced, once its failure is final.
 	{match{lives: failures, proofs: retokened, commands: keeping}, failedRule, End{Succeeds, updates, Bound, Untouched, atPlan(sayFailed)}},
 	{match{lives: failures, commands: keeping}, failedRule, End{Succeeds, "", Bound, Untouched, atPlan(sayFailed)}},
-	{match{lives: []Live{FailedCreate}, proofs: []Proof{Unnamed}}, nameRule, End{ApplyFails, "", Bound, Untouched, both(sayToken)}},
 	{match{lives: []Live{FailedCreate, CancelledCreate}}, failedRule, End{Succeeds, replaces, Bound, New, atPlan(sayFailed)}},
 	{match{kind: binding, rows: []Row{UnfinishedRow}, lives: failures}, noRule, End{ApplyFails, "", Bound, Untouched, quiet}},
 	{match{kind: binding, lives: failures}, noRule, End{ApplyFails, binds, Bound, Untouched, quiet}},

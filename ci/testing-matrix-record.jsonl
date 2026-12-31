@@ -167,6 +167,8 @@
 {"test":"TestAccFileStoreResize_ResumeRefusesUnplannedShrink","resource":"k0rdent_file_store","path":"capacity_gib","cell":"update"}
 {"test":"TestAccFileStoreResize_ResumeRefusesUnplannedShrink","resource":"k0rdent_file_store","path":"timeouts","cell":"update"}
 {"test":"TestAccFileStoreResize_ResumeRefusesUnplannedShrink","resource":"k0rdent_file_store","path":"timeouts.create","cell":"update"}
+{"test":"TestAccGeneratedCreate_ChangesAFixedSettingWithTheSameToken","resource":"k0rdent_network","path":"evpn","cell":"replace"}
+{"test":"TestAccGeneratedCreate_ChangesAFixedSettingWithTheSameToken","resource":"k0rdent_network","path":"evpn.service_type","cell":"replace"}
 {"test":"TestAccGeneratedCreate_ReplacesWebhookBeforeDestroy","resource":"k0rdent_webhook_subscription","path":"url","cell":"replace"}
 {"test":"TestAccImport_APinToTheCurrentVersion","resource":"k0rdent_instance_group","path":"cluster_type_resolved","cell":"import"}
 {"test":"TestAccImport_APinToTheCurrentVersion","resource":"k0rdent_instance_group","path":"id","cell":"import"}

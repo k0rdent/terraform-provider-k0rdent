@@ -32,7 +32,7 @@ func (c convergingCreate) at(id string) string {
 // canProve is false when nothing a read finds could show the object is this
 // create's after a 504: no create token, and an ID set in configuration.
 func (c convergingCreate) canProve() bool {
-	return c.key.token != "" || c.key.derived
+	return c.key.token != "" || c.key.derived || c.key.madeUp
 }
 
 func (c convergingCreate) addUnprovable(diags *diag.Diagnostics, why string) {
@@ -69,7 +69,15 @@ func (c convergingCreate) proveAfterWait(ctx context.Context, id string, diags *
 // addUnseen reports a wait that ended before any read proved the object.
 func (c convergingCreate) addUnseen(diags *diag.Diagnostics, waitErr error) {
 	addAdvisedError(diags, "Could not confirm the "+c.kind+" create", "No state row was recorded. Look for "+c.at(c.key.id)+" before retrying, to see whether the create landed. "+
-		adoptAdvice(c.kind, "", c.key.durableToken), waitErr)
+		c.adoptAdvice(""), waitErr)
+}
+
+// adoptAdvice also gives the ID when no configuration has it.
+func (c convergingCreate) adoptAdvice(uid string) string {
+	if c.key.madeUp {
+		return fmt.Sprintf("If it's there, set `id` to %q and %s", c.key.id, takeOverAdvice(uid))
+	}
+	return adoptAdvice(c.kind, uid, c.key.durableToken)
 }
 
 func (c convergingCreate) namedOnTimeout(a createAnswer) string {
@@ -159,6 +167,8 @@ func (k createKey) proves(id string, l createLookup) string {
 		return ""
 	case k.sdkKey().MatchesProof(sdk.CreateIdentity{ID: id, Token: l.token}):
 		return "its create token matches the one this apply sent"
+	case k.madeUp && id == k.id && l.token == k.token:
+		return "its id is the one this apply made up"
 	case k.provesDerivedID(id, l.token):
 		return "its id is the one derived from the configured create token and scope"
 	case k.adopts(l.uid, l.token):
@@ -256,6 +266,8 @@ func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error,
 	}
 	if c.key.durableToken {
 		detail += "\n\nNothing is recorded. Plan again with the same `id`, `region`, `project`, and `create_token`. The provider can recover the " + c.kind + " only if identity and claim checks pass."
+	} else if c.key.madeUp {
+		detail += fmt.Sprintf("\n\nNothing is recorded in state, and the next apply makes up another name. Look for %s. %s", c.at(c.key.id), c.adoptAdvice(""))
 	} else {
 		detail += fmt.Sprintf("\n\nNothing is recorded in state, because %q was set in configuration "+
 			"and may name a %s this state does not manage. The next plan reads it, and gives the `adopt_uid` line if it's there.", c.key.id, c.kind)
@@ -276,7 +288,7 @@ func matchesClaimedCreate(key createKey, made createdAs, id, uid, remoteToken st
 // madeEarlier reports whether an earlier run can have made the object that a
 // read found. Only this run knows the token it made up itself.
 func (c convergingCreate) madeEarlier(l createLookup) bool {
-	return c.key.durableToken || c.key.token == "" || l.token != c.key.token
+	return !c.key.madeUp && (c.key.durableToken || c.key.token == "") || l.token != c.key.token
 }
 
 // unnamedReadAdvice covers a read response that omits the requested ID. Even

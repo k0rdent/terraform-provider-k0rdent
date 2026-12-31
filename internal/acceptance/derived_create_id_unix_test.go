@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
@@ -20,8 +21,9 @@ import (
 const generatedWebhooks = "/v1/regions/global/notifications/webhooks"
 
 var (
-	generatedProjectPath     = "/v1/regions/" + accRegion + "/projects/"
-	generatedCreateIDPattern = regexp.MustCompile(`^tf-[0-9a-f]{16}$`)
+	generatedProjectPath   = "/v1/regions/" + accRegion + "/projects/"
+	derivedCreateIDPattern = regexp.MustCompile(`^tf-[0-9a-f]{16}$`)
+	madeUpCreateIDPattern  = regexp.MustCompile(`^tf-[0-9a-f]{20}$`)
 )
 
 type generatedCreateCase struct {
@@ -202,26 +204,81 @@ func TestAccGeneratedCreate_RefusesAnObjectWhoseTagTokenDiffers(t *testing.T) {
 	assertGeneratedObjects(t, collection, marker, []string{id})
 }
 
-// Without `id` or `create_token` there's no name a later run could find the
-// object by, so the plan warns and the apply sends nothing.
-func TestAccGeneratedCreate_SendsNothingWithoutAnIDOrAToken(t *testing.T) {
+// Without `id` or `create_token` the provider makes up a name, also for a
+// replacement in either order. A create whose answer is lost is found again by
+// that name in the same apply.
+func TestAccGeneratedCreate_MakesUpAMissingName(t *testing.T) {
 	fakeOnly(t, "it counts the creates the fake received")
 	t.Parallel()
-	c := newCLIRun(t)
-	const marker = "acc-generated-warning"
-	collection := generatedProjectPath + accProject + "/networking/networks"
-	recorder, _ := recordGeneratedCreates(t, c, collection)
-	c.write(generatedCreateConfig(networkType, marker, generatedNetworkFabric, false))
-	const needs = "This create needs an `id` or a `create_token`"
-	mustSay(t, "plan without a token or ID", c.must("plan"), "Warning: "+needs, "Apply won't send this create")
-	out, code := c.runCode("apply", "-auto-approve", "-no-color")
-	if code != 1 {
-		t.Errorf("apply without a token or ID exited %d, want 1:\n%s", code, out)
+	for _, tc := range generatedCreateCases() {
+		for _, mode := range []string{"delete-first", "create-first", "lost-answer"} {
+			if tc.resource == peeringType && mode == "create-first" {
+				continue // The platform allows one peering in each direction.
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				checkMadeUpName(t, tc, mode)
+			})
+		}
 	}
-	mustSay(t, "apply without a token or ID", out, "Error: "+needs, "Nothing was sent")
-	requireNoManagedState(t, c)
-	requireGeneratedCreatePosts(t, recorder, collection)
-	assertGeneratedObjects(t, collection, marker, nil)
+}
+
+func checkMadeUpName(t *testing.T, tc generatedCreateCase, mode string) {
+	t.Helper()
+	c := newCLIRun(t)
+	marker := "acc-made-up-" + tc.name + "-" + mode
+	tc = applyReplacementParent(tc, c, "made-up-"+mode)
+	recorder, admitted := recordGeneratedCreates(t, c, tc.collection)
+	fields := tc.fields
+	if mode == "create-first" {
+		fields += "  lifecycle {\n    create_before_destroy = true\n  }\n"
+	}
+	if mode == "lost-answer" {
+		loseFirstCreateAnswer(t, c, recorder.endpoint, tc.collection)
+	}
+	c.write(tc.parent + generatedCreateConfig(tc.resource, marker, fields, false))
+	c.destroyOnCleanup()
+	c.must("apply", "-auto-approve")
+	first := admitted.id(t)
+	if !madeUpCreateIDPattern.MatchString(first) {
+		t.Errorf("made up the ID %q, want %s", first, madeUpCreateIDPattern)
+	}
+	c.must("plan", "-detailed-exitcode")
+	requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
+	if mode == "lost-answer" {
+		c.must("destroy", "-auto-approve")
+		requireGoneFromFake(t, tc.collection+"/"+first)
+		return
+	}
+	c.must("apply", "-auto-approve", "-replace="+tc.resource+".test")
+	second := admitted.idAt(t, 1)
+	if second == first {
+		t.Errorf("the replacement reused the ID %q", first)
+	}
+	assertGeneratedObjects(t, tc.collection, marker, []string{second})
+	c.must("plan", "-detailed-exitcode")
+	c.must("destroy", "-auto-approve")
+	requireGoneFromFake(t, tc.collection+"/"+second)
+}
+
+// requireGoneFromFake also passes if the destroy took the object's parent.
+func requireGoneFromFake(t *testing.T, api string) {
+	t.Helper()
+	if status, _, err := readFake(api); status != http.StatusNotFound || err != nil {
+		t.Errorf("%s reads HTTP %d, %v, want it gone", api, status, err)
+	}
+}
+
+// loseFirstCreateAnswer answers the first create with a 502 after upstream took it.
+func loseFirstCreateAnswer(t *testing.T, c *cliRun, upstream, collection string) {
+	t.Helper()
+	var lost atomic.Bool
+	proxyClusterRequestsTo(t, c, upstream, func(resp *http.Response) error {
+		if resp.Request.Method == http.MethodPost && resp.Request.URL.Path == collection && lost.CompareAndSwap(false, true) {
+			return rewriteResponse(resp, http.StatusBadGateway, map[string]any{})
+		}
+		return nil
+	}, nil)
 }
 
 func TestAccGeneratedCreate_RefusesAnIdenticalWebhookBeforePOST(t *testing.T) {
@@ -274,7 +331,7 @@ func TestAccGeneratedCreate_KeepsAnExistingRandomID(t *testing.T) {
 		writeFile(t, c.rc, devOverridesRC(t, previous))
 		c.write(withoutID)
 	} else {
-		// v0.1.0 made such an ID up. This version needs it spelled out once.
+		// v0.1.0 made such an ID up. This version makes up longer ones.
 		c.write(generatedCreateConfig(networkType, marker, "  id = \"tf-0a1b2c3d4e5f6071\"\n"+generatedNetworkFabric, false))
 	}
 	c.must("apply", "-auto-approve")
@@ -334,7 +391,7 @@ func (a *generatedCreates) idAt(t *testing.T, index int) string {
 	t.Helper()
 	a.recorder.mu.Lock()
 	defer a.recorder.mu.Unlock()
-	if index >= len(a.ids) || !generatedCreateIDPattern.MatchString(a.ids[index]) {
+	if index >= len(a.ids) || !derivedCreateIDPattern.MatchString(a.ids[index]) && !madeUpCreateIDPattern.MatchString(a.ids[index]) {
 		t.Fatalf("accepted creates produced IDs %v, want a generated ID at index %d", a.ids, index)
 	}
 	return a.ids[index]

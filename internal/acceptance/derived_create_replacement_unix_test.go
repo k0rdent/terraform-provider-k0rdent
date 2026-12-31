@@ -37,46 +37,47 @@ func TestAccGeneratedCreate_WorksInGroupWritableDirectory(t *testing.T) {
 	requireNoManagedState(t, c)
 }
 
-func TestAccGeneratedCreate_RefusesSameTokenReplacement(t *testing.T) {
-	fakeOnly(t, "it checks the original fake object survives a refused replacement")
+// A replacement can keep the ID that its unchanged token derives. By default
+// the old object is deleted first. With create_before_destroy the create finds
+// the object by its token and takes it over, as it does with a configured ID.
+func TestAccGeneratedCreate_ReplacesWithTheSameToken(t *testing.T) {
+	fakeOnly(t, "it compares the fake object before and after the replacement")
 	t.Parallel()
 	for _, tc := range generatedCreateCases() {
-		for _, mode := range []struct {
-			name string
-			args []string
-		}{
-			{"replace", []string{"apply", "-auto-approve"}},
-			{"saved-plan", []string{"plan", "-out=replacement.tfplan"}},
-		} {
-			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+		for _, mode := range []string{"replace", "saved-plan", "destroy-first"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				t.Parallel()
-				checkSameTokenReplacement(t, tc, mode.name, mode.args)
+				checkSameTokenReplacement(t, tc, mode)
 			})
 		}
 	}
 }
 
-// TestAccGeneratedCreate_RefusesSameTokenForOtherReplacementTriggers checks
-// several replacement triggers. Terraform doesn't report a taint to the
-// provider, so a tainted replacement adopts the same object without writing.
-func TestAccGeneratedCreate_RefusesSameTokenForOtherReplacementTriggers(t *testing.T) {
-	fakeOnly(t, "it checks the original fake object survives a refused replacement")
+func generatedNetworkCase(t *testing.T) generatedCreateCase {
+	t.Helper()
+	for _, tc := range generatedCreateCases() {
+		if tc.resource == networkType {
+			return tc
+		}
+	}
+	t.Fatal("missing network fixture")
+	return generatedCreateCase{}
+}
+
+// TestAccGeneratedCreate_ReplacesWithTheSameTokenForOtherTriggers covers a
+// taint, which Terraform doesn't report to the provider, and a trigger.
+func TestAccGeneratedCreate_ReplacesWithTheSameTokenForOtherTriggers(t *testing.T) {
+	fakeOnly(t, "it compares the fake object before and after the replacement")
 	t.Parallel()
-	for _, mode := range []string{"destroy-first", "taint", "triggered"} {
+	for _, mode := range []string{"taint", "triggered"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
-			for _, tc := range generatedCreateCases() {
-				if tc.resource == networkType {
-					checkSameTokenReplacement(t, tc, mode, []string{"apply", "-auto-approve"})
-					return
-				}
-			}
-			t.Fatal("missing network fixture")
+			checkSameTokenReplacement(t, generatedNetworkCase(t), mode)
 		})
 	}
 }
 
-func checkSameTokenReplacement(t *testing.T, tc generatedCreateCase, mode string, args []string) {
+func checkSameTokenReplacement(t *testing.T, tc generatedCreateCase, mode string) {
 	t.Helper()
 	c := newCLIRun(t)
 	marker := "acc-derived-replace-" + tc.name + "-" + mode
@@ -104,37 +105,91 @@ func checkSameTokenReplacement(t *testing.T, tc generatedCreateCase, mode string
 	uid := fakeUID(t, api)
 	address := tc.resource + ".test"
 
-	args = append(append([]string{}, args...), "-no-color")
+	args := []string{"apply", "-auto-approve", "-no-color"}
 	switch mode {
 	case "taint":
 		c.must("taint", address)
 	case "triggered":
 		c.write(tc.parent + strings.Replace(cfg, fmt.Sprintf(trigger, "original"), fmt.Sprintf(trigger, "changed"), 1))
-		t.Cleanup(func() { c.write(tc.parent + cfg) })
+	case "saved-plan":
+		c.must("plan", "-out=replacement.tfplan", "-replace="+address)
+		args = []string{"apply", "-no-color", "replacement.tfplan"}
 	default:
 		args = append(args, "-replace="+address)
 	}
-	want, says := 1, []string{"Change `create_token`", "destroy-first"}
-	if mode == "taint" {
-		want, says = 0, []string{"The replacement adopted the same object"}
-	}
-	out, code := c.runCode(args...)
-	if code != want {
-		t.Errorf("replacement exited %d, want %d:\n%s", code, want, out)
-	}
-	mustSay(t, "replacement", out, says...)
-	requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
+	out := c.must(args...)
+	deletes := 0
 	for _, request := range recorder.snapshot() {
-		if request.method == http.MethodDelete && request.path == api {
-			t.Errorf("replacement sent DELETE to %s", api)
+		if request.method == http.MethodDelete && request.path == api && request.status/100 == 2 {
+			deletes++
 		}
 	}
-	if got := fakeUID(t, api); got != uid {
-		t.Errorf("replacement changed UID from %q to %q", uid, got)
+	got := fakeUID(t, api)
+	if mode == "destroy-first" {
+		requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated, http.StatusCreated)
+		if got == uid || deletes != 1 {
+			t.Errorf("the replacement sent %d DELETEs and left the UID %q, want one and another UID than %q", deletes, got, uid)
+		}
+	} else {
+		mustSay(t, "replacement", out, "The replacement adopted the same object")
+		requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
+		if got != uid || deletes != 0 {
+			t.Errorf("the replacement sent %d DELETEs and left the UID %q, want none and %q", deletes, got, uid)
+		}
 	}
-	mustSay(t, "state after the replacement", c.must("state", "show", "-no-color", address), id)
-	if mode == "taint" {
-		c.step("plan after the takeover", 0, "No changes", "plan", "-detailed-exitcode")
+	mustSay(t, "state after the replacement", c.must("state", "show", "-no-color", address), id, got)
+	c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
+	c.must("destroy", "-auto-approve")
+	if status, _, err := readFake(api); status != http.StatusNotFound || err != nil {
+		t.Errorf("the destroy left %s reading HTTP %d, %v", api, status, err)
+	}
+}
+
+// A changed fixed setting replaces the object under the same token. A
+// create_before_destroy replacement can't take the object over then, so the
+// apply stops and the object and its row stay. A destroy works in each state.
+func TestAccGeneratedCreate_ChangesAFixedSettingWithTheSameToken(t *testing.T) {
+	fakeOnly(t, "it compares the fake network before and after the change")
+	t.Parallel()
+	for _, mode := range []string{"destroy-first", "create-first", "destroy before the apply"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			tc := generatedNetworkCase(t)
+			c := newCLIRun(t)
+			marker := "acc-derived-fixed-" + strings.ReplaceAll(mode, " ", "-")
+			c.addEnv("TF_VAR_create_token", marker)
+			_, admitted := recordGeneratedCreates(t, c, tc.collection)
+			fields := tc.fields + "  allow_replace = true\n"
+			if mode == "create-first" {
+				fields += "  lifecycle {\n    create_before_destroy = true\n  }\n"
+			}
+			cfg := generatedCreateConfig(tc.resource, marker, fields, true)
+			c.write(cfg)
+			c.destroyOnCleanup()
+			c.must("apply", "-auto-approve")
+			api := tc.collection + "/" + admitted.id(t)
+			uid := fakeUID(t, api)
+			c.write(strings.Replace(cfg, "l3vpn", "l2vpn", 1))
+			switch mode {
+			case "destroy-first":
+				c.must("apply", "-auto-approve")
+				if got := fakeUID(t, api); got == uid {
+					t.Errorf("the network still has the UID %q", uid)
+				}
+				c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
+			case "create-first":
+				c.step("the replacement", 1, "Cannot confirm a create-only setting", "apply", "-auto-approve")
+				if got := fakeUID(t, api); got != uid {
+					t.Errorf("the refused replacement left the UID %q, want %q", got, uid)
+				}
+				c.holds(tc.resource+".test", api)
+			}
+			c.must("plan", "-destroy")
+			c.must("destroy", "-auto-approve")
+			if status, _, err := readFake(api); status != http.StatusNotFound || err != nil {
+				t.Errorf("the destroy left %s reading HTTP %d, %v", api, status, err)
+			}
+		})
 	}
 }
 
