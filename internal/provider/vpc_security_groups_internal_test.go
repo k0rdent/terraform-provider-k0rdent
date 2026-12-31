@@ -1686,3 +1686,52 @@ func TestBindingDeleteWhenTheVPCDisappearsAfterDetach(t *testing.T) {
 		})
 	}
 }
+
+func TestVPCBindingCanFollowAFailedVPCChange(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, finalUID string
+		writes         int
+	}{
+		{"same VPC", identityHeld, 1},
+		{"replaced VPC", identityOther, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			result, backend, _ := createBindingWithVPCReads(t, func(n int) (string, string) {
+				if n == 1 {
+					return "updating", identityHeld
+				}
+				return "failed", tc.finalUID
+			})
+			if len(backend.posted) != tc.writes || result.HasError() != (tc.writes == 0) {
+				t.Fatalf("binding writes = %d, want %d, diagnostics: %v", len(backend.posted), tc.writes, result)
+			}
+			if tc.writes == 1 && !slices.Equal(backend.holds(), []string{"g1"}) {
+				t.Errorf("VPC holds %v, want [g1]", backend.holds())
+			}
+		})
+	}
+}
+
+// createBindingWithVPCReads scripts only the observations before the first POST.
+func createBindingWithVPCReads(t *testing.T, observe func(int) (state, uid string)) (diag.Diagnostics, *bindingServer, int) {
+	t.Helper()
+	backend := &bindingServer{
+		t: t, uid: identityHeld, groups: []string{"default"}, withDefault: true, posted: make(chan []string, 4),
+	}
+	var reads int
+	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/vpcs/v1") && len(backend.posted) == 0 {
+			reads++
+			state, uid := observe(reads)
+			writeJSON(w, map[string]any{"id": "v1", "uid": uid, "state": state, "securityGroups": backend.groups})
+			return
+		}
+		backend.ServeHTTP(w, req)
+	})
+	r := withMeta(&vpcSecurityGroupsResource{}, &Meta{Client: testHandlerClient(t, handler), Region: "test", Project: "test",
+		Wait: waitConfig{Timeout: time.Second, Interval: time.Millisecond}})
+	result := attachG1(t, r, "v1")
+	return result, backend, reads
+}

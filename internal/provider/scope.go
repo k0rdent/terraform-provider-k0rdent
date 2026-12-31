@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -138,6 +139,11 @@ func checkRegionMatchesProject(ctx context.Context, meta *Meta, region, project 
 }
 
 func remoteVPCURI(target clusterTarget, remote string) string {
+	if u, err := url.Parse(remote); err == nil && u.Host != "" && (u.Scheme == "https" || u.Scheme == "http") {
+		if ref, ok := vpcref.ParseReference(remote); ok {
+			return ref.APIPath()
+		}
+	}
 	return vpcref.ReferenceURI(target.region, target.project, remote)
 }
 

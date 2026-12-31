@@ -40,6 +40,19 @@ func checkVPCBindingResume(t *testing.T, operation string) {
 	checkVPCBindingFinished(t, platform, run, finished, posts)
 }
 
+// A failed VPC won't render the binding, so the plan stops waiting for it.
+func TestAFailedVPCEndsTheWaitForItsBinding(t *testing.T) {
+	platform, run, first := startVPCBindingResume(t, "create")
+	platform.set("failed")
+	failed, _ := run.read(first.state, first.private)
+	if state := stateOf(t, failed); state != failedState {
+		t.Fatalf("refresh saved state %q, want failed", state)
+	}
+	if planned := run.plan(failed, first.private); r3BindingMarker(t, planned.private) {
+		t.Error("the plan still waits for a failed VPC")
+	}
+}
+
 func startVPCBindingResume(t *testing.T, operation string) (*slowPlatform, *protocolRun, applied) {
 	t.Helper()
 	k := pendingKinds()["VPC security group binding"]
