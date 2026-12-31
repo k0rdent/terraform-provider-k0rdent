@@ -62,6 +62,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = null
@@ -109,7 +110,7 @@ output:
     | If this plan replaces it because it's tainted, the apply can delete it. To keep it, untaint it and plan again.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_tainted replace=null
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link state storage_ceiling_gib uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels owned_create_token_digest security_groups self_link state storage_ceiling_gib uid vpc
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null
@@ -144,6 +145,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = null
@@ -197,6 +199,8 @@ output:
     | The cluster was `creating` at the last refresh. The platform deletes a cluster only once it is `active` or `failed`, so the destroy cancels the running operation first and then deletes the cluster. Whatever that operation was doing will not finish, and a cancelled upgrade leaves the cluster `failed`, which the platform does not upgrade again. If the destroy then fails, running it again deletes the `failed` cluster.
     |
     | To let the operation finish, wait until the cluster reads `active` and plan again, or set `on_destroy_busy = "wait"` and apply it before destroying. That apply sends nothing and doesn't wait.
+  warning [k0rdent_kubernetes_cluster.test] This plan can delete a cluster shared by two states
+    | If another Terraform or OpenTofu state manages this cluster with the same `create_token`, applying this plan deletes the cluster for both states.
   warning [] Cancelled the cluster's in-flight operation to destroy it
     | The cluster was `creating`, and the platform deletes a cluster only once nothing is running on it, so the provider asked it to cancel that operation (`<execution-1>`) before deleting the cluster. The operation reads `cancelled`: whatever it was doing did not finish.
   Destroy complete! Resources: 1 destroyed.

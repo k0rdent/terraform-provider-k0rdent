@@ -101,6 +101,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = null
     project = "example"
     region = "us-texas-1"
     security_groups = null
@@ -125,6 +126,7 @@ requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
   GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token/ssh-access -> 200
 output:
   resource_drift k0rdent_kubernetes_cluster.test delete
   planned_change k0rdent_kubernetes_cluster.test create
@@ -139,7 +141,7 @@ output:
     | If this plan replaces it because it's tainted, the apply can delete it. To keep it, untaint it and plan again.
 plan:
   k0rdent_kubernetes_cluster.test [create]  replace=null
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link state storage_ceiling_gib uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels owned_create_token_digest security_groups self_link state storage_ceiling_gib uid vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = true
@@ -168,6 +170,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = null
     project = "example"
     region = "us-texas-1"
     security_groups = null
@@ -190,6 +193,7 @@ requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
   GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
   (repeated)
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token/runtime/events?limit=500 -> 200
@@ -244,6 +248,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -284,6 +289,8 @@ requests:
 output:
   planned_change k0rdent_kubernetes_cluster.test delete
   Plan: 0 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] This plan can delete a cluster shared by two states
+    | If another Terraform or OpenTofu state manages this cluster with the same `create_token`, applying this plan deletes the cluster for both states.
   Destroy complete! Resources: 1 destroyed.
 state:
   (no managed rows)

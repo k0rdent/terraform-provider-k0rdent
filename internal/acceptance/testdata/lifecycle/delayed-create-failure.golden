@@ -66,6 +66,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = null
@@ -110,9 +111,11 @@ output:
   Plan: 1 to add, 0 to change, 1 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The plan replaces cluster "lc-delayed-failure" after its create failed
     | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. A destroy-first replacement deletes UID <uid-2> if deletion succeeds. Check the order before applying. A create-before-destroy attempt can claim or refuse the cluster first. To keep the cluster, set `on_failed = "keep"`.
+  warning [k0rdent_kubernetes_cluster.test] This plan can delete a cluster shared by two states
+    | If another Terraform or OpenTofu state manages this cluster with the same `create_token`, applying this plan deletes the cluster for both states.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["state"]]
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link state storage_ceiling_gib uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels owned_create_token_digest security_groups self_link state storage_ceiling_gib uid vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
@@ -147,6 +150,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = null
@@ -242,6 +246,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = null
@@ -281,9 +286,11 @@ output:
   Plan: 1 to add, 0 to change, 1 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The plan replaces cluster "lc-delayed-failure" after its create failed
     | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. A destroy-first replacement deletes UID <uid-3> if deletion succeeds. Check the order before applying. A create-before-destroy attempt can claim or refuse the cluster first. To keep the cluster, set `on_failed = "keep"`.
+  warning [k0rdent_kubernetes_cluster.test] This plan can delete a cluster shared by two states
+    | If another Terraform or OpenTofu state manages this cluster with the same `create_token`, applying this plan deletes the cluster for both states.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["state"]]
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link state storage_ceiling_gib uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels owned_create_token_digest security_groups self_link state storage_ceiling_gib uid vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
@@ -318,6 +325,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = null
@@ -392,6 +400,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = null
@@ -431,6 +440,8 @@ requests:
 output:
   planned_change k0rdent_kubernetes_cluster.test delete
   Plan: 0 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] This plan can delete a cluster shared by two states
+    | If another Terraform or OpenTofu state manages this cluster with the same `create_token`, applying this plan deletes the cluster for both states.
   Destroy complete! Resources: 1 destroyed.
 state:
   (no managed rows)

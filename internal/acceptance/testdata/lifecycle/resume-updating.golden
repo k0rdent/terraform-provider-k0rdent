@@ -55,6 +55,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -91,7 +92,7 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest doubtful_create kubernetes_version node_count security_groups self_link state storage_ceiling_gib takeover_shrink vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest doubtful_create kubernetes_version node_count owned_create_token_digest security_groups self_link state storage_ceiling_gib takeover_shrink vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
@@ -122,6 +123,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -188,6 +190,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -251,6 +254,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []

@@ -16,7 +16,7 @@ output:
     | If another address keeps the cluster, don't apply this plan either. Removing one of them later can delete it without another warning. Remove this resource if it's new, or give it back the `id` that it had. For a cluster of its own, it needs another `id` and no `adopt_only`.
 plan:
   k0rdent_kubernetes_cluster.test [create]  replace=null
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest description kubernetes_version node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link ssh_access state storage_ceiling_gib tags tags_all uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest description kubernetes_version node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels owned_create_token_digest security_groups self_link ssh_access state storage_ceiling_gib tags tags_all uid vpc
 state:
   (no state)
 # the platform's token tag changed after the plan
@@ -70,6 +70,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = null
     project = "demo"
     region = "us-texas-1"
     security_groups = null
@@ -129,6 +130,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = null
     project = "demo"
     region = "us-texas-1"
     security_groups = null

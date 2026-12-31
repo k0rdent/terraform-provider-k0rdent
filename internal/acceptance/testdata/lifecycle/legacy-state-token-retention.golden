@@ -46,6 +46,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -101,6 +102,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -160,6 +162,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -215,6 +218,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -250,7 +254,7 @@ output:
     | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, after every other change, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: create_token_digest node_count tags_all
+    unknown: create_token_digest node_count owned_create_token_digest tags_all
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
@@ -285,6 +289,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -355,6 +360,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-2>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -431,6 +437,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-2>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -507,6 +514,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-2>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -548,6 +556,8 @@ requests:
 output:
   planned_change k0rdent_kubernetes_cluster.test delete
   Plan: 0 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] This plan can delete a cluster shared by two states
+    | If another Terraform or OpenTofu state manages this cluster with the same `create_token`, applying this plan deletes the cluster for both states.
   Destroy complete! Resources: 1 destroyed.
 state:
   (no managed rows)
