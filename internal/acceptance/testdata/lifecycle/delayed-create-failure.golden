@@ -81,7 +81,7 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     vpc = "vpc-lc-delayed-failure"
-    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tokenSent":true,"tagDigest":"<digest-1>"}
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tokenSent":true,"tagDigest":"<digest-1>","ownDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
@@ -161,7 +161,7 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     vpc = "vpc-lc-delayed-failure"
-    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tokenSent":true,"tagDigest":"<digest-1>"}
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tokenSent":true,"tagDigest":"<digest-1>","ownDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
@@ -253,7 +253,7 @@ state:
     timeouts = null
     uid = "<uid-3>"
     vpc = "vpc-lc-delayed-failure"
-    private cluster_create = {"uid":"<uid-3>","execution":"<execution-2>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-1>"}
+    private cluster_create = {"uid":"<uid-3>","execution":"<execution-2>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-1>","ownDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
@@ -328,7 +328,7 @@ state:
     timeouts = null
     uid = "<uid-3>"
     vpc = "vpc-lc-delayed-failure"
-    private cluster_create = {"uid":"<uid-3>","execution":"<execution-2>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-1>"}
+    private cluster_create = {"uid":"<uid-3>","execution":"<execution-2>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-1>","ownDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
@@ -401,7 +401,7 @@ state:
     timeouts = null
     uid = "<uid-3>"
     vpc = "vpc-lc-delayed-failure"
-    private cluster_create = {"uid":"<uid-3>","execution":"<execution-2>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-1>"}
+    private cluster_create = {"uid":"<uid-3>","execution":"<execution-2>","completedAt":"<time-1>","tokenSent":true,"tagDigest":"<digest-1>","ownDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true

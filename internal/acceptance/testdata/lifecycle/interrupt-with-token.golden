@@ -67,7 +67,7 @@ state:
     timeouts = null
     uid = "<uid-2>"
     vpc = null
-    private cluster_create = {"uid":"<uid-2>","tokenSent":true,"tagDigest":"<digest-1>"}
+    private cluster_create = {"uid":"<uid-2>","tokenSent":true,"tagDigest":"<digest-1>","ownDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private create_unsettled = true
     private ssh_access_recorded = true
@@ -136,7 +136,7 @@ state:
     timeouts = null
     uid = "<uid-2>"
     vpc = null
-    private cluster_create = {"uid":"<uid-2>","tokenSent":true,"tagDigest":"<digest-1>"}
+    private cluster_create = {"uid":"<uid-2>","tokenSent":true,"tagDigest":"<digest-1>","ownDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private create_unsettled = true
     private ssh_access_recorded = true
