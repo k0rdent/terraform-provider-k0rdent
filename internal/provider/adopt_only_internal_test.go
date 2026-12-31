@@ -327,6 +327,9 @@ func TestTheReplacingWarningSaysAMatchingTokenIsAdopted(t *testing.T) {
 		"unknown token": {token: "another-run", state: "creating",
 			want:  []string{"isn't known at plan time", "takes the cluster over only if `create_token` turns out to be the cluster's own", "If it lists a replace"},
 			never: []string{"terraform import"}},
+		"unknown UID": {token: "another-run", state: "creating",
+			want:  []string{"The `adopt_uid` for cluster \"c1\" isn't known at plan time", "or if `adopt_uid` is its UID", "If it lists a replace"},
+			never: []string{"terraform import"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -343,6 +346,12 @@ func TestTheReplacingWarningSaysAMatchingTokenIsAdopted(t *testing.T) {
 			configured := types.StringValue("wanted")
 			if name == "unknown token" {
 				configured = types.StringUnknown()
+			}
+			if name == "unknown UID" {
+				configured = types.StringNull()
+				if d := s.SetAttribute(context.Background(), path.Root(adoptUIDAttribute), types.StringUnknown()); d.HasError() {
+					t.Fatal(d)
+				}
 			}
 			if d := s.SetAttribute(context.Background(), path.Root(createTokenAttribute), configured); d.HasError() {
 				t.Fatal(d)
