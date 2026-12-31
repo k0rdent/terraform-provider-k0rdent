@@ -537,7 +537,9 @@ is what failed. That's the operation state recorded for the create, or the
 create stages in the cluster's last operation. The platform keeps those stages
 for a limited time. For a cluster of an earlier run that no state holds, a last
 operation that began exactly when the cluster was created is proof too, after the
-stages are gone. A later group or label change removes both. Without proof, the apply waits for the cluster to recover, then fails and says what to
+stages are gone. A later group or label change removes both. If every stage of
+the create is `done` or `skipped`, the create finished, and the provider doesn't
+replace the cluster. Without proof, the apply waits for the cluster to recover, then fails and says what to
 do. Missing execution ID or completion time in the record leaves only the
 stages.
 
@@ -545,7 +547,11 @@ If the cluster reports `active` and its original create execution reports
 `succeeded`, the provider stops treating that execution as pending.
 A later `failed` response for the same execution cannot justify automatic
 replacement. Check the cluster UID and operation history before retrying.
-An `active` response alone does not confirm which operation succeeded.
+It also doesn't replace a cluster on its own once a refresh or an apply of this
+state has read it as `active`, whatever fails later. That memory is in the state.
+If you lose the state or import the cluster, only the stages and the start time
+count. A cluster that was in use can then look like a failed create, and the
+warning or the error says how to keep it.
 
 Without `keep`, a failed create returns an error even when `create_token` is
 set. Terraform taints the row and keeps its UID and `failed` state. A normal

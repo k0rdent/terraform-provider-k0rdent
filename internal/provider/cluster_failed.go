@@ -198,7 +198,7 @@ func (policy failedCreatePlanPolicy) planCreateVerdict(id, remoteDetail string, 
 	if !kept && !policy.onFailed.IsUnknown() && advanced.record.matches(event.now) {
 		v.replace = true
 		v.diagnostics.AddWarning(fmt.Sprintf("The plan replaces cluster %q after its create failed", id),
-			redactDiagnosticText(fmt.Sprintf("The platform still reports the cluster `failed`%s. A destroy-first replacement deletes UID %s if deletion succeeds. Check the order before applying. A create-before-destroy attempt can claim or refuse the cluster first.", remoteDetail, advanced.record.UID)))
+			redactDiagnosticText(fmt.Sprintf("The platform still reports the cluster `failed`%s. A destroy-first replacement deletes UID %s if deletion succeeds. Check the order before applying. A create-before-destroy attempt can claim or refuse the cluster first. To keep the cluster, set `on_failed = \"keep\"`.", remoteDetail, advanced.record.UID)))
 		return v
 	}
 	v.resume = waitsOnFailed(policy.onFailed, failure)

@@ -10,4 +10,6 @@ type clusterRefresh struct {
 	prior clusterModel
 	req   resource.ReadRequest
 	resp  *resource.ReadResponse
+	// fromOld is set for a row that v0.1.0 saved and this version hasn't.
+	fromOld bool
 }

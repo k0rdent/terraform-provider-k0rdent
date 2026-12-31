@@ -31,6 +31,7 @@ state:
     create_token_digest = null
     description = null
     display_name = "lc"
+    doubtful_create = null
     id = "lc-adopt-absent"
     kubernetes_version = null
     node_count = null
@@ -116,6 +117,7 @@ state:
     create_token_digest = null
     description = null
     display_name = "acceptance"
+    doubtful_create = null
     id = "lc-adopt-absent"
     kubernetes_version = null
     node_count = null
@@ -165,6 +167,7 @@ state:
     create_token_digest = null
     description = null
     display_name = "acceptance"
+    doubtful_create = null
     id = "lc-adopt-absent"
     kubernetes_version = null
     node_count = null

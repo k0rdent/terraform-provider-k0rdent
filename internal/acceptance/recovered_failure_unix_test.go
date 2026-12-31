@@ -71,7 +71,14 @@ func TestAccTaintedReplacement_LeavesAFailedCreateThatRecovered(t *testing.T) {
 				deletes := countRequests(t, http.MethodDelete, k.path)
 				args := strings.Fields(next)
 				if args[0] == "apply" {
-					c.write(strings.Replace(k.config, createFails, "plain", 1))
+					plain := strings.Replace(k.config, createFails, "plain", 1)
+					c.write(plain)
+					if k.typ == clusterType {
+						// The recovered cluster can be in use, so only `allow_replace` replaces it.
+						c.leavesAfter(nil, k.path, 1, "This apply doesn't replace cluster", "apply", "-auto-approve")
+						c.requireRow(k.address(), uid, "after the second refusal")
+						c.write(strings.Replace(plain, "{\n", "{\n  allow_replace = true\n", 1))
+					}
 				}
 				c.must(append(args, "-auto-approve")...)
 				deletes(1)

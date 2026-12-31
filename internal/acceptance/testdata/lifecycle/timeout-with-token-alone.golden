@@ -41,6 +41,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-never-settles"
+    doubtful_create = null
     id = "lc-token-timeout"
     kubernetes_version = null
     node_count = null
@@ -122,6 +123,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-never-settles"
+    doubtful_create = null
     id = "lc-token-timeout"
     kubernetes_version = null
     node_count = null

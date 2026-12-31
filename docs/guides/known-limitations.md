@@ -582,9 +582,10 @@ Three more cases can follow such a stop:
 - With `create_before_destroy`, if an `adopt_only` apply over a tainted cluster
   also changes `id`, `region` or `project` to those of another cluster, that
   apply refuses to delete the old one, but the next apply deletes it. The plan
-  lists that delete without a warning. Before you apply again, follow the steps
-  in the error: put the values back, add the `adopt_uid` line, and run
-  `terraform state rm '<address>'` if the error asks for it.
+  warns about that delete, and `-auto-approve` doesn't wait for you to read it.
+  To keep the cluster, follow the steps in the error or the warning before you
+  apply again: run `terraform state rm '<address>'`, put the values back, and
+  add the `adopt_uid` line.
 - An `adopt_only` apply over a tainted row removes the row from state and
   records the cluster again. If the run stops in between, the row is gone and
   the cluster is untouched. The warning gives the `adopt_uid` line that takes

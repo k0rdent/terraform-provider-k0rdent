@@ -49,6 +49,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	defer guardPlan(ctx, r, clusterTenantState, req, resp)
 	defer r.planConfiguredPoolMetadata(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
+	r.planSetAside(ctx, req, resp)
 	warnLateReplacementPoolCounts(ctx, req, resp, nameNodeCount)
 	refuseForcedPoolCounts(ctx, r.meta, req, resp, nameNodeCount)
 	planOneAddress(ctx, req, resp, r.meta, projectScoped(clusterResourceSuffix))
@@ -65,7 +66,9 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	}
 	checkConfiguredKeys(ctx, req, &resp.Diagnostics)
 	// A refused plan sends no request, so this comes after the checks.
-	r.names().plan(ctx, req, resp, r.found(ctx, req, resp))
+	seen := r.found(ctx, req, resp)
+	r.names().plan(ctx, req, resp, seen)
+	r.planDoubtful(ctx, req, resp, seen)
 	planNoUsersWhenLeftOut(ctx, req, resp)
 	warnUnrecordedSSHAccess(ctx, req, resp)
 	replaceOnChangedKeys(ctx, req, resp)
@@ -105,6 +108,7 @@ func planClusterDestroy(ctx context.Context, req resource.ModifyPlanRequest, res
 	if !req.State.Raw.IsNull() && (req.Plan.Raw.IsNull() || replacesCluster(ctx, req, resp)) {
 		warnOnAnothersToken(ctx, req, record, &resp.Diagnostics)
 	}
+	warnOnStranded(ctx, req, &resp.Diagnostics)
 	resp.Diagnostics.Append(replacesFailedKey.clear(ctx, resp.Private)...)
 	switch {
 	case !req.Plan.Raw.IsNull():
@@ -161,7 +165,7 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 		r.letGo(ctx, h, planned, req, resp)
 		return
 	}
-	if r.names().stops(ctx, req, &resp.Diagnostics) || r.refuseUnprovenDelete(h, resp) || r.refuseStrandedDelete(ctx, h, req, resp) {
+	if r.refusesDoubtfulDelete(ctx, h, state, req, resp) || r.names().stops(ctx, req, &resp.Diagnostics) || r.refuseUnprovenDelete(h, resp) || r.refuseStrandedDelete(ctx, h, req, resp) {
 		return
 	}
 	if shrink, planned := plannedShrinkKey.get(ctx, req.Private); planned {
@@ -170,11 +174,11 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	held := deleteIdentity{id: h.id, uid: h.uid, at: placeOf(nameCluster, target, "", h.id)}
 	done, ours := r.meta.startDelete(ctx, nameCluster, held, req, resp)
 	defer done()
-	if !ours {
+	if !ours || r.refusesSetAside(ctx, h, state, req, resp) {
 		return
 	}
 	record := loadCreateRecord(ctx, req.Private, h.uid)
-	ctx = clusterDeleteContext(ctx, h, heldPin(ctx, req.Private, h.target, h.id, h.uid), record, replacesFailed(ctx, req.Private))
+	ctx = clusterDeleteContext(ctx, h, heldPin(ctx, req.Private, h.target, h.id, h.uid), record, replacesFailed(ctx, req.Private) || deletesUnsure(ctx, state, req.Private))
 	d := &clusterDelete{r: r, h: h, onBusy: destroyBusyOf(state.OnDestroyBusy), keep: record.recoversUnattended(state.OnCreateTimeout),
 		mark: record, waitOnly: state.State.ValueString() == stateDeleting && record.failed(),
 		diags: &resp.Diagnostics, freed: freedCapacity{kind: nameCluster, region: target.region, project: target.project, amounts: state.freedAmounts(ctx)}}
@@ -185,7 +189,7 @@ func clusterDeleteContext(ctx context.Context, h heldCluster, p *objectPin, reco
 	return withPermit(ctx, func(ctx context.Context) error {
 		return verifyLive(ctx, p, h.reader("prewrite"), func(c cluster.Observation) error {
 			if sawFailed && stateString(c.State) != failedState {
-				return errNoLongerFailed(nameCluster)
+				return errClusterRecovered
 			}
 			if record.failed() && !record.matches(snapshotOfCluster(c)) {
 				return errMissingProof

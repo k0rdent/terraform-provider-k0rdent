@@ -25,6 +25,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "legacy"
+    doubtful_create = null
     id = "lc-legacy"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -79,6 +80,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "legacy"
+    doubtful_create = null
     id = "lc-legacy"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -137,6 +139,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "legacy"
+    doubtful_create = null
     id = "lc-legacy"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -191,6 +194,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "legacy"
+    doubtful_create = null
     id = "lc-legacy"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -260,6 +264,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "legacy"
+    doubtful_create = null
     id = "lc-legacy"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -333,6 +338,7 @@ state:
     create_token_digest = "<digest-2>"
     description = null
     display_name = "legacy"
+    doubtful_create = null
     id = "lc-legacy"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -408,6 +414,7 @@ state:
     create_token_digest = "<digest-2>"
     description = null
     display_name = "legacy"
+    doubtful_create = null
     id = "lc-legacy"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -483,6 +490,7 @@ state:
     create_token_digest = "<digest-2>"
     description = null
     display_name = "legacy"
+    doubtful_create = null
     id = "lc-legacy"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3

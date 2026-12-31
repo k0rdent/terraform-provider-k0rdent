@@ -37,6 +37,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-never-settles"
+    doubtful_create = null
     id = "lc-busy-destroy-cancels"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3

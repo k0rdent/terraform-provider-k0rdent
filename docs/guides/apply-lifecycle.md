@@ -293,7 +293,9 @@ up to 2 minutes after the failed operation ended.
   the replacement.
 - There is no row, and the object of an earlier run has failed. The apply
   sends it nothing and fails. If the platform shows that the create is what
-  failed, state records the object, and the next plan replaces it. Otherwise
+  failed, state records the object, and the next plan replaces it. For a
+  cluster that was in use before, follow
+  [Keep a failed cluster](import.md#keep-a-failed-cluster) first. Otherwise
   the provider can't tell a failed create from a failed change to an object
   that worked before. It records nothing and replaces nothing, and the error
   says what to do. It also doesn't send a cluster's `security_groups` then,
@@ -335,6 +337,58 @@ that the provider plans because the create failed:
   replaced by the next apply, also without a taint. There's no setting that
   keeps it.
 - A failed network, security group, or VPC peering stays after an untaint.
+
+### When a failed create left a cluster that may be in use
+
+A create can end in an error although the cluster is or was `active`. It
+failed after it was ready, a later read of it failed, it finished after the
+platform had reported a failure, or another operation, such as a security group
+change, made it `active`. Terraform marks the row tainted, and `doubtful_create`
+has the cluster's UID.
+
+The next plan still shows a replacement and warns that the cluster may be in
+use. Its apply deletes nothing. It ends in an error and keeps the row. Do one of
+these:
+
+- To keep the cluster, set `on_failed = "keep"`, run
+  `terraform untaint '<address>'`, and apply again. Leave `on_failed = "keep"`
+  set for as long as the cluster is `failed`.
+- To delete it and create a new one, set `allow_replace = true` and apply again.
+  Then remove `allow_replace`.
+
+`terraform destroy` deletes the cluster without either step. So does an apply
+after you remove the resource from the configuration or change its `for_each`
+key without a `moved` block.
+
+The next update in place clears `doubtful_create`. Until then an apply after
+`terraform taint` ends in the same error.
+
+If the configuration also has a new `id`, the plan doesn't warn. The apply ends
+in the same error before it creates anything. To keep the cluster, set `id` back
+first.
+
+With `create_before_destroy`, the create comes first:
+
+- With the same `id`, it finds the same cluster. It takes the cluster over if
+  it's `active`, and nothing is deleted. To replace the cluster, remove
+  `create_before_destroy` first.
+- With a new `id`, the apply creates the new cluster, keeps the old one and ends
+  in the error "may be in use, and the next apply deletes it". The next apply deletes the old
+  cluster without repeating that error. To keep it, follow the recovery steps
+  in the error before applying again.
+
+If the last apply saved the cluster as `failed` and it recovered since, an apply
+with `-refresh=false` ends in the error "isn't `failed` any more". Plan again
+without `-refresh=false`. For a cluster whose create failed under v0.1.0, that
+error is "This resource needs a refresh before it's replaced".
+
+Two cases aren't covered. With `create_before_destroy`, the same `id` and a
+cluster that isn't `active`, the apply fails and leaves two rows for the cluster,
+and only one of them has `doubtful_create`. A later apply that replaces the
+cluster can then delete it. The error says "may be in use, and the next apply can
+delete it" and how to keep the cluster. And a cluster that this state never saw
+`active` counts as a failed create, unless the platform shows that its create
+finished. The next apply replaces it.
 
 ### When a replacement needs a name that's taken
 

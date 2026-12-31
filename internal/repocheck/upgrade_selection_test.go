@@ -13,15 +13,23 @@ func TestUpgradeSelection(t *testing.T) {
 	const addedPool = "TestAccCluster_UpgradeFromV010AddsAnExistingPoolWithoutRefresh"
 	const advance = "TestAccCluster_UpgradeFromV010AfterExternalAdvance"
 	for _, cli := range []string{"terraform", "tofu"} {
-		for _, target := range []string{"test-fake-upgrade", "upgrade-test-real"} {
+		for _, target := range []string{"upgrade-test", "test-fake-upgrade", "upgrade-test-real"} {
 			t.Run(target+"/"+cli, func(t *testing.T) {
 				cases, mode := pipeline, "upgrade-test UPGRADE_REAL=1"
 				args := []string{"-n", target, "UPGRADE_CLIS=" + cli, "TESTACC_HCL=1", "UPGRADE_TEST="}
-				if target == "test-fake-upgrade" {
+				switch target {
+				case "upgrade-test":
+					args = append(args, "UPGRADE_REAL=")
+					mode = "ACC_REAL_CONFIRM= TESTACC_HCL=0 UPGRADE_TEST=1"
+				case "test-fake-upgrade":
 					args = append(args, "UPGRADE_REAL=1")
-					cases += "|" + metadata + "|" + addedPool + "|" + advance + "|TestAccKubeconfig_UpgradeMetadata|TestAccOldCluster_AFailedCheckHidesNoOther|TestAccRowWithoutUID_FromTheReleaseWarnsOfAnotherObject" +
-						"|TestAccNetwork_EVPNDHCPUpgradeFromV010"
 					mode = "upgrade-test ACC_REAL_CONFIRM= UPGRADE_REAL=\n"
+				}
+				if target != "upgrade-test-real" {
+					cases += "|" + metadata + "|" + addedPool + "|" + advance + "|TestAccKubeconfig_UpgradeMetadata|TestAccOldCluster_AFailedCheckHidesNoOther|TestAccRowWithoutUID_FromTheReleaseWarnsOfAnotherObject" +
+						"|TestAccCluster_UpgradeFromV010KeepsADoubtfulCreate|TestAccCluster_UpgradeFromV010StillReplaces" +
+						"|TestAccCluster_UpgradeFromV010LeavesAnotherClusterAlone|TestAccCluster_UpgradeFromV010WithoutAnAnswerDeletesNothing" +
+						"|TestAccNetwork_EVPNDHCPUpgradeFromV010|TestAccNetwork_PublishedInfiniBandRollbackToV010|TestAccPlanKnown_PreviousRelease"
 				}
 				code, out := runReleaseTool(t, root, "make", args...)
 				if code != 0 {

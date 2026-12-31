@@ -36,6 +36,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "observed"
+    doubtful_create = null
     id = "lc-metadata-confirm-fails"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -106,6 +107,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "observed"
+    doubtful_create = null
     id = "lc-metadata-confirm-fails"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -181,6 +183,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "observed"
+    doubtful_create = null
     id = "lc-metadata-confirm-fails"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3

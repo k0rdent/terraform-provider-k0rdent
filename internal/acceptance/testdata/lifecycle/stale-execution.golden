@@ -44,6 +44,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
+    doubtful_create = null
     id = "lc-stale-execution"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -101,7 +102,7 @@ output:
   planned_change k0rdent_kubernetes_cluster.test replace cannot_update
   Plan: 1 to add, 0 to change, 1 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The plan replaces cluster "lc-stale-execution" after its create failed
-    | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. A destroy-first replacement deletes UID <uid-2> if deletion succeeds. Check the order before applying. A create-before-destroy attempt can claim or refuse the cluster first.
+    | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. A destroy-first replacement deletes UID <uid-2> if deletion succeeds. Check the order before applying. A create-before-destroy attempt can claim or refuse the cluster first. To keep the cluster, set `on_failed = "keep"`.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["state"]]
     unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels self_link state uid vpc
@@ -118,6 +119,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
+    doubtful_create = null
     id = "lc-stale-execution"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -185,6 +187,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
+    doubtful_create = null
     id = "lc-stale-execution"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -221,6 +224,7 @@ state:
     vpc = "vpc-lc-stale-execution"
     private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","completedAt":"<time-1>","tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private doubtful_create = {"id":"lc-stale-execution"}
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
     private hosted_control_plane = true
     private replacement = {"region":"us-texas-1","project":"demo","id":"lc-stale-execution","needs":"{\"type\":\"/v1/regions/us-texas-1/compute/cluster-types/gpu-training\"}","uid":"<uid-2>","token":"<digest-1>","failed":true,"refused":{"summary":"A cluster named \"lc-stale-execution\" already exists","detail":"The platform reports it as `failed`, and this configuration sets no `create_token`.\n\nIf nothing else manages it, put this line in the resource, and apply again. Otherwise choose another `id`.\n\n    adopt_uid = \"<uid-2>\"\n\nIf this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section \"Two addresses for one object\" of the guide \"Known limitations\" has the steps that keep the cluster if the next plan still destroys or replaces it."}}

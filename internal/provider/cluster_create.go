@@ -62,10 +62,14 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 }
 
 func (r *clusterResource) createScoped(ctx context.Context, target clusterTarget, plan clusterModel, req resource.CreateRequest, resp *resource.CreateResponse) {
+	if !allowsReplace(ctx, req.Plan, &resp.Diagnostics) {
+		r.meta.doubtful.creates()
+	}
 	if plan.AdoptOnly.ValueBool() {
 		r.adopt(ctx, target, plan, req, resp)
 		return
 	}
+	resp.Diagnostics.Append(doubtfulPlanKey.clear(ctx, resp.Private)...) // It arrives with the plan.
 	key := clusterCreateKey(ctx, req.Config, plan, &resp.Diagnostics)
 	// The plan of a tainted cluster only warns about these.
 	resp.Diagnostics.Append(explained(r.createSetRefusals(ctx, req.Plan, req.Config), "Nothing was sent.")...)
@@ -104,6 +108,7 @@ func (r *clusterResource) createScoped(ctx context.Context, target clusterTarget
 	clusterCreate{r: r, model: plan, observed: &observed, resp: resp}.finish(ctx, create, target, req.Plan)
 	keepDestroySettings(ctx, plan, &resp.State, &resp.Diagnostics)
 	rememberClusterVersionIntent(ctx, req.Plan, resp.Private, (*resource.UpdateResponse)(resp))
+	markDoubtfulCreate(ctx, &observed, resp)
 	if !resp.State.Raw.IsNull() {
 		resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
 		sent := map[string][]string{}

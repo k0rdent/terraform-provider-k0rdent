@@ -2,8 +2,6 @@ package provider
 
 import (
 	"context"
-	"maps"
-	"slices"
 	"sync"
 
 	"github.com/google/uuid"
@@ -23,9 +21,8 @@ type adoptions struct {
 	// unproven has the UIDs of the clusters that a create found and couldn't
 	// show to be this configuration's.
 	unproven map[string]bool
-	// lookedFor maps import IDs to whether the create recorded a cluster. It
-	// tracks creates with no previously released row, including new resources
-	// and replacements that delete the old row afterwards.
+	// lookedFor has the import IDs of creates with no previously released row,
+	// including new resources and replacements that delete the old row afterwards.
 	lookedFor map[string]bool
 	// walk names the plan or the apply that this provider serves.
 	walk string
@@ -40,25 +37,22 @@ func (a *adoptions) thisWalk() string {
 	return a.walk
 }
 
-func (a *adoptions) lookFor(importID string, recorded bool) {
+func (a *adoptions) lookFor(importID string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.lookedFor == nil {
 		a.lookedFor = map[string]bool{}
 	}
-	a.lookedFor[importID] = recorded
+	a.lookedFor[importID] = true
 }
 
 // strands checks whether this delete could follow a replacement create that
-// looked for a different cluster. If so, it also reports whether any such
-// create recorded a cluster. planned identifies the walk
-// that planned the delete.
-func (a *adoptions) strands(planned, importID string) (stranded, recorded bool) {
+// looked for a different cluster. planned identifies the walk that planned the
+// delete.
+func (a *adoptions) strands(planned, importID string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, same := a.lookedFor[importID]
-	stranded = planned != "" && planned == a.walk && len(a.lookedFor) != 0 && !same
-	return stranded, stranded && slices.Contains(slices.Collect(maps.Values(a.lookedFor)), true)
+	return planned != "" && planned == a.walk && len(a.lookedFor) != 0 && !a.lookedFor[importID]
 }
 
 type releasedRow struct {

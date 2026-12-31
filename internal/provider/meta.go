@@ -40,6 +40,7 @@ type Meta struct {
 	// failedCreates belongs to takeovers, but lasts for this walk only.
 	failedCreates failedCreates
 	adoptions     adoptions
+	doubtful      doubtfulClusters
 
 	plannedShrinks plannedShrinks
 
@@ -61,8 +62,7 @@ func (m *Meta) RequireRegion() (string, diag.Diagnostics) {
 		fmt.Sprintf(
 			"This resource is regional and the provider has no region.\n\n"+
 				"Set the `region` attribute in the provider block or the %s environment variable. "+
-				"Valid ids come from `%s`; they are deployment-specific, so there is "+
-				"no default worth guessing.",
+				"Call `%s` for the valid region IDs for this deployment.",
 			EnvVar(envRegion), regionsOperation,
 		),
 	)

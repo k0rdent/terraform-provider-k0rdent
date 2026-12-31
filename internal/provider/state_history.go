@@ -124,6 +124,7 @@ var stateHistories = map[string]stateHistory{
 				adoptUIDAttribute:                stateTypeString,
 				tokenDigestAttribute:             stateTypeString,
 				takeoverShrinkAttribute:          stateTypeString,
+				doubtfulCreateAttribute:          stateTypeString,
 				"adopt_only":                     `"bool"`,
 				nameSSHPublicKeysWO:              `["map",["list","string"]]`,
 				"ssh_access.ssh_public_key_refs": `["list","string"]`,

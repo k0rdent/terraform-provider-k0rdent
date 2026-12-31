@@ -14,6 +14,41 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
 
+type waitConfig struct {
+	Timeout                  time.Duration
+	Long                     time.Duration
+	ClusterUpdate            time.Duration
+	Interval                 time.Duration
+	ProvisionalFailureWindow time.Duration
+	LeftoverWindow           time.Duration
+	OwnedVPCWindow           time.Duration
+	// ReferenceWindow is how long a replacement waits for an object that it names
+	// and that the same apply can still create.
+	ReferenceWindow  time.Duration
+	OwnedVPCInterval time.Duration
+	// OutageLimit is how long a destroy keeps trying in an outage. Zero is longestOutage.
+	OutageLimit time.Duration
+	// Outages is shared by the run's destroys. Without it each has its own.
+	Outages *fullOutages
+	Raise   string
+}
+
+func (s Settings) wait() waitConfig {
+	return waitConfig{
+		Timeout:                  s.OperationTimeout,
+		Long:                     s.LongOperationTimeout,
+		ClusterUpdate:            s.ClusterUpdateTimeout,
+		Interval:                 s.PollInterval,
+		ProvisionalFailureWindow: ProvisionalFailureWindow,
+		LeftoverWindow:           DefaultLeftoverWindow,
+		OwnedVPCWindow:           DefaultOwnedVPCWindow,
+		ReferenceWindow:          DefaultReferenceWindow,
+		OwnedVPCInterval:         DefaultOwnedVPCInterval,
+		OutageLimit:              destroyOutageLimit,
+		Outages:                  new(fullOutages),
+	}
+}
+
 func (c waitConfig) long() time.Duration {
 	if c.Long > 0 {
 		return c.Long

@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"strings"
@@ -23,13 +24,20 @@ const (
 type builtCluster struct {
 	*cliRun
 	id, path, uid string
+	// display is the name used in the configuration when a step supplies none.
+	// An empty name reads back as null, which import would save in state.
+	display string
 	// activeReads is how many more reads answer `active` before the failure.
 	activeReads atomic.Int64
+	// deletes counts the cluster deletes that this CLI run sent.
+	deletes atomic.Int64
 	// running makes the create's operation read `running` while the cluster is
 	// `active`, as when it hasn't recorded its end yet.
 	running bool
-	stage   string
-	edit    func(operation map[string]any)
+	// unreadable makes the reads after activeReads end in a server error.
+	unreadable bool
+	stage      string
+	edit       func(row, operation map[string]any)
 }
 
 const neverFails = 1 << 40
@@ -38,7 +46,13 @@ func newBuiltCluster(t *testing.T, id string) *builtCluster {
 	b := &builtCluster{cliRun: newCLIRun(t), id: id, path: clusterAPIPath(id), stage: "failed"}
 	b.activeReads.Store(neverFails)
 	t.Cleanup(func() { cancelAndRemoveFromFake(t, id) })
-	proxyCluster(t, b.cliRun, func(resp *http.Response) error { return editClusterRead(resp, b.path, b.read) })
+	proxyClusterRequests(t, b.cliRun, func(resp *http.Response) error { return editClusterRead(resp, b.path, b.read) },
+		func(_ http.ResponseWriter, req *http.Request) bool {
+			if req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, clusterAPIPath("")) {
+				b.deletes.Add(1)
+			}
+			return false
+		})
 	return b
 }
 
@@ -54,6 +68,11 @@ func (b *builtCluster) read(row map[string]any) int {
 		}
 		return http.StatusOK
 	}
+	if b.unreadable {
+		clear(row)
+		row["error"] = map[string]any{"code": http.StatusInternalServerError, "message": "fixture: internal error"}
+		return http.StatusInternalServerError
+	}
 	row["state"], row["stateReason"], row["stateMessage"] = "failed", "INTERNAL", "lost"
 	operation["status"], operation["reason"] = "failed", "INTERNAL"
 	operation["completedAt"] = "2026-01-02T00:00:00Z" // The recovery window is over.
@@ -63,7 +82,7 @@ func (b *builtCluster) read(row map[string]any) int {
 		map[string]any{"key": "joining-workers", "status": "skipped"},
 	}
 	if b.edit != nil {
-		b.edit(operation)
+		b.edit(row, operation)
 	}
 	return http.StatusOK
 }
@@ -73,7 +92,7 @@ func (b *builtCluster) failAfter(reads int64) { b.activeReads.Store(reads) }
 
 func (b *builtCluster) configure(display, extras string) {
 	b.t.Helper()
-	b.write(createOutcomeConfig(b.id, display, extras) + string(hclwrite.Format([]byte(fmt.Sprintf(`
+	b.write(createOutcomeConfig(b.id, cmp.Or(display, b.display), extras) + string(hclwrite.Format([]byte(fmt.Sprintf(`
 resource "k0rdent_network" "beside" {
   id   = %q
   evpn = { service_type = "l3vpn", vlan_id = "auto" }
@@ -141,7 +160,7 @@ func TestAccCluster_ABuiltClusterIsNoFailedCreate(t *testing.T) {
 			b.staysThroughApplies(stillFailed)
 		}},
 		"an upgrade fails with a create's stages after state is lost": {id: "acc-built-lost", run: func(b *builtCluster) {
-			b.edit = func(operation map[string]any) {
+			b.edit = func(_, operation map[string]any) {
 				operation["executionId"] = "of-the-upgrade"
 				operation["startedAt"] = time.Now().UTC().Format(time.RFC3339Nano)
 			}
@@ -198,6 +217,64 @@ func TestAccCluster_ABuiltClusterIsNoFailedCreate(t *testing.T) {
 			b := newBuiltCluster(t, tc.id)
 			tc.run(b)
 			b.keptThenDestroyed(tc.extras)
+		})
+	}
+}
+
+// A cluster whose create finished isn't replaced when it comes into state while
+// it reads `failed`. Where the platform's answer is the one that a failed
+// create leaves, the provider replaces the cluster, and what it says about
+// keeping the cluster has to work.
+func TestAccCluster_AFailedClusterComingIntoState(t *testing.T) {
+	t.Parallel()
+	lost := func(b *builtCluster) {
+		b.create("")
+		b.must("state", "rm", clusterAddr)
+		b.failAfter(0)
+	}
+	imported := func(b *builtCluster) {
+		lost(b)
+		b.must("import", clusterAddr, b.id)
+	}
+	// Taking `on_failed = "keep"` out again doesn't replace a built cluster.
+	staysWithoutKeep := func(b *builtCluster) {
+		b.configure("", keepFailed)
+		b.must("apply", "-auto-approve")
+		b.configure("", "")
+		b.staysThroughApplies(stillFailed)
+	}
+	for name, tc := range map[string]struct {
+		id, stage string
+		run       func(b *builtCluster)
+	}{
+		"taken over after every stage finished": {id: "acc-came-over", stage: "done", run: func(b *builtCluster) {
+			lost(b)
+			b.staysThroughApplies(foundFailed)
+			staysWithoutKeep(b)
+		}},
+		"imported after every stage finished": {id: "acc-came-import", stage: "done", run: func(b *builtCluster) {
+			imported(b)
+			b.staysThroughApplies(stillFailed)
+			staysWithoutKeep(b)
+		}},
+		"taken over with a failed stage": {id: "acc-came-over-stage", stage: "failed", run: func(b *builtCluster) {
+			lost(b)
+			b.refuses([]string{createFailed, "the next plan replaces it", "set `on_failed = \"keep\"`", "terraform untaint '<address>'"}, "-auto-approve")
+			assertClusterInstance(b.t, b.cliRun, b.uid, "failed", true)
+			b.configure("", keepFailed)
+			b.must("untaint", clusterAddr)
+		}},
+		"imported with a failed stage": {id: "acc-came-import-stage", stage: "failed", run: func(b *builtCluster) {
+			imported(b)
+			mustSay(b.t, "the plan", b.must("plan"), "after its create failed", "1 to destroy", "set `on_failed = \"keep\"`")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			b := newBuiltCluster(t, tc.id)
+			b.stage, b.display = tc.stage, "built"
+			tc.run(b)
+			b.keptThenDestroyed("")
 		})
 	}
 }

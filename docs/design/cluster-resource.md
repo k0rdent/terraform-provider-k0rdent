@@ -129,7 +129,7 @@ A token that's known only at apply plans `create_token_digest` and `tags_all` as
 
 - `confirmInputs` compares what the platform can't change: the ClusterType, and the SSH users when the configuration sets them. It runs before each write of a takeover, together with the token (`allowUpdateWrite`).
 - An apply plans a create once more, and neither that plan nor the create can tell what the first plan saw. Terraform can: it stops the apply when a planned value comes out different. So the plan shows the nodes to remove in `takeover_shrink`. `refuseUnplannedShrink` checks it again before the first write.
-- `adopt_only` sends nothing. Its create records the cluster, or an empty row when there's none. Terraform gives a planned replacement's private data to its delete as well, so `adoptOnlyPlanKey` tells the delete of a tainted row to let the row go (`letGo`). `adoptions` hands that row to the create, in memory, because Terraform gives neither half the other's row.
+- `adopt_only` sends nothing. Its create records the cluster, or an empty row when there's none. Terraform gives a planned replacement's private data to its delete as well, so `adoptOnlyPlanKey` tells the delete of a tainted row to let the row go (`letGo`). `adoptions` hands that row to the create, in memory, because Terraform gives neither half the other's row. With `create_before_destroy` and another `id`, `refuseStrandedDelete` keeps the old cluster and marks its row (`strandedKey`), so the next plan warns that it deletes that cluster. It's no refusal, because the plan of `terraform destroy` for that row looks the same.
 
 ## Failed clusters
 

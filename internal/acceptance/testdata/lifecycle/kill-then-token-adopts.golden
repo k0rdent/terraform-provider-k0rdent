@@ -86,6 +86,7 @@ state:
     create_token_digest = null
     description = null
     display_name = "fake-creates-slowly"
+    doubtful_create = null
     id = "lc-kill-token"
     kubernetes_version = null
     node_count = null
@@ -152,6 +153,7 @@ state:
     create_token_digest = null
     description = null
     display_name = "fake-creates-slowly"
+    doubtful_create = null
     id = "lc-kill-token"
     kubernetes_version = null
     node_count = null
@@ -221,6 +223,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-creates-slowly"
+    doubtful_create = null
     id = "lc-kill-token"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3

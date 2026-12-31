@@ -79,6 +79,7 @@ func (r *clusterResource) planAdoptOnly(ctx context.Context, req resource.Modify
 		return resp.Diagnostics.HasError()
 	}
 	modifyScopePlan(ctx, r.meta, req, resp)
+	r.planSetAside(ctx, req, resp)
 	planOneAddress(ctx, req, resp, r.meta, projectScoped(clusterResourceSuffix))
 	if resp.Diagnostics.HasError() {
 		return true

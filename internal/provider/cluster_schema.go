@@ -68,6 +68,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"uid":                   uidAttribute(nameCluster),
 			tokenDigestAttribute:    tokenDigestSchema(nameCluster),
 			takeoverShrinkAttribute: takeoverShrinkSchema(),
+			doubtfulCreateAttribute: doubtfulCreateSchema(),
 			nameClusterType: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Reference to the ClusterType to create this cluster from, as returned in a cluster type's " +

@@ -45,6 +45,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
+    doubtful_create = null
     id = "lc-failure-without-completion"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
@@ -102,7 +103,7 @@ output:
     | The platform reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. The provider couldn't confirm that the original create operation failed. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits up to 2s for it to recover. If it doesn't, the apply fails. Applying this plan deletes nothing. `terraform apply` without a saved plan plans again. If the platform shows by then that this cluster's create failed for good, that plan replaces the cluster, which deletes this one. The provider plans no replacement without proof that this cluster's own create failed. Plan and apply the same configuration to wait again, or run `terraform destroy`. To skip recovery, set `on_failed = "keep"`. That also keeps this cluster.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: cluster_ca_certificate state storage_ceiling_gib takeover_shrink
+    unknown: cluster_ca_certificate doubtful_create state storage_ceiling_gib takeover_shrink
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
@@ -116,6 +117,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
+    doubtful_create = null
     id = "lc-failure-without-completion"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
