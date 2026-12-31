@@ -134,8 +134,10 @@ func TestAccGeneratedCreate_RefusesSharedTokenAcrossInstances(t *testing.T) {
 	}
 }
 
-func TestAccGeneratedCreate_RefusesActiveWebhookReplacement(t *testing.T) {
-	fakeOnly(t, "it checks the active twin across replacement planning paths")
+// With create_before_destroy the old subscription is still there when the new
+// one is made, with the same URL and events.
+func TestAccGeneratedCreate_ReplacesAnActiveWebhookCreateFirst(t *testing.T) {
+	fakeOnly(t, "it checks the write order across replacement planning paths")
 	t.Parallel()
 	for _, mode := range []string{"replace", "saved-plan", "replace-triggered-by"} {
 		t.Run(mode, func(t *testing.T) {
@@ -152,33 +154,23 @@ func TestAccGeneratedCreate_RefusesActiveWebhookReplacement(t *testing.T) {
 			c, recorder, first := startReviewWebhook(t, cfg)
 
 			replace := "-replace=" + webhookType + ".test"
-			var out string
-			var code int
 			switch mode {
 			case "replace":
-				out, code = c.runCode("apply", "-auto-approve", "-no-color", replace)
+				c.must("apply", "-auto-approve", replace)
 			case "saved-plan":
 				c.must("plan", "-out=replace.tfplan", replace)
-				out, code = c.runCode("apply", "-no-color", "replace.tfplan")
+				c.must("apply", "replace.tfplan")
 			case "replace-triggered-by":
 				c.write(strings.Replace(cfg, `input = "first"`, `input = "second"`, 1))
-				out, code = c.runCode("apply", "-auto-approve", "-no-color")
+				c.must("apply", "-auto-approve")
 			}
-			if code != 1 {
-				t.Fatalf("active replacement exited %d, want 1:\n%s", code, out)
+			if current := reviewWebhookID(t, c); current == first {
+				t.Errorf("the replacement kept the subscription %q", first)
 			}
-			mustSay(t, "active webhook replacement", out, first, "`create_before_destroy`",
-				"Terraform sends the create request without the replaced ID",
-				"remove `create_before_destroy`", "deliveries to pause for a few seconds",
-				"make `url` distinct", "`?rev=2`")
-			mustNotSay(t, "active webhook replacement", out, "terraform import <address> "+first)
-			requireGeneratedCreatePosts(t, recorder, generatedWebhooks, http.StatusCreated)
-			if current := reviewWebhookID(t, c); current != first {
-				t.Errorf("refusal changed the managed subscription from %q to %q", first, current)
+			if sequence := reviewWebhookRequests(recorder, first); !slices.Equal(sequence, []string{http.MethodPost, http.MethodPost, http.MethodDelete}) {
+				t.Fatalf("the replacement sent %v, want the create before the delete", sequence)
 			}
-			if sequence := reviewWebhookRequests(recorder, first); !slices.Equal(sequence, []string{http.MethodPost}) {
-				t.Fatalf("refusal sent additional subscription writes: %v", sequence)
-			}
+			c.must("plan", "-detailed-exitcode")
 		})
 	}
 }

@@ -15,9 +15,8 @@ No changes yet.
 
 BREAKING CHANGES:
 * provider: The first plan after the upgrade can replace a failed object that v0.1.0 left alone. This applies to a file store, a subnet of your own without a `cidr`, and a cluster whose create failed or was cancelled. `allow_replace` isn't needed. An apply over a `failed` network, VPC peering, instance group or other subnet now fails, also if it changes nothing. v0.1.0 could record an edit and exit without an error. Before you upgrade, look for `failed` objects in each workspace, and set `on_failed = "keep"` for a cluster that has to stay. No setting keeps a failed file store or such a subnet. See [upgrade steps for failed objects](upgrade-to-0-2.md#steps-for-failed-objects).
-* resource/k0rdent_project: Refuse to delete a project with tenant objects or unverified holdings. Set `delete_nonempty_projects = true` or `K0RDENT_DELETE_NONEMPTY_PROJECTS=true` to submit the delete. API v1.3.2 requires registered file stores to be fully removed first. Remaining objects can count against quota and reappear if you recreate the same project ID.
 
-* resource/k0rdent_webhook_subscription: Create refuses an active subscription with the same URL and event types in the organization. For a replacement using `create_before_destroy`, use a different URL to overlap both subscriptions. To keep the URL, remove that lifecycle setting and allow a brief pause in deliveries. See [upgrade steps for subscription replacement](upgrade-to-0-2.md#resourcek0rdent_webhook_subscription).
+* resource/k0rdent_project: Refuse to delete a project with tenant objects or unverified holdings. Set `delete_nonempty_projects = true` or `K0RDENT_DELETE_NONEMPTY_PROJECTS=true` to submit the delete. API v1.3.2 requires registered file stores to be fully removed first. Remaining objects can count against quota and reappear if you recreate the same project ID.
 
 NOTES:
 * provider: Before you go back to v0.1.0, run `terraform apply -refresh-only` with v0.2.0. v0.1.0 has no check for an entry that `adopt_only` saved without a cluster. v0.1.0 could manage an unrelated cluster with the same ID. See [how to roll back](upgrade-to-1-0.md#roll-back-to-v010-with-create-tokens).
@@ -64,6 +63,7 @@ ENHANCEMENTS:
 * resource/k0rdent_instance_group: Finish a scale that added only some of its hosts when you apply again. The provider resets the pool's desired size to its current host count before retrying the increase.
 * data-source/k0rdent_instance: Expose the platform's hardware inventory and `last_power_action_error`, the reported reason the latest machine power operation failed. The plural data source exposes both too.
 * resource/k0rdent_webhook_subscription: Read `disabled_at` when the platform turns off a subscription after delivery failures. The singular and plural data sources also expose it.
+* resource/k0rdent_webhook_subscription: Warn at plan if an active subscription matches the URL and event types. A fresh create can duplicate it. Before a delete-first replacement, apply checks the planned URL and event types and keeps the old subscription if the destination is in use. Verify ownership before using the warning's `adopt_uid` line. Apply rotates the signing secret to `secret_wo`. A retry after apply stops before saving state can rotate it again. If the platform disables the subscription during rotation, apply stops before saving it. The error gives import and destroy commands. See [taking over a webhook subscription](import.md#take-over-a-webhook-subscription).
 * ephemeral-resource/k0rdent_cluster_kubeconfig: Add an opt-in local relay that renews the platform token during the run.
 
 BUG FIXES:
@@ -79,7 +79,6 @@ BUG FIXES:
 * provider: Refresh a rejected cached access token and retry a read once after a 401. A write returns its 401.
 * provider: Include `terraform untaint` steps in the error if a read fails while the provider waits for a create or a VPC security group binding, for example on HTTP 500. Applying again without untainting can replace the object.
 * provider: Refuse a plan that would put one object at two addresses of a provider configuration. Removing either address would delete the object for both.
-* resource/k0rdent_webhook_subscription: Refuse a create that finds a subscription with the same URL and event types, and give the `adopt_uid` line that takes it over. After you set `adopt_uid`, the next apply rotates the signing secret to `secret_wo`. If it stops before it saves state, the next apply rotates again and ends the earlier secret at once. The plan and the error warn about that. See [taking over a webhook subscription](import.md#take-over-a-webhook-subscription).
 * provider: Stop retrying a request at the operation's deadline or after 5m. Reject platform API responses larger than 32MiB.
 * provider: Reject endpoints that contain `@` in `endpoint` or `K0RDENT_ENDPOINT` to prevent embedded usernames or passwords. Omit the rejected endpoint from the error.
 * resource/k0rdent_kubernetes_cluster: Add the computed `create_token_digest`, a digest of the create token that the cluster carries. After an upgrade, a refresh fills it.

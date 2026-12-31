@@ -79,7 +79,8 @@ func texts[T ~string](values []T) []string {
 
 // TestNoCellWritesToAnObjectWithoutProof checks that a resource that creates
 // objects leaves an unrecognized object untouched when ownership can't be
-// proved.
+// proved. A webhook has no name to share, so its create makes another one beside
+// it, and may send nothing else.
 func TestNoCellWritesToAnObjectWithoutProof(t *testing.T) {
 	t.Parallel()
 	unproven := []Proof{
@@ -90,7 +91,11 @@ func TestNoCellWritesToAnObjectWithoutProof(t *testing.T) {
 		if cell.Impossible() != "" || !strange || !slices.Contains(unproven, cell.Proof) || !cell.Kind.Creates {
 			continue
 		}
-		if end, _ := cell.End(); end.Sent != "" || end.Object != Untouched {
+		end, _ := cell.End()
+		if cell.Kind.Name == Webhook && cell.Proof == NoProof && end.Sent == creates && end.Object == New {
+			continue
+		}
+		if end.Sent != "" || end.Object != Untouched {
 			t.Errorf("%s sends %q and leaves the object %q", cell.Name(), end.Sent, end.Object)
 		}
 	}

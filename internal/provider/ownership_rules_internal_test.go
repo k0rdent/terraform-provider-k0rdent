@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -155,6 +157,10 @@ func TestOwnershipRule_ACreateLeavesALaterObjectAlone(t *testing.T) {
 	eachRuleKind(t, func(t *testing.T, k ruleKind) {
 		w := start(t, k.kind, ownership.NoRow, ownership.Ready, ownership.NoProof)
 		w.takeAway()
+		if k.kind == ownership.Webhook {
+			w.createsBesideALaterWebhook()
+			return
+		}
 		w.between = w.putAnother
 		done := w.apply()
 		if len(done.planErrs) > 0 || len(done.applyErrs) == 0 || done.row != nil {
@@ -164,6 +170,28 @@ func TestOwnershipRule_ACreateLeavesALaterObjectAlone(t *testing.T) {
 		containsAll(t, "the error", strings.Join(done.applyErrs, "\n"), adoptLine(uid))
 		w.sendsNothing(uid)
 	})
+}
+
+// createsBesideALaterWebhook checks the kind without a name that could be taken.
+// The create makes its own subscription and leaves the later one as it is.
+func (w *ownedWorld) createsBesideALaterWebhook() {
+	w.t.Helper()
+	var later []map[string]any
+	w.between = func() {
+		w.putAnother()
+		later = w.liveObjects()
+	}
+	done := w.apply()
+	if done.failed() || done.row == nil || w.sent() != "create" {
+		w.t.Fatalf("want one create, sent %q: %q %q", w.sent(), done.planErrs, done.applyErrs)
+	}
+	live := w.liveObjects()
+	if len(later) != 1 || len(live) != 2 || !slices.ContainsFunc(live, func(o map[string]any) bool { return reflect.DeepEqual(o, later[0]) }) {
+		w.t.Errorf("the later subscription changed: before %v, now %v", later, live)
+	}
+	if len(later) == 1 && w.boundTo(done.row) == later[0]["id"] {
+		w.t.Error("the row is bound to the later subscription")
+	}
 }
 
 // openTakeover is an apply with an empty state over an object of an earlier

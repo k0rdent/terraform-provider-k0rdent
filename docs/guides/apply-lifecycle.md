@@ -63,11 +63,6 @@ resources first, or set `delete_nonempty_projects = true` in the provider
 to submit the delete when the provider detects holdings. On API v1.3.2,
 registered file stores must be fully removed first.
 
-If you replace an active webhook subscription with `create_before_destroy`,
-use a different URL for the replacement or remove that lifecycle setting
-and allow a brief pause in deliveries. The provider refuses a create when
-an active subscription in the organization has the same URL and event types.
-
 ## When a create stops waiting
 
 A Kubernetes cluster, instance group, network, subnet, security group, VPC

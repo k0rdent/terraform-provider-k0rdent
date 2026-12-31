@@ -10,7 +10,7 @@ A run can stop at any request. What it saved until then has to be right for the 
 
 ## Decision
 
-For a resource that accepts an `id`, every create names it. It's the configured ID, or one derived from `create_token`. With neither, the provider makes up a random one for this create, as v0.1.0 did. Within the run, that ID finds the object after a lost answer. A webhook has a server-assigned UUID. Its create checks the list for an identical URL and event set first.
+For a resource that accepts an `id`, every create names it. It's the configured ID, or one derived from `create_token`. With neither, the provider makes up a random one for this create, as v0.1.0 did. Within the run, that ID finds the object after a lost answer. A webhook has a server-assigned UUID. The platform allows two with the same URL and events, so the plan only warns about a match. A create whose answer is lost is sent again only if the list shows no match that it didn't show before the first send.
 
 1. A row belongs to one UID. Every write and every delete checks it first. The create token isn't checked again after that. If another UID has the id, the row goes and nothing is sent.
 2. An object that state doesn't hold is taken over only with proof. That's the exact `create_token` in its tag, the ID derived from the token for a kind without tags, or its UID in `adopt_uid`. If `create_token` is set and the object carries another token, `adopt_uid` doesn't help.
