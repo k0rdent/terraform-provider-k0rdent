@@ -124,7 +124,7 @@ func TestPathGroups(t *testing.T) {
 			selected: wholeTreeJobs + " " + goJobs + " release-validation", release: true},
 		{group: "kind-target", paths: []string{"internal/kindtarget/pipeline.go"},
 			selected: wholeTreeJobs + " " + goJobs + " " + lifecycleJobs + " docs release-validation", release: true},
-		{group: "hardware-set", paths: []string{"internal/hardwareset/paths.go"},
+		{group: "hardware-set", paths: []string{"internal/hardwareset/paths.go", "internal/kindclients/kindclients.go"},
 			selected: wholeTreeJobs + " " + goJobs + " " + lifecycleJobs + " docs real-api-record release-validation", release: true},
 		{group: "release-checks", paths: []string{"internal/tools/doctor/main.go"}, selected: wholeTreeJobs + " " + goJobs + " release-validation"},
 		{group: "lint-config", paths: []string{".golangci.yml"}, selected: wholeTreeJobs + " lint gosec-budget test-slow"},

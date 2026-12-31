@@ -95,6 +95,30 @@ under `RELEASE_PROOF_DIR`.
   to zero. The run writes the catalog's manifest and log under
   `RELEASE_PROOF_DIR`. If the stack still holds fixture objects, retry their
   cleanup with `go run ./internal/tools/release kind-pipeline-fixture cleanup MANIFEST`.
+  The checks refuse to start on a stack that still lists a fixture's cluster
+  type or address pool, since a walkthrough could pick it.
+- The kind release has three parts for each CLI version: the walkthroughs, the
+  upgrade and the pipeline. One stack runs them one after another. To run them
+  at the same time, build more stacks and list their environment files in
+  `KIND_RELEASE_STACKS`, separated by spaces:
+
+  ```sh
+  KIND_RELEASE_STACKS="<environment file> <environment file>" make test-kind-release
+  ```
+
+  Build each stack with its own `REAL_API_KIND_CLUSTER`,
+  `REAL_API_PORT_OFFSET`, and `REAL_API_ENV_FILE`. A free stack takes the next
+  part. Two parts never share a stack, because the walkthroughs list the
+  region's whole catalog and every part checks that the stack is empty. Each
+  stack has its own clone of the commit below `checkouts-*` in
+  `RELEASE_PROOF_DIR`, and each part its logs below `parts`. `kind.json` is
+  written only when every part has passed on every CLI version, for the same
+  tree and API version. The first failure stops the other parts. Run it again
+  with the same `RELEASE_PROOF_DIR` to repeat only the parts that haven't
+  passed for that tree. The failed part's logs stay.
+- Within the pipeline part, the two tests that pause the API's workflow worker
+  run first. The other tests and the reserved-server fixtures then run at the
+  same time, and the stack has to be empty before and after them.
 - Configure the hardware API credential and confirm the endpoint using
   `REAL_API_CONFIRM`. Set the read-only Prometheus query endpoint, project
   organization and capacity pools with `REAL_API_PROMETHEUS_URL`,
@@ -193,10 +217,12 @@ under `RELEASE_PROOF_DIR`.
   last part of the cluster type's `machineType`.
 
   The runner checks HEAD, the tree and clean status before each step and
-  before accepting results. It chooses the previous release from local tags,
-  ignores ambient `PREVIOUS` and records the version and tag commit in
-  progress and the receipt. Resume with the same checkout and tags. Wait
-  for any surviving process group from the interrupted run to exit.
+  before accepting results. The kind run checks them after each step, so its
+  receipt can't name a tree that some of its steps didn't run on. The hardware
+  runner chooses the previous release from local tags, ignores ambient
+  `PREVIOUS` and records the version and tag commit in progress and the
+  receipt. Resume with the same checkout and tags. Wait for any surviving
+  process group from the interrupted run to exit.
 
   `make test-hardware-release` checks quota and free capacity first. It then
   runs the required set, which is all the release proof needs. Each step runs
@@ -1658,6 +1684,10 @@ Fix discrepancies in the fake or explain each exception in
 when only that environment produces the difference. An entry without a
 scope applies to both.
 
+Set `in_flight` on an entry for a field that the API sends only while an
+operation runs. A run's reads can miss that moment, so such an entry can go
+unused. Name the exact field.
+
 The full kind comparison fails if it finds an unexplained difference or
 an unused exception that applies to kind. The
 [hardware comparison](#make-real-api-check-hardware) runs with `-partial`.
@@ -1757,6 +1787,16 @@ You need:
   only when they're there.
 - It issues the two service accounts and writes `.live/real-api-kind.env`,
   mode 600, which git ignores. `REAL_API_ENV_FILE` puts it elsewhere.
+- It also issues 12 service accounts with the project account's roles and 12
+  with the organization's, in `REAL_API_PROJECT_CLIENTS` and
+  `REAL_API_ORG_CLIENTS`. The API gives an account ten tokens a minute, and
+  every Terraform command takes one or two. `make test-kind-release` gives each
+  command the account with the most tokens left, so it drops the fixed pauses
+  that one account needs. It also polls every second and runs up to eight
+  pipeline tests at once. `TestAccPipeline_TagChangesKeepTheCreateToken` stays
+  on one account, uses up its tokens and checks that the provider waits out the
+  429. A stack without the extra accounts keeps the pauses and runs one group
+  of pipeline tests at a time.
 - Run it again to restart the port-forwards after Docker or the machine
   restarts. It reuses what's there, writes the env file again, and issues new
   credentials only when the old ones stop working.

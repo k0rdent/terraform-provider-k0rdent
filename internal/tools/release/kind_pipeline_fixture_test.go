@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -223,6 +226,60 @@ func TestKindFixtureRefusesCleanupFromAnotherStackOrInventory(t *testing.T) {
 	}
 	if _, err := f.servers(t.Context()); err == nil || !strings.Contains(err.Error(), "outside the fixture") {
 		t.Fatalf("inventory error = %v, want the fixture ownership check to refuse the listing", err)
+	}
+}
+
+type fixtureRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f fixtureRoundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestManifestFixtureRemovalUsesOnlyItsSeed(t *testing.T) {
+	for _, seed := range []string{"11111111", "22222222"} {
+		t.Run(seed, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const region = "/v1/regions/local"
+				var deleted []string
+				wire := fixtureRoundTrip(func(req *http.Request) (*http.Response, error) {
+					reply := httptest.NewRecorder()
+					switch {
+					case req.Method == http.MethodDelete:
+						deleted = append(deleted, req.URL.Path)
+						reply.WriteHeader(http.StatusNoContent)
+					case req.URL.Path == region+"/infrastructure/servers":
+						if tag := req.URL.Query().Get("tag"); tag != kindFixtureTag+"="+seed {
+							t.Errorf("server list tag = %q, want seed %s", tag, seed)
+						}
+						fmt.Fprintf(reply, `{"servers":[{"id":"s-%s","displayName":"pipeline-fixture-%s-0-0","tags":{"%s":"%s"}}]}`,
+							seed, seed, kindFixtureTag, seed)
+					default:
+						reply.WriteHeader(http.StatusNotFound)
+					}
+					return reply.Result(), nil
+				})
+				f := kindPipelineFixture{
+					kindFixtureHTTP: kindFixtureHTTP{client: &http.Client{Transport: wire}},
+					kindPipelineManifest: kindPipelineManifest{
+						Target: kindFixtureTarget{Gateway: "http://localhost:14000", Region: "local"},
+						Seed:   seed,
+					},
+					out: io.Discard,
+				}
+				if err := f.remove(t.Context(), false); err != nil {
+					t.Fatal(err)
+				}
+				want := []string{
+					region + "/compute/cluster-types/ct-deep-e2e-" + seed,
+					region + "/networking/address-pools/pool-deep-e2e-" + seed,
+					region + "/infrastructure/servers/s-" + seed,
+					region + "/infrastructure/machine-types/mt-deep-e2e-" + seed + "-control-plane",
+					region + "/infrastructure/machine-types/mt-deep-e2e-" + seed + "-cpu-worker",
+					region + "/infrastructure/machine-types/mt-deep-e2e-" + seed + "-gpu-worker",
+				}
+				if !slices.Equal(deleted, want) {
+					t.Errorf("deleted %v, want %v", deleted, want)
+				}
+			})
+		})
 	}
 }
 
@@ -639,5 +696,47 @@ func TestKindCapacityRequiresEveryHostToBeClaimable(t *testing.T) {
 				t.Fatalf("capacity readiness = %t, %v, want %t", ready, err, test.want)
 			}
 		})
+	}
+}
+
+func TestKindSigninTriesAgainAfterADroppedConnection(t *testing.T) {
+	t.Parallel()
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://localhost:8083/auth/complete?access_token=token", http.StatusFound)
+	}))
+	defer mock.Close()
+	for _, tc := range []struct {
+		name  string
+		first func(http.ResponseWriter)
+		tries int
+		want  bool
+	}{
+		{"dropped", func(w http.ResponseWriter) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				err = conn.Close()
+			}
+			if err != nil {
+				t.Errorf("dropping the connection: %v", err)
+			}
+		}, 2, true},
+		{"refused", func(w http.ResponseWriter) { w.WriteHeader(http.StatusForbidden) }, 1, false},
+	} {
+		tries := 0
+		auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if tries++; tries == 1 {
+				tc.first(w)
+				return
+			}
+			if _, err := w.Write([]byte(`{"authorizationUrl":"http://mock.invalid/fixture-login"}`)); err != nil {
+				t.Error(err)
+			}
+		}))
+		h := newKindFixtureHTTP()
+		err := h.signin(t.Context(), kindFixtureTarget{auth: auth.URL, mock: mock.URL})
+		auth.Close()
+		if (err == nil) != tc.want || tries != tc.tries {
+			t.Errorf("%s: %v after %d tries, want signed in %t after %d", tc.name, err, tries, tc.want, tc.tries)
+		}
 	}
 }

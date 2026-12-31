@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -43,6 +45,7 @@ const (
 
 var kindFixtureCLIPath = regexp.MustCompile(`^/[A-Za-z0-9_./-]+$`)
 
+var errKindFixtureNoAnswer = errors.New("no HTTP answer from the kind stack")
 var errKindFixtureTransient = errors.New("temporary kind fixture inventory failure")
 
 type kindPipelineManifest struct {
@@ -94,14 +97,15 @@ func TestRunLocalKindFixture(t *testing.T) {
 }
 
 func runKindPipelineFixture(ctx context.Context, args []string, e env, out io.Writer) error {
-	usage := errors.New("usage: release kind-pipeline-fixture run MANIFEST CLI... | walkthrough MANIFEST CLI | killed-update MANIFEST CLI | cleanup MANIFEST")
+	usage := errors.New("usage: release kind-pipeline-fixture run MANIFEST CLI... | " +
+		"walkthrough|killed-update|failed-create-adopt|failed-create-replace|scale-from-zero MANIFEST CLI | cleanup MANIFEST")
 	if len(args) < 2 {
 		return usage
 	}
 	mode := args[0]
 	switch {
 	case mode == kindFixtureRun && len(args) >= 3:
-	case (mode == kindFixtureWalkthrough || mode == kindFixtureKilledUpdate) && len(args) == 3:
+	case (mode == kindFixtureWalkthrough || slices.Contains(kindPipelineFixtures, mode)) && len(args) == 3:
 	case mode == kindFixtureCleanup && len(args) == 2:
 	default:
 		return usage
@@ -121,12 +125,16 @@ func runKindPipelineFixture(ctx context.Context, args []string, e env, out io.Wr
 	if err := target.validate(ctx, e); err != nil {
 		return err
 	}
-	if _, err := realapi.StackCheck(ctx, out, "."); err != nil {
-		return err
-	}
 	fixture := kindPipelineFixture{kindFixtureHTTP: newKindFixtureHTTP(), env: e, out: out, mode: mode}
 	if mode == kindFixtureCleanup {
 		return fixture.cleanupFromManifest(ctx, target, args[1])
+	}
+	check := realapi.StackCheck
+	if e[realapi.StackShared] == "1" {
+		check = realapi.SharedStackCheck
+	}
+	if _, err := check(ctx, out, "."); err != nil {
+		return err
 	}
 	return fixture.exercise(ctx, target, args[1], clis)
 }
@@ -142,6 +150,9 @@ func (f *kindPipelineFixture) cleanupFromManifest(ctx context.Context, target ki
 	if err := f.sameStack(target); err != nil {
 		return err
 	}
+	if _, err := realapi.StackCheckForCleanup(ctx, f.out, "."); err != nil {
+		return err
+	}
 	if err := f.signin(ctx, target); err != nil {
 		return err
 	}
@@ -149,8 +160,8 @@ func (f *kindPipelineFixture) cleanupFromManifest(ctx context.Context, target ki
 }
 
 func (f *kindPipelineFixture) exercise(ctx context.Context, target kindFixtureTarget, path string, clis []string) (runErr error) {
-	seed := make([]byte, 4)
-	if _, err := rand.Read(seed); err != nil {
+	seed, err := kindFixtureSeed(f.env[kindFixtureSlot])
+	if err != nil {
 		return err
 	}
 	f.kindPipelineManifest = kindPipelineManifest{Target: target, Seed: hex.EncodeToString(seed)}
@@ -189,6 +200,20 @@ func (f *kindPipelineFixture) exercise(ctx context.Context, target kindFixtureTa
 	return nil
 }
 
+// kindFixtureSeed is random. publish takes server numbers from the seed modulo
+// 490 and 1900, so seeds of different slots never give the same number.
+func kindFixtureSeed(slot string) ([]byte, error) {
+	seed := make([]byte, 4)
+	for {
+		if _, err := rand.Read(seed); err != nil {
+			return nil, err
+		}
+		if slot == "" || strconv.Itoa(int(binary.BigEndian.Uint32(seed)%kindFixtureSlots)) == slot {
+			return seed, nil
+		}
+	}
+}
+
 func (f kindPipelineFixture) sameStack(target kindFixtureTarget) error {
 	seed, err := hex.DecodeString(f.Seed)
 	t := f.Target
@@ -211,8 +236,8 @@ func (f kindPipelineFixture) writeManifest(path string) error {
 func (f kindPipelineFixture) base() string {
 	return f.Target.Gateway + "/v1/regions/" + f.Target.Region
 }
-func (f kindPipelineFixture) clusterType() string { return "ct-deep-e2e-" + f.Seed }
-func (f kindPipelineFixture) addressPool() string { return "pool-deep-e2e-" + f.Seed }
+func (f kindPipelineFixture) clusterType() string { return realapi.KindFixtureClusterType + f.Seed }
+func (f kindPipelineFixture) addressPool() string { return realapi.KindFixtureAddressPool + f.Seed }
 func (f kindPipelineFixture) machineType(p kindPipelinePool) string {
 	return "mt-deep-e2e-" + f.Seed + "-" + p.name
 }
@@ -480,6 +505,30 @@ func (f kindPipelineFixture) capacityReadiness(w http.ResponseWriter, r *http.Re
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// answerFreeServers holds each connection until every server of the fixture can
+// be claimed, and then says so. The caller closes the listener.
+func (f kindPipelineFixture) answerFreeServers(ctx context.Context, listener net.Listener) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		answer := realapi.FreeServersAnswer
+		// The sign-in from the fixture's start can expire during a walkthrough.
+		err = f.signin(ctx, f.Target)
+		if err == nil {
+			err = f.waitServers(ctx)
+		}
+		if err != nil {
+			answer = err.Error()
+		}
+		_, writeErr := io.WriteString(conn, answer)
+		if err := errors.Join(writeErr, conn.Close()); err != nil {
+			fmt.Fprintln(f.out, "answer a wait for free servers:", err)
+		}
+	}
+}
+
 func (f kindPipelineFixture) remove(ctx context.Context, deferCatalogRetention bool) error {
 	failures := []error{
 		f.deleteOwned(ctx, "/compute/cluster-types/"+f.clusterType(), deferCatalogRetention),
@@ -551,10 +600,7 @@ func (f kindPipelineFixture) runCases(ctx context.Context, cli string) error {
 		selectors = []string{pipelineCaseSelector(pipelineKilledUpdate), pipelineCaseSelector(testmatrix.PipelineKilledScaleTest)}
 		makeEnv = append(makeEnv, "ACC_REAL_PIPELINE_NODE_POOL=")
 	} else {
-		selectors = []string{
-			"RUN=^TestAccPipeline_CreateFails/^(adopt-destroy|replace-destroy)",
-			"RUN=^TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero",
-		}
+		selectors = kindReservationSelectors(f.mode)
 		capacity := httptest.NewServer(http.HandlerFunc(f.capacityReadiness))
 		defer capacity.Close()
 		makeEnv = append(makeEnv,
@@ -580,6 +626,22 @@ func (f kindPipelineFixture) runCases(ctx context.Context, cli string) error {
 	return nil
 }
 
+// kindReservationSelectors are the tests that need the six-server fixture.
+func kindReservationSelectors(mode string) []string {
+	failed := func(cases string) string { return "RUN=^" + pipelineFailedCreate + "/^(" + cases + ")" }
+	scale := "RUN=^" + testmatrix.PipelineScaleFromZeroTest
+	switch mode {
+	case kindFixtureAdopt:
+		return []string{failed(kindAdoptCase)}
+	case kindFixtureReplace:
+		return []string{failed(kindReplaceCase)}
+	case kindFixtureScale:
+		return []string{scale}
+	default:
+		return []string{failed(kindAdoptCase + "|" + kindReplaceCase), scale}
+	}
+}
+
 func (f kindPipelineFixture) runWalkthrough(ctx context.Context, cli string) error {
 	if err := f.ensureClusterTypeVersions(ctx, 2); err != nil {
 		return err
@@ -601,6 +663,13 @@ func (f kindPipelineFixture) runWalkthrough(ctx context.Context, cli string) err
 	makeEnv["LIVE_KEEP"] = "0"
 	makeEnv["LIVE_CLUSTER"] = "tf-reserved-" + f.Seed
 	makeEnv["TF_BIN"] = cli
+	free, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer free.Close()
+	go f.answerFreeServers(ctx, free)
+	makeEnv[realapi.FreeServersAddress] = free.Addr().String()
 	cmd := exec.Command("go", "run", "./internal/tools/realapi", "run")
 	cmd.Env = makeEnv.List()
 	cmd.Stdout, cmd.Stderr = f.out, f.out

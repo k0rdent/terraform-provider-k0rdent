@@ -7,9 +7,7 @@ import (
 )
 
 func TestAccPipeline_TakenIDSecondState(t *testing.T) { //nolint:paralleltest // The owned fixture takes its turn holding capacity on a real API.
-	if !realAPI {
-		t.Parallel()
-	}
+	parallelWithoutServers(t)
 	owner := newPipelineRun(t, "taken-id")
 	defer owner.verifyBackend()
 	if realAPI {

@@ -21,6 +21,9 @@ import (
 // the separate cases in testmatrix.MergedCases. Checks continue after a
 // failure.
 func TestAccPipeline_SharedCluster(t *testing.T) { //nolint:paralleltest // hardware cases share capacity
+	if onLocalKind() {
+		t.Parallel()
+	}
 	runSharedCluster(t, sharedChecks())
 }
 

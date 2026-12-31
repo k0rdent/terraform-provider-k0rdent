@@ -43,6 +43,12 @@ const PreviousReleaseCreateFailed = "the previous release failed to create its c
 // covered.
 const UpgradePartialRun = "coverage not checked: DIRS runs only some directories"
 
+// WorkerPauseTests are the pipeline tests that pause the kind API's workflow
+// worker. Nothing else on the stack finishes while one runs.
+func WorkerPauseTests() []string {
+	return []string{PipelineTestPrefix + "DeleteWhileCreating", PipelineTestPrefix + "RetryWhileCreating"}
+}
+
 // PipelineSharedClusterTest runs the checks that only refuse something, or
 // change nothing on a server, on one cluster. On hardware it's the release
 // proof for cases in MergedCases.

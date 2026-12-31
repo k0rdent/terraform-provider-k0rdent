@@ -260,7 +260,8 @@ command ignores saved Go settings. Each named test must report a pass.
       Each needs its own `RELEASE_PROOF_DIR`.
    3. Run `make test-kind-release` against a kind stack running the API version
       `ci/real-api/api-version` names. It writes `kind.json` and
-      `ci/real-api/record.json`.
+      `ci/real-api/record.json`. Set `KIND_RELEASE_STACKS` to spread it over
+      several stacks.
    4. Run `make test-hardware-release` against a landscape running that same API
       version. It writes `hardware.json`, and its `rest` step writes
       `ci/real-api/hardware-record.json`. The hardware receipt requires a

@@ -32,9 +32,13 @@ type ScopeProject struct {
 	environment map[string]string
 }
 
+// scopePreflightTimeout covers a token and the permission reads. A busy kind
+// stack has taken more than five seconds for the token alone.
+const scopePreflightTimeout = 30 * time.Second
+
 // PrepareScopeProject checks the permissions of the credential Terraform will use.
 func PrepareScopeProject(ctx context.Context, environment map[string]string) (*ScopeProject, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, scopePreflightTimeout)
 	defer cancel()
 	endpoint := environment["K0RDENT_ENDPOINT"]
 	id, secret := environment["K0RDENT_CLIENT_ID"], environment["K0RDENT_CLIENT_SECRET"]

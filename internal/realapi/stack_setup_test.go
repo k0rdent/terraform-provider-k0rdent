@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/kindclients"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
@@ -970,14 +971,19 @@ func (s *kindStack) envFileCredentials() [4]string {
 	if err != nil {
 		return c
 	}
-	names := []string{envVar("CLIENT_ID"), envVar("CLIENT_SECRET"), "REAL_API_ORG_CLIENT_ID", "REAL_API_ORG_CLIENT_SECRET"}
-	for _, l := range strings.Split(string(raw), "\n") {
-		k, v, _ := strings.Cut(strings.TrimPrefix(l, "export "), "=")
-		if i := slices.Index(names, k); i >= 0 {
-			c[i] = strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(v, "'"), "'"), `'"'"'`, "'")
-		}
+	for i, name := range []string{envVar("CLIENT_ID"), envVar("CLIENT_SECRET"), "REAL_API_ORG_CLIENT_ID", "REAL_API_ORG_CLIENT_SECRET"} {
+		c[i] = envFileValue(string(raw), name)
 	}
 	return c
+}
+
+func envFileValue(raw, name string) string {
+	for _, l := range strings.Split(raw, "\n") {
+		if k, v, _ := strings.Cut(strings.TrimPrefix(l, "export "), "="); k == name {
+			return strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(v, "'"), "'"), `'"'"'`, "'")
+		}
+	}
+	return ""
 }
 
 // serviceAccount creates the service account, or takes the one there, and
@@ -1009,6 +1015,52 @@ func (s *kindStack) serviceAccount(id, scope, scopeID string, roles []string) (s
 	return sa.ClientID, cred.ClientSecret, nil
 }
 
+// kindReleaseClients is how many service accounts the release checks take
+// turns with. The API gives each one ten tokens a minute, and its gateway gives
+// one address 120, so more accounts wouldn't help.
+const kindReleaseClients = 12
+
+var (
+	kindProjectRoles = []string{"compute-admin", "credentials-admin"}
+	kindOrgRoles     = []string{"compute-admin", "organizations-admin", "iam-viewer"}
+)
+
+// releaseClients returns the project's and the organization's extra service
+// accounts as JSON. It keeps the env file's while they work.
+func (s *kindStack) releaseClients() (project, organization string, err error) {
+	if raw, readErr := os.ReadFile(s.envFile); readErr == nil {
+		project, organization = envFileValue(string(raw), "REAL_API_PROJECT_CLIENTS"), envFileValue(string(raw), "REAL_API_ORG_CLIENTS")
+		if s.clientsWork(project) && s.clientsWork(organization) {
+			return project, organization, nil
+		}
+	}
+	if project, err = s.makeClients(kindProjectSA, "project", s.project, kindProjectRoles); err != nil {
+		return "", "", err
+	}
+	organization, err = s.makeClients(kindOrgSA, "organization", kindOrg, kindOrgRoles)
+	return project, organization, err
+}
+
+func (s *kindStack) makeClients(id, scope, scopeID string, roles []string) (string, error) {
+	clients := make([]kindclients.Client, kindReleaseClients)
+	for i := range clients {
+		var err error
+		if clients[i].ID, clients[i].Secret, err = s.serviceAccount(fmt.Sprintf("%s-%d", id, i+1), scope, scopeID, roles); err != nil {
+			return "", err
+		}
+	}
+	raw, err := json.Marshal(clients)
+	return string(raw), err
+}
+
+func (s *kindStack) clientsWork(raw string) bool {
+	clients, err := kindclients.Parse(raw)
+	if err != nil || len(clients) != kindReleaseClients {
+		return false
+	}
+	return !slices.ContainsFunc(clients, func(c kindclients.Client) bool { return s.mint(c.ID, c.Secret) == "" })
+}
+
 func (s *kindStack) credentials(context.Context) error {
 	s.o.step("Service accounts")
 	c := s.envFileCredentials()
@@ -1017,10 +1069,10 @@ func (s *kindStack) credentials(context.Context) error {
 		return s.writeEnvFile(c)
 	}
 	var err error
-	if c[0], c[1], err = s.serviceAccount(kindProjectSA, "project", s.project, []string{"compute-admin", "credentials-admin"}); err != nil {
+	if c[0], c[1], err = s.serviceAccount(kindProjectSA, "project", s.project, kindProjectRoles); err != nil {
 		return err
 	}
-	if c[2], c[3], err = s.serviceAccount(kindOrgSA, "organization", kindOrg, []string{"compute-admin", "organizations-admin", "iam-viewer"}); err != nil {
+	if c[2], c[3], err = s.serviceAccount(kindOrgSA, "organization", kindOrg, kindOrgRoles); err != nil {
 		return err
 	}
 	if !s.credentialsWork(c) {
@@ -1039,6 +1091,10 @@ func envLine(name, v string) string {
 // never outlives the run that changed it. Only the credentials carry over. A
 // directory it makes is private; one that's already there is left as it is.
 func (s *kindStack) writeEnvFile(c [4]string) error {
+	projectClients, orgClients, err := s.releaseClients()
+	if err != nil {
+		return err
+	}
 	dir := filepath.Dir(s.envFile)
 	if _, err := os.Stat(dir); err != nil {
 		if err := privateDir(dir); err != nil {
@@ -1053,6 +1109,7 @@ func (s *kindStack) writeEnvFile(c [4]string) error {
 		{"REAL_API_CLUSTER_TYPE", kindClusterType}, {"REAL_API_WALKTHROUGH_GAPS", kindGapsNamed}, {"REAL_API_KUBE_CONTEXT", s.ctx},
 		{"REAL_API_TWO_POOL_CLUSTER_TYPE", kindTwoPoolType}, {"REAL_API_TWO_POOL_VERSION_2", s.twoPoolV2},
 		{"REAL_API_CONTROL_PLANE_POOL", kindControlPlane}, {"KIND_NAMESPACE", s.srcVar("KIND_NAMESPACE")},
+		{"REAL_API_PROJECT_CLIENTS", projectClients}, {"REAL_API_ORG_CLIENTS", orgClients},
 	} {
 		b.WriteString(envLine(kv[0], kv[1]))
 	}

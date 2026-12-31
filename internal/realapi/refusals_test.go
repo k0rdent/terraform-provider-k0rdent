@@ -99,7 +99,7 @@ func standIn(t *testing.T, answers map[string]string) string {
 	inventoryFields := map[string]string{
 		"clusters": "clusters", "instance-groups": "instanceGroups", "instances": "instances",
 		"networks": "networks", "vpcs": "vpcs", "security-groups": "securityGroups",
-		"file-stores": "fileStores", "webhooks": "subscriptions",
+		"file-stores": "fileStores", "webhooks": "subscriptions", "cluster-types": "clusterTypes", "address-pools": "addressPools",
 	}
 	t.Helper()
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -212,6 +212,37 @@ func TestStorageClaimChecksRefuseAnEmptySpec(t *testing.T) {
 	}
 }
 
+func TestStandaloneStackCheckIgnoresInheritedSharing(t *testing.T) {
+	repo := newTree(t)
+	kubectlScript(t, `echo "ghcr.io/example/k0r-compute:v1.3.0-rc.5"`)
+	// The version check succeeds. The inventory URL can't be parsed.
+	clean(t, provider.EnvVar("ENDPOINT"), "http://localhost:14000/%", provider.EnvVar("REGION"), "r", provider.EnvVar("PROJECT"), "p",
+		"REAL_API_ORG_CLIENT_ID", "oid", "REAL_API_ORG_CLIENT_SECRET", "osecret", StackShared, "1")
+	code, out := runMain(t, repo, "stack-check")
+	refuses(t, "standalone stack check with inherited sharing", code, out, "the stack runs API", "invalid URL escape")
+}
+
+func TestManifestCleanupAllowsAnotherFixtureCatalog(t *testing.T) {
+	repo := newTree(t)
+	kubectlScript(t, `echo "ghcr.io/example/k0r-compute:v1.3.0-rc.5"`)
+	answers := map[string]string{
+		"compute/cluster-types":    `200:{"clusterTypes":[{"id":"ct-deep-e2e-11111111"},{"id":"ct-deep-e2e-22222222"}],"totalCount":2}`,
+		"networking/address-pools": `200:{"addressPools":[{"id":"pool-deep-e2e-11111111"},{"id":"pool-deep-e2e-22222222"}],"totalCount":2}`,
+	}
+	clean(t, provider.EnvVar("ENDPOINT"), standIn(t, answers), provider.EnvVar("REGION"), "r", provider.EnvVar("PROJECT"), "p",
+		"REAL_API_ORG_CLIENT_ID", "oid", "REAL_API_ORG_CLIENT_SECRET", "osecret")
+	if _, err := StackCheck(t.Context(), io.Discard, repo); err == nil || !strings.Contains(err.Error(), "fixture cluster type ct-deep-e2e-22222222") {
+		t.Errorf("new run accepted the fixture inventory: %v", err)
+	}
+	if _, err := StackCheckForCleanup(t.Context(), io.Discard, repo); err != nil {
+		t.Errorf("cleanup refused on a stack with two fixture catalogs: %v", err)
+	}
+	answers["compute/clusters"] = `200:{"clusters":[{"id":"c1"}],"totalCount":1}`
+	if _, err := StackCheckForCleanup(t.Context(), io.Discard, repo); err == nil || !strings.Contains(err.Error(), "clusters c1") {
+		t.Errorf("cleanup accepted a live cluster: %v", err)
+	}
+}
+
 // run and stack-check refuse an endpoint off this machine, and a stack they
 // can't show is clean or that runs another API version, before they build or
 // create anything. stack-check names a variable the env file sets that's
@@ -240,11 +271,12 @@ func TestStackCheckRefuses(t *testing.T) {
 	bin := t.TempDir()
 	stub(t, bin, "kubectl", `echo "ghcr.io/example/k0r-compute:${STACK_VERSION:-v1.3.0-rc.5}"`)
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	ownType := ""
 	check := func(cmd string, answers map[string]string) string {
 		t.Helper()
 		clean(t, provider.EnvVar("ENDPOINT"), standIn(t, answers), provider.EnvVar("REGION"), "r", provider.EnvVar("PROJECT"), "p",
 			provider.EnvVar("CLIENT_ID"), "id", provider.EnvVar("CLIENT_SECRET"), "secret",
-			"REAL_API_ORG_CLIENT_ID", "oid", "REAL_API_ORG_CLIENT_SECRET", "osecret", "REAL_API_CLUSTER_TYPE", "ct")
+			"REAL_API_ORG_CLIENT_ID", "oid", "REAL_API_ORG_CLIENT_SECRET", "osecret", "REAL_API_CLUSTER_TYPE", "ct", kindPoolMetadataTypeEnv, ownType)
 		_, out := runMain(t, repo, cmd)
 		return out
 	}
@@ -253,13 +285,16 @@ func TestStackCheckRefuses(t *testing.T) {
 			t.Errorf("%s: a stack with nothing on it isn't taken as clean:\n%s", cmd, out)
 		}
 		for answer, want := range map[string]string{
-			`compute/clusters=200:{"clusters":[{"id":"c1"}]}`:                    "the stack holds what an earlier run left: clusters c1",
-			`/projects=200:{"projects":[{"id":"p"},{"id":"p2"}],"totalCount":2}`: "the stack holds what an earlier run left: project p2",
-			`networking/vpcs=403:{}`:                                             "answered 403, not 200",
-			`notifications/webhooks=500:{}`:                                      "answered 500, not 200",
-			`storage/file-stores=404:{}`:                                         "answered 404, not 200",
-			`networking/networks=200:nope`:                                       "answered 200 with no JSON object",
-			`/organizations=403:{}`:                                              "answered 403, not 200",
+			`compute/clusters=200:{"clusters":[{"id":"c1"}]}`:                                                           "the stack holds what an earlier run left: clusters c1",
+			`/projects=200:{"projects":[{"id":"p"},{"id":"p2"}],"totalCount":2}`:                                        "the stack holds what an earlier run left: project p2",
+			`compute/cluster-types=200:{"clusterTypes":[{"id":"seed-ct"},{"id":"ct-deep-e2e-0a"}],"totalCount":2}`:      "an earlier run left: fixture cluster type ct-deep-e2e-0a",
+			`networking/address-pools=200:{"addressPools":[{"id":"tenants"},{"id":"pool-deep-e2e-0a"}],"totalCount":2}`: "an earlier run left: fixture address pool pool-deep-e2e-0a",
+			`compute/cluster-types=500:{}`:  "answered 500, not 200",
+			`networking/vpcs=403:{}`:        "answered 403, not 200",
+			`notifications/webhooks=500:{}`: "answered 500, not 200",
+			`storage/file-stores=404:{}`:    "answered 404, not 200",
+			`networking/networks=200:nope`:  "answered 200 with no JSON object",
+			`/organizations=403:{}`:         "answered 403, not 200",
 		} {
 			end, a, _ := strings.Cut(answer, "=")
 			out := check(cmd, map[string]string{end: a})
@@ -267,6 +302,26 @@ func TestStackCheckRefuses(t *testing.T) {
 				t.Errorf("%s against a stack answering %s: want %q, got:\n%s", cmd, answer, want, out)
 			}
 		}
+	}
+	catalog := map[string]string{
+		"compute/cluster-types":    `200:{"clusterTypes":[{"id":"ct-deep-e2e-0a"}],"totalCount":1}`,
+		"networking/address-pools": `200:{"addressPools":[{"id":"pool-deep-e2e-0a"}],"totalCount":1}`,
+	}
+	ownType = KindFixtureClusterType + "0a"
+	if out := check("run", catalog); !strings.Contains(out, "the stack holds nothing from an earlier run") {
+		t.Errorf("a walkthrough refuses its own fixture:\n%s", out)
+	}
+	ownType = KindFixtureClusterType + "0b"
+	if out := check("run", catalog); !strings.Contains(out, "fixture cluster type ct-deep-e2e-0a, fixture address pool pool-deep-e2e-0a") {
+		t.Errorf("a walkthrough takes another fixture's catalog for its own:\n%s", out)
+	}
+	ownType = ""
+	busy := map[string]string{"compute/clusters": `200:{"clusters":[{"id":"c1"}]}`}
+	t.Setenv(provider.EnvVar("ENDPOINT"), standIn(t, busy))
+	var sharedOut bytes.Buffer
+	if _, err := SharedStackCheck(t.Context(), &sharedOut, repo); err != nil ||
+		!strings.Contains(sharedOut.String(), "the stack runs API") || strings.Contains(sharedOut.String(), "the stack holds") {
+		t.Errorf("a shared stack: want its version checked and no word on what it holds, got %v:\n%s", err, &sharedOut)
 	}
 	t.Setenv("STACK_VERSION", "v1.3.0-rc.6")
 	if out := check("stack-check", nil); !strings.Contains(out, "the stack runs API v1.3.0-rc.6, and ci/real-api/api-version says v1.3.0-rc.5") {

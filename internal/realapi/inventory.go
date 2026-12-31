@@ -1,13 +1,17 @@
 package realapi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
+	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -379,10 +383,45 @@ func (r *tfRun) destroyAndCheck(ctx context.Context, name, dir, region, project,
 		return stopped(err)
 	}
 	err = errors.Join(err, coverageErr, r.checkDestroyInventory(ctx, name, region, project, retainedProject))
-	if err == nil {
-		maps.Copy(r.inventory.managedResources, types)
+	if err != nil {
+		return err
 	}
-	return err
+	maps.Copy(r.inventory.managedResources, types)
+	return awaitFreeServers(ctx, os.Getenv(FreeServersAddress))
+}
+
+// FreeServersAddress is where the kind fixture on this machine says when its
+// servers can be claimed. It answers a connection with FreeServersAnswer, or
+// with why not. The API frees a server a few seconds after its cluster is gone,
+// and refuses a cluster that asks for it before that.
+const (
+	FreeServersAddress = "REAL_API_FREE_SERVERS_ADDRESS"
+	FreeServersAnswer  = "free"
+)
+
+const freeServersTimeout = 150 * time.Second
+
+func awaitFreeServers(ctx context.Context, address string) error {
+	if address == "" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || !net.ParseIP(host).IsLoopback() {
+		return fail("%s isn't an address on this machine", FreeServersAddress)
+	}
+	ctx, cancel := context.WithTimeout(ctx, freeServersTimeout)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	if err != nil {
+		return fmt.Errorf("ask the fixture for free servers: %w", err)
+	}
+	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
+	defer conn.Close()
+	answer, err := io.ReadAll(conn)
+	if string(answer) != FreeServersAnswer {
+		return fmt.Errorf("the fixture's servers weren't free after a destroy: %w", cmp.Or(ctx.Err(), err, errors.New(string(answer))))
+	}
+	return nil
 }
 
 func (r *tfRun) checkDestroyInventory(ctx context.Context, name, region, project, retainedProject string) error {
