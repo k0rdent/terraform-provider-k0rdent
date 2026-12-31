@@ -55,6 +55,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-creates-slowly"
+    doubtful_create = null
     id = "lc-taint-timeout"
     kubernetes_version = null
     node_count = null
@@ -134,6 +135,7 @@ state:
     create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-creates-slowly"
+    doubtful_create = null
     id = "lc-taint-timeout"
     kubernetes_version = null
     node_count = null
