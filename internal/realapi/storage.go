@@ -23,6 +23,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 const storageResultsFile = "results.txt"
@@ -34,6 +35,7 @@ type storage struct {
 	dir, run, rc string
 	vars         tfVariables
 	pace         time.Duration
+	creates      *createGuard
 }
 
 func newStorage(o *output, repo string) (*storage, error) {
@@ -199,12 +201,15 @@ func storageValidate(ctx context.Context, o *output, repo string) error {
 }
 
 // 0: full destroy, 1: only the targeted fallback, 2: the cluster may still exist.
-func (s *storage) destroyAll(name string) int {
+func (s *storage) destroyAll(ctx context.Context, name string) int {
 	f, err := openRunFile(s.run, name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY)
 	if err != nil {
 		return 2
 	}
 	defer func() { _ = f.Close() }()
+	if !s.waitBeforeDestroy(ctx, f) {
+		return 2
+	}
 	if s.tf(f, tfAction{operation: tfDestroy, vars: s.vars}) == 0 {
 		return 0
 	}
@@ -221,10 +226,24 @@ func (s *storage) destroyAll(name string) int {
 		s.o.warn("terraform state rm failed, see %s", filepath.Join(s.run, name))
 		return 2
 	}
+	if !s.waitBeforeDestroy(ctx, f) {
+		return 2
+	}
 	if s.tf(f, tfAction{operation: tfDestroy, vars: s.vars, addresses: []string{resourceName("kubernetes_cluster") + ".storage"}}) == 0 {
 		return 1
 	}
 	return 2
+}
+
+func (s *storage) waitBeforeDestroy(ctx context.Context, log io.Writer) bool {
+	if s.creates != nil && mayHoldServers(s.dir) {
+		if err := s.creates.settled(ctx); err != nil {
+			s.o.warn("%v", err)
+			_, _ = fmt.Fprintln(log, err)
+			return false
+		}
+	}
+	return true
 }
 
 func (s *storage) record(status, step, detail string) {
@@ -250,6 +269,26 @@ func storageInputs() string {
 	return cmp.Or(strings.Join(set, " "), "the example's own")
 }
 
+func storageWorkers() (string, error) {
+	workers := cmp.Or(os.Getenv("LIVE_WORKERS"), "1")
+	if n, err := strconv.Atoi(workers); err != nil || n < 1 {
+		return "", fail("LIVE_WORKERS is %q. The pod needs a node, so it has to be 1 or more", workers)
+	}
+	return workers, nil
+}
+
+// storageVerdict prints the results file and fails on a line that says FAIL.
+func storageVerdict(o *output, results, target string) error {
+	o.step("Results")
+	raw := []byte(readText(results))
+	o.say("%s", raw)
+	if bytes.Contains(raw, []byte("\nFAIL")) {
+		return fail("FAIL against %s. See the lines above", target)
+	}
+	o.say("%s against %s: a claim bound through the cluster's own storage class.\n", o.bold(o.green+"PASS"), target)
+	return nil
+}
+
 func storageRun(ctx context.Context, o *output, repo string) (err error) {
 	s, err := newStorage(o, repo)
 	if err != nil {
@@ -262,14 +301,24 @@ func storageRun(ctx context.Context, o *output, repo string) (err error) {
 		return err
 	}
 	cluster := cmp.Or(os.Getenv("LIVE_CLUSTER"), fmt.Sprintf("tf-live-storage-%d", time.Now().Unix()))
-	workers := cmp.Or(os.Getenv("LIVE_WORKERS"), "1")
-	if n, aerr := strconv.Atoi(workers); aerr != nil || n < 1 {
-		return fail("LIVE_WORKERS is %q. The pod needs a node, so it has to be 1 or more", workers)
+	workers, err := storageWorkers()
+	if err != nil {
+		return err
 	}
 	if err = RecordHardwareName(sweepListFromEnv(os.Getenv), "cluster", cluster); err != nil {
 		return err
 	}
 	s.vars = tfVariables{clusterName: cluster, workers: workers}
+	cred, _, err := credential()
+	if err != nil {
+		return err
+	}
+	api, err := client(endpoint, cred)
+	if err != nil {
+		return err
+	}
+	s.creates = &createGuard{api: func() (*k0rdent.ClientWithResponses, error) { return api, nil }, region: region, project: project,
+		unread: readWait, pause: createPause, say: o.warn, ours: func(id string) bool { return id == cluster }}
 	if err = requireNoState(s.dir); err != nil {
 		return err
 	}
@@ -301,14 +350,7 @@ func storageRun(ctx context.Context, o *output, repo string) (err error) {
 	if err != nil || !destroyed || keep {
 		return err
 	}
-	o.step("Results")
-	raw := []byte(readText(results))
-	o.say("%s", raw)
-	if bytes.Contains(raw, []byte("\nFAIL")) {
-		return fail("FAIL against %s. See the lines above", h)
-	}
-	o.say("%s against %s: a claim bound through the cluster's own storage class.\n", o.bold(o.green+"PASS"), h)
-	return nil
+	return storageVerdict(o, results, h)
 }
 
 func (s *storage) executeLifecycle(ctx context.Context, repo, host string, keep bool) (bool, error) {
@@ -358,7 +400,7 @@ func (s *storage) executeLifecycle(ctx context.Context, repo, host string, keep 
 	if !s.pauseBeforeTerraform(ctx) {
 		return false, nil
 	}
-	return s.destroyStorage(host)
+	return s.destroyStorage(ctx, host)
 }
 
 func (s *storage) pauseBeforeTerraform(ctx context.Context) bool {
@@ -411,7 +453,7 @@ func (s *storage) cleanInterrupted(ctx context.Context, host string) bool {
 		o.warn("the pause before the cleanup was cut short: %v", serr)
 	}
 	log := filepath.Join(s.run, "cleanup.txt")
-	switch s.destroyAll("cleanup.txt") {
+	switch s.destroyAll(context.WithoutCancel(ctx), "cleanup.txt") {
 	case 0:
 		o.good("destroyed %s", cluster)
 		s.record("PASS", "destroy", "on cleanup")
@@ -514,10 +556,10 @@ func (s *storage) checkStorageReplan() error {
 	return nil
 }
 
-func (s *storage) destroyStorage(host string) (bool, error) {
+func (s *storage) destroyStorage(ctx context.Context, host string) (bool, error) {
 	o, cluster := s.o, s.vars.clusterName
 	log := filepath.Join(s.run, "destroy.txt")
-	switch s.destroyAll("destroy.txt") {
+	switch s.destroyAll(ctx, "destroy.txt") {
 	case 0:
 		o.good("destroyed")
 		s.record("PASS", "destroy", "")
@@ -687,7 +729,7 @@ func (r *tfRun) dropStorageClaim(dir string) error {
 }
 
 func (r *tfRun) claimInState(dir string) ([]string, error) {
-	if _, err := os.Stat(filepath.Join(dir, "terraform.tfstate")); os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, terraformStateFile)); os.IsNotExist(err) {
 		return nil, nil
 	}
 	list, err := r.output(dir, tfAction{operation: tfStateLS})

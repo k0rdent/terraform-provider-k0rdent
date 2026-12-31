@@ -116,6 +116,7 @@ const (
 
 // Pin native gosec exceptions to exact statements and declarations.
 var gosecBudget = map[gosecApproval]int{
+	{gosecSite{"internal/poolcapacity", `cmd := exec.CommandContext(ctx, "kubectl", "--context="+kube, "get", "--raw=/apis/"+machineAPI+"/machines")`}, "G204"}:                                                                     1,
 	{gosecSite{"internal/fakeserver", "cmd := exec.CommandContext(context.Background(), \"go\", args...)"}, "G204"}:                                                                                                                 1,
 	{gosecSite{"internal/fakeserver", "cmd := exec.CommandContext(context.Background(), o.Bin.path, o.args()...)"}, "G204"}:                                                                                                         1,
 	{gosecSite{realAPIDir, "cmd := exec.CommandContext(ctx, drift.path, args...)"}, "G204"}:                                                                                                                                         1,

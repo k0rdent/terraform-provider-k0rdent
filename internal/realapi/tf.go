@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
@@ -216,6 +217,7 @@ type tfRun struct {
 	readRetry     retryWindow
 	lost          map[string]bool // directories a destroy found without a readable state
 	until         time.Time       // when set, no command goes on after it
+	creates       *createGuard    // when set, a destroy waits for the run's creates
 	// Two interrupts make Terraform exit at once and can lose state, so ctrl-C reaches only the runner.
 	ownGroup bool
 }
@@ -246,7 +248,17 @@ func (r *tfRun) stepWithDetail(ctx context.Context, name, sub string, action tfA
 	if r.lost != nil && action.operation == tfDestroy && !stateReadable(sub) {
 		r.lost[sub] = true // a destroy passes without one, and leaves an empty one behind
 	}
+	if err := r.waitBeforeDestroy(ctx, sub, action); err != nil {
+		if err != errStopped {
+			r.o.warn("%s: %v", name, err)
+			r.failStep(name, err)
+		}
+		return "", err
+	}
 	result, retried := r.runStep(ctx, name, sub, action)
+	if result.err == errStopped && !result.started {
+		return retried, errStopped
+	}
 	label, log := filepath.Base(r.dir)+"/"+name, filepath.Join(r.dir, name+".log")
 	code := exitCode(result.err)
 	appendLine(filepath.Join(r.dir, "steps"), fmt.Sprintf("%s %d", name, code))
@@ -255,6 +267,13 @@ func (r *tfRun) stepWithDetail(ctx context.Context, name, sub string, action tfA
 		return retried, result.err
 	}
 	return retried, r.reportStep(label, log, start, code, result.stopped, retried)
+}
+
+func (r *tfRun) waitBeforeDestroy(ctx context.Context, sub string, action tfAction) error {
+	if r.creates != nil && action.operation == tfDestroy && mayHoldServers(sub) {
+		return r.creates.settled(ctx)
+	}
+	return nil
 }
 
 type stepAttempt struct {
@@ -351,6 +370,9 @@ func (r *tfRun) reportStep(label, log string, start time.Time, code int, stopped
 		r.sayAt("%s FAILED (exit %d) after %s. Log: %s", label, code, took(time.Since(start)), log)
 		for _, l := range firstErrors(log, 3) {
 			r.o.say("     %s", l)
+		}
+		if r.hardware && strings.HasPrefix(label, "real/") && code == 1 && hardwareturn.UnreadyCreateIn(strings.NewReader(readText(log)), false) {
+			r.o.say("%s", hardwareturn.WalkthroughUnreadyCreate)
 		}
 		r.result("FAIL", label, fmt.Sprintf("exit %d after %s, %s", code, took(time.Since(start)), log)+retried)
 	}

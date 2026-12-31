@@ -255,6 +255,12 @@ func TestPrepareSharedVersions(t *testing.T) {
 			var pages atomic.Int32
 			quota := hardwareQuotaHTTP(t, "3")
 			d := hardwarePlatformDriverWithCatalogs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/regions/region-a/compute/cluster-types/chosen" {
+					_, _ = fmt.Fprint(w, `{"id":"chosen","status":"available","nodePools":[
+						{"id":"control-plane","role":"control-plane","nodeCountDefault":1,"machineType":"/machine-types/gpu"},
+						{"id":"workers","role":"worker","nodeCountDefault":1,"machineType":"/machine-types/gpu"}]}`)
+					return
+				}
 				if r.URL.Path != "/v1/regions/region-a/compute/cluster-types/chosen/versions" {
 					quota.ServeHTTP(w, r)
 					return

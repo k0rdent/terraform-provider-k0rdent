@@ -30,6 +30,7 @@ type hardwareCapacity struct {
 	QuotaScope    string // whose quota leaves the least, the project's or the organization's
 	Budget        int64  // the lowest limit, which is never above the run's cap
 	Pools         []hardwarePoolCapacity
+	reserved      bool
 }
 
 type hardwarePoolCapacity = poolcapacity.Pool
@@ -55,6 +56,9 @@ func (d *hardwareReleaseDriver) readCapacity(ctx context.Context) (hardwareCapac
 	var capacity hardwareCapacity
 	if _, _, err := hardwareQuotaScope(e); err != nil {
 		return capacity, settingsError{err}
+	}
+	if e[poolcapacity.SourceSetting] != "" {
+		return d.readReservedCapacity(ctx)
 	}
 	pools, err := poolcapacity.ParsePools(e["K0RDENT_REGION"], e["REAL_API_CAPACITY_POOLS"])
 	if err != nil {
@@ -90,6 +94,22 @@ func (d *hardwareReleaseDriver) readCapacity(ctx context.Context) (hardwareCapac
 		}
 	}
 	return capacity, errors.Join(shortages...)
+}
+
+func (d *hardwareReleaseDriver) readReservedCapacity(ctx context.Context) (hardwareCapacity, error) {
+	pool, total, err := poolcapacity.ReadReservation(ctx, func(key string) string { return d.do[key] }, d.do.List())
+	if err != nil {
+		if !errors.Is(err, poolcapacity.ErrReservationUnread) {
+			err = settingsError{err}
+		}
+		return hardwareCapacity{}, err
+	}
+	capacity := hardwareCapacity{Budget: total, Pools: []hardwarePoolCapacity{pool}, reserved: true}
+	if total < hardwareNodeFloor || pool.Free < pool.Required {
+		return capacity, fmt.Errorf("%w: reservation has %d total and %d free, need at least %d total and %d free",
+			errHardwareCapacityInsufficient, total, pool.Free, hardwareNodeFloor, pool.Required)
+	}
+	return capacity, nil
 }
 
 func hardwareQuotaScope(e env) (org, project string, err error) {

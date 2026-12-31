@@ -55,8 +55,11 @@ func (p *hardwarePool) open(c pooledCase) bool {
 
 // mayStart keeps servers for the gates, and for a case that waits to grow.
 func (p *hardwarePool) mayStart(c pooledCase, growing bool) bool {
+	if c.runsLast && slices.ContainsFunc(p.waiting, func(w pooledCase) bool { return !w.runsLast }) {
+		return false
+	}
 	stopping := slices.ContainsFunc(p.active, func(a *activeCase) bool { return a.broken != nil })
-	return p.open(c) && !stopping && (!growing || c.most() == 0)
+	return p.open(c) && !stopping && (!growing || c.most() == 0) && !p.outranked(c)
 }
 
 type peakNeed struct {
@@ -69,14 +72,7 @@ func (n peakNeed) canReachPeak(left int64, free machineCounts) bool {
 	if more > left {
 		return false
 	}
-	if more > 0 {
-		for kind, count := range n.growth {
-			if available, known := free[kind]; known && available < count {
-				return false
-			}
-		}
-	}
-	return true
+	return more <= 0 || free.fits(n.growth)
 }
 
 // canFinish checks whether the cases can reach their peaks in some order.
@@ -186,7 +182,7 @@ func (p *hardwarePool) growWaiting(ctx context.Context) bool {
 			p.spare = p.observe(ctx)
 		}
 		more := c.most() - c.holds
-		if more > p.spare || !p.available.fits(c.growth) || p.inUse()+more > p.limit {
+		if p.unknown() || more > p.spare || !p.available.fits(c.growth) || p.inUse()+more > p.limit {
 			p.giveUp(c, more)
 			continue
 		}
@@ -195,7 +191,7 @@ func (p *hardwarePool) growWaiting(ctx context.Context) bool {
 			continue
 		}
 		p.available.reserve(c.growth)
-		p.spare, c.holds = p.spare-more, c.most()
+		p.spare, c.holds, p.changed = p.spare-more, c.most(), time.Now()
 		c.answered()
 		fmt.Fprintf(p.report, "%s grows by %d nodes, and %d of %d are now in use.\n", c.name, more, p.inUse(), p.limit)
 	}
@@ -210,8 +206,14 @@ func (c *activeCase) answered() { c.request, c.short, c.unanswered = nil, time.T
 // case still holds them or they're being released. A server that somebody else
 // has in the project does count.
 func (p *hardwarePool) giveUp(c *activeCase, more int64) {
+	var others int64 // what cases that will end without asking for more hold
+	for _, other := range p.active {
+		if other != c && other.request == nil {
+			others += other.holds
+		}
+	}
 	switch {
-	case p.unknown() || len(p.ledger.pending) > 0 || p.holds()+more > p.limit:
+	case p.unknown() || len(p.ledger.pending) > 0 || p.holds()+more > p.limit || others >= more:
 		c.short = time.Time{}
 	case c.short.IsZero():
 		c.short = time.Now()

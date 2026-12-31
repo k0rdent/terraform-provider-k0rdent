@@ -24,17 +24,23 @@ const proofWorkflowFixture = `jobs:
         tofu: ["1.12.13", "1.13.11"]
 `
 
+const fixtureCapacitySource = "quota-prometheus"
+
 type proofRecordFixture struct {
-	Set         *hardwareSet       `json:"set,omitempty"`
-	GoVersion   string             `json:"go_version,omitempty"`
-	Version     int                `json:"version"`
-	Environment string             `json:"environment"`
-	Commit      string             `json:"commit,omitempty"`
-	Tree        string             `json:"tree,omitempty"`
-	Record      string             `json:"record,omitempty"`
-	Steps       []proofStepFixture `json:"steps"`
-	Override    json.RawMessage    `json:"override,omitempty"`
-	Extra       []extraProofRow    `json:"extra,omitempty"`
+	CapacitySource string             `json:"capacity_source,omitempty"`
+	ProvenOnKind   []string           `json:"proven_on_kind,omitempty"`
+	SecondProject  []releaseStep      `json:"second_project,omitempty"`
+	APIVersion     string             `json:"api_version,omitempty"`
+	Set            *hardwareSet       `json:"set,omitempty"`
+	GoVersion      string             `json:"go_version,omitempty"`
+	Version        int                `json:"version"`
+	Environment    string             `json:"environment"`
+	Commit         string             `json:"commit,omitempty"`
+	Tree           string             `json:"tree,omitempty"`
+	Record         string             `json:"record,omitempty"`
+	Steps          []proofStepFixture `json:"steps"`
+	Override       json.RawMessage    `json:"override,omitempty"`
+	Extra          []extraProofRow    `json:"extra,omitempty"`
 }
 
 type proofStepFixture struct {
@@ -50,7 +56,7 @@ type proofStepFixture struct {
 
 func proofFixtures() (proofRecordFixture, proofRecordFixture) {
 	kind := proofRecordFixture{Version: 1, Environment: "kind", Commit: proofCommitFixture}
-	hardware := proofRecordFixture{Version: 1, Environment: "hardware", Commit: proofCommitFixture}
+	hardware := proofRecordFixture{CapacitySource: fixtureCapacitySource, Version: 1, Environment: "hardware", Commit: proofCommitFixture}
 	for _, step := range [][2]string{
 		{"terraform/1.15.5", "preflight"}, {"terraform/1.15.5", "upgrade"}, {"tofu/1.12.13", "networks"},
 		{"terraform/1.15.5", "pipeline-core"}, {"terraform/1.15.5", "pipeline-shared"},

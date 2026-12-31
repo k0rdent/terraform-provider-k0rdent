@@ -175,7 +175,7 @@ func TestRehearseTheHardwareRun(t *testing.T) {
 	if err := run.schedule(t.Context(), kept.steps, ""); err != nil {
 		t.Error(err)
 	}
-	if err := verifyHardwareReceipt(releaseReceipt{Steps: kept.progress.Receipt.Steps}, kept.steps, "", "", false); err != nil {
+	if err := verifyHardwareReceipt(releaseReceipt{CapacitySource: fixtureCapacitySource, Steps: kept.progress.Receipt.Steps}, kept.steps, "", "", false); err != nil {
 		t.Error(err)
 	}
 	t.Logf("%s", report.String())

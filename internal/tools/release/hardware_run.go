@@ -74,19 +74,25 @@ func hardwareResumeIndex(steps []releaseStep, from string, previous []releasePro
 	return start, nil
 }
 
+type unprovenStep struct {
+	releaseStep
+	cause error
+}
+
 // hardwareRun is one pass over the schedule. unproven holds the steps whose
-// cluster the previous release never created, which are tried again at the end.
+// initial cluster create failed. They can run again once their servers return.
 type hardwareRun struct {
-	previous []releaseProofRow
-	start    int
-	swept    bool
-	runner   hardwareRunner
-	journal  hardwareJournal
-	report   io.Writer
-	stopped  error
-	failed   error
-	unproven []releaseStep
-	ledger   *usageLedger // what earlier steps gave back can still count
+	previous        []releaseProofRow
+	start           int
+	swept           bool
+	runner          hardwareRunner
+	journal         hardwareJournal
+	report          io.Writer
+	stopped         error
+	failed          error
+	storageLeftover error
+	unproven        []unprovenStep
+	ledger          *usageLedger // what earlier steps gave back can still count
 }
 
 // schedule runs preflight, then runs steps in parallel as their gates and
@@ -130,8 +136,12 @@ func (r *hardwareRun) alreadyDone(index int, step releaseStep) bool {
 	case index > r.start:
 		return r.previous[old].Status == proofPassed
 	}
-	if r.previous[old].Status == proofNotProven {
-		r.unproven = append(r.unproven, step)
+	if row := r.previous[old]; row.Status == proofNotProven {
+		cause := errPreviousReleaseCreate
+		if row.Reason == unreadyCreateReason {
+			cause = errUnreadyCreate
+		}
+		r.unproven = append(r.unproven, unprovenStep{step, cause})
 	}
 	return true
 }
@@ -164,6 +174,7 @@ func (r *hardwareRun) performGated(ctx context.Context, steps []releaseStep) {
 	}
 	pool.run(ctx, steps)
 	r.stopped, r.failed = pool.stopped, pool.failed
+	r.storageLeftover = pool.storageLeftover
 	r.unproven = append(r.unproven, pool.unproven...)
 }
 
@@ -176,14 +187,16 @@ func (r *hardwareRun) perform(ctx context.Context, steps []releaseStep, passNote
 }
 
 // performEarlyDeletes runs the steps that delete a cluster while it's creating,
-// one at a time. A failure, of them or of anything before them, skips the rest.
-// They would otherwise come before the work that a resumed run still has, and
-// each could cost another server.
+// one at a time after the main pool. Each could cost another server. Earlier
+// failures skip them except for a named volume whose cluster is confirmed gone.
 func (r *hardwareRun) performEarlyDeletes(ctx context.Context, steps []releaseStep) {
 	r.stopped, r.failed = errors.Join(r.stopped, r.failed), nil
 	for _, step := range steps {
 		r.confirmReleases(ctx)
 		r.perform(ctx, []releaseStep{step}, "")
+		if r.stopped == nil {
+			r.retryUnproven(ctx)
+		}
 	}
 }
 
@@ -200,10 +213,13 @@ func (r *hardwareRun) retryUnproven(ctx context.Context) {
 			r.unproven = append(r.unproven, pending[i:]...)
 			break
 		}
-		r.perform(ctx, []releaseStep{step}, provenLater)
+		if errors.Is(step.cause, errUnreadyCreate) {
+			fmt.Fprintf(r.report, "Trying %s again after the platform confirmed the cluster was gone.\n", stageName(step.releaseStep))
+		}
+		r.perform(ctx, []releaseStep{step.releaseStep}, provenLater)
 	}
 	for _, step := range r.unproven {
-		r.stopped = errors.Join(r.stopped, fmt.Errorf("%s is not proven: %w", stageName(step), errPreviousReleaseCreate))
+		r.stopped = errors.Join(r.stopped, fmt.Errorf("%s is not proven: %w", stageName(step.releaseStep), step.cause))
 	}
 }
 
@@ -219,6 +235,9 @@ func (r *hardwareRun) sweep(ctx context.Context, step releaseStep) error {
 	defer cancel()
 	row := releaseProofRow{releaseStep: step, Status: proofPassed, started: time.Now()}
 	failure := r.runner.sweep(cleanup, step)
+	if r.storageLeftover != nil {
+		failure = errors.Join(failure, fmt.Errorf("the platform sweep can't verify the workload volume: %w", r.storageLeftover))
+	}
 	if failure != nil {
 		failure = fmt.Errorf("%s: %w", stageName(step), failure)
 		row.Status = proofFailed

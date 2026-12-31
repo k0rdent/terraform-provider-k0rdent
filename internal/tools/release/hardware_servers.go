@@ -64,10 +64,11 @@ func (p *hardwarePool) readUsage(ctx context.Context) bool {
 		p.unread(&p.blind, began, err)
 		return false
 	}
-	p.blind = outage{}
+	p.recovered(&p.blind, "quota")
 	for _, name := range p.ledger.update(u, running) {
 		fmt.Fprintf(p.report, "The project no longer counts the servers of %s.\n", name)
 	}
+	p.reportPending(u.shared)
 	for _, late := range p.ledger.disown() {
 		fmt.Fprintf(p.report, "The organization's quota may still count %d nodes of %s, %s after its cluster was gone. Another project's servers look the same, so cases only wait for the room.\n",
 			late.nodes, late.name, hardwareturn.ReleaseLimit)
@@ -81,6 +82,32 @@ func (p *hardwarePool) readUsage(ctx context.Context) bool {
 		fmt.Fprintf(p.report, "The organization's quota counts %d nodes of other projects. Cases wait for what they take of it.\n", others)
 	}
 	return true
+}
+
+// reportPending explains the quota lag after a cluster disappears from the list.
+func (p *hardwarePool) reportPending(shared bool) {
+	for _, r := range p.ledger.pending {
+		if !r.absent || r.reported == r.nodes {
+			continue
+		}
+		node := "nodes"
+		if r.nodes == 1 {
+			node = "node"
+		}
+		belongs := "of"
+		if shared {
+			belongs = "that may belong to"
+		}
+		fmt.Fprintf(p.report, "Waiting for servers. The quota still counts %d %s %s %s.\n", r.nodes, node, belongs, r.name)
+		r.reported = r.nodes
+	}
+}
+
+func (p *hardwarePool) recovered(o *outage, reading string) {
+	if !o.since.IsZero() {
+		fmt.Fprintf(p.report, "The %s reading recovered.\n", reading)
+		*o = outage{}
+	}
 }
 
 // unread notes a failed reading. Nothing with servers starts after it.

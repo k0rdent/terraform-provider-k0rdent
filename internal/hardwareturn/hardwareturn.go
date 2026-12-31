@@ -54,6 +54,10 @@ const (
 	// ServerWait limits the wait for servers in use outside the run, including time
 	// to wipe returned servers.
 	ServerWait = 3 * time.Hour
+
+	// CreateLimit is longer than any create on hardware that succeeded so far. A
+	// cleanup waits that long for a cluster that's still being created.
+	CreateLimit = 3 * time.Hour
 )
 
 // ErrRefused is Grow's answer when the servers never came free.

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
@@ -67,6 +68,8 @@ func (d *hardwareReleaseDriver) cases(ctx context.Context, step releaseStep) ([]
 		stepErr := job.runStep(ctx, step)
 		return job.caseNote, stepErr
 	}}
+	// Run storage last so a stuck cleanup can't delay the other cases in this pool.
+	c.runsLast = step.Step == stepStorage
 	if isUpgradeStep(step.Step) {
 		c.machines, c.growth = machineCounts{}, machineCounts{}
 		if c.nodes, c.peak, err = d.upgradePhases(ctx, step.Step, c.machines, c.growth); err != nil {
@@ -109,14 +112,18 @@ const (
 func (d *hardwareReleaseDriver) capacity(ctx context.Context, busy bool) (hardwareCapacity, error) {
 	var capacity hardwareCapacity
 	var err error
-	if d.measured != nil {
+	if d.measured != nil && d.do[poolcapacity.SourceSetting] == "" {
 		capacity, err = *d.measured, d.shortage
-		d.measured = nil
 	} else {
 		capacity, err = d.readCapacity(ctx)
 	}
+	d.measured = nil
 	if busy || err != nil {
 		return capacity, err
+	}
+	if d.do[poolcapacity.SourceSetting] != "" {
+		fmt.Fprintf(d.report, "Release budget: %d reserved Machines, %d free.\n", capacity.Budget, capacity.Pools[0].Free)
+		return capacity, nil
 	}
 	fmt.Fprintf(d.report, "Quota headroom: %d nodes, by the %s's quota. Release budget: %d nodes. Checked %d capacity pool(s).\n",
 		*capacity.QuotaHeadroom, capacity.QuotaScope, capacity.Budget, len(capacity.Pools))
@@ -333,7 +340,7 @@ func (d *hardwareReleaseDriver) runMake(ctx context.Context, step releaseStep, a
 		return err
 	}
 	if runErr != nil {
-		return errors.Join(previousReleaseFailure(ctx, step, file, runErr), quotaRefusalIn(file))
+		return d.failedCommand(ctx, step, file, runErr)
 	}
 	if args[0] == targetFakeDrift {
 		return nil
@@ -533,6 +540,8 @@ func (d *hardwareReleaseDriver) checkReleaseTestLine(stage, line string, require
 	outcome, nameAndTime, ok := strings.Cut(line, ": ")
 	name, _, _ := strings.Cut(nameAndTime, " ")
 	switch {
+	case ok && outcome == "--- SKIP" && d.leftToKind(name):
+		passed[name] = true // the receipt names it, and the proof needs kind's pass
 	case ok && outcome == "--- SKIP" && requiredStageCase(stage, name, required):
 		return fmt.Errorf("required release case %s was skipped", name)
 	case ok && outcome == "--- PASS":

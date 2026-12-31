@@ -26,17 +26,21 @@ func TestUpgradeNothingLeftWaitsForCreate(t *testing.T) {
 	}
 	t.Setenv("UPGRADE_REAL", "1")
 	t.Setenv("ACC_REAL_PIPELINE_WAIT_SECONDS", "1")
-	const child = "K0RDENT_TEST_UPGRADE_CREATE_BOUND"
-	if os.Getenv(child) != "" {
-		upgradeNothingLeftWithCreate(t, landscapeHardware, "creating", time.Second, 1)
-		return
-	}
 	for _, state := range []string{"active", "absent"} {
 		t.Run(state, func(t *testing.T) {
 			upgradeNothingLeftWithCreate(t, landscapeHardware, state, time.Millisecond, 2)
 		})
 	}
-	t.Run("a refused read still destroys it", func(t *testing.T) {
+	t.Run("never settles", func(t *testing.T) {
+		upgradeNothingLeftWithCreate(t, landscapeHardware, "creating", time.Second, 1)
+	})
+	t.Run("no state", func(t *testing.T) {
+		upgradeNothingLeftWithCreate(t, landscapeHardware, "", time.Second, 1)
+	})
+	t.Run("unrecognized state after creating", func(t *testing.T) {
+		upgradeNothingLeftWithCreate(t, landscapeHardware, "reconciling", 350*time.Millisecond, 2)
+	})
+	t.Run("refused reads leave it creating", func(t *testing.T) {
 		upgradeNothingLeftWithCreate(t, landscapeHardware, "forbidden", time.Millisecond, 1+refusedReadLimit)
 	})
 	for _, landscape := range []string{landscapeFake, landscapeKind} {
@@ -44,7 +48,6 @@ func TestUpgradeNothingLeftWaitsForCreate(t *testing.T) {
 			upgradeNothingLeftWithCreate(t, landscape, "creating", time.Millisecond, 0)
 		})
 	}
-	requireCleanupWarning(t, child, "up-walkthrough (UID fixture, project demo, region east)", 1)
 }
 
 func upgradeNothingLeftWithCreate(t *testing.T, landscape, state string, pause time.Duration, wantReads int) {
@@ -76,7 +79,17 @@ func upgradeNothingLeftWithCreate(t *testing.T, landscape, state string, pause t
 		}
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": {"application/json"}}}, nil
 	})}
-	if err := up.confirmNothingLeft(t, walkthroughDir{t: t, dir: root, madeUID: new(string)}, errors.New("create failed")); err != nil {
+	err := up.confirmNothingLeft(t, walkthroughDir{t: t, dir: root, madeUID: new(string)}, errors.New("create failed"))
+	if landscape == landscapeHardware && state != "active" && state != "absent" {
+		if !errors.Is(err, errLeftCreating) || !strings.Contains(err.Error(), "up-walkthrough (UID fixture, project demo, region east)") {
+			t.Errorf("the cleanup returned %v, want the cluster named and left", err)
+		}
+		if _, statErr := os.Stat(calls); !os.IsNotExist(statErr) || reads != wantReads {
+			t.Errorf("destroyed a cluster that's still creating, or read it %d times, want %d: %v", reads, wantReads, statErr)
+		}
+		return
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	trace, err := os.ReadFile(calls)
@@ -97,8 +110,12 @@ func upgradeCreatingResponse(t *testing.T, calls, state string, wantReads int, r
 	}
 	(*reads)++
 	switch {
+	case state == "":
+		return http.StatusOK, `{"uid":"fixture"}`
 	case *reads == 1 || state == "creating":
 		return http.StatusOK, cleanupCreating.body
+	case state == "reconciling":
+		return http.StatusOK, `{"uid":"fixture","state":"reconciling"}`
 	case state == "forbidden":
 		return http.StatusForbidden, `{"error":{"code":"FORBIDDEN","message":"no"}}`
 	case state == "absent":
@@ -133,15 +150,17 @@ func TestUpgradeNamesAFailedCreateOnlyWithNothingLeft(t *testing.T) {
 		want       string
 		destroys   int
 		creating   int32 // reads that find the cluster creating, before any destroy
+		wait       string
 	}{
+		{name: "never settles", fail: "apply configure", cluster: http.StatusNotFound, want: "nothing was destroyed: up-walkthrough (UID held", creating: 1 << 30, wait: "1"},
 		{name: "still creating after another failure", fail: "apply configure", cluster: http.StatusNotFound, want: "failed to configure", destroys: 1, creating: 2},
 		{name: "before create", fail: "apply configure", cluster: http.StatusNotFound, want: "failed to configure", destroys: 1},
 		{name: "killed CLI", fail: "apply killed", cluster: http.StatusNotFound, want: "killed", destroys: 1},
 		{name: "failure after create", fail: "apply created", cluster: http.StatusNotFound, want: "Creation complete", destroys: 1},
-		{name: "forbidden verification", fail: "apply", cluster: http.StatusForbidden, want: "not allowed", destroys: 2},
+		{name: "forbidden verification", fail: "apply", cluster: http.StatusForbidden, want: "could not read whether", destroys: 0},
 		{name: "nothing left", fail: "apply", cluster: http.StatusNotFound, named: true, want: "exit status 23: fixture apply failed", destroys: 1},
 		{name: "leftover still there", fail: "apply", cluster: http.StatusOK, want: "is still there after a destroy", destroys: 2},
-		{name: "leftover can't be read", fail: "apply", cluster: http.StatusForbidden, want: "is still there after a destroy", destroys: 2},
+		{name: "can't be read after another failure", fail: "apply configure", cluster: http.StatusForbidden, want: "nothing was destroyed: could not read whether", destroys: 0},
 		{name: "destroy failed too", fail: "apply destroy", cluster: http.StatusNotFound, want: "Its destroy failed too", destroys: 2},
 		{name: "this build failed", fail: "none", cluster: http.StatusNotFound, want: "a refresh under this build moved", destroys: 1},
 	} {
@@ -165,6 +184,8 @@ func TestUpgradeNamesAFailedCreateOnlyWithNothingLeft(t *testing.T) {
 						answerCluster(t, w, "held", "creating")
 					case tc.cluster == http.StatusNotFound:
 						answerCluster(t, w, "", "")
+					case tc.cluster == http.StatusOK:
+						answerCluster(t, w, "held", "active")
 					default:
 						w.WriteHeader(tc.cluster)
 					}
@@ -175,6 +196,9 @@ func TestUpgradeNamesAFailedCreateOnlyWithNothingLeft(t *testing.T) {
 			defer api.Close()
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestUpgradeNamesAFailedCreateOnlyWithNothingLeft$", "-test.v")
 			cmd.Env = append(quietEnviron(), "TF_ACC=", leftoverChild+"="+tc.fail, leftoverEndpoint+"="+api.URL, leftoverCalls+"="+calls)
+			if tc.wait != "" {
+				cmd.Env = append(cmd.Env, "UPGRADE_REAL=1", "ACC_REAL_PIPELINE_WAIT_SECONDS="+tc.wait)
+			}
 			out, err := cmd.CombinedOutput()
 			var exited *exec.ExitError
 			if !errors.As(err, &exited) || exited.ExitCode() != 1 {
@@ -191,7 +215,7 @@ func TestUpgradeNamesAFailedCreateOnlyWithNothingLeft(t *testing.T) {
 			if !strings.Contains(said, tc.want) {
 				t.Errorf("missing %q in %q\n%s", tc.want, said, out)
 			}
-			if reads.Load() < tc.creating {
+			if tc.wait == "" && reads.Load() < tc.creating {
 				t.Errorf("read the cluster %d times, want at least %d", reads.Load(), tc.creating)
 			}
 			trace, err := os.ReadFile(calls)
@@ -271,6 +295,12 @@ func TestUpgradeRenewsDuringAbsence(t *testing.T) {
 					return
 				}
 				w.WriteHeader(status)
+				if status == http.StatusForbidden {
+					// One without a reason can pass, and is read again.
+					if _, err := w.Write([]byte(`{"error":{"code":403,"message":"the role is missing"}}`)); err != nil {
+						t.Error(err)
+					}
+				}
 			}))
 			t.Setenv("K0RDENT_ENDPOINT", api.URL)
 			got, _ := landscapeAnswer(t, "/v1/regions/east/projects/demo/compute/clusters/up-walkthrough", http.StatusNotFound)

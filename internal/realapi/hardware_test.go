@@ -145,6 +145,11 @@ func TestHardwareStepsPassedRequiresBothWalkthroughJournals(t *testing.T) {
 //   - a run with REAL_API_STORAGE_CLAIM=1 adds the volume claim to the worker
 //     cluster, reports every named check, and never holds more than 3 servers.
 //     When the claim is refused, the checks that don't need it still run.
+//   - a run whose credential has a role on one project reads nothing of the
+//     organization, both recordings hold the same calls, and no cluster or
+//     worker is asked for before a server is free.
+//   - a run stopped while its cluster is being created waits for the cluster
+//     before it deletes it.
 //   - a run killed while it creates stops Terraform, destroys what it made,
 //     and leaves results.txt saying so.
 //   - a run stopped with ctrl-C does the same, with one interrupt to
@@ -208,6 +213,14 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 	t.Run("storage claim after refusals", func(t *testing.T) {
 		t.Parallel()
 		checkRefusalsKeepLaterChecks(t, s("storage-claim-refusals", "50ms", "1s"))
+	})
+	t.Run("project role", func(t *testing.T) {
+		t.Parallel()
+		checkProjectRoleRun(t, s("project-role", "50ms", "1s"))
+	})
+	t.Run("stopped while creating", func(t *testing.T) {
+		t.Parallel()
+		checkRunStoppedWhileCreating(t, s("stopped-creating", "400ms", "5s"))
 	})
 	t.Run("separate storage", func(t *testing.T) {
 		t.Parallel()
@@ -517,6 +530,11 @@ func checkNoShareTypeRecord(t *testing.T, sc *scenario) HardwareRecord {
 
 func seedHardwareClusterType(t *testing.T, sc *scenario, minimum int) {
 	t.Helper()
+	seedHardwareWorkers(t, sc, minimum, 32)
+}
+
+func seedHardwareWorkers(t *testing.T, sc *scenario, minimum, maximum int) {
+	t.Helper()
 	path := sc.landURL + "/v1/regions/us-texas-1/compute/cluster-types"
 	const gpu = "/v1/regions/global/infrastructure/machine-types/gpu"
 	body := map[string]any{
@@ -527,7 +545,7 @@ func seedHardwareClusterType(t *testing.T, sc *scenario, minimum int) {
 	pools := []map[string]any{
 		{"id": "control-plane", "role": "control-plane", "nodeCountMin": 1, "nodeCountMax": 3, "nodeCountDefault": 1, "machineType": gpu},
 	}
-	pools = append(pools, map[string]any{"id": "workers", "role": "worker", "nodeCountMin": minimum, "nodeCountMax": 32, "nodeCountDefault": 1, "machineType": gpu})
+	pools = append(pools, map[string]any{"id": "workers", "role": "worker", "nodeCountMin": minimum, "nodeCountMax": maximum, "nodeCountDefault": 1, "machineType": gpu})
 	body["nodePools"] = pools
 	token, err := sc.mintToken()
 	if err != nil {

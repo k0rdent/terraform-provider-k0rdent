@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareset"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 
@@ -38,6 +40,7 @@ type hardwareReleaseDriver struct {
 	owner        *hardwareReleaseDriver
 	progressMu   *sync.Mutex
 	groupGrace   time.Duration
+	serverPause  time.Duration // between readings before a retry, or zero for the usual pause
 	do           env
 	directory    string
 	cliDir       string
@@ -54,14 +57,16 @@ type hardwareReleaseDriver struct {
 	measured     *hardwareCapacity
 	shortage     error
 	ledger       usageLedger // shared by the required set and the extra one
+	legacyScope  string
 }
 
 type hardwareProgress struct {
-	Head     string         `json:"head,omitempty"`
-	SweepRun string         `json:"sweep_run,omitempty"`
-	InFlight map[string]int `json:"in_flight,omitempty"`
-	Scope    string         `json:"scope"`
-	Receipt  releaseReceipt `json:"receipt"`
+	Head          string            `json:"head,omitempty"`
+	SweepRun      string            `json:"sweep_run,omitempty"`
+	InFlight      map[string]int    `json:"in_flight,omitempty"`
+	InFlightBirth map[string]string `json:"in_flight_birth,omitempty"`
+	Scope         string            `json:"scope"`
+	Receipt       releaseReceipt    `json:"receipt"`
 	// RestRunID belongs to the current passing rest row.
 	RestRunID string `json:"rest_run_id,omitempty"`
 	// Cases records which cases have passed in each unfinished stage.
@@ -104,7 +109,7 @@ func startHardwareRelease(ctx context.Context, e env, report io.Writer) error {
 	}
 	switch {
 	case e[hardwareOverrideFile] != "":
-		return driver.finalizeOverride()
+		return driver.finalizeOverride(ctx)
 	case e[extraFailureNotes] != "":
 		return driver.noteExtraFailures()
 	case e[judgeFakeDrift] == "1":
@@ -149,6 +154,9 @@ func (d *hardwareReleaseDriver) runSets(ctx context.Context, extra bool) error {
 		if finished, err = d.requiredSetFinished(); err != nil {
 			return err
 		}
+		if finished && d.do["FROM"] != "" {
+			return errors.New("FROM selects a required step, and the required set has already passed. Run make test-hardware-release EXTRA_CLI_TESTS=1 FROM= to continue the extra set. Use a new RELEASE_PROOF_DIR for another required run")
+		}
 	}
 	if !finished {
 		if err := d.runRequiredSet(ctx); err != nil {
@@ -189,7 +197,10 @@ func (d *hardwareReleaseDriver) prepare(ctx context.Context, clis []string) erro
 	if err := d.confirmCLIs(ctx, clis); err != nil {
 		return err
 	}
-	return d.readAPIVersion(ctx)
+	if err := d.readAPIVersion(ctx); err != nil {
+		return err
+	}
+	return d.requireMachineTypes(ctx)
 }
 
 // readAPIVersion records the version the platform runs. It has to be the one
@@ -278,7 +289,16 @@ func (d *hardwareReleaseDriver) preservePreviousHardwareProof(from string) error
 	if _, resumeErr := hardwareResumeIndex(d.steps, from, d.progress.Receipt.Steps); resumeErr != nil {
 		return resumeErr
 	}
-	archive, err := os.MkdirTemp(d.directory, "previous-hardware-proof-")
+	return archiveHardwareProof(path)
+}
+
+func archiveHardwareProof(path string) error {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	archive, err := os.MkdirTemp(filepath.Dir(path), "previous-hardware-proof-")
 	if err != nil {
 		return err
 	}
@@ -315,7 +335,8 @@ func newHardwareReleaseDriver(e env, report io.Writer) (*hardwareReleaseDriver, 
 	if err != nil {
 		return nil, err
 	}
-	scope := hardwareScope(e, endpoint)
+	legacyScope := hardwareScope(e, endpoint)
+	scope := hardwareScopeWithOrderedPools(e, endpoint)
 	head, err := checkoutHead()
 	if err != nil {
 		return nil, err
@@ -330,8 +351,9 @@ func newHardwareReleaseDriver(e env, report io.Writer) (*hardwareReleaseDriver, 
 		return nil, err
 	}
 	d := &hardwareReleaseDriver{
-		progressMu: new(sync.Mutex),
-		do:         e, directory: outputDir, cliDir: cliDir, report: &lockedWriter{w: report},
+		progressMu:  new(sync.Mutex),
+		legacyScope: legacyScope,
+		do:          e, directory: outputDir, cliDir: cliDir, report: &lockedWriter{w: report},
 		progress: hardwareProgress{Head: head, SweepRun: e[realapi.HardwareSweepRun], InFlight: map[string]int{}, Scope: scope, Receipt: receipt, Cases: map[string][]string{}},
 	}
 	d.owner = d
@@ -360,7 +382,7 @@ func sweepRunID(directory string) (string, error) {
 func hardwareScope(e env, endpoint *url.URL) string {
 	poll := provider.EnvVar("POLL_INTERVAL")
 	e[poll] = provider.DefaultPollInterval.String()
-	scope := sha256.Sum256([]byte(strings.Join([]string{
+	settings := []string{
 		strings.TrimSuffix(endpoint.String(), "/"), e["K0RDENT_REGION"], e["K0RDENT_PROJECT"], e["REAL_API_KUBE_CONTEXT"],
 		e["REAL_API_ORGANIZATION_ID"], e["REAL_API_CAPACITY_POOLS"], e["REAL_API_PROMETHEUS_URL"],
 		e["REAL_API_CLUSTER_TYPE"], e["ACC_REAL_CLUSTER_TYPE"], e["ACC_REAL_WORKER_POOL"],
@@ -368,8 +390,30 @@ func hardwareScope(e env, endpoint *url.URL) string {
 		e["ACC_REAL_PIPELINE_FAILED_CREATE_BLOCKER"], e["REAL_API_LANDSCAPE"], e["LIVE_CLUSTER_TYPE"],
 		e["LIVE_WORKERS"], e["TF_VAR_cluster_type_id"], e["ACC_REAL_PIPELINE_SCALE_BASE_POOL"],
 		e[pipelineScopeProject], e[poll],
-	}, "\x00")))
+	}
+	if source := e[poolcapacity.SourceSetting]; source != "" {
+		settings = append(settings, source)
+	}
+	if e[secondProjectSetting] != "" {
+		settings = append(settings, secondProjectSetting)
+	}
+	scope := sha256.Sum256([]byte(strings.Join(settings, "\x00")))
 	return fmt.Sprintf("%x", scope)
+}
+
+// Older progress used the pool setting as written. Hash an ordered copy for
+// new progress so that its scope also matches reordered declarations.
+func hardwareScopeWithOrderedPools(e env, endpoint *url.URL) string {
+	const setting = "REAL_API_CAPACITY_POOLS"
+	pools := strings.Fields(e[setting])
+	slices.Sort(pools)
+	ordered := maps.Clone(e)
+	ordered[setting] = strings.Join(pools, " ")
+	return hardwareScope(ordered, endpoint)
+}
+
+func (d *hardwareReleaseDriver) matchesHardwareScope(saved string) bool {
+	return saved == d.progress.Scope || d.legacyScope != "" && saved == d.legacyScope
 }
 
 func hardwareAPIOrigin(raw string) (*url.URL, error) {
@@ -423,6 +467,9 @@ func requireUnusedProof(directory, basename string) error {
 }
 
 func (d *hardwareReleaseDriver) restoreProgress(from string) error {
+	if err := d.requireFinishedExtras(); err != nil {
+		return err
+	}
 	if from != "" || d.do[hardwareOverrideFile] != "" || d.do[judgeFakeDrift] == "1" {
 		return d.loadProgress()
 	}
@@ -470,7 +517,7 @@ func (d *hardwareReleaseDriver) checkProgress(progress hardwareProgress) error {
 	if d.do[realapi.HardwareSweepNames] != "" && (progress.SweepRun == "" || progress.SweepRun != d.progress.SweepRun) {
 		return errors.New("the previous hardware progress doesn't say which run its list of created objects belongs to. Start a new run")
 	}
-	if progress.Scope != d.progress.Scope || progress.Receipt.Environment != proofHardware {
+	if !d.matchesHardwareScope(progress.Scope) || progress.Receipt.Environment != proofHardware {
 		return errors.New("the previous hardware progress belongs to a different scope")
 	}
 	tree, err := progress.Receipt.testedTree("")

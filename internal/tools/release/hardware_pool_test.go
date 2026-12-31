@@ -71,7 +71,7 @@ func (l *landscape) cases(_ context.Context, step releaseStep) ([]hardwareCase, 
 				return nil, err
 			}
 		}
-		cases = append(cases, hardwareCase{name: name, nodes: nodes, cluster: l.names[name],
+		cases = append(cases, hardwareCase{name: name, nodes: nodes, cluster: l.names[name], runsLast: step.Step == stepStorage,
 			run: func(ctx context.Context) (string, error) {
 				return fixtureNote(step.Step), l.hold(ctx, step, name, nodes)
 			}})
@@ -200,7 +200,7 @@ func TestRequiredSetFillsItsBudgetAndNeverExceedsIt(t *testing.T) {
 				if want := slices.Sorted(slices.Values(requiredCaseNames())); !slices.Equal(ran, want) {
 					t.Errorf("ran %v, want each of %v once", ran, want)
 				}
-				if err := verifyHardwareReceipt(releaseReceipt{Steps: l.rows}, fixtureHardwareSteps(), "", "", false); err != nil {
+				if err := verifyHardwareReceipt(releaseReceipt{CapacitySource: fixtureCapacitySource, Steps: l.rows}, fixtureHardwareSteps(), "", "", false); err != nil {
 					t.Errorf("the receipt of steps that ended out of order was refused: %v", err)
 				}
 			})
@@ -227,7 +227,7 @@ func TestATwoNodeCaseRunsBesideAnotherStepsOneNodeCase(t *testing.T) {
 }
 
 // Three one-node cases beside each other would leave the two-node cases to run
-// alone later.
+// alone later. Storage has its own reason to wait.
 func TestOneNodeCasesFillTheSpaceBesideLargerOnes(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -243,7 +243,7 @@ func TestOneNodeCasesFillTheSpaceBesideLargerOnes(t *testing.T) {
 				}
 			}
 			for _, run := range l.runs {
-				if ones == 3 && run.nodes == 2 && run.start.After(at.start) {
+				if ones == 3 && run.nodes == 2 && run.step.Step != stepStorage && run.start.After(at.start) {
 					t.Fatalf("three one-node cases ran together while %s waited", run.name)
 				}
 			}
@@ -309,7 +309,7 @@ func TestAFailurePastTheGateFailsTheRunAndStopsNothing(t *testing.T) {
 				t.Errorf("%s is recorded as %s, want %s", row.Step, row.Status, want)
 			}
 		}
-		if err := verifyHardwareReceipt(releaseReceipt{Steps: l.rows}, fixtureHardwareSteps(), "", "", true); err == nil {
+		if err := verifyHardwareReceipt(releaseReceipt{CapacitySource: fixtureCapacitySource, Steps: l.rows}, fixtureHardwareSteps(), "", "", true); err == nil {
 			t.Error("a run with a failed check got a proof")
 		}
 	})
@@ -345,7 +345,7 @@ func TestResumedRunRepeatsNoPassedCase(t *testing.T) {
 				t.Errorf("%s ran again = %t, want %t", name, ran, want)
 			}
 		}
-		if err := verifyHardwareReceipt(releaseReceipt{Steps: l.rows}, fixtureHardwareSteps(), "", "", false); err != nil {
+		if err := verifyHardwareReceipt(releaseReceipt{CapacitySource: fixtureCapacitySource, Steps: l.rows}, fixtureHardwareSteps(), "", "", false); err != nil {
 			t.Errorf("the resumed run's receipt was refused: %v", err)
 		}
 	})

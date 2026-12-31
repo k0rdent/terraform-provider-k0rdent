@@ -157,7 +157,7 @@ func TestEvidenceOverride(t *testing.T) {
 	if err := writeHardwareJSON(filepath.Join(s.proof, hardwareProgressFile), d.progress); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.finalizeOverride(); err == nil || !strings.Contains(err.Error(), proofNotProven) {
+	if err := d.finalizeOverride(t.Context()); err == nil || !strings.Contains(err.Error(), proofNotProven) {
 		t.Errorf("override with an unproven upgrade: %v", err)
 	}
 }

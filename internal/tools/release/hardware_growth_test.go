@@ -425,7 +425,7 @@ func TestAGrowthClockStartsAfterTheLastRelease(t *testing.T) {
 			const lag = 90 * time.Minute
 			begin := time.Now()
 			l := &phasedLandscape{landscape: landscape{budget: 3}, dir: dir, freed: lag, phases: map[string][]clusterPhase{
-				stepStorage:  {{1, 1, false}, {1, 3, false}, {1, 1, false}},
+				stepStorage:  {{1, 1, false}, {1, 2, false}, {1, 1, false}},
 				stepNetworks: {{0.9, 2, false}},
 			}}
 			l.broken = func() int64 {

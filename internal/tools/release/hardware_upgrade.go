@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -102,13 +103,14 @@ func (d *hardwareReleaseDriver) runHardwareUpgrade(ctx context.Context, step rel
 		return err
 	}
 	command = append(command, strings.Replace(releaseUpgradeTestFlags, "24h", outer, 1), "TF_VAR_worker_counts={}", terraformBinaryArgument+d.binary(step.CLI))
-	return d.withPreviousRelease(step, func() error { return d.runMake(ctx, step, command, nil) })
+	return d.withPreviousRelease(ctx, step, func() error { return d.runMake(ctx, step, command, nil) })
 }
 
 // withPreviousRelease retries only if the previous release failed to create its
 // cluster and cleanup confirmed the cluster is gone. Once the cluster exists, a
-// failure stops the step without a retry.
-func (d *hardwareReleaseDriver) withPreviousRelease(step releaseStep, run func() error) error {
+// failure stops the step without a retry. A retry starts once the deleted
+// cluster's servers are free again.
+func (d *hardwareReleaseDriver) withPreviousRelease(ctx context.Context, step releaseStep, run func() error) error {
 	for try := 1; ; try++ {
 		err := run()
 		// Trying again at once can't help against a full quota.
@@ -130,6 +132,30 @@ func (d *hardwareReleaseDriver) withPreviousRelease(step releaseStep, run func()
 		}
 		if try == previousReleaseTries {
 			return fmt.Errorf("%d tries: %w", try, err)
+		}
+		if short := d.awaitServersBack(ctx); short != nil {
+			return errors.Join(err, short)
+		}
+	}
+}
+
+// awaitServersBack waits until every declared server is free. Only a step that
+// runs before any other cluster may use it.
+func (d *hardwareReleaseDriver) awaitServersBack(ctx context.Context) error {
+	for start := time.Now(); ; {
+		_, err := d.readCapacity(ctx)
+		switch {
+		case err == nil:
+			return nil
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case beyondRepair(err):
+			return err
+		case time.Since(start) >= serverWait:
+			return fmt.Errorf("the deleted cluster's servers aren't free after %s: %w", serverWait, err)
+		}
+		if err := pause(ctx, cmp.Or(d.serverPause, capacityRecheck)); err != nil {
+			return err
 		}
 	}
 }

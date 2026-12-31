@@ -42,8 +42,8 @@ func TestOnlyALeftoverStopsNewStartsPastTheGate(t *testing.T) {
 				if err := l.schedule(t, ""); !errors.Is(err, broken) {
 					t.Fatalf("the run returned %v, want the failure", err)
 				}
-				if ran := l.countHeld(stepRest) > 0; ran == left {
-					t.Errorf("rest ran = %t after a failure with a leftover = %t", ran, left)
+				if ran := l.countHeld(testmatrix.PipelineReusedNameTest) > 0; ran == left {
+					t.Errorf("a later case ran = %t after a failure with a leftover = %t", ran, left)
 				}
 			})
 		})

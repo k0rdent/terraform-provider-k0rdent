@@ -3,6 +3,7 @@ package realapi
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -98,7 +99,7 @@ func (r *tfRun) stepLimit(operation tfOperation, dir string) (commandLimit, erro
 	}
 	chain := 3
 	if operation == tfDestroy {
-		raw, readErr := readTreeFile(dir, "terraform.tfstate")
+		raw, readErr := readTreeFile(dir, terraformStateFile)
 		chain = 4
 		if readErr == nil {
 			chain = max(3, deleteChain(raw))
@@ -130,12 +131,32 @@ func readStateFile(raw []byte) (stateFile, bool) {
 }
 
 func stateReadable(dir string) bool {
-	raw, err := readTreeFile(dir, "terraform.tfstate")
+	raw, err := readTreeFile(dir, terraformStateFile)
 	if err != nil {
 		return false
 	}
 	_, ok := readStateFile(raw)
 	return ok
+}
+
+// mayHoldServers reports whether the state in dir could contain a managed
+// cluster or instance group. It treats unreadable state as potentially holding
+// servers.
+func mayHoldServers(dir string) bool {
+	raw, err := readTreeFile(dir, terraformStateFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	state, ok := readStateFile(raw)
+	if err != nil || !ok {
+		return true
+	}
+	for _, r := range state.Resources {
+		if r.Mode == "managed" && (r.Type == resourceName("kubernetes_cluster") || r.Type == resourceName("instance_group")) {
+			return true
+		}
+	}
+	return false
 }
 
 var instanceKey = regexp.MustCompile(`\[(?:[0-9]+|"(?:[^"\\]|\\.)*")\]`)

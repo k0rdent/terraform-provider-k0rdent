@@ -54,6 +54,8 @@ func TestHardwareOverrideDocumentationKeepsPassRule(t *testing.T) {
 }
 
 func TestHardwareDriverWritesAnApprovedPartialReceipt(t *testing.T) {
+	t.Setenv("REAL_API_KUBE_CONTEXT", "")
+	t.Setenv("REAL_API_VERSION", "v1.3.3")
 	repo := t.TempDir()
 	testGit(t, repo, "init", "-q")
 	writeFixtureFile := func(path string, data []byte) {
@@ -96,6 +98,7 @@ func TestHardwareDriverWritesAnApprovedPartialReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	driver.progress.Receipt.APIVersion = "v1.3.3"
 	progressFile := filepath.Join(private, hardwareProgressFile)
 	proofFile := filepath.Join(private, hardwareProofFile)
 	const recovery = "pipeline-shared"

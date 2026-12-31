@@ -59,7 +59,8 @@ func hardwarePlatformDriverWithCatalogs(t *testing.T, quotaAPI http.Handler, wor
 	e["ACC_REAL_CLUSTER_TYPE"] = platformClusterType
 	e["ACC_REAL_WORKER_POOL"] = "workers"
 	e["CALLS"] = filepath.Join(bin, "calls")
-	return &hardwareReleaseDriver{do: e, directory: bin, cliDir: bin, report: &lockedWriter{w: new(bytes.Buffer)}}
+	return &hardwareReleaseDriver{do: e, directory: bin, cliDir: bin, report: &lockedWriter{w: new(bytes.Buffer)},
+		progress: hardwareProgress{Receipt: releaseReceipt{CapacitySource: fixtureCapacitySource}}}
 }
 
 func TestHardwareRestAllowsZeroShareTypes(t *testing.T) {
@@ -347,7 +348,7 @@ func TestGrowthIsRequiredEvenWithAnApprovedWait(t *testing.T) {
 		if (err == nil) != (tc.missing == "") || err != nil && !qualifiesForHardwareWait(row) {
 			t.Fatalf("without %q: %v, %+v", tc.missing, err, row)
 		}
-		receipt := releaseReceipt{Steps: []releaseProofRow{row, {releaseStep: sweep, Status: proofPassed}}}
+		receipt := releaseReceipt{CapacitySource: fixtureCapacitySource, Steps: []releaseProofRow{row, {releaseStep: sweep, Status: proofPassed}}}
 		steps := []releaseStep{step, sweep}
 		if err := verifyHardwareReceipt(receipt, steps, "", "", true); (err == nil) != tc.want {
 			t.Errorf("without %q: %+v, verification returned %v", tc.missing, row, err)

@@ -22,6 +22,12 @@ const (
 // freeServers returns a reader of the servers that are free for this run's
 // cluster type, or nil without the settings it needs.
 func freeServers() func(context.Context) (int64, error) {
+	if os.Getenv(poolcapacity.SourceSetting) != "" {
+		return func(ctx context.Context) (int64, error) {
+			pool, _, err := poolcapacity.ReadReservation(ctx, os.Getenv, nil)
+			return pool.Free, err
+		}
+	}
 	if os.Getenv(capacityURL) == "" || os.Getenv(capacityPools) == "" {
 		return nil
 	}

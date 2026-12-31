@@ -2,11 +2,13 @@ package acceptance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/apiaudit"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
@@ -30,6 +33,18 @@ const quotaOrganization = "REAL_API_ORGANIZATION_ID"
 // much more the quota allows. The wait is as long as the release runner's own.
 func awaitQuotaRoom(t *testing.T) {
 	t.Helper()
+	awaitCreateRoom(t, 0)
+}
+
+// awaitCreateRoom also checks free servers for a replacement on hardware.
+func awaitCreateRoom(t *testing.T, servers int64) {
+	t.Helper()
+	if realAPI && os.Getenv(poolcapacity.SourceSetting) != "" {
+		if err := reservationRoom(t.Context(), max(1, servers), quotaRoomWaits, t.Logf); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	org := os.Getenv(quotaOrganization)
 	if !realAPI || org == "" {
 		return
@@ -40,10 +55,29 @@ func awaitQuotaRoom(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := quotaRoom(t.Context(), api, org, accProject, os.Getenv("REAL_API_NODE_BUDGET"), quotaRoomWaits, t.Logf); err != nil {
+	var nodePool string
+	if servers > 0 && pipelineOnHardware() && os.Getenv("REAL_API_PROMETHEUS_URL") != "" {
+		nodePool = pipelineNodePool(t)
+	}
+	if err := quotaRoom(t.Context(), api, org, accProject, os.Getenv("REAL_API_NODE_BUDGET"), nodePool, quotaRoomWaits, t.Logf); err != nil {
 		t.Fatal(err)
 	}
 }
+
+// reservationRoom waits for enough free servers in the organization's
+// reservation. A server comes back some time after its cluster is gone.
+func reservationRoom(ctx context.Context, servers int64, wait quotaWaits, logf func(string, ...any)) error {
+	return awaitRoom(ctx, "the reservation", wait, logf, func() (bool, error) {
+		pool, _, err := poolcapacity.ReadReservation(ctx, os.Getenv, nil)
+		if err != nil && !errors.Is(err, poolcapacity.ErrReservationUnread) {
+			err = fmt.Errorf("%w: %w", errRoomSetting, err)
+		}
+		return pool.Free >= servers, err
+	})
+}
+
+// errRoomSetting ends the wait for room at once, since waiting can't fix it.
+var errRoomSetting = errors.New("the capacity settings are wrong")
 
 // quotaWaits are how long to wait for room and how long to go on without a
 // reading.
@@ -51,14 +85,91 @@ type quotaWaits struct{ room, outage, pause time.Duration }
 
 var quotaRoomWaits = quotaWaits{hardwareturn.ServerWait, hardwareturn.OutageLimit, seedQuotaPause}
 
-func quotaRoom(ctx context.Context, api *k0rdent.ClientWithResponses, org, project, budget string, wait quotaWaits, logf func(string, ...any)) error {
+func quotaRoom(ctx context.Context, api *k0rdent.ClientWithResponses, org, project, budget, nodePool string, wait quotaWaits, logf func(string, ...any)) error {
+	what := "the project's node quota"
+	if nodePool != "" {
+		what = "the project's capacity"
+	}
+	return awaitRoom(ctx, what, wait, logf, func() (bool, error) {
+		room, err := roomFor(ctx, api, org, project, budget)
+		if err != nil || !room || nodePool == "" {
+			return room, err
+		}
+		return roomForMachines(ctx, api, nodePool)
+	})
+}
+
+func roomForMachines(ctx context.Context, api *k0rdent.ClientWithResponses, nodePool string) (bool, error) {
+	needs, err := replacementMachines(ctx, api, nodePool)
+	if err != nil {
+		return false, err
+	}
+	pools, err := readMachinePoolServers(ctx, needs)
+	if err != nil {
+		return false, err
+	}
+	free := make(map[string]int64, len(needs))
+	for _, pool := range pools {
+		free[pool.MachineType] += pool.Free
+	}
+	room := true
+	for machine, count := range needs {
+		available, declared := free[machine]
+		if !declared {
+			return false, fmt.Errorf("%w: REAL_API_CAPACITY_POOLS has no pool for machine type %s", errRoomSetting, machine)
+		}
+		room = room && available >= count
+	}
+	return room, nil
+}
+
+// replacementMachines sizes the seed using the ClusterType's defaults for
+// pools that the fixture doesn't override.
+func replacementMachines(ctx context.Context, api *k0rdent.ClientWithResponses, nodePool string) (map[string]int64, error) {
+	var configured map[string]struct {
+		NodeCount int `json:"node_count"`
+	}
+	if err := json.Unmarshal([]byte(nodePool), &configured); err != nil {
+		return nil, fmt.Errorf("%w: read ACC_REAL_PIPELINE_NODE_POOL: %w", errRoomSetting, err)
+	}
+	result, err := api.GetClusterTypeWithResponse(ctx, accRegion, path.Base(clusterTypeRef), nil)
+	if err != nil {
+		return nil, fmt.Errorf("read the replacement cluster type: %w", err)
+	}
+	if result.JSON200 == nil {
+		return nil, fmt.Errorf("read the replacement cluster type: HTTP %d", result.StatusCode())
+	}
+	needs := make(map[string]int64)
+	for _, pool := range result.JSON200.NodePools {
+		override, set := configured[pool.Id]
+		if !set && pool.NodeCountDefault == nil {
+			return nil, fmt.Errorf("%w: set node_count for pool %s in ACC_REAL_PIPELINE_NODE_POOL", errRoomSetting, pool.Id)
+		}
+		count := override.NodeCount
+		if !set {
+			count = int(*pool.NodeCountDefault)
+		}
+		if count > 0 {
+			needs[path.Base(pool.MachineType)] += int64(count)
+		}
+		delete(configured, pool.Id)
+	}
+	if len(configured) > 0 {
+		return nil, fmt.Errorf("%w: ACC_REAL_PIPELINE_NODE_POOL names a pool missing from the replacement cluster type", errRoomSetting)
+	}
+	return needs, nil
+}
+
+func awaitRoom(ctx context.Context, what string, wait quotaWaits, logf func(string, ...any), read func() (bool, error)) error {
 	full, unread := time.Now(), time.Time{}
 	for {
 		began := time.Now()
-		room, err := roomFor(ctx, api, org, project, budget)
+		room, err := read()
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
+		case errors.Is(err, errRoomSetting):
+			return err
 		case err != nil:
 			// Exclude time without quota readings from the wait for capacity because
 			// availability was unknown.
@@ -72,12 +183,12 @@ func quotaRoom(ctx context.Context, api *k0rdent.ClientWithResponses, org, proje
 		case room:
 			return nil
 		case time.Since(full) >= wait.room:
-			return fmt.Errorf("the project's node quota still has no room for a create after %s", wait.room)
+			return fmt.Errorf("%s still has no room for a create after %s", what, wait.room)
 		}
 		if err == nil {
 			unread = time.Time{}
 		}
-		logf("the project's node quota has no room yet, or can't be read (%v). Reading it again in %s", err, wait.pause)
+		logf("%s has no room yet, or can't be read (%v). Reading it again in %s", what, err, wait.pause)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -186,8 +297,8 @@ func TestACreateWaitsForQuotaRoom(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = quotaRoom(t.Context(), api, "org", "demo", tc.most, quotaWaits{time.Second, time.Second, 5 * time.Millisecond}, t.Logf)
-			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			err = quotaRoom(t.Context(), api, "org", "demo", tc.most, "", quotaWaits{time.Second, time.Second, 5 * time.Millisecond}, t.Logf)
+			if (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("got %v, want %q", err, tc.want)
 			}
 			if tc.reads != 0 && reads.Load() != tc.reads {

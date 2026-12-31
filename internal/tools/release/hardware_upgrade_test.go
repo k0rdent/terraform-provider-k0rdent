@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
@@ -175,7 +176,7 @@ func TestRunGoesOnWhenThePreviousReleaseNeverCreates(t *testing.T) {
 	slices.SortFunc(run.rows, func(a, b releaseProofRow) int {
 		return slices.Index(steps, a.releaseStep) - slices.Index(steps, b.releaseStep)
 	})
-	if err := verifyHardwareReceipt(releaseReceipt{Steps: run.rows}, steps, "", "", false); err != nil {
+	if err := verifyHardwareReceipt(releaseReceipt{CapacitySource: fixtureCapacitySource, Steps: run.rows}, steps, "", "", false); err != nil {
 		t.Errorf("the finished run's receipt was refused: %v", err)
 	}
 }
@@ -207,7 +208,7 @@ func TestReleaseProofIsRefusedWhileTheUpgradeIsNotProven(t *testing.T) {
 		t.Fatalf("the upgrade is recorded as %+v, want not proven", row)
 	}
 	for _, acceptWait := range []bool{false, true} {
-		if err := verifyHardwareReceipt(releaseReceipt{Steps: run.rows}, steps, "", "", acceptWait); err == nil ||
+		if err := verifyHardwareReceipt(releaseReceipt{CapacitySource: fixtureCapacitySource, Steps: run.rows}, steps, "", "", acceptWait); err == nil ||
 			!strings.Contains(err.Error(), `upgrade has status "not proven"`) {
 			t.Errorf("receipt with an unproven upgrade, accepting a hardware wait %t: %v", acceptWait, err)
 		}
@@ -262,7 +263,7 @@ func TestResumedRunStartsWithTheUpgrade(t *testing.T) {
 			if !slices.Equal(run.executed, tc.want) {
 				t.Fatalf("ran %v, want %v", run.executed, tc.want)
 			}
-			if err := verifyHardwareReceipt(releaseReceipt{Steps: run.rows}, steps, "", "", false); err != nil {
+			if err := verifyHardwareReceipt(releaseReceipt{CapacitySource: fixtureCapacitySource, Steps: run.rows}, steps, "", "", false); err != nil {
 				t.Errorf("the resumed run's receipt was refused: %v", err)
 			}
 		})
@@ -342,6 +343,44 @@ func TestOnlyThePreviousReleasesCreateIsTriedAgain(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A cluster that's confirmed deleted can still hold its servers, and the platform
+// accepts a create without one and fails it.
+func TestTheNextTryWaitsForTheDeletedClustersServers(t *testing.T) {
+	driver, calls := previousReleaseMake(t, fmt.Sprintf(neverCreatedLog, 1), upgradePassLog())
+	free := reservedMachine("a", "org-a", "Ready", "")
+	machines := func(second string) string { return machineList(free, reservedMachine("b", "org-a", "Ready", second)) }
+	e := reservationEnv(t, machines(`,"instanceTypeId":"old-type"`))
+	kubectl := filepath.Join(filepath.SplitList(e["PATH"])[0], "kubectl")
+	for _, name := range []string{"REAL_API_KUBE_CONTEXT", "REAL_API_CAPACITY_SOURCE", "REAL_API_CAPACITY_POOLS", "REAL_API_ORGANIZATION_ID", "K0RDENT_REGION", hardwareNodeBudget} {
+		driver.do[name] = e[name]
+	}
+	driver.do["PATH"] = driver.directory + string(os.PathListSeparator) + e["PATH"]
+	t.Setenv("PATH", driver.do["PATH"])
+	readings := filepath.Join(t.TempDir(), "readings")
+	// Both servers are free before the first try. After it, one is wiped for two
+	// readings.
+	wiping := "#!/bin/sh\nif [ -s \"$CALLS\" ]; then echo reading >>'" + readings + "'; fi\n" +
+		"if [ -s '" + readings + "' ] && [ \"$(grep -c reading '" + readings + "')\" -lt 3 ]; then\ncat <<'JSON'\n" +
+		machines(`,"instanceTypeId":"old-type"`) + "\nJSON\nelse\ncat <<'JSON'\n" + machines("") + "\nJSON\nfi\n"
+	if err := os.WriteFile(kubectl, []byte(wiping), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	driver.serverPause = 10 * time.Millisecond
+	started := 0
+	stub := string(readFile(t, filepath.Join(driver.directory, "make")))
+	stub = strings.Replace(stub, "echo call", "cp '"+readings+"' '"+readings+".at-call' 2>/dev/null\necho call", 1)
+	if err := os.WriteFile(filepath.Join(driver.directory, "make"), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	row, err := runHardwareStep(t.Context(), driver, upgradeStep)
+	if raw, readErr := os.ReadFile(readings + ".at-call"); readErr == nil {
+		started = strings.Count(string(raw), "reading")
+	}
+	if err != nil || row.Status != proofPassed || calls() != 2 || started != 3 {
+		t.Fatalf("row %+v, %v after %d tries, the second one started after %d readings, want 2 tries and 3 readings", row, err, calls(), started)
 	}
 }
 

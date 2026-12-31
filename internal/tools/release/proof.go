@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareset"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
@@ -38,14 +40,20 @@ const (
 )
 
 type releaseReceipt struct {
-	GoVersion   string            `json:"go_version"`
-	Version     int               `json:"version"`
-	Environment string            `json:"environment"`
-	Commit      string            `json:"commit,omitempty"`
-	Tree        string            `json:"tree,omitempty"`
-	Source      string            `json:"source,omitempty"`
-	Record      string            `json:"record,omitempty"`
-	Steps       []releaseProofRow `json:"steps"`
+	GoVersion      string            `json:"go_version"`
+	Version        int               `json:"version"`
+	Environment    string            `json:"environment"`
+	Commit         string            `json:"commit,omitempty"`
+	Tree           string            `json:"tree,omitempty"`
+	Source         string            `json:"source,omitempty"`
+	Record         string            `json:"record,omitempty"`
+	Steps          []releaseProofRow `json:"steps"`
+	CapacitySource string            `json:"capacity_source,omitempty"`
+	// ProvenOnKind names the checks that the hardware run left to the kind
+	// receipt of the same tree and API version.
+	ProvenOnKind []string `json:"proven_on_kind,omitempty"`
+	// SecondProject lists which of those checks a kind run passed on each CLI.
+	SecondProject []releaseStep `json:"second_project,omitempty"`
 	// APIVersion is what the platform reported from the first step to the last.
 	APIVersion string            `json:"api_version,omitempty"`
 	Override   *hardwareOverride `json:"override,omitempty"`
@@ -74,6 +82,12 @@ func newReleaseReceipt(e env, environment, tree string) (releaseReceipt, error) 
 		return releaseReceipt{}, fmt.Errorf("the tested tree %w", err)
 	}
 	r := releaseReceipt{Version: sourceReceiptVersion, Environment: environment, Tree: tree, Source: source, GoVersion: runtime.Version()}
+	if environment == proofHardware {
+		r.CapacitySource = cmp.Or(e[poolcapacity.SourceSetting], poolcapacity.QuotaPrometheus)
+		if r.ProvenOnKind, err = checksLeftToKind(e); err != nil {
+			return releaseReceipt{}, err
+		}
+	}
 	if err := r.checkGoVersion("", tree); err != nil {
 		return releaseReceipt{}, err
 	}
@@ -144,6 +158,12 @@ func verifyReleaseProof(commit, dir, tag string, clis []string, read proofReceip
 	if err != nil {
 		return none, err
 	}
+	if kind.CapacitySource != "" {
+		return none, errors.New("kind receipts cannot contain a hardware capacity source")
+	}
+	if len(kind.ProvenOnKind) != 0 {
+		return none, errors.New("kind receipts cannot leave checks to another run")
+	}
 	if kind.Override != nil || kind.Set != nil || len(kind.Extra) != 0 {
 		return none, errors.New("kind receipts cannot contain a hardware override, a hardware set or extra hardware tests")
 	}
@@ -161,11 +181,14 @@ func verifyReleaseProof(commit, dir, tag string, clis []string, read proofReceip
 	if err := verifyHardwareReceipt(hardware, required, tag, dir, acceptWait); err != nil {
 		return none, err
 	}
+	if err := hardware.verifyKindProof(kind, clis); err != nil {
+		return none, err
+	}
 	return hardware, verifyExtraRows(hardware.Extra, hardwareExtraSteps(clis), dir)
 }
 
 func (r releaseReceipt) releaseNotes() string {
-	return r.Override.releaseNotes() + extraNotes(r.Extra)
+	return r.kindNotes() + r.Override.releaseNotes() + extraNotes(r.Extra)
 }
 
 var workflowHeaders = regexp.MustCompile(`(?m)^([a-zA-Z0-9_-]+):[^\r\n]*`)

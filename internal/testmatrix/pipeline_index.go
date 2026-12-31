@@ -123,6 +123,13 @@ var MergedCases = map[string][]string{
 	PipelineUpgradeScaleTest:                                 OldClusterChecks(),
 }
 
+// SecondProjectChecks lists the two checks of a separate kind run that look for
+// a cluster from a second project. PipelineNewClusterTest holds the same check
+// on hardware.
+func SecondProjectChecks() []string {
+	return append([]string{PipelineTestPrefix + "CreateTokenChecksProjectAndRegion/project"}, sharedChecks(SharedScopeProject)...)
+}
+
 func newCluster(names ...string) []string { return namedChecks(PipelineNewClusterTest, names) }
 
 // SharedClusterChecks lists the shared cluster test's subtests by full name, in

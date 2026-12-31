@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
@@ -92,9 +93,16 @@ func (p *hardwarePool) waitAgain(c pooledCase, err error) error {
 	return nil
 }
 
-// requireQuotaCap blocks the run unless the platform enforces the server cap.
+// requireQuotaCap checks that the platform bounds the servers the run can use.
 func (d *hardwareReleaseDriver) requireQuotaCap(ctx context.Context) error {
 	if err := requireServerCap(d.do[hardwareNodeBudget]); err != nil {
+		return err
+	}
+	if d.do[poolcapacity.SourceSetting] != "" {
+		_, err := d.readReservedCapacity(ctx)
+		if errors.Is(err, errHardwareCapacityInsufficient) {
+			return nil // the preflight checks how much capacity is available
+		}
 		return err
 	}
 	_, err := d.readQuota(ctx)
@@ -105,6 +113,14 @@ func (d *hardwareReleaseDriver) requireQuotaCap(ctx context.Context) error {
 // nothing and writes no file, so it can run long before the real start.
 func showQuota(ctx context.Context, e env, out io.Writer) error {
 	d := &hardwareReleaseDriver{do: e}
+	if e[poolcapacity.SourceSetting] != "" {
+		c, err := d.readReservedCapacity(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "The organization has %d reserved Machines, %d free. Nothing was created.\n", c.Budget, c.Pools[0].Free)
+		return err
+	}
 	if err := d.requireQuotaCap(ctx); err != nil {
 		return err
 	}

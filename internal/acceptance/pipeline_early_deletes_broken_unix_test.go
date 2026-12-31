@@ -37,7 +37,7 @@ func scriptedServers(t *testing.T, counts ...int64) *serverReturn {
 		if count == unreadable {
 			return nil, errors.New("the metrics are down")
 		}
-		return []poolcapacity.Pool{{MachineType: "cpu", Free: count}}, nil
+		return []poolcapacity.Pool{{MachineType: "cpu", Free: count, Required: 3}}, nil
 	}
 	return s
 }
@@ -49,6 +49,7 @@ var earlyDeleteFailures = map[string]struct {
 	broken      map[string]func(*pipelineRun)
 	fails, says []string
 	creates     bool // a check got as far as a create
+	whole       bool // the pool is a reservation of three servers
 }{
 	"first-server-stays-out": {
 		counts: []int64{3, 2},
@@ -68,6 +69,13 @@ var earlyDeleteFailures = map[string]struct {
 		fails:  []string{testmatrix.EarlyDeleteOwn, testmatrix.EarlyDeleteLostCreate},
 		says: []string{"the free servers can't be read before the create: the metrics are down",
 			"not started, the free servers couldn't be read"},
+	},
+	"earlier-server-stays-out": {
+		counts: []int64{2},
+		fails:  []string{testmatrix.EarlyDeleteOwn, testmatrix.EarlyDeleteLostCreate},
+		says: []string{"reserved servers are still missing before the create. Free: 2 of cpu",
+			"not started, not all reserved servers came back from earlier work"},
+		whole: true,
 	},
 	"unreadable-after": {
 		counts: []int64{3, unreadable},
@@ -105,7 +113,9 @@ func TestAccEarlyDeletes_StopAtTheFirstMissingServer(t *testing.T) {
 	}
 	if name := os.Getenv(earlyDeleteFailure); name != "" {
 		failure := earlyDeleteFailures[name]
-		runEarlyDeletes(t, scriptedServers(t, failure.counts...), failure.broken)
+		servers := scriptedServers(t, failure.counts...)
+		servers.whole = failure.whole
+		runEarlyDeletes(t, servers, failure.broken)
 		return
 	}
 	t.Parallel()

@@ -51,6 +51,7 @@ var treeFiles = map[string]string{
 	"internal/realapi/capture.go":                "package realapi\n",
 	"internal/realapi/coverage.go":               "package realapi\n",
 	"internal/realapi/cli.go":                    "package realapi\n",
+	"internal/realapi/creating.go":               "package realapi\n",
 	"internal/realapi/hardware.go":               "package realapi\n",
 	"internal/execpath/execpath.go":              "package execpath\n",
 	"internal/realapi/kubernetes.go":             "package realapi\n",
@@ -94,6 +95,9 @@ var treeFiles = map[string]string{
 	"internal/provider/resource.go":              "package provider\n",
 	"internal/provider/resource_test.go":         "package provider\n",
 	"internal/acceptance/lifecycle_test.go":      "package acceptance\n",
+
+	"internal/realapi/hardware_child_lock_other.go": "package realapi\n",
+	"internal/realapi/hardware_child_lock_unix.go":  "package realapi\n",
 }
 
 var testManagedResources = []string{"k0rdent_kubernetes_cluster", "k0rdent_network"}

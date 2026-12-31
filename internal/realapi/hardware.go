@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
@@ -51,6 +52,7 @@ type hwRun struct {
 	recordSays                                 string
 	poolUpdateFailure                          string
 	layout                                     PoolWalkthroughLayout
+	budget                                     int64 // the most servers the run may hold
 	hostPool                                   string
 	baselineFallback, groupGrows, noWorkerPool bool
 	r                                          *tfRun
@@ -78,7 +80,16 @@ func (hw *hwRun) switches(f *walkthrough.Tfvars, sd side) {
 		// Terraform would take TF_VAR_worker_counts from the caller otherwise.
 		f.Settings["worker_counts"] = map[string]int{}
 	}
+	if !readsOrganization() {
+		f.Settings["quota_checks"] = false
+	}
 	f.Settings["test_purpose"] = "Terraform provider automated test"
+}
+
+// readsOrganization is whether the credential may read more of the organization
+// than its name. Reserved servers come with a role on one project.
+func readsOrganization() bool {
+	return os.Getenv(poolcapacity.SourceSetting) != poolcapacity.OrgMachines
 }
 
 func (hw *hwRun) grow(r *tfRun, dir string) error {
@@ -306,6 +317,8 @@ func (hw *hwRun) setup(repo string, bin execpath.TerraformCLI) (time.Duration, e
 	}
 	hw.r = &tfRun{o: hw.o, bin: bin, results: hw.results, heartbeat: heartbeat, ownGroup: true, hardware: true,
 		lost: map[string]bool{}, readRetry: retryWindow{limit: wait}}
+	hw.r.creates = &createGuard{api: hw.reader, region: hw.region, project: hw.project, unread: wait, pause: createPause, say: hw.o.warn,
+		ours: func(id string) bool { return strings.HasPrefix(id, hw.id) }}
 	return pace, nil
 }
 
@@ -360,14 +373,23 @@ func (hw *hwRun) runners(t tools) runnerFor {
 	}
 	limit, poll := operationLimit(), pollInterval()
 	runnerEnv := func(endpoint, id, secret string) []string {
-		return env(map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", envVar("OPERATION_TIMEOUT"): limit, envVar("POLL_INTERVAL"): poll,
-			envVar("ENDPOINT"): endpoint, envVar("CLIENT_ID"): id, envVar("CLIENT_SECRET"): secret}, unset...)
+		set := map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", envVar("OPERATION_TIMEOUT"): limit, envVar("POLL_INTERVAL"): poll,
+			envVar("ENDPOINT"): endpoint, envVar("CLIENT_ID"): id, envVar("CLIENT_SECRET"): secret}
+		if !readsOrganization() {
+			// Both sides leave the reads out, so both recordings hold the same
+			// calls. Only look/ declares the variable.
+			set["TF_VAR_read_organization"] = "false"
+		}
+		return env(set, unset...)
 	}
 	hw.r.env = runnerEnv(hw.endpoint, hw.clientID, hw.secret)
 
 	return func(name, endpoint, id, secret string, pace time.Duration) *tfRun {
 		r := *hw.r
 		r.dir, r.pace = filepath.Join(hw.dir, name), pace
+		if name == "fake" {
+			r.creates = nil // the fake has no server to lose
+		}
 		r.env = runnerEnv(endpoint, id, secret)
 		return &r
 	}
@@ -699,7 +721,7 @@ func (hw *hwRun) sides() []string {
 
 // A state that cannot be read counts as holding something, so its destroy is not skipped.
 func (hw *hwRun) holds(dir string) bool {
-	if _, err := os.Stat(filepath.Join(dir, "terraform.tfstate")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, terraformStateFile)); err != nil {
 		return false
 	}
 	out, err := hw.r.output(dir, tfAction{operation: tfStateLS})

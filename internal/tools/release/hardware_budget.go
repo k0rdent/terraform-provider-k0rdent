@@ -13,6 +13,7 @@ import (
 	"strconv"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
@@ -33,7 +34,7 @@ func hardwareBudgetCap(raw string) (int64, error) {
 
 // mostServers is what a release run may ever hold, whatever the quota or a
 // shared pool has room for.
-const mostServers = 3
+const mostServers = poolcapacity.MaxReleaseServers
 
 // requireServerCap checks that the release run has an explicit server cap
 // within the allowed range. The runner checks the platform quota separately.
@@ -150,21 +151,27 @@ func hardwareStorageType(e env) string {
 	return cmp.Or(e["TF_VAR_cluster_type_id"], e["REAL_API_CLUSTER_TYPE"])
 }
 
+// stepClusterType is the cluster type that a step creates its clusters from.
+func stepClusterType(e env, step string) string {
+	switch {
+	case step == stepSmoke || len(hardwareStepTests(step)) != 0:
+		return e["ACC_REAL_CLUSTER_TYPE"]
+	case step == stepStorage:
+		return hardwareStorageType(e)
+	default:
+		return e["REAL_API_CLUSTER_TYPE"]
+	}
+}
+
 func hardwareStepNodes(ctx context.Context, e env, step string) (int64, error) {
 	return (&hardwareReleaseDriver{do: e}).otherNodes(ctx, step, nil)
 }
 func (d *hardwareReleaseDriver) otherNodes(ctx context.Context, step string, machines machineCounts) (int64, error) {
 	e := d.do
-	id := e["REAL_API_CLUSTER_TYPE"]
-	switch step {
-	case stepSmoke:
-		id = e["ACC_REAL_CLUSTER_TYPE"]
-	case stepStorage:
-		id = hardwareStorageType(e)
-	case stepNetworks:
+	if step == stepNetworks {
 		return 0, nil
 	}
-	pools, err := d.clusterPools(ctx, id)
+	pools, err := d.clusterPools(ctx, stepClusterType(e, step))
 	if err != nil {
 		return 0, err
 	}

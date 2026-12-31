@@ -1393,6 +1393,7 @@ func (p *pipelineRun) api(ctx context.Context, method, path string, payload any,
 func (p *pipelineRun) readUntilDeadline(ctx context.Context) (*pipelineCluster, error) {
 	p.t.Helper()
 	var lastError string
+	var forbidden forbiddenSpell
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1411,7 +1412,7 @@ func (p *pipelineRun) readUntilDeadline(ctx context.Context) (*pipelineCluster, 
 			}
 			return &row, nil
 		}
-		if !pipelineOutage(err) {
+		if refused := forbidden.passing(err); !refused && !pipelineOutage(err) {
 			return nil, err
 		}
 		if text := err.Error(); text != lastError {
@@ -1895,18 +1896,29 @@ func (p *pipelineRun) wait(want string) *pipelineCluster {
 	}
 }
 
-// delete removes only the owned UID the caller observed. Waiting for absence
-// keeps a later fixture from racing the original cluster's teardown.
-func (p *pipelineRun) delete(uid string) {
+// delete removes only the owned UID the caller observed and returns the last
+// reading of that cluster. It waits for absence before a later fixture can start.
+func (p *pipelineRun) delete(uid string) *pipelineCluster {
 	p.t.Helper()
 	ctx, cancel := p.readContext()
-	row := p.read(ctx)
+	defer cancel()
+	var row *pipelineCluster
+	if pipelineOnHardware() {
+		var err error
+		row, err = p.cleanupReader(ctx, uid)()
+		if err != nil {
+			p.t.Fatalf("cleanup didn't remove %s: %v", describeCluster(p.path, uid), err)
+		}
+	} else {
+		row = p.read(ctx)
+	}
 	if row == nil || row.UID != uid || !p.owned[uid] {
 		p.t.Fatalf("delete refused UID %q, observed %+v, owned %t", uid, row, p.owned[uid])
 	}
 	p.api(ctx, http.MethodDelete, p.path, nil, http.StatusOK, http.StatusAccepted, http.StatusNoContent)
 	cancel()
 	p.wait("")
+	return row
 }
 
 func pipelineDeadline(t *testing.T) time.Time {
@@ -1983,15 +1995,14 @@ func (p *pipelineRun) removeCleanupUID(ctx context.Context, uid string) bool {
 	return true
 }
 
-// tryRemoveCleanupUID reads the UID again before each cancel or delete. The
-// platform refuses to delete a cluster while an operation runs on it, so that one
-// gets canceled first, once.
+// tryRemoveCleanupUID reads the UID and state again before each cancel or delete.
+// Where early deletion is allowed, it cancels a running execution first.
 func (p *pipelineRun) tryRemoveCleanupUID(ctx context.Context, uid string) error {
 	p.t.Helper()
 	canceled := ""
-	read := p.cleanupReader(uid)
+	read := p.cleanupReader(ctx, uid)
 	for {
-		current, err := read(ctx)
+		current, err := read()
 		if err != nil {
 			return fmt.Errorf("cleanup didn't remove %s: %w", describeCluster(p.path, uid), err)
 		}

@@ -266,7 +266,7 @@ func (p *ScopeProject) readScopeProjectWithRetry(ctx context.Context, id string)
 }
 
 func scopeProjectState(runner *tfRun) ([]byte, error) {
-	if _, err := os.Stat(filepath.Join(runner.dir, "terraform.tfstate")); err != nil {
+	if _, err := os.Stat(filepath.Join(runner.dir, terraformStateFile)); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}

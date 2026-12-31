@@ -60,7 +60,7 @@ func TestHardwareResumeScopeIncludesEndpointPath(t *testing.T) {
 	}
 	testGit(t, repo, "add", ".go-release-version")
 	testGit(t, repo, "commit", "-qm", "Provider source")
-	driverFor := func(endpoint string) *hardwareReleaseDriver {
+	driverFor := func(endpoint, source string) *hardwareReleaseDriver {
 		t.Helper()
 		directory := t.TempDir()
 		driver, err := newHardwareReleaseDriver(env{
@@ -68,6 +68,7 @@ func TestHardwareResumeScopeIncludesEndpointPath(t *testing.T) {
 			"K0RDENT_REGION":               "region",
 			"K0RDENT_PROJECT":              "project",
 			"REAL_API_CONFIRM":             "h",
+			"REAL_API_CAPACITY_SOURCE":     source,
 			"REAL_API_KUBE_CONTEXT":        "hardware-fixture",
 			"RELEASE_CLI_DIR":              directory,
 			"RELEASE_PROOF_DIR":            directory,
@@ -80,8 +81,12 @@ func TestHardwareResumeScopeIncludesEndpointPath(t *testing.T) {
 		}
 		return driver
 	}
-	a := driverFor("https://h/a/")
-	b := driverFor("https://h/b/")
+	a := driverFor("https://h/a/", "")
+	b := driverFor("https://h/b/", "")
+	reserved := driverFor("https://h/a/", "org-machines")
+	if a.progress.Receipt.CapacitySource != fixtureCapacitySource || reserved.progress.Receipt.CapacitySource != "org-machines" {
+		t.Fatalf("default receipt source = %q, reserved = %q", a.progress.Receipt.CapacitySource, reserved.progress.Receipt.CapacitySource)
+	}
 	if a.progress.Scope == b.progress.Scope {
 		t.Errorf("endpoint paths produced the same resume scope %q", a.progress.Scope)
 	}
