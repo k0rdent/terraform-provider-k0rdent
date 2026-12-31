@@ -170,7 +170,7 @@ func TestBeingTakenErrorSaysWhy(t *testing.T) {
 	t.Parallel()
 	for failed, why := range map[bool]string{true: "that create failed", false: "still looking for it or taking it over"} {
 		var diags diag.Diagnostics
-		addBeingTakenError(nameCluster, "one", failed, &diags)
+		addBeingTakenError(nameCluster, "one", keepObjectAdvice, failed, &diags)
 		if got := diags.Errors(); len(got) != 1 || !strings.Contains(got[0].Detail(), why) || !strings.Contains(got[0].Detail(), "Nothing was deleted") ||
 			!strings.Contains(got[0].Detail(), keepObjectAdvice) || strings.Contains(got[0].Detail(), "Apply again") {
 			t.Errorf("failed %t: %v, want %q", failed, got, why)

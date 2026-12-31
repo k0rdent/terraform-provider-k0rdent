@@ -132,6 +132,7 @@ BUG FIXES:
 * data-source/k0rdent_share_types: Keep reading after a short or empty page and retain the selected region. Share type lookups reject results from a different region.
 * data-source/k0rdent_webhook_deliveries: Read past repeated deliveries and warn if repeated cursors or a lack of progress leave the result short.
 * action/k0rdent_instance_power: Check the live instance's identity before retrying a power request. Refuse a response that names a different instance, region, or project.
+* resource/k0rdent_webhook_subscription: `secret_wo_version` can be unknown at plan when `secret_wo` is set. Apply rotates the secret when the version changes. The provider keeps a subscription whose move to another address stops partway. Replacement can proceed if an earlier replacement deleted the subscription named by `adopt_uid`.
 * ephemeral-resource/k0rdent_cluster_kubeconfig: Fail to open with a CA bundle without a valid certificate. Cluster and kubeconfig reads keep the valid certificates from mixed bundles.
 * resource/k0rdent_webhook_subscription: Omit the JSON `Content-Type` header when secret rotation sends an empty request.
 * resource/k0rdent_kubernetes_cluster: Omit the JSON `Content-Type` header when an upgrade sends no options.

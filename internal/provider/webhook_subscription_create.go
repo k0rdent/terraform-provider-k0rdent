@@ -96,6 +96,10 @@ func (r *webhookSubscriptionResource) recordAcceptedCreate(ctx context.Context, 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	resp.Diagnostics.Append(webhookPendingCreateKey.set(ctx, resp.Private, id)...)
 	resp.Diagnostics.Append(webhookPendingUntilKey.set(ctx, resp.Private, r.webhookDeadline())...)
+	if spent := plan.AdoptUID.ValueString(); spent != "" {
+		// Create sends nothing while the subscription in `adopt_uid` can still be there.
+		resp.Diagnostics.Append(webhookAdoptUIDSpentKey.set(ctx, resp.Private, spent)...)
+	}
 	if r.settleAcceptedCreate(ctx, plan, resp.State.Set, &resp.Diagnostics, id) {
 		clearPendingWebhook(ctx, resp.Private, &resp.Diagnostics)
 	}

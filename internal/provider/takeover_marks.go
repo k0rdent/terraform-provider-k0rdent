@@ -199,6 +199,13 @@ func missesUID(ctx context.Context) {
 	s.end()
 }
 
+// unclaimed reports whether nothing in this apply has touched the object so far.
+func (t *takeovers) unclaimed(held deletedObject, mark string, failed failedCreates) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.saved(held.uid, mark) && t.pending(held) == nil && !failed.hit(held)
+}
+
 // startDelete says whether the delete of a row goes out. If it does, nothing
 // can take the object over until done is called. failed has the creates that
 // failed earlier in this apply.

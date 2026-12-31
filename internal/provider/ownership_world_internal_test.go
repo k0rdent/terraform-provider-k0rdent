@@ -35,6 +35,7 @@ type quickProvider struct {
 	t *testing.T
 	// failureWindow is how long a failed object may still recover.
 	failureWindow time.Duration
+	command       string
 }
 
 func (p *quickProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
@@ -48,6 +49,7 @@ func (p *quickProvider) Configure(ctx context.Context, req provider.ConfigureReq
 	}
 	meta.Wait.OwnedVPCWindow = 0
 	meta.Wait.ProvisionalFailureWindow = p.failureWindow
+	meta.command = p.command
 }
 
 // worldKind is one kind on the fake: its configuration without a name, and
@@ -165,6 +167,9 @@ type ownedWorld struct {
 	between func()
 	// window is how long a failed object may still recover.
 	window time.Duration
+	// command is what the provider takes the running Terraform command for.
+	command string
+
 	// skipRefresh corresponds to `-refresh=false`. createFirst selects
 	// `create_before_destroy`, which only the CLI supports.
 	skipRefresh, createFirst bool
@@ -200,7 +205,7 @@ func newOwnedWorld(t *testing.T, cell ownership.Cell, n int, api *fake.Transport
 
 func (w *ownedWorld) provider() *quickProvider {
 	id, secret := w.p.api.ServiceAccount()
-	return &quickProvider{t: w.t, failureWindow: w.window, aiProvider: &aiProvider{version: "test", lookupEnv: envMap(map[string]string{
+	return &quickProvider{t: w.t, failureWindow: w.window, command: w.command, aiProvider: &aiProvider{version: "test", lookupEnv: envMap(map[string]string{
 		EnvVar(envClientID): id, EnvVar(envClientSecret): secret,
 	})}}
 }

@@ -355,6 +355,7 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 		Project:                s.Project,
 		DeleteNonemptyProjects: s.DeleteNonemptyProjects,
 		Wait:                   s.wait(),
+		command:                thisCommand(),
 	}
 	mismatch.lookup = meta.projectRegion
 	return meta, nil

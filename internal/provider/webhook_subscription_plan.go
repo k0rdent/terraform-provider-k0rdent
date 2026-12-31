@@ -30,6 +30,11 @@ var webhookWithoutSecretKey = privateKey[bool]{"create_without_secret", "the mis
 // subscription in `adopt_uid`, and says why.
 var webhookNotAdoptedKey = privateKey[string]{"adoption_refused", "why the takeover is refused"}
 
+// webhookAdoptUIDSpentKey holds the subscription that `adopt_uid` named when a
+// replacement at this address deleted it. A UUID never comes back, so an
+// `adopt_uid` that still names it asks for nothing.
+var webhookAdoptUIDSpentKey = privateKey[string]{"adopt_uid_spent", "that `adopt_uid` names a deleted subscription"}
+
 func clearWebhookMarks(ctx context.Context, resp *resource.ModifyPlanResponse) {
 	resp.Diagnostics.Append(webhookWithoutSecretKey.clear(ctx, resp.Private)...)
 	resp.Diagnostics.Append(webhookNotAdoptedKey.clear(ctx, resp.Private)...)
@@ -56,8 +61,10 @@ func (r *webhookSubscriptionResource) ModifyPlan(ctx context.Context, req resour
 	if req.Plan.Raw.IsNull() {
 		clearWebhookMarks(ctx, resp)
 		r.planWebhookRow(ctx, req, resp)
+		r.planMovingRemoval(ctx, req, resp)
 		return
 	}
+	resp.Diagnostics.Append(movingRemovedKey.clear(ctx, resp.Private)...)
 	var plan, state webhookSubscriptionModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	var secret types.String
@@ -85,8 +92,73 @@ func (r *webhookSubscriptionResource) ModifyPlan(ctx context.Context, req resour
 		return
 	}
 	clearWebhookMarks(ctx, resp)
+	r.planMoveIsOver(ctx, req, resp)
 	r.planWebhookRow(ctx, req, resp)
 	r.planWebhookChange(ctx, plan, state, secret, resp)
+}
+
+// planMovingRemoval marks the delete of a row that an earlier apply kept, because
+// its subscription was moving to another address. The delete then stops, unless
+// it's part of a destroy.
+func (r *webhookSubscriptionResource) planMovingRemoval(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	resp.Diagnostics.Append(movingRemovedKey.clear(ctx, resp.Private)...)
+	uid := rowUID(ctx, req, &resp.Diagnostics)
+	moving, _ := movingKey.get(ctx, req.Private)
+	if !moving || r.meta == nil {
+		return
+	}
+	if !r.meta.plannedIDs.refreshedRow(uid) {
+		if leave, _ := leaveObjectKey.get(ctx, resp.Private); leave == 0 && !r.meta.readByThisCommand(ctx, req.Private) {
+			resp.Diagnostics.AddWarning("This plan deletes a webhook subscription whose move stopped",
+				fmt.Sprintf("An earlier apply kept this row of subscription %s, because the subscription hadn't safely reached its new address. "+
+					"With `-refresh=false`, the provider can't tell an apply from a destroy, so the delete doesn't stop.\n\n"+keepObjectAdvice, uid))
+		}
+		return
+	}
+	if deposed, _ := movingDeposedKey.get(ctx, req.Private); deposed {
+		resp.Diagnostics.AddWarning("This plan deletes the old copy of a webhook subscription",
+			fmt.Sprintf("An earlier apply kept the old copy of subscription %s, because the subscription hadn't safely reached its new address. "+
+				"The next apply deletes the subscription, unless the new address has it by then.\n\n"+webhookDeposedAdvice, uid))
+		return
+	}
+	resp.Diagnostics.Append(movingRemovedKey.set(ctx, resp.Private, true)...)
+	if leave, _ := leaveObjectKey.get(ctx, resp.Private); leave > 0 {
+		return
+	}
+	resp.Diagnostics.AddWarning("An apply stops at the old row of this webhook subscription",
+		fmt.Sprintf("An earlier apply kept this row of subscription %s, because the subscription hadn't safely reached its new address. "+
+			"If `terraform apply` removes the row now, it stops there and sends no delete, unless the new address has the subscription by then. "+
+			"`terraform destroy` isn't held up.\n\n"+keepObjectAdvice+"\n\n"+deleteMovingAdvice, uid))
+}
+
+// planMoveIsOver plans a row that stays at its address, or got a new one with a
+// `moved` block. If an earlier apply kept it because its subscription was moving,
+// that move is over. Terraform saves a cleared mark only with a change, so the
+// plan has one: an update that sends no write.
+func (r *webhookSubscriptionResource) planMoveIsOver(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if moving, _ := movingKey.get(ctx, req.Private); !moving {
+		return
+	}
+	resp.Diagnostics.Append(movingKey.clear(ctx, resp.Private)...)
+	resp.Diagnostics.Append(movingDeposedKey.clear(ctx, resp.Private)...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("previous_secret_expires_at"), types.StringUnknown())...)
+}
+
+// webhookDeposedAdvice is for the old copy of a create_before_destroy replacement.
+// `terraform state rm` takes the new copy at that address out as well.
+const webhookDeposedAdvice = "The old copy is a deposed object, and its address also holds the subscription that replaced it. " +
+	"To keep both, note the current `id` that the first command shows, before you run the others:\n\n" +
+	"    terraform state show <old address>\n" +
+	"    terraform state rm <old address>\n" +
+	"    terraform import <old address> <current id>\n" +
+	"    terraform apply"
+
+// refreshedRow reports whether this walk refreshed a row of the object.
+func (p *plannedIDs) refreshedRow(uid string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rows := p.rows[uid]
+	return rows != nil && rows.read > 0
 }
 
 // planWebhookWithoutRow plans a subscription that state doesn't hold: a new one
@@ -94,6 +166,9 @@ func (r *webhookSubscriptionResource) ModifyPlan(ctx context.Context, req resour
 func (r *webhookSubscriptionResource) planWebhookWithoutRow(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
 	plan webhookSubscriptionModel, secret types.String) {
 	planNewWebhook(ctx, plan.AdoptUID, secret, resp)
+	if spent, _ := webhookAdoptUIDSpentKey.get(ctx, req.Private); spent != "" && spent == plan.AdoptUID.ValueString() {
+		plan.AdoptUID = types.StringNull()
+	}
 	adopted, blocked := r.planWebhookCreate(ctx, plan, heldUID(ctx, req.Private), &resp.Diagnostics)
 	if adopted != "" && hasKnownValue(secret) {
 		warnWebhookCurrentSecret(adopted, plan.RotationOverlap, &resp.Diagnostics)

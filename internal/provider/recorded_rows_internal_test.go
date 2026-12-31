@@ -64,14 +64,18 @@ func TestADeleteWithoutARefreshDoesNotTrustAnEarlierCount(t *testing.T) {
 		t.Run("destroy", func(t *testing.T) {
 			t.Parallel()
 			s := takenOver(t, kind)
+			s.w.command = "the apply"
 			s.theNewRowGoes()
+			s.w.command = "the destroy"
 			planned := s.w.core().start().planDelete(s.old)
 			s.refusesToGuess(s.w.core().start().apply(t.Context(), s.old.value, planned))
 		})
 		t.Run("replace", func(t *testing.T) {
 			t.Parallel()
 			s := takenOver(t, kind)
+			s.w.command = "the apply"
 			s.theNewRowGoes()
+			s.w.command = "the destroy"
 			// Terraform plans the row, then a create with the private data of
 			// that plan, and gives the delete the private data of the create.
 			p := s.w.core().start()
@@ -90,18 +94,22 @@ func TestADeleteWithoutARefreshDoesNotTrustAnEarlierCount(t *testing.T) {
 }
 
 // TestADestroyAfterItsOwnRefreshDeletesTheObjectOnce models separate provider
-// instances for refresh, delete planning, and apply. If the old row comes
-// first in both planning and apply, its delete fails because the provider
-// hasn't seen the new row. The old row then keeps the object until the next
-// destroy. All four orders must produce exactly one delete request.
+// instances for refresh, delete planning, and apply. All four orders must produce
+// exactly one delete request. If the provider can't name its command, the old
+// row's delete fails if it comes first in both planning and apply, because the
+// provider hasn't seen the new row. The old row then keeps the object until the
+// next destroy.
 func TestADestroyAfterItsOwnRefreshDeletesTheObjectOnce(t *testing.T) {
 	t.Parallel()
 	eachTakenOver(t, func(t *testing.T, kind string) {
-		for i := range 4 {
-			oldPlansFirst, oldGoesFirst := i&1 > 0, i&2 > 0
-			t.Run(fmt.Sprintf("oldPlansFirst=%t,oldGoesFirst=%t", oldPlansFirst, oldGoesFirst), func(t *testing.T) {
+		for i := range 8 {
+			oldPlansFirst, oldGoesFirst, named := i&1 > 0, i&2 > 0, i&4 > 0
+			t.Run(fmt.Sprintf("oldPlansFirst=%t,oldGoesFirst=%t,named=%t", oldPlansFirst, oldGoesFirst, named), func(t *testing.T) {
 				t.Parallel()
 				s := takenOver(t, kind)
+				if named {
+					s.w.command = "the destroy"
+				}
 				s.refreshes(s.w.core().start())
 				p, plans := s.w.core().start(), map[*coreRow]protoPlan{}
 				for _, row := range inOrder(oldPlansFirst, s.old, s.now) {
@@ -116,7 +124,7 @@ func TestADestroyAfterItsOwnRefreshDeletesTheObjectOnce(t *testing.T) {
 						row.value, row.private = done.state, done.private
 					}
 				}
-				if want := oldPlansFirst && oldGoesFirst; refused != want {
+				if want := oldPlansFirst && oldGoesFirst && !named; refused != want {
 					t.Fatalf("a delete was refused: %t, want %t", refused, want)
 				}
 				if refused {
