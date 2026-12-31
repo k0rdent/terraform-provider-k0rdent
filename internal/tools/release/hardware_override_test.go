@@ -109,7 +109,7 @@ func TestHardwareDriverWritesAnApprovedPartialReceipt(t *testing.T) {
 		case recovery:
 			driver.progress.Receipt.Steps = append(driver.progress.Receipt.Steps, releaseProofRow{releaseStep: step, Status: "failed"})
 		default:
-			driver.progress.Receipt.Steps = append(driver.progress.Receipt.Steps, releaseProofRow{releaseStep: step, Status: "passed", PoolGrowth: fixtureGrowth(step.Step), FakeDrift: fixtureGrowth(step.Step)})
+			driver.progress.Receipt.Steps = append(driver.progress.Receipt.Steps, releaseProofRow{releaseStep: step, Status: "passed", PoolGrowth: fixtureGrowth(step.Step), GrowthShown: fixtureShown(step.Step), ClusterTypeUpgrade: fixtureGrowth(step.Step), ClearedTaint: fixtureCleared(step.Step), FakeDrift: fixtureGrowth(step.Step)})
 		}
 	}
 	if err := writeHardwareJSON(progressFile, driver.progress); err != nil {

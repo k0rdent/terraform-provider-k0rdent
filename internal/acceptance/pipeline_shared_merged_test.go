@@ -10,7 +10,7 @@ import (
 func (s *sharedCluster) absoluteClusterType() {
 	p := s.pipelineRun
 	defer p.addEnv("TF_VAR_cluster_type", clusterTypeRef)
-	if got := p.checkState(s.uid, "active").attributes.ClusterType; got != p.recorder.endpoint+clusterTypeRef {
+	if got := p.checkState(s.uid, "active").attributes.ClusterType; got != p.recorder.origin+clusterTypeRef {
 		p.t.Fatalf("want the absolute cluster type in state, got %q", got)
 	}
 	_, plan := p.plan("absolute-type", 0, "-detailed-exitcode")

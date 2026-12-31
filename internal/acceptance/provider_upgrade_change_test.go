@@ -445,7 +445,8 @@ func askLandscapeToken(ctx context.Context, base string, payload []byte) (string
 		return "", 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := harnessHTTP.Do(req)
+	client := hardwareMintClient(harnessHTTP)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", 0, err
 	}

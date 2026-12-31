@@ -20,6 +20,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
@@ -719,7 +720,8 @@ func requestRealToken(ctx context.Context, payload []byte) (string, error) {
 			return "", err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := harnessHTTP.Do(req)
+		client := hardwareMintClient(harnessHTTP)
+		resp, err := client.Do(req)
 		if err != nil {
 			return "", err
 		}
@@ -795,4 +797,11 @@ func readReal(path string) (int, []byte, error) {
 		}
 	}
 	return http.StatusNotFound, nil, nil
+}
+
+// hardwareMintClient applies the release schedule to the harness client.
+func hardwareMintClient(client *http.Client) http.Client {
+	paced := *client
+	paced.Transport = k0rdent.PaceHardwareMints(paced.Transport, os.Getenv)
+	return paced
 }

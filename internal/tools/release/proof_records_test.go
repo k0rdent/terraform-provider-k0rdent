@@ -116,7 +116,7 @@ func (s releaseSequence) runEnvironment(t *testing.T, environment string, steps 
 		if slices.ContainsFunc(receipt.Set.leftOut(), func(step stepNotRun) bool { return step.Step == row.Step }) {
 			continue
 		}
-		receipt.Steps = append(receipt.Steps, releaseProofRow{releaseStep: releaseStep{row.CLI, row.Step}, Status: row.Status, PoolGrowth: row.PoolGrowth, FakeDrift: row.FakeDrift})
+		receipt.Steps = append(receipt.Steps, releaseProofRow{releaseStep: releaseStep{row.CLI, row.Step}, Status: row.Status, PoolGrowth: row.PoolGrowth, GrowthShown: row.GrowthShown, ClearedTaint: row.ClearedTaint, ClusterTypeUpgrade: row.ClusterTypeUpgrade, FakeDrift: row.FakeDrift})
 	}
 	// Each runner starts from its own clean checkout of the tested commit.
 	if environment == "kind" {

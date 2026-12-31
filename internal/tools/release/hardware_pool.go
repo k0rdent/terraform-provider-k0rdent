@@ -98,12 +98,12 @@ type hardwarePool struct {
 	// keepGoing starts the other cases after one past the gates failed.
 	keepGoing bool
 	failed    error
-	// A named storage volume blocks proof but holds no servers once its
-	// cluster is confirmed gone. The ledger still tracks the server release.
-	storageLeftover error
-	room            int64     // what the last idle reading left for the run
-	printed         bool      // the planned order
-	changed         time.Time // when a case last took servers
+	// A storage failure blocks proof after its server holders are gone.
+	storageLeftover         error
+	awaitWalkthroughRelease bool
+	room                    int64     // what the last idle reading left for the run
+	printed                 bool      // the planned order
+	changed                 time.Time // when a case last took servers
 }
 
 type pooledStep struct {
@@ -143,14 +143,7 @@ func (p *hardwarePool) run(ctx context.Context, steps []releaseStep) {
 	if p.ledger == nil {
 		p.ledger = &usageLedger{}
 	}
-	for {
-		p.follow(ctx)
-		growing := p.growWaiting(ctx)
-		short := p.start(ctx, growing) || growing
-		if p.running == 0 {
-			break
-		}
-		p.wait(ctx, short)
+	for p.advance(ctx) {
 	}
 	reason := skippedAfterFailure
 	if p.stopped == nil && ctx.Err() != nil {
@@ -161,6 +154,22 @@ func (p *hardwarePool) run(ctx context.Context, steps []releaseStep) {
 			p.record(step, releaseProofRow{releaseStep: step.releaseStep, Status: proofSkipped, Reason: reason})
 		}
 	}
+}
+
+// advance admits work and waits for the next result or capacity observation.
+func (p *hardwarePool) advance(ctx context.Context) bool {
+	if p.awaitWalkthroughRelease && p.running == 0 && p.stopped == nil {
+		p.stopped = p.confirmWalkthroughRelease(ctx)
+		p.awaitWalkthroughRelease = false
+	}
+	p.follow(ctx)
+	growing := p.growWaiting(ctx)
+	short := p.start(ctx, growing) || growing
+	if p.running > 0 {
+		p.wait(ctx, short)
+		return true
+	}
+	return p.awaitWalkthroughRelease && p.stopped == nil && ctx.Err() == nil
 }
 
 // plan checks each step's requirements before starting the pool so the runner
@@ -190,7 +199,7 @@ func (p *hardwarePool) plan(ctx context.Context, step releaseStep) {
 // against that reading even if its servers won't be occupied for a while.
 func (p *hardwarePool) start(ctx context.Context, growing bool) (recheck bool) {
 	var free int64
-	for i := 0; i < len(p.waiting) && p.stopped == nil && ctx.Err() == nil; {
+	for i := 0; i < len(p.waiting) && p.stopped == nil && !p.awaitWalkthroughRelease && ctx.Err() == nil; {
 		var err error
 		if p.running == 0 {
 			i, err = 0, p.measure(ctx)
@@ -570,13 +579,22 @@ func (p *hardwarePool) finish(ctx context.Context, result pooledResult) {
 func (p *hardwarePool) fail(step *pooledStep, err error) {
 	step.err = errors.Join(step.err, err)
 	unsafe := errors.Is(err, errHardwareLeftover) || errors.Is(err, errUsageUnknown) || beyondRepair(err)
+	volumeLeftover := errors.Is(err, errStorageVolumeLeftover)
+	if volumeLeftover {
+		p.storageLeftover = errors.Join(p.storageLeftover, fmt.Errorf("the platform sweep can't verify the workload volume: %s: %w", stageName(step.releaseStep), err))
+	}
 	if row := failedHardwareRow(step.releaseStep, err); unsafe || !row.WaitingForHardware && row.Status != proofNotProven {
 		err = fmt.Errorf("%s: %w", stageName(step.releaseStep), err)
 		switch {
-		case unsafe || !p.keepGoing || len(p.gates) > 0 && step.Step == p.gates[0]:
+		case unsafe || len(p.gates) > 0 && step.Step == p.gates[0]:
 			p.stopped = errors.Join(p.stopped, err)
-		case errors.Is(err, errStorageVolumeLeftover):
-			p.storageLeftover = errors.Join(p.storageLeftover, err)
+		case errors.Is(err, errWalkthroughFileStore):
+			p.storageLeftover = errors.Join(p.storageLeftover, fmt.Errorf("the walkthrough file store failure still needs a passing rerun: %w", err))
+			p.awaitWalkthroughRelease = true
+		case !p.keepGoing:
+			p.stopped = errors.Join(p.stopped, err)
+		case volumeLeftover:
+			// The sweep records the failure, and other cases can still run.
 		default:
 			p.failed = errors.Join(p.failed, err)
 		}
@@ -593,9 +611,16 @@ func (p *hardwarePool) settle(step *pooledStep) {
 		row = failedHardwareRow(step.releaseStep, step.err)
 	}
 	if step.Step == stepRest {
-		growth, comparison, _ := strings.Cut(step.note, " ")
+		note, upgrade, _ := strings.Cut(step.note, "\n")
+		row.ClusterTypeUpgrade = upgrade
+		growth, comparison, _ := strings.Cut(note, " ")
 		row.PoolGrowth = growth
-		row.FakeDrift, row.restRunID, _ = strings.Cut(comparison, " ")
+		row.FakeDrift, comparison, _ = strings.Cut(comparison, " ")
+		row.restRunID, comparison, _ = strings.Cut(comparison, " ")
+		row.ClearedTaint, row.GrowthShown, _ = strings.Cut(comparison, " ")
+		if row.GrowthShown == growthFromZero {
+			row.WorkerMaximum = 1 // rest's case refuses this growth on any other type
+		}
 	} else if step.err == nil && step.note != "" {
 		row.Reason = step.note
 	}

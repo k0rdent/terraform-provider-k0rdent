@@ -60,6 +60,10 @@ func checkHardwareCommandLimit() error {
 	return nil
 }
 
+// HardwareUpgradeTimeout is the cluster update timeout used by the hardware
+// walkthrough and the release sweep waiting for its interrupted upgrade.
+func HardwareUpgradeTimeout() time.Duration { return operationDuration() }
+
 // commandLimit is how long one Terraform command may run, and how long it has
 // to stop by itself after an interrupt.
 type commandLimit struct{ run, grace time.Duration }

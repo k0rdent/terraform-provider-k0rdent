@@ -96,6 +96,32 @@ func TestTheRecorderPassesAnswersThroughAndRecordsBothShapes(t *testing.T) {
 	}
 }
 
+func TestTheRecorderDropsTheConnectionWhenItCannotDialUpstream(t *testing.T) {
+	upstream := httptest.NewServer(http.NotFoundHandler())
+	upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewServer(recorder(target, func(e exchange) error {
+		t.Errorf("recorded an exchange without an upstream response: %+v", e)
+		return nil
+	}))
+	defer rec.Close()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, rec.URL+"/v1/things", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := rec.Client().Do(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("recorder returned HTTP %d for a refused connection, want EOF", resp.StatusCode)
+	}
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("recorder returned %v for a refused connection, want EOF", err)
+	}
+}
+
 func TestRecorderOnlyAcceptsLoopbackHosts(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)

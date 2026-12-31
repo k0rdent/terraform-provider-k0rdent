@@ -23,6 +23,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
 const settleVariable = "REAL_API_SETTLE_WAIT"
@@ -362,8 +363,10 @@ type latePool struct {
 type latePeeringRecord struct{ ID, LocalVPC, RemoteVPC, State string }
 
 type lateStore struct {
-	Etag    string
-	Exports []struct{ Server, Path string } `json:"exportLocations"`
+	Etag        string
+	CapacityGiB int64
+	ShareType   string
+	Exports     []k0rdent.ExportLocation `json:"exportLocations"`
 }
 
 type lateHost struct {
@@ -591,12 +594,8 @@ func (l lateValues) ownVPC(kind string) attributeCheck {
 			want = slices.Min(list)
 		}
 		for _, id := range []string{text(before["vpc"]), have} {
-			if id == "" || slices.Contains(list, id) {
-				continue
-			}
-			k, owner, readErr := l.land.vpcOwner(ctx, id)
-			if readErr == nil && k != "" && owner != "" && (k != kind || owner != uid) {
-				return wrong, values(id+" owned by "+k+"/"+owner, want+" owned by "+kind+"/"+uid)
+			if other := l.otherVPCOwner(ctx, list, id, kind, uid); other != "" {
+				return wrong, values(id+" owned by "+other, want+" owned by "+kind+"/"+uid)
 			}
 		}
 		if err != nil || want == "" {
@@ -604,6 +603,17 @@ func (l lateValues) ownVPC(kind string) attributeCheck {
 		}
 		return sameValue(have, want, pending)
 	}
+}
+
+func (l lateValues) otherVPCOwner(ctx context.Context, owned []string, id, kind, uid string) string {
+	if id == "" || slices.Contains(owned, id) {
+		return ""
+	}
+	gotKind, gotUID, err := l.land.vpcOwner(ctx, id)
+	if err != nil || gotKind == "" || gotUID == "" || (gotKind == kind && gotUID == uid) {
+		return ""
+	}
+	return gotKind + "/" + gotUID
 }
 
 func (l lateValues) layout(kind string) map[string]int {
@@ -725,15 +735,22 @@ func (l lateValues) storeValue(name string) attributeCheck {
 		if name == "etag" {
 			return sameValue(text(have), store.Etag, pending)
 		}
-		want := make([]string, 0, len(store.Exports))
-		for _, e := range store.Exports {
-			want = append(want, e.Server+":"+e.Path)
-		}
-		return storeExports(name, have, want)
+		return storeExports(name, have, store.Exports)
 	}
 }
 
-func storeExports(name string, have any, want []string) (verdict, string) {
+func storeExports(name string, have any, published []k0rdent.ExportLocation) (verdict, string) {
+	locations, preferred := filestore.FromWire(k0rdent.FileStore{ExportLocations: &published}).Exports()
+	if name == "preferred_export_location" {
+		locations = nil
+		if preferred != nil {
+			locations = []k0rdent.ExportLocation{*preferred}
+		}
+	}
+	var want []string
+	for _, export := range locations {
+		want = append(want, pointed(export.Server)+":"+pointed(export.Path))
+	}
 	var got []string
 	add := func(value any) {
 		export := object(value)
@@ -753,7 +770,7 @@ func storeExports(name string, have any, want []string) (verdict, string) {
 			return wrong, values(got, want)
 		}
 	}
-	if name == "preferred_export_location" && len(got) == 1 || slices.Equal(sortedStrings(got), sortedStrings(want)) {
+	if slices.Equal(sortedStrings(got), sortedStrings(want)) {
 		return right, values(got, want)
 	}
 	return pending, values(got, want)
@@ -810,7 +827,8 @@ func addressesOf(hosts []lateHost) []string {
 
 // lateReads makes those reads from the platform's API.
 func (hw *hwRun) lateReads(pools []k0rdent.ClusterTypeNodePool) (*lateReads, error) {
-	api, err := client(hw.endpoint, k0rdent.NewServiceAccountCredential(hw.clientID, hw.secret, nil))
+	// Each second read already has the settlement deadline on its context.
+	api, err := client(hw.endpoint, k0rdent.NewServiceAccountCredential(hw.clientID, hw.secret, nil), k0rdent.WithTimeout(0))
 	if err != nil {
 		return nil, err
 	}

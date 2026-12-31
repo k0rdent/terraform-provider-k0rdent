@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"net"
 	"net/http"
@@ -22,9 +24,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 func main() {
@@ -52,11 +56,12 @@ func main() {
 }
 
 type exchange struct {
-	Method   string   `json:"method"`
-	Path     string   `json:"path"`
-	Status   int      `json:"status"`
-	Request  []string `json:"request,omitempty"`
-	Response []string `json:"response,omitempty"`
+	Method    string   `json:"method"`
+	Path      string   `json:"path"`
+	Status    int      `json:"status"`
+	Request   []string `json:"request,omitempty"`
+	Response  []string `json:"response,omitempty"`
+	UpgradeTo string   `json:"upgradeTo,omitempty"`
 }
 
 func record(args []string) error {
@@ -108,6 +113,24 @@ func record(args []string) error {
 
 func recorder(target *url.URL, write func(exchange) error) http.Handler {
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Transport = k0rdent.PaceHardwareMints(nil, os.Getenv)
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		log.Printf("http: proxy error: %v", err)
+		e := exchange{Method: r.Method, Path: r.URL.Path}
+		if e.isClusterUpgrade() {
+			if writeErr := write(e); writeErr != nil {
+				log.Printf("fakedrift could not record %s %s: %v", e.Method, e.Path, writeErr)
+			}
+		}
+		if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "dial" {
+			// The request never reached the API. Keep the failure at the transport layer.
+			if conn, _, hijackErr := http.NewResponseController(w).Hijack(); hijackErr == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		body, err := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
@@ -118,6 +141,7 @@ func recorder(target *url.URL, write func(exchange) error) http.Handler {
 		e := exchange{Method: resp.Request.Method, Path: resp.Request.URL.Path, Status: resp.StatusCode, Response: shapeOf(body)}
 		if sent, ok := resp.Request.Context().Value(sentKey{}).([]byte); ok {
 			e.Request = shapeOf(sent)
+			e.recordUpgradeTarget(sent)
 		}
 		if err := write(e); err != nil {
 			return fmt.Errorf("fakedrift could not record %s %s: %w", e.Method, e.Path, err)
@@ -142,6 +166,21 @@ func recorder(target *url.URL, write func(exchange) error) http.Handler {
 		r.Host = target.Host
 		proxy.ServeHTTP(w, r)
 	})
+}
+
+func (e *exchange) recordUpgradeTarget(sent []byte) {
+	if !e.isClusterUpgrade() {
+		return
+	}
+	// Record only the explicit version UUID. All other request values stay out.
+	var body struct{ ClusterTypeVersionID uuid.UUID }
+	if json.Unmarshal(sent, &body) == nil && body.ClusterTypeVersionID != uuid.Nil {
+		e.UpgradeTo = body.ClusterTypeVersionID.String()
+	}
+}
+
+func (e *exchange) isClusterUpgrade() bool {
+	return e.Method == http.MethodPost && strings.Contains(e.Path, "/compute/clusters/") && strings.HasSuffix(e.Path, "/upgrade")
 }
 
 func loopbackHost(authority string) bool {

@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,18 +17,20 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
-	"os/exec"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // workloadStandIn sits in front of the fake. It adds what the fake's clusters
-// lack, volume claims and pods, and counts the servers in use after
-// every request. The fake keeps serving the Nodes.
+// lack, volume claims and their pods, and counts the servers in use after
+// every request. The fake serves Nodes and the peering probe.
 type workloadStandIn struct {
 	t             *testing.T
 	upstream      *url.URL
@@ -42,6 +45,9 @@ type workloadStandIn struct {
 	peaks         []string
 	refuseClaims  bool
 	unboundVolume bool
+	probeTarget   string // when set, the connectivity check reaches for this address
+	probePull     *standInProbePull
+	storage       standInStorage
 }
 
 var (
@@ -213,20 +219,50 @@ func (w *workloadStandIn) count(r *http.Request) {
 }
 
 func (w *workloadStandIn) serveWorkload(rw http.ResponseWriter, r *http.Request) {
+	if w.serveStorage(rw, r) {
+		return
+	}
+	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, reclaimVolumePath) {
+		w.getWorkloadVolume(rw, filepath.Base(r.URL.Path))
+		return
+	}
 	m := workloadObject.FindStringSubmatch(r.URL.Path)
-	if m == nil {
-		w.mu.Lock()
-		upstream, err := url.Parse(w.clusterAPI)
-		transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: w.clusterCA, MinVersion: tls.VersionTLS12}}
-		w.mu.Unlock()
+	if m != nil && m[2] == peeringProbeName && w.probePull != nil {
+		w.probePull.serve(rw, r)
+		return
+	}
+	if m == nil || m[1] == "pods" && m[2] == peeringProbeName {
+		w.forwardWorkload(rw, r)
+		return
+	}
+	var body attrs
+	if r.Method == http.MethodPost {
+		raw, err := io.ReadAll(r.Body)
 		if err != nil {
-			http.Error(rw, err.Error(), http.StatusBadGateway)
+			http.Error(rw, err.Error(), http.StatusBadRequest)
 			return
 		}
-		proxy := &httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) { p.SetURL(upstream) }, Transport: transport}
-		defer transport.CloseIdleConnections()
-		proxy.ServeHTTP(rw, r)
-		return
+		if err = json.Unmarshal(raw, &body); err != nil {
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if m[1] == "pods" && text(object(body["metadata"])["name"]) == peeringProbeName {
+			if w.probePull != nil {
+				w.probePull.create(rw, body)
+				return
+			}
+			if w.probeTarget != "" {
+				raw, err = probeWithTarget(body, w.probeTarget)
+				if err != nil {
+					http.Error(rw, err.Error(), http.StatusBadRequest)
+					return
+				}
+				r.ContentLength = int64(len(raw))
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			w.forwardWorkload(rw, r)
+			return
+		}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -236,7 +272,7 @@ func (w *workloadStandIn) serveWorkload(rw http.ResponseWriter, r *http.Request)
 	}
 	switch r.Method {
 	case http.MethodPost:
-		w.createObject(rw, r, m[1], store)
+		w.createObject(rw, m[1], store, body)
 	case http.MethodDelete:
 		if object := store[m[2]]; object != nil {
 			w.deleteObject(m[1], m[2])
@@ -254,12 +290,52 @@ func (w *workloadStandIn) serveWorkload(rw http.ResponseWriter, r *http.Request)
 	}
 }
 
-func (w *workloadStandIn) createObject(rw http.ResponseWriter, r *http.Request, kind string, store map[string]map[string]any) {
-	var object map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&object); err != nil {
-		http.Error(rw, err.Error(), http.StatusBadRequest)
+func (w *workloadStandIn) getWorkloadVolume(rw http.ResponseWriter, name string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	claim, named := strings.CutPrefix(name, "pv-")
+	if !named || w.claims[claim] == nil {
+		writeObject(rw, http.StatusNotFound, map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Failure",
+			"reason": "NotFound", "code": http.StatusNotFound, "message": fmt.Sprintf("persistentvolumes %q not found", name)})
 		return
 	}
+	writeObject(rw, http.StatusOK, map[string]any{
+		"kind":     "PersistentVolume",
+		"metadata": map[string]any{"name": name, "uid": "uid-" + name},
+		"spec": map[string]any{"persistentVolumeReclaimPolicy": "Delete",
+			"csi":      map[string]any{"volumeHandle": "disk-" + claim},
+			"claimRef": map[string]any{"namespace": "default", "name": claim}},
+	})
+}
+
+func probeWithTarget(body attrs, target string) ([]byte, error) {
+	containers := array(object(body["spec"])["containers"])
+	if len(containers) != 1 {
+		return nil, fmt.Errorf("expected one peering probe container")
+	}
+	command := array(object(containers[0])["command"])
+	if len(command) != 5 || command[3] != "ssh-probe" {
+		return nil, fmt.Errorf("expected a peering probe command with a target address")
+	}
+	command[4] = target
+	return json.Marshal(body)
+}
+
+func (w *workloadStandIn) forwardWorkload(rw http.ResponseWriter, r *http.Request) {
+	w.mu.Lock()
+	upstream, err := url.Parse(w.clusterAPI)
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: w.clusterCA, MinVersion: tls.VersionTLS12}}
+	w.mu.Unlock()
+	if err != nil {
+		http.Error(rw, err.Error(), http.StatusBadGateway)
+		return
+	}
+	proxy := &httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) { p.SetURL(upstream) }, Transport: transport}
+	defer transport.CloseIdleConnections()
+	proxy.ServeHTTP(rw, r)
+}
+
+func (w *workloadStandIn) createObject(rw http.ResponseWriter, kind string, store map[string]map[string]any, object attrs) {
 	if w.refuseClaims {
 		writeObject(rw, http.StatusForbidden, map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Failure",
 			"reason": "Forbidden", "code": http.StatusForbidden, "message": "claims and pods are refused here"})
@@ -274,10 +350,16 @@ func (w *workloadStandIn) createObject(rw http.ResponseWriter, r *http.Request, 
 	}
 	meta["uid"], meta["namespace"], meta["resourceVersion"] = "uid-"+name, "default", "1"
 	object["status"] = map[string]any{"phase": "Pending"}
+	w.storage.workloadCreates++
 	if kind == "pods" {
+		if w.storage.noDefault && !w.storage.ready {
+			writeObject(rw, http.StatusUnprocessableEntity, attrs{"apiVersion": "v1", "kind": "Status", "status": "Failure",
+				"reason": "Invalid", "code": http.StatusUnprocessableEntity, "message": "the pod has no available provisioner"})
+			return
+		}
 		spec["dnsPolicy"], spec["schedulerName"], spec["terminationGracePeriodSeconds"] = "ClusterFirst", "default-scheduler", 30
-	} else if spec["storageClassName"] == nil {
-		spec["storageClassName"] = "standard"
+	} else if !w.storage.admitClaim(rw, spec) {
+		return
 	}
 	store[name] = object
 	w.settle()
@@ -348,6 +430,7 @@ func checkWorkerClusterRun(t *testing.T, sc *scenario) {
 		t.Fatalf("the run with the storage claim exited %d:\n%s", code, sc.output())
 	}
 	sc.passed(WorkerClusterChecks()...)
+	sc.passed("fake/"+HardwarePeeringProof, "real/"+HardwarePeeringProof)
 	sc.passed("preflight", "fake drift", "record", "fake/pool-metadata-destroy", "fake/full-everything-pool-node-local")
 	sc.leftNothing()
 	sc.unlocked()
@@ -357,6 +440,22 @@ func checkWorkerClusterRun(t *testing.T, sc *scenario) {
 			t.Log(line)
 		}
 	}
+}
+
+func checkFailedPeeringProbe(t *testing.T, sc *scenario) {
+	t.Helper()
+	newWorkloadStandIn(t, sc, func(w *workloadStandIn) { w.probeTarget = "192.168.255.254" })
+	sc.run(t)
+	if code := sc.wait(); code == 0 {
+		t.Fatal("a run whose probe could not reach the host passed")
+	}
+	sc.passed("fake/"+HardwarePeeringProof, "real/"+HardwareCatalogProof, "real/full-everything-replan", "real/full-everything-destroy")
+	sc.has(filepath.Join(sc.runDir(), "results.txt"), `FAIL +real/`+HardwarePeeringProof+` +peering connectivity not proven\. The probe pod failed before it read an SSH banner`)
+	if _, err := os.Stat(sc.record); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected no hardware record after the probe failed, stat returned %v", err)
+	}
+	sc.leftNothing()
+	sc.unlocked()
 }
 
 // checkRefusedClaimKeepsPoolChecks verifies that a refused claim fails the
@@ -413,25 +512,60 @@ func checkOnlyFailed(t *testing.T, sc *scenario, failed ...string) {
 	}
 }
 
-// make live-storage has to pass on its own too, where its claim binds.
-func checkSeparateStorageRun(t *testing.T, sc *scenario) {
+const standInProbeImage = "registry.example.com/test/probe:1.36.1"
+
+type standInProbePull struct {
+	t       *testing.T
+	exists  atomic.Bool
+	deleted atomic.Bool
+}
+
+func (p *standInProbePull) create(w http.ResponseWriter, body attrs) {
+	spec := object(body["spec"])
+	if spec["activeDeadlineSeconds"] != float64(600) || peeringProbeWait != 11*time.Minute {
+		p.t.Errorf("peering pod deadline = %v, polling limit = %s, want 600s and 11m", spec["activeDeadlineSeconds"], peeringProbeWait)
+	}
+	containers := array(spec["containers"])
+	if len(containers) != 1 || object(containers[0])["image"] != standInProbeImage {
+		p.t.Errorf("peering containers = %v, want image %s", containers, standInProbeImage)
+	}
+	p.exists.Store(true)
+	writeObject(w, http.StatusCreated, body)
+}
+
+func (p *standInProbePull) serve(w http.ResponseWriter, r *http.Request) {
+	if !p.exists.Load() {
+		notFound(w, peeringProbeName)
+		return
+	}
+	if r.Method == http.MethodDelete {
+		p.exists.Store(false)
+		p.deleted.Store(true)
+	}
+	writeObject(w, http.StatusOK, attrs{"apiVersion": "v1", "kind": "Pod", "status": attrs{
+		"phase": "Failed", "reason": "DeadlineExceeded", "containerStatuses": []attrs{{
+			"name": "probe", "state": attrs{"waiting": attrs{"reason": "ImagePullBackOff"}},
+		}},
+	}})
+}
+
+func checkPeeringPullFailure(t *testing.T, sc *scenario) {
 	t.Helper()
-	w := newWorkloadStandIn(t, sc, func(*workloadStandIn) {})
-	cmd := exec.Command(filepath.Join(sc.work, "realapi"), "storage", "run")
-	cmd.Dir = sc.repo
-	cmd.Env = env(map[string]string{envVar("ENDPOINT"): sc.landURL, envVar("REGION"): "us-texas-1", envVar("PROJECT"): "demo",
-		envVar("CLIENT_ID"): sc.secrets["FAKE_CLIENT_ID"], envVar("CLIENT_SECRET"): sc.secrets["FAKE_CLIENT_SECRET"],
-		envVar("POLL_INTERVAL"): "1s", "LIVE_CONFIRM": sc.host, "LIVE_MINT_PACE": "0", "TF_VAR_cluster_type_id": sc.clusterType},
-		envVar("API_KEY"), "LIVE_KEEP", "LIVE_CLUSTER", "LIVE_WORKERS", HardwareSweepNames)
-	out, err := cmd.CombinedOutput()
-	results := readText(filepath.Join(sc.repo, ".live", "storage", "results.txt"))
-	if err != nil {
-		t.Fatalf("make live-storage against the stand-in: %v\n%s\n%s", err, results, out)
+	pull := &standInProbePull{t: t}
+	newWorkloadStandIn(t, sc, func(w *workloadStandIn) { w.probePull = pull })
+	sc.extra = map[string]string{probeImageVariable: standInProbeImage}
+	sc.run(t)
+	if sc.wait() == 0 {
+		t.Fatal("a run whose probe could not pull its image passed")
 	}
-	for _, step := range []string{"apply", "bound", "replan", "destroy"} {
-		if !regexp.MustCompile(`(?m)^PASS +` + step + `( |$)`).MatchString(results) {
-			t.Errorf("no PASS for %s:\n%s", step, results)
-		}
+	sc.passed("fake/"+HardwarePeeringProof, "real/"+HardwareCatalogProof, "real/full-everything-destroy")
+	sc.has(filepath.Join(sc.runDir(), "results.txt"), `FAIL +real/`+HardwarePeeringProof+` +peering connectivity not proven\. The probe pod could not pull its image \(ImagePullBackOff\)`)
+	if pull.exists.Load() || !pull.deleted.Load() {
+		t.Error("the failing peering pod was not deleted")
 	}
-	w.serversStayedWithin(t, 2)
+	if _, err := os.Stat(sc.record); !os.IsNotExist(err) {
+		t.Errorf("expected no hardware record after the image pull failed, stat returned %v", err)
+	}
+	sc.leftNothing()
+	sc.unlocked()
 }

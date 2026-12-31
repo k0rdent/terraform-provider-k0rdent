@@ -173,7 +173,13 @@ func (s *state) clusterKubeconfig(c *cluster) (string, bool) {
 	}
 	var workload http.HandlerFunc
 	if s.workloadNodes {
-		workload = func(w http.ResponseWriter, r *http.Request) { s.serveWorkloadNodes(w, r, c) }
+		workload = func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == probePodsPath || r.URL.Path == probePodPath {
+				s.servePeeringProbe(w, r, c)
+				return
+			}
+			s.serveWorkloadNodes(w, r, c)
+		}
 	}
 	token := s.clusterAPI.mint(workload != nil || nameCarries(c.displayName, kubeconfigExpiresOpaque), c.id, workload)
 	return fmt.Sprintf(`apiVersion: v1

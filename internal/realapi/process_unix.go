@@ -20,6 +20,10 @@ func setProcessGroup(cmd *exec.Cmd, ownGroup bool) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: ownGroup}
 }
 
+func inheritHardwareLock(cmd *exec.Cmd, lock *os.File) {
+	cmd.ExtraFiles = append(cmd.ExtraFiles, lock)
+}
+
 // killProcess stops the command. If the command has its own process group, it
 // also stops processes in that group.
 func killProcess(cmd *exec.Cmd) error {

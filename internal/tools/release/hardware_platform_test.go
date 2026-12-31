@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -33,6 +34,11 @@ func hardwarePlatformDriverWithCatalogs(t *testing.T, quotaAPI http.Handler, wor
 			_, _ = fmt.Fprintf(w, `{"id":%q,"version":5,"status":"available","nodePools":[
 				{"id":"control-plane","role":"control-plane","nodeCountMin":1,"nodeCountMax":3,"nodeCountDefault":1,"machineType":"/v1/regions/global/infrastructure/machine-types/gpu"},
 				{"id":"workers","role":"worker","nodeCountMin":%d,"nodeCountMax":32,"nodeCountDefault":1,"machineType":"/v1/regions/global/infrastructure/machine-types/gpu"}]}`, platformClusterType, workerMinimum)
+		case "GET /v1/regions/region-a/projects/other/compute/clusters":
+			if r.URL.Query().Get("limit") != "1" {
+				t.Errorf("expected a one-row second-project read, got %s", r.URL)
+			}
+			_, _ = fmt.Fprint(w, `{"clusters":[]}`)
 		case "GET /v1/regions/region-a/storage/share-types":
 			if query := r.URL.Query(); query.Get("includeTotal") != "true" || query.Get("limit") == "" || query.Get("offset") != "0" {
 				http.Error(w, "expected the first counted share-type page", http.StatusBadRequest)
@@ -310,23 +316,46 @@ func fixtureGrowth(step string) string {
 	return ""
 }
 
-// fixtureNote is what rest's case reports, the growth and then the comparison.
+func fixtureShown(step string) string {
+	if step == stepRest {
+		return growthBeside
+	}
+	return ""
+}
+
+func fixtureCleared(step string) string {
+	if step == stepRest {
+		return taintStayedAway
+	}
+	return ""
+}
+
+// fixtureNote is the report of the `rest` step: the growth result, the
+// comparison result, the run detail, the cleared taint, and the growth
+// scenario. The other steps report nothing.
 func fixtureNote(step string) string {
-	return strings.TrimSpace(fixtureGrowth(step) + " " + fixtureGrowth(step))
+	if step != stepRest {
+		return ""
+	}
+	return strings.Join([]string{proofPassed, proofPassed, "", taintStayedAway, growthBeside}, " ") + "\n" + proofPassed
 }
 
 const restPassLog = `PASS real/full-everything-pool-create-state
-PASS real/full-everything-pool-create-nodes
+PASS real/full-everything-peering-connectivity
+` + baselineCatalog + `PASS real/full-everything-pool-create-nodes
 PASS real/full-everything-pool-update-apply
 PASS real/full-everything-pool-update-replan
 PASS real/full-everything-pool-update-state
 PASS real/full-everything-pool-update-nodes
+PASS real/full-everything-pool-cleared-taint
 PASS real/full-everything-pool-grow-apply
 PASS real/full-everything-pool-grow-replan
 PASS real/full-everything-pool-grow-state
 PASS real/full-everything-pool-grow-nodes
-PASS real/full-everything-pool-grow-worker
+PASS real/full-everything-pool-grow-worker worker workers grew from 1 to 2 with control-plane at one
 PASS real/full-everything-pool-node-local
+` + upgradeCatalogLine + upgradeV1 + ` ` + upgradeV2 + `
+PASS real/pool-metadata-version-upgrade ` + upgradeV1 + ` to ` + upgradeV2 + `, one accepted provider upgrade request, same cluster UID and 3 nodes, Ready Node, empty plan in 2s
 PASS fake drift 46 operations compared
 `
 
@@ -338,11 +367,14 @@ func TestGrowthIsRequiredEvenWithAnApprovedWait(t *testing.T) {
 		want    bool
 	}{
 		{"", true}, {"node-local", true}, {"grow-worker", false}, {"create-state", false},
-		{"update-apply", false}, {"update-replan", false}, {"update-state", false}, {"update-nodes", false},
+		{"update-apply", false}, {"update-replan", false}, {"update-state", false}, {"update-nodes", false}, {"cleared-taint", false},
 		{"grow-apply", false}, {"grow-replan", false}, {"grow-state", false}, {"grow-nodes", false},
 	} {
 		d := hardwarePlatformDriver(t, 3, 0)
-		log := strings.Replace(restPassLog, "PASS "+restPoolPrefix+tc.missing+"\n", "", 1)
+		log := restPassLog
+		if tc.missing != "" {
+			log = regexp.MustCompile("(?m)^PASS "+restPoolPrefix+tc.missing+"( .*)?\n").ReplaceAllString(log, "")
+		}
 		evidenceMake(t, d, "#!/bin/sh\ncat <<'END'\n"+log+"END\n")
 		row, err := runHardwareStep(t.Context(), d, step)
 		if (err == nil) != (tc.missing == "") || err != nil && !qualifiesForHardwareWait(row) {

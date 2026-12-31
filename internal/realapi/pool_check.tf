@@ -6,8 +6,21 @@ variable "pool_check_labels" {
   type = map(string)
 }
 
+variable "pool_check_startup_pool" {
+  type    = string
+  default = ""
+}
+
+variable "pool_check_source_defaults" {
+  type = map(object({
+    labels = map(string)
+    taints = list(object({ key = string, value = string, effect = string }))
+  }))
+  default = null
+}
+
 locals {
-  pool_check_defaults = {
+  pool_check_catalog_defaults = {
     for p in local.worker_pools : p.id => {
       labels = {
         for key, value in coalesce(p.labels, {}) : key => value
@@ -21,6 +34,7 @@ locals {
       ]
     } if contains(keys(var.pool_check_labels), p.id)
   }
+  pool_check_defaults = var.pool_check_source_defaults == null ? local.pool_check_catalog_defaults : var.pool_check_source_defaults
 }
 
 output "pool_check_defaults" {

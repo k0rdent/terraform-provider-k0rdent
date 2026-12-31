@@ -170,7 +170,7 @@ func (hw *hwRun) expectedSteps(landscape bool) []string {
 		return steps
 	}
 	steps = append(steps, workerApply, workerReplan, workerDestroy,
-		poolStep+"create-state", poolCreateNodes, poolUpdateApply, poolStep+"update-replan", poolStep+"update-state", poolStep+"update-nodes",
+		poolStep+"create-state", poolCreateNodes, poolUpdateApply, poolStep+"update-replan", poolStep+"update-state", poolStep+"update-nodes", ClearedTaintStep,
 		nodeLocalStep+replanStepSuffix, nodeLocalStep)
 	if landscape {
 		steps = append(steps, workerServers)
@@ -184,8 +184,11 @@ func (hw *hwRun) expectedSteps(landscape bool) []string {
 	if l.Secondary != "" && l.SecondMinimum < l.Second {
 		steps = append(steps, poolStep+"drain-system-apply", poolStep+"drain-system-replan")
 	}
+	if l.FromZero {
+		steps = append(steps, poolStep+"empty-apply", poolStep+"empty-replan", poolStep+"empty-state", poolStep+"empty-nodes")
+	}
 	steps = append(steps, poolGrowApply, poolStep+"grow-replan", poolStep+"grow-state", poolStep+"grow-nodes")
-	if landscape && l.Control != "" && l.Initial > 0 && l.Grown > l.Initial {
+	if landscape && l.Control != "" && l.Initial > 0 && l.Grown > l.grownFrom() {
 		steps = append(steps, poolStep+"grow-worker")
 	}
 	return steps

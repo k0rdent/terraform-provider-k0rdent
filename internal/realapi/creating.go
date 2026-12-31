@@ -2,6 +2,7 @@ package realapi
 
 import (
 	"context"
+	"os"
 	"strings"
 	"time"
 
@@ -45,7 +46,8 @@ func (g *createGuard) settled(ctx context.Context) error {
 		}
 	}()
 	for {
-		creating, err := g.creating(ctx)
+		creating, upgrading, err := g.creating(ctx)
+		remaining = max(remaining, g.upgradeWait(upgrading))
 		switch {
 		case ctx.Err() != nil:
 			return errStopped
@@ -82,23 +84,32 @@ func (g *createGuard) settled(ctx context.Context) error {
 	}
 }
 
+func (g *createGuard) upgradeWait(upgrading bool) time.Duration {
+	if upgrading && os.Getenv(createWaitVariable) == "" {
+		return HardwareUpgradeTimeout() - g.waited
+	}
+	return 0
+}
+
 // creating names what the platform is still creating for this run.
-func (g *createGuard) creating(ctx context.Context) (string, error) {
+func (g *createGuard) creating(ctx context.Context) (string, bool, error) {
 	api, err := g.api()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	var names []string
+	var upgrading bool
 	for _, collection := range (projectInventory{c: api, region: g.region, project: g.project}).serverHolders() {
 		rows, err := collection.inventoryList.rows(ctx)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		for _, row := range rows {
 			if g.ours(row.ID) && hardwareturn.CleanupBlocked(row.State) {
 				names = append(names, collection.label+" "+row.ID)
+				upgrading = upgrading || row.State == "updating" && row.TargetClusterTypeVersion != ""
 			}
 		}
 	}
-	return strings.Join(names, " and "), nil
+	return strings.Join(names, " and "), upgrading, nil
 }

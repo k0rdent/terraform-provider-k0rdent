@@ -139,12 +139,15 @@ func runSweepers(region string) error {
 		return errors.Join(run.sweepAll(), run.damageError())
 	}
 	ctx := context.Background()
-	err = errors.Join(run.sweepMade(ctx), run.damageError())
+	err = errors.Join(run.recoverSweepCreates(ctx), run.sweepMade(ctx), run.damageError())
 	check := &sweepRun{meta: run.meta, region: region, names: run.names, before: run.before, made: run.made, verify: true}
 	listErr := check.listProjects()
 	if listErr == nil {
 		listErr = check.sweepAll()
 	}
+	// Exact reads can check every recorded scope, including regions the
+	// invocation didn't authorize for deletes.
+	run.made = run.allMade
 	return errors.Join(err, listErr, run.verifyMade(ctx))
 }
 
@@ -170,6 +173,12 @@ func (r *sweepRun) sweepMade(ctx context.Context) error {
 
 func (r *sweepRun) sweepMadeObject(ctx context.Context, o realapi.SweepObject) error {
 	if r.wasBefore(o) {
+		if o.Kind == "file store" && sweepScopeMatchesAPI(o) {
+			code, _, err := r.readExactSweepObject(ctx, o, sendOnce)
+			if err == nil && code == http.StatusNotFound {
+				return nil // manually removed since the snapshot
+			}
+		}
 		return fmt.Errorf("%s %q was there before this run, so the sweep leaves it alone", o.Kind, o.ID)
 	}
 	if !sweepScopeMatchesAPI(o) {
@@ -295,7 +304,9 @@ type sweepRun struct {
 	// A hardware run does that before its first create.
 	snapshot bool
 	before   map[realapi.SweepObject]bool // what was there before the run
-	made     map[realapi.SweepObject]bool // what the run's creates made
+	made     map[realapi.SweepObject]bool // creates in the requested delete regions
+	allMade  map[realapi.SweepObject]bool // creates in all recorded regions
+	proofs   []realapi.SweepCreateProof
 	damaged  []string
 	listed   map[string]string // the UID each listed ID had in the list
 	meta     *provider.Meta
@@ -384,13 +395,14 @@ func (r *sweepRun) loadNames() error {
 	if err != nil {
 		return err
 	}
+	r.allMade = maps.Clone(list.Made)
 	regions := strings.Split(r.region, ",")
 	for o := range list.Made {
 		if o.Region != "" && !slices.Contains(regions, o.Region) {
 			delete(list.Made, o)
 		}
 	}
-	r.names, r.before, r.made, r.damaged = list.Names, list.Before, list.Made, list.Damaged
+	r.names, r.before, r.made, r.proofs, r.damaged = list.Names, list.Before, list.Made, list.Proofs, list.Damaged
 	return nil
 }
 
@@ -435,6 +447,7 @@ type sweepRow struct {
 	// OwnerKind is set on a security group the platform owns, which goes
 	// with its VPC rather than being anything a sweep deletes.
 	OwnerKind string `json:"ownerKind"`
+	OwnerID   string `json:"ownerId"`
 	// Type tells a regional region from the global tier.
 	Type string `json:"type"`
 	// HostsProjects is set on a region. A global region can host projects too.
@@ -532,23 +545,47 @@ func (r *sweepRun) sweepOne(ctx context.Context, o realapi.SweepObject) error {
 }
 
 func (r *sweepRun) sweepUntilGone(ctx context.Context, o realapi.SweepObject, fromRecord bool) error {
-	log.Printf("sweep: deleting %s %s in %s", o.Kind, o.ID, cmp.Or(o.Region, r.region))
 	progress := sweepProgress{fromRecord: fromRecord, cancelled: map[string]bool{}}
-	return r.until(ctx, fmt.Sprintf("%s %q to be gone", o.Kind, o.ID), func(ctx context.Context) (bool, error) {
+	what := fmt.Sprintf("%s %q to be gone", o.Kind, o.ID)
+	round := func(ctx context.Context) (bool, error) {
 		return r.sweepRound(ctx, o, &progress)
+	}
+	err := r.until(ctx, what, func(ctx context.Context) (bool, error) {
+		done, err := round(ctx)
+		if errors.Is(err, errSweepSettled) {
+			done, err = round(ctx)
+		}
+		return done || progress.deleteAccepted, err
 	})
+	if err == nil && progress.deleteAccepted {
+		firstPoll := true
+		err = r.until(ctx, what, func(ctx context.Context) (bool, error) {
+			// Give the platform one polling interval to start the teardown.
+			if firstPoll {
+				firstPoll = false
+				return false, nil
+			}
+			return round(ctx)
+		})
+	}
+	return progress.cleanupResult(err)
 }
 
+var errSweepSettled = errors.New("object settled during sweep")
+
 type sweepView struct {
-	authorization string
-	UID           any               `json:"uid"`
-	State         string            `json:"state"`
-	Status        string            `json:"status"`
-	Consumers     []json.RawMessage `json:"consumers"`
-	Etag          *string           `json:"etag"`
-	Reconciling   bool              `json:"reconciling"`
-	StatusReason  string            `json:"statusReason"`
-	Operation     struct {
+	authorization            string
+	ID                       string            `json:"id"`
+	Tags                     map[string]any    `json:"tags"`
+	UID                      any               `json:"uid"`
+	State                    string            `json:"state"`
+	Status                   string            `json:"status"`
+	Consumers                []json.RawMessage `json:"consumers"`
+	Etag                     *string           `json:"etag"`
+	Reconciling              bool              `json:"reconciling"`
+	StatusReason             string            `json:"statusReason"`
+	TargetClusterTypeVersion string            `json:"targetClusterTypeVersionId"`
+	Operation                struct {
 		ExecutionID string `json:"executionId"`
 	} `json:"operation"`
 }
@@ -564,21 +601,40 @@ func (v sweepView) authorizeWrite(_ context.Context, req *http.Request) error {
 
 type sweepProgress struct {
 	fromRecord       bool
-	projectBlock     error
+	deleteBlock      error
 	deleting         bool
 	retryingTeardown bool
+	retryAccepted    bool
 	deletingAgain    bool // a read showed the second teardown under way
 	deleteConflict   bool
 	cancelled        map[string]bool
 	createDeadline   time.Time
+	waitingToSettle  bool
+	deleteSent       bool
+	deleteAccepted   bool
+}
+
+func (p *sweepProgress) cleanupResult(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case p.deleteAccepted:
+		return fmt.Errorf("sweep DELETE was accepted but removal was not confirmed: %w", err)
+	case p.deleteSent:
+		return fmt.Errorf("sweep attempted DELETE but removal was not confirmed: %w", err)
+	case p.waitingToSettle:
+		return errors.Join(err, errLeftCreating)
+	default:
+		return err
+	}
 }
 
 func (r *sweepRun) sweepRound(ctx context.Context, o realapi.SweepObject, p *sweepProgress) (bool, error) {
-	// Check the contents ahead of every DELETE. The project's own read stays
-	// next to the write, and a project that is gone or going needs no check.
-	p.projectBlock = nil
-	if o.Kind == "project" && !p.deleting {
-		p.projectBlock = r.checkProjectEmpty(ctx, o.ID)
+	// Check what would go with the object before its final read, so the UID
+	// check stays next to the write.
+	p.deleteBlock = nil
+	if !p.deleting || o.Kind != "project" {
+		p.deleteBlock = r.checkSweepDependents(ctx, o)
 	}
 	code, view, err := r.readSweepObject(ctx, o, p.fromRecord)
 	switch {
@@ -601,16 +657,26 @@ func (r *sweepRun) sweepRound(ctx context.Context, o realapi.SweepObject, p *swe
 			return true, err
 		}
 	}
+	if r.names == nil && sweepOwnerChanged(o, view, r.listedUID(o)) {
+		return true, fmt.Errorf("refusing to delete %s %q: its UID changed after listing", o.Kind, o.ID)
+	}
 	return r.continueSweep(ctx, o, view, p)
 }
 
+func sweepOwnerChanged(o realapi.SweepObject, view sweepView, uid string) bool {
+	current, ok := view.UID.(string)
+	return (o.Kind == "cluster" || o.Kind == "instance group") && (!ok || !strings.EqualFold(current, uid))
+}
+
 func (r *sweepRun) continueSweep(ctx context.Context, o realapi.SweepObject, view sweepView, p *sweepProgress) (bool, error) {
-	if sweepCleanupBlocked(o.Kind, view.State) && r.onHardware() {
-		if p.createDeadline.IsZero() {
-			p.createDeadline = time.Now().Add(cleanupCreateLimit)
-			log.Printf("sweep: %s %s may still be creating or updating, waiting up to %s for that", o.Kind, o.ID, cleanupCreateLimit)
-		}
-		return !time.Now().Before(p.createDeadline), fmt.Errorf("%s %q: %w", o.Kind, o.ID, errLeftCreating)
+	upgrading := o.Kind == "cluster" && view.State == "updating" && view.TargetClusterTypeVersion != ""
+	wasSettling := p.waitingToSettle
+	p.waitingToSettle = !p.deleting && r.waitForSweepSettle(o, view.State, upgrading)
+	if p.waitingToSettle {
+		return p.waitForSweepSettle(o, upgrading)
+	}
+	if wasSettling && !p.deleteAccepted {
+		return true, errSweepSettled
 	}
 	state := view.State
 	if o.Kind == "project" {
@@ -618,16 +684,18 @@ func (r *sweepRun) continueSweep(ctx context.Context, o realapi.SweepObject, vie
 	}
 	if state == "deleting" {
 		p.deleting = true
-		p.deletingAgain = p.retryingTeardown
+		p.deletingAgain = p.retryAccepted
 		return false, nil
 	}
 	if p.deleting {
 		if state != "failed" {
 			return false, nil
 		}
-		if p.retryingTeardown {
-			// Until a read shows the second teardown, this is still the first failure.
-			return p.deletingAgain, fmt.Errorf("%s %q teardown failed, and so did a second one", o.Kind, o.ID)
+		if p.retryAccepted {
+			if p.deletingAgain {
+				return true, fmt.Errorf("%s %q teardown failed, and so did a second one", o.Kind, o.ID)
+			}
+			return false, nil
 		}
 		p.deleting = false
 		p.retryingTeardown = true
@@ -635,10 +703,26 @@ func (r *sweepRun) continueSweep(ctx context.Context, o realapi.SweepObject, vie
 			return false, nil // The next round checks its contents first.
 		}
 	}
-	if p.projectBlock != nil {
-		return true, p.projectBlock
+	if p.deleteBlock != nil {
+		return true, p.deleteBlock
 	}
 	return r.writeSweepObject(ctx, o, view, p)
+}
+
+func (r *sweepRun) waitForSweepSettle(o realapi.SweepObject, state string, upgrading bool) bool {
+	return sweepCleanupBlocked(o.Kind, state) && (r.onHardware() || r.names != nil && upgrading)
+}
+
+func (p *sweepProgress) waitForSweepSettle(o realapi.SweepObject, upgrading bool) (bool, error) {
+	if p.createDeadline.IsZero() {
+		limit := cleanupCreateLimit
+		if upgrading {
+			limit = max(limit, realapi.HardwareUpgradeTimeout())
+		}
+		p.createDeadline = time.Now().Add(limit)
+		log.Printf("sweep: %s %s may still be creating or updating, waiting up to %s for that", o.Kind, o.ID, limit)
+	}
+	return !time.Now().Before(p.createDeadline), fmt.Errorf("%s %q may still be creating or updating", o.Kind, o.ID)
 }
 
 func sweepCleanupBlocked(kind, state string) bool {
@@ -662,6 +746,10 @@ func (r *sweepRun) writeSweepObject(ctx context.Context, o realapi.SweepObject, 
 			return r.clearSweepConsumers(ctx, o, view)
 		}
 	}
+	if !p.deleteSent {
+		log.Printf("sweep: sending DELETE for %s %s in %s", o.Kind, o.ID, cmp.Or(o.Region, r.region))
+	}
+	p.deleteSent = true
 	code, err := r.deleteSweepObject(ctx, o, view.authorizeWrite)
 	return p.deleteAnswer(o, operation, code, err)
 }
@@ -708,13 +796,17 @@ func (p *sweepProgress) deleteAnswer(o realapi.SweepObject, operation string, co
 		return true, nil
 	case sweepSuccess(code):
 		p.deleting = true
+		p.deleteAccepted = true
+		p.retryAccepted = p.retryingTeardown
 		return false, nil
 	case p.deleteConflict:
 		if previousConflict && operation == "" {
 			return true, fmt.Errorf("cluster %s refused its delete and names no operation to cancel (DELETE answered %d)", o.ID, code)
 		}
 		return false, sweepProblem(o, "DELETE", code, nil)
-	case code == http.StatusConflict && (p.retryingTeardown || o.Kind == "file store" || o.Kind == "instance group"):
+	case code == http.StatusConflict && p.retryingTeardown:
+		return false, nil
+	case code == http.StatusConflict && (o.Kind == "file store" || o.Kind == "instance group"):
 		return false, sweepProblem(o, "DELETE", code, nil)
 	default:
 		return true, sweepProblem(o, "DELETE", code, nil)
@@ -779,6 +871,9 @@ func (r *sweepRun) listedUID(o realapi.SweepObject) string {
 func (r *sweepRun) wasBefore(o realapi.SweepObject) bool {
 	o.UID = strings.ToLower(o.UID)
 	exact := r.before[o]
+	if r.verify && o.UID != "" {
+		return exact
+	}
 	o.UID = ""
 	return exact || r.before[o]
 }
@@ -893,31 +988,50 @@ func sweepFileStores(ctx context.Context, r *sweepRun) error {
 	})
 }
 
+func (r *sweepRun) checkSweepDependents(ctx context.Context, o realapi.SweepObject) error {
+	switch o.Kind {
+	case "project":
+		return r.checkProjectEmpty(ctx, o.ID)
+	case "cluster", "instance group":
+		return r.checkOwnerPeerings(ctx, o, r.listedUID(o))
+	default:
+		return nil
+	}
+}
+
+func (r *sweepRun) checkOwnerPeerings(ctx context.Context, o realapi.SweepObject, uid string) error {
+	if uid == "" {
+		return fmt.Errorf("refusing to delete %s %q: the platform did not report its UID", o.Kind, o.ID)
+	}
+	vpcs, err := r.sweepVPCs(ctx, o.Region, o.Project)
+	if err != nil {
+		return fmt.Errorf("refusing to delete %s %q: listing VPCs: %w", o.Kind, o.ID, err)
+	}
+	for _, vpc := range vpcs {
+		if !strings.EqualFold(vpc.OwnerID, uid) {
+			continue
+		}
+		peerings, err := r.sweepVPCPeerings(ctx, o.Region, o.Project, vpc.ID)
+		if err != nil {
+			return fmt.Errorf("refusing to delete %s %q: listing peerings of VPC %q: %w", o.Kind, o.ID, vpc.ID, err)
+		}
+		if len(peerings) != 0 {
+			return fmt.Errorf("refusing to delete %s %q: VPC %q still has peering %q. Remove its peerings and run the sweep again",
+				o.Kind, o.ID, vpc.ID, peerings[0].ID)
+		}
+	}
+	return nil
+}
+
 func sweepPeerings(ctx context.Context, r *sweepRun) error {
-	c := r.meta.Client
 	return r.eachProject(func(project string) error {
-		vpcs, err := r.rows("vpcs", byOffset, func(offset int32, _ *string, limit int32) (int, []byte, error) {
-			got, err := c.ListVPCsWithResponse(ctx, r.region, project,
-				&k0rdent.ListVPCsParams{Offset: &offset, Limit: &limit})
-			if err != nil {
-				return 0, nil, err
-			}
-			return got.StatusCode(), got.Body, nil
-		})
+		vpcs, err := r.sweepVPCs(ctx, r.region, project)
 		if err != nil {
 			return err
 		}
 		var errs []error
 		for _, vpc := range vpcs {
-			rows, err := r.rows("peerings", byToken, func(_ int32, token *string, limit int32) (int, []byte, error) {
-				size := int(limit)
-				got, err := c.ListVPCPeeringsWithResponse(ctx, r.region, project, vpc.ID,
-					&k0rdent.ListVPCPeeringsParams{PageToken: token, PageSize: &size})
-				if err != nil {
-					return 0, nil, err
-				}
-				return got.StatusCode(), got.Body, nil
-			})
+			rows, err := r.sweepVPCPeerings(ctx, r.region, project, vpc.ID)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("peerings of %s: %w", vpc.ID, err))
 				continue
@@ -927,6 +1041,29 @@ func sweepPeerings(ctx context.Context, r *sweepRun) error {
 			}))
 		}
 		return errors.Join(errs...)
+	})
+}
+
+func (r *sweepRun) sweepVPCs(ctx context.Context, region, project string) ([]sweepRow, error) {
+	return r.rows("vpcs", byOffset, func(offset int32, _ *string, limit int32) (int, []byte, error) {
+		got, err := r.meta.Client.ListVPCsWithResponse(ctx, region, project,
+			&k0rdent.ListVPCsParams{Offset: &offset, Limit: &limit})
+		if err != nil {
+			return 0, nil, err
+		}
+		return got.StatusCode(), got.Body, nil
+	})
+}
+
+func (r *sweepRun) sweepVPCPeerings(ctx context.Context, region, project, vpc string) ([]sweepRow, error) {
+	return r.rows("peerings", byToken, func(_ int32, token *string, limit int32) (int, []byte, error) {
+		size := int(limit)
+		got, err := r.meta.Client.ListVPCPeeringsWithResponse(ctx, region, project, vpc,
+			&k0rdent.ListVPCPeeringsParams{PageToken: token, PageSize: &size})
+		if err != nil {
+			return 0, nil, err
+		}
+		return got.StatusCode(), got.Body, nil
 	})
 }
 

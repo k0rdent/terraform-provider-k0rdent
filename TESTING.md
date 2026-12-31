@@ -39,7 +39,7 @@ See [CI path selection](#ci-path-selection) for how PRs select jobs.
 | `make test-fake-cbd-recovery` | Loopback fake API | A stopped `create_before_destroy` replacement with a fixed `create_token` keeps its object | CI timing pending | No platform credential | PRs that select it, and every push and nightly run. The release runs the same cases itself |
 | `make test-kind-stack` | Local kind | The pinned API is available in mock mode | 6 on a cold stack, 1 on a warm stack | Package-read credentials to pull private images | Release candidate setup |
 | `make test-kind-release` | Local kind | API parity, empty upgrade plans and pipeline recovery | Whole-run time pending. One prior-state upgrade took 2.2 minutes on Terraform 1.15.5 | Local stack credentials | Release candidate |
-| `make test-hardware-release` | Confirmed landscape | Pipeline, upgrades and lifecycle. Each step runs on one of the five CLI versions, and `EXTRA_CLI_TESTS=1` repeats the tests on the others | Estimated at 1,970 on three servers and 1,200 on six. The extra tests add 2,790 and 1,440 | Service-account credentials and explicit host confirmation | Before release |
+| `make test-hardware-release` | Confirmed landscape | Pipeline, upgrades, and lifecycle. Each step runs on one of the five CLI versions, and `EXTRA_CLI_TESTS=1` repeats the tests on the others | The required tests take an estimated 1,970 minutes on three servers or 1,200 minutes on six, plus the time for one cluster type upgrade when available. The extra tests add an estimated 2,790 minutes on three servers or 1,440 minutes on six | Service-account credentials and explicit host confirmation | Before release |
 
 CodeQL runs independently of the aggregate `CI` check.
 
@@ -240,7 +240,21 @@ under `RELEASE_PROOF_DIR`.
   9. Storage (`storage`) binds a volume claim through a cluster's kubeconfig
      and runs a pod that mounts it.
   10. The rest (`rest`) runs the remaining landscape workflows. It also grows
-      a worker pool that has a server already.
+      a worker pool that has a server already. Before creating the pool-metadata
+      cluster, it reads the available versions and selects the newest adjacent
+      pair that fits the pool layout. It upgrades after the pool and Node checks.
+      The saved plan must update the cluster in place, and the API recording
+      must show one accepted provider request for that upgrade. The provider
+      waits for the upgrade, then the run checks the bound version, cluster UID and node
+      count, a Ready Node, and an empty plan. The upgrade uses the cluster and
+      server reservation that the pool checks already needed. Running it last
+      on that cluster leaves the earlier checks complete before it starts.
+      When no pair fits, the earlier checks keep their layout and use the
+      newest version from that read.
+      The fake exercises the upgrade when the landscape selects a pair.
+      The release check uses that same version list to verify the receipt's
+      upgrade result and checks that both catalogs name the same cluster type.
+      The receipt and release notes give the reason for a skip.
   11. Early deletes (`pipeline-early-deletes`) destroys clusters while they're
       still creating, each in a check of its own. One is destroyed by the state
       that timed out creating it. Another loses its runner during the create,
@@ -263,13 +277,24 @@ under `RELEASE_PROOF_DIR`.
   volume and a read of its recorded cluster confirms it is gone. In that
   case the early deletes still wait for the servers. `storage` stays failed,
   and the sweep records that it can't verify removal of the workload volume.
+  The same exception applies when `rest` or `upgrade-walkthroughs` fails
+  only creating or deleting a file store. The runner names the store by ID
+  and checks the recorded clusters and instance groups by their scoped API
+  addresses. A remaining server holder, an unreadable address, or servers
+  that remain unavailable stops new cases. After quota and the server pools
+  show the capacity has returned, the main pool and early deletes can proceed.
+  The step and the sweep both stay failed.
   `TestAccPipeline_DeleteWhileCreating` in the extra set does the same check and
   comes after the other extra tests, on one CLI version at a time.
   Nothing else on hardware deletes a cluster or an instance group that's still
   creating or updating. Every cleanup waits up to three hours for it, also in a
   run that was stopped: the failed pipeline and upgrade tests, `rest`,
   `networks`, `storage`, the final sweep and the one that starts a resumed run.
-  What hasn't settled by then stays, and so does one whose state can't be read.
+  A cluster type upgrade uses the provider's update timeout set for the run.
+  For a recorded upgrade in progress, `rest` cleanup and the sweep use that
+  timeout to wait for the cluster to settle. Resume sweeps the recorded
+  cluster before starting a new attempt. What hasn't settled by its deadline stays, and so does a cluster
+  or instance group whose state can't be read.
   The step fails and names it. Destroy it by hand, or run the sweep again, once
   it's active or failed. Only the early deletes don't wait.
 
@@ -308,6 +333,20 @@ under `RELEASE_PROOF_DIR`.
   deleting its first cluster and creating the second. The `rest` step waits
   before creating its second cluster and again before growing the worker pool.
 
+  `rest` changes the labels and taints of a running worker, then adds a second
+  one beside it. If the cluster type allows one worker at most, `rest` empties
+  the pool instead, waits until the old Node is gone, and grows it from zero to
+  one. The new Node has to come with the changed labels and taints. The receipt
+  and the release notes say which of the two growths the run showed.
+
+  `rest` also puts a startup taint on that worker's pool and clears it from the
+  Node, as a controller does once a Node is ready. It watches the Node for a
+  minute, during the pool change and for a minute after it, with one set of
+  cluster credentials. The step fails if the taint is back once the change has
+  reached the Node. It gives a `NOTE` if the platform puts the taint back before
+  Terraform starts, or if the watch can't tell, for example because its reads
+  failed. The receipt and the release notes say which.
+
   A finished test's servers count against the budget until the project's quota
   usage shows that they're off it, whatever the capacity pools have free.
   Without a reported usage, they stay counted. The run stops if the quota still counts them two hours
@@ -345,16 +384,41 @@ under `RELEASE_PROOF_DIR`.
   Failed-create adoption and replacement are proven with the seeded hosts on
   kind and recorded in `kind.json`. The runner sweeps on success and after a
   failed step. Even an override needs a sweep after the last test. The runner
-  records exact names in the proof directory and takes UIDs only from create
-  responses. The records include the region, project and parent. The sweep
-  uses those records for cleanup, including objects absent from lists. A read
+  records exact names, create responses, and a digest of any create token in
+  the proof directory. The records include the region, project and parent. If
+  a create answer is lost, a read of the exact address can recover the UID
+  when the object carries the token from the request. The sweep uses the UID
+  records for cleanup, including objects absent from lists. A read
   right before each write must match the recorded UID. The sweep lists objects
   after cleanup and reports any other `acc-`, `up-terraform-`, `up-tofu-`,
   `tf-live-storage-` or `rapi-hw-` object it finds. It leaves it alone and fails.
-  That includes an object of this run whose create was cut off before its UID
-  was known. Check who owns it and delete it by hand. The final check asks for
+  A create with neither a confirmed answer nor a matching token fails the
+  sweep, even when the object never shows up in the inventory. Use the API audit records to confirm whether that
+  request committed. If it did, confirm the exact scope and UID before
+  deleting the object by hand, and verify that UID is gone. The final check asks for
   every recorded object by its exact scope. A 403 fails the check even if the
   project is gone. A damaged list line fails the sweep.
+
+  With the failed run stopped, use its original `K0RDENT_ENDPOINT` and
+  `RELEASE_PROOF_DIR`. List the receipts, then record the audit evidence for
+  each request you have verified.
+
+  ```sh
+  export HARDWARE_SWEEP_NAMES="$RELEASE_PROOF_DIR/hardware-names"
+  export HARDWARE_SWEEP_RUN="$(jq -er .sweep_run "$RELEASE_PROOF_DIR/hardware-progress.json")"
+  go run ./internal/tools/release hardware-sweep-review
+  go run ./internal/tools/release hardware-sweep-review "$receipt" "$audit_evidence"
+  ```
+
+  Use the receipt printed by the first command and a one-line reference to the
+  audit evidence. Leave the receipt pending if the audit can't confirm that
+  the create never committed or that the object it created is gone. A review
+  lets the sweep continue for that receipt and gives it no permission to delete
+  anything. Resume the required set with `make test-hardware-release FROM=sweep`
+  if the sweep was the first failed step, or use the first failed step as
+  described below. For an interrupted extra run, resume with
+  `make test-hardware-release EXTRA_CLI_TESTS=1`.
+
   Preflight checks the rest walkthrough's baseline and metadata peak against
   node headroom. The rest walkthrough creates and destroys its regular
   cluster, instance group, peering and file store before it starts its
@@ -1765,6 +1829,42 @@ endpoint and CA, the VPCs, both sides of the peering and the SSH lines. The
 platform promises no order for a host's addresses, so those lines count as a
 set. The result says so if their order changed.
 
+For the workload credential and plan timing check, use a healthy
+hardware walkthrough. Record the region, project, ID, and UID from its create
+response. Read the scoped cluster just before and after the credential
+handoff and compare both UIDs with the create UID. Record the handoff's
+request path and check that it is
+`GET /v1/regions/<region>/projects/<project>/compute/clusters/<id>/kubeconfig`
+with that same scope. Keep the downloaded kubeconfig in a private file.
+Compare its endpoint and CA with the workload's and verify the two commands
+return the same `kube-system` namespace UID. Use a context established from
+the created workload independently of the download.
+
+```sh
+kubectl --kubeconfig="$downloaded" get namespace kube-system -o jsonpath='{.metadata.uid}'
+kubectl --context="$verified_workload_context" get namespace kube-system -o jsonpath='{.metadata.uid}'
+```
+
+Use the same CLI and inputs as the walkthrough. Keep the first plan after
+apply and the settled plan, their exit codes and elapsed times. For each saved
+plan, keep its JSON in the private proof directory.
+
+```sh
+plan_exit=0
+"$walkthrough_cli" -chdir="$walkthrough_dir" plan -input=false -detailed-exitcode -out="$plan_file" || plan_exit=$?
+printf 'plan exit %s\n' "$plan_exit"
+if [ "$plan_exit" -eq 0 ] || [ "$plan_exit" -eq 2 ]
+then
+  "$walkthrough_cli" -chdir="$walkthrough_dir" show -json "$plan_file" > "$plan_json"
+fi
+```
+
+Inspect managed changes, drift, and check results even when the plan exits with
+code 0. Compare any
+late values with scoped API reads. Require a quiet plan with the expected
+passing checks within the configured settlement deadline. Record when the
+drift first clears.
+
 An apply gets three times `K0RDENT_OPERATION_TIMEOUT` plus 30 minutes.
 A destroy gets one operation window for each resource in the longest
 chain of deletes, at least three windows, plus 30 minutes. It uses four
@@ -1880,12 +1980,13 @@ records without those lists, it uses the saved total.
 | `REAL_API_CONFIRM` | The endpoint's host, to confirm the landscape |
 | `K0RDENT_REGION`, `K0RDENT_PROJECT` | Where to build. The walkthrough takes them from here, not from what `look/` lists first |
 | `K0RDENT_CLIENT_ID`, `K0RDENT_CLIENT_SECRET` | A service account scoped to the organization, with `compute-admin`, `organizations-viewer` and `iam-viewer` |
-| `REAL_API_CLUSTER_TYPE` | A cluster type in the region with two worker-role pools for the metadata check. For a three-node budget with a standalone control plane, choose two zero-minimum worker pools and a type whose group defaults fit after the cluster workers are released |
+| `REAL_API_CLUSTER_TYPE` | A cluster type in the region with two worker-role pools for the metadata check. For a three-node budget with a standalone control plane, choose two zero-minimum worker pools and a type whose group defaults fit after the cluster workers are released. A type with one worker at most shows growth from zero to one |
 | `REAL_API_VERSION` or `REAL_API_KUBE_CONTEXT` | The landscape's API version, stated, or a kube context to read it from the API's images. The record says which |
 | `REAL_API_LANDSCAPE` | A deployment-specific label for the record, never a host name. Default `hardware`, which is ineligible for merging |
 | `REAL_API_CAPACITY_WAIT` | How many seconds the run waits for free servers before its second cluster and before the growth. Default: 10800 |
 | `REAL_API_ORGANIZATION` | The organization the quota checks read. Default: the first `look/` lists |
 | `REAL_API_ADDRESS_POOL` | A pool that isn't routable. Default: the first active one |
+| `TF_VAR_probe_image` | Image for the peering probe. It needs `sh`, `nc`, and `head`. Set this to use a registry the workload cluster can reach |
 | `REAL_API_BUILD_OFF` | Switches to turn off as well, such as `file_store` when the landscape's storage is down, or `cluster vpc_peering` for a run of the instance group alone. The record lists what they leave uncovered |
 | `REAL_API_KEEP` | `1` leaves everything in place |
 
@@ -1907,7 +2008,8 @@ for two `available` versions to run the upgrade steps.
 Creates a cluster with one worker, connects the `hashicorp/kubernetes`
 provider through `k0rdent_cluster_kubeconfig`, and creates a volume claim
 and a pod that mounts it. Then plans again, expects no changes, and destroys
-everything.
+the pod and claim. It checks that Kubernetes reclaimed the bound volume
+before it destroys the cluster.
 
 ```sh
 LIVE_CONFIRM=api.example.com make live-storage
@@ -1918,13 +2020,23 @@ It needs:
 - A kubeconfig whose server the machine running Terraform can reach
 - A cluster type with a worker pool, and room for one node. `LIVE_WORKERS`
   raises the count
-- A default StorageClass, or one named in `TF_VAR_storage_class_name`
+- `kubectl` and permission to get the bound persistent volume in the
+  workload cluster
 - An image with `sh` the cluster can pull. `TF_VAR_probe_image` names a
   mirror
 - Registry access for `terraform init`, to fetch `hashicorp/kubernetes`
 
 Results go to `.live/storage/results.txt`. `make live-storage-validate`
 checks the configuration without an endpoint and creates nothing.
+
+The class must have the `Delete` reclaim policy. Set
+`TF_VAR_storage_class_name` to name an existing class. Otherwise, the
+hardware storage step checks for a default class and uses it if present.
+If the cluster has none, the run installs a temporary node-local provisioner
+with the `Delete` policy and records the source of the class in its results.
+The fallback requires permission to install the provisioner and its RBAC in
+the workload cluster. Set `REAL_API_STORAGE_PROVISIONER_IMAGE` or
+`REAL_API_STORAGE_HELPER_IMAGE` to use a mirror.
 
 ### `make testacc-real`
 

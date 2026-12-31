@@ -35,6 +35,7 @@ provider         main.go
 provider         main_test.go
 provider         serve_sigterm_*.go
 provider         internal/provider/**
+provider         internal/hardwaremint/**
 provider         internal/tlsconfig/**
 provider         terraform-registry-manifest.json
 provider         testmatrix_enabled.go

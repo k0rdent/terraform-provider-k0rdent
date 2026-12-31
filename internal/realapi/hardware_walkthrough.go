@@ -62,6 +62,17 @@ locals {
 	return root.WriteFile(name, []byte(cfg), 0o600)
 }
 
+func (w walkthroughRun) prepareHardwareConfig(dir string, f *walkthrough.Tfvars) error {
+	w.hw.switches(f, w.mode)
+	if err := errors.Join(w.configureHardwareBaseline(dir, f), raiseTimeouts(dir, getenv("OPERATION_TIMEOUT"))); err != nil {
+		return err
+	}
+	if f.Build["vpc_peering"] && f.Build["security_group"] {
+		return preparePeeringProbe(dir)
+	}
+	return nil
+}
+
 var walkthroughTimeout = regexp.MustCompile(`(?m)^(\s+(?:create|update|delete)\s+= )"([0-9a-z]+)"$`)
 
 // raiseTimeouts gives a hardware run's copy of a walkthrough the run's own time
@@ -353,6 +364,9 @@ func (hw *hwRun) planWalkthrough(pools []k0rdent.ClusterTypeNodePool, budget int
 	}
 	hw.budget = budget
 	hw.layout = PlanPoolWalkthrough(pools, hw.on("cluster"), hw.on("instance_group"), budget)
+	if !hw.claim { // the claim's pod needs its worker all along
+		hw.layout = hw.layout.OrGrowthFromZero(pools)
+	}
 	if hw.layout.Baseline > budget {
 		return fail("hardware walkthrough needs %d nodes, above the %d-node project budget", hw.layout.Baseline, budget)
 	}
@@ -440,6 +454,7 @@ type workerCluster struct {
 	walkthroughRun
 	repo, dir string
 	vars      walkthrough.Tfvars
+	upgrade   hardwareVersionPair
 	layout    poolCheck
 	pools     map[string]*walkthroughPool
 	nodes     *walkthroughNodes
@@ -766,7 +781,16 @@ func (c *workerCluster) create(ctx context.Context) {
 		c.step(ctx, workerInit, nil, tfAction{operation: tfInit})
 		needs = []string{workerInit}
 	}
-	c.step(ctx, workerApply, needs, tfAction{operation: tfApply})
+	c.record(ctx, workerApply, needs, func() error {
+		c.upgrade = c.pinUpgradeSource(ctx, &c.vars, c.layout)
+		if c.upgrade.from != uuid.Nil {
+			if err := c.fillFromShipped(c.dir, c.vars); err != nil {
+				c.runner.failStep(workerApply, err)
+				return err
+			}
+		}
+		return c.apply(ctx, workerApply, c.dir)
+	})
 	c.passed[workerReady] = c.passed[workerApply]
 	if c.claim {
 		c.verify(ctx, claimMade, nil, c.checkClaimMade)
@@ -924,10 +948,27 @@ func (c *workerCluster) checkPhase(ctx context.Context, phase string, needs, nod
 }
 
 func (c *workerCluster) destroy(ctx context.Context) {
+	const claimDelete = claimDestroyed + "-delete"
+	var reclaimErr error
+	if c.mode == hwReal && c.claim && c.passed[claimMade] {
+		reclaimErr = c.reclaimClaim(ctx, claimDelete)
+	}
+	if c.versionUpgradeEnabled() {
+		c.record(ctx, HardwareVersionUpgradeStep, []string{nodeLocalStep}, func() error {
+			return c.upgradeAfterClaim(ctx, reclaimErr)
+		})
+	}
 	c.step(ctx, workerDestroy, nil, tfAction{operation: tfDestroy})
 	if c.claim {
 		c.verify(ctx, claimDestroyed, []string{claimMade, workerDestroy}, func() (string, error) {
-			return claimWentFirst(stepLogs(c.runner.dir, workerDestroy))
+			if reclaimErr != nil {
+				return "", reclaimErr
+			}
+			detail, err := claimWentFirst(stepLogs(c.runner.dir, claimDelete) + stepLogs(c.runner.dir, workerDestroy))
+			if err == nil && c.mode == hwReal {
+				detail += ". The provisioner reclaimed the volume"
+			}
+			return detail, err
 		})
 	}
 	if c.mode == hwReal {
@@ -1042,5 +1083,8 @@ func (w walkthroughRun) applyAndReplan(ctx context.Context, step, dir string) er
 	}
 	const file = "replan.tfplan"
 	defer os.Remove(filepath.Join(dir, file))
-	return w.cleanPlan(ctx, step+replanStepSuffix, dir, file)
+	if err := w.cleanPlan(ctx, step+replanStepSuffix, dir, file); err != nil || step != fullEverything {
+		return err
+	}
+	return w.proveFullWalkthrough(ctx, dir, file)
 }

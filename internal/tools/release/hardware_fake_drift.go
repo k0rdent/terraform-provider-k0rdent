@@ -22,7 +22,7 @@ const (
 var errFakeDriftUnproven = errors.New("the comparison of the fake with the hardware has no pass")
 
 func (r releaseProofRow) restProven() bool {
-	return r.PoolGrowth == proofPassed && r.FakeDrift == proofPassed
+	return r.PoolGrowth == proofPassed && r.FakeDrift == proofPassed && r.verifyClusterTypeUpgrade() == nil
 }
 
 // restComparison reads the verdict and the ID printed by realapi hardware in

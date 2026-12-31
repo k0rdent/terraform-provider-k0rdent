@@ -70,10 +70,8 @@ func (p *pipelineRun) poolsBesideACompanion(start, target int) map[string]map[st
 		}
 		return p.configureScalePools(p.pinClusterTypeVersion(clusterTypeRef), start, target, companions...)
 	}
-	p.pinClusterTypeVersion("/v1/regions/" + accRegion + "/compute/cluster-types/mixed-cpu-gpu")
-	pools := interruptedWriteWorkers(map[string]map[string]int{"cpu-workers": {"node_count": 1}}, start)
-	p.setInterruptedWritePools(pools)
-	return pools
+	template := p.pinClusterTypeVersion("/v1/regions/" + accRegion + "/compute/cluster-types/mixed-cpu-gpu")
+	return p.configureScalePools(template, start, target, "cpu-workers")
 }
 
 func (p *pipelineRun) configureScalePools(template k0rdent.ClusterType, start, target int, companions ...string) map[string]map[string]int {
@@ -109,6 +107,7 @@ func (p *pipelineRun) finishKilledRename(uid, old, display string, pools map[str
 	p.setInterruptedWritePools(pools)
 	out, plan := p.plan("interrupted-update", 0)
 	p.requireActions("interrupted update", plan, "update")
+	p.requireDefaultControlOmitted(plan)
 	requireNoEmptyPoolWarning(t, out)
 	start := p.recorder.mark()
 	p.applyKilled("interrupted-update", http.MethodPatch, p.path)
@@ -131,6 +130,7 @@ func (p *pipelineRun) finishKilledRename(uid, old, display string, pools map[str
 	start = p.recorder.mark()
 	out, plan = recovery.plan("finish-update", 0)
 	recovery.requireActions("update recovery", plan, "update")
+	recovery.requireDefaultControlOmitted(plan)
 	requireNoEmptyPoolWarning(t, out)
 	recovery.apply("finish-update")
 	recovery.requireWrites(start, "recovery write sequence",
@@ -185,6 +185,7 @@ func (p *pipelineRun) emptyPool(uid string, pools map[string]map[string]int) {
 	start := p.recorder.mark()
 	out, plan := p.plan("empty-the-pool", 0)
 	p.requireActions("scale to zero", plan, "update")
+	p.requireDefaultControlOmitted(plan)
 	requireNoEmptyPoolWarning(p.t, out)
 	p.apply("empty-the-pool")
 	p.requireWrites(start, "scale to zero write sequence",

@@ -50,6 +50,9 @@ func (d *hardwareReleaseDriver) cases(ctx context.Context, step releaseStep) ([]
 	}
 	job := *d
 	job.do = maps.Clone(d.do)
+	if step.Step == stepRest || step.Step == stepUpgradeWalkthroughs {
+		job.do[realapi.WalkthroughServerReceipts] = "1"
+	}
 	if step.Step == stepRest {
 		// The lifecycle run plans its own pools within the server budget assigned at
 		// admission.
@@ -181,6 +184,7 @@ func (d *hardwareReleaseDriver) runStep(ctx context.Context, step releaseStep) e
 		command = []string{"live-storage", "LIVE_CONFIRM=" + d.do["REAL_API_CONFIRM"], "LIVE_KEEP=0",
 			"TF_VAR_cluster_type_id=" + hardwareStorageType(d.do)}
 	case stepRest:
+		d.do[realapi.HardwareVersionUpgrade] = "1"
 		command = []string{targetRestReal, "REAL_API_KEEP=0", "REAL_API_BUILD_OFF=", "TF_VAR_worker_counts={}"}
 	default:
 		return fmt.Errorf("no hardware command for %s", step.Step)
@@ -345,7 +349,7 @@ func (d *hardwareReleaseDriver) runMake(ctx context.Context, step releaseStep, a
 		return nil
 	}
 	if step.Step == stepRest {
-		return d.verifyRest(file)
+		return d.verifyRest(ctx, file)
 	}
 	if stage := releaseLogStage(step, args[0]); stage != "" {
 		return d.verifyReleaseTestFile(stage, file, pipeline)
@@ -575,10 +579,16 @@ func requiredReleaseCase(name string, required []string) bool {
 
 const restPoolPrefix = "real/full-everything-pool-"
 
-func (d *hardwareReleaseDriver) verifyRest(file *os.File) error {
+func (d *hardwareReleaseDriver) verifyRest(ctx context.Context, file *os.File) error {
 	growth := proofFailed
 	drift, runID, driftErr := restComparison(file)
-	defer func() { d.caseNote = growth + " " + drift + " " + runID }()
+	shown, shownErr := d.growthShown(ctx, file)
+	cleared, clearedErr := loggedClearedTaint(file)
+	upgrade, upgradeErr := loggedClusterTypeUpgrade(file)
+	defer func() {
+		d.caseNote = strings.Join([]string{growth, drift, runID, cleared, shown}, " ") + "\n" + upgrade
+	}()
+	driftErr = errors.Join(driftErr, shownErr, clearedErr)
 	if driftErr != nil {
 		return driftErr
 	}
@@ -590,15 +600,46 @@ func (d *hardwareReleaseDriver) verifyRest(file *os.File) error {
 	}
 	required := map[string]bool{"create-state": true, "create-nodes": true, "update-apply": true,
 		"update-replan": true, "update-state": true, "update-nodes": true, "grow-apply": true,
-		"grow-replan": true, "grow-state": true, "grow-nodes": true, strings.TrimPrefix(testmatrix.HardwarePoolGrowth, restPoolPrefix): true, "node-local": true}
+		"grow-replan": true, "grow-state": true, "grow-nodes": true, strings.TrimPrefix(testmatrix.HardwarePoolGrowth, restPoolPrefix): true, "node-local": true, clearedTaintResult: true}
 	if err := readPoolResults(file, required); err != nil {
 		return err
 	}
-	if len(required) == 0 || len(required) == 1 && required["node-local"] {
+	if (len(required) == 0 || len(required) == 1 && required["node-local"]) && shown != "" {
 		growth = proofPassed
+	}
+	if len(required) == 0 && shown == "" {
+		return errors.New("rest doesn't say from which size its worker pool grew")
 	}
 	if len(required) != 0 {
 		return fmt.Errorf("%w: rest lacks hardware pool results for %v", errHardwareCapacityInsufficient, slices.Sorted(maps.Keys(required)))
+	}
+	if err := verifyFullWalkthrough(file); err != nil {
+		return err
+	}
+	return upgradeErr
+}
+
+func verifyFullWalkthrough(file io.ReadSeeker) error {
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	required := map[string]bool{
+		"real/" + realapi.HardwareCatalogProof: true,
+		"real/" + realapi.HardwarePeeringProof: true,
+	}
+	lines := bufio.NewScanner(file)
+	lines.Buffer(make([]byte, 64<<10), 4<<20)
+	for lines.Scan() {
+		fields := strings.Fields(lines.Text())
+		if len(fields) >= 2 && required[fields[1]] && fields[0] == "PASS" {
+			delete(required, fields[1])
+		}
+	}
+	if err := lines.Err(); err != nil {
+		return err
+	}
+	if len(required) != 0 {
+		return fmt.Errorf("rest lacks hardware proof for %v", slices.Sorted(maps.Keys(required)))
 	}
 	return nil
 }
@@ -618,6 +659,10 @@ func readPoolResults(file io.Reader, required map[string]bool) error {
 			switch fields[0] {
 			case "PASS":
 				delete(required, step)
+			case realapi.PlatformResult:
+				if step == clearedTaintResult {
+					delete(required, step)
+				}
 			case "SKIP", "FAIL":
 				return fmt.Errorf("rest did not pass %s", fields[1])
 			}

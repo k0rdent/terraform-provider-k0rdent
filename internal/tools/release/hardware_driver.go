@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwaremint"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareset"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
@@ -74,20 +75,25 @@ type hardwareProgress struct {
 }
 
 type hardwareJournalEntry struct {
-	Tier       int       `json:"tier"`
-	Extra      bool      `json:"extra,omitempty"`
-	CLI        string    `json:"cli"`
-	Step       string    `json:"step"`
-	Status     string    `json:"status"`
-	Reason     string    `json:"reason,omitempty"`
-	Duration   string    `json:"duration,omitempty"`
-	ResultAt   time.Time `json:"result_at"`
-	Events     string    `json:"events,omitempty"`
-	Decision   string    `json:"decision,omitempty"`
-	Failure    string    `json:"failure_source,omitempty"`
-	PoolGrowth string    `json:"pool_growth,omitempty"`
-	FakeDrift  string    `json:"fake_drift,omitempty"`
-	Waiting    bool      `json:"waiting_for_hardware,omitempty"`
+	Tier               int       `json:"tier"`
+	Extra              bool      `json:"extra,omitempty"`
+	CLI                string    `json:"cli"`
+	Step               string    `json:"step"`
+	Status             string    `json:"status"`
+	Reason             string    `json:"reason,omitempty"`
+	Duration           string    `json:"duration,omitempty"`
+	ResultAt           time.Time `json:"result_at"`
+	Events             string    `json:"events,omitempty"`
+	Decision           string    `json:"decision,omitempty"`
+	Failure            string    `json:"failure_source,omitempty"`
+	PoolGrowth         string    `json:"pool_growth,omitempty"`
+	ClusterTypeUpgrade string    `json:"cluster_type_upgrade,omitempty"`
+	// GrowthShown records the worker pool growth scenario reported in the receipt.
+	GrowthShown string `json:"growth_shown,omitempty"`
+	// ClearedTaint records the receipt's result for the cleared startup taint check.
+	ClearedTaint string `json:"cleared_taint,omitempty"`
+	FakeDrift    string `json:"fake_drift,omitempty"`
+	Waiting      bool   `json:"waiting_for_hardware,omitempty"`
 }
 
 func startHardwareRelease(ctx context.Context, e env, report io.Writer) error {
@@ -100,6 +106,8 @@ func startHardwareRelease(ctx context.Context, e env, report io.Writer) error {
 		return err
 	}
 	defer releaseLock.Close()
+	driver.do[hardwaremint.FileEnv] = filepath.Join(driver.directory, "hardware-mints")
+	driver.do[hardwaremint.HostEnv] = driver.do["REAL_API_CONFIRM"]
 	clis, err := requiredReleaseCLIs(".github/workflows/ci.yml")
 	if err != nil {
 		return err
@@ -633,7 +641,7 @@ func (d *hardwareReleaseDriver) keepRow(row releaseProofRow) {
 
 func (d *hardwareReleaseDriver) journalEntry(row releaseProofRow, cause error) hardwareJournalEntry {
 	entry := hardwareJournalEntry{CLI: row.CLI, Step: row.Step,
-		Status: row.Status, Reason: row.Reason, PoolGrowth: row.PoolGrowth, FakeDrift: row.FakeDrift, Waiting: row.WaitingForHardware, ResultAt: time.Now().UTC()}
+		Status: row.Status, Reason: row.Reason, PoolGrowth: row.PoolGrowth, ClusterTypeUpgrade: row.ClusterTypeUpgrade, GrowthShown: row.GrowthShown, ClearedTaint: row.ClearedTaint, FakeDrift: row.FakeDrift, Waiting: row.WaitingForHardware, ResultAt: time.Now().UTC()}
 	if !row.started.IsZero() {
 		entry.Duration = time.Since(row.started).Round(time.Millisecond).String()
 	}

@@ -966,6 +966,97 @@
   "reason": "Landscape data: the platform answers it for a failed group and for one whose rules mix IPv4 and IPv6. A VPC's own group had one on one hardware landscape and none on the other. The fake answers it in both cases, which TestAGroupThatMixesAddressFamiliesSaysSo covers, and this run's groups are in neither."
 },
 {
+  "operation": "GET /v1/regions/global/organizations 200",
+  "field": "response $.organizations[].memberCount",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Landscape data: the stage list omits the member count. The OpenAPI listOrganizations description allows identity-only rows for callers without org.settings.read and Organization.MemberCount is optional. The fake's full row sets it in organizationBody (fake/projects.go)."
+},
+{
+  "operation": "GET /v1/regions/global/organizations 200",
+  "field": "response $.organizations[].pendingInviteCount",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Landscape data: the stage list omits the invitation count. The OpenAPI listOrganizations description allows identity-only rows for callers without org.settings.read and Organization.PendingInviteCount is optional. The fake's full row sets it in organizationBody (fake/projects.go)."
+},
+{
+  "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
+  "field": "response $.nodePools[].labels",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Catalog content: the recorded stage head has no default labels. ClusterTypeNodePool.Labels is omitted when unset. nodeLabelsFromAPI (cluster_model.go) reads an absent map as no labels."
+},
+{
+  "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
+  "field": "response $.nodePools[].labels.accelerator",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Catalog content: the recorded stage head has no default labels. NodeLabels is a map with operator-chosen keys; the fake fixture sets accelerator (fake/main.go). nodeLabelsFromAPI (cluster_model.go) passes through the keys present."
+},
+{
+  "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
+  "field": "response $.nodePools[].labels.node.kubernetes.io/gpu",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Catalog content: the recorded stage head has no default labels. NodeLabels permits node.kubernetes.io keys; the fake fixture sets this key (fake/main.go). nodeLabelsFromAPI (cluster_model.go) passes through the keys present."
+},
+{
+  "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
+  "field": "response $.nodePools[].taints",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Catalog content: the recorded stage head has no default taints. ClusterTypeNodePool.Taints is omitted when unset. nodeTaintsFromAPI (cluster_model.go) reads an absent array as no taints."
+},
+{
+  "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
+  "field": "response $.nodePools[].taints[]",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Catalog content: the recorded stage head has no default taints, so it has no NodeTaint objects. nodeTaintsFromAPI (cluster_model.go) iterates only the entries present."
+},
+{
+  "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
+  "field": "response $.nodePools[].taints[].effect",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Catalog content: NodeTaint.Effect is required on each taint, and the recorded stage head has no default taints. nodeTaintsFromAPI (cluster_model.go) reads the effect from entries present."
+},
+{
+  "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
+  "field": "response $.nodePools[].taints[].key",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Catalog content: NodeTaint.Key is required on each taint, and the recorded stage head has no default taints. nodeTaintsFromAPI (cluster_model.go) reads the key from entries present."
+},
+{
+  "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
+  "field": "response $.nodePools[].taints[].value",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Catalog content: NodeTaint.Value may be omitted on a taint without a value, and the recorded stage head has no default taints. nodeTaintsFromAPI (cluster_model.go) reads an absent value as null."
+},
+{
+  "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
+  "field": "response $.nodePools[].labels.node.kubernetes.io/gpu",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Catalog content: the recorded stage versions have no such label. NodeLabels permits node.kubernetes.io keys; the fake fixture sets this key (fake/main.go). nodeLabelsFromAPI (cluster_model.go) passes through the keys present."
+},
+{
+  "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
+  "field": "response $.nodePools[].taints[].value",
+  "side": "fake",
+  "landscape": "hardware",
+  "reason": "Catalog content: the recorded stage version taints carry no value. The OpenAPI NodeTaint description allows omitting value when unset. nodeTaintsFromAPI (cluster_model.go) reads it as null."
+},
+{
+  "operation": "GET /v1/regions/{region}/projects/{project}/compute/instances 200",
+  "field": "response $.instances[].stateMessage",
+  "side": "real",
+  "landscape": "hardware",
+  "reason": "Landscape data: the stage project-wide inventory includes hosts from another cluster. OpenAPI Instance.stateMessage is present only on non-running hosts. The scoped walkthrough samples running hosts, and fakeInstance.body (internal/k0rdent/fake/instances.go) includes the message for a degraded host. The provider reads it as an optional string in instanceEntryOf (internal/provider/datasource_instances.go)."
+},
+{
   "operation": "GET /v1/regions/{region}/projects/{project}/compute/instances 200",
   "field": "response $.instances[].networkConfiguration[].guid",
   "side": "fake",

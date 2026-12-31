@@ -3,12 +3,46 @@ package main
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
+
+func TestStorageRetryLeftoverBlocksAnOverride(t *testing.T) {
+	const volume = `persistent volume "pvc-fixture" still exists after the claim was deleted. Check backing volume "csi-fixture" in the storage system: context deadline exceeded`
+	d := unreadyCreateDriver(t, "   ✗ "+volume, http.StatusNotFound)
+	storage := fixtureStep(stepStorage)
+	failure := d.runMake(t.Context(), storage, []string{"live-storage"}, nil)
+	if !errors.Is(failure, errStorageVolumeLeftover) {
+		t.Fatalf("storage failure = %v", failure)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		steps := fixtureHardwareSteps()
+		rows := passedRows(steps)
+		saved := &rows[slices.Index(steps, storage)]
+		saved.Status, saved.Reason = proofNotProven, unreadyCreateReason
+		l := &landscape{budget: 3, rows: rows, fails: map[string]error{stepStorage: failure}}
+		if err := l.run(t, stepSweep); !errors.Is(err, errStorageVolumeLeftover) {
+			t.Fatalf("resume error = %v", err)
+		}
+		if l.status(stepStorage) != proofFailed {
+			t.Fatalf("storage status = %s, want failed", l.status(stepStorage))
+		}
+		receipt := releaseReceipt{CapacitySource: fixtureCapacitySource,
+			Steps: slices.DeleteFunc(slices.Clone(l.rows), func(row releaseProofRow) bool { return row.Status != proofPassed }),
+			Override: &hardwareOverride{Release: overrideTagFixture, Steps: []hardwareOverrideStep{
+				{releaseStep: storage, Reason: "The storage check failed."},
+			}},
+		}
+		err := verifyHardwareReceipt(receipt, steps, overrideTagFixture, "../../..", false)
+		if l.status(stepSweep) != proofFailed || err == nil {
+			t.Errorf("sweep status = %s, storage override verification = %v", l.status(stepSweep), err)
+		}
+	})
+}
 
 func TestStorageLeftoverAllowsEarlyDeletesOnlyAfterClusterRemoval(t *testing.T) {
 	const volume = `persistent volume "pvc-fixture" still exists after the claim was deleted. Check backing volume "csi-fixture" in the storage system: context deadline exceeded`

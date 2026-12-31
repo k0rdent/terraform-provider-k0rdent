@@ -262,6 +262,29 @@ func checkProjectRoleRun(t *testing.T, sc *scenario) {
 	s.check(t, sc)
 }
 
+// checkOneWorkerRun runs it on a cluster type that allows one worker. The pool is
+// emptied and grown back, and the new Node gets every check of a second worker.
+func checkOneWorkerRun(t *testing.T, sc *scenario) {
+	t.Helper()
+	s := newReservedStandIn(t, sc, 1)
+	sc.run(t)
+	if code := sc.wait(); code != 0 {
+		t.Errorf("a run with one worker at most exited %d:\n%s", code, sc.output())
+	}
+	s.check(t, sc)
+	for _, side := range []string{"fake", "real"} {
+		for _, step := range []string{"update-nodes", "cleared-taint", "empty-apply", "empty-replan", "empty-state", "empty-nodes", "grow-apply", "grow-replan", "grow-state", "grow-nodes", "node-local"} {
+			sc.passed(side + "/full-everything-pool-" + step)
+		}
+	}
+	sc.passed("real/" + growServers)
+	sc.says(`PASS +real/full-everything-pool-empty-nodes .*Nodes \[\]`, `PASS +real/full-everything-pool-grow-nodes .*grow: 0 of 1 observed Nodes retained their UID, 0 still register`,
+		`PASS +real/full-everything-pool-grow-worker .*worker workers grew from 0 to 1 with control-plane at one`)
+	if record := readText(sc.record); !strings.Contains(record, "0 to 1, because no worker pool can hold two nodes") {
+		t.Errorf("the record doesn't name the growth:\n%s", record)
+	}
+}
+
 func (s *reservedStandIn) check(t *testing.T, sc *scenario) {
 	t.Helper()
 	s.mu.Lock()

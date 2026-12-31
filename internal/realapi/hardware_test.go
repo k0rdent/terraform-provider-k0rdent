@@ -148,6 +148,7 @@ func TestHardwareStepsPassedRequiresBothWalkthroughJournals(t *testing.T) {
 //   - a run whose credential has a role on one project reads nothing of the
 //     organization, both recordings hold the same calls, and no cluster or
 //     worker is asked for before a server is free.
+//   - a run on a type with one worker at most empties the pool and grows it back.
 //   - a run stopped while its cluster is being created waits for the cluster
 //     before it deletes it.
 //   - a run killed while it creates stops Terraform, destroys what it made,
@@ -184,6 +185,18 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 		t.Parallel()
 		checkPassingHardwareRun(t, s("pass", "50ms", "5s"))
 	})
+	t.Run("file store refused", func(t *testing.T) {
+		t.Parallel()
+		checkRefusedWalkthroughStore(t, s("file-store-refused", "50ms", "1s"), http.MethodPost)
+	})
+	t.Run("file store stuck deleting", func(t *testing.T) {
+		t.Parallel()
+		sc := s("file-store-stuck", "50ms", "1s")
+		// Keep a cluster, but omit consumers so a failed store destroy
+		// doesn't also keep an instance group on Terraform's graph.
+		sc.off = "instance_group vpc_peering"
+		checkRefusedWalkthroughStore(t, sc, http.MethodDelete)
+	})
 	t.Run("fake drift alone", func(t *testing.T) {
 		t.Parallel()
 		checkDriftDoesNotFailTheRun(t, s("drift", "50ms", "1s"))
@@ -198,6 +211,12 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 		t.Parallel()
 		checkNodeFailureKeepsBaseline(t, s("node-failure", "0s", "1s"))
 	})
+	for _, outcome := range []string{"success", "refused", "failed", "stopped", "one-version", "gpu-chain", "gpu-minlower", "published", "deprecated", "withdrawn", "replaced", "missing-default", "configured-default", "external-upgrade"} {
+		t.Run("version-upgrade/"+outcome, func(t *testing.T) {
+			t.Parallel()
+			checkHardwareVersionUpgrade(t, s("version-"+outcome, "50ms", "1s"), outcome)
+		})
+	}
 	t.Run("control-plane-only", func(t *testing.T) {
 		t.Parallel()
 		checkControlPlaneOnlyHardwareRun(t, s("control-plane-only", "0s", "1s"))
@@ -205,6 +224,22 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 	t.Run("storage claim", func(t *testing.T) {
 		t.Parallel()
 		checkWorkerClusterRun(t, s("storage-claim", "50ms", "1s"))
+	})
+	t.Run("storage without a default class", func(t *testing.T) {
+		t.Parallel()
+		checkTestStorageClass(t, s("storage-class-fallback", "50ms", "1s"), true, false)
+	})
+	t.Run("storage provisioner never ready", func(t *testing.T) {
+		t.Parallel()
+		checkTestStorageClass(t, s("storage-provisioner-unready", "50ms", "1s"), true, true)
+	})
+	t.Run("peering connection fails", func(t *testing.T) {
+		t.Parallel()
+		checkFailedPeeringProbe(t, s("peering-failure", "50ms", "1s"))
+	})
+	t.Run("peering image pull fails", func(t *testing.T) {
+		t.Parallel()
+		checkPeeringPullFailure(t, s("peering-pull-failure", "50ms", "1s"))
 	})
 	t.Run("storage claim refused", func(t *testing.T) {
 		t.Parallel()
@@ -218,13 +253,17 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 		t.Parallel()
 		checkProjectRoleRun(t, s("project-role", "50ms", "1s"))
 	})
+	t.Run("one worker at most", func(t *testing.T) {
+		t.Parallel()
+		checkOneWorkerRun(t, s("one-worker", "50ms", "1s"))
+	})
 	t.Run("stopped while creating", func(t *testing.T) {
 		t.Parallel()
 		checkRunStoppedWhileCreating(t, s("stopped-creating", "400ms", "5s"))
 	})
 	t.Run("separate storage", func(t *testing.T) {
 		t.Parallel()
-		checkSeparateStorageRun(t, s("separate-storage", "50ms", "1s"))
+		checkTestStorageClass(t, s("separate-storage", "50ms", "1s"), false, false)
 	})
 	t.Run("group-only", func(t *testing.T) {
 		t.Parallel()
@@ -250,6 +289,25 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 		t.Parallel()
 		checkFailedHardwareRun(t, s("failed-step", "50ms", "1s"))
 	})
+}
+
+func checkRefusedWalkthroughStore(t *testing.T, sc *scenario, method string) {
+	t.Helper()
+	sc.refuseStore = method
+	sc.prepare(t)
+	list := filepath.Join(sc.dir, "sweep-list")
+	if err := StartHardwareSweep(list, "fixture", sc.landURL); err != nil {
+		t.Fatal(err)
+	}
+	sc.extra = map[string]string{HardwareSweepNames: list, HardwareSweepRun: "fixture"}
+	sc.run(t)
+	if sc.wait() == 0 {
+		t.Fatal("a refused file store passed hardware mode")
+	}
+	sc.says(regexp.QuoteMeta(WalkthroughFileStoreFailure + `file store "`))
+	if _, err := os.Stat(sc.record); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a failed file store wrote release evidence: %v", err)
+	}
 }
 
 func checkNodeFailureKeepsBaseline(t *testing.T, sc *scenario) {
@@ -294,6 +352,71 @@ func checkControlPlaneOnlyHardwareRun(t *testing.T, sc *scenario) {
 	sc.leftNothing()
 }
 
+func TestFullWalkthroughRecordsItsClustersInstances(t *testing.T) {
+	const uid = "22222222-2222-4222-8222-222222222222"
+	const plan = `{
+  "prior_state":{"values":{"root_module":{"resources":[
+    {"address":"k0rdent_kubernetes_cluster.this[0]","values":{"uid":"` + uid + `"}}
+  ]}}},
+  "variables":{"cluster_type":{"value":"test-type"},"cluster_type_version":{"value":"` + uid + `"}},
+  "output_changes":{"cluster_type":{"after":{"id":"test-type","in_use":"version ` + uid + `, pinned",
+    "versions":{"` + uid + `":"version 2, Kubernetes not given"}}}}
+}`
+	for _, tc := range []struct {
+		name   string
+		mode   side
+		build  bool
+		answer string
+		fails  bool
+	}{
+		{"fake cluster", hwFake, true, `{"instances":[{"clusterUuid":"` + uid + `"}]}`, false},
+		{"real cluster", hwReal, true, `{"instances":[{"clusterUuid":"` + uid + `"}]}`, false},
+		{"empty fake cluster list", hwFake, true, `{"instances":[]}`, true},
+		{"empty real cluster list", hwReal, true, `{"instances":[]}`, false},
+		{"networks only", hwFake, false, `{"instances":[]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lists atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v1/regions/global/auth/token":
+					fmt.Fprint(w, `{"access_token":"stand-in-token","expires_in":3600,"token_type":"Bearer"}`)
+				case typePath("test-type") + "/versions":
+					fmt.Fprint(w, `{"versions":[{"versionId":"`+uid+`","status":"available","version":2}]}`)
+				case typePath("test-type") + "/versions/" + uid:
+					fmt.Fprint(w, `{"versionId":"`+uid+`","status":"available","version":2}`)
+				case "/v1/regions/local/projects/p/compute/instances":
+					lists.Add(1)
+					if got := r.URL.Query().Get("clusterUuid"); got != uid {
+						t.Errorf("clusterUuid = %q, want %q", got, uid)
+					}
+					fmt.Fprint(w, tc.answer)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			defer s.Close()
+			dir := t.TempDir()
+			tf := stub(t, dir, "tf", "cat <<'EOF'\n"+plan+"\nEOF")
+			r := &tfRun{dir: dir, bin: testTerraformCLI(t, tf), o: newOutput(io.Discard, io.Discard),
+				env: env(map[string]string{envVar("ENDPOINT"): s.URL, envVar("CLIENT_ID"): "id", envVar("CLIENT_SECRET"): "secret"})}
+			w := walkthroughRun{runner: r, mode: tc.mode, build: map[string]bool{"cluster": tc.build}, pick: walkthrough.Picks{Region: "local", Project: "p"}}
+			if err := w.proveFullWalkthrough(t.Context(), dir, "replan.tfplan"); (err != nil) != tc.fails {
+				t.Errorf("proveFullWalkthrough = %v, want failure %t", err, tc.fails)
+			}
+			var wantReads int32
+			if tc.build {
+				wantReads = 1
+			}
+			if got := lists.Load(); got != wantReads {
+				t.Errorf("made %d cluster instance reads, want %d", got, wantReads)
+			}
+		})
+	}
+}
+
 func checkPassingHardwareRun(t *testing.T, sc *scenario) {
 	t.Helper()
 	sc.start(t)
@@ -302,6 +425,11 @@ func checkPassingHardwareRun(t *testing.T, sc *scenario) {
 	}
 	sc.passed("preflight", "build", "real/look", "real/full-everything-apply", "real/full-everything-replan",
 		"real/full-everything-destroy", "real/look-destroy", "fake drift", "record")
+	for _, side := range []string{"fake", "real"} {
+		sc.passed(side+"/"+HardwareCatalogProof, side+"/"+HardwarePeeringProof)
+		checkPeeringProbeRuleCount(t, sc.read(side, "full-everything-apply.log"))
+	}
+	sc.says("the file store has the requested capacity, an export and matching Terraform reads")
 	checkHardwarePoolSteps(t, sc)
 	sc.says(`real/full-everything(-pool-hosts)?-apply: [0-9]+[sm] so far, still creating k0rdent_`, "nothing left on "+sc.host+" from this run")
 	sc.leftNothing()
@@ -329,7 +457,7 @@ func checkHardwarePoolSteps(t *testing.T, sc *scenario) {
 	if sc.clusterType != "" {
 		sc.passed("real/full-everything-pool-grow-worker")
 	}
-	steps := []string{"create-state", "create-nodes", "update-apply", "update-replan", "update-state", "update-nodes",
+	steps := []string{"create-state", "create-nodes", "update-apply", "update-replan", "update-state", "update-nodes", "cleared-taint",
 		"grow-apply", "grow-replan", "grow-state", "grow-nodes", "node-local-replan", "node-local"}
 	if sc.clusterType == "" {
 		steps = append(steps, "drain-system-apply")
@@ -377,6 +505,7 @@ func checkHardwareRunWithoutShareTypes(t *testing.T, sc *scenario, minimum int) 
 	}
 	checkUnmodifiedHardwareLook(t, sc)
 	sc.says(regexp.QuoteMeta(UpgradeStorageSkip))
+	sc.says("storage not proven because the region reports zero share types")
 	sc.leftNothing()
 	r := checkNoShareTypeRecord(t, sc)
 	for _, line := range strings.Split(sc.output(), "\n") {
@@ -535,6 +664,11 @@ func seedHardwareClusterType(t *testing.T, sc *scenario, minimum int) {
 
 func seedHardwareWorkers(t *testing.T, sc *scenario, minimum, maximum int) {
 	t.Helper()
+	seedHardwareVersions(t, sc, minimum, maximum, 5)
+}
+
+func seedHardwareVersions(t *testing.T, sc *scenario, minimum, maximum, versions int, extra ...map[string]any) {
+	t.Helper()
 	path := sc.landURL + "/v1/regions/us-texas-1/compute/cluster-types"
 	const gpu = "/v1/regions/global/infrastructure/machine-types/gpu"
 	body := map[string]any{
@@ -546,7 +680,7 @@ func seedHardwareWorkers(t *testing.T, sc *scenario, minimum, maximum int) {
 		{"id": "control-plane", "role": "control-plane", "nodeCountMin": 1, "nodeCountMax": 3, "nodeCountDefault": 1, "machineType": gpu},
 	}
 	pools = append(pools, map[string]any{"id": "workers", "role": "worker", "nodeCountMin": minimum, "nodeCountMax": maximum, "nodeCountDefault": 1, "machineType": gpu})
-	body["nodePools"] = pools
+	body["nodePools"] = append(pools, extra...)
 	token, err := sc.mintToken()
 	if err != nil {
 		t.Fatal(err)
@@ -559,7 +693,7 @@ func seedHardwareWorkers(t *testing.T, sc *scenario, minimum, maximum int) {
 		}
 	}
 	post(path, body)
-	for version := 2; version <= 5; version++ {
+	for version := 2; version <= versions; version++ {
 		post(path+"/"+sc.clusterType+"/versions", map[string]string{"status": "available"})
 	}
 }
@@ -690,6 +824,10 @@ func checkHardwareRunAfterLandscapeLoss(t *testing.T, sc *scenario) {
 	sc.start(t)
 	sc.midCreate()
 	sc.stopLand()
+	status, _, err := call("", http.MethodGet, sc.landURL+"/v1/regions", nil)
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("request to stopped stand-in at %s got HTTP %d, error %v, want connection refused", sc.landURL, status, err)
+	}
 	if code := sc.wait(); code == 0 {
 		t.Fatalf("a run whose landscape went away passed:\n%s", sc.output())
 	}
@@ -764,8 +902,10 @@ func TestHardwareReleasesLockForInvalidTiming(t *testing.T) {
 	if code == 0 || !strings.Contains(out, `REAL_API_HEARTBEAT is "invalid"`) {
 		t.Fatalf("invalid heartbeat exited %d with output:\n%s", code, out)
 	}
-	if _, err := os.Stat(lock); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the invalid heartbeat left the hardware lock at %s", lock)
+	if file, err := openHardwareLock(lock, "api.example.com"); err != nil {
+		t.Errorf("the invalid heartbeat left the hardware lock held: %v", err)
+	} else if err := file.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	t.Setenv("REAL_API_HEARTBEAT", "0")
@@ -774,8 +914,10 @@ func TestHardwareReleasesLockForInvalidTiming(t *testing.T) {
 	if code == 0 || !strings.Contains(out, `REAL_API_MINT_PACE is "invalid"`) || strings.Contains(out, "holds") {
 		t.Errorf("the corrected run did not reach the next timing check: exit %d\n%s", code, out)
 	}
-	if _, err := os.Stat(lock); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the invalid mint pace left the hardware lock at %s", lock)
+	if file, err := openHardwareLock(lock, "api.example.com"); err != nil {
+		t.Errorf("the invalid mint pace left the hardware lock held: %v", err)
+	} else if err := file.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -953,10 +1095,12 @@ type scenario struct {
 	dir, repo, record, out, landURL, host string
 	off, clusterType                      string
 	rejectNodes, surprise                 bool
+	refuseStore                           string
 	poolDownloads                         atomic.Int32 // the plan check of the pool cluster comes first, the Node check second
 	extra                                 map[string]string
 	secrets                               map[string]string
 	cmd, land                             *exec.Cmd
+	landProxy                             *httptest.Server
 	done                                  chan int
 }
 
@@ -1008,19 +1152,22 @@ func (sc *scenario) withQuota(t *testing.T) {
 		}
 		return nil
 	}
-	land := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	sc.landProxy = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/v1/regions/global/organizations/org-demo/projects/demo/quota":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprint(w, `{"dimensions":[{"dimension":"node_count","unit":"count","enforced":true,"overLimit":false,"limit":12,"used":0,"headroom":12,"bindingScope":"tenant","scopes":[{"scope":"tenant","targetId":"org-demo","limit":12,"used":0,"headroom":12,"overLimit":false}]}]}`)
+		case r.Method == sc.refuseStore && strings.Contains(r.URL.Path, "/storage/file-stores"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"error":{"code":400,"message":"fixture refused the file store"}}`)
 		case sc.rejectNodes && pool(r) && sc.poolDownloads.Load() > 0:
 			http.Error(w, "Forbidden: do not leak this credential", http.StatusForbidden)
 		default:
 			proxy.ServeHTTP(w, r)
 		}
 	}))
-	t.Cleanup(land.Close)
-	sc.landURL, sc.host = land.URL, strings.TrimPrefix(land.URL, "http://")
+	sc.landURL, sc.host = sc.landProxy.URL, strings.TrimPrefix(sc.landProxy.URL, "http://")
 }
 
 func (sc *scenario) start(t *testing.T) *scenario {
@@ -1045,7 +1192,7 @@ func (sc *scenario) run(t *testing.T) {
 	values := map[string]string{"TF_DATA_DIR": tfdata, envVar("ENDPOINT"): sc.landURL, "REAL_API_CONFIRM": sc.host, "REAL_API_HARDWARE_TEST_LOOPBACK": "1",
 		envVar("REGION"): "us-texas-1", envVar("PROJECT"): "demo", envVar("CLIENT_ID"): sc.secrets["FAKE_CLIENT_ID"],
 		envVar("CLIENT_SECRET"): sc.secrets["FAKE_CLIENT_SECRET"], envVar("POLL_INTERVAL"): sc.poll, "REAL_API_CLUSTER_TYPE": cmp.Or(sc.clusterType, fakePoolMetadataType),
-		"REAL_API_VERSION": "v1.3.0-rc.5", "REAL_API_LANDSCAPE": "stand-in", "REAL_API_HEARTBEAT": "5", "REAL_API_MINT_PACE": "0",
+		"REAL_API_VERSION": "v1.3.0-rc.5", "REAL_API_LANDSCAPE": "stand-in", "REAL_API_HEARTBEAT": "5", "REAL_API_MINT_PACE": "0", "REAL_API_NODE_WAIT": "60",
 		"REAL_API_BUILD_OFF": sc.off, "REAL_API_ORGANIZATION_ID": "org-demo"}
 	maps.Copy(values, sc.extra)
 	sc.cmd.Env = env(values, envVar("API_KEY"), "REAL_API_KUBE_CONTEXT", "REAL_API_ADDRESS_POOL", "REAL_API_KEEP")
@@ -1160,8 +1307,13 @@ func (sc *scenario) passed(steps ...string) {
 
 func (sc *scenario) unlocked() {
 	sc.t.Helper()
-	if _, err := os.Stat(filepath.Join(sc.repo, ".real-api", "hardware", sc.host+".lock")); err == nil {
-		sc.t.Error("the run left its lock")
+	path := filepath.Join(sc.repo, realAPIDir, "hardware", sc.host+".lock")
+	file, err := openHardwareLock(path, sc.host)
+	if err != nil {
+		sc.t.Fatalf("could not take the hardware lock after the run: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		sc.t.Fatal(err)
 	}
 }
 
@@ -1375,9 +1527,17 @@ func (sc *scenario) namesWhatItIs() {
 	}
 }
 
-// stopLand stops the stand-in, as a landscape goes away.
+// stopLand closes the endpoint Terraform uses and stops the fake behind it.
 func (sc *scenario) stopLand() {
-	stopProcess(sc.land)
+	if sc.landProxy != nil {
+		sc.landProxy.CloseClientConnections()
+		sc.landProxy.Close()
+		sc.landProxy = nil
+	}
+	if sc.land != nil {
+		stopProcess(sc.land)
+		sc.land = nil
+	}
 }
 
 func containsAll(have, want []string) bool {
