@@ -294,7 +294,7 @@ func (s legacyRowsServer) ReadResource(ctx context.Context, req *tfprotov6.ReadR
 }
 
 func (s legacyRowsServer) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
-	return s.rows.plan(ctx, s.ProviderServer, req)
+	return s.rows.planRow(ctx, s.ProviderServer, req)
 }
 
 func (s legacyRowsServer) ApplyResourceChange(ctx context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {

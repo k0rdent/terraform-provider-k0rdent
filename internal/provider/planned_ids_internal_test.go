@@ -116,10 +116,14 @@ func TestPlannedRowsDecideWhoLeavesTheObject(t *testing.T) {
 			{does: "drop", mark: later, leave: 1}, {does: "drop", recorded: 1, leave: 1}},
 		"both go, the old one first": {{does: "read"}, {does: "read", mark: later},
 			{does: "drop", recorded: 1, leave: 1, conflict: objectStays}, {does: "drop", mark: later, leave: 1}},
-		"both go without a refresh": {{does: "drop"}, {does: "drop", mark: later, leave: 1}},
-		"two imports, one goes":     {{does: "read"}, {does: "read"}, {does: "drop", leave: 1}, {does: "keep"}},
-		"two imports, one stays":    {{does: "read"}, {does: "read"}, {does: "keep"}, {does: "drop", leave: 1}},
-		"two imports stay":          {{does: "read"}, {does: "read"}, {does: "keep"}, {does: "keep", conflict: twoRowsStay}},
+		"both go without a refresh":   {{does: "drop"}, {does: "drop", mark: later, leave: 1}},
+		"two imports, one goes":       {{does: "read"}, {does: "read"}, {does: "drop", leave: 1}, {does: "keep"}},
+		"two imports, one stays":      {{does: "read"}, {does: "read"}, {does: "keep"}, {does: "drop", leave: 1}},
+		"two imports stay":            {{does: "read"}, {does: "read"}, {does: "keep"}, {does: "keep", conflict: twoRowsSame}},
+		"two rows, the first changes": {{does: "change"}, {does: "keep", conflict: twoRowsStay}},
+		"two rows, the last changes":  {{does: "keep"}, {does: "change", conflict: twoRowsStay}},
+		"three rows, the last goes": {{does: "keep"}, {does: "keep", conflict: twoRowsSame},
+			{does: "drop", leave: 2, conflict: twoRowsStay}},
 		"replacement before the retained row": {{does: "replace"}, {does: "create"},
 			{does: "keep", conflict: twoRowsStay}},
 		"retained row before the replacement":   {{does: "keep"}, {does: "replace", conflict: twoRowsStay}},
@@ -140,8 +144,11 @@ func TestPlannedRowsDecideWhoLeavesTheObject(t *testing.T) {
 				switch s.does {
 				case "read":
 					plans.read(uid, s.mark)
-				case "keep", "replace":
-					conflict = plans.row(id, uid, s.mark, s.does == "keep")
+				case "keep", "change", "replace":
+					conflict = plans.row(id, uid, s.mark, s.does != "replace")
+					if _, settled := plans.settle(uid, s.does != "keep"); settled != noConflict {
+						conflict = settled
+					}
 				case "create":
 					next := id
 					next.id = "n2"
@@ -156,6 +163,34 @@ func TestPlannedRowsDecideWhoLeavesTheObject(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Terraform can plan both rows of an object at once. Only the plan that ends last
+// knows that neither changes, and a late change in either one refuses the plan.
+func TestRowsPlannedAtOnce(t *testing.T) {
+	t.Parallel()
+	const uid = "uid-one"
+	id := plannedID{kind: networkResourceSuffix, region: "r", project: "p", id: "n1"}
+	for name, tc := range map[string]struct {
+		changes [2]bool
+		want    [2]rowConflict
+	}{
+		"neither changes":   {want: [2]rowConflict{noConflict, twoRowsSame}},
+		"the first changes": {changes: [2]bool{true, false}, want: [2]rowConflict{twoRowsStay, twoRowsStay}},
+		"the last changes":  {changes: [2]bool{false, true}, want: [2]rowConflict{noConflict, twoRowsStay}},
+	} {
+		var plans plannedIDs
+		for range 2 {
+			if got := plans.row(id, uid, "", true); got != noConflict {
+				t.Errorf("%s: row = %d before the plan is final", name, got)
+			}
+		}
+		for i, changed := range tc.changes {
+			if _, got := plans.settle(uid, changed); got != tc.want[i] {
+				t.Errorf("%s: plan %d = %d, want %d", name, i, got, tc.want[i])
+			}
+		}
 	}
 }
 

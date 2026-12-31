@@ -230,6 +230,9 @@ func (r *createRecord) saveClusterCreate(ctx context.Context, observed *clusterC
 	if r.TagDigest == "" {
 		r.TagDigest = tokenDigest(observed.token)
 	}
+	if observed.tokenConfigured && observed.token != "" {
+		r.OwnDigest = tokenDigest(observed.token)
+	}
 	if !r.CompletedAt.IsZero() || keep && observed.createdHere && !observed.createSucceeded {
 		r.Execution = observed.firstExecution
 	}

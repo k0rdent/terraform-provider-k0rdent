@@ -7,6 +7,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
@@ -16,6 +17,9 @@ func (r *clusterResource) warnTakeoverRemovals(ctx context.Context, p *plannedCr
 	want := decodeModel[clusterModel](ctx, p.plan.Get, &decoded)
 	if decoded.HasError() {
 		return
+	}
+	if !stillSettling(clusterReadStates, *got) {
+		r.warnPlannedTakeoverSSHUsers(ctx, p, got.Id, diags)
 	}
 	want, decoded = r.claimUpdatePlan(ctx, want)
 	if decoded.HasError() {
@@ -37,6 +41,19 @@ func (r *clusterResource) warnTakeoverRemovals(ctx context.Context, p *plannedCr
 		}
 	}
 	warnTakeoverPoolRemovals(ctx, p, *got, diags)
+}
+
+func (r *clusterResource) warnPlannedTakeoverSSHUsers(ctx context.Context, p *plannedCreate, id string, diags *diag.Diagnostics) {
+	var configured types.Set
+	if p.config.GetAttribute(ctx, path.Root(nameSSHAccess), &configured).HasError() || !configured.IsNull() {
+		return
+	}
+	if target, _, ok := plannedTarget(ctx, r.meta, p.plan); ok {
+		users, reported, _ := r.readSSHAccess(ctx, target, id, configured)
+		if reported {
+			warnKeptTakeoverSSHUsers(ctx, users, diags)
+		}
+	}
 }
 
 func warnTakeoverPoolRemovals(ctx context.Context, p *plannedCreate, got cluster.Observation, diags *diag.Diagnostics) {

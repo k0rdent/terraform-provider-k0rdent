@@ -87,7 +87,8 @@ func (r *clusterResource) claimSSHMatches(ctx context.Context, got, want []k0rde
 }
 
 func (r *clusterResource) claimSSHUserMatches(ctx context.Context, want, have k0rdent.SshUser) (same, compared bool) {
-	if deref(want.Sudo) != deref(have.Sudo) || deref(want.DisplayName) != deref(have.DisplayName) {
+	if want.Sudo != nil && *want.Sudo != deref(have.Sudo) ||
+		want.DisplayName != nil && *want.DisplayName != deref(have.DisplayName) {
 		return false, true
 	}
 	if want.SshPublicKeys == nil {

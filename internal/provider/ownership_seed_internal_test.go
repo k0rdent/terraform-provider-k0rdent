@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
@@ -25,6 +26,8 @@ const (
 	markCreatesSlowly = markerPrefix + "creates-slowly"
 	markDeletesSlowly = markerPrefix + "deletes-slowly"
 	markCreateFails   = markerPrefix + "create-fails " + markerPrefix + "settles-failed"
+
+	failedExpansionCapacity = 2048
 )
 
 // with is the kind's configuration with the attributes of one case.
@@ -90,6 +93,9 @@ func (w *ownedWorld) current() map[string]any {
 		out[adoptUIDAttribute] = foreignUID
 	case ownership.Unnamed:
 		delete(out, "id")
+	}
+	if w.cell.Kind.Name == ownership.FileStore && w.cell.Live == ownership.FailedLater {
+		out[nameCapacityGiB] = failedExpansionCapacity
 	}
 	switch w.cell.Command {
 	case ownership.AdoptOnly, ownership.AdoptOnlyDestroy:
@@ -298,10 +304,14 @@ func (w *ownedWorld) cancelCreate() {
 func (w *ownedWorld) failChange() {
 	w.t.Helper()
 	const failsOnce = "fake-render-fails-once"
-	if w.cell.Kind.Name == ownership.Cluster {
+	switch w.cell.Kind.Name {
+	case ownership.Cluster:
 		w.securityGroup(failsOnce)
 		w.p.must(http.MethodPatch, w.path(), map[string]any{"securityGroups": []any{failsOnce}})
 		w.p.await(w.path(), failedState)
+		return
+	case ownership.FileStore:
+		w.failFileStoreExpansion("expansion-fails-once")
 		return
 	}
 	w.p.showAs(w.uid, func(o map[string]any) {
@@ -313,6 +323,28 @@ func (w *ownedWorld) failChange() {
 			o["executionId"] = "a-later-execution"
 		}
 	})
+}
+
+func (w *ownedWorld) failFileStoreExpansion(name string) {
+	w.t.Helper()
+	w.p.must(http.MethodPatch, w.path(), map[string]any{"displayName": markerPrefix + name})
+	w.p.must(http.MethodPatch, w.path(), map[string]any{"capacityGiB": failedExpansionCapacity})
+	for deadline := time.Now().Add(time.Minute); ; {
+		_, raw := w.p.call(http.MethodGet, w.path(), nil)
+		var store struct {
+			State, StateReason string
+			Operation          struct{ Status string }
+		}
+		if err := json.Unmarshal(raw, &store); err != nil {
+			w.t.Fatal(err)
+		}
+		if store.State == settledState && store.Operation.Status == failedState {
+			break
+		}
+		if time.Now().After(deadline) {
+			w.t.Fatalf("setup: the expansion didn't fail: %s", raw)
+		}
+	}
 }
 
 // unlistedForLong ends the time in which a new subscription may be missing

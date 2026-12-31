@@ -126,6 +126,7 @@ func (r *fileStoreResource) validateConsumerNetwork(n fileStoreConsumerNetworkMo
 }
 
 func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer settleRow(ctx, r.meta, req, resp)
 	defer func() {
 		resp.Diagnostics.Append(fileStoreDecreaseKey.clear(ctx, resp.Private)...)
 		r.planFileStoreName(ctx, req, resp, guardPlan(ctx, r, fileStoreTenantState, req, resp))

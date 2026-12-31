@@ -55,6 +55,7 @@ func TestTagDriftDuringUnfinishedCreate(t *testing.T) {
 				if held, waiting := createEvidenceKeys(t, private); held != uid || waiting == settled {
 					t.Errorf("refresh recorded UID %q and unsettled = %t, want %q and %t", held, waiting, uid, !settled)
 				}
+				r.configure() // Terraform refreshes a row once per walk. This is the next one.
 				if again, held := r.read(state, private); !again.Equal(state) || !bytes.Equal(held, private) {
 					t.Error("a second refresh changed the row again")
 				}

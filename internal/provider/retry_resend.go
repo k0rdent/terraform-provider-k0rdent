@@ -141,9 +141,18 @@ func unanswered(resp *http.Response, err error) bool {
 	return false
 }
 
+type securityGroupTakeoverRulesKey struct{}
+
+// verifyResend checks the write right before sending. The caller has already
+// checked ownership for the first attempt.
 func verifyResend(ctx context.Context, attempt int, method, operation string) error {
 	if attempt > 0 && needsWriteCheck(ctx, method, operation) {
-		return ownershipGate(ctx)
+		if err := ownershipGate(ctx); err != nil {
+			return err
+		}
+	}
+	if check, held := ctx.Value(securityGroupTakeoverRulesKey{}).(writePermit); held && method == http.MethodPatch {
+		return check(ctx)
 	}
 	return nil
 }

@@ -193,7 +193,7 @@ func (r *clusterResource) checkExistingCreate(ctx context.Context, plan tfsdk.Pl
 		return
 	}
 	if !known {
-		warnUnknownClusterKey(id, configuredToken, found.replacementAdvice(), diags)
+		warnUnknownClusterKey(id, configuredToken, movedAdvice(nameCluster, key.from.needsStateRM(a.uid))+"\n\n"+found.replacementAdvice(), diags)
 		return
 	}
 	found.key, found.live = key, createLookup{found: true, uid: a.uid, token: token, state: found.state}

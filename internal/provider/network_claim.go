@@ -20,6 +20,7 @@ func (r *networkResource) finishNetworkClaim(ctx context.Context, target cluster
 		return networkModel{}, ds
 	}
 	refuseDifferentSettings(&ds, nameNetwork, networkFixedSettings(plan, prior)...)
+	plan.TagsAll = r.meta.claimTagsAll(ctx, plan.metadata(), prior.metadata(), &ds)
 	if ds.HasError() {
 		return networkModel{}, ds
 	}

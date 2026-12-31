@@ -97,11 +97,17 @@ func TestAnObjectOfAnEarlierRunGetsTheOpenChanges(t *testing.T) {
 	for _, k := range foundKinds() {
 		k.eachAnswer(t, []string{conflictAnswer}, func(t *testing.T, w *foundCreate) {
 			t.Helper()
+			if k.kind == ownership.Subnet {
+				w.set(map[string]any{nameDisplayName: "wanted"})
+			}
 			w.overtake()
 			done := w.apply()
 			if k.fixed {
 				w.endsWithoutARow(done)
 				containsAll(t, "the refusal", strings.Join(done.applyErrs, "\n"), "another `display_name` than the configuration")
+				if k.kind == ownership.Subnet {
+					w.retryWithEarlierSubnetName(done)
+				}
 				return
 			}
 			if done.failed() {
@@ -114,6 +120,39 @@ func TestAnObjectOfAnEarlierRunGetsTheOpenChanges(t *testing.T) {
 			w.settled()
 		})
 	}
+}
+
+func (w *foundCreate) retryWithEarlierSubnetName(done coreRun) {
+	w.t.Helper()
+	containsAll(w.t, "the refusal", strings.Join(done.applyErrs, "\n"),
+		"Restore the original settings and apply with the same create token")
+	w.set(map[string]any{nameDisplayName: "earlier"})
+	w.p.forget()
+	w.applies()
+	w.holds(w.found)
+	if got := w.sent(); got != "" {
+		w.t.Errorf("the retry sent %q, want nothing", got)
+	}
+}
+
+func TestAnEarlierSubnetKeepsItsOmittedName(t *testing.T) {
+	t.Parallel()
+	k := foundKind{kind: ownership.Subnet, proof: ownership.TokenProof, fixed: true}
+	k.eachAnswer(t, []string{conflictAnswer}, func(t *testing.T, w *foundCreate) {
+		w.overtake()
+		done := w.apply()
+		if done.failed() {
+			t.Fatalf("apply failed: %q %q", done.planErrs, done.applyErrs)
+		}
+		w.holds(w.found)
+		containsAll(t, "the recovery warning", strings.Join(done.applyWarn, "\n"), "its create token matches")
+		if got := w.sent(); got != "create" {
+			t.Errorf("sent %q, want only the create", got)
+		}
+		if got := rowText(t, done.row, nameDisplayName); got != "earlier" {
+			t.Errorf("display_name in state is %q, want earlier", got)
+		}
+	})
 }
 
 // TestAWaitForAFoundObjectThatRunsOutSavesNoRow checks that a timeout leaves

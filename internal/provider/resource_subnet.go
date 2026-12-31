@@ -11,7 +11,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
@@ -55,11 +54,10 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 	resp.Schema = scopedCreateDeleteSchema(ctx, stateHistories[subnetResourceSuffix].version(),
 		"A CIDR block allocated inside a `"+ResourceName(networkResourceSuffix)+
 			"` from a regional AddressPool.\n\n"+
-			"**Every attribute replaces the subnet.** The API offers no update operation, so a "+
-			"change to anything, a display name included, is a destroy and recreate with a new "+
-			"CIDR. `exclude_ranges` is compared as addresses, so writing the same addresses another "+
-			"way is not a change. The API does not report `allocate_gateway`, so after an import "+
-			"that cannot infer it, the first apply records the configured value in place.\n\n"+
+			"The API allocates a new CIDR when a change to a subnet requires replacing it. "+
+			"The provider compares the addresses in `exclude_ranges`, so equivalent spellings don't trigger a change. "+
+			"The API doesn't report `allocate_gateway`. If the provider can't infer it during import, "+
+			"the first apply records the configured value without replacing the subnet.\n\n"+
 			"Subnets created by a cluster are not managed here. They carry a `cluster_id`, "+
 			"and `DELETE` against one answers `409`.\n\n"+
 			"Requires `region` and `project` on the provider.",
@@ -100,10 +98,11 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			subnetGatewayInput: schema.BoolAttribute{
 				Optional: true,
 				Computed: true,
-				Default:  booldefault.StaticBool(false),
 				MarkdownDescription: "Ask the platform to populate `gateway` with the last usable " +
-					"host address. Only takes effect when the AddressPool is routable.",
-				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplaceIf(replaceUnlessUnrecorded, gatewayChange, gatewayChange)},
+					"host address. Only takes effect when the AddressPool is routable. Defaults to `false`. " +
+					"During takeover, leaving this out keeps the existing setting. " +
+					"Set `allocate_gateway = true` to keep the gateway in later plans.",
+				PlanModifiers: []planmodifier.Bool{subnetGatewayDefault{"A managed subnet defaults to no gateway"}, boolplanmodifier.RequiresReplaceIf(replaceUnlessUnrecorded, gatewayChange, gatewayChange)},
 			},
 			nameExcludeRanges: schema.ListAttribute{
 				Optional:    true,
@@ -119,8 +118,8 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 				},
 				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown(), listplanmodifier.RequiresReplaceIf(replaceExcludeRanges, excludesChange, excludesChange)},
 			},
-			nameDisplayName: metadataStringAttribute("Human-friendly name. The API has no update for a subnet, so even this can't change in place.", replaceString...),
-			nameDescription: metadataStringAttribute(descFreeForm, replaceString...),
+			nameDisplayName: subnetMetadataAttribute("Human-friendly name for the subnet."),
+			nameDescription: subnetMetadataAttribute(descFreeForm),
 
 			"cidr": computedResourceString("The allocated block, e.g. `10.0.1.0/24`. Chosen by the "+
 				"platform from the AddressPool and empty until the subnet is `active`.", keepUnlessChanged().onceSettled(subnetStates.settle)),
@@ -137,7 +136,18 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 	declareReplacementGuard(&resp.Schema, subnetTenantState, &resp.Diagnostics)
 }
 
+func subnetMetadataAttribute(description string) schema.StringAttribute {
+	const replace = "Changing or removing this setting requires replacing the subnet."
+	return schema.StringAttribute{
+		Optional:            true,
+		Computed:            true,
+		MarkdownDescription: description + " Left out, a takeover keeps the platform's value. Set it in configuration to keep it in later plans.",
+		PlanModifiers:       []planmodifier.String{subnetMetadataDefault{"A managed subnet clears omitted text"}, stringplanmodifier.RequiresReplaceIf(subnetMetadataRequiresReplace, replace, replace)},
+	}
+}
+
 func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer settleRow(ctx, r.meta, req, resp)
 	defer guardPlan(ctx, r, subnetTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	if req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() {
@@ -259,6 +269,13 @@ func planNewSubnet(ctx context.Context, req resource.ModifyPlanRequest, resp *re
 		if exclusions.IsNull() {
 			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameExcludeRanges), types.ListNull(types.StringType))...)
 		}
+		var configured types.Bool
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(subnetGatewayInput), &configured)...)
+		// The final plan can see a subnet the first plan couldn't. Keep
+		// omitted gateway settings open whenever apply can take one over.
+		if configured.IsNull() && !mayTakeOver(ctx, req.Config, &resp.Diagnostics) {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(subnetGatewayInput), types.BoolValue(false))...)
+		}
 	}
 	var allocate types.Bool
 	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(subnetGatewayInput), &allocate)...)
@@ -292,7 +309,7 @@ func (r *subnetResource) createScoped(ctx context.Context, target clusterTarget,
 		Id:              &key.id,
 		AddressPool:     plan.AddressPool.ValueString(),
 		PrefixLength:    int(plan.PrefixLength.ValueInt64()),
-		AllocateGateway: optionalBool(plan.AllocateGateway),
+		AllocateGateway: new(plan.AllocateGateway.ValueBool()),
 		ExcludeRanges:   excludes,
 		DisplayName:     optionalString(plan.DisplayName),
 		Description:     optionalString(plan.Description),
@@ -325,12 +342,16 @@ func (r *subnetResource) createScoped(ctx context.Context, target clusterTarget,
 		})
 	}
 	create.busy = newBusyRetry(create.operation, r.meta.Wait, r.dependencies(target.region, plan.AddressPool.ValueString())...)
-	finish := nestedCreateFinish(target, plan, nameNetwork, networkID, func(ctx context.Context, target clusterTarget, network, id string) error {
+	createdPlan := plan
+	createdPlan.AllocateGateway = types.BoolValue(*body.AllocateGateway)
+	createdPlan.DisplayName = types.StringPointerValue(body.DisplayName)
+	createdPlan.Description = types.StringPointerValue(body.Description)
+	finish := nestedCreateFinish(target, createdPlan, nameNetwork, networkID, func(ctx context.Context, target clusterTarget, network, id string) error {
 		return r.waitForSettled(ctx, target, network, id, held)
 	}, r.read)
 	finish.keepOnTimeout = keepsOnTimeout(plan.OnCreateTimeout)
 	finish.held = heldCreateOf(held, subnetStates, func(ctx context.Context, got network.Subnet) (subnetModel, diag.Diagnostics) {
-		return heldSubnet(ctx, got, networkID, plan)
+		return heldSubnet(ctx, got, networkID, createdPlan)
 	})
 	// Only a create that finished sets the CIDR.
 	finish.createFailed = func(got subnetModel) bool { return got.CIDR.ValueString() == "" }
@@ -359,6 +380,9 @@ func (r *subnetResource) Read(ctx context.Context, req resource.ReadRequest, res
 }
 
 func (r *subnetResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	if refuseFixedOmissions(ctx, req, &resp.Diagnostics, path.Root(subnetGatewayInput), path.Root(nameDisplayName), path.Root(nameDescription)) {
+		return
+	}
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordUpdatedOwnership(ctx, resp)
 	defer recordUpdatedOptIn(ctx, r.meta, req, resp)
@@ -371,10 +395,6 @@ func (r *subnetResource) Update(ctx context.Context, req resource.UpdateRequest,
 
 func replaceSubnetPool(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
 	resp.RequiresReplace = !sameSubnetPool(ctx, req.State, req.StateValue, req.PlanValue)
-}
-
-func replaceUnlessUnrecorded(_ context.Context, req planmodifier.BoolRequest, resp *boolplanmodifier.RequiresReplaceIfFuncResponse) {
-	resp.RequiresReplace = !req.StateValue.IsNull()
 }
 
 func (r *subnetResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -473,10 +493,10 @@ func subnetFixedSettings(plan subnetModel, excludes *[]string, got network.Subne
 		{path.Root(nameAddressPool), plan.AddressPool.ValueString() == deref(got.AddressPool) ||
 			wantOK && ok && wantRegion == region && wantPool == pool},
 		{path.Root(namePrefixLength), plan.PrefixLength.ValueInt64() == got.PrefixLength},
-		{path.Root(subnetGatewayInput), plan.AllocateGateway.ValueBool() || deref(got.Gateway) == ""},
+		{path.Root(subnetGatewayInput), leftOut(plan.AllocateGateway) || plan.AllocateGateway.ValueBool() || deref(got.Gateway) == ""},
 		{path.Root(nameExcludeRanges), excludes == nil || sameAddresses(*excludes, got.ExcludeRanges)},
-		{path.Root(nameDisplayName), sameAsConfigured(plan.DisplayName, got.DisplayName)},
-		{path.Root(nameDescription), sameAsConfigured(plan.Description, got.Description)},
+		{path.Root(nameDisplayName), leftOut(plan.DisplayName) || sameAsConfigured(plan.DisplayName, got.DisplayName)},
+		{path.Root(nameDescription), leftOut(plan.Description) || sameAsConfigured(plan.Description, got.Description)},
 	}
 }
 

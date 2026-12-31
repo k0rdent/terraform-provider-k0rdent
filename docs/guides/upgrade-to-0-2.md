@@ -136,6 +136,14 @@ Change `node_count` and apply. If the platform finishes the change without the
 new nodes, the apply fails and names the pool. State keeps the count the
 platform has, and the next plan shows the growth again.
 
+### Omitted values in the first plan
+
+Before the first apply, these omitted settings are unknown, so they can't drive
+`count` or `for_each`: `sudo` and `display_name` in `ssh_access`, `display_name`
+and `description` of a subnet, and `evpn.dhcp_enabled`, `infiniband.index0`, and
+`infiniband.ip_over_ib` of a network. Use the input variable that sets the
+field instead.
+
 ### Saved plans and retries
 
 A retry of a saved plan can skip an upgrade that already reached its target

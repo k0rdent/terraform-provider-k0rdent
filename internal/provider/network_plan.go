@@ -60,6 +60,7 @@ func fabricBlocksIn(ctx context.Context, read func(context.Context, path.Path, a
 }
 
 func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer settleRow(ctx, r.meta, req, resp)
 	defer guardPlan(ctx, r, networkTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	target, derived := planScopedID(ctx, req, resp, r.meta, projectScoped(networkResourceSuffix))
@@ -71,7 +72,9 @@ func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 			"Apply refuses changes to `evpn`, `infiniband` or `nvlink` that require replacement before making any updates.",
 	}
 	names := r.names()
-	names.plan(ctx, req, resp, warnOwnedCreate(ctx, r.meta, kind, names.under(""), req, resp))
+	seen := warnOwnedCreate(ctx, r.meta, kind, names.under(""), req, resp)
+	planTakeoverTagsAll(ctx, r.meta, req, resp, seen)
+	names.plan(ctx, req, resp, seen)
 	r.createPlace(target).planLeftovers(ctx, req, resp)
 	if resp.Diagnostics.HasError() {
 		return

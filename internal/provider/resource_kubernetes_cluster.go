@@ -35,6 +35,7 @@ func (r *clusterResource) MoveState(context.Context) []resource.StateMover {
 }
 
 func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer settleRow(ctx, r.meta, req, resp)
 	unmanaged, _ := clusterUnmanagedPoolCountsKey.get(ctx, req.Private)
 	rememberChangedPoolCounts(ctx, req, resp, nameNodeCount, unmanaged)
 	if planOverEmptyRow(ctx, req, resp) {
@@ -100,6 +101,9 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 func planClusterDestroy(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, record createRecord) createRecord {
 	if !req.State.Raw.IsNull() && (req.Plan.Raw.IsNull() || len(resp.RequiresReplace) > 0) {
 		warnOnBusyDestroy(ctx, req.State, record, &resp.Diagnostics)
+	}
+	if !req.State.Raw.IsNull() && (req.Plan.Raw.IsNull() || replacesCluster(ctx, req, resp)) {
+		warnOnAnothersToken(ctx, req, record, &resp.Diagnostics)
 	}
 	resp.Diagnostics.Append(replacesFailedKey.clear(ctx, resp.Private)...)
 	switch {

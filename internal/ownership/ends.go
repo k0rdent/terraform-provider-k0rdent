@@ -123,6 +123,7 @@ var (
 	keeping   = []Command{KeepFailed}
 	binding   = named(VPCSecurityGroups)
 	cluster   = named(Cluster)
+	fileStore = named(FileStore)
 	webhook   = named(Webhook)
 	group     = named(SecurityGroup)
 )
@@ -173,6 +174,7 @@ var endings = []ending{
 	{match{kind: webhook, rows: []Row{NoRow}, lives: []Live{Ready}, proofs: []Proof{NoProof}}, nameRule, End{Succeeds, creates, Bound, New, atPlan(sayAdopt)}},
 	{match{rows: []Row{NoRow}, lives: failures, proofs: proven, commands: keeping}, failedRule, End{Succeeds, "", Bound, Untouched, both(sayFailed)}},
 	{match{rows: []Row{NoRow}, lives: failedCreates, proofs: proven}, failedRule, End{ApplyFails, "", BoundTainted, Untouched, both(sayFailed)}},
+	{match{kind: fileStore, rows: []Row{NoRow}, lives: []Live{FailedLater}, proofs: proven}, takeoverRule, End{Succeeds, updates, Bound, Untouched, quiet}},
 	{match{rows: []Row{NoRow}, lives: failures, proofs: proven}, failedRule, End{ApplyFails, "", Dropped, Untouched, both(sayFailed)}},
 	{match{rows: []Row{NoRow}, proofs: []Proof{UIDLostToken}, kind: Kind.retagged}, takeoverRule, End{Succeeds, updates, Bound, Untouched, quiet}},
 	{match{rows: []Row{NoRow}, proofs: proven, kind: webhook}, takeoverRule, End{Succeeds, rotates, Bound, Untouched, quiet}},
@@ -210,6 +212,7 @@ var endings = []ending{
 	{match{kind: binding, lives: failures}, noRule, End{ApplyFails, binds, Bound, Untouched, quiet}},
 	// Resending the security group's rules retries the failed rule change.
 	{match{kind: group, rows: []Row{ReadyRow}, lives: failures}, noRule, End{Succeeds, updates, Bound, Untouched, quiet}},
+	{match{kind: fileStore, rows: unfailed, lives: []Live{FailedLater}}, noRule, End{Succeeds, updates, Bound, Untouched, atPlan("The last change to the file store failed")}},
 	{match{lives: failures}, failedRule, End{ApplyFails, "", Bound, Untouched, both(sayFailed)}},
 
 	{match{kind: Kind.retagged, proofs: retokened}, uidRule, End{Succeeds, updates, Bound, Untouched, quiet}},

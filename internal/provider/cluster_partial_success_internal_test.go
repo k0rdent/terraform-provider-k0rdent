@@ -63,7 +63,10 @@ func checkPartialCreateResume(t *testing.T, repeatSuccess bool) {
 	}
 	checkLegacyExecution(t, got.plan.private, pendingExecution)
 	checkLegacyExecution(t, got.applied.private, "")
-	checkRefreshSuccessRow(t, got.applied.state, got.applied.private, settledState, held)
+	// The apply proved that the cluster carries the configured token.
+	want := held
+	want.OwnDigest = held.TagDigest
+	checkRefreshSuccessRow(t, got.applied.state, got.applied.private, settledState, want)
 
 	// Carry the actual apply result into a refresh that contradicts the success.
 	p.mu.Lock()
@@ -75,7 +78,7 @@ func checkPartialCreateResume(t *testing.T, repeatSuccess bool) {
 	}
 	run := newProtocolRun(t, p.server(t).URL, clusterResourceSuffix, config, limits)
 	state, private := run.read(got.applied.state, got.applied.private)
-	checkRefreshSuccessRow(t, state, private, failedState, held)
+	checkRefreshSuccessRow(t, state, private, failedState, want)
 	plan := run.plan(state, private)
 	if len(plan.replace) != 0 || recoveryValue(t, plan.state, nameState).IsKnown() {
 		t.Errorf("expected an in-place wait, got replacement paths %v and warnings %v", plan.replace, plan.warnings)

@@ -118,7 +118,7 @@ func (u *clusterUpdate) settleRetag(live string) {
 // recordToken remembers which token the cluster holds, so the next plan
 // doesn't write it again.
 func (u *clusterUpdate) recordToken() {
-	u.record.observeTag(u.h.uid, u.token)
+	u.record.observeOwnToken(u.h.uid, u.token)
 }
 
 func (u *clusterUpdate) confirm(ctx context.Context) bool {

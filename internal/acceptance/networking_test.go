@@ -3,6 +3,7 @@ package acceptance
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 	"testing"
@@ -1093,23 +1094,34 @@ import {
 	}
 }
 
-// Even on a non-routable pool, dropping a recorded true resets the flag
-// to false. The replacement guard must explain the consequence at plan.
+// Even on a non-routable pool, dropping a recorded true plans to reset it
+// to false. Apply must refuse the change before deleting the subnet.
 func TestAccNetworking_SubnetGatewayRemoval(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, countsServed)
-	config := clusterLocalSubnetConfig("acc-no-gateway-net", "acc-no-gateway")
+	const network, name = "acc-no-gateway-net", "acc-no-gateway"
+	config := clusterLocalSubnetConfig(network, name)
 	c := newCLIRun(t)
 	c.write(config)
 	c.destroyOnCleanup()
 	t.Cleanup(func() { c.write(config) })
 	c.must("apply", "-auto-approve")
+	uid := c.heldUID(subnetAddr)
+	deletes := countRequests(t, http.MethodDelete, projectAPIPath("/networking/networks/"+network+"/subnets/"+name))
 	withoutGateway := strings.Replace(config, "  allocate_gateway = true\n", "", 1)
 	c.write(string(hclwrite.Format([]byte(withoutGateway))))
 	out, code := c.runCode("plan", "-detailed-exitcode")
-	if code != 1 || !strings.Contains(out, "Changing `allocate_gateway` would replace") {
-		t.Fatalf("wanted a replacement refusal for allocate_gateway, got exit %d:\n%s", code, out)
+	if code != 2 {
+		t.Fatalf("wanted a plan showing the gateway change, got exit %d:\n%s", code, out)
 	}
+	mustSay(t, "the plan", out, "allocate_gateway", "true -> false", "Apply refuses to remove the omitted setting", "allow_replace = true")
+	c.step("the apply refuses to remove the gateway", 1, "The omitted setting needs a replacement", "apply", "-auto-approve")
+	deletes(0)
+	if got := c.heldUID(subnetAddr); uid == "" || got != uid {
+		t.Fatalf("the refusal changed the subnet row from %q to %q", uid, got)
+	}
+	c.must("destroy", "-auto-approve")
+	deletes(1)
 }
 
 func TestAccNetworking_SubnetPoolSpelling(t *testing.T) {

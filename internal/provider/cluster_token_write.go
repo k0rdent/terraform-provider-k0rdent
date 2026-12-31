@@ -29,6 +29,9 @@ func (u *clusterUpdate) writeToken(ctx context.Context) {
 	tags = keepCreateToken(tags, u.token)
 	patchCtx, sends := countSends(context.WithValue(ctx, clusterTokenPatchKey{}, *tags))
 	written, answer, body, err := u.send(patchCtx, k0rdent.ClusterUpdateRequest{Tags: tags})
+	if written != nil || !neverLanded(*sends, answer, err) {
+		u.record.SentDigest = tokenDigest(u.token)
+	}
 	if written == nil {
 		addAPIError(diags, "write the cluster's create token", answer, body, err)
 		// If the write may have succeeded, read the cluster once. Record the

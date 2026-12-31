@@ -140,10 +140,10 @@ Required:
 
 Optional:
 
-- `display_name` (String) Human-friendly name for this entry. **Constraints:** String length must be at most 255.
+- `display_name` (String) Human-friendly name for this entry. Left out, a takeover keeps the user's current setting. Set it in configuration to keep it in later plans. **Constraints:** String length must be at most 255.
 - `ssh_public_key_refs` (List of String) References to the `ssh_public_key` credentials holding this user's keys, as the platform reports them. Keys given as text are registered as credentials when the cluster or group is created, and read back here. Give references instead of keys to use credentials that already exist. Import fills in the references. **Constraints:** Must hold from 1 to 32 references. Each reference must be the self-link of an `ssh_public_key` credential in this project, as an import reads it.
 - `ssh_public_keys` (List of String) Public keys, each one `authorized_keys` line, allowed to log in as this user. From 1 to 32. The platform accepts `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, `ssh-rsa` of at least 2048 bits, and the `sk-` security-key variants. Kept in the order written. The platform trims leading and trailing whitespace from keys. Use `trimspace(file(...))` to read a key from disk. `file()` keeps the trailing newline. **Constraints:** Must hold from 1 to 32 keys. Each key must be one line with no whitespace at either end, and at most 16384 characters long. Read one from a file with `trimspace(file(...))`.
-- `sudo` (String) A sudo fragment granting this user privileges, such as `ALL=(ALL) NOPASSWD:ALL`. **Constraints:** String length must be at most 4096.
+- `sudo` (String) A sudo fragment granting this user privileges, such as `ALL=(ALL) NOPASSWD:ALL`. Left out, a takeover keeps the user's current setting. Set it in configuration to keep it in later plans. **Constraints:** String length must be at most 4096.
 
 
 <a id="nestedblock--timeouts"></a>

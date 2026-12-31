@@ -98,6 +98,16 @@ func (f foundObject) warn(ds *diag.Diagnostics) {
 	}
 }
 
+// warnUndecided says what apply does with the object if the plan doesn't know the
+// `create_token` or `adopt_uid` yet. The plan is the only place for this advice:
+// a create that Terraform or the provider refuses during the apply doesn't stop
+// the delete at another address.
+func (f foundObject) warnUndecided(ds *diag.Diagnostics) {
+	ds.AddAttributeWarning(path.Root("id"), redactDiagnosticText(fmt.Sprintf("The %s %q already exists", f.kind, f.key.id)), redactDiagnosticText(fmt.Sprintf(
+		"This plan doesn't know the resource's `create_token` or `adopt_uid` yet. If this plan lists a create for it, the apply takes the %s over only if one of them proves that it's its own.\n\n", f.kind)+
+		movedAdvice(f.kind, f.key.from.needsStateRM(f.live.uid))))
+}
+
 // plannedKey is the key of a planned create, as far as the plan knows it. It
 // reports false if nothing can be said yet about an object under its name.
 func plannedKey(ctx context.Context, config tfsdk.Config, id string, derived, tagged bool, ds *diag.Diagnostics) (createKey, bool) {

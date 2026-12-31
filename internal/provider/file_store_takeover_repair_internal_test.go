@@ -1,12 +1,9 @@
 package provider
 
 import (
-	"encoding/json"
 	"fmt"
-	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/ownership"
 )
@@ -16,25 +13,8 @@ import (
 func failedExpansion(t *testing.T, name string) *ownedWorld {
 	t.Helper()
 	w := start(t, ownership.FileStore, ownership.NoRow, ownership.Ready, ownership.UIDProof)
-	w.p.must(http.MethodPatch, w.path(), map[string]any{"displayName": markerPrefix + name})
-	w.p.must(http.MethodPatch, w.path(), map[string]any{"capacityGiB": 2048})
-	for deadline := time.Now().Add(time.Minute); ; {
-		_, raw := w.p.call(http.MethodGet, w.path(), nil)
-		var store struct {
-			State, StateReason string
-			Operation          struct{ Status string }
-		}
-		if err := json.Unmarshal(raw, &store); err != nil {
-			t.Fatal(err)
-		}
-		if store.State == settledState && store.Operation.Status == failedState {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("setup: the expansion didn't fail: %s", raw)
-		}
-	}
-	w.set(map[string]any{nameCapacityGiB: 2048})
+	w.failFileStoreExpansion(name)
+	w.set(map[string]any{nameCapacityGiB: failedExpansionCapacity})
 	w.p.forget()
 	return w
 }

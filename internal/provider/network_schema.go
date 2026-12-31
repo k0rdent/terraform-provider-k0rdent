@@ -7,7 +7,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
@@ -57,7 +56,7 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			nameEVPNFabric: schema.SingleNestedAttribute{
 				Optional:            true,
 				MarkdownDescription: "An Ethernet fabric network. Sets `type` to `evpn`.",
-				PlanModifiers:       []planmodifier.Object{objectplanmodifier.RequiresReplaceIf(evpnRequiresReplace, evpnChange, evpnChange)},
+				PlanModifiers:       []planmodifier.Object{managedEVPNDefaults{"DHCP defaults to false on a managed network"}, objectplanmodifier.RequiresReplaceIf(evpnRequiresReplace, evpnChange, evpnChange)},
 				Attributes: map[string]schema.Attribute{
 					"service_type": schema.StringAttribute{
 						Required:            true,
@@ -76,10 +75,10 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"dhcp_enabled": schema.BoolAttribute{
 						Optional: true,
 						Computed: true,
-						Default:  booldefault.StaticBool(false),
 						MarkdownDescription: "Whether DHCP serves addresses on this network. When the platform " +
 							"reports no value, as for a network created without one, state holds `false`, the " +
-							"fabric's default.",
+							"fabric's default. Left out, a takeover keeps the network's current setting. " +
+							"Set `dhcp_enabled = true` to keep DHCP enabled in later plans.",
 						PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 					},
 					"dns_servers": schema.ListAttribute{

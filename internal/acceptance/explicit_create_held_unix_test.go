@@ -217,11 +217,7 @@ func checkHeldAtAnotherAddress(t *testing.T, k adoptingKind, mode string) {
 		c.must(args...)
 		sent("the second address")
 		requireShared(t, c, k, id, before)
-		out, code := c.runCode(args...)
-		if code != 1 {
-			t.Errorf("the next apply exited %d, want a refusal:\n%s", code, out)
-		}
-		mustSay(t, "the next apply", out, "Two rows in state hold one object", fmt.Sprintf("%q", id), "`terraform state rm`", "This plan was refused")
+		mustSay(t, "the next apply", c.must(args...), "Two addresses in state hold one object", fmt.Sprintf("%q", id), "terraform state rm '<address>'")
 		requireShared(t, c, k, id, before)
 	default:
 		out, code := c.runCode(args...)

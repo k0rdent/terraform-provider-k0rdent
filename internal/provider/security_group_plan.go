@@ -159,6 +159,7 @@ func warnKeptPlannedRules(ctx context.Context, plan tfsdk.Plan, live securitygro
 }
 
 func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer settleRow(ctx, r.meta, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	target, derived := planScopedID(ctx, req, resp, r.meta, projectScoped(securityGroupResourceSuffix))
 	owned := string(k0rdent.SecurityGroupOwnerKindVpc)
@@ -169,13 +170,15 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 		takes: "Apply adopts the security group and updates the rules, display name, description and tags that the configuration sets."}
 	names := r.names()
 	look := names.under("")
-	names.plan(ctx, req, resp, warnOwnedCreate(ctx, r.meta, kind, func(ctx context.Context, target clusterTarget, id string) ownedCreate {
+	seen := warnOwnedCreate(ctx, r.meta, kind, func(ctx context.Context, target clusterTarget, id string) ownedCreate {
 		found := look(ctx, target, id)
 		if got, isGroup := found.object.(*securitygroup.Group); isGroup && got != nil {
 			found.taken = func(diags *diag.Diagnostics) { warnKeptPlannedRules(ctx, resp.Plan, got.Rules, diags) }
 		}
 		return found
-	}, req, resp))
+	}, req, resp)
+	planTakeoverTagsAll(ctx, r.meta, req, resp, seen)
+	names.plan(ctx, req, resp, seen)
 	r.createPlace(target).planLeftovers(ctx, req, resp)
 	warnPlannedRules(ctx, resp)
 	warnCrossDirectionRuleNames(ctx, resp)

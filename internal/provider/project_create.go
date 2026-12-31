@@ -181,6 +181,8 @@ func (r *projectResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 	if known {
 		foundObject{kind: nameProject, key: key, live: live, importID: seen.importID,
 			takes: "Apply adopts the project and updates its display name and description."}.warn(diags)
+	} else if !diags.HasError() {
+		foundObject{kind: nameProject, key: key, live: live}.warnUndecided(diags)
 	}
 	return seen
 }

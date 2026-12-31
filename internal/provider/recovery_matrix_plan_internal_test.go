@@ -17,7 +17,8 @@ func checkRecoveryNoRemovalWarning(t *testing.T, variant string, warnings []stri
 		return
 	}
 	for _, warning := range warnings {
-		if strings.HasPrefix(warning, takeoverRemovalSummary) || strings.Contains(warning, "drops the current signing secret") {
+		if strings.HasPrefix(warning, takeoverRemovalSummary) || strings.HasPrefix(warning, takeoverRuleChangeSummary) ||
+			strings.Contains(warning, "drops the current signing secret") {
 			t.Errorf("rule 2: %s configuration received a removal warning: %s", variant, warning)
 		}
 	}

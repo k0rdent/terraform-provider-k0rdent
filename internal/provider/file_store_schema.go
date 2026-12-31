@@ -115,7 +115,7 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 								"be granted. Ask an operator for read-only access.",
 							Validators: []validator.String{oneOfEnum(k0rdent.ConsumerAccessLevelValues())},
 						},
-						"mount_path": schema.StringAttribute{
+						nameMountPath: schema.StringAttribute{
 							Optional: true,
 							MarkdownDescription: "Advisory mount point, recorded so configuration management on the host has one place to read " +
 								"it from. The platform publishes the mount path. It doesn't mount the store or report drift " +

@@ -109,7 +109,7 @@ The contract makes the users immutable after create ("cannot be changed or remov
 
 ## Create token tag
 
-The token finds a cluster that state doesn't hold. A cluster made before `create_token` was configured carries a per-call token in its tag, so after a lost state the configured token wouldn't find it. When the two differ, the plan writes the configured one. The read keeps only a digest of the platform's token, in private state and in `create_token_digest`. The tag is the provider's, not the user's, so a read leaves it out of `tags`.
+The token finds a cluster that state doesn't hold. A cluster made before `create_token` was configured carries a per-call token in its tag, so after a lost state the configured token wouldn't find it. When the two differ, the plan writes the configured one. The read keeps only a digest of the platform's token, in private state and in `create_token_digest`. Private state also keeps the digest of the token this row last wrote or proved, and of one whose write got no confirmation. A plan that deletes the cluster warns if the tag holds neither (`warnOnAnothersToken`). The tag is the provider's, not the user's, so a read leaves it out of `tags`.
 
 Once a row exists, only the UID decides what may be written or deleted. The token isn't compared again. So another token in the tag, or none, doesn't stop an update or a destroy.
 

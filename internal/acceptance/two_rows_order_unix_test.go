@@ -5,6 +5,8 @@ package acceptance
 import (
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -14,7 +16,7 @@ import (
 const (
 	serialRows      = "-parallelism=1"
 	laterRowError   = "This plan would delete an object that this address keeps"
-	olderRowWarning = "This plan can delete an object that another row keeps"
+	olderRowWarning = "This plan can delete an object that another address keeps"
 )
 
 func TestAccTwoRows_RefusesToDeleteWhatTheOlderRowKeeps(t *testing.T) {
@@ -59,14 +61,38 @@ func TestAccTwoRows_DestroyWithALaterRow(t *testing.T) {
 	}
 }
 
+// TestAccTwoRows_AStoppedReplacementKeepsItsObject stops a replacement after the
+// new row took the object over. The next apply has to drop the old copy alone,
+// also when it plans the copy before it sees the new row.
+func TestAccTwoRows_AStoppedReplacementKeepsItsObject(t *testing.T) {
+	fakeOnly(t, "it stops a replacement that takes an object over against the fake")
+	t.Parallel()
+	for mode, flags := range map[string][]string{"serial": {serialRows}, "parallel": nil} {
+		for _, tc := range orderedRowKinds("acc-row-stay-" + mode) {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				r := stopOrderedReplacement(t, tc, "acc-row-stay-"+mode+"-"+tc.name)
+				gate := r.c.heldUID(securityGroupType + ".gate")
+				r.c.must(append([]string{"apply", "-auto-approve"}, flags...)...)
+				r.requireKept()
+				if rows := r.c.rowsAt(tc.resource + ".test"); len(rows) != 1 {
+					t.Fatalf("the address holds %+v, want one row", rows)
+				}
+				r.requireBoundUID(tc.resource+".test", r.uid)
+				r.c.must(append([]string{"plan", "-detailed-exitcode"}, flags...)...)
+				if got := r.c.heldUID(securityGroupType + ".gate"); got == "" || got != gate {
+					t.Errorf("the other object has UID %q, want %q", got, gate)
+				}
+			})
+		}
+	}
+}
+
 func TestAccTwoRows_AStoppedReplacementStillDestroys(t *testing.T) {
 	fakeOnly(t, "it destroys an object held by a stopped replacement against the fake")
 	t.Parallel()
-	for _, mode := range []string{"serial", "serial-no-refresh", "saved"} {
+	for _, mode := range []string{"plain", "serial", "serial-no-refresh", "saved"} {
 		for _, tc := range orderedRowKinds("acc-row-split-" + mode) {
-			if !testsOrderedDestroy(tc.resource) {
-				continue
-			}
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				t.Parallel()
 				r := stopOrderedReplacement(t, tc, "acc-row-split-"+mode+"-"+tc.name)
@@ -77,6 +103,156 @@ func TestAccTwoRows_AStoppedReplacementStillDestroys(t *testing.T) {
 				r.destroys(mode)
 			})
 		}
+	}
+}
+
+// TestAccTwoRows_TheKeptRowsUpdate checks that updating the new state entry
+// sends no write. It covers ignored settings, targeting, and another provider alias.
+func TestAccTwoRows_TheKeptRowsUpdate(t *testing.T) {
+	fakeOnly(t, "it stops a replacement that takes an object over against the fake")
+	t.Parallel()
+	for _, tc := range orderedRowKinds("acc-row-update") {
+		if tc.resource != networkType && tc.resource != clusterType {
+			continue
+		}
+		address := tc.resource + ".test"
+		const lifecycle = "create_before_destroy = true"
+		for mode, edit := range map[string]struct{ old, new, more, flag string }{
+			"plain":  {},
+			"ignore": {old: lifecycle, new: lifecycle + "\n    ignore_changes = all"},
+			"target": {flag: "-target=" + address},
+			"alias": {old: "  lifecycle {\n    " + lifecycle, new: "  provider = k0rdent.other\n  lifecycle {\n    " + lifecycle,
+				more: "provider \"k0rdent\" {\n  alias = \"other\"\n}\n"},
+		} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				r := stopOrderedReplacement(t, tc, "acc-row-update-"+mode+"-"+tc.name)
+				if edit.old != "" {
+					file := filepath.Join(r.c.dir, "main.tf")
+					whole, err := os.ReadFile(file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// The gate has no provider of its own, so only the kind's block has the alias.
+					at := strings.Index(string(whole), fmt.Sprintf("resource %q", tc.resource))
+					if at < 0 || !strings.Contains(string(whole)[at:], edit.old) {
+						t.Fatalf("no %q in the block:\n%s", edit.old, whole)
+					}
+					writeFile(t, file, formatHCL(edit.more+string(whole)[:at]+strings.Replace(string(whole)[at:], edit.old, edit.new, 1)))
+				}
+				before := len(r.recorder.snapshot())
+				flags := []string{serialRows}
+				if edit.flag != "" {
+					flags = append(flags, edit.flag)
+				}
+				out := r.c.must(append([]string{"plan", "-out=kept.tfplan"}, flags...)...)
+				mustSay(t, "the plan", out, address+" will be updated in-place")
+				r.c.must("apply", serialRows, "kept.tfplan")
+				r.requireKept()
+				for _, request := range r.recorder.snapshot()[before:] {
+					if request.method != http.MethodGet && !strings.HasSuffix(request.path, "/auth/token") {
+						t.Errorf("the update sent %s %s", request.method, request.path)
+					}
+				}
+				r.requireBoundUID(address, r.uid)
+				if rows := r.c.rowsAt(address); len(rows) != 1 {
+					t.Fatalf("the address holds %+v, want one row", rows)
+				}
+				r.c.must(append([]string{"plan", "-detailed-exitcode"}, flags...)...)
+			})
+		}
+	}
+}
+
+// A data source that waits for the new row is read in the apply, as for any
+// update. A resource that takes a value from it can then be replaced.
+func TestAccTwoRows_TheUpdateDefersADataSource(t *testing.T) {
+	fakeOnly(t, "it stops a replacement that takes an object over against the fake")
+	t.Parallel()
+	for _, tc := range orderedRowKinds("acc-row-data") {
+		if tc.resource != networkType {
+			continue
+		}
+		name := "acc-row-data-" + tc.name
+		r := stopOrderedReplacement(t, tc, name, fmt.Sprintf(`
+data %[1]q "later" {
+  id         = %[2]q
+  depends_on = [%[1]s.test]
+}
+
+resource "terraform_data" "follower" {
+  triggers_replace = data.%[1]s.later.display_name
+}
+`, tc.resource, name))
+		out := r.c.must("plan", serialRows)
+		mustSay(t, "the plan", out, olderRowWarning, "terraform_data.follower must be replaced", "a data source with `depends_on` on this address", "first check that the plan replaces nothing else")
+		r.c.must("apply", "-auto-approve", serialRows)
+		r.requireKept()
+		r.c.must("plan", "-detailed-exitcode", serialRows)
+	}
+}
+
+// TestAccTwoRows_TheWarningKeepsTheObject follows the warning's advice for the
+// plans that the new row's update can't help.
+func TestAccTwoRows_TheWarningKeepsTheObject(t *testing.T) {
+	fakeOnly(t, "it stops a replacement that takes an object over against the fake")
+	t.Parallel()
+	for _, tc := range orderedRowKinds("acc-row-warn") {
+		if tc.resource != networkType && tc.resource != clusterType {
+			continue
+		}
+		address := tc.resource + ".test"
+		t.Run(tc.name+"/no-refresh", func(t *testing.T) {
+			t.Parallel()
+			r := stopOrderedReplacement(t, tc, "acc-row-warn-nr-"+tc.name)
+			out := r.c.must("plan", "-refresh=false", serialRows)
+			mustSay(t, "the plan without a refresh", out, olderRowWarning, "If it used `-refresh=false`, plan again without that.")
+			r.c.must("plan", "-out=again.tfplan", serialRows)
+			r.c.must("apply", serialRows, "again.tfplan")
+			r.requireKept()
+			r.requireBoundUID(address, r.uid)
+			r.c.must("plan", "-detailed-exitcode", serialRows)
+		})
+		t.Run(tc.name+"/own-address", func(t *testing.T) {
+			t.Parallel()
+			name := "acc-row-warn-own-" + tc.name
+			r := removeLaterRow(t, tc, name)
+			later := tc
+			later.fields = waitForRowGate(tc.fields)
+			r.c.write(tc.parent + orderedRowGate(name) + orderedRowProofData(r, name) + orderedRowBlock(later, "b", name))
+			out := r.c.must("plan", serialRows)
+			mustSay(t, "the plan that drops the older address", out, olderRowWarning, tc.resource+".a will be destroyed",
+				"If this plan destroys another address", "run `terraform state rm` for the address that this plan destroys")
+			r.c.must("state", "rm", tc.resource+".a")
+			r.c.must("plan", "-detailed-exitcode", serialRows)
+			r.requireKept()
+			r.requireBoundUID(tc.resource+".b", r.uid)
+		})
+		t.Run(tc.name+"/triggers", func(t *testing.T) {
+			t.Parallel()
+			const replaced = "terraform_data.follower will be replaced"
+			r := stopOrderedReplacement(t, tc, "acc-row-warn-tr-"+tc.name, fmt.Sprintf(`
+resource "terraform_data" "follower" {
+  lifecycle {
+    replace_triggered_by = [%s]
+  }
+}
+`, address))
+			mustSay(t, "the plan with a trigger on the address", r.c.must("plan", serialRows), olderRowWarning, replaced,
+				"has this whole address in `replace_triggered_by`", "Name the `id` of this address there instead.")
+			file := filepath.Join(r.c.dir, "main.tf")
+			whole, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, file, strings.Replace(string(whole), "["+address+"]", "["+address+".id]", 1))
+			if out := r.c.must("apply", "-auto-approve", serialRows); strings.Contains(out, replaced) {
+				t.Fatalf("a trigger on the ID replaced the follower:\n%s", out)
+			}
+			r.requireKept()
+			writeFile(t, file, string(whole))
+			r.c.must("plan", "-detailed-exitcode", serialRows)
+		})
 	}
 }
 
@@ -179,11 +355,7 @@ func removeLaterRow(t *testing.T, tc generatedCreateCase, name string) *orderedR
 	r.recordObject(tc.collection, a)
 
 	// Add the proof with b so Terraform hasn't recorded its output yet.
-	base += fmt.Sprintf(`
-resource "terraform_data" "proof" {
-  input = { id = %q, uid = %q, token = %q }
-}
-`, r.id, r.uid, "token-"+name)
+	base += orderedRowProofData(r, name)
 	r.c.write(formatHCL(base + orderedRowBlock(tc, "b", name)))
 	r.c.must("apply", "-auto-approve", serialRows)
 	r.requireBoundUID(a, r.uid)
@@ -195,18 +367,44 @@ resource "terraform_data" "proof" {
 	return r
 }
 
-func stopOrderedReplacement(t *testing.T, tc generatedCreateCase, name string) *orderedRows {
+func orderedRowProofData(r *orderedRows, name string) string {
+	return fmt.Sprintf(`
+resource "terraform_data" "proof" {
+  input = { id = %q, uid = %q, token = %q }
+}
+`, r.id, r.uid, "token-"+name)
+}
+
+func stopOrderedReplacement(t *testing.T, tc generatedCreateCase, name string, more ...string) *orderedRows {
 	t.Helper()
 	r := newOrderedRows(t, tc)
 	address := tc.resource + ".test"
 	r.c.addEnv("TF_VAR_create_token", name)
-	fields := waitForRowGate(tc.fields) + fmt.Sprintf("  id = %q\n  lifecycle {\n    create_before_destroy = true\n  }\n", name)
-	base := tc.parent + orderedRowGate(name) + generatedCreateConfig(tc.resource, name, fields, true)
+	others := strings.Join(more, "")
+	base := orderedReplacementConfig(tc, name, "") + others
 	r.c.write(formatHCL(base))
 	r.c.must("apply", "-auto-approve", serialRows)
 	r.recordObject(tc.collection, address)
+	if needsAdoptUID(tc.resource) {
+		base = orderedReplacementConfig(tc, name, "  "+adoptLine(r.uid)+"\n") + others
+	}
 	leaveSplitDeposed(t, r.c, base, address, "apply", serialRows)
 	return r
+}
+
+// needsAdoptUID reports a kind whose replacement can't prove with a create token
+// that the object at a configured ID is its own.
+func needsAdoptUID(resource string) bool {
+	return slices.Contains([]string{webhookType, instanceGroupType, fileStoreType, projectType}, resource)
+}
+
+func orderedReplacementConfig(tc generatedCreateCase, name, adopt string) string {
+	fields := adopt + waitForRowGate(tc.fields) + "  lifecycle {\n    create_before_destroy = true\n  }\n"
+	base := tc.parent + orderedRowGate(name)
+	if tc.resource == webhookType {
+		return base + webhookAdoptions(name, fields, "test")
+	}
+	return base + generatedCreateConfig(tc.resource, name, fields+fmt.Sprintf("  id = %q\n", name), tc.resource != instanceGroupType)
 }
 
 func (r *orderedRows) recordObject(collection, address string) {
@@ -286,17 +484,20 @@ func (r *orderedRows) requireKept() {
 }
 
 func (r *orderedRows) requireDeletes(want int) {
-	t := r.c.t
-	t.Helper()
+	r.c.t.Helper()
+	if got := r.deletes(); got != want {
+		r.c.t.Errorf("sent %d DELETEs to %s, want %d", got, r.api, want)
+	}
+}
+
+func (r *orderedRows) deletes() int {
 	var got int
 	for _, request := range r.recorder.snapshot() {
 		if request.method == http.MethodDelete && request.path == r.api {
 			got++
 		}
 	}
-	if got != want {
-		t.Errorf("sent %d DELETEs to %s, want %d", got, r.api, want)
-	}
+	return got
 }
 
 func (r *orderedRows) requireNoLaterRowError(out string) {
@@ -312,6 +513,8 @@ func (r *orderedRows) destroys(mode string) {
 	t.Helper()
 	var out string
 	switch mode {
+	case "plain":
+		out = c.must("destroy", "-auto-approve")
 	case "serial":
 		out = c.must("destroy", "-auto-approve", serialRows)
 	case "no-refresh":
@@ -329,7 +532,10 @@ func (r *orderedRows) destroys(mode string) {
 		t.Fatalf("unknown destroy mode %q", mode)
 	}
 	r.requireNoLaterRowError(out)
-	r.requireDeletes(1)
+	// Both rows go. If they go side by side, each may send the delete.
+	if got := r.deletes(); got != 1 && (mode != "plain" || got != 2) {
+		t.Errorf("sent %d DELETEs to %s, want 1", got, r.api)
+	}
 	if status, _, err := readFake(r.api); status != http.StatusNotFound || err != nil {
 		t.Fatalf("destroy left %s reading HTTP %d, %v", r.api, status, err)
 	}

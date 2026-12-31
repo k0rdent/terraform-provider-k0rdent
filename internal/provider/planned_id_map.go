@@ -20,11 +20,17 @@ type plannedIDs struct {
 	// plan of a tainted row comes as a create that doesn't name the row, so its
 	// count stays.
 	unplanned map[plannedID]int
-	// planned closes when a row leaves unplanned, and when undecided is set.
+	// planned closes when the plan of a row comes, and when undecided is set.
 	planned chan struct{}
 	// undecided is set once a create was refused because the plan of another
 	// row didn't come. The walk fails with that, so no later create waits.
 	undecided bool
+	// adoptions has the new addresses that name an object in `adopt_uid`, and
+	// going the rows that this walk removes or replaces, both by UID. present
+	// has the rows whose plan could still become a replacement.
+	adoptions map[string][]namedCreate
+	going     map[string]goingRow
+	present   map[string]goingRow
 }
 
 type plannedID struct {
@@ -54,11 +60,17 @@ type heldRows struct {
 	read, kept, deleted int
 	// A replacement can delete the object without a planned delete.
 	replaced bool
+	// settled counts the kept rows whose plan is final, and changed says that one
+	// of those plans isn't its state.
+	settled int
+	changed bool
 	// moving says that an earlier apply kept one of the rows for the object's sake.
 	moving bool
 	// known is the lowest row count observed by any planned delete, or zero if
 	// no delete was planned.
 	known int
+	// told counts the older rows whose refresh met this object's latest one.
+	told int
 	// left counts deletes that left the object for another row. sent counts
 	// deletes cleared to proceed.
 	left, sent int
@@ -67,6 +79,9 @@ type heldRows struct {
 // seen counts rows observed in this walk. Terraform refreshes either all of
 // these rows or none.
 func (h *heldRows) seen() int { return max(h.read, h.kept+h.deleted) }
+
+// shared says that another row stays beside one of these.
+func (h *heldRows) shared() bool { return h.kept > 1 || h.kept > 0 && h.replaced }
 
 func (u *plannedUse) shared() bool {
 	return u.creates > 1 || u.kept && u.creates > 0
@@ -108,6 +123,13 @@ func (p *plannedIDs) holds(uid string) bool {
 	return rows != nil && rows.seen() > 0
 }
 
+// met is how many rows for the object this walk has met.
+func (p *plannedIDs) met(uid string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.held(uid, "").seen()
+}
+
 // stays reports whether this walk planned a row for the object that isn't
 // deleted, or that a create replaces.
 func (p *plannedIDs) stays(uid string) bool {
@@ -132,6 +154,7 @@ func (p *plannedIDs) others(uid, mark string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if rows := p.held(uid, mark); rows.latest > mark {
+		rows.told++
 		return rows.seen() - 1
 	}
 	return 0
@@ -143,8 +166,11 @@ const (
 	noConflict rowConflict = iota
 	// sharedID is a create that has the row's ID too.
 	sharedID
-	// twoRowsStay is a second row with the same UID that stays or is replaced.
+	// twoRowsStay is a second row with the same UID that stays or is replaced,
+	// if the plan changes, replaces or deletes any row for the object.
 	twoRowsStay
+	// twoRowsSame is twoRowsStay in a plan that changes none of the rows.
+	twoRowsSame
 	// objectGoes flags a planned delete that could remove an object
 	// another row will keep.
 	objectGoes
@@ -160,18 +186,20 @@ const (
 	movingRowGoes
 )
 
-// row records the plan of a row in state that isn't deleted.
+// row records the plan of a row in state that isn't deleted. kept says that its ID
+// stays. settle finds a second row, once it's known what the plan changes.
 func (p *plannedIDs) row(id plannedID, uid, mark string, kept bool) rowConflict {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	use, rows := p.use(id), p.held(uid, mark)
 	use.uid, use.kept, rows.id = uid, kept, id
 	rows.kept++
+	p.wake()
 	switch {
+	case rows.shared():
+		return noConflict
 	case use.shared():
 		return sharedID
-	case rows.kept > 1 || rows.replaced:
-		return twoRowsStay
 	case rows.known > 0 && rows.known < rows.seen():
 		if kept && rows.moving {
 			return movingRowGoes
@@ -230,6 +258,7 @@ func (p *plannedIDs) drop(uid, mark string, recorded int) (leave int, conflict r
 	defer p.mu.Unlock()
 	rows := p.held(uid, mark)
 	rows.deleted++
+	p.wake()
 	known := recorded + 1
 	if rows.latest == mark {
 		known = max(known, rows.seen())
@@ -238,6 +267,8 @@ func (p *plannedIDs) drop(uid, mark string, recorded int) (leave int, conflict r
 		rows.known = known
 	}
 	switch {
+	case rows.shared():
+		conflict = twoRowsStay
 	case rows.kept > 0 && known < rows.seen():
 		conflict = objectGoes
 		if rows.moving {
@@ -256,6 +287,28 @@ func (p *plannedIDs) replanned(uid string) bool {
 	defer p.mu.Unlock()
 	rows := p.rows[uid]
 	return rows != nil && rows.deleted > 0
+}
+
+// settle records the final plan of a row that row recorded. The last row of an
+// object says whether the plan leaves all of them alone.
+func (p *plannedIDs) settle(uid string, changed bool) (plannedID, rowConflict) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rows := p.rows[uid]
+	if rows == nil {
+		return plannedID{}, noConflict
+	}
+	rows.settled++
+	rows.changed = rows.changed || changed
+	switch {
+	case !rows.shared():
+		return rows.id, noConflict
+	case rows.changed || rows.replaced || rows.deleted > 0:
+		return rows.id, twoRowsStay
+	case rows.settled < rows.kept:
+		return rows.id, noConflict
+	}
+	return rows.id, twoRowsSame
 }
 
 type deleteFate uint8
@@ -302,6 +355,7 @@ func (p *plannedIDs) create(id plannedID, replaced string) (shared bool) {
 	use := p.use(id)
 	if prior, planned := p.rows[replaced]; planned && prior.kept > 0 && replaced != "" {
 		prior.kept--
+		prior.settled--
 		prior.replaced = true
 		p.use(prior.id).kept = false
 		if prior.id != id {
@@ -315,6 +369,19 @@ func (p *plannedIDs) create(id plannedID, replaced string) (shared bool) {
 	use.creates++
 	use.fresh = use.fresh || replaced == ""
 	return use.shared()
+}
+
+// replacesBeside reports whether the row that a create replaces has another row
+// for its object, which stays, and where that is. The plan of either row alone
+// couldn't tell, if `-replace` is all that changes.
+func (p *plannedIDs) replacesBeside(replaced string) (plannedID, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rows := p.rows[replaced]
+	if rows == nil || !rows.replaced || !rows.shared() {
+		return plannedID{}, false
+	}
+	return rows.id, true
 }
 
 // exchange follows the new IDs of the replaced rows from this one. It returns
@@ -437,4 +504,70 @@ func (p *plannedIDs) creates(id plannedID) bool {
 	defer p.mu.Unlock()
 	use := p.byID[id]
 	return use != nil && use.creates > 0
+}
+
+// heldRow is a row in state, as the plans of one walk compare it.
+type heldRow struct {
+	plannedID
+
+	uid, mark string
+}
+
+// namedCreate is a planned create at an address that names an object by UID.
+type namedCreate struct {
+	at plannedID
+	// placed is false while the plan doesn't know all of at.
+	placed bool
+}
+
+// goingRow is a row that this plan removes or replaces.
+type goingRow struct {
+	at       plannedID
+	replaced bool
+	// leftover says that the row names its own object in `adopt_uid`, as it does
+	// after a takeover. A new address can have copied that line by accident.
+	leftover bool
+}
+
+// adopts records a new address that names uid, and returns the row that this
+// plan removes the object with, if that plan has come.
+func (p *plannedIDs) adopts(uid string, by namedCreate) (goingRow, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.adoptions == nil {
+		p.adoptions = map[string][]namedCreate{}
+	}
+	p.adoptions[uid] = append(p.adoptions[uid], by)
+	row, goes := p.going[uid]
+	return row, goes
+}
+
+// goes records a row that this plan removes, and returns the new addresses that
+// name its object and were planned before it.
+func (p *plannedIDs) goes(uid string, row goingRow) []namedCreate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.going == nil {
+		p.going = map[string]goingRow{}
+	}
+	p.going[uid] = row
+	return p.adoptions[uid]
+}
+
+// remember records a row that the configuration keeps. Terraform plans it a second
+// time, without its state, if it has to be replaced.
+func (p *plannedIDs) remember(uid string, row goingRow) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.present == nil {
+		p.present = map[string]goingRow{}
+	}
+	p.present[uid] = row
+}
+
+func (p *plannedIDs) remembered(uid string) (goingRow, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	row, met := p.present[uid]
+	return row, met
 }

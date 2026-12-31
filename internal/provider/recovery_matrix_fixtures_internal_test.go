@@ -205,7 +205,9 @@ func recoveryFixture(t *testing.T, n int, kind string, proof ownership.Proof, ph
 	}
 	w := startAt(t, kind, ownership.NoRow, live, proof, n)
 	w.kind.config = maps.Clone(w.kind.config)
-	w.p.keepMarkers = true
+	// A slow subnet create uses a fake marker as its name. This fixture
+	// leaves display_name unset, so do not expose the marker as user text.
+	w.p.keepMarkers = kind != ownership.Subnet || phase != recoveryChanging
 	original := make(map[string]any, len(fields))
 	for _, field := range fields {
 		baseline := field.values[0].value

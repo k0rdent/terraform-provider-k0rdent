@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -23,12 +24,16 @@ func (r *securityGroupResource) reconcileSecurityGroupClaim(ctx context.Context,
 	if ds.HasError() {
 		return prior, ds
 	}
-	md, changed, patchDiags := plan.metadata().takeover(ctx, prior.liveMetadata())
+	live := prior.liveMetadata()
+	plan.TagsAll = r.meta.claimTagsAll(ctx, plan.metadata(), live, &ds)
+	md, changed, patchDiags := plan.metadata().takeover(ctx, live)
 	ds.Append(patchDiags...)
 	rules := plan.takeoverRules(prior)
+	before := rulesRequest(prior)
+	refuseTakeoverRuleOmissions(&ds, before, rules)
 	warnKeptRules(&ds, nameIngress, len(plan.Ingress), len(prior.Ingress))
 	warnKeptRules(&ds, nameEgress, len(plan.Egress), len(prior.Egress))
-	sameRules := rules.Equal(rulesRequest(prior))
+	sameRules := rules.Equal(before)
 	if ds.HasError() || !changed && sameRules {
 		return prior, ds
 	}
@@ -44,6 +49,7 @@ func (r *securityGroupResource) reconcileSecurityGroupClaim(ctx context.Context,
 	}
 	if !sameRules {
 		change.rules = &rules
+		ctx = checkTakeoverRules(ctx, read, before)
 	}
 	rendered := r.patchSecurityGroup(ctx, target, id, change, &ds)
 	if rendered == nil {
@@ -58,6 +64,22 @@ func (r *securityGroupResource) reconcileSecurityGroupClaim(ctx context.Context,
 	return next, ds
 }
 
+// The API replaces both rule lists without a version check. Compare them
+// after the request has credentials, just before the transport sends it.
+func checkTakeoverRules(ctx context.Context, read stateRead[securitygroup.Group], before securitygroup.Rules) context.Context {
+	check := func(ctx context.Context) error {
+		current, _, _, err := read(ctx)
+		if err != nil {
+			return err
+		}
+		if current == nil || !before.Equal(current.Rules) {
+			return errors.New("the security group's rules changed during takeover. Review the current rules and run terraform apply again with the same create_token or adopt_uid")
+		}
+		return nil
+	}
+	return context.WithValue(ctx, securityGroupTakeoverRulesKey{}, writePermit(check))
+}
+
 // takeoverTags is the whole map that a takeover sends for the wanted string
 // tags. The group's other values stay, and so does its create token. A group
 // without one gets the configured token.
@@ -67,19 +89,6 @@ func takeoverTags(live map[string]any, want map[string]string, token string) *ma
 		return tags
 	}
 	return copyWithCreateToken(tags, token, any(token))
-}
-
-// takeoverRules are the rules that a takeover wants the group to have. A
-// direction without a block in the configuration is left out, so it keeps the
-// rules that the last read showed. The API replaces both directions at once.
-func (m securityGroupModel) takeoverRules(live securityGroupModel) securitygroup.Rules {
-	if len(m.Ingress) == 0 {
-		m.Ingress = live.Ingress
-	}
-	if len(m.Egress) == 0 {
-		m.Egress = live.Egress
-	}
-	return rulesRequest(m)
 }
 
 // warnKeptRules names a direction whose rules a takeover keeps because the

@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
@@ -75,6 +76,9 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 // and computes the accompanying tags.
 func (u *clusterUpdate) planTokenTag(ctx context.Context) bool {
 	u.token, u.retag = u.record.withRow(u.prior.UID, u.prior.CreateTokenDigest).tokenTagStale(ctx, u.req.Config)
+	if u.token != "" && u.record.TagDigest == tokenDigest(u.token) {
+		u.record.OwnDigest, u.record.SentDigest = u.record.TagDigest, ""
+	}
 	if !u.retag || !u.plan.TagsAll.IsUnknown() {
 		return true
 	}
@@ -105,6 +109,9 @@ func (u *clusterUpdate) preflight(ctx context.Context) bool {
 }
 
 func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	if sshAccessRecorded(ctx, req.Private) && refuseFixedOmissions(ctx, req, &resp.Diagnostics, path.Root(nameSSHAccess)) {
+		return
+	}
 	if refuseAdoptOnlyReplacement(ctx, req, resp) {
 		return // Keep the current row and ignore the planned values.
 	}

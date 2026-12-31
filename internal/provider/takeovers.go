@@ -18,6 +18,10 @@ var (
 	// leaveObjectKey records how many other rows must release this object
 	// before deleting this row can remove it.
 	leaveObjectKey = privateKey[int]{"leave_object", "that another row has the object"}
+	// sharedObjectKey records that a refresh met another row for the object. The
+	// walk that plans a destroy refreshes nothing, and with `-target` it may not
+	// meet that row at all.
+	sharedObjectKey = privateKey[bool]{"shared_object", "that two rows have the object"}
 	// oldCountKey tells a delete that leaveObjectKey is from an earlier command.
 	oldCountKey = privateKey[bool]{"leave_object_old", "that an earlier refresh counted the rows"}
 	// readByKey names the command that last refreshed a row with leaveObjectKey or

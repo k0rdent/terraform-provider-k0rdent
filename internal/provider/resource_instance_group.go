@@ -182,6 +182,9 @@ func (r *instanceGroupResource) Read(ctx context.Context, req resource.ReadReque
 }
 
 func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	if refuseFixedOmissions(ctx, req, &resp.Diagnostics, path.Root(nameSSHAccess)) {
+		return
+	}
 	defer forgetReadyGroup(ctx, resp)
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordUpdatedOptIn(ctx, r.meta, req, resp)
@@ -280,6 +283,9 @@ func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.P
 	key, known := plannedKey(ctx, config, id, false, false, diags)
 	seen = seenCreate{key: key, undecided: !known, live: live, importID: scopedImportID(target)(id)}
 	if !known {
+		if !diags.HasError() {
+			foundObject{kind: instanceGroupKind, key: key, live: live}.warnUndecided(diags)
+		}
 		return seen
 	}
 	if key.proves(id, live) != "" {

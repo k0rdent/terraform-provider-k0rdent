@@ -10,6 +10,7 @@ import (
 )
 
 func (r *projectResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer settleRow(ctx, r.meta, req, resp)
 	defer func() { r.names().plan(ctx, req, resp, guardPlan(ctx, r, projectTenantState, req, resp)) }()
 	r.planRegion(ctx, req, resp)
 	if resp.Diagnostics.HasError() {

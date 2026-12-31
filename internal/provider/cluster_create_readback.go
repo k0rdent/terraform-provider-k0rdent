@@ -117,6 +117,9 @@ func (c clusterCreate) clusterCreateReadback(ctx context.Context, h heldCluster,
 			users, reported, d = r.readSSHAccess(ctx, h.target, h.id, m.SSHAccess)
 		}
 		ds.Append(d...)
+		if !intent.created && reported && leftOut(plan.SSHAccess) {
+			warnKeptTakeoverSSHUsers(ctx, users, &ds)
+		}
 		if reported && (!noSSHUsers(users) || noSSHUsers(m.SSHAccess)) {
 			m.SSHAccess = users
 		}

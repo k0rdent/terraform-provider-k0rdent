@@ -19,6 +19,7 @@ func TestATakeoverPlanAsksForAMovedBlock(t *testing.T) {
 		for name, warn := range map[string]func(*diag.Diagnostics){
 			"token":      foundObject{kind: nameNetwork, key: createKey{id: "one", token: "t", durableToken: true, hasTags: true, from: row}, live: live}.warn,
 			"adopt_uid":  foundObject{kind: nameNetwork, key: createKey{id: "one", adoptUID: "u1", hasTags: true, from: row}, live: live}.warn,
+			"undecided":  foundObject{kind: nameNetwork, key: createKey{id: "one", hasTags: true, from: row}, live: live}.warnUndecided,
 			"derived ID": foundObject{kind: nameNetwork, key: createKey{id: "one", derived: true, durableToken: true, from: row}, live: createLookup{found: true, uid: "u1", state: "ready"}}.warn,
 			"cluster":    existing{kind: nameCluster, id: "one", state: "ready", key: createKey{from: row}, live: live}.warnTokenMatch,
 		} {

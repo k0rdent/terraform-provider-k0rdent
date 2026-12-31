@@ -36,6 +36,12 @@ func plannedSSHAccess(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, 
 		if user.SSHPublicKeys.IsUnknown() {
 			users[i].SSHPublicKeys = read.SSHPublicKeys
 		}
+		if user.Sudo.IsUnknown() {
+			users[i].Sudo = read.Sudo
+		}
+		if user.DisplayName.IsUnknown() {
+			users[i].DisplayName = read.DisplayName
+		}
 	}
 	result, d := types.SetValueFrom(ctx, sshUserObjectType(), users)
 	diags.Append(d...)
@@ -74,7 +80,7 @@ func (refsByUsername) PlanModifySet(ctx context.Context, req planmodifier.SetReq
 			continue
 		}
 		h, held := byName[name]
-		planned[i] = retainOmittedUserFields(u, c, h, held)
+		planned[i] = retainOmittedUserFields(u, c, h, held, !req.State.Raw.IsNull())
 	}
 	out, d := types.SetValueFrom(ctx, sshUserObjectType(), planned)
 	resp.Diagnostics.Append(d...)
@@ -83,13 +89,23 @@ func (refsByUsername) PlanModifySet(ctx context.Context, req planmodifier.SetReq
 	}
 }
 
-func retainOmittedUserFields(planned, configured, held sshUserModel, hasHeld bool) sshUserModel {
+func retainOmittedUserFields(planned, configured, held sshUserModel, hasHeld, managed bool) sshUserModel {
 	if !hasHeld {
 		held.Credentials = planned.Credentials
 		held.SSHPublicKeys = types.ListNull(types.StringType)
 	}
 	planned.Credentials = inheritOmittedSSHList(planned.Credentials, configured.Credentials, held.Credentials)
 	planned.SSHPublicKeys = inheritOmittedSSHList(planned.SSHPublicKeys, configured.SSHPublicKeys, held.SSHPublicKeys)
+	// Core can carry forward the old value of an optional computed field.
+	// A managed user still plans to clear fields removed from configuration.
+	if managed {
+		if configured.Sudo.IsNull() {
+			planned.Sudo = types.StringNull()
+		}
+		if configured.DisplayName.IsNull() {
+			planned.DisplayName = types.StringNull()
+		}
+	}
 	return planned
 }
 

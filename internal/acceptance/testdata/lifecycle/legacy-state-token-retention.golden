@@ -365,7 +365,7 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     vpc = "vpc-lc-legacy"
-    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-2>"}
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-2>","ownDigest":"<digest-2>"}
     private cluster_unmanaged_pool_counts = {"control-plane":1}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private hosted_control_plane = true
@@ -440,7 +440,7 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     vpc = "vpc-lc-legacy"
-    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-2>"}
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-2>","ownDigest":"<digest-2>"}
     private cluster_unmanaged_pool_counts = {"control-plane":1}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private hosted_control_plane = true
@@ -515,7 +515,7 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     vpc = "vpc-lc-legacy"
-    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-2>"}
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-2>","ownDigest":"<digest-2>"}
     private cluster_unmanaged_pool_counts = {"control-plane":1}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private hosted_control_plane = true

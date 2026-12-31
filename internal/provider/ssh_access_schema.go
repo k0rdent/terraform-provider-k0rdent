@@ -30,6 +30,7 @@ const (
 		"already exist. Import fills in the references."
 	sshSudoDescription        = "A sudo fragment granting this user privileges, such as `ALL=(ALL) NOPASSWD:ALL`."
 	sshDisplayNameDescription = "Human-friendly name for this entry."
+	sshTakeoverField          = " Left out, a takeover keeps the user's current setting. Set it in configuration to keep it in later plans."
 )
 
 func sshUserNestedObject() schema.NestedAttributeObject {
@@ -75,12 +76,14 @@ func sshUserNestedObject() schema.NestedAttributeObject {
 			},
 			"sudo": schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: sshSudoDescription,
+				Computed:            true,
+				MarkdownDescription: sshSudoDescription + sshTakeoverField,
 				Validators:          []validator.String{sshUserString{stringvalidator.LengthAtMost(k0rdent.SshUserSudoMaxLength), "sudo"}},
 			},
 			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: sshDisplayNameDescription,
+				Computed:            true,
+				MarkdownDescription: sshDisplayNameDescription + sshTakeoverField,
 				Validators:          []validator.String{sshUserString{stringvalidator.LengthAtMost(k0rdent.SshUserDisplayNameMaxLength), nameDisplayName}},
 			},
 		},

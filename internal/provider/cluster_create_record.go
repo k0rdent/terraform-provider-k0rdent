@@ -18,7 +18,12 @@ type createRecord struct {
 	CompletedAt time.Time `json:"completedAt,omitzero"`
 	Cancelled   bool      `json:"cancelled,omitempty"`
 	TokenSent   bool      `json:"tokenSent,omitempty"`
-	TagDigest   string    `json:"tagDigest,omitempty"`
+	// TagDigest is the token the last read showed, whoever wrote it.
+	TagDigest string `json:"tagDigest,omitempty"`
+	// OwnDigest is the configured token this row last wrote or proved, and
+	// SentDigest one whose write may have landed without a confirmation.
+	OwnDigest  string `json:"ownDigest,omitempty"`
+	SentDigest string `json:"sentDigest,omitempty"`
 }
 
 func loadCreateRecord(ctx context.Context, private privateState, held string) createRecord {
@@ -190,6 +195,22 @@ func (r *createRecord) observeTag(uid, token string) {
 	if uid != "" && r.UID == uid {
 		r.TagDigest = tokenDigest(token)
 	}
+}
+
+func (r *createRecord) observeOwnToken(uid, token string) {
+	r.observeTag(uid, token)
+	if uid != "" && r.UID == uid && token != "" {
+		r.OwnDigest, r.SentDigest = tokenDigest(token), ""
+	}
+}
+
+// carriesAnother reports that the last read showed a token other than the ones
+// this row wrote. A row that wrote none, and a removed tag, prove nothing.
+func (r createRecord) carriesAnother() bool {
+	if r.OwnDigest == "" || r.TagDigest == "" || r.TagDigest == tokenDigest("") {
+		return false
+	}
+	return r.TagDigest != r.OwnDigest && r.TagDigest != r.SentDigest
 }
 
 func (r createRecord) recoversUnattended(onCreateTimeout types.String) bool {
