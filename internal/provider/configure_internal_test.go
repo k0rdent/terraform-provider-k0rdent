@@ -184,7 +184,7 @@ func TestConfigureRejectsUnknownAttributesByName(t *testing.T) {
 	t.Parallel()
 
 	_, schema := providerSchema(t)
-	for _, name := range []string{"endpoint", "region", "project", "adopt_only"} {
+	for _, name := range []string{"endpoint", "region", "project"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 

@@ -54,7 +54,6 @@ func (r *vpcSecurityGroupsResource) scopedDefaultGroup(ctx context.Context, vpc,
 }
 
 func (r *vpcSecurityGroupsResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	warnHeldVPCWrite(ctx, r.meta, req, resp, localVPC)
 	if resp.Diagnostics.HasError() {

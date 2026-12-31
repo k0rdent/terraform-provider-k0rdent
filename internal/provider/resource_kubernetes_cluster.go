@@ -40,7 +40,6 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	if planOverEmptyRow(ctx, req, resp) {
 		return
 	}
-	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	ctx = withClusterPlanRead(ctx)
 	ctx = withPoolCatalogPlanRead(ctx)
 	if r.planAdoptOnly(ctx, req, resp) {

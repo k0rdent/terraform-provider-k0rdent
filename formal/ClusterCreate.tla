@@ -2,7 +2,7 @@
 EXTENDS Naturals
 
 CONSTANTS Plant, RecoveryTransport, PersistentFailure, ChangeFails, CheckPlans
-ASSUME /\ Plant \in {"none", "orphan", "duplicate", "convergence", "skip-confirm-uid", "skip-early-guard",
+ASSUME /\ Plant \in {"none", "orphan", "duplicate", "convergence", "skip-confirm-uid",
                      "hold-untransferred", "keep-admitted-after-rejection", "keep-foreign-readback", "keep-answered-refusal", "skip-catalog",
                      "skip-scale", "scale-any-uid", "scale-drops-token", "stopped-takeover-keeps-row", "refuse-stopped-takeover",
                      "retry-sends-first", "tainted-drops-uid", "destroy-any-uid", "late-create-is-own", "tokenless-sends-first",
@@ -33,15 +33,13 @@ vars == <<phase, remote, candidate, held, recovery, outstanding, remaining, read
 FollowUp(p) == IF "followUp" \in DOMAIN p THEN p.followUp ELSE "ordinary"
 WithFollowUp(p, mode) ==
     [field \in DOMAIN p \cup {"followUp"} |-> IF field = "followUp" THEN mode ELSE p[field]]
-TokenlessPlan == WithFollowUp([provider |-> FALSE, path |-> "create", pools |-> FirstPools], "tokenless")
+TokenlessPlan == WithFollowUp([path |-> "create", pools |-> FirstPools], "tokenless")
 Tokenless == FollowUp(plan) \in {"tokenless", "replacement"}
 \* The create after a replacement makes the trace's second cluster. "replacement"
 \* follows a tainted create that had no token, "renewed" a failed one that had one.
 Renewed(p) == FollowUp(p) \in {"replacement", "renewed"}
 KeepRenewed(p) == IF FollowUp(plan) = "renewed" THEN WithFollowUp(p, "renewed") ELSE p
 
-\* The deferred provider guard sees errors from earlier checks, including
-\* planAdoptOnly's tainted create. It runs even on null plan or state.
 \* replaced-adoption means refresh already saw a different UID under the
 \* held ID. Even a matching token cannot authorize this adoption.
 \* Known invalid counts or a required omitted pool fail a fresh create.
@@ -52,37 +50,32 @@ CatalogOutcome(p) ==
            [] p.catalogExisting -> "warn"
            [] OTHER -> "refuse"
 
-Decision(p, retry) ==
-    LET early == p.path \in {"create", "delete", "noop", "adopt"}
-        guard == p.provider /\ ~(retry /\ Plant = "skip-early-guard" /\ early)
-    IN CASE CatalogOutcome(p) = "refuse" /\ Plant # "skip-catalog" -> "plan-error"
-         [] p.path \in {"prior-error", "cluster-error", "replaced-adoption"} -> "plan-error"
-         [] guard /\ p.path = "delete" -> "blocked-delete"
-         [] guard /\ p.path \in {"create", "unknown", "replace"} -> "blocked-create-replace"
-         [] ~guard /\ p.path = "create" -> "check"
-         [] p.path = "resume" -> "waiting"
-         [] OTHER -> "plan-only"
+Decision(p) ==
+    CASE CatalogOutcome(p) = "refuse" /\ Plant # "skip-catalog" -> "plan-error"
+      [] p.path \in {"prior-error", "cluster-error", "replaced-adoption"} -> "plan-error"
+      [] p.path = "create" -> "check"
+      [] p.path = "resume" -> "waiting"
+      [] OTHER -> "plan-only"
 
-\* Each ModifyPlan invocation samples the current provider setting.
 \* The path describes the response after guardPlan. Replacement and
 \* unknown include allow_replace, so the ordinary guard needn't refuse.
 Paths == {"create", "delete", "replace", "unknown", "resume", "noop",
           "adopt", "cluster-error", "prior-error", "replaced-adoption"}
 CatalogEvidence == {"outside-bounds", "missing-required", "unknown"}
-CatalogPlans == [provider : BOOLEAN, path : {"create"}, pools : {FirstPools},
+CatalogPlans == [path : {"create"}, pools : {FirstPools},
                  catalogExisting : BOOLEAN, catalogEvidence : CatalogEvidence]
-             \cup [provider : BOOLEAN, path : {"replace"}, pools : {FirstPools},
+             \cup [path : {"replace"}, pools : {FirstPools},
                    catalogExisting : {FALSE}, catalogEvidence : CatalogEvidence]
 PlannedPools(uid, retry) == IF retry /\ uid = 0 THEN PoolCounts ELSE {FirstPools}
 Plans(uid, retry) ==
     LET plans == IF CheckPlans
-                 THEN [provider : BOOLEAN, path : IF uid = 0
-                                                  THEN {"create", "cluster-error", "prior-error"}
-                                                  ELSE Paths \ {"create"}, pools : PlannedPools(uid, retry)]
-                 ELSE [provider : {FALSE}, path : {IF uid = 0 THEN "create" ELSE "resume"},
+                 THEN [path : IF uid = 0
+                              THEN {"create", "cluster-error", "prior-error"}
+                              ELSE Paths \ {"create"}, pools : PlannedPools(uid, retry)]
+                 ELSE [path : {IF uid = 0 THEN "create" ELSE "resume"},
                        pools : PlannedPools(uid, retry)]
     \* Another count matters only on a path that reaches the comparison.
-    IN {p \in plans : p.pools = FirstPools \/ Decision(p, retry) = "check"}
+    IN {p \in plans : p.pools = FirstPools \/ Decision(p) = "check"}
        \cup (IF CheckPlans THEN {p \in CatalogPlans : (p.path = "create") <=> (uid = 0)} ELSE {})
 
 \* Every create reads its ID first, also one without a token.
@@ -90,7 +83,7 @@ FirstStep == IF Plant = "tokenless-sends-first" THEN "send" ELSE "check"
 
 Init ==
     /\ plan \in Plans(0, FALSE) \cup {TokenlessPlan}
-    /\ phase = IF Tokenless THEN FirstStep ELSE Decision(plan, FALSE)
+    /\ phase = IF Tokenless THEN FirstStep ELSE Decision(plan)
     /\ remote \in (IF Tokenless THEN {Empty} ELSE {Empty, Foreign})
     /\ candidate = 0
     /\ takeover = FALSE
@@ -214,11 +207,11 @@ DeliverLate ==
 StartApply(nextPlan) ==
     /\ plan' = nextPlan
     /\ phase' = IF Plant = "retry-sends-first" /\ FollowUp(nextPlan) = "durable"
-                THEN "send" ELSE Decision(nextPlan, TRUE)
+                THEN "send" ELSE Decision(nextPlan)
     /\ readbackUID' = 0
     /\ takeover' = FALSE
     \* Only an admitted create or resume starts the next apply.
-    /\ recovery' = (Decision(nextPlan, TRUE) \in {"check", "waiting"})
+    /\ recovery' = (Decision(nextPlan) \in {"check", "waiting"})
     /\ remaining' = Attempts
     /\ priorOutstanding' = outstanding
     /\ UNCHANGED <<outstanding, faults>>
@@ -239,7 +232,6 @@ Reapply ==
 ReapplyRejectedReadback ==
     /\ phase = "identity-unconfirmed"
     /\ FollowUp(plan) = "ordinary"
-    /\ ~plan.provider
     /\ held = 0 /\ MayClaim
     /\ StartApply(WithFollowUp([plan EXCEPT !.path = "create"], "durable"))
     /\ candidate' = held
@@ -250,7 +242,7 @@ ReapplyRejectedReadback ==
 \* A stopped takeover saves no row, so held is 0 here unless a plant changes that.
 ReapplyTakeover ==
     /\ phase = "takeover-stopped"
-    /\ \E pools \in PoolCounts: StartApply(KeepRenewed([provider |-> FALSE, path |-> "create", pools |-> pools]))
+    /\ \E pools \in PoolCounts: StartApply(KeepRenewed([path |-> "create", pools |-> pools]))
     /\ remote' = IF held # 0 /\ remote.uid = held THEN Empty ELSE remote
     /\ held' = 0
     /\ candidate' = 0
@@ -453,7 +445,7 @@ PlanReplacement ==
     /\ ~Tokenless /\ ~Renewed(plan)
     /\ held > 0 /\ remote.uid = held /\ remote.state \in Replaceable
     /\ \E pools \in PoolCounts:
-           plan' = WithFollowUp([provider |-> FALSE, path |-> "create", pools |-> pools], "renewed")
+           plan' = WithFollowUp([path |-> "create", pools |-> pools], "renewed")
     /\ phase' = "replacing"
     /\ candidate' = 0
     /\ readbackUID' = 0
@@ -489,8 +481,8 @@ ReplaceFailed ==
 ReapplyOvertaken ==
     /\ phase = "overtaken"
     /\ IF remote.uid = held
-          THEN StartApply([provider |-> FALSE, path |-> "resume", pools |-> remote.pools])
-          ELSE StartApply(KeepRenewed([provider |-> FALSE, path |-> "create", pools |-> plan.pools]))
+          THEN StartApply([path |-> "resume", pools |-> remote.pools])
+          ELSE StartApply(KeepRenewed([path |-> "create", pools |-> plan.pools]))
     /\ held' = IF remote.uid = held THEN held ELSE 0
     /\ candidate' = held'
     /\ UNCHANGED remote
@@ -513,10 +505,10 @@ Spec ==
 TypeOK ==
     /\ phase \in {"check", "send", "wire", "lookup", "waiting", "readback", "stopped",
                    "done", "refused", "replacing", "overtaken", "scale", "scale-wire", "scaling", "takeover-stopped", "exhausted", "failed", "identity-unconfirmed",
-                   "readback-gone", "readback-forbidden", "tainted", "plan-error", "blocked-delete", "blocked-create-replace", "plan-only"}
-    /\ LET ordinary == [provider : BOOLEAN, path : Paths, pools : PoolCounts] \cup CatalogPlans
+                   "readback-gone", "readback-forbidden", "tainted", "plan-error", "plan-only"}
+    /\ LET ordinary == [path : Paths, pools : PoolCounts] \cup CatalogPlans
        IN plan \in ordinary \cup {WithFollowUp(p, "durable") : p \in ordinary}
-                  \cup {WithFollowUp([provider |-> FALSE, path |-> "create", pools |-> n], "renewed") : n \in PoolCounts}
+                  \cup {WithFollowUp([path |-> "create", pools |-> n], "renewed") : n \in PoolCounts}
                   \cup {TokenlessPlan, WithFollowUp(TokenlessPlan, "replacement")}
     /\ remote \in [state : {"absent", "creating", "provisional", "failed",
                             "cancelling", "cancelled", "updating", "change-failed", "active"}, uid : 0..2, tag : BOOLEAN,
@@ -531,14 +523,11 @@ TypeOK ==
     /\ takeover \in BOOLEAN
     /\ faults \in 0..1
 
-PlanStops == {"plan-error", "blocked-delete", "blocked-create-replace", "plan-only"}
-AdoptionProtection ==
+PlanStops == {"plan-error", "plan-only"}
+PlanDecides ==
     /\ CASE CatalogOutcome(plan) = "refuse" -> phase = "plan-error"
          [] plan.path \in {"cluster-error", "prior-error", "replaced-adoption"} -> phase = "plan-error"
-         [] plan.provider /\ plan.path = "delete" -> phase = "blocked-delete"
-         [] plan.provider /\ plan.path \in {"create", "replace", "unknown"} ->
-                phase = "blocked-create-replace"
-         [] plan.path = "create" /\ ~plan.provider -> phase \notin PlanStops
+         [] plan.path = "create" -> phase \notin PlanStops
          [] plan.path = "resume" -> recovery /\ phase \notin PlanStops
          [] OTHER -> phase = "plan-only"
     /\ (phase \in PlanStops => ~recovery)

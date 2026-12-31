@@ -429,8 +429,7 @@ func resolveCredential(env func(string) string) (CredentialSource, diag.Diagnost
 }
 
 type Meta struct {
-	Client    *k0rdent.ClientWithResponses
-	adoptOnly bool
+	Client *k0rdent.ClientWithResponses
 
 	Endpoint string
 

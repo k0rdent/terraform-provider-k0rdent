@@ -53,7 +53,6 @@ func planNewWebhook(ctx context.Context, adoptUID, secret types.String, resp *re
 }
 
 func (r *webhookSubscriptionResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	if req.Plan.Raw.IsNull() {
 		clearWebhookMarks(ctx, resp)
 		r.planWebhookRow(ctx, req, resp)

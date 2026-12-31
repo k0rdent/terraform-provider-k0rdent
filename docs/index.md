@@ -89,7 +89,6 @@ provider "k0rdent" {
 
 ### Optional
 
-- `adopt_only` (Boolean) Refuse a plan that creates, replaces or deletes a resource of this provider configuration, including instances missing from configuration. Defaults to `false`. A cluster with its own `adopt_only = true` passes, because that sends nothing. It doesn't stop an update in place. Apply only a plan that lists no update you didn't ask for. Set it to `false` for intentional destroy.
 - `default_tags` (Map of String) Tags for every resource this provider manages that carries `tags`. Each resource reports the merged tags in `tags_all`. When its own `tags` share a key with a default tag, the resource's value wins. Changing or removing a default tag updates each resource in place, with two exceptions. The API sets VPC peering tags only at creation. A platform-owned network or security group keeps its tags and the plan warns. A value that isn't known until apply is allowed. The plan leaves `tags_all` unknown. It plans updates for clusters and for networks and security groups that the platform doesn't own. Apply sends an update only if the resolved tags differ. A VPC peering plans nothing. The provider reserves `terraform-provider-k0rdent/create-token`. No value is null.
 - `delete_nonempty_projects` (Boolean) Let a destroy submit a delete for a `k0rdent_project` that still holds clusters, instance groups, networks, security groups or file stores. Falls back to the `K0RDENT_DELETE_NONEMPTY_PROJECTS` environment variable, then to `false`.
 

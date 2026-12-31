@@ -126,7 +126,6 @@ func (r *fileStoreResource) validateConsumerNetwork(n fileStoreConsumerNetworkMo
 }
 
 func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	defer func() {
 		resp.Diagnostics.Append(fileStoreDecreaseKey.clear(ctx, resp.Private)...)
 		r.planFileStoreName(ctx, req, resp, guardPlan(ctx, r, fileStoreTenantState, req, resp))
@@ -137,7 +136,7 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	}
 
 	// Only a create leaves a store `failed`.
-	planFailedCreate(ctx, req, resp, r.meta, fileStoreKind, true)
+	planFailedCreate(ctx, req, resp, fileStoreKind, true)
 	target, _ := planScopedID(ctx, req, resp, r.meta, projectScoped(fileStoreResourceSuffix))
 	if req.State.Raw.IsNull() {
 		r.createPlace(target).planLeftovers(ctx, req, resp)

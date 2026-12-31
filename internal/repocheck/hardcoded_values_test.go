@@ -128,7 +128,6 @@ var inputClasses = map[attrRef]inputClass{
 	{"provider", "", "endpoint"}:                 free,
 	{"provider", "", "operation_timeout"}:        free,
 	{"provider", "", "poll_interval"}:            free,
-	{"provider", "", "adopt_only"}:               free,
 	{"provider", "", "delete_nonempty_projects"}: free,
 	{"provider", "", "project"}:                  read("projects"),
 	{"provider", "", "region"}:                   read("regions"),

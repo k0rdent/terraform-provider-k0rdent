@@ -489,27 +489,6 @@ func unfinishedGroupCreate(w *ownedWorld) (made groupCreate) {
 	return made
 }
 
-// TestAFailedCreateStaysUnderTheProvidersAdoptOnly checks that provider-level
-// `adopt_only` keeps the failed object without creating or deleting anything.
-func TestAFailedCreateStaysUnderTheProvidersAdoptOnly(t *testing.T) {
-	t.Parallel()
-	for kind, cell := range provenKinds() {
-		if kind == ownership.Cluster {
-			continue // Its plan refuses the replacement itself.
-		}
-		t.Run(kind, func(t *testing.T) {
-			t.Parallel()
-			w := start(t, kind, cell.Row, cell.Live, cell.Proof)
-			w.adoptOnly = true
-			done := w.step()
-			if len(done.planErrs) > 0 || done.action == coreReplace || w.sent() != "" {
-				t.Errorf("the apply plans %q and sends %q: %q", done.action, w.sent(), done.planErrs)
-			}
-			w.keeps(w.uid)
-		})
-	}
-}
-
 // A security group that was ready since its unfinished create can be repaired
 // when it fails again.
 func TestASecurityGroupThatCameBackIsRepairedAgain(t *testing.T) {

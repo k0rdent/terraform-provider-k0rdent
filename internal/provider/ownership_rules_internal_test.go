@@ -318,32 +318,3 @@ func TestOwnershipRule_AStoppedCreateIsFinishedByTheNextApply(t *testing.T) {
 		w.settled()
 	})
 }
-
-// TestOwnershipRule_AnAdoptOnlyProviderSendsNothing checks rule 7. Only
-// clusters support `adopt_only` in the resource block. Enabling it in the
-// provider block prevents changes to other resource types.
-func TestOwnershipRule_AnAdoptOnlyProviderSendsNothing(t *testing.T) {
-	t.Parallel()
-	refuses := func(t *testing.T, w *ownedWorld, done coreRun, row *coreRow, says string) {
-		t.Helper()
-		if len(done.planErrs) != 1 || done.row != row {
-			t.Errorf("want one error of the plan and the row from before, got %q and %+v", done.planErrs, done.row)
-		}
-		containsAll(t, "the refusal", strings.Join(done.planErrs, "\n"), says)
-		w.sendsNothing(w.uid)
-	}
-	eachRuleKind(t, func(t *testing.T, k ruleKind) {
-		t.Run("create", func(t *testing.T) {
-			t.Parallel()
-			w := start(t, k.kind, ownership.NoRow, ownership.Absent, ownership.NoProof)
-			w.adoptOnly = true
-			refuses(t, w, w.core().apply(t.Context(), nil), nil, "Adopt-only cannot create or replace a resource")
-		})
-		t.Run("delete", func(t *testing.T) {
-			t.Parallel()
-			w := start(t, k.kind, ownership.ReadyRow, ownership.Ready, ownership.NoProof)
-			w.adoptOnly, w.skipRefresh = true, true
-			refuses(t, w, w.core().destroy(t.Context(), w.row), w.row, "Adopt-only cannot delete a resource")
-		})
-	})
-}

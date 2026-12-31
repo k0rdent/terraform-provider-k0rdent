@@ -35,8 +35,6 @@ type quickProvider struct {
 	t *testing.T
 	// failureWindow is how long a failed object may still recover.
 	failureWindow time.Duration
-	// adoptOnly is the provider block's own `adopt_only`.
-	adoptOnly bool
 }
 
 func (p *quickProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
@@ -50,7 +48,6 @@ func (p *quickProvider) Configure(ctx context.Context, req provider.ConfigureReq
 	}
 	meta.Wait.OwnedVPCWindow = 0
 	meta.Wait.ProvisionalFailureWindow = p.failureWindow
-	meta.adoptOnly = p.adoptOnly
 }
 
 // worldKind is one kind on the fake: its configuration without a name, and
@@ -169,9 +166,8 @@ type ownedWorld struct {
 	// window is how long a failed object may still recover.
 	window time.Duration
 	// skipRefresh corresponds to `-refresh=false`. createFirst selects
-	// `create_before_destroy`, which only the CLI supports. adoptOnly records
-	// the provider block's adoption setting.
-	skipRefresh, createFirst, adoptOnly bool
+	// `create_before_destroy`, which only the CLI supports.
+	skipRefresh, createFirst bool
 	// replace is `-replace` with the address. triggered is a
 	// `replace_triggered_by` whose resource changes, which only the CLI knows.
 	replace, triggered bool
@@ -204,7 +200,7 @@ func newOwnedWorld(t *testing.T, cell ownership.Cell, n int, api *fake.Transport
 
 func (w *ownedWorld) provider() *quickProvider {
 	id, secret := w.p.api.ServiceAccount()
-	return &quickProvider{t: w.t, failureWindow: w.window, adoptOnly: w.adoptOnly, aiProvider: &aiProvider{version: "test", lookupEnv: envMap(map[string]string{
+	return &quickProvider{t: w.t, failureWindow: w.window, aiProvider: &aiProvider{version: "test", lookupEnv: envMap(map[string]string{
 		EnvVar(envClientID): id, EnvVar(envClientSecret): secret,
 	})}}
 }

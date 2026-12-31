@@ -138,13 +138,12 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 }
 
 func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	defer guardPlan(ctx, r, subnetTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	if req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameIPVersion), string(k0rdent.SubnetIpVersionIPV4))...)
 	}
-	planFailedCreate(ctx, req, resp, r.meta, nameSubnet, subnetNeverReady(ctx, req.State))
+	planFailedCreate(ctx, req, resp, nameSubnet, subnetNeverReady(ctx, req.State))
 	target, derived := planScopedID(ctx, req, resp, r.meta, nestedUnder(nameNetwork, subnetResourceSuffix))
 	refusePlatformOwned(ctx, nameClusterID, "", nil, req, resp)
 	kind := ownedKind{kind: nameSubnet, attribute: nameClusterID, derivedID: derived, takes: takesOverUnchanged(nameSubnet)}
