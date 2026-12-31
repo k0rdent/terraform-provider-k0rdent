@@ -410,7 +410,7 @@ func remoteVPCRequiresReplace(ctx context.Context, req planmodifier.StringReques
 
 var remoteVPCReference = stringCheck{
 	described: "an id must be lower-case letters, digits and hyphens, starting with a letter and not " +
-		"ending with a hyphen. A self_link is sent as written",
+		"ending with a hyphen. An absolute URL is sent as a VPC path",
 	check: func(raw string) (string, string) {
 		if strings.Contains(raw, "/") {
 			return "", ""

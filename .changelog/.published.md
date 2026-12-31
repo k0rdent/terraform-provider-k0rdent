@@ -74,6 +74,7 @@ BUG FIXES:
 * provider: Keep an object when its resource is renamed without a `moved` block and the create at the new address fails or is still running. The old address's delete waits for the create, keeps its row if the create fails, and the next plan refuses to repeat the move
 * provider: Refuse a plan that exchanges the IDs of existing resources, which could delete an object that the configuration keeps
 
+* resource/k0rdent_vpc_security_groups: Read back the binding after a write with an unknown outcome. If the VPC changes and the provider can't confirm whether the platform accepted the request, the error reports that uncertainty.
 * provider: Destroy can wait for deletion of an unfinished create. A repeated apply can resume a kept create with the last verified UID and reports if the object is being deleted. Imports warn about missing scope only when the resource configuration needs `region` or `project`.
 * resource/k0rdent_kubernetes_cluster, resource/k0rdent_network, and resource/k0rdent_security_group: Refresh can show changes made outside Terraform when the UID still matches and the platform has lost the create token tag.
 * resource/k0rdent_network and resource/k0rdent_security_group: Before replacing a tainted resource, check that the live object still carries its recorded token.
@@ -113,6 +114,7 @@ BUG FIXES:
 * resource/k0rdent_kubernetes_cluster and resource/k0rdent_instance_group: Prevent the error "Provider produced inconsistent result after apply" during creation when `sudo` or `display_name` in `ssh_access` is empty.
 * resource/k0rdent_security_group: Warn when ingress and egress rules share a name.
 * resource/k0rdent_subnet: Reject an `address_pool` that isn't a pool path when planning a create or replacement. Full URLs and bare IDs aren't valid paths. Use the `self_link` of the `k0rdent_address_pool` data source. An existing subnet that names the same pool another way plans no change. See [subnet address pools](docs/guides/upgrade-to-0-2.md#subnet-address-pools).
+* resource/k0rdent_vpc_peering: Send an absolute URL in `remote_vpc` as the path the platform takes. Before, the platform refused the create.
 * resource/k0rdent_network, resource/k0rdent_subnet, and resource/k0rdent_security_group: Allow updates that send nothing to the platform for resources it owns. A platform-owned network or security group keeps its tags when provider `default_tags` change. The plan warns and leaves the platform's tags in state.
 * resource/k0rdent_network, resource/k0rdent_subnet, resource/k0rdent_security_group, and resource/k0rdent_vpc_peering: A destroy waits for a running create or update where the platform refuses deletion during that operation. If a network, subnet, or peering imports while still `creating`, the first apply waits for creation to finish.
 * resource/k0rdent_vpc_peering: Warn about failed peerings in the resource and singular data source.

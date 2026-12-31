@@ -113,9 +113,21 @@ func TestRemoteVPCChecksAnIdAsOne(t *testing.T) {
 // A create with an id sends the URI the API takes, and state keeps the id,
 // so the next plan is empty.
 func TestPeeringCreateSendsAnIdAsItsURI(t *testing.T) {
+	t.Parallel()
+	checkPeeringCreateRemote(t, "hosts", hostsVPCURI)
+}
+
+func TestPeeringCreateSendsAnAbsoluteURLAsItsPath(t *testing.T) {
+	t.Parallel()
+	const remote = "/v1/regions/r1/projects/other/networking/vpcs/far"
+	checkPeeringCreateRemote(t, "https://api.example.test/prefix"+remote, remote)
+}
+
+func checkPeeringCreateRemote(t *testing.T, configured, wantPath string) {
+	t.Helper()
 	var mu sync.Mutex
 	sent := ""
-	server := httptest.NewServer(absentUntilCreated(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := testHandlerClient(t, absentUntilCreated(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		mu.Lock()
 		defer mu.Unlock()
@@ -146,25 +158,24 @@ func TestPeeringCreateSendsAnIdAsItsURI(t *testing.T) {
 			t.Errorf("write: %v", err)
 		}
 	})))
-	t.Cleanup(server.Close)
 
-	r := withMeta(&vpcPeeringResource{}, testClusterMeta(t, server.URL, time.Minute))
+	r := withMeta(&vpcPeeringResource{}, &Meta{Client: client, Region: "r1", Project: "p1", Wait: waitConfig{Timeout: time.Minute}})
 	raw, s := testValue(t, r, map[string]tftypes.Value{
 		"id": str("p1"), "vpc": str("cluster"), "region": str("r1"), "project": str("p1"),
-		"remote_vpc": str("hosts"),
+		"remote_vpc": str(configured),
 	})
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatal(resp.Diagnostics.Errors())
 	}
-	if sent != hostsVPCURI {
-		t.Errorf("the create sent remoteVpc %q, want %q", sent, hostsVPCURI)
+	if sent != wantPath {
+		t.Errorf("the create sent remoteVpc %q, want %q", sent, wantPath)
 	}
 	var remote types.String
 	resp.State.GetAttribute(context.Background(), path.Root("remote_vpc"), &remote)
-	if remote.ValueString() != "hosts" {
-		t.Errorf("remote_vpc in state = %s, want the id the configuration wrote", remote)
+	if remote.ValueString() != configured {
+		t.Errorf("remote_vpc in state = %s, want %q", remote, configured)
 	}
 }
 

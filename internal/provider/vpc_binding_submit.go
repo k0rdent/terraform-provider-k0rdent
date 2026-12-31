@@ -79,7 +79,14 @@ func (r *vpcSecurityGroupsResource) lookBeforeBinding(ctx context.Context, at bi
 		return watch
 	}
 	// The platform rejects bindings while the VPC is being created or changed.
-	if err := r.waitForBinding(ctx, watch); err != nil {
+	last, err := vpcStates.awaitObservation(ctx, r.meta.Wait, bindingRenderWait, sdkHTTPReader(watch.Reader(false)))
+	if last != nil && refusedByPlatform(err) {
+		if phase, _ := last.LifecycleState(); phase == failedState {
+			// A new binding can follow a failed change on the same VPC.
+			return watch
+		}
+	}
+	if err != nil {
 		addWaitError(diags, notBound+" because it didn't settle", err)
 		return nil
 	}

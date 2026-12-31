@@ -61,5 +61,10 @@ func ReferenceURI(region, project, ref string) string {
 	if strings.Contains(ref, "/") {
 		return ref
 	}
-	return vpcRoute.Path(map[string]string{"region": region, "project": project, "id": ref})
+	return (Reference{Region: region, Project: project, ID: ref}).APIPath()
+}
+
+// APIPath returns the region and project qualified path for the VPC.
+func (r Reference) APIPath() string {
+	return vpcRoute.Path(map[string]string{"region": r.Region, "project": r.Project, "id": r.ID})
 }
