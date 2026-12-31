@@ -313,7 +313,8 @@ up to 2 minutes after the failed operation ended.
   and recorded, but that apply fails too.
 
 What the platform shows depends on the resource. For a cluster it's the stages
-of the last operation, which the platform keeps for a limited time. For a file
+of the last operation, which the platform keeps for a limited time. Once they're
+gone, it's a last operation that began when the cluster was created. For a file
 store the `failed` state is enough, and for a subnet it's the missing `cidr`.
 For an instance group it takes the operation that state recorded for its
 create. A network, security group, or VPC peering shows nothing, so one that

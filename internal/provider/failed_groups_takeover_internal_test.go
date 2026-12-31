@@ -227,10 +227,11 @@ func TestATakeoverSendsGroupsToNoOtherFailure(t *testing.T) {
 			live:  ownership.FailedLater,
 			alter: func(w *ownedWorld) { w.set(map[string]any{nameSecurityGroups: nil}) },
 		},
-		"a create whose stages are gone": {
+		"a create whose stages and start are gone": {
 			live: ownership.FailedCreate,
 			alter: func(w *ownedWorld) {
-				w.editOperation(func(_, op map[string]any) { delete(op, "stages") })
+				w.dropStages()
+				w.editOperation(func(_, op map[string]any) { delete(op, "startedAt") })
 			},
 		},
 		"an upgrade failed": {

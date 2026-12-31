@@ -514,8 +514,9 @@ anything. `on_failed = "keep"` and adopt-only plans prevent the replacement.
 The provider replaces a failed cluster only if something proves that its create
 is what failed. That's the operation state recorded for the create, or the
 create stages in the cluster's last operation. The platform keeps those stages
-for a limited time, and a later group or label change removes them. Without
-proof, the apply waits for the cluster to recover, then fails and says what to
+for a limited time. For a cluster of an earlier run that no state holds, a last
+operation that began exactly when the cluster was created is proof too, after the
+stages are gone. A later group or label change removes both. Without proof, the apply waits for the cluster to recover, then fails and says what to
 do. Missing execution ID or completion time in the record leaves only the
 stages.
 

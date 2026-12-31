@@ -19,10 +19,10 @@ func (c clusterRefresh) provenFailure(ctx context.Context, record createRecord, 
 		return record
 	}
 	if record.Execution == now.execution {
-		// A second completion time for the same execution may indicate that
-		// the cluster recovered between failures. It could have served
-		// workloads during that interval.
-		if record.failed() {
+		// The platform's watchdog can fail a stalled create, and record its end
+		// again when the run really ends. A cluster that became active only
+		// fails again under another execution.
+		if record.failed() && (now.cancelled() != record.Cancelled || !now.completed.After(record.CompletedAt)) {
 			return record
 		}
 	} else if !c.h.readFailed(ctx).inCreate(now.execution) {

@@ -101,7 +101,13 @@ func planClusterDestroy(ctx context.Context, req resource.ModifyPlanRequest, res
 	if !req.State.Raw.IsNull() && (req.Plan.Raw.IsNull() || len(resp.RequiresReplace) > 0) {
 		warnOnBusyDestroy(ctx, req.State, record, &resp.Diagnostics)
 	}
-	if req.Plan.Raw.IsNull() && record.failed() {
+	resp.Diagnostics.Append(replacesFailedKey.clear(ctx, resp.Private)...)
+	switch {
+	case !req.Plan.Raw.IsNull():
+	case deletesReplaced(ctx) && priorState(ctx, req.State) == failedState:
+		// The delete half of a create_before_destroy replacement checks it again.
+		resp.Diagnostics.Append(replacesFailedKey.set(ctx, resp.Private, true)...)
+	case record.failed():
 		record.forgetFailure()
 		resp.Diagnostics.Append(record.save(ctx, resp.Private)...)
 	}
@@ -164,15 +170,18 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	record := loadCreateRecord(ctx, req.Private, h.uid)
-	ctx = clusterDeleteContext(ctx, h, heldPin(ctx, req.Private, h.target, h.id, h.uid), record)
+	ctx = clusterDeleteContext(ctx, h, heldPin(ctx, req.Private, h.target, h.id, h.uid), record, replacesFailed(ctx, req.Private))
 	d := &clusterDelete{r: r, h: h, onBusy: destroyBusyOf(state.OnDestroyBusy), keep: record.recoversUnattended(state.OnCreateTimeout),
 		mark: record, diags: &resp.Diagnostics}
 	d.destroy(ctx)
 }
 
-func clusterDeleteContext(ctx context.Context, h heldCluster, p *objectPin, record createRecord) context.Context {
+func clusterDeleteContext(ctx context.Context, h heldCluster, p *objectPin, record createRecord, sawFailed bool) context.Context {
 	return withPermit(ctx, func(ctx context.Context) error {
 		return verifyLive(ctx, p, h.reader("prewrite"), func(c cluster.Observation) error {
+			if sawFailed && stateString(c.State) != failedState {
+				return errNoLongerFailed(nameCluster)
+			}
 			if record.failed() && !record.matches(snapshotOfCluster(c)) {
 				return errMissingProof
 			}

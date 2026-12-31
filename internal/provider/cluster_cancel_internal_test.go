@@ -1505,7 +1505,7 @@ func runScriptedClusterDestroy(t *testing.T, c lostDeleteCase, s *deleteScript, 
 	}
 	var diags diag.Diagnostics
 	h := heldTestCluster(r, uid)
-	ctx := clusterDeleteContext(t.Context(), h, heldPin(t.Context(), nil, h.target, h.id, h.uid), createRecord{})
+	ctx := clusterDeleteContext(t.Context(), h, heldPin(t.Context(), nil, h.target, h.id, h.uid), createRecord{}, false)
 	(&clusterDelete{r: r, h: h, onBusy: cmp.Or(c.onBusy, destroyCancels), diags: &diags}).destroy(ctx)
 	return outcomeOf(diags, deleteAccepted), strings.ReplaceAll(diagText(diags), server.URL, "HOST")
 }

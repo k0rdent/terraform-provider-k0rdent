@@ -22,6 +22,8 @@ type plannedCreate struct {
 	// open is set once something couldn't be compared, because this plan doesn't
 	// know it yet. users is set once the SSH users were compared.
 	open, users bool
+	// releases has the pool of each host that the takeover would release.
+	releases map[string]string
 }
 
 // decided leaves out the settings that this plan can't compare.

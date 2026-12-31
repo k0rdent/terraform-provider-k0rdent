@@ -79,7 +79,7 @@ A failed object gets no write at all. The platform accepts a security group chan
 
 | Kind | What shows a failed create |
 | --- | --- |
-| Cluster | The recorded execution, or the stages `deploying-cluster` and `bootstrapping-cluster` in the last operation. They only come with `includeStages=true`, and missing stages prove nothing |
+| Cluster | The recorded execution, or the stages `deploying-cluster` and `bootstrapping-cluster` in the last operation. They only come with `includeStages=true`, and missing stages prove nothing. A takeover that finds no stages also accepts a last operation whose `startedAt` equals the cluster's `createdAt`. The platform writes both with one clock reading, and every later operation starts later. The contract doesn't promise that. If it changes, the takeover replaces nothing |
 | Instance group | The execution ID in the create's answer |
 | File store | The state `failed`, which a failed resize or delete doesn't leave |
 | Subnet | No `cidr`, which only a finished create sets |
