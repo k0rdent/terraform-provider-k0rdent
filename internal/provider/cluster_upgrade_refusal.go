@@ -13,8 +13,8 @@ import (
 
 func refusedAtApply(bound string, waits bool) string {
 	return fmt.Sprintf(" The apply checks this again. If it still holds, the apply fails before it changes "+
-		"anything on this cluster. `terraform destroy` isn't affected. "+
-		"To leave the version as it is, set `cluster_type` to %q, the version in state.", bound) + keepFailed(waits)
+		"anything on this cluster. `terraform destroy` isn't affected."+dependentsGoFirst(nameCluster)+
+		" To leave the version as it is, set `cluster_type` to %q, the version in state.", bound) + keepFailed(waits)
 }
 
 func keepFailed(waits bool) string {

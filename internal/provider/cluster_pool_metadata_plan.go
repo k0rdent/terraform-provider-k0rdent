@@ -44,7 +44,7 @@ func keepConfiguredPoolMetadata(ctx context.Context, config tfsdk.Config, resp *
 }
 
 // planConfiguredPoolMetadata keeps the configured sets in the plan, and
-// refuses at plan the labels and taints the platform would refuse at apply.
+// finds at plan the labels and taints the platform would refuse at apply.
 // A replacement is checked as the create it is, against its new ClusterType.
 // An adopt-only apply sends nothing and records its plan, so that plan keeps
 // each pool's sets as the last read recorded them.
@@ -54,12 +54,17 @@ func (r *clusterResource) planConfiguredPoolMetadata(ctx context.Context, req re
 	}
 	keepConfiguredPoolMetadata(ctx, req.Config, resp)
 	planEffectiveTaints(ctx, req, resp)
+	var reserved diag.Diagnostics
+	refuseReservedKeys(ctx, req.Config, &reserved)
+	r.refusePoolMetadata(ctx, req, resp, reserved)
 	creating := req.State.Raw.IsNull() || replacesCluster(ctx, req, resp)
 	sent := plannedPoolMetadataWrites(ctx, req, creating)
 	if len(sent) == 0 {
 		return
 	}
-	r.refuseInvalidPoolMetadata(ctx, req, resp, sent, creating)
+	var found diag.Diagnostics
+	r.refuseInvalidPoolMetadata(ctx, req, resp, sent, creating, &found)
+	r.refusePoolMetadata(ctx, req, resp, found)
 }
 
 // replacesCluster reports a plan that replaces the cluster: for another
@@ -200,14 +205,14 @@ func (want poolMetadata) without(have poolMetadata) poolMetadata {
 // keys in its own ClusterType. An update checks the bound ClusterType and
 // refuses sets for pools added by the upgrade unless they match their defaults.
 func (r *clusterResource) refuseInvalidPoolMetadata(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
-	sent map[string]poolMetadata, creating bool) {
+	sent map[string]poolMetadata, creating bool, found *diag.Diagnostics) {
 	written := configuredFields(ctx, req.Config)
 	if !creating {
-		refuseKeptReservedKeys(ctx, req.State, sent, written, &resp.Diagnostics)
+		refuseKeptReservedKeys(ctx, req.State, sent, written, found)
 	}
 	region, ref, planned, upgrade := plannedPoolCatalogRef(ctx, req, resp, creating)
-	source, ok := readKnownPoolCatalog(ctx, r.meta, region, ref, &resp.Diagnostics)
-	if !ok {
+	source, ok := readKnownPoolCatalog(ctx, r.meta, region, ref, found)
+	if !ok || resp.Diagnostics.HasError() {
 		return
 	}
 	pools := make(map[string]template.ClusterTypeNodePool, len(source.snapshot.NodePools))
@@ -215,25 +220,31 @@ func (r *clusterResource) refuseInvalidPoolMetadata(ctx context.Context, req res
 		pools[pool.Id] = pool
 	}
 	for _, id := range sortedKeys(sent) {
-		m := sent[id]
 		pool, listed := pools[id]
-		nonEmpty := len(derefMap(m.labels))+len(derefOrNil(m.taints)) > 0
-		at := path.Root(nameNodePool).AtMapKey(id)
 		switch {
-		case !listed && upgrade && !r.atIntroducedDefaults(ctx, region.ValueString(), ref.ValueString(), planned.ValueString(), id, m):
-			addIntroducedPoolMetadataError(&resp.Diagnostics, id)
-		case !listed:
-		case nonEmpty && source.snapshot.K8s == nil:
-			resp.Diagnostics.AddAttributeError(at, "Labels and taints need a Kubernetes ClusterType",
-				"The ClusterType has no Kubernetes configuration, so its pools' nodes take no labels or taints. "+
-					"Leave `labels` and `taints` out of this pool, or set them to `{}` and `[]`.")
-		case nonEmpty && pool.Role != k0rdent.NodePoolRoleWorker:
-			resp.Diagnostics.AddAttributeError(at, "Labels and taints need a worker pool",
-				fmt.Sprintf("The ClusterType lists `%s` as a `%s` pool. Only a worker pool's nodes take labels and taints. "+
-					"Leave `labels` and `taints` out of this pool, or set them to `{}` and `[]`.", id, pool.Role))
-		case creating:
-			refuseInheritedReservedKey(&resp.Diagnostics, id, pool, m, written[id])
+		case listed:
+			refusePoolSets(source.snapshot, pool, sent[id], written[id], creating, found)
+		case upgrade && !r.atIntroducedDefaults(ctx, region.ValueString(), ref.ValueString(), planned.ValueString(), id, sent[id]):
+			addIntroducedPoolMetadataError(found, id)
 		}
+	}
+}
+
+// refusePoolSets checks one pool's sets against the ClusterType that lists it.
+func refusePoolSets(snapshot template.ClusterType, pool template.ClusterTypeNodePool, m poolMetadata, written fieldsSet, creating bool, found *diag.Diagnostics) {
+	nonEmpty := len(derefMap(m.labels))+len(derefOrNil(m.taints)) > 0
+	at := path.Root(nameNodePool).AtMapKey(pool.Id)
+	switch {
+	case nonEmpty && snapshot.K8s == nil:
+		found.AddAttributeError(at, "Labels and taints need a Kubernetes ClusterType",
+			"The ClusterType has no Kubernetes configuration, so its pools' nodes take no labels or taints. "+
+				"Leave `labels` and `taints` out of this pool, or set them to `{}` and `[]`.")
+	case nonEmpty && pool.Role != k0rdent.NodePoolRoleWorker:
+		found.AddAttributeError(at, "Labels and taints need a worker pool",
+			fmt.Sprintf("The ClusterType lists `%s` as a `%s` pool. Only a worker pool's nodes take labels and taints. "+
+				"Leave `labels` and `taints` out of this pool, or set them to `{}` and `[]`.", pool.Id, pool.Role))
+	case creating:
+		refuseInheritedReservedKey(found, pool.Id, pool, m, written)
 	}
 }
 
@@ -316,4 +327,58 @@ func refuseInheritedReservedKey(diags *diag.Diagnostics, id string, pool templat
 	if field, key := reservedKeyIn(inherited); field != "" {
 		addKeptReservedKeyError(diags, id, field, key, "ClusterType's default")
 	}
+}
+
+// refuseReservedKeys checks each key that the plan knows. A schema validator
+// can't tell a cluster in state from a new one, and its error stops every
+// command, `terraform destroy` included.
+func refuseReservedKeys(ctx context.Context, config tfsdk.Config, found *diag.Diagnostics) {
+	var pools types.Map
+	if config.GetAttribute(ctx, path.Root(nameNodePool), &pools).HasError() {
+		return
+	}
+	for _, id := range sortedKeys(pools.Elements()) {
+		if pool, ok := pools.Elements()[id].(types.Object); ok {
+			refusePoolReservedKeys(path.Root(nameNodePool).AtMapKey(id), pool, found)
+		}
+	}
+}
+
+func refusePoolReservedKeys(at path.Path, pool types.Object, found *diag.Diagnostics) {
+	if labels, ok := pool.Attributes()[nameLabels].(types.Map); ok {
+		for _, key := range sortedKeys(labels.Elements()) {
+			if problem := labelKeyProblem(key); problem != "" {
+				found.AddAttributeError(at.AtName(nameLabels).AtMapKey(key), invalidLabelKey, fmt.Sprintf("%q: %s", key, problem))
+			}
+		}
+	}
+	taints, ok := pool.Attributes()[nameTaints].(types.List)
+	if !ok {
+		return
+	}
+	for i, value := range taints.Elements() {
+		taint, isObject := value.(types.Object)
+		if !isObject {
+			continue
+		}
+		key, isString := taint.Attributes()[nameTaintKey].(types.String)
+		if !isString {
+			continue
+		}
+		if problem := taintKeyProblem(key.ValueString()); problem != "" {
+			found.AddAttributeError(at.AtName(nameTaints).AtListIndex(i).AtName(nameTaintKey), invalidTaintKey, fmt.Sprintf("%q: %s", key.ValueString(), problem))
+		}
+	}
+}
+
+// refusePoolMetadata is refuseAtApply, also for a tainted row. Terraform plans
+// that one as a create, and only the platform shows that the cluster exists.
+func (r *clusterResource) refusePoolMetadata(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, found diag.Diagnostics) {
+	if found.HasError() && req.State.Raw.IsNull() {
+		if target, id, ok := plannedTarget(ctx, r.meta, resp.Plan); ok && readPlannedCluster(ctx, heldCluster{client: r.meta.Client, target: target, id: id}).accepted() {
+			appendAsWarnings(&resp.Diagnostics, explained(found, "The apply refuses this and sends nothing. `terraform destroy` isn't affected."+dependentsGoFirst(nameCluster)))
+			return
+		}
+	}
+	refuseAtApply(ctx, nameCluster, req, resp, found)
 }

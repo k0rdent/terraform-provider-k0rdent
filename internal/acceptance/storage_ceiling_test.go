@@ -23,7 +23,7 @@ resource %q "test" {
 }
 
 // v1.3.0-dev.4's storage ceiling: sent on the create, raised in place, kept
-// when it's left out, and refused at plan when it would go down.
+// when it's left out, and refused at apply when it would go down.
 func TestAccCluster_StorageCeiling(t *testing.T) {
 	t.Parallel()
 	const name = "acc-storage"
@@ -44,7 +44,6 @@ func TestAccCluster_StorageCeiling(t *testing.T) {
 			{Config: ceilingConfig(name, 250), PlanOnly: true},
 			{
 				Config:      ceilingConfig(name, 50),
-				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`(?s)storage ceiling can't be lowered.*250.*50`),
 			},
 			{

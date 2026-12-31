@@ -255,12 +255,12 @@ func poolMetadataAttributes(t *testing.T) (labels interface{ MapValidators() []v
 	return labels, taints, nested
 }
 
-// The plan refuses the keys the platform answers 422 to, beyond the
-// patterns the contract states as keywords: each key reserved on a pool's
+// The validators and refuseReservedKeys together refuse the keys the platform
+// answers 422 to, beyond the patterns the contract states as keywords: each key reserved on a pool's
 // machines, each taint key Kubernetes or the platform's node management sets,
 // and a key whose prefix runs past 253 characters, which the pattern alone
 // lets through.
-func TestPoolMetadataValidatorsRefuseWhatThePlatformRefuses(t *testing.T) {
+func TestPoolMetadataKeysRefuseWhatThePlatformRefuses(t *testing.T) {
 	ctx := context.Background()
 	labels, _, nested := poolMetadataAttributes(t)
 	labelsOK := func(m map[string]string) bool {
@@ -281,7 +281,7 @@ func TestPoolMetadataValidatorsRefuseWhatThePlatformRefuses(t *testing.T) {
 		"topology.cluster.x-k8s.io/owned": false, "ufo.mirantis.com/networkbundle": false,
 		"-bad": false, strings.Repeat("a", 254) + "/name": false, longest + "aa/name": false,
 	} {
-		if got := labelsOK(map[string]string{key: "v"}); got != ok {
+		if got := labelsOK(map[string]string{key: "v"}) && labelKeyProblem(key) == ""; got != ok {
 			t.Errorf("label key %q accepted = %t, want %t", key, got, ok)
 		}
 	}
@@ -297,7 +297,7 @@ func TestPoolMetadataValidatorsRefuseWhatThePlatformRefuses(t *testing.T) {
 		"node.cloudprovider.kubernetes.io/uninitialized": false, "node-role.kubernetes.io/master": false,
 		"node.cluster.x-k8s.io/uninitialized": false, "node.cluster.x-k8s.io/outdated-revision": false,
 	} {
-		if got := keyOK(key); got != ok {
+		if got := keyOK(key) && taintKeyProblem(key) == ""; got != ok {
 			t.Errorf("taint key %q accepted = %t, want %t", key, got, ok)
 		}
 	}

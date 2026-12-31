@@ -35,6 +35,8 @@ func (r *clusterResource) MoveState(context.Context) []resource.StateMover {
 }
 
 func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	unmanaged, _ := clusterUnmanagedPoolCountsKey.get(ctx, req.Private)
+	rememberChangedPoolCounts(ctx, req, resp, nameNodeCount, unmanaged)
 	if planOverEmptyRow(ctx, req, resp) {
 		return
 	}
@@ -47,6 +49,8 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	defer guardPlan(ctx, r, clusterTenantState, req, resp)
 	defer r.planConfiguredPoolMetadata(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
+	warnLateReplacementPoolCounts(ctx, req, resp, nameNodeCount)
+	refuseForcedPoolCounts(ctx, r.meta, req, resp, nameNodeCount)
 	planOneAddress(ctx, req, resp, r.meta, projectScoped(clusterResourceSuffix))
 	notePendingVPCOwner(ctx, r.meta, req, resp)
 	planUnconfiguredClusterMetadata(ctx, req, resp)
@@ -90,6 +94,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	}
 	planSettledState(ctx, clusterStates.settle, req, resp)
 	planClusterPoolReadback(ctx, req, resp, intent)
+	planLoweredCeiling(ctx, req, resp)
 	r.planVersionChange(ctx, req, resp, intent)
 }
 

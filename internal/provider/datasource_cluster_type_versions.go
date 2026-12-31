@@ -205,9 +205,10 @@ func boundKubernetesVersion(ctx context.Context, m *Meta, region, ref string, di
 type clusterTypeVersionDataSource struct{ dataSourceBase }
 
 type clusterTypeVersionModel struct {
-	ClusterType types.String `tfsdk:"cluster_type"`
-	VersionID   types.String `tfsdk:"version_id"`
-	Region      types.String `tfsdk:"region"`
+	ClusterType      types.String `tfsdk:"cluster_type"`
+	VersionID        types.String `tfsdk:"version_id"`
+	Region           types.String `tfsdk:"region"`
+	AllowUnavailable types.Bool   `tfsdk:"allow_unavailable"`
 	clusterTypeDetails
 }
 
@@ -226,7 +227,12 @@ func (d *clusterTypeVersionDataSource) Schema(_ context.Context, _ datasource.Sc
 					ResourceName(clusterTypeVersionsDataSourceSuffix) + "`.",
 				Validators: []validator.String{versionIDCheck},
 			},
-			nameRegion:      optionalDataSourceID(descRegionRead),
+			nameRegion: optionalDataSourceID(descRegionRead),
+			"allow_unavailable": schema.BoolAttribute{
+				Optional: true,
+				MarkdownDescription: "Warn and return null details if the version cannot be read. Use `self_link` to check whether the read succeeded. " +
+					"This lets a resource precondition require the result for plan and apply while allowing destroy to proceed. The default is false.",
+			},
 			nameDisplayName: computedString(descDisplayName),
 			nameDescription: computedString(descOptionalFreeForm),
 			nameStatus: computedString("Lifecycle status of this version. A `deprecated` or `draft` " +
@@ -261,13 +267,20 @@ func (d *clusterTypeVersionDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	ct, ok := readVersion(ctx, d.meta, region, data.ClusterType.ValueString(), template.SnapshotRef{ID: versionID}, &resp.Diagnostics)
-	if !ok {
+	var readDiags diag.Diagnostics
+	ct, ok := readVersion(ctx, d.meta, region, data.ClusterType.ValueString(), template.SnapshotRef{ID: versionID}, &readDiags)
+	if !ok && !data.AllowUnavailable.ValueBool() {
+		resp.Diagnostics.Append(readDiags...)
 		return
 	}
-
 	data.Region = types.StringValue(region)
-	d.meta.rememberPoolCatalog(ct)
-	data.clusterTypeDetails = clusterTypeDetailsFrom(ct)
+	if ok {
+		d.meta.rememberPoolCatalog(ct)
+		data.clusterTypeDetails = clusterTypeDetailsFrom(ct)
+	} else {
+		for _, diagnostic := range readDiags {
+			resp.Diagnostics.AddWarning(diagnostic.Summary(), diagnostic.Detail())
+		}
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

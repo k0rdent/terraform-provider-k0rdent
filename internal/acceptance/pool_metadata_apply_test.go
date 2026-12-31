@@ -296,7 +296,7 @@ func (p *poolRun) recorded(pool string) (state string, labels map[string]string)
 }
 
 // Labels or taints for a pool that a ClusterType upgrade adds are refused
-// at plan: the upgrade can't carry them, so the pool's first nodes would
+// before the upgrade is sent: the upgrade can't carry them, so the pool's first nodes would
 // join without them. The upgrade alone applies, and a later apply that
 // manages the pool sets them.
 func TestAccCluster_PoolMetadataOnPoolTheUpgradeAdds(t *testing.T) {
@@ -313,7 +313,7 @@ func TestAccCluster_PoolMetadataOnPoolTheUpgradeAdds(t *testing.T) {
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
 			{Config: formatHCL(poolConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 1), 2))},
-			{Config: labelled, PlanOnly: true, ExpectError: regexp.MustCompile(`Labels and taints can't be set on a pool the upgrade\s+adds`)},
+			{Config: labelled, ExpectError: regexp.MustCompile(`Labels and taints can't be set on a pool the upgrade\s+adds`)},
 			{Config: formatHCL(poolConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 2), 2))},
 			{
 				Config:           labelled,
@@ -413,7 +413,6 @@ func TestAccCluster_PoolMetadataKeptReservedKey(t *testing.T) {
 			{Config: config(`node_count = 1`)},
 			{
 				Config:      config(`node_count = 1, labels = { role = "batch" }`),
-				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`(?s)The pool keeps a reserved key.*node.kubernetes.io/not-ready.*leaves out\s+` + "`taints`"),
 			},
 			{

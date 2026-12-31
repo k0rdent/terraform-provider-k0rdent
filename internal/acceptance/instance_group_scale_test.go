@@ -297,7 +297,7 @@ data %q "read" {
 // starts naming is already on the group. At the platform's size it is adopted
 // with nothing sent, and larger it is scaled, in place either way. Smaller
 // would need a shrink, which is a replacement, and an id the group doesn't
-// have is refused at plan.
+// have is refused at apply.
 func TestAccInstanceGroup_NamesAPoolItAlreadyHas(t *testing.T) {
 	t.Parallel()
 	update := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -337,9 +337,10 @@ func TestAccInstanceGroup_NamesAPoolItCantAdopt(t *testing.T) {
 	for name, tc := range map[string]struct {
 		added string
 		want  *regexp.Regexp
+		plans bool
 	}{
-		"acc-adopt-smaller": {`"` + accWorkerPool + `" = { size = 1 }`, regexp.MustCompile("Changing `node_pool` would replace")},
-		"acc-adopt-unknown": {`"cpu-workers" = { size = 1 }`, regexp.MustCompile(`has no pool "cpu-workers"`)},
+		"acc-adopt-smaller": {`"` + accWorkerPool + `" = { size = 1 }`, regexp.MustCompile("Changing `node_pool` would replace"), false},
+		"acc-adopt-unknown": {`"cpu-workers" = { size = 1 }`, regexp.MustCompile(`has no pool "cpu-workers"`), true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			accTest(t, resource.TestCase{
@@ -349,7 +350,7 @@ func TestAccInstanceGroup_NamesAPoolItCantAdopt(t *testing.T) {
 					{Config: pooledInstanceGroupConfig(name, `"control-plane" = { size = 1 }`)},
 					{
 						Config:      pooledInstanceGroupConfig(name, `"control-plane" = { size = 1 }, `+tc.added),
-						PlanOnly:    true,
+						PlanOnly:    !tc.plans,
 						ExpectError: tc.want,
 					},
 				},
@@ -727,4 +728,32 @@ func checkShortGroupGrowth(t *testing.T) {
 		t.Fatalf("sent %d scales with exit %d, want a correction and a growth that falls short again:\n%s", writes.Load(), code, out)
 	}
 	mustSay(t, "short growth", out, "The instance group scale failed", "Apply again")
+}
+
+func TestAccInstanceGroup_MissingPoolWarnsUntilApply(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, "it checks the fake catalog's instance group pools")
+	const name = "acc-missing-update-pool"
+	c := newCLIRun(t)
+	pools := `"` + accWorkerPool + `" = { size = 2 }`
+	c.write(pooledInstanceGroupConfig(name, pools))
+	c.must("apply", "-auto-approve")
+	t.Cleanup(func() {
+		c.write(pooledInstanceGroupConfig(name, pools))
+		c.must("destroy", "-auto-approve")
+	})
+	const extra = `, extras = { size = 1 }`
+	inPlace := pooledInstanceGroupConfig(name, pools+extra)
+	c.write(inPlace)
+	const missing = "Instance group \"" + name + "\" has no pool \"extras\""
+	c.step("plan the missing pool", 0, "Warning: "+missing, "plan")
+	c.step("apply the missing pool", 1, "Error: "+missing, "apply", "-auto-approve")
+	replacement := strings.Replace(inPlace, "size = 2", "size = 1", 1)
+	c.write(strings.Replace(replacement, "  cluster_type =", "  allow_replace = true\n  cluster_type =", 1))
+	c.step("plan the shrink with a missing pool", 1, "Error: "+missing, "plan")
+	c.step("plan destroy with the shrink and a missing pool", 1, "Error: "+missing, "plan", "-destroy")
+	c.write(inPlace)
+	c.must("destroy", "-auto-approve")
+	requireNoManagedState(t, c)
+	awaitFakeGone(t, projectAPIPath("/compute/instance-groups/"+name))
 }

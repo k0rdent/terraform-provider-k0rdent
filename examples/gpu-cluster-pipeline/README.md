@@ -99,6 +99,10 @@ outside its bounds or the platform doesn't accept a label or taint. Terraform
 sends each worker pool's count, and the labels and taints you set. The
 platform uses its defaults for the control plane.
 
+The example needs the pinned ClusterType version to plan a create or an edit.
+If that catalog read fails during `terraform destroy`, the run warns and can
+still delete the cluster.
+
 The apply exposes the cluster's `uid`, `api_endpoint` and
 `cluster_ca_certificate`. The CA is PEM when the platform supplies it. A
 hosted control plane reports no CA through the cluster endpoint. Get its trust

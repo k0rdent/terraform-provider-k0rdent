@@ -20,14 +20,19 @@ func (r *clusterResource) planUpgradeRoute(ctx context.Context, prior clusterMod
 	if !ok {
 		return
 	}
-	rt, refusal, ok := r.route(ctx, target.region, bound, want, &resp.Diagnostics)
+	// The update reads the route again and stops before it sends anything.
+	var unread diag.Diagnostics
+	rt, refusal, ok := r.route(ctx, target.region, bound, want, &unread)
 	if !ok {
+		refuseAtApply(ctx, nameCluster, req, resp, unread)
 		return
 	}
+	resp.Diagnostics.Append(unread...)
 	if refusal == "" && len(rt.steps) > 0 {
 		h := heldCluster{client: r.meta.Client, target: target, id: prior.ID.ValueString()}
-		refusal, ok = h.planPools(ctx, req, rt, &resp.Diagnostics)
+		refusal, ok = h.planPools(ctx, req, rt, &unread)
 		if !ok {
+			refuseAtApply(ctx, nameCluster, req, resp, unread)
 			return
 		}
 	}
@@ -35,8 +40,10 @@ func (r *clusterResource) planUpgradeRoute(ctx context.Context, prior clusterMod
 		counts := changedClusterPoolCounts(ctx, req, resp)
 		last := rt.bounds[len(rt.bounds)-1]
 		typeID, versionID := refTypeAndVersion(want)
-		poolBounds{last, typeID, versionID}.check(counts, nameNodeCount, poolBoundsDestroyGuidance, &resp.Diagnostics)
-		if resp.Diagnostics.HasError() {
+		var found diag.Diagnostics
+		poolBounds{last, typeID, versionID}.check(counts, nameNodeCount, "", &found)
+		refuseAtApply(ctx, nameCluster, req, resp, found)
+		if found.HasError() {
 			return
 		}
 	}

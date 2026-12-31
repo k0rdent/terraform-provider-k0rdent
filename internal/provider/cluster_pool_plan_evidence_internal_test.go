@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestInstanceGroupPlanRejectsMissingPoolEvenWhenReplacementIsAllowed(t *testing.T) {
+func TestInstanceGroupPlanWarnsAboutMissingPoolEvenWhenReplacementIsAllowed(t *testing.T) {
 	const family = "group-missing-pool"
 	var initial scalePoint
 	initial.Scenario.Kind = "group"
@@ -18,9 +18,9 @@ func TestInstanceGroupPlanRejectsMissingPoolEvenWhenReplacementIsAllowed(t *test
 
 	run := replay.groupRun(t, 1, 1)
 	prior, private := run.read(replay.current.state, replay.current.private)
-	_, errs := run.tryPlan(prior, private)
+	plan, errs := run.tryPlan(prior, private)
 	const want = `has no pool "missing-gpu-workers"`
-	if len(errs) != 1 || !strings.Contains(errs[0], want) {
-		t.Fatalf("plan returned %v, want one error containing %q", errs, want)
+	if len(errs) != 0 || len(plan.replace) != 0 || !strings.Contains(strings.Join(plan.warnings, "\n"), want) {
+		t.Fatalf("plan errors %q, warnings %q, replaces %v, want only a warning containing %q", errs, plan.warnings, plan.replace, want)
 	}
 }

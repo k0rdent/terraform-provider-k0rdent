@@ -115,6 +115,7 @@ func (f *resizePlatform) settle() {
 
 func (f *resizePlatform) group() map[string]any {
 	body := deletingGroupBody(f.state)
+	body["clusterType"] = resizeClusterType
 	body["uid"] = f.uid
 	body["updatedAt"] = time.Date(2026, 10, 11, 0, 0, f.revision, 0, time.UTC).Format(time.RFC3339Nano)
 	if f.state == "updating" {
@@ -143,6 +144,8 @@ func (f *resizePlatform) group() map[string]any {
 	}
 	return body
 }
+
+const resizeClusterType = "/v1/regions/test/compute/cluster-types/r22-igt/versions/00000000-0000-4000-8000-000000000001"
 
 func resizePoolUID(i int) string { return fmt.Sprintf("30000000-0000-4000-8000-%012d", i) }
 
@@ -179,6 +182,13 @@ func (f *resizePlatform) interrupted() (*http.Response, error) {
 
 func (f *resizePlatform) serve(w *httptest.ResponseRecorder, req *http.Request) {
 	switch {
+	case req.Method == http.MethodGet && req.URL.Path == resizeClusterType:
+		writeTestJSON(f.t, w, http.StatusOK, map[string]any{
+			"status": "available", "version": 1, "nodePools": []any{
+				map[string]any{"id": "hosts", "nodeCountMin": 0, "nodeCountMax": 8, "nodeCountDefault": 1},
+				map[string]any{"id": "other", "nodeCountMin": 0, "nodeCountMax": 8, "nodeCountDefault": 1},
+			},
+		})
 	case strings.HasSuffix(req.URL.Path, "/networking/vpcs"):
 		writeTestJSON(f.t, w, http.StatusOK, map[string]any{"items": []any{}})
 	case f.gone:

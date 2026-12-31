@@ -121,3 +121,17 @@ func TestRegistryGuideSourcesAreCanonical(t *testing.T) {
 		}
 	}
 }
+
+func TestGPUPipelineGuideDistinguishesPoolPlanFromApply(t *testing.T) {
+	page := requirePageText(t, repoRoot(t), "docs/guides/gpu-cluster-pipeline.md")
+	for _, timing := range []string{
+		"Label or taint keys with invalid syntax fail validation, including during destroy planning.",
+		"Reserved keys fail the plan for a new cluster.",
+		"For an in-place edit, a forced replacement (`-replace`), or a tainted cluster, the plan warns about reserved keys and apply rejects them.",
+		"For a forced replacement or a tainted cluster, apply stops before deleting the existing cluster.",
+	} {
+		if !strings.Contains(strings.Join(strings.Fields(page), " "), timing) {
+			t.Errorf("the GPU pipeline guide must say %q", timing)
+		}
+	}
+}

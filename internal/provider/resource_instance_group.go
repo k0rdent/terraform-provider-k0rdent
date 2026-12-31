@@ -350,7 +350,7 @@ func (r *instanceGroupResource) refusesResize(ctx context.Context, p *plannedCre
 		u.planResize(got, sizes, before, names)
 	}
 	ds.Append(resp.Diagnostics.Errors()...)
-	ds.Append(refusePoolBounds(ctx, r.meta, at.region, got.ClusterType, counts, before, "size")...)
+	ds.Append(refusePoolBounds(ctx, r.meta, at.region, got.ClusterType, poolResizeCounts{want: counts, have: before}, "size", false)...)
 }
 
 func (r *instanceGroupResource) takeoverSettings(ctx context.Context, _ plannedID, got *instancegroup.Group, users bool) (any, error) {

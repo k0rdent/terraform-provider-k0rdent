@@ -54,7 +54,8 @@ func TestARouteReadsOnlyTheVersionsItPassesThrough(t *testing.T) {
 			if got := reads(); got != tc.reads {
 				t.Errorf("version reads = %s, want %s", got, tc.reads)
 			}
-			if resp.Diagnostics.HasError() != (tc.unreadable != nil) {
+			unread := hasWarning(resp.Diagnostics, "Could not read that version of the cluster type")
+			if resp.Diagnostics.HasError() || unread != (tc.unreadable != nil) {
 				t.Errorf("plan: %v", resp.Diagnostics)
 			}
 		})

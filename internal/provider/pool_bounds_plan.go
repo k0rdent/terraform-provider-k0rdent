@@ -91,6 +91,21 @@ func (p poolBoundsPlan) warnExistingCreatePoolCounts(ctx context.Context, diags 
 	appendAsWarnings(diags, checked)
 }
 
+func warnLateReplacementPoolCounts(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, countAttr string) {
+	if resp.Plan.Raw.IsNull() || resp.Diagnostics.HasError() || req.Config.Raw.IsNull() {
+		return
+	}
+	// Core drops the prior state and private data for taint, so a tainted
+	// replacement looks like a fresh create. The first plan for -replace looks
+	// like an update, and Core can discard warnings from the second plan.
+	if _, known := configuredPoolCounts(ctx, req.Config, countAttr); !known {
+		resp.Diagnostics.AddAttributeWarning(path.Root(nameNodePool), "A pool count is known only at apply",
+			"If this plan replaces the object and deletes it first, Terraform can't check the count before deleting it. "+
+				"If the count is out of bounds, the old object will already be gone when the create fails. "+
+				"Use `create_before_destroy` with a different `id`, or set a count the plan can see.")
+	}
+}
+
 func (r *instanceGroupResource) planGroupPoolCounts(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, unmanaged map[string]int64) {
 	var prior instanceGroupModel
 	if resp.Diagnostics.HasError() || req.State.Get(ctx, &prior).HasError() {
@@ -144,7 +159,9 @@ func (p poolBoundsUpdate) checkChangedPoolCounts(ctx context.Context, region, bo
 	}
 	if source, ok := readPoolCatalog(ctx, p.meta, region, bound); ok {
 		if bounds, known := source.bounds(); known {
-			bounds.check(counts, p.countAttr, poolBoundsDestroyGuidance, &p.resp.Diagnostics)
+			var found diag.Diagnostics
+			bounds.check(counts, p.countAttr, "", &found)
+			refuseAtApply(ctx, p.what.noun, p.req, p.resp, found)
 		}
 	}
 }
@@ -157,4 +174,38 @@ func (r *clusterResource) checkClusterPoolCounts(ctx context.Context, req resour
 func changedClusterPoolCounts(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) map[string]int64 {
 	unmanaged, _ := clusterUnmanagedPoolCountsKey.get(ctx, req.Private)
 	return changedPoolCounts(ctx, req, resp, nameNodeCount, unmanaged)
+}
+
+// Terraform plans a forced replacement as an update first, and that plan's
+// state is gone in the second one. This tells it which pool counts are new.
+var changedPoolCountsKey = privateKey[map[string]int64]{"changed_pool_counts", "the changed pool counts"}
+
+func rememberChangedPoolCounts(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, countAttr string, unmanaged map[string]int64) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	if changed := changedPoolCounts(ctx, req, resp, countAttr, unmanaged); len(changed) != 0 {
+		resp.Diagnostics.Append(changedPoolCountsKey.set(ctx, resp.Private, changed)...)
+		return
+	}
+	resp.Diagnostics.Append(changedPoolCountsKey.clear(ctx, resp.Private)...)
+}
+
+// refuseForcedPoolCounts refuses `-replace` or `replace_triggered_by` next to
+// a new pool count the create can't have. The delete would come first.
+func refuseForcedPoolCounts(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, countAttr string) {
+	changed, _ := changedPoolCountsKey.get(ctx, req.Private)
+	if !req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() || len(changed) == 0 {
+		return
+	}
+	resp.Diagnostics.Append(changedPoolCountsKey.clear(ctx, resp.Private)...)
+	var region, ref types.String
+	if resp.Plan.GetAttribute(ctx, path.Root(nameRegion), &region).HasError() || resp.Plan.GetAttribute(ctx, path.Root(nameClusterType), &ref).HasError() {
+		return
+	}
+	if source, ok := readPoolCatalog(ctx, meta, region, ref); ok {
+		if bounds, known := source.bounds(); known {
+			bounds.check(changed, countAttr, " This plan replaces the object, so it was refused and nothing was sent.", &resp.Diagnostics)
+		}
+	}
 }

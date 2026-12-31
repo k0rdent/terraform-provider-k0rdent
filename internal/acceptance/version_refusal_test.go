@@ -313,10 +313,13 @@ func TestAccCluster_RefusedVersionChangeDoesNotStopADestroy(t *testing.T) {
 		{"creating", neverSettles, versionOne, "forward-only"},
 		{"updating", "acceptance " + holdsUpgrade, versionOne, "forward-only"},
 		{"active", "acceptance", versionOne, "forward-only"},
-		{"failed", createFails, versionThree, "does not retry an upgrade from `failed`"},
+		{"failed", "", inferenceVersion(5), "does not retry an upgrade from `failed`"},
 	} {
 		t.Run(tc.state, func(t *testing.T) {
 			t.Parallel()
+			if tc.state == "failed" {
+				fakeOnly(t, "it uses a fake cluster type whose upgrade fails")
+			}
 			name := "acc-refused-version-destroy-" + tc.state
 			path := clusterAPIPath(name)
 			addr := clusterType + ".test"
@@ -331,12 +334,15 @@ func TestAccCluster_RefusedVersionChangeDoesNotStopADestroy(t *testing.T) {
 				}
 			})
 
-			if tc.state == "active" {
+			switch tc.state {
+			case "failed":
+				failAnUpgradeBeforeDestroy(t, c, name)
+			case "active":
 				c.write(versionedCluster(name, clusterTypeV2, tc.display, 2, 100))
 				if out, ok := c.run("apply", "-auto-approve"); !ok {
 					t.Fatalf("the create failed:\n%s", out)
 				}
-			} else {
+			default:
 				want := tc.state
 				if tc.state == "updating" {
 					want = "active"
@@ -354,7 +360,11 @@ func TestAccCluster_RefusedVersionChangeDoesNotStopADestroy(t *testing.T) {
 				awaitFakeState(t, path, "updating")
 			}
 
-			c.write(versionedCluster(name, tc.pin, tc.display, 2, 100))
+			config := versionedCluster(name, tc.pin, tc.display, 2, 100)
+			if tc.state == "failed" {
+				config = poolConfig(name, tc.pin, 2)
+			}
+			c.write(config)
 			out, code := c.runCode("plan", "-detailed-exitcode")
 			if code != 2 {
 				t.Errorf("the plan of the %s cluster exited %d, want 2:\n%s", tc.state, code, out)
@@ -372,4 +382,17 @@ func TestAccCluster_RefusedVersionChangeDoesNotStopADestroy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Fail an upgrade after a successful create, so the failed-cluster plan never
+// depends on when the provisional failure window of a create closes.
+func failAnUpgradeBeforeDestroy(t *testing.T, c *cliRun, name string) {
+	t.Helper()
+	path := clusterAPIPath(name)
+	c.write(poolConfig(name, inferenceVersion(4), 2))
+	c.must("apply", "-auto-approve")
+	if err := postFake(path+"/upgrade", `{}`); err != nil {
+		t.Fatal(err)
+	}
+	awaitFakeState(t, path, "failed")
 }

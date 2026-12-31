@@ -9,7 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-func TestInstanceGroupPlanRejectsMissingPoolAfterAddedPoolShrinks(t *testing.T) {
+func TestInstanceGroupPlanWarnsAboutMissingPoolAfterAddedPoolShrinks(t *testing.T) {
 	// Leave one GPU worker on the platform and drop its pool from management.
 	var initial scalePoint
 	initial.Scenario.Kind = "group"
@@ -45,9 +45,9 @@ func TestInstanceGroupPlanRejectsMissingPoolAfterAddedPoolShrinks(t *testing.T) 
 		t.Fatal(err)
 	}
 	run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: pools})
-	_, errs := run.tryPlan(prior, private)
+	plan, errs := run.tryPlan(prior, private)
 	const want = `has no pool "missing-gpu-workers"`
-	if len(errs) != 1 || !strings.Contains(errs[0], want) {
-		t.Fatalf("plan returned %v, want one error containing %q", errs, want)
+	if len(errs) != 0 || len(plan.replace) != 0 || !strings.Contains(strings.Join(plan.warnings, "\n"), want) {
+		t.Fatalf("plan errors %q, warnings %q, replaces %v, want only a warning containing %q", errs, plan.warnings, plan.replace, want)
 	}
 }

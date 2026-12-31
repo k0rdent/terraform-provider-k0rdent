@@ -16,10 +16,12 @@ import (
 func (u *clusterUpdate) admitChange(ctx context.Context, private privateState) bool {
 	resp := u.resp
 	if from, to, lowered := storageLowered(u.plan, u.state); lowered {
-		addLoweredCeilingError(&resp.Diagnostics, from, to)
+		var found diag.Diagnostics
+		addLoweredCeilingError(&found, from, to)
+		resp.Diagnostics.Append(explained(found, "This apply sent nothing that changes the cluster.")...)
 		return false
 	}
-	return u.admitPoolMetadata(ctx) && u.admitSavedScale(ctx) &&
+	return u.admitInPlace(ctx) && u.admitPoolMetadata(ctx) && u.admitSavedScale(ctx) &&
 		!u.r.refuseVersionChange(ctx, u.h, u.plan, u.state, private, &resp.Diagnostics)
 }
 

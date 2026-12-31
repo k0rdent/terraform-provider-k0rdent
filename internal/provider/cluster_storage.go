@@ -29,8 +29,8 @@ func storageCeilingAttribute() schema.Int64Attribute {
 		Computed: true,
 		MarkdownDescription: fmt.Sprintf("Storage the cluster declares, in GiB. It's charged against the organization's and the "+
 			"project's `storage_gib` quota, and isn't enforced on the storage array. From %d to %d.\n\nIt can "+
-			"be raised in place and never lowered: a lower value is refused at plan time, since the "+
-			"platform refuses it too. Left out, the cluster keeps whatever ceiling it has, and removing it "+
+			"be raised in place and never lowered: the plan warns about a lower value, and "+
+			"the apply refuses it, as the platform does. Left out, the cluster keeps whatever ceiling it has, and removing it "+
 			"from configuration doesn't clear it. The provider sends an increase once the cluster is "+
 			"`active`. If the API refuses it while the cluster or its quota accounting settles, the "+
 			"provider retries after the cluster settles. A raise past a quota is refused with the amount "+
@@ -40,19 +40,7 @@ func storageCeilingAttribute() schema.Int64Attribute {
 			k0rdent.ClusterStorageCeilingGiBMinimum, k0rdent.ClusterStorageCeilingGiBMaximum)},
 		PlanModifiers: []planmodifier.Int64{
 			int64planmodifier.UseStateForUnknown(),
-			neverLowered{"The storage ceiling can be raised and never lowered."},
 		},
-	}
-}
-
-type neverLowered struct{ described }
-
-func (neverLowered) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
-	if isAdoptOnly(ctx, req.Config) {
-		return
-	}
-	if from, to := req.StateValue, resp.PlanValue; lowered(from, to) {
-		addLoweredCeilingError(&resp.Diagnostics, from.ValueInt64(), to.ValueInt64())
 	}
 }
 

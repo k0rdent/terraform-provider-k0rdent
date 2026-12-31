@@ -16,15 +16,19 @@ provider "k0rdent" {
 }
 
 data "k0rdent_cluster_type_version" "pinned" {
-  cluster_type = var.cluster_type_id
-  version_id   = var.cluster_type_version_id
+  for_each = toset(regexall("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", lower(var.cluster_type_version_id)))
+
+  cluster_type      = var.cluster_type_id
+  version_id        = each.key
+  allow_unavailable = true
 }
 
 locals {
-  catalog_workers = {
-    for pool in data.k0rdent_cluster_type_version.pinned.node_pools :
-    pool.id => pool if pool.role == "worker"
-  }
+  catalog_workers = merge([
+    for version in data.k0rdent_cluster_type_version.pinned : {
+      for pool in coalesce(version.node_pools, []) : pool.id => pool if pool.role == "worker"
+    }
+  ]...)
   configured_workers = toset(keys(var.worker_pools))
   catalog_worker_ids = toset(keys(local.catalog_workers))
   missing_workers    = setsubtract(local.catalog_worker_ids, local.configured_workers)
@@ -42,7 +46,7 @@ locals {
 
 resource "k0rdent_kubernetes_cluster" "pipeline" {
   id           = var.cluster_id
-  cluster_type = data.k0rdent_cluster_type_version.pinned.self_link
+  cluster_type = "/v1/regions/${var.region}/compute/cluster-types/${var.cluster_type_id}/versions/${lower(var.cluster_type_version_id)}"
 
   node_pool = {
     for id, pool in var.worker_pools : id => {
@@ -54,6 +58,10 @@ resource "k0rdent_kubernetes_cluster" "pipeline" {
   }
 
   lifecycle {
+    precondition {
+      condition     = anytrue([for version in data.k0rdent_cluster_type_version.pinned : version.self_link != null])
+      error_message = "Can't resolve ClusterType ${var.cluster_type_id} version ${var.cluster_type_version_id}. Check that cluster_type_version_id is an existing version UUID for this ClusterType and that the provider credential can read the catalog."
+    }
     precondition {
       condition     = length(local.missing_workers) == 0
       error_message = "Set an explicit node_count for every worker pool. Missing pools: ${join(", ", sort(tolist(local.missing_workers)))}."

@@ -67,6 +67,8 @@ func (r *clusterResource) createScoped(ctx context.Context, target clusterTarget
 		return
 	}
 	key := clusterCreateKey(ctx, req.Config, plan, &resp.Diagnostics)
+	// The plan of a tainted cluster only warns about these.
+	resp.Diagnostics.Append(explained(r.createSetRefusals(ctx, req.Plan, req.Config), "Nothing was sent.")...)
 	if resp.Diagnostics.HasError() {
 		return
 	}

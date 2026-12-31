@@ -79,3 +79,15 @@ func TestGuidesSayPoolLabelsAndTaintsAreSettable(t *testing.T) {
 		}
 	}
 }
+
+func TestInstanceGroupGuideDistinguishesPoolPlanFromApply(t *testing.T) {
+	page := requirePageText(t, repoRoot(t), "docs/guides/known-limitations.md")
+	for _, timing := range []string{
+		"Adding a pool the existing group lacks warns at plan and fails at apply for an in-place update.",
+		"If the same change shrinks a pool Terraform already manages, the missing pool is an error at plan, including during destroy planning.",
+	} {
+		if !strings.Contains(strings.Join(strings.Fields(page), " "), timing) {
+			t.Errorf("the limitations guide must say %q", timing)
+		}
+	}
+}

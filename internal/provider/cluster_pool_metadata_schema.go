@@ -32,6 +32,11 @@ var (
 		`topology\.kubernetes\.io/(zone|region)|failure-domain\.beta\.kubernetes\.io/(zone|region))$`)
 )
 
+const (
+	invalidLabelKey = "Invalid node label key"
+	invalidTaintKey = "Invalid node taint key"
+)
+
 const keySyntax = "Use Kubernetes label key syntax. An optional prefix is a DNS subdomain of at most 253 characters, then `/`. " +
 	"The name is 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit."
 
@@ -46,9 +51,6 @@ func qualifiedKeyProblem(key string) string {
 }
 
 func labelKeyProblem(key string) string {
-	if problem := qualifiedKeyProblem(key); problem != "" {
-		return problem
-	}
 	if machineReservedLabel(key) {
 		return "The platform reserves this key on the pool's machines."
 	}
@@ -60,9 +62,6 @@ func labelKeyProblem(key string) string {
 }
 
 func taintKeyProblem(key string) string {
-	if problem := qualifiedKeyProblem(key); problem != "" {
-		return problem
-	}
 	if machineReservedTaint(key) {
 		return "Kubernetes and the platform's node management set this taint themselves."
 	}
@@ -119,8 +118,8 @@ func (labelKeys) ValidateMap(_ context.Context, req validator.MapRequest, resp *
 		return
 	}
 	for _, key := range sortedKeys(req.ConfigValue.Elements()) {
-		if problem := labelKeyProblem(key); problem != "" {
-			resp.Diagnostics.AddAttributeError(req.Path.AtMapKey(key), "Invalid node label key", fmt.Sprintf("%q: %s", key, problem))
+		if problem := qualifiedKeyProblem(key); problem != "" {
+			resp.Diagnostics.AddAttributeError(req.Path.AtMapKey(key), invalidLabelKey, fmt.Sprintf("%q: %s", key, problem))
 		}
 	}
 }
@@ -159,7 +158,7 @@ func nodeLabelsAttribute() schema.MapAttribute {
 		PlanModifiers: []planmodifier.Map{mapplanmodifier.UseNonNullStateForUnknown()},
 		Validators: []validator.Map{
 			mapvalidator.SizeAtMost(nodeLabelsMaxProperties),
-			labelKeys{described("each key uses Kubernetes label key syntax, and isn't reserved for the platform or refused to a node")},
+			labelKeys{described("each key uses Kubernetes label key syntax")},
 			labelValuesSet{described("no value is null")},
 			describedMap{mapvalidator.ValueStringsAre(
 				stringvalidator.LengthAtMost(k0rdent.NodeLabelsValueMaxLength),
@@ -172,6 +171,7 @@ func nodeLabelsAttribute() schema.MapAttribute {
 			"Set, Terraform owns the pool's whole set, and `{}` removes them all. " +
 			"Removing the argument leaves the labels as they are. " +
 			"A change is made in place. " +
+			"A key that's reserved for the platform, or that a node can't register with, is refused. " +
 			"See [Pool labels and taints](#pool-labels-and-taints). " +
 			"Labels require a ClusterTemplate built with the `cluster-nico` chart 0.11.2 or later.",
 	}
@@ -196,13 +196,13 @@ func nodeTaintsAttribute() schema.ListNestedAttribute {
 		NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 			nameTaintKey: schema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "Taint key, in Kubernetes label key syntax.",
+				MarkdownDescription: "Taint key, in Kubernetes label key syntax. A key that Kubernetes or the platform sets itself is refused.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtMost(k0rdent.NodeTaintKeyMaxLength),
 					stringvalidator.RegexMatches(nodeLabelKeyPattern, keySyntax),
-					stringCheck{described("isn't a key Kubernetes or the platform sets itself"), func(raw string) (string, string) {
-						if problem := taintKeyProblem(raw); problem != "" {
-							return "Invalid node taint key", fmt.Sprintf("%q: %s", raw, problem)
+					stringCheck{described("keeps an optional prefix within 253 characters"), func(raw string) (string, string) {
+						if problem := qualifiedKeyProblem(raw); problem != "" {
+							return invalidTaintKey, fmt.Sprintf("%q: %s", raw, problem)
 						}
 						return "", ""
 					}},

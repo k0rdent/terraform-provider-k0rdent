@@ -38,6 +38,9 @@ func (r *clusterResource) names() nameView {
 		return clusterAnswer{cluster: c, uid: uidOf(c.Uid)}.lookup()
 	})
 	v.tagged = true
+	v.unfit = func(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config) createRefusal {
+		return refusalOf(r.createRefusals(ctx, plan, config))
+	}
 	v.needs, v.unmet = r.replacementNeeds, r.unmetReplacement
 	v.unmetAtApply = r.unmetReplacementClusterType
 	v.warnRemovals = takeoverWarnings(r.warnTakeoverRemovals)
@@ -92,7 +95,7 @@ func (r *clusterResource) refusesPools(ctx context.Context, p *plannedCreate, at
 		return
 	}
 	if !upgrades {
-		ds.Append(refusePoolBounds(ctx, r.meta, at.region, bound, counts, live, nameNodeCount)...)
+		ds.Append(refusePoolBounds(ctx, r.meta, at.region, bound, poolResizeCounts{want: counts, have: live}, nameNodeCount, false)...)
 		return
 	}
 	asked, _ := knownPlanString(ctx, p.plan, nameClusterType)

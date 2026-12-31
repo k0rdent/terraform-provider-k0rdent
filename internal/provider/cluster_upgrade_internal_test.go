@@ -828,16 +828,16 @@ func TestPlanSaysHowManyStepsAnUpgradeTakes(t *testing.T) {
 	}
 }
 
-func TestUpgradePlanRejectsPoolCountOutsideFinalHopBounds(t *testing.T) {
+func TestUpgradePlanWarnsAboutPoolCountOutsideFinalHopBounds(t *testing.T) {
 	api := &upgradeAPI{bound: 1, state: "active", workers: 2, bounds: map[int][2]int{
 		2: {1, 3},
 		4: {1, 2},
 	}}
 	resp := planWith(t, testClusterMeta(t, api.serve(t).URL, time.Minute),
 		clusterValues(verRef(1), verRef(1), 2, "active"), clusterValues(verRef(4), verRef(1), 3, "active"))
-	errs := resp.Diagnostics.Errors()
-	if len(errs) != 1 || !strings.Contains(errs[0].Detail(), "workers") || !strings.Contains(errs[0].Detail(), ver(4)) {
-		t.Fatalf("expected a pool count error for the final hop: %v", resp.Diagnostics)
+	warnings := resp.Diagnostics.Warnings()
+	if resp.Diagnostics.HasError() || len(warnings) != 1 || !strings.Contains(warnings[0].Detail(), "workers") || !strings.Contains(warnings[0].Detail(), ver(4)) {
+		t.Fatalf("expected only a pool count warning for the final hop: %v", resp.Diagnostics)
 	}
 	api.mu.Lock()
 	defer api.mu.Unlock()

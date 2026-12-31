@@ -102,10 +102,21 @@ terraform plan
 terraform apply
 ```
 
-The plan fails if a worker pool is missing, a pool ID is unknown, a count is
-outside its bounds or the platform doesn't accept a label or taint. Terraform
-sends each worker pool's count, and the labels and taints you set. The
-platform uses its defaults for the control plane.
+The example's plan checks for missing worker pools, unrecognized pool IDs, and
+counts outside the pinned ClusterType's bounds. Label or taint keys with
+invalid syntax fail validation, including during destroy planning.
+
+Reserved keys fail the plan for a new cluster. For an in-place edit, a forced
+replacement (`-replace`), or a tainted cluster, the plan warns about reserved
+keys and apply rejects them. For a forced replacement or a tainted cluster,
+apply stops before deleting the existing cluster.
+
+Terraform sends each worker pool's count and the labels and taints you set.
+The platform uses its defaults for the control plane.
+
+The example needs the pinned ClusterType version to plan a create or an edit.
+If that catalog read fails during `terraform destroy`, the run warns and can
+still delete the cluster.
 
 The apply exposes the cluster's `uid`, `api_endpoint` and
 `cluster_ca_certificate`. The CA is PEM when the platform supplies it. A
@@ -204,15 +215,19 @@ provider "k0rdent" {
 }
 
 data "k0rdent_cluster_type_version" "pinned" {
-  cluster_type = var.cluster_type_id
-  version_id   = var.cluster_type_version_id
+  for_each = toset(regexall("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", lower(var.cluster_type_version_id)))
+
+  cluster_type      = var.cluster_type_id
+  version_id        = each.key
+  allow_unavailable = true
 }
 
 locals {
-  catalog_workers = {
-    for pool in data.k0rdent_cluster_type_version.pinned.node_pools :
-    pool.id => pool if pool.role == "worker"
-  }
+  catalog_workers = merge([
+    for version in data.k0rdent_cluster_type_version.pinned : {
+      for pool in coalesce(version.node_pools, []) : pool.id => pool if pool.role == "worker"
+    }
+  ]...)
   configured_workers = toset(keys(var.worker_pools))
   catalog_worker_ids = toset(keys(local.catalog_workers))
   missing_workers    = setsubtract(local.catalog_worker_ids, local.configured_workers)
@@ -230,7 +245,7 @@ locals {
 
 resource "k0rdent_kubernetes_cluster" "pipeline" {
   id           = var.cluster_id
-  cluster_type = data.k0rdent_cluster_type_version.pinned.self_link
+  cluster_type = "/v1/regions/${var.region}/compute/cluster-types/${var.cluster_type_id}/versions/${lower(var.cluster_type_version_id)}"
 
   node_pool = {
     for id, pool in var.worker_pools : id => {
@@ -242,6 +257,10 @@ resource "k0rdent_kubernetes_cluster" "pipeline" {
   }
 
   lifecycle {
+    precondition {
+      condition     = anytrue([for version in data.k0rdent_cluster_type_version.pinned : version.self_link != null])
+      error_message = "Can't resolve ClusterType ${var.cluster_type_id} version ${var.cluster_type_version_id}. Check that cluster_type_version_id is an existing version UUID for this ClusterType and that the provider credential can read the catalog."
+    }
     precondition {
       condition     = length(local.missing_workers) == 0
       error_message = "Set an explicit node_count for every worker pool. Missing pools: ${join(", ", sort(tolist(local.missing_workers)))}."
