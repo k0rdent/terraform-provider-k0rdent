@@ -305,6 +305,10 @@ again. You can also wait until the overlap has ended. The plan warns with that
 time. Otherwise, receivers that still use the old secret refuse deliveries as
 soon as you apply.
 
+If the platform turns off the subscription during rotation, fix the receiver,
+remove `adopt_uid`, and apply again. The error gives the commands to import and
+remove the disabled subscription.
+
 ## Recover a cluster after a lost runner
 
 A runner can die after the platform accepts a create and before Terraform saves

@@ -317,10 +317,9 @@ has the details. These limits are left:
 - With `create_before_destroy`, a replacement of an object with a derived ID
   needs a new `create_token`. See
   [Replacing a derived ID](#replacing-a-derived-id-with-refresh-skipped).
-- A create stops if an active webhook has the same URL and event types.
-  Terraform sends creates without the replaced subscription ID. For a
-  `create_before_destroy` replacement, remove that setting and expect a brief
-  delivery pause, or change `url` to overlap both subscriptions. Use
+- The organization can have two active webhooks with the same URL and event
+  types. Your server then gets each event from both. The plan warns about a
+  match, and a create after a lost state makes a second one. Use
   `adopt_uid` only after confirming that the match belongs to this
   configuration.
 

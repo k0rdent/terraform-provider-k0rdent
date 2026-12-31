@@ -45,17 +45,10 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 			"Bumping `secret_wo_version` calls the platform's rotation, which keeps the id and every " +
 			"delivery still queued for your `url`. By default, the previous secret remains valid for 24 " +
 			"hours. Each delivery carries signatures for both secrets so receivers can switch during that " +
-			"window.\n\nBefore creating a subscription, the provider checks the organization's subscriptions " +
-			"for an active subscription with the same `url` and set of `event_types`. If it finds a match, " +
-			"the apply stops before sending a create request. If the matching subscription is outside " +
-			"Terraform state, confirm it belongs to this configuration before you take it over with `adopt_uid`. " +
-			"For an intentional second subscription, change `url` or `event_types`.\n\n" +
-			"**Replacing an active subscription with the same URL and event types.** Terraform sends " +
-			"the create request without the replaced ID, so the provider cannot distinguish a " +
-			"`create_before_destroy` replacement from a leftover subscription. Remove " +
-			"`create_before_destroy` to delete the old subscription first and expect deliveries to " +
-			"pause for a few seconds. To overlap both subscriptions, make `url` distinct, for example " +
-			"by adding `?rev=2`.\n\n" +
+			"window.\n\n**A second subscription with the same URL and event types is allowed.** Your server then gets " +
+			"each event from both. The plan warns about a match. If it belongs to this configuration and no " +
+			"state holds it, take it over with `adopt_uid` instead. With `create_before_destroy`, a replacement " +
+			"overlaps the old subscription until that one is deleted.\n\n" +
 			"Recovery uses the UUID returned by the accepted create. If the response omitted it, " +
 			"verify the subscription and set `adopt_uid` to its UUID before applying again.\n\n" +
 			"**A subscription the platform turned off is replaced.** When deliveries to your `url` " +

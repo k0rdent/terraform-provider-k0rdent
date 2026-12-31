@@ -169,6 +169,8 @@ var endings = []ending{
 	{match{kind: webhook, rows: []Row{NoRow}, lives: []Live{Absent}, proofs: []Proof{UIDProof, OtherUID}}, proofRule, End{ApplyFails, "", Dropped, Untouched, both(sayAdopt)}},
 	{match{rows: []Row{NoRow}, lives: []Live{Absent, Deleting}}, nameRule, End{Succeeds, creates, Bound, New, quiet}},
 	{match{rows: []Row{NoRow}, proofs: platforms}, proofRule, End{ApplyFails, "", Dropped, Untouched, both(sayPlatform)}},
+	// The platform allows two subscriptions with one URL and the same events.
+	{match{kind: webhook, rows: []Row{NoRow}, lives: []Live{Ready}, proofs: []Proof{NoProof}}, nameRule, End{Succeeds, creates, Bound, New, atPlan(sayAdopt)}},
 	{match{rows: []Row{NoRow}, lives: failures, proofs: proven, commands: keeping}, failedRule, End{Succeeds, "", Bound, Untouched, both(sayFailed)}},
 	{match{rows: []Row{NoRow}, lives: failedCreates, proofs: proven}, failedRule, End{ApplyFails, "", BoundTainted, Untouched, both(sayFailed)}},
 	{match{rows: []Row{NoRow}, lives: failures, proofs: proven}, failedRule, End{ApplyFails, "", Dropped, Untouched, both(sayFailed)}},

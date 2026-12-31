@@ -40,7 +40,7 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 	resp.Diagnostics.Append(listed...)
 	if listed.HasError() {
 		resp.Diagnostics.AddWarning("Check the subscription list before retrying",
-			"No create request was sent. Read access to the webhook subscriptions is required to check for duplicates. Apply again when the list can be read.")
+			"No create request was sent. The provider reads the webhook subscriptions first, so that a lost answer can't lead to two. Apply again when the list can be read.")
 		return
 	}
 	if want := (webhookWant{plan.AdoptUID.ValueString(), body.Url, events}); want.id != "" && !r.deletedHere(want.id) {
@@ -51,15 +51,12 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 		}
 		refuseWebhookAdoption(why, &resp.Diagnostics)
 	}
-	if twins := webhookTwins(before, body.Url, events); len(twins) > 0 {
-		refuseMatchingWebhook(twins, &resp.Diagnostics)
-	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
 	ctx = awaitsCreateAnswer(ctx, "createWebhookSubscription")
-	ctx = withPermit(ctx, afterInitial(true, checkWebhookCreate(r, body)))
+	ctx = withPermit(ctx, afterInitial(true, checkWebhookResend(r, body, before)))
 	created, err := managedWrite(ctx, func(ctx context.Context) (webhook.CreateReceipt, error) {
 		return r.meta.webhookScope().Client.CreateWebhookSubscription(ctx, body)
 	})
@@ -122,7 +119,7 @@ func addLostCreateAdvice(diags *diag.Diagnostics) {
 			"Compare `created_at`, `is_active`, and `event_types` with the interrupted create, "+
 			"even if only one entry matches. If you can confirm that an entry was created by that attempt, "+
 			"take it over with `adopt_uid` set to its `id`, and apply again. "+
-			"The next apply checks for the same URL and event types before it sends another create request.",
+			"Otherwise the next apply creates another one. Its plan warns if one with this URL and these event types is there.",
 			ResourceName(webhookSubscriptionsDataSourceSuffix)))
 }
 
@@ -154,11 +151,19 @@ func (r *webhookSubscriptionResource) settleAcceptedCreate(ctx context.Context, 
 	return !diags.HasError()
 }
 
-func checkWebhookCreate(r *webhookSubscriptionResource, body k0rdent.CreateWebhookSubscriptionJSONRequestBody) writePermit {
+// checkWebhookResend stops a second send of the same create if a matching
+// subscription appeared since before was listed. The first send can have made
+// it. One that was there already is another subscription, and doesn't count.
+func checkWebhookResend(r *webhookSubscriptionResource, body k0rdent.CreateWebhookSubscriptionJSONRequestBody, before webhook.Subscriptions) writePermit {
 	return func(ctx context.Context) error {
 		rows, d := readWebhookSubscriptions(ctx, r.meta)
-		if d.HasError() || len(rows.Matching(body.Url, derefOrNil(body.EventTypes))) != 0 {
+		if d.HasError() {
 			return errMissingProof
+		}
+		for _, row := range rows.Matching(body.Url, derefOrNil(body.EventTypes)) {
+			if _, known := before.ByID(row.ID()); !known {
+				return errMissingProof
+			}
 		}
 		return nil
 	}

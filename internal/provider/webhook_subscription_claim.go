@@ -19,7 +19,7 @@ import (
 
 const webhookSubscriptionKind = "webhook subscription"
 
-// webhookTwins are the active subscriptions a create would duplicate.
+// webhookTwins are the active subscriptions that get the same events.
 func webhookTwins(rows webhook.Subscriptions, url string, events []string) webhook.Subscriptions {
 	return slices.DeleteFunc(rows.Matching(url, events), func(row webhook.Subscription) bool {
 		return row.IsActive != nil && !*row.IsActive
@@ -72,10 +72,7 @@ func (r *webhookSubscriptionResource) planWebhookCreate(ctx context.Context, pla
 		warnWebhookNotAdopted(why, ds)
 	}
 	if twins := webhookTwins(rows, want.url, want.events); len(twins) > 0 {
-		var refused diag.Diagnostics
-		refuseMatchingWebhook(twins, &refused)
-		ds.AddAttributeWarning(path.Root("url"), refused[0].Summary(), "If this plan lists a create, apply refuses it. "+
-			"If it lists a replace, the delete comes first unless `create_before_destroy` is set.\n\n"+refused[0].Detail())
+		warnMatchingWebhook(twins, ds)
 	}
 	return "", blocked
 }
@@ -95,8 +92,8 @@ func warnWebhookCurrentSecret(id string, overlap types.Bool, ds *diag.Diagnostic
 }
 
 func (r *webhookSubscriptionResource) warnWebhookDestination(ctx context.Context, plan webhookSubscriptionModel, oldID string, ds *diag.Diagnostics) {
-	if r.meta == nil || r.meta.Client == nil || !hasKnownValue(plan.AdoptUID) ||
-		plan.AdoptUID.ValueString() == oldID || plan.URL.IsUnknown() || plan.EventTypes.IsUnknown() {
+	if r.meta == nil || r.meta.Client == nil || plan.AdoptUID.IsUnknown() ||
+		plan.URL.IsUnknown() || plan.EventTypes.IsUnknown() {
 		return
 	}
 	want, ok := webhookTakeoverWant(ctx, plan)
@@ -108,10 +105,41 @@ func (r *webhookSubscriptionResource) warnWebhookDestination(ctx context.Context
 	if read.HasError() {
 		return
 	}
-	if live, why := webhookToAdopt(rows, want); why == "" {
+	if want.id == "" || want.id == oldID {
+		warnWebhookReplacementMatches(rows, oldID, want, ds)
+	} else if live, why := webhookToAdopt(rows, want); why == "" {
 		warnParkedWebhookSecret(timeOrNull(live.PreviousSecretExpiresAt), ds)
 		warnWebhookCurrentSecret(want.id, plan.RotationOverlap, ds)
 	}
+}
+
+func warnWebhookReplacementMatches(rows webhook.Subscriptions, oldID string, want webhookWant, ds *diag.Diagnostics) {
+	others := slices.DeleteFunc(slices.Clone(rows), func(row webhook.Subscription) bool {
+		return row.ID() == oldID || deref(row.Url) != want.url || row.IsActive != nil && !*row.IsActive
+	})
+	if len(others) == 0 {
+		return
+	}
+	summary := "A webhook subscription already has this URL"
+	if len(others.Matching(want.url, want.events)) > 0 {
+		summary += " and event types"
+	}
+	var ids []string
+	for _, row := range others {
+		ids = append(ids, row.ID())
+	}
+	slices.Sort(ids)
+	detail := fmt.Sprintf("The destination is already used by %s. ", quoteEach(ids))
+	if slices.ContainsFunc(others, func(row webhook.Subscription) bool {
+		filter := row.EventTypeFilter()
+		return filter == nil || len(want.events) == 0 || slices.ContainsFunc(want.events, func(event string) bool {
+			return slices.Contains(*filter, event)
+		})
+	}) {
+		detail += "If the other subscription stays, this URL can receive each matching event twice. "
+	}
+	ds.AddAttributeWarning(path.Root("url"), summary, detail+
+		"To avoid another subscription at this URL, choose a different URL, then plan again.")
 }
 
 // webhookGone returns why no configuration can adopt the subscription, for a
@@ -165,8 +193,8 @@ func warnParkedWebhookSecret(until types.String, ds *diag.Diagnostics) {
 }
 
 // takeOver records the subscription that `adopt_uid` names. It can't compare
-// the secret, so it rotates to the configured one first. If anything stops it,
-// no row is saved, and the next apply rotates again.
+// the secret, so it rotates to the configured one first. If the takeover stops
+// before saving the row, the next attempt rotates again if the subscription is still active.
 func (r *webhookSubscriptionResource) takeOver(ctx context.Context, plan webhookSubscriptionModel, live webhook.Subscription, secret types.String, resp *resource.CreateResponse) {
 	ds := &resp.Diagnostics
 	plan.ID = types.StringValue(live.ID())
@@ -183,6 +211,16 @@ func (r *webhookSubscriptionResource) takeOver(ctx context.Context, plan webhook
 		return
 	}
 	out, found := r.read(ctx, rotated, ds)
+	if !ds.HasError() && found && out.IsActive.Equal(types.BoolValue(false)) {
+		ds.AddAttributeError(path.Root(adoptUIDAttribute), "The subscription was turned off during takeover",
+			fmt.Sprintf("The platform turned off subscription %s during takeover. The rotation was accepted, and Terraform saved no state for this subscription. "+
+				"Fix the server that receives the events, remove `adopt_uid`, and run `terraform apply` to create a new subscription.\n\n"+
+				"To remove the disabled subscription, add a temporary webhook resource at an unused address with the original `url` and `event_types`. "+
+				"Leave out `adopt_uid`, `secret_wo`, and `secret_wo_version`. Run these commands with that address, then remove the temporary block:\n\n"+
+				"%s", live.ID(), shellCommands("    terraform import '<address>' "+live.ID()+"\n"+
+				"    terraform destroy -target='<address>'")))
+		return
+	}
 	if ds.HasError() || !found || !keptWebhookSecret(live, rotated, out, ds) {
 		stopWebhookTakeover(live.ID(), rotated.PreviousSecretExpiresAt, ds)
 		return
@@ -310,18 +348,15 @@ func clearPendingWebhook(ctx context.Context, private privateWriter, diags *diag
 	diags.Append(webhookPendingUntilKey.clear(ctx, private)...)
 }
 
-func refuseMatchingWebhook(rows webhook.Subscriptions, diags *diag.Diagnostics) {
+// warnMatchingWebhook tells of the subscriptions that get the same events. The
+// platform allows them, and only the configuration can say whose they are.
+func warnMatchingWebhook(rows webhook.Subscriptions, ds *diag.Diagnostics) {
 	matches := "The subscription list omitted the matching UUID. Ask the platform operator for it."
 	if lines := webhookAdoptLines(rows); len(lines) > 0 {
-		matches = "If the matching subscription belongs to this configuration, take it over with this line in the resource, and apply again. " +
-			"Apply then rotates it to `secret_wo`.\n\n" + strings.Join(lines, "\n")
+		matches = "If the matching subscription belongs to this configuration and no state holds it, for example after a lost state, " +
+			"take it over instead with this line in the resource. Apply then rotates it to `secret_wo`.\n\n" + strings.Join(lines, "\n")
 	}
-	diags.AddAttributeError(path.Root("url"), "A webhook subscription already has this URL and event types",
-		"No create request was sent. "+matches+"\n\n"+
-			"Terraform sends the create request without the replaced ID, so the provider cannot tell a "+
-			"`create_before_destroy` replacement from a leftover subscription. If you are replacing "+
-			"a subscription Terraform already manages, remove `create_before_destroy` to delete it first. "+
-			"Expect deliveries to pause for a few seconds. To overlap both subscriptions, make `url` "+
-			"distinct, for example by adding `?rev=2`.\n\n"+
-			"To create a second subscription, change `url` or `event_types`.")
+	ds.AddAttributeWarning(path.Root("url"), "A webhook subscription already has this URL and event types",
+		"If this plan lists a create, apply makes another subscription, and `url` gets each event from both. "+
+			"A `create_before_destroy` replacement deletes the old one right after.\n\n"+matches)
 }

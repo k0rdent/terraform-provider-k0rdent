@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -1081,23 +1083,65 @@ func TestWebhookCreateStopsWhenTheDuplicateCheckFails(t *testing.T) {
 	}
 }
 
-func TestWebhookCreateRefusesAMatchWithReorderedEvents(t *testing.T) {
+func TestAWebhookPlanWarnsOfAMatchWithReorderedEvents(t *testing.T) {
 	const first = "io.k0rdent.cluster.ready.v1"
 	const second = "io.k0rdent.cluster.deleted.v1"
-	client := testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			t.Errorf("the duplicate check sent %s", r.Method)
-		}
+	client := testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"subscriptions": []any{map[string]any{
 			"id": testSubscriptionID, "url": "https://hooks.example.test/x", "event_types": []string{second, first},
 		}}})
 	}))
-	resp := createSubscription(t, withMeta(&webhookSubscriptionResource{}, &Meta{Client: client}), first, second)
-	if !resp.Diagnostics.HasError() {
-		t.Fatal("the duplicate subscription was accepted")
+	r := withMeta(&webhookSubscriptionResource{}, &Meta{Client: client})
+	plan := webhookSubscriptionModel{webhookSubscriptionFields: webhookSubscriptionFields{
+		URL: types.StringValue("https://hooks.example.test/x"), EventTypes: types.SetValueMust(types.StringType, []attr.Value{types.StringValue(first), types.StringValue(second)}),
+	}}
+	var ds diag.Diagnostics
+	if adopted, blocked := r.planWebhookCreate(t.Context(), plan, "", &ds); adopted != "" || blocked != "" || ds.HasError() || len(ds) != 1 {
+		t.Fatalf("adopts %q, blocks %q and says %v, want one warning", adopted, blocked, ds)
 	}
-	containsAll(t, "duplicate advice", diagText(resp.Diagnostics), "No create request was sent.", testSubscriptionID,
-		"If the matching subscription belongs to this configuration", adoptLine(testSubscriptionID), "change `url` or `event_types`")
+	containsAll(t, "the warning", diagText(ds), "apply makes another subscription", adoptLine(testSubscriptionID))
+}
+
+// A create whose answer is lost is sent again only if the list shows no match
+// that wasn't there before the first send. So one run never makes two, also
+// beside a subscription with the same URL and events.
+func TestAWebhookCreateIsSentAgainOnlyIfTheFirstMadeNothing(t *testing.T) {
+	const twin = "f9c3911d-4380-47a9-92da-763d1230552a"
+	for _, tc := range []struct{ twin, landed bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		t.Run(fmt.Sprintf("twin=%t,landed=%t", tc.twin, tc.landed), func(t *testing.T) {
+			row := func(id string) map[string]any {
+				return map[string]any{"id": id, "url": "https://hooks.example.test/x", "event_types": []string{},
+					"secret_version": 1, "is_active": true, "created_at": "2026-10-11T00:00:00Z"}
+			}
+			rows := []any{}
+			if tc.twin {
+				rows = append(rows, row(twin))
+			}
+			posts := 0
+			client := resendingHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					writeJSON(w, map[string]any{"subscriptions": rows})
+					return
+				}
+				posts++
+				if posts > 1 || tc.landed {
+					rows = append(rows, row(testSubscriptionID))
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if posts == 1 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprintf(w, `{"id":%q,"signing_secret":"whsec_x","created_at":"2026-10-11T00:00:00Z"}`, testSubscriptionID)
+			}))
+			resp := createSubscription(t, withMeta(&webhookSubscriptionResource{}, &Meta{Client: client}))
+			if want := map[bool]int{true: 1, false: 2}[tc.landed]; posts != want || resp.Diagnostics.HasError() != tc.landed {
+				t.Errorf("sent %d creates, want %d: %v", posts, want, resp.Diagnostics)
+			}
+		})
+	}
 }
 
 func TestWebhookDestroyAfterExternalRemoval(t *testing.T) {

@@ -340,13 +340,17 @@ func (w *ownedWorld) liveObjects() []map[string]any {
 // live is the object the cell is about, nil when it's gone.
 func (w *ownedWorld) live() map[string]any {
 	w.t.Helper()
+	var sameURL map[string]any
 	for _, o := range w.liveObjects() {
-		webhook := w.cell.Kind.Name == ownership.Webhook
-		if webhook && o["url"] == w.kind.config["url"] || !webhook && o["id"] == w.at {
+		if o["id"] == w.at {
 			return o
 		}
+		// A webhook's ID is known only once a row has it.
+		if w.cell.Kind.Name == ownership.Webhook && o["url"] == w.kind.config["url"] && sameURL == nil {
+			sameURL = o
+		}
 	}
-	return nil
+	return sameURL
 }
 
 // liveUID is the UID of the live object, "" when it's gone.

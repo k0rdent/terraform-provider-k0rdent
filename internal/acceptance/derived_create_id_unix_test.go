@@ -281,8 +281,10 @@ func loseFirstCreateAnswer(t *testing.T, c *cliRun, upstream, collection string)
 	}, nil)
 }
 
-func TestAccGeneratedCreate_RefusesAnIdenticalWebhookBeforePOST(t *testing.T) {
-	fakeOnly(t, "it seeds the webhook already present after a lost apply")
+// Another workspace can have a webhook with the same URL and events. The plan
+// warns, and the apply creates a second one. The destroy removes only that one.
+func TestAccGeneratedCreate_CreatesBesideAnIdenticalWebhook(t *testing.T) {
+	fakeOnly(t, "it seeds the webhook of another workspace")
 	t.Parallel()
 	c := newCLIRun(t)
 	const name = "acc-generated-webhook-twin"
@@ -302,21 +304,42 @@ func TestAccGeneratedCreate_RefusesAnIdenticalWebhookBeforePOST(t *testing.T) {
 	recorder, _ := recordGeneratedCreates(t, c, generatedWebhooks)
 	config := webhookConfigFixedSecret(url, []string{ready, deleted}, name)
 	c.write(config)
-	out, code := c.runCode("apply", "-auto-approve")
-	if code != 1 {
-		t.Fatalf("apply with an identical webhook exited %d, want 1:\n%s", code, out)
+	mustSay(t, "plan beside an identical webhook", c.must("plan"), "Warning: A webhook subscription already has this URL and event types",
+		"apply makes another subscription", adoptLine(existing.ID))
+	c.must("apply", "-auto-approve")
+	requireGeneratedCreatePosts(t, recorder, generatedWebhooks, http.StatusCreated)
+	c.step("plan after it", 0, "No changes", "plan", "-detailed-exitcode")
+	second := reviewWebhookID(t, c)
+	c.must("destroy", "-auto-approve")
+	if left := webhookIDsAt(t, url); second == existing.ID || !slices.Equal(left, []string{existing.ID}) {
+		t.Fatalf("made %s beside %s, and the destroy left %v", second, existing.ID, left)
 	}
-	mustSay(t, "apply with an identical webhook", out, "Error: A webhook subscription already has this URL and event types",
-		"No create request was sent", "If the matching subscription belongs to this configuration", adoptLine(existing.ID),
-		"make `url` distinct")
-	requireNoManagedState(t, c)
-	requireGeneratedCreatePosts(t, recorder, generatedWebhooks)
 
 	c.write(inLast(config, "  "+adoptLine(existing.ID)+"\n"))
 	c.must("apply", "-auto-approve")
 	mustSay(t, "state after the takeover", c.must("state", "show", "-no-color", webhookType+".test"), existing.ID)
 	c.step("plan after the takeover", 0, "No changes", "plan", "-detailed-exitcode")
-	requireGeneratedCreatePosts(t, recorder, generatedWebhooks)
+	requireGeneratedCreatePosts(t, recorder, generatedWebhooks, http.StatusCreated)
+}
+
+// webhookIDsAt lists the subscriptions that the fake has for a URL.
+func webhookIDsAt(t *testing.T, url string) []string {
+	t.Helper()
+	status, body, err := readFakeStore(generatedWebhooks)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("list the webhooks: HTTP %d, %v", status, err)
+	}
+	var page struct{ Subscriptions []struct{ ID, URL string } }
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, row := range page.Subscriptions {
+		if row.URL == url {
+			ids = append(ids, row.ID)
+		}
+	}
+	return ids
 }
 
 func TestAccGeneratedCreate_KeepsAnExistingRandomID(t *testing.T) {

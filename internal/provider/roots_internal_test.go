@@ -649,9 +649,38 @@ var adoptUIDLine = regexp.MustCompile(`    adopt_uid = "([^"]+)"`)
 
 // TestRootRecovery replays a create after losing the entire state response.
 // The provider may recover the object or refuse creation with takeover
-// instructions. It mustn't create a duplicate.
+// instructions. It mustn't create a duplicate. The platform allows two webhook
+// subscriptions with one URL, so there the plan gives the instructions.
 func TestRootRecovery(t *testing.T) {
-	eachManaged(t, checkRootRecovery)
+	eachManaged(t, func(t *testing.T, a *rootCase) {
+		if a.suffix == webhookSubscriptionResourceSuffix {
+			checkRootWebhookRecovery(t, a)
+			return
+		}
+		checkRootRecovery(t, a)
+	})
+}
+
+func checkRootWebhookRecovery(t *testing.T, a *rootCase) {
+	t.Helper()
+	s := a.seed()
+	a.fault(rootFault{})
+	null := tftypes.NewValue(a.obj, nil)
+	p := a.plan(null, nil)
+	line := adoptUIDLine.FindStringSubmatch(strings.Join(p.warnings, "\n"))
+	if line == nil || line[1] != a.importID(s) {
+		t.Fatalf("the plan doesn't say how to take over %s: %v", a.importID(s), p.warnings)
+	}
+	updateRefusalConfig(t, a.protocolRun, map[string]tftypes.Value{adoptUIDAttribute: str(line[1])})
+	p = a.plan(null, nil)
+	got := a.apply(t.Context(), null, p)
+	if errs := diagnosticErrors(got.diags); len(errs) > 0 {
+		t.Fatalf("the line from the plan didn't take the object over: %v", errs)
+	}
+	if a.importID(got) != a.importID(s) {
+		t.Fatal("created a second object")
+	}
+	conforms(t, p.state, got.state)
 }
 
 func checkRootRecovery(t *testing.T, a *rootCase) {

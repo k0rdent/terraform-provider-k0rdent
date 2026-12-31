@@ -357,10 +357,11 @@ func TestOwnershipGroup_EmptyState(t *testing.T) {
 }
 
 // TestOwnershipGroup_AdoptUID checks that the error includes the object's
-// `adopt_uid` assignment when the configuration can't establish ownership.
+// `adopt_uid` assignment when the configuration can't establish ownership. A
+// webhook has no name that could be taken, so its create goes ahead.
 func TestOwnershipGroup_AdoptUID(t *testing.T) {
 	t.Parallel()
-	kinds := append([]string{ownership.InstanceGroup, ownership.Webhook, ownership.Cluster}, unnamedKinds...)
+	kinds := append([]string{ownership.InstanceGroup, ownership.Cluster}, unnamedKinds...)
 	each(t, kinds, func(t *testing.T, kind string) {
 		w := start(t, kind, ownership.NoRow, ownership.Ready, ownership.NoProof)
 		uid := w.uid

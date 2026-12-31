@@ -59,8 +59,9 @@ func (w *ownedWorld) observe() reached {
 	if leftover != "" && after != w.uid {
 		w.t.Errorf("the command touched the leftover %s", leftover)
 	}
-	if leftover != "" || done.row != nil && (after == "" || w.cell.Proof == ownership.Unnamed) {
-		// The new object can have an ID the provider derived or made up.
+	if leftover != "" || done.row != nil && (after == "" || w.cell.Proof == ownership.Unnamed || w.cell.Kind.Name == ownership.Webhook) {
+		// The new object can have an ID that the provider derived or made up, or
+		// that the platform gave it.
 		after = ""
 		if done.row != nil {
 			w.at = rowText(w.t, done.row, "id")

@@ -72,7 +72,7 @@ func (k createKey) contradicts(observedToken string) bool {
 func webhookAdoptUIDAttribute() schema.StringAttribute {
 	return adoptUIDAttributeWith("The `id` of an existing subscription that this resource takes over instead of creating one. " +
 		"Set it when a subscription with the same `url` and `event_types` exists and it belongs to this configuration, " +
-		"for example after a lost state. The plan and the refused apply give the line to add. " +
+		"for example after a lost state. The plan gives the line to add. " +
 		"If that subscription is gone or turned off, or has another `url` or `event_types`, apply refuses and creates nothing. " +
 		"The platform never shows a secret, so apply rotates the subscription to `secret_wo` before it records it. That needs `secret_wo` and `secret_wo_version`. " +
 		"If an apply stops after the rotation, the next one rotates again, and the secret from before the first rotation stops working at once. " +
