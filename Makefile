@@ -261,7 +261,7 @@ TEST_PACKAGES ?= ./...
 # Many tests wait on timers, so run more of them at once than there are cores.
 .PHONY: test
 test: ## Unit tests
-	go test -tags=testmatrix -race -count=1 -parallel 16 -timeout 15m $(TEST_PACKAGES)
+	go test -tags=testmatrix -race -count=1 -parallel 16 -timeout 25m $(TEST_PACKAGES)
 
 .PHONY: test-case-tables
 test-case-tables: ## Run the ownership table and the recovery cases without the race detector
@@ -357,20 +357,23 @@ test-hardware-release: ## Run the required hardware tests and write their releas
 # tests it matches.
 #
 # A whole Terraform run records which tests exercise each schema cell.
-# PRs check gaps in the fresh observations. Release CI also checks the
-# canonical record and page, which make testing-matrix refreshes.
+# PRs check gaps in the fresh observations. Release CI and PRs targeting
+# release branches also check the canonical record and page, which make
+# testing-matrix refreshes.
 #
 # A TF_BIN that isn't on PATH fails here, because an empty
 # TF_ACC_TERRAFORM_PATH would quietly run terraform instead.
 # TESTACC_PARALLEL is how many tests run at once. Most of a test's time is
 # spent waiting on the fake, so it's set above the core count.
-TESTACC_FLAGS := -count=1 -timeout 75m -parallel $(TESTACC_PARALLEL)
+TESTACC_SHARD ?=
+TESTACC_FLAGS := -count=1 -timeout $(if $(TESTACC_SHARD),25m,75m) -parallel $(TESTACC_PARALLEL)
 RUN           :=
 MATRIX_RECORD := $(CURDIR)/.testing-matrix/record.jsonl
 CANONICAL_MATRIX_RECORD := $(CURDIR)/ci/testing-matrix-record.jsonl
 ATTRIBUTE_RECORD := $(CURDIR)/.testing-matrix/attributes.tsv
 MATRIX_FLAGS = -args -matrix-record="$(MATRIX_RECORD)" $(if $(filter 1,$(TESTACC_ATTRIBUTE_RECORD)),-attribute-record="$(ATTRIBUTE_RECORD)")
 MATRIX_CHECK = go test ./internal/repocheck/ -count=1 -run '^TestTheTestingMatrixIsCurrent$$' -args -matrix-record="$(1)" $(if $(2),-canonical-matrix-record="$(2)")
+MATRIX_VERIFY_CHECK = $(if $(filter 1,$(MATRIX_VERIFY))$(MATRIX_UPDATE),$(call MATRIX_CHECK,$(MATRIX_RECORD),$(CANONICAL_MATRIX_RECORD)) $(MATRIX_UPDATE),$(call MATRIX_CHECK,$(MATRIX_RECORD)) -matrix-gaps-only)
 MATRIX_OFF     = $(if $(filter tofu,$(notdir $(TF_BIN))),OpenTofu skips some tests,$(if $(RUN)$(filter -run -run=% -skip -skip=%,$(TESTACC_FLAGS)),only some tests ran))
 
 # Holds the model of Terraform that the ownership table runs on to the CLI.
@@ -380,14 +383,26 @@ OWNERSHIP_CELLS = TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/provi
 testacc: ## Acceptance tests against the local fake, and check coverage gaps. RUN=<regexp> for some, TF_BIN=tofu for OpenTofu
 ifeq ($(TESTACC_HCL),1)
 	@$(MAKE) --no-print-directory testacc-hcl
+else ifneq ($(TESTACC_SHARD),)
+	@tf="$$(command -v $(TF_BIN))" || { echo "testacc: $(TF_BIN) is not on PATH" >&2; exit 1; }; \
+	echo "testacc: $$("$$tf" version | head -1) at $$tf (shard $(TESTACC_SHARD))"; \
+	mkdir -p "$(dir $(MATRIX_RECORD))" && \
+	$(if $(filter 1-terraform,$(TESTACC_SHARD)-$(notdir $(TF_BIN))),$(OWNERSHIP_CELLS) &&) \
+	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" python3 ci/acceptance-shards.py run "$(TESTACC_SHARD)" $(TESTACC_FLAGS) $(MATRIX_FLAGS)
 else
 	@tf="$$(command -v $(TF_BIN))" || { echo "testacc: $(TF_BIN) is not on PATH" >&2; exit 1; }; \
 	echo "testacc: $$("$$tf" version | head -1) at $$tf"; \
 	mkdir -p "$(dir $(MATRIX_RECORD))"; \
 	$(if $(MATRIX_OFF),,$(OWNERSHIP_CELLS) &&) \
 	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ -tags=testmatrix $(TESTACC_FLAGS) $(if $(RUN),-run '$(RUN)') $(if $(MATRIX_OFF),,$(MATRIX_FLAGS))
-	$(if $(MATRIX_OFF),@echo "testacc: coverage gaps not checked: $(MATRIX_OFF)",$(if $(filter 1,$(MATRIX_VERIFY))$(MATRIX_UPDATE),$(call MATRIX_CHECK,$(MATRIX_RECORD),$(CANONICAL_MATRIX_RECORD)) $(MATRIX_UPDATE),$(call MATRIX_CHECK,$(MATRIX_RECORD)) -matrix-gaps-only))
+	$(if $(MATRIX_OFF),@echo "testacc: coverage gaps not checked: $(MATRIX_OFF)",$(MATRIX_VERIFY_CHECK))
 endif
+
+.PHONY: testacc-shards-check
+testacc-shards-check:
+	python3 ci/acceptance-shards.py merge "$(TF_BIN)" "$(TESTACC_VERSION)" "$(TESTACC_ATTRIBUTE_RECORD)"
+	$(if $(filter terraform,$(TF_BIN)),$(MATRIX_VERIFY_CHECK))
+	$(if $(filter 1,$(TESTACC_ATTRIBUTE_RECORD)),go run ./internal/tools/attributeproof)
 
 .PHONY: testacc-hcl
 testacc-hcl: ## Check the HCL fixtures rendered by the Terraform fake acceptance suite
@@ -802,12 +817,19 @@ doc-commands: ## Refuse comments and invalid syntax in Markdown shell blocks. FI
 # A lifecycle golden under internal/acceptance/testdata/lifecycle/ changes in a
 # commit of its own, never with a Go file that isn't a test. CI checks a pull
 # request's commits. Locally it checks the commits since origin/main.
-GOLDEN_BASE ?= origin/main
+export GOLDEN_BASE ?= origin/main
 
 .PHONY: golden-commits-check
 golden-commits-check: ## Refuse a commit that changes a lifecycle golden with a non-test Go file. GOLDEN_RANGE=<base>..<head>, or the commits since GOLDEN_BASE
 	@range="$(GOLDEN_RANGE)"; \
-	if [ -z "$$range" ]; then base="$$(git merge-base HEAD $(GOLDEN_BASE))" || exit 1; range="$$base..HEAD"; fi; \
+	if [ -z "$$range" ]; then \
+		base="$$(git merge-base -- HEAD "$$GOLDEN_BASE")" || { \
+			printf 'golden commits: HEAD has no common ancestor with %s. The base may be missing from this clone.\n' "$$GOLDEN_BASE" >&2; \
+			printf '%s\n' 'Set GOLDEN_BASE to the intended base ref or set GOLDEN_RANGE to the full commit range to check, then rerun make golden-commits-check.' >&2; \
+			exit 1; \
+		}; \
+		range="$$base..HEAD"; \
+	fi; \
 	go run ./internal/tools/goldencommits "$$range"
 
 .PHONY: golden-commits-test

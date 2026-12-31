@@ -27,7 +27,8 @@ type selection struct {
 // These jobs cover the whole tree and run on every pull request.
 const always = "tracked-ignored records public-text secrets fixture-quality"
 
-const acceptance = "testacc testacc-opentofu"
+const acceptance = "testacc testacc-opentofu testacc-records"
+const againstFake = "against-fake"
 const releaseValidation = "release-validation"
 const scorecard = "openssf-scorecard"
 const formalJob = "formal"
@@ -41,7 +42,7 @@ const (
 
 // Recovery checks run for changes that can affect provider behavior.
 const cbdRecovery = "cbd-recovery cbd-recovery-opentofu"
-const behavior = acceptance + " " + cbdRecovery + " real-api-hardware against-fake formal plan-quality upgrade upgrade-tofu"
+const behavior = acceptance + " " + cbdRecovery + " real-api-hardware " + againstFake + " formal plan-quality upgrade upgrade-tofu"
 
 // A rule can add jobs to those selected by another rule for the same path.
 // The release flag also enables both unsigned release builds.
@@ -67,22 +68,32 @@ var rules = []rule{
 	{name: "docs", matches: docsInput, jobs: "docs test"},
 	{name: formalJob, matches: paths("formal/"), jobs: formalJob},
 	{name: "walkthrough-examples", matches: paths("examples/walkthrough/"),
-		jobs: acceptance + " against-fake plan-quality real-api-hardware"},
-	{name: "gpu-cluster-example", matches: paths("examples/gpu-cluster-pipeline/"), jobs: "against-fake"},
+		jobs: acceptance + " " + againstFake + " plan-quality real-api-hardware"},
+	{name: "gpu-cluster-example", matches: paths("examples/gpu-cluster-pipeline/",
+		"docs/guides/gpu-cluster-pipeline.md", "templates/guides/gpu-cluster-pipeline.md.tmpl"), jobs: againstFake},
 	{name: "data-source-examples", matches: paths("examples/data-sources/"), jobs: acceptance},
+	{name: "published-network-examples", matches: paths(
+		"examples/data-sources/k0rdent_security_group/", "examples/data-sources/k0rdent_subnets/", "examples/data-sources/k0rdent_networks/",
+		"docs/data-sources/security_group.md", "docs/data-sources/subnets.md", "docs/data-sources/networks.md",
+		"examples/resources/k0rdent_network/resource.tf", "docs/resources/network.md",
+		"examples/resources/k0rdent_subnet/resource-single-host.tf", "docs/resources/subnet.md"), jobs: againstFake},
+	{name: "published-infiniband-example", matches: paths("examples/resources/k0rdent_network/resource.tf",
+		"docs/resources/network.md", "docs/guides/upgrade-to-1-0.md", "templates/guides/upgrade-to-1-0.md.tmpl"), jobs: "upgrade upgrade-tofu"},
 	{name: "walkthrough-docs", matches: paths("docs/guides/walkthrough-api.md", "docs/guides/walkthrough-hardware.md"),
-		jobs: "against-fake"},
+		jobs: againstFake},
 	{name: "live-examples", matches: paths("examples/live/"), jobs: "real-api-record"},
 	{name: "signing-key", matches: paths("docs/signing-key.asc"), jobs: releaseValidation},
+	{name: "fake-api-operations", matches: paths("docs/design/fake-api-operations.md"), jobs: "test-sdk"},
 	{name: "upgrade-changelog", matches: paths("CHANGELOG.md"), jobs: "upgrade upgrade-tofu"},
 	{name: "code", matches: goSource, jobs: acceptance + " build sonar-quality lint vulncheck vulncheck-binary gosec-budget test code-size"},
 	// The provider and demo suites read these as test inputs.
 	{name: "slow-unit-inputs", matches: paths("examples/", ".golangci.yml", "CHANGELOG.md", "TESTING.md",
 		"internal/tools/demo/", "docs/guides/known-limitations.md", "docs/guides/local-demo.md", "docs/design/fake-api-behavior.md",
-		"docs/index.md", "docs/resources/", "docs/data-sources/", "docs/actions/", "templates/_partials/"), jobs: "test-slow"},
+		"docs/guides/release-notes.md", "docs/guides/upgrade-to-1-0.md", "docs/index.md", "docs/resources/", "docs/data-sources/", "docs/actions/",
+		"templates/_partials/"), jobs: "test-slow"},
 	{name: "provider", matches: providerInput,
 		jobs: behavior + " real-api-record docs test-slow " + releaseValidation, release: true},
-	{name: "sdk", matches: paths("internal/k0rdent/", "internal/tlsconfig/"),
+	{name: "sdk", matches: paths("internal/k0rdent/", "internal/tlsconfig/", "internal/hardwaremint/"),
 		jobs: behavior + " build real-api-record docs test-slow test-sdk " + releaseValidation, release: true},
 	{name: "sdk-generator", matches: paths("internal/openapi/", "internal/tools/clientspec/", "internal/tools/clientlimits/", "internal/tools/linediff/"),
 		jobs: "build"},
@@ -285,6 +296,7 @@ func writeGitHubOutput(name string, selected selection) error {
 		{release, selected.Release},
 		{"full", selected.Full},
 		{"exclude", selected.excluded},
+		{"matrices", selected.Matrices},
 	}
 	var data bytes.Buffer
 	for _, output := range values {

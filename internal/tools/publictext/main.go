@@ -138,6 +138,9 @@ func check(args []string, stdout *cliout.Writer) (int, error) {
 	for _, t := range in.texts {
 		rep.scan(r, t.name, t.data, r.Deny, true)
 	}
+	if err := rep.scanHistory(r, in.history); err != nil {
+		return 0, err
+	}
 	if err := rep.scanFiles(r, in.paths, staged); err != nil {
 		return 0, err
 	}
@@ -202,13 +205,13 @@ func readScanInput(args []string, start string, staged, textMode, hasIdentityRul
 type scanned struct {
 	texts, identities []source
 	paths             []string
-	commits           int
+	history           []historyCommit
 }
 
 func (in scanned) where(textMode, staged bool) string {
 	switch {
 	case textMode:
-		return fmt.Sprintf("%d commit message(s) and %d text(s)", in.commits, len(in.texts)-in.commits)
+		return fmt.Sprintf("%d commit(s) and %d text(s)", len(in.history), len(in.texts)-len(in.history))
 	case staged:
 		return fmt.Sprintf("%d staged file(s)", len(in.paths))
 	}
@@ -252,11 +255,17 @@ func (in *scanned) addCommits(revisions string) error {
 		if len(entry) == 0 {
 			continue
 		}
-		parts := append(bytes.SplitN(entry, []byte("\n"), 4), nil, nil, nil)
-		commit := "commit " + string(parts[0])[:min(12, len(parts[0]))]
-		in.texts = append(in.texts, source{commit, parts[3]})
-		in.identities = append(in.identities, source{commit + " author", parts[1]}, source{commit + " committer", parts[2]})
-		in.commits++
+		parts := bytes.SplitN(entry, []byte("\n"), 4)
+		if len(parts) != 4 {
+			return cantRun("invalid Git commit record")
+		}
+		commit, err := newHistoryCommit(string(parts[0]))
+		if err != nil {
+			return err
+		}
+		in.texts = append(in.texts, source{commit.label(), parts[3]})
+		in.identities = append(in.identities, source{commit.label() + " author", parts[1]}, source{commit.label() + " committer", parts[2]})
+		in.history = append(in.history, commit)
 	}
 	return nil
 }

@@ -471,11 +471,12 @@ func TestTerraformAcceptanceKeepsTheAttributeAndHCLChecks(t *testing.T) {
 			}
 		}
 	}
-	if err := yaml.Unmarshal(raw, &workflow); err != nil {
+	if err = yaml.Unmarshal(raw, &workflow); err != nil {
 		t.Fatal(err)
 	}
 	steps := workflow.Jobs["testacc"].Steps
-	newest := "matrix.terraform == '" + slices.MaxFunc(have, compareVersions) + "'"
+	newestVersion := slices.MaxFunc(have, compareVersions)
+	newest := "matrix.terraform == '" + newestVersion + "'"
 	oldest := "matrix.terraform == '" + oldestTerraform + "'"
 	for _, check := range []struct {
 		name  string
@@ -487,12 +488,6 @@ func TestTerraformAcceptanceKeepsTheAttributeAndHCLChecks(t *testing.T) {
 		{"attribute capture on the oldest and newest Terraform", func(i int) bool {
 			return steps[i].Env["TESTACC_ATTRIBUTE_RECORD"] == "${{ ("+oldest+" || "+newest+") && '1' || '0' }}"
 		}},
-		{"release matrix verification on the newest Terraform", func(i int) bool {
-			return steps[i].Env["MATRIX_VERIFY"] == "${{ inputs.release_sha != '' && "+newest+" && '1' || '0' }}"
-		}},
-		{"attribute regression check on the oldest and newest Terraform", func(i int) bool {
-			return steps[i].Run == "go run ./internal/tools/attributeproof" && steps[i].If == oldest+" || "+newest
-		}},
 	} {
 		found := false
 		for i := range steps {
@@ -500,6 +495,41 @@ func TestTerraformAcceptanceKeepsTheAttributeAndHCLChecks(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("ci.yml is missing %s", check.name)
+		}
+	}
+	checked := false
+	for _, step := range workflow.Jobs["testacc-records"].Steps {
+		if step.Env["NEWEST_TERRAFORM"] != newestVersion || step.Env["OLDEST_TERRAFORM"] != oldestTerraform ||
+			step.Env["RELEASE_MATRIX_VERIFY"] != releaseMatrixVerify {
+			continue
+		}
+		checked = true
+		for _, want := range []string{
+			"verify=0\n    attributes=0",
+			"if [[ \"$version\" == \"$NEWEST_TERRAFORM\" ]]; then\n      verify=$RELEASE_MATRIX_VERIFY\n      attributes=1",
+			"elif [[ \"$version\" == \"$OLDEST_TERRAFORM\" ]]; then\n      attributes=1",
+			`make testacc-shards-check TF_BIN=terraform TESTACC_VERSION="$version" MATRIX_VERIFY="$verify" TESTACC_ATTRIBUTE_RECORD="$attributes"`,
+		} {
+			if !strings.Contains(step.Run, want) {
+				t.Errorf("merged Terraform record check is missing %q", want)
+			}
+		}
+	}
+	if !checked {
+		t.Error("merged Terraform records must compare the newest release matrix and check attributes on the oldest and newest versions")
+	}
+	makefile, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, recipes, _ := strings.Cut(string(makefile), "\ntestacc-shards-check:\n")
+	recipe, _, _ := strings.Cut(recipes, "\n\n")
+	for _, want := range []string{
+		"\n\t$(if $(filter terraform,$(TF_BIN)),$(MATRIX_VERIFY_CHECK))",
+		"\n\t$(if $(filter 1,$(TESTACC_ATTRIBUTE_RECORD)),go run ./internal/tools/attributeproof)",
+	} {
+		if !strings.Contains(recipe, want) {
+			t.Errorf("testacc-shards-check is missing %q", want)
 		}
 	}
 }

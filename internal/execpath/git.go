@@ -20,7 +20,7 @@ type gitOptions struct {
 var gitOperations = map[string]gitOptions{
 	"add":          {short: "A"},
 	"archive":      {},
-	"cat-file":     {},
+	"cat-file":     {flags: []string{"--batch=%(objecttype)"}},
 	"check-ignore": {},
 	"diff": {
 		flags:  []string{"--cached", "--no-ext-diff", "--name-only", "--name-status", "--no-renames"},
@@ -28,8 +28,8 @@ var gitOperations = map[string]gitOptions{
 		short:  "Mz",
 	},
 	"diff-tree": {
-		flags: []string{"-r", "--stdin", "--no-commit-id", "--no-renames", "--no-ext-diff", "--name-only", "--raw", "--root", "--cc", gitEndOfOptions},
-		short: "z",
+		flags: []string{"-r", "--stdin", "--no-commit-id", "--no-renames", "--no-ext-diff", "--name-only", "--raw", "--root", "--cc", "--first-parent", gitEndOfOptions},
+		short: "mz",
 	},
 	"for-each-ref": {values: []string{"--contains", "--format"}},
 	"hash-object":  {},

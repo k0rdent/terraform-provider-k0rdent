@@ -721,7 +721,7 @@ Real Terraform against the fake, one lifecycle per resource. Each case checks
 its resources are gone after the destroy. CI runs the same acceptance suite.
 
 `make testacc-hcl` also checks the HCL the tests write for Terraform. The
-Terraform 1.17.3 acceptance leg runs this check on pull requests and in full
+Terraform 1.17.3 acceptance shards run this check on pull requests and in full
 CI. It checks authored fixtures after the suite runs, including configurations
 assembled dynamically in Go.
 Terraform Plugin Testing appends its own import blocks, which the target
@@ -779,6 +779,15 @@ requests run only the newest of each. Terraform upgrade tests use the same
 matrix as Terraform acceptance. Full CI runs recovery on Terraform 1.15.5
 and 1.17.3. Pull requests run recovery on 1.17.3. OpenTofu upgrade and
 recovery use 1.13.13 in both modes.
+
+Each selected CLI version runs the acceptance package across five runners.
+The shard lists come from `go test -list`, so new tests are assigned
+automatically. `python3 ci/acceptance-shards.py list 1` prints the first
+shard's tests. The acceptance records job checks that every listed test
+reported a result and checks each Terraform version's combined coverage.
+Use **Re-run failed jobs** to retry a failed acceptance run. The records job
+uses the latest uploaded result for each shard in the workflow run and checks
+that every shard tested the commit checked out by the records job.
 
 The newest Terraform acceptance leg reports changes to the documented
 managed fields exercised by passing SDK attribute assertions. Full CI also
@@ -1306,6 +1315,9 @@ pool's metadata.
   the coverage check. Set one or the other. `UPGRADE_RUN` names one test to
   run in place of all of them.
   `UPGRADE_KEEP=1` keeps each case's working directory and says where.
+  Set `UPGRADE_ONE_FULL=1 UPGRADE_EXCEPT="full"` to check `full/` on the
+  cluster already used by `full-everything/`. If you select directories with
+  `DIRS`, include `full-everything` and leave out `full` to use this setting.
 - Every `init`, including mirror verification, gets three attempts with a
   90-second deadline each. `UPGRADE_INIT_TIMEOUT` changes that per-attempt
   deadline in seconds.
@@ -1386,8 +1398,8 @@ The test adds any file store exception for this run to a copy of the
 landscape's `notUpgraded` list. A landscape's credential gets ten token
 mints a minute, so the run waits `UPGRADE_PACE` seconds, 7 by default, before each
 Terraform command that signs in. A run takes hours. `UPGRADE_CLIS`,
-`PREVIOUS`, `DIRS`, `UPGRADE_EXCEPT`, `UPGRADE_RUN` and `UPGRADE_KEEP` work as
-in `make upgrade-test`.
+`PREVIOUS`, `DIRS`, `UPGRADE_EXCEPT`, `UPGRADE_RUN`, `UPGRADE_KEEP` and
+`UPGRADE_ONE_FULL` work as in `make upgrade-test`.
 
 ## Live tests
 

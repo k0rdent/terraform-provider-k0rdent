@@ -81,7 +81,13 @@ func (s *selection) selectJobMatrix(id string, matrix map[string]yaml.Node) erro
 		s.excluded[id] = []matrixLeg{}
 	}
 	for _, leg := range legs {
-		if narrowed && !s.Full && !maps.Equal(want, leg) {
+		version := leg
+		if id == "testacc" || id == "testacc-opentofu" {
+			// PRs narrow the CLI versions but keep every shard of each.
+			version = maps.Clone(leg)
+			delete(version, "shard")
+		}
+		if narrowed && !s.Full && !maps.Equal(want, version) {
 			s.excluded[id] = append(s.excluded[id], leg)
 		} else if s.Jobs[id] {
 			s.Matrices[id] = append(s.Matrices[id], leg)

@@ -83,3 +83,4 @@ The method digest covers this file, `products`, `scanners.go`, the gosec build p
 | 2026-12-17 | Use the shared `internal/tools/internal/gosecpath` helper from `scanners.go` to give the Unix gosec loader a short path. |
 | 2026-12-18 | Build pinned gosec with directory-based package loading on all platforms. File-argument batches can omit imports used only by later batches. Directory loading also stops counting the root package a second time for each test-only directory. |
 | 2026-12-18 | Count named functions above 15 using the SonarGo cyclomatic complexity rule and include its source and threshold in the method digest. |
+| 2026-12-31 | Assign the hardware and ownership helpers to the test harness and the signal handlers to the provider. |
