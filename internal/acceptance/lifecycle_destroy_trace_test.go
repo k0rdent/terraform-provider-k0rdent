@@ -8,9 +8,12 @@ import (
 func traceBusyCancel(tr *lifecycleTrace) {
 	name := "lc-" + tr.name
 	tr.t.Cleanup(func() { cancelAndRemoveFromFake(tr.t, name) })
+	// Leave enough of the create timeout for the kept row's VPC read.
 	tr.config("keep a creating cluster, then cancel by execution on destroy",
-		importedFailed(name, neverSettles, keepCreate+"  timeouts { create = \"1s\" }\n"))
+		importedFailed(name, neverSettles, keepCreate+"  timeouts { create = \"5s\" }\n"))
+	tr.setEdit(delayKeptClusterVPC)
 	tr.expect(0, "apply", "-auto-approve")
+	tr.setEdit(nil)
 	tr.expect(0, "destroy", "-auto-approve")
 }
 

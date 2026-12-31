@@ -191,8 +191,10 @@ Some 409 conflicts clear while the provider waits.
   or a dependency settles.
 - After a DELETE returns 409, the provider checks whether the object is
   gone or already deleting. It can wait out a busy operation and retry
-  the delete. If the next read shows an active object with no reason
-  to retry, it reports the original refusal.
+  the delete. For a cluster or instance group it also waits, within the
+  delete timeout, while the object's credentials or a security group of
+  its VPC are changing. If the next read shows an active object with no
+  reason to retry, it reports the original refusal.
 - A file store destroy can retry detaching consumers while the store is
   busy. If deletion returns `CONFLICT_IN_USE` while the detach settles,
   the provider retries when the store is active and has no consumer grants.

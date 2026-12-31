@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -21,18 +22,25 @@ var createStages = map[string]bool{
 }
 
 // failedCluster is a failed cluster and its last operation, read with stages.
-type failedCluster struct{ *cluster.Observation }
+type failedCluster struct {
+	*cluster.Observation
+	readErr error
+}
 
-// readFailed is empty if the held cluster can't be read or isn't failed.
+// readFailed returns the operation of the held failed cluster, or the read error.
 func (h heldCluster) readFailed(ctx context.Context) failedCluster {
 	includeStages := true
 	reader := cluster.Client{Wire: h.client.ClientInterface}
-	got, _, _, err := sdkResult(reader.GetCluster(ctx, h.target.region, h.target.project, h.id,
-		&k0rdent.GetClusterParams{IncludeStages: &includeStages}))
-	if err != nil || got == nil || got.Id != h.id || uidOf(got.Uid) != h.uid || stateString(got.State) != failedState || got.Operation == nil {
+	result, err := reader.GetCluster(ctx, h.target.region, h.target.project, h.id,
+		&k0rdent.GetClusterParams{IncludeStages: &includeStages})
+	if err != nil {
+		return failedCluster{readErr: err}
+	}
+	got := &result.Value
+	if !result.Decoded() || got.Id != h.id || uidOf(got.Uid) != h.uid || stateString(got.State) != failedState || got.Operation == nil {
 		return failedCluster{}
 	}
-	return failedCluster{got}
+	return failedCluster{Observation: got}
 }
 
 // inCreate checks whether the specified execution shows a failed create. With
@@ -93,10 +101,32 @@ func (c clusterCreate) finishFailedTakeover(ctx context.Context, h heldCluster, 
 		return failed
 	}
 	unknown := createVerdict{clear: true}
+	if live.readErr != nil {
+		addUnreadFailedError(&unknown.diagnostics, h.id, v.failure, live.readErr)
+		return unknown
+	}
 	addUnknownFailedError(&unknown.diagnostics, nameCluster, h.id, v.failure, c.groupsAdvice(ctx, h, live)+
 		"To record it as it is, set `on_failed = \"keep\"` and apply again. Once it's in state, you can replace or delete it. "+
 		replaceAdvice(nameCluster, ResourceName(clusterResourceSuffix)))
 	return unknown
+}
+
+// addUnreadFailedError reports a failed cluster whose last read, which shows what
+// failed, got no usable answer.
+func addUnreadFailedError(diags *diag.Diagnostics, id, failure string, readErr error) {
+	const keep = " To record the cluster as it is, set `on_failed = \"keep\"` and apply again."
+	next := "Apply again later." + keep
+	if answer, ok := errors.AsType[*k0rdent.APIError](readErr); ok {
+		switch {
+		case answer.IsServiceNotFound():
+			next = "The cluster is gone now, so the next apply creates it."
+		case answer.StatusCode == http.StatusForbidden || answer.StatusCode == http.StatusUnauthorized:
+			next = "Check that this credential can read the cluster, then apply again." + keep
+		}
+	}
+	addAdvisedError(diags, "Could not read the failed cluster", redactDiagnosticText(fmt.Sprintf(
+		"An earlier apply created cluster %q, and the platform reported it as failed: %s\n\nThe read that shows whether its create failed didn't succeed. "+
+			"No state was recorded, and nothing was changed or deleted. %s", id, failure, next)), readErr)
 }
 
 // failureIsFinal reports whether the wait returned a cluster failure without

@@ -113,6 +113,7 @@ BUG FIXES:
 * resource/k0rdent_vpc_peering: Warn about failed peerings in the resource and singular data source.
 * resource/k0rdent_vpc_security_groups: Change or destroy a binding after a failed change. Before, both failed and destroy left the cluster running. Before updating, check that the VPC still has the groups the plan saw, so that a saved plan leaves later attachments in place.
 * resource/k0rdent_vpc_security_groups: Check the settled group list after an interrupted wait before the next edit, and report differences without resending the earlier write.
+* resource/k0rdent_vpc_security_groups: Finish a destroy if the platform deletes the VPC right after the groups come off. The plan refuses an empty group list when the known VPC has no default security group to fall back to.
 * data-source/k0rdent_vpc: Warn about a missing VPC during a retried destroy when the data source refers to the cluster or instance group that released it. The peering and binding plans also warn if the referenced VPC is missing after an interrupted destroy.
 * data-source/k0rdent_cluster_type: Read the latest version when there is no `available` version. On API versions where the lookup used to return 404, it could block a plan even during destroy.
 * provider: If a cluster type read rejects `k0sConfig`, the error reports the byte offset in the response.

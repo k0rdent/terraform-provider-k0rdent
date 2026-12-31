@@ -119,6 +119,24 @@ func TestAccSubnetPool_CheckOnATenantsRow(t *testing.T) {
 		c.must("destroy", "-auto-approve", "-refresh=false")
 		requireNoManagedState(t, c)
 	})
+	// Terraform plans a tainted row's create without the row, also for destroy.
+	for _, pool := range []string{short, `"cluster-local"`} {
+		t.Run("tainted/"+strings.Trim(pool, `"`), func(t *testing.T) {
+			t.Parallel()
+			c, config, unchanged := setUp(t, "acc-pool-tainted-"+map[bool]string{true: "same", false: "other"}[pool == short], uri)
+			c.write(strings.Replace(config, uri, pool, 1))
+			c.must("taint", subnetType+".test")
+			mustSay(t, "the plan", c.must("plan", "-out=replace.tfplan"), "Warning: Invalid address_pool URI", "`terraform destroy` still works")
+			out, code := c.runCode("apply", "replace.tfplan")
+			if code != 1 {
+				t.Errorf("the replacement of the tainted row exited %d, want 1:\n%s", code, out)
+			}
+			mustSay(t, "the replacement of the tainted row", out, "Invalid address_pool URI", "self_link")
+			unchanged("the refused replacement of the tainted row")
+			c.must("destroy", "-auto-approve")
+			requireNoManagedState(t, c)
+		})
+	}
 	for _, refresh := range []bool{true, false} {
 		t.Run(fmt.Sprintf("destroy-without-a-pool/refresh=%t", refresh), func(t *testing.T) {
 			t.Parallel()

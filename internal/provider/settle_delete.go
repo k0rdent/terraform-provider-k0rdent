@@ -49,6 +49,13 @@ func (k stateKind[T]) runDelete(cfg waitConfig, what apiCall, target deleteTarge
 	return deleteAttempt[T]{kind: k, cfg: cfg, what: what, target: target, diags: diags}
 }
 
+// waitsOut waits before the next delete if the last refusal clears by itself. It
+// reports false if there's nothing to wait for or no time left.
+func (d deleteAttempt[T]) waitsOut(ctx context.Context, conflict deleteConflict, waits int) bool {
+	return conflict.response != nil && d.kind.waitsOutRefusals && refusalClears(conflict.response, conflict.body) &&
+		pauseRefusedDelete(ctx, d.cfg, waits, conflict.response) == nil
+}
+
 func (d deleteAttempt[T]) start(ctx context.Context, request deleteRequest) deleteStart {
 	ctx = watchDeleteAnswers(ctx, request.path)
 	k, diags := d.kind, d.diags
@@ -69,6 +76,8 @@ func (d deleteAttempt[T]) start(ctx context.Context, request deleteRequest) dele
 			if awaited, done := d.awaitDeletable(ctx, state, waits, conflict); done {
 				return awaited
 			}
+			waits++
+		case d.waitsOut(ctx, conflict, waits):
 			waits++
 		case conflict.response != nil:
 			return k.reportConflict(ctx, diags, conflict.response, conflict.body, func() deleteStart {
@@ -284,6 +293,25 @@ func taintedDeleteRetry(kind string) string {
 func refusedInUse(resp *http.Response, body []byte) bool {
 	var refusal *k0rdent.APIError
 	return errors.As(k0rdent.CheckResponse(resp, body), &refusal) && refusal.HasReason(conflictInUse)
+}
+
+// refusalClears reports whether a settled object's delete was refused for
+// something that ends by itself. API v1.3 sends a Retry-After while the
+// object's credentials change. Later versions name every such cause
+// CONFLICT_STATE. CONFLICT_IN_USE alone can last for as long as another
+// object uses this one.
+func refusalClears(resp *http.Response, body []byte) bool {
+	var refusal *k0rdent.APIError
+	if !errors.As(k0rdent.CheckResponse(resp, body), &refusal) {
+		return false
+	}
+	_, timed := retryAfter(resp.Header, time.Now())
+	return refusal.HasReason(conflictState) || timed && refusal.HasReason(conflictInUse)
+}
+
+func pauseRefusedDelete(ctx context.Context, cfg waitConfig, waited int, resp *http.Response) error {
+	after, _ := retryAfter(resp.Header, time.Now())
+	return sleepOrCancel(ctx, max(after, fullJitter(backoffCeiling(cfg, waited, time.Minute))))
 }
 
 func (k stateKind[T]) destroyTarget(ctx context.Context, cfg waitConfig, request deleteRequest, target deleteTarget[T], diags *diag.Diagnostics) deleteStart {
