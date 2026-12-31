@@ -129,7 +129,7 @@ func testAdoptionKeepsTheCluster(t *testing.T) {
 	write(renamed)
 	out, plan := p.plan("not-moved", 0)
 	p.requireActions("a new address without a moved block", plan, "create", "delete")
-	mustSay(t, "a new address without a moved block", out, "add a `moved` block first")
+	mustSay(t, "a new address without a moved block", out, "Add a `moved` block from that address to this one")
 	write(renamed + fmt.Sprintf("\nmoved {\n  from = %[1]s.test\n  to   = %[1]s.renamed\n}\n", clusterType))
 	p.plan("renamed", 0)
 	p.apply("renamed")

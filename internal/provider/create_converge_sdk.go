@@ -32,8 +32,8 @@ func (s *createSubmission) sdkAttempt(ctx context.Context) (createEnd, bool) {
 		return s.failed()
 	}
 	proof := c.proof(key.ID, last)
-	s.diags.AddWarning(fmt.Sprintf("The %s matches the original create token", c.kind),
-		redactDiagnosticText(fmt.Sprintf("Reading %s %q confirmed %s. This apply continues with that object.", aKindMidSentence(c.kind), key.ID, proof)))
+	s.diags.AddWarning(fmt.Sprintf("The %s exists from an earlier apply", c.kind),
+		redactDiagnosticText(fmt.Sprintf("This apply takes over %q, because %s.", key.ID, proof)))
 	return createEnd{outcome: createDone, made: createdAs{id: key.ID, uid: receipt.Identity.UID, claimed: true}}, true
 }
 
@@ -62,7 +62,7 @@ func (s *createSubmission) sdkRefusal(ctx context.Context, sent *createAnswer, l
 			return s.failed()
 		}
 		if sent == nil {
-			c.addNotOurs(&s.diags, c.key.id, l, "was stopped before sending it", createAnswer{})
+			c.addNotOurs(&s.diags, c.key.id, l, "", createAnswer{})
 		} else {
 			c.addNotOurs(&s.diags, c.key.id, l, createConflictWhy, *sent)
 		}

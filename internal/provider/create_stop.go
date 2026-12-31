@@ -24,7 +24,7 @@ func onCreateTimeoutSchemaAttributeFor(kind string) schema.StringAttribute {
 		Validators: []validator.String{stringvalidator.OneOf(createTimeoutTaints, createTimeoutKeeps)},
 		MarkdownDescription: "What a create does when its wait reaches `timeouts.create`. `taint`, the default when unset, " +
 			"returns an error, so Terraform taints the " + kind + " and plans its replacement. To keep it instead, run " +
-			"`terraform untaint <address>` before the next apply. With `keep`, an accepted create with a verified UID returns " +
+			shellCommands("terraform untaint '<address>'", " before the next apply.") + " With `keep`, an accepted create with a verified UID returns " +
 			"a warning instead. State records the " + kind + " untainted with its last observed `state`, normally `creating`. " +
 			"Nothing is cancelled or deleted. While the create is unfinished, the next plan proposes an in-place update whose apply waits for this same " +
 			kind + ". Once it settles, that plan can be empty. A create the platform refuses or reports `failed`, or one without a verified UID, still returns an error.\n\n" +

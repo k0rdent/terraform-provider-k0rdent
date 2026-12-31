@@ -308,27 +308,25 @@ func TestTheReplacingWarningSaysAMatchingTokenIsAdopted(t *testing.T) {
 		want, never  []string
 	}{
 		"match, creating": {token: "wanted", state: "creating",
-			want: []string{"If this plan lists a create for it and the token still matches", "without sending a create request",
-				"equals the `create_token` this configuration supplied", "A busy cluster delete can request cancellation or wait",
-				"It waits for the cluster, applies planned changes in place and only then records its UID",
-				"Security groups, storage and node pools that the configuration leaves out stay as they are"},
+			want: []string{`The cluster "c1" exists from an earlier apply`, "This apply takes it over, because its create token matches. " + nothingToDo,
+				"The apply can delete the cluster", "If another address keeps the cluster", "tainted, the apply can delete it"},
 			never: []string{"already exists", "terraform import"}},
 		"match, active": {token: "wanted", state: "active",
-			want:  []string{"the provider adopts the cluster without sending a create request", "A destroy-first plan attempts deletion first"},
+			want:  []string{"This apply takes it over, because its create token matches. " + nothingToDo, "tainted, the apply can delete it"},
 			never: []string{"already exists"}},
 		"match, failed": {token: "wanted", state: "failed",
 			want: []string{"as `failed`", "apply sends it nothing and fails",
 				"If the platform shows that its create is what failed, state then records it, and the next plan replaces it"},
 			never: []string{"already exists"}},
 		"another token": {token: "another-run", state: "creating",
-			want: []string{`Cluster "c1" has a different create token`, "applying refuses to adopt it", "If it lists a replace",
+			want: []string{`Cluster "c1" has a different create token`, "the apply doesn't take it over", "tainted, the apply can delete it",
 				"Set `create_token` back"},
-			never: []string{"adopts it", adoptLine(clusterAPIUID)}},
+			never: []string{"This apply takes it over", adoptLine(clusterAPIUID)}},
 		"unknown token": {token: "another-run", state: "creating",
-			want:  []string{"isn't known at plan time", "takes the cluster over only if `create_token` turns out to be the cluster's own", "If it lists a replace"},
+			want:  []string{"isn't known at plan time", "takes the cluster over only if `create_token` turns out to be the cluster's own", "tainted, the apply can delete it"},
 			never: []string{"terraform import"}},
 		"unknown UID": {token: "another-run", state: "creating",
-			want:  []string{"The `adopt_uid` for cluster \"c1\" isn't known at plan time", "or if `adopt_uid` is its UID", "If it lists a replace"},
+			want:  []string{"The `adopt_uid` for cluster \"c1\" isn't known at plan time", "or if `adopt_uid` is its UID", "tainted, the apply can delete it"},
 			never: []string{"terraform import"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -387,7 +385,7 @@ func TestClusterReplacementOptInStillWarnsAboutAnUnownedCluster(t *testing.T) {
 		t.Fatalf("allow_replace turned the plan-time conflict into an error: %v", diags.Errors())
 	}
 	containsAll(t, "the plan's warning", diagText(diags),
-		`The cluster "c1" already exists`, "If this state doesn't hold it, applying replaces nothing", adoptLine(clusterAPIUID))
+		`The cluster "c1" already exists`, "tainted, the apply can delete it", adoptLine(clusterAPIUID))
 }
 
 func TestClusterReplacementOptInWarningDescribesApply(t *testing.T) {
@@ -406,8 +404,8 @@ func TestClusterReplacementOptInWarningDescribesApply(t *testing.T) {
 	}
 	text := diagText(diags)
 	containsAll(t, "the plan's warning", text,
-		"Replacement can destroy the held object.",
-		"If this state doesn't hold it, applying refuses the create",
+		"nothing shows that this configuration created it",
+		"tainted, the apply can delete it",
 		adoptLine(clusterAPIUID))
 	for _, stale := range []string{"the plan was refused", "set `allow_replace = true`", "`terraform destroy` runs this plan first"} {
 		if strings.Contains(text, stale) {

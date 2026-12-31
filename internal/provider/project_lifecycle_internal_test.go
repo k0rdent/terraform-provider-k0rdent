@@ -1873,7 +1873,7 @@ func TestProjectCreateWithADerivedIDRefusesAReadBackThatNamesNoID(t *testing.T) 
 			if text := diagText(resp.Diagnostics); !strings.Contains(text, unnamedReadAdvice) || strings.Contains(text, adoptUIDAttribute) {
 				t.Errorf("the error does not give the next step for such a read: %v", resp.Diagnostics)
 			}
-			if text := diagText(resp.Diagnostics); !strings.Contains(text, "since the read names no ID") || strings.Contains(text, `another ID, ""`) {
+			if text := diagText(resp.Diagnostics); !strings.Contains(text, ": the read names no ID") || strings.Contains(text, `another ID, ""`) {
 				t.Errorf("the error doesn't say the read names no ID: %v", resp.Diagnostics)
 			}
 		})

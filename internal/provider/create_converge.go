@@ -53,9 +53,9 @@ func (k stateKind[B]) newCreate(operation string, key createKey, importID func(s
 }
 
 func replaceAdvice(kind, resourceName string) string {
-	return fmt.Sprintf("To create the %s again, set `allow_replace = true` on this resource, run "+
-		"`terraform apply -replace=<address>` with this resource's address, such as %s.example, then "+
-		"remove `allow_replace`. To delete it, run `terraform destroy`.", kind, resourceName)
+	return fmt.Sprintf("To create the %s again, set `allow_replace = true` on this resource, run %s To delete it, run `terraform destroy`.",
+		kind, shellCommands("terraform apply -replace='<address>'", " with this resource's address, such as "+resourceName+
+			".example, then remove `allow_replace`."))
 }
 
 func addTeardownError(diags *diag.Diagnostics, kind, state string) {

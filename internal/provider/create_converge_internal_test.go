@@ -407,27 +407,22 @@ func TestA409CarryingThisCreatesTokenIsAdopted(t *testing.T) {
 }
 
 // TestA409WithoutThisCreatesTokenIsRefused checks a conflict with a cluster
-// that appeared after the initial lookup. Only a different token suggests an
-// interrupted apply. The error quotes the platform, explains the refusal, and
-// gives the `adopt_uid` line.
+// that appeared after the initial lookup. The error quotes the platform,
+// explains the refusal without ranking causes, and gives the `adopt_uid` line.
 func TestA409WithoutThisCreatesTokenIsRefused(t *testing.T) {
-	const killed = "A killed process or lost CI runner may have stopped an apply before it saved state"
-	for name, tc := range map[string]struct {
-		tags      map[string]string
-		saysKills bool
-	}{
-		"no token":            {map[string]string{}, false},
-		"another run's token": {map[string]string{createTokenTag(): "another-run"}, true},
+	for name, tags := range map[string]map[string]string{
+		"no token":            {},
+		"another run's token": {createTokenTag(): "another-run"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			api := newClusterAPI(t)
-			api.tags["c1"], api.hidden["c1"] = tc.tags, true
+			api.tags["c1"], api.hidden["c1"] = tags, true
 			resp := createCluster(t, api.serve(), "c1")
 			assertRefusedWithAdopt(t, resp.Diagnostics, clusterAPIUID)
 			if len(api.sent) != 1 {
 				t.Errorf("creates sent = %v, want the one that was refused", api.sent)
 			}
-			checkRefusalExplanation(t, resp.Diagnostics, killed, tc.saysKills)
+			checkRefusalExplanation(t, resp.Diagnostics)
 			if !resp.State.Raw.IsNull() {
 				t.Errorf("state was written for a cluster this create did not make: %v", resp.State.Raw)
 			}
@@ -435,38 +430,39 @@ func TestA409WithoutThisCreatesTokenIsRefused(t *testing.T) {
 	}
 }
 
-func checkRefusalExplanation(t *testing.T, ds diag.Diagnostics, killed string, want bool) {
+func checkRefusalExplanation(t *testing.T, ds diag.Diagnostics) {
 	t.Helper()
-	found, kills := false, false
+	found, reason := false, false
 	for _, d := range ds.Errors() {
 		found = found || strings.Contains(d.Detail(), `cluster "c1" already exists in project`)
 		if strings.Contains(d.Detail(), "Most often") {
 			t.Error("ranked possible causes without evidence")
 		}
-		kills = kills || strings.Contains(d.Detail(), killed)
+		reason = reason || strings.Contains(d.Detail(), "it carries no create token from this apply")
 	}
 	if !found {
 		t.Errorf("the platform's own message is missing: %v", ds.Errors())
 	}
-	if kills != want {
-		t.Errorf("names an interrupted apply = %v, want %v: %v", kills, want, ds.Errors())
+	if !reason {
+		t.Errorf("the error doesn't say what the cluster lacks: %v", ds.Errors())
 	}
 }
 
-const stoppedBefore = "An earlier apply may have created it and been stopped before it saved state."
+const setInConfiguration = " has no tags to carry a create token, and its id was set in configuration."
 
 // A kind without tags is refused on its configured id alone, and the reason
 // names the kind with the article English gives it.
 func TestA409ForAKindWithoutTagsNamesTheKindWithItsArticle(t *testing.T) {
 	for kind, want := range map[string]string{
-		"instance group": "since an instance group has no tags to carry a create token",
-		"file store":     "since a file store has no tags to carry a create token",
+		"instance group": "an instance group" + setInConfiguration,
+		"file store":     "a file store" + setInConfiguration,
 	} {
 		c := convergingCreate{kind: kind, resourceName: ResourceName("test"), importID: func(id string) string { return id }}
 		var diags diag.Diagnostics
 		c.addNotOurs(&diags, "x", createLookup{}, "answered 409", createAnswer{})
-		if errs := diags.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Detail(), want) || !strings.Contains(errs[0].Detail(), stoppedBefore) {
-			t.Errorf("%s: the refusal doesn't say %q and %q: %v", kind, want, stoppedBefore, errs)
+		const next = "If nothing else manages it, set `adopt_uid` to its UID in the resource, and apply again."
+		if errs := diags.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Detail(), want) || !strings.Contains(errs[0].Detail(), next) {
+			t.Errorf("%s: the refusal doesn't say %q and %q: %v", kind, want, next, errs)
 		}
 	}
 }
@@ -580,7 +576,7 @@ func TestDurableTokenMismatchRefusalSaysWhatHelps(t *testing.T) {
 		// omits the instruction.
 		before string
 	}{
-		"missing token":   {map[string]string{}, adoptLine(clusterAPIUID), "Set `create_token` back", "take it over with this line in the resource, and apply again:\n\n"},
+		"missing token":   {map[string]string{}, adoptLine(clusterAPIUID), "Set `create_token` back", "put this line in the resource, and apply again. Otherwise choose another `id`.\n\n"},
 		"different token": {map[string]string{createTokenTag(): "from-another-run"}, "Set `create_token` back", adoptLine(clusterAPIUID), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -683,13 +679,17 @@ func TestPlanAndApplyRecoveryAdviceMatch(t *testing.T) {
 			}
 			guard.refuseExisting(context.Background(), plan, config, &planDiags)
 			if tc.exactPlan {
-				checkExactPlanDetail(t, planDiags, "The platform reports it as `active`, and "+aKindMidSentence(tc.kind)+
+				checkExactPlanDetail(t, planDiags, "It's `active`, and nothing shows that this configuration created it: "+aKindMidSentence(tc.kind)+
 					" has no tags to carry a create token, and its id was set in configuration.\n\n"+
-					"Terraform hides taint from this lookup, so the provider can't tell an object this state holds "+
-					"tainted from a create from empty state. If this state holds it tainted, Terraform plans to replace it. "+
-					"If this state doesn't hold it, applying fails with \"already exists\" and deletes nothing.\n\n"+
-					"If another configuration or workspace manages it, choose another `id` for this one. If none does, "+
-					"take it over with this line in the resource, and apply again:\n\n    adopt_uid = \""+uidIn(tc.body)+"\"")
+					"If nothing else manages it, put this line in the resource, and apply again. Otherwise choose another `id`.\n\n"+
+					"    adopt_uid = \""+uidIn(tc.body)+"\"\n\n"+
+					"If this plan also destroys or replaces the "+tc.kind+" at another address, also under another provider alias, "+
+					"don't apply it. The apply can delete the "+tc.kind+". Add a `moved` block from that address to this one, and plan again. "+
+					"The section \"Two addresses for one object\" of the guide \"Known limitations\" has the steps that keep the "+tc.kind+
+					" if the next plan still destroys or replaces it.\n\n"+
+					"If this plan replaces it because it's tainted, the apply can delete it. "+
+					"To keep it, run `terraform untaint '<address>'` and plan again. "+
+					"In Windows cmd.exe, use `terraform untaint \"<address>\"`. Keep the outer double quotes. Double any backslashes immediately before a quote or at the end of the address. Add one backslash before each quote inside the address.")
 			}
 
 			resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
@@ -816,8 +816,8 @@ func TestAFileStore409WithAConfiguredIDIsRefused(t *testing.T) {
 	if posts != 1 {
 		t.Errorf("sent %d creates, want the one that was refused", posts)
 	}
-	if got := diagText(resp.Diagnostics); !strings.Contains(got, stoppedBefore) {
-		t.Errorf("the refusal doesn't say %q:\n%s", stoppedBefore, got)
+	if got := diagText(resp.Diagnostics); !strings.Contains(got, setInConfiguration) {
+		t.Errorf("the refusal doesn't say %q:\n%s", setInConfiguration, got)
 	}
 	if !resp.State.Raw.IsNull() {
 		t.Errorf("state was written for a store this create cannot show it made: %v", resp.State.Raw)
@@ -1576,7 +1576,7 @@ func runImportAdviceCase(t *testing.T, tc importAdviceCase) {
 		if tc.otherToken {
 			otherToken = "from-another-run"
 		}
-		advice = tc.direction.recoveryAdvice(importAdvicePeeringID(t, tc.body), uidIn(tc.body), otherToken)
+		advice = tc.direction.recoveryAdvice(importAdvicePeeringID(t, tc.body), uidIn(tc.body), otherToken, false)
 	case tc.otherToken:
 		advice = "Set `create_token` back"
 	}
@@ -1754,8 +1754,8 @@ func checkImportAdvicePlan(t *testing.T, tc importAdviceCase, resp resource.Modi
 		t.Errorf("plan direction conflict suggests changing the id:\n%s", text)
 	}
 	for _, want := range []string{
-		"If this state holds it tainted, Terraform plans to replace it.",
-		"If this state doesn't hold it, applying fails with \"already exists\" and deletes nothing.",
+		"If this plan replaces it because it's tainted, the apply can delete it.",
+		"run `terraform untaint '<address>'` and plan again",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("a possibly tainted held object gets advice %q, want %q:\n%s", text, want, text)
@@ -1775,7 +1775,7 @@ func checkImportAdviceMatch(t *testing.T, tc importAdviceCase, resp resource.Mod
 	if len(resp.Diagnostics.Warnings()) != 1 || strings.Contains(text, "terraform import") {
 		t.Errorf("an exact create-token match should only warn about claim settings:\n%s", text)
 	}
-	containsAll(t, "matched token plan", text, "matches the configured create token", "`evpn`, `infiniband` or `nvlink`")
+	containsAll(t, "matched token plan", text, "exists from an earlier apply", "its create token matches", "You don't need to do anything, unless another address or configuration has it.", "`evpn`, `infiniband` or `nvlink`")
 	return false
 }
 
@@ -1802,7 +1802,7 @@ func checkCreateOverDeleting(t *testing.T, kind string) {
 	if len(errs) != 1 || !got.state.IsNull() || platform.sent(http.MethodPost, "") != 0 {
 		t.Fatalf("errors %v, state %v, creates %d, want one error, no row and no create", errs, got.state, platform.sent(http.MethodPost, ""))
 	}
-	containsAll(t, "the refusal", errs[0], fmt.Sprintf("The %s %q is still being deleted", kind, hardwareKinds[kind].id), "answers 404", "choose another `id`")
+	containsAll(t, "the refusal", errs[0], fmt.Sprintf("The %s %q is still being deleted", kind, hardwareKinds[kind].id), "Apply again once it's gone", "choose another `id`")
 	if strings.Contains(errs[0], "import") {
 		t.Errorf("the refusal advises an import:\n%s", errs[0])
 	}

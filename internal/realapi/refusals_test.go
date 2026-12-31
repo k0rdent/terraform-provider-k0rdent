@@ -603,7 +603,7 @@ esac`)
 		var order []string
 		for _, l := range strings.Split(string(argv), "\n") {
 			switch {
-			case strings.HasPrefix(l, "destroy") && strings.Contains(l, "-target=k0rdent_kubernetes_cluster.storage"):
+			case strings.HasPrefix(l, "destroy") && strings.Contains(l, "-target=k0rdent_kubernetes_cluster.storage "):
 				order = append(order, "targeted")
 			case strings.HasPrefix(l, "destroy"):
 				order = append(order, "full")

@@ -146,12 +146,12 @@ func (r *webhookSubscriptionResource) planMoveIsOver(ctx context.Context, req re
 
 // webhookDeposedAdvice is for the old copy of a create_before_destroy replacement.
 // `terraform state rm` takes the new copy at that address out as well.
-const webhookDeposedAdvice = "The old copy is a deposed object, and its address also holds the subscription that replaced it. " +
+var webhookDeposedAdvice = "The old copy is a deposed object, and its address also holds the subscription that replaced it. " +
 	"To keep both, note the current `id` that the first command shows, before you run the others:\n\n" +
-	"    terraform state show <old address>\n" +
-	"    terraform state rm <old address>\n" +
-	"    terraform import <old address> <current id>\n" +
-	"    terraform apply"
+	shellCommands("    terraform state show '<old address>'\n"+
+		"    terraform state rm '<old address>'\n"+
+		"    terraform import '<old address>' <current id>\n"+
+		"    terraform apply")
 
 // refreshedRow reports whether this walk refreshed a row of the object.
 func (p *plannedIDs) refreshedRow(uid string) bool {

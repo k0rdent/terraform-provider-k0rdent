@@ -68,6 +68,8 @@ func (r *resourceConfig) Configure(_ context.Context, req resource.ConfigureRequ
 	r.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
 }
 
+func (r *resourceConfig) providerMeta() *Meta { return r.meta }
+
 func configureMeta(providerData any, diags *diag.Diagnostics) *Meta {
 	if providerData == nil {
 		return nil
@@ -109,9 +111,9 @@ func importID(raw, resourceName string) (id, region, project string, diags diag.
 		diags.AddError(
 			"Empty import id",
 			fmt.Sprintf("Import %s with the resource's id, for example:\n\n"+
-				"    terraform import %s.example my-cluster\n\n"+
+				"%s\n\n"+
 				"The region and project come from the provider configuration.",
-				resourceName, resourceName),
+				resourceName, shellCommands("    terraform import '"+resourceName+".example' my-cluster")),
 		)
 	case empty > 0:
 		diags.AddError(
@@ -245,8 +247,8 @@ func nestedImportID(raw, resourceName, parentName, example string) (parent, id, 
 		diags.AddError(
 			"Unrecognised import id",
 			fmt.Sprintf("Got %q. Import %s as <%s>/<id> or <region>/<project>/<%s>/<id>, "+
-				"for example:\n\n    terraform import %s.example %s",
-				raw, resourceName, parentName, parentName, resourceName, example),
+				"for example:\n\n%s",
+				raw, resourceName, parentName, parentName, shellCommands("    terraform import '"+resourceName+".example' "+example)),
 		)
 	default:
 		region, project, parts, diags = importParts(parts, parentName, "id")

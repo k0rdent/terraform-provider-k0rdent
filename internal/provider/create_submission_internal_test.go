@@ -407,7 +407,7 @@ func TestADerivedIDDoesNotStandInForTheCreateToken(t *testing.T) {
 	if outcome != createFailed || made.id != "" {
 		t.Fatalf("outcome %v, made %+v, want a refusal with nothing made", outcome, made)
 	}
-	const why = "since it carries no create token, so it cannot exactly match the `create_token` this configuration supplied, so it is not taken over."
+	const why = "it carries no create token, so it cannot exactly match the `create_token` this configuration supplied."
 	if errs := diags.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Detail(), why) {
 		t.Errorf("errors = %v, want one that says %q", errs, why)
 	}

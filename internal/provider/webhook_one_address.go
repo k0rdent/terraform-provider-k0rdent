@@ -86,12 +86,16 @@ const twoWebhookAdoptions = "Two addresses adopt one webhook subscription"
 func twoWebhookAdoptionsDetail(id string) string {
 	return fmt.Sprintf("Another address in this configuration also has `adopt_uid` for subscription %s. "+
 		"Both would manage one subscription, and removing either would delete it. Apply lets only one of them take it over and refuses the other. "+
-		"Keep `adopt_uid` at one address, and remove the other address or give it another `url` or `event_types`.", id)
+		"If `terraform state list` shows one of the two addresses, keep that one, because removing it would delete the subscription. If it shows neither, keep either one. "+
+		"Remove the other address, or give it another `url` or `event_types` and no `adopt_uid`.", id)
 }
 
 func addHeldWebhookError(id string, ds *diag.Diagnostics) {
 	ds.AddAttributeError(path.Root(adoptUIDAttribute), "Another address already manages this webhook subscription",
 		fmt.Sprintf("A row in this state holds subscription %s, and a new address takes the same one over with `adopt_uid`. "+
-			"Both would manage one subscription, and removing either would delete it. Remove one of the two addresses. "+
-			"If you renamed the resource, use a `moved` block and remove `adopt_uid`. This plan was refused.\n\n"+refusedDestroyAdvice, id))
+			"Both would manage one subscription, and removing either would delete it. This plan was refused.\n\n"+
+			"Keep the address that already holds it in the state, because removing that one would delete the subscription. "+
+			shellCommands("terraform state show '<address>'")+" prints the `id` that an address holds. "+
+			"Take `adopt_uid` out of the other address, and remove that address if it's new. "+
+			"If you renamed the resource, remove the old block and `adopt_uid` instead, and add a `moved` block from the old address to the new one.\n\n"+refusedDestroyAdvice, id))
 }

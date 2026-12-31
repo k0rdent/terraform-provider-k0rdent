@@ -32,7 +32,7 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 			" for the cluster to return to `active`. It fails without deleting the cluster if recovery takes longer. " +
 			"The window starts when the operation that failed the cluster completes, using the platform's clock. " +
 			"An apply that runs while the window is open waits for its end, and then fails if the cluster hasn't recovered. " +
-			"Missing execution ID or completion time means ordinary recovery. If `timeouts.create` ends first, nothing is deleted. Use `keep` to retain a failed cluster. The plan warns and proposes no recovery change. If Terraform tainted the cluster, set `keep` first and then run `terraform untaint <address>`. With `wait`, the next plan can replace the cluster also after the untaint. The platform doesn't scale or upgrade a `failed` cluster. " +
+			"Missing execution ID or completion time means ordinary recovery. If `timeouts.create` ends first, nothing is deleted. Use `keep` to retain a failed cluster. The plan warns and proposes no recovery change. If Terraform tainted the cluster, set `keep` first and then run " + shellCommands("terraform untaint '<address>'", ".") + " With `wait`, the next plan can replace the cluster also after the untaint. The platform doesn't scale or upgrade a `failed` cluster. " +
 			"You can still change `tags`, `display_name` and `description`. With either value, changing the ClusterType version fails before apply changes the cluster. The one exception is a `security_groups` change that failed and that the plan sends again: the upgrade follows once the cluster is `active`. " +
 			"Set `cluster_type` back to the version in `cluster_type_resolved`. The plan only warns, so `terraform destroy` still works. " +
 			"A different execution or completion time, or missing evidence, prevents replacement. An adopt-only plan doesn't replace a failed create. " +
@@ -215,24 +215,30 @@ func (policy failedCreatePlanPolicy) planCreateVerdict(id, remoteDetail string, 
 	case createFailed:
 		what = fmt.Sprintf("The create operation failed. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits until it recovers or stays `failed` for %s after its operation completed. "+
 			"If it stays `failed` that long, the apply fails, and the next plan replaces the cluster while it's still `failed`. "+
-			"If the create timeout ends first, nothing is deleted and the next plan tries again.", shortDuration(policy.window))
+			"If the create timeout ends first, nothing is deleted and the next plan tries again. "+applyPlansAgain, shortDuration(policy.window))
 	case policy.resizing:
 		v.diagnostics.AddWarning(summary, redactDiagnosticText(fmt.Sprintf(
 			"The platform reports the cluster `failed`%s. If apply refuses the resize, plan again once the cluster is active.", failure.Detail)))
 		return v
 	default:
-		what = fmt.Sprintf("The provider couldn't confirm that the original create operation failed. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits up to %s for it to recover. If it doesn't, the apply fails and nothing is deleted.", shortDuration(policy.wait))
+		what = fmt.Sprintf("The provider couldn't confirm that the original create operation failed. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits up to %s for it to recover. If it doesn't, the apply fails. "+
+			"Applying this plan deletes nothing. "+applyPlansAgain, shortDuration(policy.wait))
 	}
 	detail := fmt.Sprintf("The platform reports the cluster `failed`%s. %s", failure.Detail, what)
 	if !createFailed && v.resume {
 		detail += " " + policy.groupsAdvice() + failedAdvice(advanced.record.recoversUnattended(policy.onCreateTimeout))
 	}
 	if v.resume {
-		detail += " To skip recovery, set `on_failed = \"keep\"`."
+		detail += " To skip recovery, set `on_failed = \"keep\"`. That also keeps this cluster."
 	}
 	v.diagnostics.AddWarning(summary, redactDiagnosticText(detail))
 	return v
 }
+
+// applyPlansAgain warns that this plan may not be the one that's applied. The
+// proof of a failed create can come between the two.
+const applyPlansAgain = "`terraform apply` without a saved plan plans again. " +
+	"If the platform shows by then that this cluster's create failed for good, that plan replaces the cluster, which deletes this one."
 
 func failedAdvice(keepsCreates bool) string {
 	if keepsCreates {

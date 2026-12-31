@@ -130,7 +130,7 @@ A key taken from another resource's attribute that is not known until apply hide
 - `description` (String) Free-form text describing it, for people to read.
 - `display_name` (String) Human-friendly name. Free text, not unique, not used for lookup.
 - `id` (String) Store name, and the id this resource is imported by. Set it, or set `create_token` and the provider derives it. The same project, region, and token derive the same ID on every retry. With neither, the provider makes one up, `tf-` and 20 hex digits, which is known after apply. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
-- `on_create_timeout` (String) What a create does when its wait reaches `timeouts.create`. `taint`, the default when unset, returns an error, so Terraform taints the file store and plans its replacement. To keep it instead, run `terraform untaint <address>` before the next apply. With `keep`, an accepted create with a verified UID returns a warning instead. State records the file store untainted with its last observed `state`, normally `creating`. Nothing is cancelled or deleted. While the create is unfinished, the next plan proposes an in-place update whose apply waits for this same file store. Once it settles, that plan can be empty. A create the platform refuses or reports `failed`, or one without a verified UID, still returns an error.
+- `on_create_timeout` (String) What a create does when its wait reaches `timeouts.create`. `taint`, the default when unset, returns an error, so Terraform taints the file store and plans its replacement. To keep it instead, run `terraform untaint '<address>'` before the next apply. In Windows cmd.exe, use `terraform untaint "<address>"`. Keep the outer double quotes. Double any backslashes immediately before a quote or at the end of the address. Add one backslash before each quote inside the address. With `keep`, an accepted create with a verified UID returns a warning instead. State records the file store untainted with its last observed `state`, normally `creating`. Nothing is cancelled or deleted. While the create is unfinished, the next plan proposes an in-place update whose apply waits for this same file store. Once it settles, that plan can be empty. A create the platform refuses or reports `failed`, or one without a verified UID, still returns an error.
 
 A verified UID comes from the create's answer or from a read back proving this create made the file store. A `create_token` claim proves it too, where the resource takes one. These are the proofs a finished create already needs.
 
@@ -302,7 +302,7 @@ import {
 The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
 
 ```shell
-terraform import k0rdent_file_store.datasets training-datasets
+terraform import 'k0rdent_file_store.datasets' training-datasets
 
-terraform import k0rdent_file_store.datasets us-texas-1/cp-production/training-datasets
+terraform import 'k0rdent_file_store.datasets' us-texas-1/cp-production/training-datasets
 ```

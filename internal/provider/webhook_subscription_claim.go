@@ -17,8 +17,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/webhook"
 )
 
-const webhookSubscriptionKind = "webhook subscription"
-
 // webhookTwins are the active subscriptions that get the same events.
 func webhookTwins(rows webhook.Subscriptions, url string, events []string) webhook.Subscriptions {
 	return slices.DeleteFunc(rows.Matching(url, events), func(row webhook.Subscription) bool {
@@ -63,8 +61,8 @@ func (r *webhookSubscriptionResource) planWebhookCreate(ctx context.Context, pla
 	case want.id == "":
 	case why == "":
 		ds.AddAttributeWarning(path.Root("url"), "The webhook subscription is the one in `adopt_uid`",
-			"If this plan lists a create for it, apply sends no create. It rotates the subscription to `secret_wo` and then records it."+
-				movedAdvice(webhookSubscriptionKind))
+			"If this plan lists a create for it, apply sends no create. It rotates the subscription to `secret_wo` and then records it. "+
+				movedAdvice(webhookSubscriptionKind, r.meta.createdFrom(replaced).needsStateRM(want.id)))
 		warnParkedWebhookSecret(timeOrNull(live.PreviousSecretExpiresAt), ds)
 		return want.id, ""
 	case want.id != replaced && !r.ownRow(want.id):

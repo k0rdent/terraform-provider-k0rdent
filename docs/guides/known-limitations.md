@@ -348,22 +348,31 @@ exceptions:
 
 - **Two provider aliases.** Each alias runs in its own process and can't see the
   other's addresses. If a resource under each alias has the same `create_token`
-  and `id`, the second one takes over the object of the first. Later plans show
-  no change. Give each resource its own token.
+  and `id`, the second one takes over the object of the first. That also happens
+  if you give a resource that has its own object the `id` and `create_token` of
+  the other one. Only the plan that does this warns. Later plans show no change.
+  If you then remove or replace either address, the object is deleted without
+  another warning. Give each resource its own `id` and `create_token` before you
+  apply. If the state already holds the object at both addresses, changing them
+  on one address would delete the object. Run `terraform state rm '<address>'`
+  for one address first, and then give that one its own `id` and `create_token`.
 - **An `id` that's known only during the apply.** The plan can't compare it. If
   the token matches, the second address takes the object over. If both addresses
   stay in the configuration, the next plan is refused with "Two rows in state
   hold one object". If you only remove the newer address from the configuration,
   the plan either leaves the object to the address that stays or is refused
   with "This plan would delete an object that this address keeps". Run
-  `terraform state rm <address>` for the removed address, then apply again.
+  `terraform state rm '<address>'` for the removed address, then apply again.
   `terraform destroy` can be refused the same way.
   `terraform destroy -refresh=false` works.
 
   If you remove the older address, the provider can't tell that from a stopped
   `create_before_destroy` replacement. The plan can delete the object and only
-  warns "This plan can delete an object that another row keeps". Run
-  `terraform state rm <address>` for the older address before you remove it
+  warns "This plan can delete an object that another address keeps". If it warns
+  "This plan drops the older of two addresses for one object" instead, a saved file
+  of that plan sends no delete, but the next plan can. In both cases, run
+  `terraform state rm '<address>'` for the older address, which is the one that
+  the plan destroys, and plan again. You can also do that before you remove it
   from the configuration.
 - **A plan with `-target`.** It can miss the second address.
 
@@ -388,7 +397,8 @@ the object, and then it only drops the old row. The error gives the steps that
 keep the object in every case:
 
 - If you renamed the resource and only the old address is in the state, add a
-  `moved` block and apply.
+  `moved` block and plan again. Apply only if the plan doesn't destroy or replace
+  the object.
 - Otherwise run `terraform state rm` for the old address and apply. The new
   address takes the object over with its `create_token` or `adopt_uid`. If the
   addresses of a counted list pass their IDs on, first do that for every address
@@ -397,7 +407,8 @@ keep the object in every case:
 `terraform destroy` plans the configuration first, so it's refused too until you
 take one of these steps or remove the new address from the configuration.
 
-Always add a `moved` block. If the plan lists a delete you didn't ask for, don't
+Always add a `moved` block from the old address to the new one, and plan again.
+If the plan still destroys or replaces an object that you want to keep, don't
 apply it. Moving a resource from one provider alias to another without `moved`
 is riskier. The aliases can't see each other, so the delete can also remove the
 object during the takeover or after it. The apply can then succeed although the
@@ -410,6 +421,32 @@ moved {
   to   = k0rdent_kubernetes_cluster.new
 }
 ```
+
+### The plan still destroys the object with a `moved` block
+
+Terraform ignores a `moved` block if the new address already has an entry in the
+state. An apply that stopped during the rename can leave an entry without an
+object, and `terraform state list` doesn't show it. The plan then still destroys
+the object at the old address and creates it at the new one. Don't apply that
+plan. If you removed the old address from the configuration, these steps keep
+the object:
+
+1. In the new block, keep the `id` of the object. Also keep the `create_token`
+   that the old block had. If it had none, set `adopt_uid` to the object's UID.
+2. Take the old address out of the state. This doesn't change the object:
+
+   ```shell
+   terraform state rm '<old address>'
+   ```
+
+3. Plan again. Apply only if the plan doesn't destroy or replace the object:
+
+   ```shell
+   terraform plan
+   ```
+
+If the old address stays in the configuration, don't follow these steps. Give the
+new resource its own `id` and `create_token`, without `adopt_uid`.
 
 In a pipeline, stop when the plan lists a delete you don't expect.
 
@@ -428,9 +465,15 @@ known only during the apply, or outside a `-target`.
 Terraform doesn't tell the provider which address a tainted row has. If one of
 the rows is tainted, the plan is refused with "This plan may exchange the IDs of
 existing resources". That can also happen without an exchange, when you add an
-element to the front of a counted list whose first element is tainted. Run
-`terraform untaint` for that address and plan again. Two cases aren't refused,
-and the apply can then delete an object that the configuration keeps:
+element to the front of a counted list whose first element is tainted. Don't run
+`terraform untaint` first, because the next plan could then delete or replace
+these objects. Give each address its earlier `id` and `create_token` again, and
+put a new element at the end of the list. Terraform still replaces the tainted
+object. To keep that one too, run `terraform untaint '<address>'` for it then, and
+plan again.
+
+To exchange the objects of two addresses, keep the new configuration and move
+the objects in the state, through an address that nothing uses. Then plan again:
 
 - With `-refresh=false`, the plan doesn't see the tainted row. It only warns that
   the object can be deleted and created again.
@@ -440,8 +483,10 @@ and the apply can then delete an object that the configuration keeps:
 
 With `create_before_destroy` and an unchanged `create_token`, the replacement
 takes the same object over. If the run stops before the old copy leaves state,
-two rows hold the object. The next plan normally drops the old copy and leaves
-the object alone. It can't always see both rows:
+two rows hold the object. The next plan destroys the old copy. If it saw both
+rows, it warns "This plan drops the older of two rows for one object". A saved
+file of that plan leaves the object alone, but `terraform apply` without the file
+makes a plan of its own. It can't always see both rows:
 
 - The old copy can be planned before the new row, for example for a subnet or a
   VPC peering that waits for its parent, or with `-parallelism=1`.
@@ -449,8 +494,9 @@ the object alone. It can't always see both rows:
 
 The plan then warns "This plan can delete an object that another row keeps". If
 you apply it, the object is deleted and the apply after that creates a new one.
-To keep the object, run `terraform state rm <address>` and apply with the same
-`create_token`. The apply takes the object over again.
+To keep the object after either warning, run `terraform state rm '<address>'` and
+apply with the same `create_token`. Both rows have the same address, so this
+takes out both. The apply takes the object over again.
 
 Three more cases can follow such a stop:
 
@@ -474,7 +520,7 @@ Three more cases can follow such a stop:
   apply refuses to delete the old one, but the next apply deletes it. The plan
   lists that delete without a warning. Before you apply again, follow the steps
   in the error: put the values back, add the `adopt_uid` line, and run
-  `terraform state rm <address>` if the error asks for it.
+  `terraform state rm '<address>'` if the error asks for it.
 - An `adopt_only` apply over a tainted row removes the row from state and
   records the cluster again. If the run stops in between, the row is gone and
   the cluster is untouched. The warning gives the `adopt_uid` line that takes
@@ -533,7 +579,7 @@ except in these cases:
 - **An object that v0.2.0 created and v0.1.0 changed after a downgrade** can
   keep a create token that only v0.2.0 writes. v0.1.0 doesn't save the token in state, so
   nothing shows that the object is yours, and the provider refuses it. Check
-  that it is. Then run `terraform state rm <address>` and
+  that it is. Then run `terraform state rm '<address>'` and
   [import](import.md) it.
 
 ## A run cancelled while the platform is slow to answer

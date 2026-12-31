@@ -53,7 +53,7 @@ func TestAccCluster_KeptCreateLaterFailedConverges(t *testing.T) {
 			}
 			mustSay(t, "first plan", out, "If it stays `failed` that long, the apply fails, and the next plan replaces the cluster while it's still `failed`.")
 			flat := strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " ")
-			for _, unwanted := range []string{"-replace", "allow_replace", "the apply fails and nothing is deleted"} {
+			for _, unwanted := range []string{"-replace", "allow_replace", "Applying this plan deletes nothing"} {
 				if strings.Contains(flat, unwanted) {
 					t.Errorf("first plan after the failure says %q:\n%s", unwanted, out)
 				}

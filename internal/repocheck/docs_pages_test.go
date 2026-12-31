@@ -752,8 +752,8 @@ func TestClusterAdoptOnlyNeedsNoImport(t *testing.T) {
 
 func TestClusterSSHReplacementCommand(t *testing.T) {
 	page := requirePageText(t, repoRoot(t), "docs/resources/kubernetes_cluster.md",
-		"set `allow_replace = true`, run `terraform apply -replace=<address>`, then remove `allow_replace`")
-	if strings.Contains(page, "-replace=<address>=<address>") {
+		"set `allow_replace = true`, run `terraform apply -replace='<address>'`, then remove `allow_replace`")
+	if strings.Contains(page, "-replace='<address>'=<address>") {
 		t.Error("the cluster replacement command repeats its address")
 	}
 }

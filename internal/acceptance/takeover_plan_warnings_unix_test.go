@@ -4,6 +4,7 @@ package acceptance
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -71,14 +72,29 @@ func TestAccTakeoverPlan_WebhookRenameAdvisesMoved(t *testing.T) {
 	writeAliased(r, config)
 	r.must("apply", "-auto-approve")
 	r.destroyOnCleanup()
-	t.Cleanup(func() { writeAliased(r, config) })
 	id := r.cliInstance(webhookAddr).Attributes.ID
 	next := strings.Replace(config, `"test" {`, fmt.Sprintf("\"renamed\" {\n%s  adopt_uid = %q\n", inAlias, id), 1)
 	writeAliased(r, next)
 	plan := r.must("plan")
 	mustSay(t, "the plan", plan, webhookAddr+" will be destroyed", webhookType+".renamed will be created",
 		"The webhook subscription is the one in `adopt_uid`",
-		"at another address, don't apply it. Add a `moved` block", "Between two provider aliases")
+		"at another address, also under another provider alias, don't apply it. The apply can delete",
+		"Add a `moved` block from that address to this one, and plan again", "if the next plan still destroys or replaces it", "If another address keeps the",
+		"The section \"Two addresses for one object\" of the guide \"Known limitations\" has the steps")
+
+	// Following it keeps the subscription.
+	next += fmt.Sprintf("moved {\n  from = %s\n  to   = %s.renamed\n}\n", webhookAddr, webhookType)
+	writeAliased(r, next)
+	if plan := r.must("plan"); strings.Contains(plan, "will be destroyed") || strings.Contains(plan, "must be replaced") {
+		t.Fatalf("the plan with the `moved` block still destroys the subscription:\n%s", plan)
+	}
+	deletes := countRequests(t, http.MethodDelete, generatedWebhooks+"/"+id)
+	r.must("apply", "-auto-approve")
+	deletes(0)
+	if got := r.cliInstance(webhookType + ".renamed").Attributes.ID; got != id {
+		t.Errorf("the new address holds %q, want %q", got, id)
+	}
+	r.step("the plan after the move", 0, "No changes.", "plan", "-detailed-exitcode")
 }
 
 func TestAccTakeoverPlan_BindingReplacementNamesRemovedGroups(t *testing.T) {

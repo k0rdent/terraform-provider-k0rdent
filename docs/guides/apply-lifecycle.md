@@ -125,20 +125,20 @@ whose [create failed](#when-the-object-has-failed) does get a row.
   it](#when-the-object-has-failed).
 - **The wait reached `timeouts.create`.** By default the create returns an
   error and Terraform taints the row, so a plain apply plans its
-  replacement. To keep the object, run `terraform untaint <address>`, then
+  replacement. To keep the object, run `terraform untaint '<address>'`, then
   `terraform apply`. With `on_create_timeout = "keep"`, a timeout is kept
   the way an interrupt is, and the apply exits 0 with a warning. If your
   pipeline needs a ready object, add a `self.state == "active"`
   postcondition.
 - **A read failed while the create waited**, for example with an HTTP 500.
   Nothing is cancelled or deleted. The create returns an error that says
-  Terraform taints the row and gives the `terraform untaint <address>` step
+  Terraform taints the row and gives the `terraform untaint '<address>'` step
   that keeps the object. A cluster under `on_create_timeout = "keep"` is
   recorded untainted with a warning instead.
 - **The provider couldn't get an access token** to keep reading the object,
   after the retries in [Behavior under load](known-limitations.md#behavior-under-load).
   Nothing is cancelled or deleted. The create returns an error that says
-  Terraform taints the row and gives the `terraform untaint <address>` step
+  Terraform taints the row and gives the `terraform untaint '<address>'` step
   that keeps the object. A cluster under `on_create_timeout = "keep"` is
   recorded untainted with a warning instead.
 
@@ -200,8 +200,8 @@ off, or has another `url` or `event_types`, the apply refuses and creates nothin
 
 Without one of these, the plan warns and the apply fails with "already exists".
 The provider sends no write request and saves no state entry. If no other
-configuration or workspace manages the object, add the line from the message
-and apply again:
+address, configuration, or workspace manages the object, add the line from the
+message and apply again:
 
 ```hcl
 adopt_uid = "2b7e1c52-6a0f-4d0b-9f3e-5c1d2a7b8e90"
@@ -356,8 +356,9 @@ configuration.
 
 The platform allows one peering from a VPC to the same `remote_vpc`. The plan
 lists the peerings under `vpc` and warns if one already has that direction, also
-under another `id`. The message gives the `id` and `adopt_uid` lines that take
-it over. The plan can't check whether another VPC already uses the same `id`,
+under another `id`. The message gives the `id` line first, and the `adopt_uid`
+line that takes the peering over if no other address, configuration, or workspace
+manages it. The plan can't check whether another VPC already uses the same `id`,
 because the API has no project-wide peering list, so apply then fails with a
 conflict.
 

@@ -19,7 +19,7 @@ func TestOwnershipText(t *testing.T) {
 	t.Run("O", func(t *testing.T) {
 		var d diag.Diagnostics
 		e.warnTokenMismatch(&d)
-		requireOwnershipWords(t, d[0].Detail(), "killed process", "Another configuration", "recreated project")
+		requireOwnershipWords(t, d[0].Detail(), "its token isn't the configured one", "If nothing else manages it", "choose another `id`")
 	})
 	t.Run("P", func(t *testing.T) {
 		var d diag.Diagnostics
@@ -30,7 +30,7 @@ func TestOwnershipText(t *testing.T) {
 				t.Error(item.Detail())
 			}
 		}
-		requireOwnershipWords(t, e.replacementAdvice(), "verify its UID")
+		requireOwnershipWords(t, e.replacementAdvice(), "tainted, the apply can delete it", "untaint it")
 		requireOwnershipWords(t, d[1].Detail(), "destroy-first", "create-before-destroy")
 	})
 }

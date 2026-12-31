@@ -108,6 +108,15 @@ func (p *plannedIDs) holds(uid string) bool {
 	return rows != nil && rows.seen() > 0
 }
 
+// stays reports whether this walk planned a row for the object that isn't
+// deleted, or that a create replaces.
+func (p *plannedIDs) stays(uid string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rows := p.rows[uid]
+	return rows != nil && (rows.kept > 0 || rows.replaced)
+}
+
 // confirmed reports whether this walk refreshed the object's rows or
 // encountered two rows for it. Otherwise the only evidence of another row
 // comes from an earlier command.
@@ -139,6 +148,9 @@ const (
 	// objectGoes flags a planned delete that could remove an object
 	// another row will keep.
 	objectGoes
+	// objectStays flags a planned delete of an older row that leaves the object
+	// to a newer one, unless the newer one is known to go too.
+	objectStays
 	// laterRowGoes flags a planned deletion of the row that most recently took
 	// ownership. An interrupted replacement keeps that row, so the provider
 	// can reject the deletion.
@@ -225,11 +237,14 @@ func (p *plannedIDs) drop(uid, mark string, recorded int) (leave int, conflict r
 	if rows.known == 0 || known < rows.known {
 		rows.known = known
 	}
-	if rows.kept > 0 && known < rows.seen() {
+	switch {
+	case rows.kept > 0 && known < rows.seen():
 		conflict = objectGoes
 		if rows.moving {
 			conflict = movingRowGoes
 		}
+	case known > 1 && rows.read > 1 && mark < rows.latest && (rows.kept > 0 || rows.deleted == 1):
+		conflict = objectStays
 	}
 	return max(known, rows.seen()) - 1, conflict
 }

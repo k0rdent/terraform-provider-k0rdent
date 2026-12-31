@@ -15,8 +15,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
-const untaintCommand = "    terraform untaint <address>\n"
-
 func hardwareIDAttribute(name string) schema.StringAttribute {
 	return schema.StringAttribute{
 		Required: true,
@@ -68,12 +66,11 @@ func plannedTargetWithUnknownID(ctx context.Context, meta *Meta, plan tfsdk.Plan
 }
 
 type existing struct {
-	kind, resourceName string
-	target             clusterTarget
-	id, state          string
-	tagged             bool
-	key                createKey
-	live               createLookup
+	kind      string
+	target    clusterTarget
+	id, state string
+	key       createKey
+	live      createLookup
 
 	keeps bool
 }
@@ -87,11 +84,16 @@ func (e existing) warnReusedID(diags *diag.Diagnostics) {
 			"`terraform apply` is refused when it plans again, and sends nothing. %s", e.kind, e.id, e.state, notOursAdvice(e.kind, e.key, e.live))))
 }
 
+func (e existing) cannotProve() string {
+	_, cannot := e.key.provenance(e.kind, e.id, e.live)
+	return cannot
+}
+
 func (e existing) replacementAdvice() string {
 	if e.keeps {
-		return replacementRisk(e.kind) + conditionalUntaint + e.keepFailed()
+		return unattendedTaintCaveat + e.keepFailed()
 	}
-	return replacementRisk(e.kind) + " To keep a tainted row, verify its UID and run `terraform untaint <address>` before applying again." + e.keepFailed()
+	return taintCaveat + e.keepFailed()
 }
 
 // keepFailed warns that `terraform untaint` alone won't prevent replacement
@@ -112,9 +114,7 @@ func (e existing) warnUnownedReplacement(diags *diag.Diagnostics) {
 		summary = fmt.Sprintf("The %s %q is still being %s", e.kind, e.id, verb)
 	}
 	diags.AddAttributeWarning(path.Root("id"), summary, redactDiagnosticText(fmt.Sprintf(
-		"The platform reports %s %q as `%s`, and it carries no create token from this provider. %s If this state doesn't hold it, applying "+
-			"refuses the create with \"already exists\" and deletes nothing.\n\n%s",
-		e.kind, e.id, e.state, e.replacementAdvice(), notOursAdvice(e.kind, e.key, e.live))))
+		"It's `%s`, and nothing shows that this configuration created it: %s.\n\n%s\n\n%s", e.state, e.cannotProve(), notOursAdvice(e.kind, e.key, e.live), e.replacementAdvice())))
 }
 
 func (e existing) warnTokenMismatch(diags *diag.Diagnostics) {
@@ -123,27 +123,18 @@ func (e existing) warnTokenMismatch(diags *diag.Diagnostics) {
 		summary = fmt.Sprintf("Cluster %q has no create token", e.id)
 	}
 	diags.AddAttributeWarning(path.Root("id"), summary,
-		"If this plan lists a create for it, applying refuses to adopt it."+tokenMismatchCauses+" If it lists a replace, check the order. "+e.replacementAdvice()+"\n\n"+
-			redactDiagnosticText(notOursAdvice(e.kind, e.key, e.live)))
+		redactDiagnosticText(fmt.Sprintf("It's `%s`, and the apply doesn't take it over, because its token isn't the configured one.\n\n%s\n\n%s",
+			e.state, notOursAdvice(e.kind, e.key, e.live), e.replacementAdvice())))
 }
 
-const conditionalUntaint = " If this state holds a tainted row you want to keep, verify its UID and untaint it before applying. Changing the timeout policy does not clear an earlier taint."
-
 func (e existing) warnTokenMatch(diags *diag.Diagnostics) {
-	adopt := "If this plan lists a create for it and the token still matches, the provider adopts the cluster without sending a create request. " +
-		"It waits for the cluster, applies planned changes in place and only then records its UID. A takeover that doesn't finish fails, saves no state and can be retried. " +
-		"Applying refuses a different ClusterType or changed `ssh_access` before any update. " +
-		"Security groups, storage and node pools that the configuration leaves out stay as they are. " +
-		"A display name, a description and tags it leaves out stay too, and the plan after that shows their removal. The usual update refusals still apply. " +
-		"If the cluster has already failed, the apply fails and changes nothing. A failed create is recorded, so that the next plan replaces it. `on_failed = \"keep\"` records any failed cluster as it is."
-	replace := "If it lists a replace, check the order. " + replacementRisk(e.kind) + conditionalUntaint + e.keepFailed() + movedAdvice(e.kind)
-	summary, proof := fmt.Sprintf("The %s %q matches the configured create token", e.kind, e.id), "Its create token equals the `create_token` this configuration supplied."
+	summary, proof := fmt.Sprintf("The %s %q exists from an earlier apply", e.kind, e.id), "its create token matches"
 	if e.key.adopts(e.live.uid, e.live.token) && !matchesCreateToken(e.key.token, e.live.token) {
-		summary, proof = fmt.Sprintf("The %s %q has the UID in `adopt_uid`", e.kind, e.id), "Its UID is the one in `adopt_uid`."
+		summary, proof = fmt.Sprintf("The %s %q has the UID in `adopt_uid`", e.kind, e.id), "its UID is the one in `adopt_uid`"
 	}
 	diags.AddAttributeWarning(path.Root("id"), summary,
-		redactDiagnosticText(fmt.Sprintf("The platform reports %s %q as `%s`. %s %s %s",
-			e.kind, e.id, e.state, proof, adopt, replace)))
+		redactDiagnosticText(fmt.Sprintf("It's `%s`. This apply takes it over, because %s. %s\n\n%s\n\n%s", e.state, proof, nothingToDo,
+			movedAdvice(e.kind, e.key.from.needsStateRM(e.live.uid)), unattendedTaintCaveat)))
 }
 
 func refuseClaimInput(ds *diag.Diagnostics, kind string, at path.Path, detail string) {
@@ -156,32 +147,21 @@ func warnClaimRetry(ds *diag.Diagnostics) {
 }
 
 func (e existing) warnReplacing(diags *diag.Diagnostics) {
-	notHeld := "If this state doesn't hold it, applying replaces nothing: the create fails with " +
-		"\"already exists\" and nothing is deleted. " +
-		notOursAdvice(e.kind, e.key, e.live)
-	origin := aKind(e.kind) + " has no tags to carry a create token, so it passes on its state alone."
-	if e.tagged {
-		origin = "It carries this provider's create token, which another apply can copy, so token and UID checks are still required."
-	}
 	summary := fmt.Sprintf("The %s %q already exists", e.kind, e.id)
 	if verb, busy := inFlight[e.state]; busy {
 		summary = fmt.Sprintf("The %s %q is still being %s", e.kind, e.id, verb)
 	}
-	advice := replacementRisk(e.kind)
+	advice := e.replacementAdvice()
 	if e.state == failedState {
 		advice += " Its delete can fail the way its create did. To only remove it, run `terraform destroy` instead."
 	}
-	if e.keeps {
-		advice += conditionalUntaint + e.keepFailed()
-	} else {
-		advice += e.keepFailed() + fmt.Sprintf(" To keep a tainted row, untaint it before applying. Run these commands, %s:\n\n"+untaintCommand+"    terraform apply\n\nThe next apply waits only when the recorded create remains unsettled.", addressHint(e.resourceName))
-	}
-	diags.AddAttributeWarning(path.Root("id"), summary, redactDiagnosticText(fmt.Sprintf("The platform reports %s %q as `%s`. %s %s\n\n%s", e.kind, e.id, e.state, origin, advice, notHeld)))
+	diags.AddAttributeWarning(path.Root("id"), summary, redactDiagnosticText(fmt.Sprintf(
+		"It's `%s`, and nothing shows that this configuration created it: %s.\n\n%s\n\n%s", e.state, e.cannotProve(), notOursAdvice(e.kind, e.key, e.live), advice)))
 }
 
 var inFlight = map[string]string{creatingState: "created", updatingState: "updated"}
 
-func readPlanned(ctx context.Context, meta *Meta, plan tfsdk.Plan, kind, suffix string,
+func readPlanned(ctx context.Context, meta *Meta, plan tfsdk.Plan, kind string,
 	read func(target clusterTarget, id string) (state string, ok bool, err error)) (existing, bool) {
 	target, id, ok := plannedTarget(ctx, meta, plan)
 	if !ok {
@@ -194,7 +174,7 @@ func readPlanned(ctx context.Context, meta *Meta, plan tfsdk.Plan, kind, suffix 
 	if !ok || goingAway(state) {
 		return existing{}, false
 	}
-	return existing{kind: kind, resourceName: ResourceName(suffix), target: target, id: id, state: state}, true
+	return existing{kind: kind, target: target, id: id, state: state}, true
 }
 
 func appendAsWarnings(diags *diag.Diagnostics, checked diag.Diagnostics) {
@@ -241,6 +221,7 @@ func warnOwnedCreate(ctx context.Context, meta *Meta, k ownedKind, read ownedBy,
 	if !isCreatePlan(req, resp) {
 		return seen
 	}
+	ctx = createsFrom(ctx, meta, req)
 	target, id, ok := plannedTargetWithUnknownID(ctx, meta, resp.Plan, k.allowUnknownID)
 	if !ok {
 		return seen

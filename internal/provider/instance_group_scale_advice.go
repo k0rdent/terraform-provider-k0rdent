@@ -38,7 +38,7 @@ func scaleAdvice(err error, blocked string) string {
 	case e.HasReason("POOL_EMPTY"):
 		return "The platform cannot grow an empty pool when it has no initialized reservation to extend. " +
 			"This pool holds no hosts. Replacing the group with " +
-			"`terraform apply -replace=<address>` provisions it at the configured size, along with every other pool."
+			shellCommands("terraform apply -replace='<address>'") + " provisions it at the configured size, along with every other pool."
 	case e.HasReason("POOL_HOSTS_NOT_PROVISIONED"):
 		return "A host in the pool has not finished provisioning, and the platform scales a pool only " +
 			"once every host it holds has. Apply again when it finishes. A host that cannot recover has to " +
@@ -47,7 +47,7 @@ func scaleAdvice(err error, blocked string) string {
 		return "The platform cleared the pool, so it can grow again. Apply again."
 	case e.HasReason("RESERVATION_RELEASED"):
 		return "This instance group counts against organization limits, so the released pool cannot grow. " +
-			"Run `terraform apply -replace=<address>` with the instance group's resource address to provision a new group."
+			"Run " + shellCommands("terraform apply -replace='<address>'") + " with the instance group's resource address to provision a new group."
 	case e.HasReason("RESERVATION_DRIFTED"):
 		return "The compute and infrastructure services disagree about this pool's reservation, and " +
 			"nothing was changed. This clears once they agree again. If it does not, an administrator has " +

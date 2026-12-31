@@ -103,7 +103,7 @@ func TestAccCluster_CreateTokenAdoptsAfterLostRunner(t *testing.T) { //nolint:pa
 			case "fresh-plan":
 				plan = "again.tfplan"
 				out := c.must("plan", "-out="+plan)
-				mustSay(t, "fresh plan", out, "without sending a create request", "the token still matches", "records its UID")
+				mustSay(t, "fresh plan", out, "This apply takes it over, because its create token matches.")
 				mustNotSay(t, "fresh plan", out, "already exists")
 			case "failed-cluster":
 				awaitFakeState(t, path, "failed")

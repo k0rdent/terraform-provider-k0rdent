@@ -302,7 +302,7 @@ func initialCreateVerdict(event stoppedCreateWait, advanced evidenceResult, keep
 	case stopped == initialCreateStoppedTainted:
 		v.diagnostics.AddError("The cluster is still being created", waitErrorDetail(event.err)+
 			"\n\nNothing was cancelled or deleted. Terraform taints the cluster. "+replacementRisk(nameCluster)+" "+
-			"To keep this current row, run `terraform untaint <address>` before applying. For future timeouts, set `on_create_timeout = \"keep\"`. Raise `timeouts.create` if this happens often.")
+			"To keep this current row, run "+shellCommands("terraform untaint '<address>'", " before applying.")+" For future timeouts, set `on_create_timeout = \"keep\"`. Raise `timeouts.create` if this happens often.")
 	case stopped == initialCreateStoppedRunning, stopped == initialCreateStoppedResumable:
 		addCreateStillRunning(&v.diagnostics, nameCluster, ResourceName(clusterResourceSuffix), event.err, true)
 	default:
@@ -454,7 +454,7 @@ func failedCreateVerdict(event stoppedCreateWait, advanced evidenceResult, keep,
 	// A takeover keeps a failed cluster whatever `on_create_timeout` says, since
 	// this run didn't create it. The next plan decides whether to replace it.
 	if created && !keep || advanced.record.UID == "" {
-		addAdvisedError(&v.diagnostics, clusterCreateWaitSummary, "This cluster wasn't deleted. Terraform marks the cluster tainted. A replacement can destroy it. To keep the cluster, set `on_failed = \"keep\"` and run `terraform untaint <address>` before applying. To only remove it, run `terraform destroy`.", event.err)
+		addAdvisedError(&v.diagnostics, clusterCreateWaitSummary, "This cluster wasn't deleted. Terraform marks the cluster tainted. A replacement can destroy it. To keep the cluster, set `on_failed = \"keep\"` and run "+shellCommands("terraform untaint '<address>'", " before applying.")+" To only remove it, run `terraform destroy`.", event.err)
 		return v
 	}
 	next := "The next normal apply can wait again if the cluster remains failed and `on_failed` allows recovery. Automatic replacement requires proof that the create failed, including the UID, execution ID and completion time."

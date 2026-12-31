@@ -33,13 +33,12 @@ func TestAccPipeline_RecoverAfterRunnerLoss(t *testing.T) {
 	start := p.recorder.mark()
 	out, plan := recovery.plan("recover", 0)
 	recovery.requireActions("recovery", plan, "create")
-	mustSay(t, "recovery plan", out, "without sending a create request", "adopts the cluster")
+	mustSay(t, "recovery plan", out, "exists from an earlier apply", "This apply takes it over, because its create token matches. You don't need to do anything")
 	hold.startApply()
 	applied := recovery.apply("recover")
 	hold.requireReleased(t)
 	recovery.requireNoWrites(start, "the recovery's plan and apply")
-	mustSay(t, "recovery apply", applied, "before create confirmed that its create token matches", "No create was sent.",
-		"This apply continues with that object.")
+	mustSay(t, "recovery apply", applied, "The cluster exists from an earlier apply", "This apply takes over", "because its create token matches")
 	afterRecovery := p.recorder.mark()
 
 	recovery.checkState(uid, "active")

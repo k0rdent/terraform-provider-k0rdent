@@ -93,7 +93,7 @@ resource %q "test" {
 				// The create recorded on_destroy_busy with the tainted
 				// cluster, so the destroy that follows reads it.
 				Config:      config,
-				ExpectError: regexp.MustCompile(`(?s)is still being created.*terraform untaint <address>`),
+				ExpectError: regexp.MustCompile(`(?s)is still being created.*terraform untaint '<address>'`),
 			},
 			{
 				// Its replacement only plans, so the cluster is still the one

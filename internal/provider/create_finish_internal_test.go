@@ -415,7 +415,7 @@ func TestCreateFinishReportsACreateStillRunning(t *testing.T) {
 			e := diags.Errors()[0]
 			text := e.Summary() + "\n" + e.Detail()
 			for _, want := range []string{"The thing is still being created", "still `creating`",
-				"still be running", "tainted", "terraform untaint <address>\n    terraform apply",
+				"still be running", "tainted", "terraform untaint '<address>'\n    terraform apply",
 				ResourceName("thing") + ".example", "Don't run `terraform apply` first"} {
 				if !strings.Contains(text, want) {
 					t.Errorf("the error does not say %q:\n%s", want, text)

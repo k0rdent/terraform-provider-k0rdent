@@ -90,7 +90,9 @@ func startAliasRename(t *testing.T, k adoptingKind, id, extra string, before, af
 	plan := c.must("plan", "-out=rename.tfplan")
 	r.order.sentNothing("the plan of the rename")
 	mustSay(t, "the plan", plan, k.resource+".a will be destroyed", k.resource+".b will be created",
-		"at another address, don't apply it. Add a `moved` block", "Between two provider aliases")
+		"at another address, also under another provider alias, don't apply it. The apply can delete",
+		"Add a `moved` block from that address to this one, and plan again", "if the next plan still destroys or replaces it", "If another address keeps the",
+		"The section \"Two addresses for one object\" of the guide \"Known limitations\" has the steps")
 	if strings.Contains(plan, ".beside will be") {
 		t.Errorf("the plan changes the object beside it:\n%s", plan)
 	}

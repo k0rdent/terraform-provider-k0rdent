@@ -682,7 +682,11 @@ func TestAccVPC_PeeringCreateWarnsAfterUpdatedObjectDisappears(t *testing.T) {
 	mustSay(t, "create plan after refresh", c.must("plan"),
 		"1 to add, 0 to change, 0 to destroy",
 		fmt.Sprintf(`The VPC peering %q already declares`, otherID),
-		"take it over with these lines in the resource", fmt.Sprintf("id = %q", otherID), adoptLine(uid))
+		"first put its `id` in the resource", fmt.Sprintf("id = %q", otherID), "take it over with this line too", adoptLine(uid))
+
+	// The text puts the ID first and the takeover second.
+	c.write(peeringConfig(owner, otherID, remote))
+	c.leaves(otherPath, 0, adoptLine(uid), "plan")
 
 	// It has no display name, and a peering can't get one later.
 	takeOver(uid)

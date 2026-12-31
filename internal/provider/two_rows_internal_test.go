@@ -373,7 +373,7 @@ func TestAPlanRefusesToDeleteWhatTheOlderRowKeeps(t *testing.T) {
 				_, errs := p.tryPlanBeside(s.old.value, s.old.private)
 				containsAll(t, "the refusal", strings.Join(errs, "\n"),
 					"This plan would delete an object that this address keeps", s.w.at, s.uid,
-					"terraform state rm <address>", "terraform apply", "terraform destroy -refresh=false")
+					"terraform state rm '<address>'", "terraform apply", "terraform destroy -refresh=false")
 				if got := s.w.sent(); got != "" {
 					t.Errorf("the refused plan sent %q", got)
 				}

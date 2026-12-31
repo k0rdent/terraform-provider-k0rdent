@@ -287,7 +287,7 @@ func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.P
 			"scales its pools and updates its display name and description."}.warn(diags)
 		return seen
 	}
-	existing{kind: instanceGroupKind, resourceName: ResourceName(instanceGroupResourceSuffix), target: target, id: id,
+	existing{kind: instanceGroupKind, target: target, id: id,
 		state: live.state, key: key, live: live}.warnReplacing(diags)
 	return seen
 }

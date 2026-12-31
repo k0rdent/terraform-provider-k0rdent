@@ -320,7 +320,7 @@ func (r legacyRow) needsRefresh() *tfprotov6.Diagnostic {
 		Summary:  "This resource needs a refresh before it's replaced",
 		Detail: fmt.Sprintf("Its row has no UID for %q, and Terraform doesn't give the provider the rest of what state recorded when it replaces a resource. "+
 			"Nothing was changed or deleted. Run the command again without `-refresh=false`. "+
-			"If a run with a refresh ends the same way, run `terraform state rm <address>`, and import the object if it's yours.", r.objectID()),
+			"If a run with a refresh ends the same way, run "+removeRowCommand+", and import the object if it's yours.", r.objectID()),
 	}
 }
 
@@ -340,7 +340,7 @@ func (r legacyRow) refusal(why error) *tfprotov6.Diagnostic {
 		Summary:  "Could not recover a row from v0.1.0",
 		Detail: fmt.Sprintf("Provider v0.1.0 was stopped during a change and left %q in state without its UID. "+
 			"The object under that ID can't be taken for it: %s.\n\nThe provider won't change or delete the object. "+
-			"The next refresh tries again. If the object is yours, run `terraform state rm <address>` and import it. If it isn't, only run `terraform state rm <address>`.",
+			"The next refresh tries again. If the object is yours, run `terraform state rm '<address>'` and import it. If it isn't, only run `terraform state rm '<address>'`.",
 			r.objectID(), why),
 	}
 }
@@ -353,7 +353,7 @@ func (r legacyRow) assumedWarning(uid string) *tfprotov6.Diagnostic {
 			"The object under that ID matches everything state recorded that can't change in place, so the "+
 			"provider takes it for the same one and records its UID, %s. If someone deleted the original since then and "+
 			"made another with the same ID and settings, this is theirs. In that case, don't apply. "+
-			"Run `terraform state rm <address>` instead.", r.objectID(), uid),
+			"Run `terraform state rm '<address>'` instead.", r.objectID(), uid),
 	}
 }
 

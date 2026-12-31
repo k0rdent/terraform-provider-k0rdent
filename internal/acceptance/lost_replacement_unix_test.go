@@ -65,7 +65,7 @@ func TestAccLostReplacement_AdviceKeepsTheObject(t *testing.T) {
 				if plan := c.must("plan"); destroy {
 					mustSay(t, "plan", plan, "is another", adoptLine(uid))
 				} else {
-					mustSay(t, "plan", plan, "1 to add, 0 to change, 0 to destroy", "take it over with this line in the resource", adoptLine(uid))
+					mustSay(t, "plan", plan, "1 to add, 0 to change, 0 to destroy", "put this line in the resource, and apply again", adoptLine(uid))
 				}
 				writeAliased(c, block("it", id, "  "+adoptLine(uid)+"\n"), beside)
 				c.must("apply", "-auto-approve")

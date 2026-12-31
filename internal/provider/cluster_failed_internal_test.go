@@ -27,7 +27,7 @@ import (
 // already kept plans nothing, and so does one a cancel left `failed`, kept or
 // not, so the advice would ask for what's already the case.
 func TestAFailedClusterWarningAdvisesKeepOnlyWhereThePlanWaits(t *testing.T) {
-	const advice = "To skip recovery, set `on_failed = \"keep\"`."
+	const advice = "To skip recovery, set `on_failed = \"keep\"`. That also keeps this cluster."
 	for _, tc := range []struct {
 		name   string
 		reason string
@@ -112,9 +112,9 @@ func TestUnattendedRecoveryAdvisesNoManualCommand(t *testing.T) {
 		t.Error("recoversUnattended doesn't follow keep and the token mark")
 	}
 	var replacing, refused diag.Diagnostics
-	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "active", tagged: true,
+	existing{kind: "cluster", id: "c1", state: "active",
 		keeps: true}.warnUnownedReplacement(&refused)
-	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "creating", tagged: true,
+	existing{kind: "cluster", id: "c1", state: "creating",
 		keeps: true}.warnReplacing(&replacing)
 	for name, text := range map[string]string{
 		"the destroy's busy advice": awaitTimedOutAdvice("creating", true),
@@ -145,10 +145,9 @@ func TestEmptyStateRefusalDoesNotOfferReplacement(t *testing.T) {
 func checkEmptyStateRefusalText(t *testing.T, keeps bool) {
 	t.Helper()
 	var diags diag.Diagnostics
-	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "active",
-		tagged: true, keeps: keeps, live: createLookup{found: true, uid: heldDeleteUID}}.warnUnownedReplacement(&diags)
+	existing{kind: "cluster", id: "c1", state: "active", keeps: keeps, live: createLookup{found: true, uid: heldDeleteUID}}.warnUnownedReplacement(&diags)
 	text := diagText(diags)
-	containsAll(t, "the existing-object warning", text, "If this state doesn't hold it", "deletes nothing")
+	containsAll(t, "the existing-object warning", text, "nothing shows that this configuration created it", "tainted, the apply can delete it")
 	if !strings.Contains(strings.ToLower(text), "choose another `id`") {
 		t.Errorf("the refusal doesn't offer another id:\n%s", text)
 	}

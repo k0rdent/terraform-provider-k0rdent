@@ -543,7 +543,7 @@ func TestCreateSuccessRequiresReceiptIdentity(t *testing.T) {
 			name:   "derived ID with unavailable readback",
 			key:    createKey{id: "derived", derived: true, durableToken: true},
 			lookup: createLookup{err: errors.New("readback unavailable")},
-			says:   "pass the same `create_token`",
+			says:   "pass the `create_token` that it used",
 		},
 		{
 			name:      "derived ID and UID",
@@ -555,7 +555,7 @@ func TestCreateSuccessRequiresReceiptIdentity(t *testing.T) {
 			name:   "matching token without a UID",
 			key:    createKey{id: "planned", token: "sent-token"},
 			lookup: createLookup{found: true, token: "sent-token", state: "active"},
-			says:   "`adopt_uid` set to its UID",
+			says:   "set `adopt_uid` to its UID",
 		},
 		{
 			name:   "SDK success without ownership proof",
@@ -653,7 +653,7 @@ func TestFabricCreatesReconcileAnUnidentifiedReceipt(t *testing.T) {
 
 			if !resp.State.Raw.IsNull() || heldUID(t.Context(), resp.Private) != "" || posts.Load() != 1 ||
 				reads.Load() != 1 || !resp.Diagnostics.HasError() ||
-				!strings.Contains(diagText(resp.Diagnostics), "`adopt_uid` set to its UID") {
+				!strings.Contains(diagText(resp.Diagnostics), "set `adopt_uid` to its UID") {
 				t.Fatalf("state null=%t, posts=%d, reads=%d, diagnostics=%v",
 					resp.State.Raw.IsNull(), posts.Load(), reads.Load(), resp.Diagnostics)
 			}

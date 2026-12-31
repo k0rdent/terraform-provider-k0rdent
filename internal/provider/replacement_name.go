@@ -302,7 +302,7 @@ func (v nameView) warnReplacement(ctx context.Context, req resource.ModifyPlanRe
 		return
 	}
 	derived := matchesDerivedPlanID(ctx, req.Config, next.target(), v.resourceType, next.id)
-	key, decided := plannedKey(ctx, req.Config, next.id, derived, v.tagged, &resp.Diagnostics)
+	key, decided := plannedKey(createsFrom(ctx, v.meta, req), req.Config, next.id, derived, v.tagged, &resp.Diagnostics)
 	why := v.refusal(seenCreate{key: key, undecided: !decided, live: live, importID: v.importID(next)}, keepsFailed(ctx, resp.Plan))
 	p := &plannedCreate{plan: resp.Plan, config: req.Config, first: true}
 	compared := true
@@ -324,9 +324,14 @@ func (v nameView) warnReplacement(ctx context.Context, req resource.ModifyPlanRe
 	resp.Diagnostics.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The %s %q already exists", v.kind, next.id),
 		redactDiagnosticText(fmt.Sprintf("This plan replaces the %s %q. Apply deletes that one first, unless `create_before_destroy` is set. "+
 			"It can then take over %q instead of creating one, because %s. "+
-			"If this plan also deletes or replaces %q at another address, don't apply it. That object can then be deleted with its data and created again. "+
-			"Add a `moved` block, or give each object back its earlier address, and plan again.",
-			v.kind, own.id, next.id, key.proves(next.id, live), next.id)))
+			"If this plan also destroys or replaces %q at another address, don't apply it. That object can then be deleted with its data and created again. "+
+			"Give each object back its earlier address, or take that other address out of the state, and plan again:\n\n"+
+			"    terraform state rm '<other address>'\n\n"+
+			"A `moved` block doesn't help here, because this address already has a row in the state.\n\n"+
+			"If another address keeps %q, don't apply this plan either. That address can be under another provider alias, which this plan can't see. "+
+			"Both would manage one object, and removing or replacing one of them later can delete it without another warning. "+
+			"Before you apply, give this resource back its earlier `id` and `create_token`, or new ones that no other address uses, and remove `adopt_uid`.",
+			v.kind, own.id, next.id, key.proves(next.id, live), next.id, next.id)))
 	if v.planTakeover != nil {
 		v.planTakeover(ctx, p, live, resp)
 	}

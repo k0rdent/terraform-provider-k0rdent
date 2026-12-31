@@ -37,7 +37,7 @@ func (r *clusterResource) letGo(ctx context.Context, h heldCluster, planned stri
 	case clusterUnbound:
 		diags.AddError(fmt.Sprintf("The row of cluster %q has no UID", h.id),
 			"Nothing shows that the platform's cluster is the one this row was for, so the row stays and nothing was sent. "+
-				"Run `terraform untaint <address>`, and then `terraform apply -refresh-only`.")
+				"Run "+shellCommands("terraform untaint '<address>'")+", and then `terraform apply -refresh-only`.")
 	case clusterNoUID:
 		addClusterIdentityError(ctx, diags)
 	default:
@@ -88,7 +88,7 @@ func (r *clusterResource) refuseStrandedDelete(ctx context.Context, h heldCluste
 	steps := "Put `id`, `region` and `project` back to the values of this cluster, add this line to the resource"
 	if recorded {
 		// Otherwise `adopt_only` refuses to go back from the row it just recorded.
-		steps += ", and run `terraform state rm <address>`. That only removes the resource's rows, and changes no cluster. Then apply"
+		steps += ", and run `terraform state rm '<address>'`. That only removes the resource's rows, and changes no cluster. Then apply"
 	} else {
 		steps += ", and apply"
 	}
@@ -132,6 +132,7 @@ func (r *clusterResource) adopt(ctx context.Context, target clusterTarget, plan 
 		r.meta.adoptions.lookFor(scopedImportID(target)(c.h.id), false)
 	}
 	key := clusterCreateKey(ctx, req.Config, plan, &resp.Diagnostics)
+	key.adoptOnly = true
 	if !resp.Diagnostics.HasError() {
 		c.record(ctx, key, row.uid)
 	}

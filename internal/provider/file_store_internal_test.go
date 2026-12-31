@@ -209,7 +209,7 @@ func TestFileStoreCreate504NamingAConfiguredIDPointsAtAdoptUID(t *testing.T) {
 	resp := fileStoreCreate504Reading(t, `[{"metadata":{"fileStoreId":"%s"}}]`, nil, func(map[string]any) {
 		t.Error("read the store after a 504 even though the configured ID cannot prove ownership")
 	})
-	if !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), "`adopt_uid` set to its UID") {
+	if !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), "set `adopt_uid` to its UID") {
 		t.Fatalf("a 504 naming a configured store did not point at `adopt_uid`: %v", resp.Diagnostics)
 	}
 	if text := diagText(resp.Diagnostics); !strings.Contains(text, "nothing a read finds under that ID") {
@@ -226,7 +226,7 @@ func TestFileStoreCreate504NamingAConfiguredIDPointsAtAdoptUID(t *testing.T) {
 func TestFileStoreCreate504NamingAConfiguredIDDoesNotOfferTheToken(t *testing.T) {
 	resp := fileStoreCreate504(t, `[{"metadata":{"fileStoreId":"%s"}}]`, map[string]tftypes.Value{createTokenAttribute: str(store504Token)})
 	text := diagText(resp.Diagnostics)
-	if !resp.Diagnostics.HasError() || !strings.Contains(text, "`adopt_uid` set to its UID") {
+	if !resp.Diagnostics.HasError() || !strings.Contains(text, "set `adopt_uid` to its UID") {
 		t.Fatalf("a 504 naming a configured store did not point at `adopt_uid`: %v", resp.Diagnostics)
 	}
 	if strings.Contains(text, "create_token") {
@@ -281,7 +281,7 @@ func TestFileStoreCreate504RefusesAReadBackThatNamesNoID(t *testing.T) {
 			if !strings.Contains(text, unnamedReadAdvice) || strings.Contains(text, adoptUIDAttribute) {
 				t.Errorf("the error does not give the next step for such a read: %v", resp.Diagnostics)
 			}
-			if !strings.Contains(text, "since the read names no ID") || strings.Contains(text, `another ID, ""`) {
+			if !strings.Contains(text, ": the read names no ID") || strings.Contains(text, `another ID, ""`) {
 				t.Errorf("the error doesn't say the read names no ID: %v", resp.Diagnostics)
 			}
 		})

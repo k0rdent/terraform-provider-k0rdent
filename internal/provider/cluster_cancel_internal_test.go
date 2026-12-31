@@ -604,7 +604,7 @@ func TestATimedOutWaitSaysTheOperationKeepsRunning(t *testing.T) {
 	e := resp.Diagnostics.Errors()[0]
 	text := e.Summary() + "\n" + e.Detail()
 	for _, want := range []string{"still being created", "still `creating`", "still be running",
-		"tainted", "terraform untaint <address>\n    terraform apply", "`timeouts`"} {
+		"tainted", "terraform untaint '<address>'\n    terraform apply", "`timeouts`"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic does not say %q:\n%s", want, text)
 		}

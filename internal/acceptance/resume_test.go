@@ -273,7 +273,7 @@ func TestAccLifecycle_CreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) 
 				t.Fatalf("the apply passed while the create is still running:\n%s", out)
 			}
 			mustSay(t, "the apply", out, "is still being created", "still `creating`",
-				"terraform untaint <address> terraform apply", "Don't run `terraform apply` first")
+				"terraform untaint '<address>' terraform apply", "Don't run `terraform apply` first")
 			t.Cleanup(func() {
 				if gone, destroyed := c.run("destroy", "-auto-approve"); !destroyed {
 					t.Errorf("cleanup destroy failed:\n%s", gone)
@@ -285,8 +285,8 @@ func TestAccLifecycle_CreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) 
 				t.Fatalf("the plan without the untaint was refused, so a destroy would be too:\n%s", out)
 			}
 			mustSay(t, "the plan without the untaint", out, taintedReplaced(t),
-				"is still being created", "destroy-first", "create-before-destroy",
-				"terraform untaint <address> terraform apply")
+				"is still being created", "tainted, the apply can delete it",
+				"To keep it, run `terraform untaint '<address>'` and plan again")
 
 			if untainted, done := c.run("untaint", addr); !done {
 				t.Fatalf("untaint failed:\n%s", untainted)
@@ -444,7 +444,7 @@ func TestAccLifecycle_DestroyRunsPastACreateThePlatformFailed(t *testing.T) {
 				t.Fatalf("the plan after the failed create was refused:\n%s", out)
 			}
 			mustSay(t, "the plan", out, taintedReplaced(t), "1 to add, 0 to change, 1 to destroy",
-				"as `failed`.", "Replacement can destroy the held object", "run `terraform destroy` instead")
+				"It's `failed`", "tainted, the apply can delete it", "run `terraform destroy` instead")
 
 			out, ok = c.run("destroy", "-auto-approve")
 			if !ok {

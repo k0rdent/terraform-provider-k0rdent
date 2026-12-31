@@ -84,7 +84,7 @@ func TestAccAdoptUID_ShowsNoLostNodesWithoutAProof(t *testing.T) {
 				if code != 1 {
 					t.Fatalf("the apply exited %d, want 1:\n%s", code, out)
 				}
-				mustSay(t, "the apply", out, "already exists", "not taken over")
+				mustSay(t, "the apply", out, "already exists", "Nothing shows that this configuration created")
 				unchanged("the apply")
 				requireNoManagedState(t, r.cliRun)
 				if uid := fakeUID(t, r.path); uid != r.uid {

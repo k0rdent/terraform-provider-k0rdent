@@ -94,7 +94,7 @@ func answerServerError(t *testing.T, w http.ResponseWriter) {
 func requireKeepAdvice(t *testing.T, out string) {
 	t.Helper()
 	flat := strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " ")
-	if !strings.Contains(flat, "marks it tainted") || !strings.Contains(flat, "terraform untaint <address>") {
+	if !strings.Contains(flat, "marks it tainted") || !strings.Contains(flat, "terraform untaint '<address>'") {
 		t.Errorf("the error doesn't say how to keep the object:\n%s", out)
 	}
 	if strings.Contains(flat, "Apply again later") {

@@ -92,7 +92,7 @@ func (c clusterRefresh) refreshSSHAccess(ctx context.Context, state *clusterMode
 				"of those users is gone: SSH access is set when a node is provisioned and isn't "+
 				"removed from a running one, so its nodes may still take their keys. To revoke them, "+
 				"destroy the cluster, or set `allow_replace = true`, replace it with "+
-				"`terraform apply -replace=<address>`, then remove `allow_replace`.", state.ID.ValueString()),
+				shellCommands("terraform apply -replace='<address>'", ", then remove `allow_replace`."), state.ID.ValueString()),
 		)
 	}
 	resp.Diagnostics.Append(recordReleased(ctx, resp.Private, heldSSH)...)

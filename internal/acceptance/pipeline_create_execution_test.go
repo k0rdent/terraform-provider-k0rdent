@@ -84,9 +84,9 @@ func pipelineUnprovenFirstUID(t *testing.T) {
 	// than take the ID-only answer at its word and find out at the first poll.
 	// That read carries no create token, and ADR 0004 says an object with
 	// missing or mismatched ownership evidence requires import. So this refusal
-	// gives the same-`create_token` recovery first and import as the fallback,
-	// which is why it isn't held to requireNoManualRecovery. The next apply with
-	// the same configuration still recovers with no manual step, and is.
+	// gives the `adopt_uid` line for the UID that it read, which is why it isn't
+	// held to requireNoManualRecovery. The next apply with the same configuration
+	// still recovers with no manual step, and is.
 	out := p.expect(1, "apply", "-input=false", "unproven-uid.tfplan")
 	p.recorder.setResponseEdit(nil)
 	original := p.observe().UID
@@ -97,13 +97,14 @@ func pipelineUnprovenFirstUID(t *testing.T) {
 	// The 201 named no UID, so the read that finds another UID without the
 	// token refuses the object.
 	mustSay(t, "unproven first UID", out, "answered without a resource UID",
-		"cannot exactly match the `create_token`", "pass the same `create_token`")
+		"cannot exactly match the `create_token`", "If nothing else manages it, put this line in the resource, and apply again.",
+		`adopt_uid = "`+pipelineForeignUID+`"`)
 	p.requireNoManagedState()
 	t.Log("state after the first poll refusal: no managed instance")
 	_, plan := p.plan("unproven-uid-again", 0)
 	p.requireActions("same-configuration recovery after the first poll refusal", plan, "create")
 	out = p.applyExpect("unproven-uid-again", 0)
-	mustSay(t, "same-configuration recovery", out, "matches the original create token")
+	mustSay(t, "same-configuration recovery", out, "exists from an earlier apply")
 	p.requireCreateStatuses(start, http.StatusCreated)
 	p.checkHeldUID(original)
 	p.adopt()

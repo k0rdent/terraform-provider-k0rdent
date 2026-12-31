@@ -601,7 +601,7 @@ func TestACreateThatStopsWaitingResumesAfterAnUntaint(t *testing.T) {
 				t.Fatal("a create still running succeeded, so a pipeline would read it as ready")
 			}
 			containsAll(t, "the create's error", errs, "is still being created",
-				"still be running", "tainted", "terraform untaint <address>\n    terraform apply",
+				"still be running", "tainted", "terraform untaint '<address>'\n    terraform apply",
 				"Don't run `terraform apply` first", "still `creating`", "`timeouts`")
 			if first.state.IsNull() {
 				t.Fatal("nothing went to state, so the next run can't find the object")
@@ -617,7 +617,7 @@ func TestACreateThatStopsWaitingResumesAfterAnUntaint(t *testing.T) {
 			}
 			containsAll(t, "the replacing plan's warning", strings.Join(replace.warnings, "\n"),
 				"is still being created",
-				"terraform untaint <address>\n    terraform apply")
+				"the apply can delete it. To keep it, run `terraform untaint '<address>'` and plan again")
 
 			// After the untaint, carry the proven identity through refresh and plan.
 			refreshed, proof := run.read(first.state, first.private)
@@ -950,18 +950,17 @@ func TestThePlanToCreateReadsTheIDFirst(t *testing.T) {
 	}
 }
 
-// TestAPlanSaysWhereTheObjectCameFrom checks the plan warning about the
-// cluster's create token. Instance groups have no token tag, so the warning
-// explains that the check used only the group's state.
+// TestAPlanSaysWhereTheObjectCameFrom checks the plan warning's reason.
+// Instance groups have no token tag, so their warning says that.
 func TestAPlanSaysWhereTheObjectCameFrom(t *testing.T) {
 	for _, tc := range []struct {
 		kind string
 		tags map[string]any
 		want string
 	}{
-		{"cluster", map[string]any{createTokenTag(): "abc"}, "carries this provider's create token"},
-		{"cluster", map[string]any{}, "carries no create token"},
-		{"instance group", nil, "passes on its state alone"},
+		{"cluster", map[string]any{createTokenTag(): "abc"}, "this configuration sets no `create_token`"},
+		{"cluster", map[string]any{}, "this configuration sets no `create_token`"},
+		{"instance group", nil, "has no tags to carry a create token"},
 	} {
 		platform := hardwarePlatform(t, tc.kind)
 		if tc.tags != nil {
@@ -986,7 +985,7 @@ func TestAPlanPassesATaintedCreateInEveryState(t *testing.T) {
 		{"creating", "is still being created"},
 		{"updating", "is still being updated"},
 		{"active", "already exists"},
-		{"failed", "as `failed`"},
+		{"failed", "It's `failed`"},
 	} {
 		for _, tc := range []struct {
 			kind    string
@@ -1019,12 +1018,12 @@ func checkPlanOfTaintedCreate(t *testing.T, state, wantWarning, kind string, tag
 	warned := strings.Join(planned.warnings, "\n")
 	containsAll(t, "the plan's warning", warned, wantWarning)
 	if unowned {
-		containsAll(t, "the plan's warning", warned, "carries no create token", "Replacement can destroy the held object",
-			"verify its UID", "terraform untaint <address>", "deletes nothing", "    adopt_uid = ")
+		containsAll(t, "the plan's warning", warned, "nothing shows that this configuration created it", "the apply can delete it",
+			"terraform untaint '<address>'", "    adopt_uid = ")
 		return
 	}
 	if state != "failed" {
-		containsAll(t, "the plan's warning", warned, "terraform untaint <address>\n    terraform apply")
+		containsAll(t, "the plan's warning", warned, "the apply can delete it. To keep it, run `terraform untaint '<address>'` and plan again")
 	}
 }
 
@@ -1054,10 +1053,10 @@ func TestAPlanPassesAFailedCreate(t *testing.T) {
 			t.Errorf("a failed %s with tags %v was refused: %v", tc.kind, tc.tags, errs)
 		case tc.unowned:
 			containsAll(t, tc.kind+"'s plan warning", strings.Join(planned.warnings, "\n"), "already exists", "`failed`",
-				"Replacement can destroy the held object", "refuses the create")
+				"the apply can delete it", "nothing shows that this configuration created it")
 		default:
 			containsAll(t, tc.kind+"'s plan warning", strings.Join(planned.warnings, "\n"),
-				"Replacement can destroy the held object", "Its delete can fail", "run `terraform destroy` instead")
+				"the apply can delete it", "Its delete can fail", "run `terraform destroy` instead")
 		}
 	}
 }
@@ -1071,8 +1070,7 @@ func TestNoTextSaysADestroyShowsTheReplacingWarning(t *testing.T) {
 	texts := map[string]string{"the cluster's description": s.Schema.MarkdownDescription}
 	for _, state := range []string{"creating", "updating", "active", "failed"} {
 		var diags diag.Diagnostics
-		existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: state,
-			tagged: true}.warnReplacing(&diags)
+		existing{kind: "cluster", id: "c1", state: state}.warnReplacing(&diags)
 		if len(diags) != 1 {
 			t.Fatalf("the %s cluster's plan has %d diagnostics, want its warning", state, len(diags))
 		}

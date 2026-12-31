@@ -162,7 +162,7 @@ func warnUnknownClusterKey(id string, configuredToken types.String, advice strin
 		unknown = "The `adopt_uid`"
 	}
 	diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("%s for cluster %q isn't known at plan time", unknown, id),
-		"If this plan lists a create for it, the apply takes the cluster over only if `create_token` turns out to be the cluster's own, or if `adopt_uid` is its UID and the cluster has no other token. If it lists a replace, check the order. "+advice)
+		"If this plan lists a create for it, the apply takes the cluster over only if `create_token` turns out to be the cluster's own, or if `adopt_uid` is its UID and the cluster has no other token.\n\n"+advice)
 }
 
 func (r *clusterResource) checkExistingCreate(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
@@ -176,7 +176,7 @@ func (r *clusterResource) checkExistingCreate(ctx context.Context, plan tfsdk.Pl
 		return
 	}
 	var a clusterAnswer
-	found, ok := readPlanned(ctx, r.meta, plan, nameCluster, clusterResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
+	found, ok := readPlanned(ctx, r.meta, plan, nameCluster, func(target clusterTarget, id string) (string, bool, error) {
 		a = readPlannedCluster(ctx, heldCluster{client: r.meta.Client, target: target, id: id})
 		if !a.accepted() {
 			return "", false, a.transport
@@ -187,7 +187,7 @@ func (r *clusterResource) checkExistingCreate(ctx context.Context, plan tfsdk.Pl
 		return
 	}
 	id, token := found.id, createTokenOf(presentMap(a.cluster.Tags))
-	found.tagged, found.keeps = true, onCreate.ValueString() == createTimeoutKeeps
+	found.keeps = onCreate.ValueString() == createTimeoutKeeps
 	key, known := plannedKey(ctx, config, id, false, true, diags)
 	if diags.HasError() {
 		return

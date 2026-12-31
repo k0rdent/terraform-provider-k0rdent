@@ -192,7 +192,7 @@ func failedOutside(t *testing.T, name, markers string) {
 // replaceAdvice is how a failed cluster's warning and errors say to create
 // it again. A cluster without the provider's create token, such as an
 // imported one, plans the replacement only with `allow_replace`.
-var replaceAdvice = "set `allow_replace = true` on this resource, run `terraform apply -replace=<address>` " +
+var replaceAdvice = "set `allow_replace = true` on this resource, run `terraform apply -replace='<address>'` " +
 	"with this resource's address, such as " + clusterType + ".example, then remove `allow_replace`"
 
 // watchdogFails is the fake's marker for a cluster whose create the watchdog
@@ -231,7 +231,7 @@ func TestAccCluster_FailedWhenItsWaitTimesOutIsReportedFailed(t *testing.T) {
 		reads    int
 	}{
 		{name: "acc-failed-create-wait", markers: createFails,
-			want: []string{"The cluster did not become active", "This cluster wasn't deleted", "To keep the cluster, set `on_failed = \"keep\"` and run `terraform untaint <address>` before applying", "terraform destroy", "At the last read"}},
+			want: []string{"The cluster did not become active", "This cluster wasn't deleted", "To keep the cluster, set `on_failed = \"keep\"` and run `terraform untaint '<address>'` before applying", "terraform destroy", "At the last read"}},
 		// The window counts from the failure's completion, so a failure the
 		// import already found may be past it, or still inside it, when the
 		// apply's 1s timeout ends. Either way it's still failed.

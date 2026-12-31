@@ -116,7 +116,7 @@ func TestAnUnrecordedSSHAccessChangeWarns(t *testing.T) {
 				t.Fatalf("warned = %v, want %v: %v", got, tt.warn, diags)
 			}
 			if tt.warn && !strings.Contains(diags.Warnings()[0].Detail(), "set `allow_replace = true`, run "+
-				"`terraform apply -replace=<address>`, then remove `allow_replace`") {
+				"`terraform apply -replace='<address>'`, then remove `allow_replace`") {
 				t.Errorf("the warning doesn't say how to put the users on the nodes:\n%s", diags.Warnings()[0].Detail())
 			}
 		})
@@ -128,7 +128,7 @@ func TestAnUnrecordedSSHAccessChangeWarns(t *testing.T) {
 func TestTheSSHAccessDescriptionGivesTheReplacement(t *testing.T) {
 	var s resource.SchemaResponse
 	(&clusterResource{}).Schema(context.Background(), resource.SchemaRequest{}, &s)
-	const want = "set `allow_replace = true`, run `terraform apply -replace=<address>`, then remove `allow_replace`"
+	const want = "set `allow_replace = true`, run `terraform apply -replace='<address>'`, then remove `allow_replace`"
 	if got := s.Schema.Attributes["ssh_access"].GetMarkdownDescription(); !strings.Contains(got, want) {
 		t.Errorf("the ssh_access description doesn't say %q:\n%s", want, got)
 	}

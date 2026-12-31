@@ -20,7 +20,7 @@ func TestKeepAdviceForAFailedObject(t *testing.T) {
 		{instanceGroupKind, creatingState, "terraform untaint", "also after an untaint"},
 	} {
 		for _, keeps := range []bool{false, true} {
-			e := existing{kind: tc.kind, id: "x", state: tc.state, keeps: keeps, resourceName: "k0rdent_x"}
+			e := existing{kind: tc.kind, id: "x", state: tc.state, keeps: keeps}
 			var diags diag.Diagnostics
 			e.warnReplacing(&diags)
 			for from, text := range map[string]string{"replacementAdvice": e.replacementAdvice(), "warnReplacing": diagText(diags)} {

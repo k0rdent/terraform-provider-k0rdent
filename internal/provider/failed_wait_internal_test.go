@@ -351,7 +351,7 @@ func checkStoppedCreateFailed(t *testing.T, resp resource.CreateResponse) {
 	case strings.Contains(e.Summary(), "did not settle"):
 	case !strings.Contains(e.Summary(), "is still being created"):
 		t.Fatalf("the create failed before its wait: %s", e.Summary())
-	case !strings.Contains(e.Detail(), "terraform untaint <address>\n    terraform apply"):
+	case !strings.Contains(e.Detail(), "terraform untaint '<address>'\n    terraform apply"):
 		t.Errorf("the error doesn't give the untaint and apply:\n%s", e.Detail())
 	}
 }
