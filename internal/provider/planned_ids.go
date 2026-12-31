@@ -207,9 +207,6 @@ func planCreatedID(ctx context.Context, req resource.ModifyPlanRequest, resp *re
 	}
 }
 
-const refusedDestroyAdvice = "`terraform destroy` plans this configuration first, so it's refused too. " +
-	"To destroy without changing the configuration, run `terraform destroy -refresh=false`."
-
 // addExchangedIDsError refuses a plan whose rows pass their IDs around. Each
 // object would lose its old row while the row that takes it over may not have
 // started, and the delete can't tell that from a removal.

@@ -92,6 +92,13 @@ resource "k0rdent_instance_group" "demo" {
   cluster_type = data.k0rdent_cluster_type.chosen.self_link
   display_name = "Terraform demo hosts"
 
+  # Set `host_ssh_public_key` if any node pool uses a machine type with
+  # `infrastructureProvider: nico`.
+  ssh_access = var.host_ssh_public_key == null ? null : [{
+    username        = "demo"
+    ssh_public_keys = [var.host_ssh_public_key]
+  }]
+
   node_pool = {
     (local.worker_pool.id) = {
       size = var.host_count

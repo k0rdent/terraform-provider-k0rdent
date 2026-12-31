@@ -3,6 +3,8 @@ package provider
 import (
 	"fmt"
 	"net/http"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -77,8 +79,6 @@ var conflictStateGuidance = map[string]string{
 		"whoever runs the platform: `" + ResourceName(addressPoolsDataSourceSuffix) + "` shows its state, " +
 		"so apply again once it's `active`.",
 }
-
-const operationCreateNetwork = "createNetwork"
 
 const getClusterKubeconfigOperation = "getClusterKubeconfig"
 
@@ -155,9 +155,10 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 	if guidance := unauthorizedGuidance(apiErr); guidance != "" {
 		return guidance
 	}
+	if guidance := conflictGuidance(apiErr); guidance != "" {
+		return guidance
+	}
 	switch operation := apiErr.Operation; {
-	case apiErr.StatusCode == http.StatusConflict && apiErr.HasReason(conflictState) && conflictStateGuidance[operation] != "":
-		return conflictStateGuidance[operation]
 	case lacksRole(apiErr) && forbiddenGuidance[operation] != "":
 		return forbiddenGuidance[operation]
 	case apiErr.HasReason(regionMismatch):
@@ -174,6 +175,21 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 	return refusalFallbackAdvice(apiErr)
 }
 
+func conflictGuidance(apiErr *k0rdent.APIError) string {
+	if apiErr.StatusCode != http.StatusConflict {
+		return ""
+	}
+	if advice := conflictStateGuidance[apiErr.Operation]; advice != "" && apiErr.HasReason(conflictState) {
+		return advice
+	}
+	if apiErr.Operation == "deleteSecurityGroup" && apiErr.HasReason(conflictInUse) {
+		return "The security group is still attached or is creating or updating. " +
+			"If a change is in progress, wait for it to finish. " +
+			"If you applied a saved plan, make a new plan first. Then run the command again."
+	}
+	return ""
+}
+
 // lacksRole reports a 403 with no stated reason. A 403 with a reason is
 // handled separately.
 func lacksRole(apiErr *k0rdent.APIError) bool {
@@ -181,6 +197,10 @@ func lacksRole(apiErr *k0rdent.APIError) bool {
 }
 
 func guidanceForReason(apiErr *k0rdent.APIError) (string, bool) {
+	if apiErr.Operation == operationCreateInstanceGroup && apiErr.StatusCode == http.StatusUnprocessableEntity &&
+		apiErr.FromService() && apiErr.HasReason("INVALID_ARGUMENT") && refusesInstanceGroupSSHAccess(apiErr) {
+		return "Set `ssh_access` with the SSH users for this instance group, then plan again.", true
+	}
 	reasons := append([]string{apiErr.Reason}, apiErr.DetailReasons()...)
 	for _, r := range reasons {
 		if r == "INVALID_ARGUMENT" && invalidArgumentGuidance[apiErr.Operation] != "" {
@@ -196,9 +216,42 @@ func guidanceForReason(apiErr *k0rdent.APIError) (string, bool) {
 	return "", false
 }
 
+// The platform can report a machine type's SSH requirement under nodePools.
+func refusesInstanceGroupSSHAccess(apiErr *k0rdent.APIError) bool {
+	if slices.ContainsFunc(rejectedAPIFields(apiErr), sshAccessFieldPath.MatchString) || sshAccessMessage(apiErr.Message) {
+		return true
+	}
+	for _, detail := range apiErr.Details {
+		if message, ok := detail["message"].(string); ok && sshAccessMessage(message) {
+			return true
+		}
+	}
+	return false
+}
+
+var sshAccessField = regexp.MustCompile(`\bsshAccess\b`)
+var sshAccessFieldPath = regexp.MustCompile(`^sshAccess($|[.\[])`)
+var rejectedFieldPrefix = regexp.MustCompile(`^([[:alpha:]][[:alnum:]]*)[[:alnum:]_.\[\]]*:`)
+var poolSSHRequirement = regexp.MustCompile(`\b(needs|requires) sshAccess\b`)
+
+// A field-qualified message can mention sshAccess as a value of another
+// field. A field on another detail does not qualify this message.
+func sshAccessMessage(message string) bool {
+	message = strings.TrimSpace(message)
+	if prefix := rejectedFieldPrefix.FindStringSubmatch(message); len(prefix) != 0 {
+		if attribute, known := submitFields[operationCreateInstanceGroup][prefix[1]]; known {
+			return attribute == nameSSHAccess || prefix[1] == fieldNodePools && poolSSHRequirement.MatchString(message)
+		}
+	}
+	return !strings.HasPrefix(message, "no pool named ") && sshAccessField.MatchString(message)
+}
+
 func unauthorizedGuidance(apiErr *k0rdent.APIError) string {
 	switch {
 	case apiErr.StatusCode == http.StatusUnauthorized && apiErr.Envelope == k0rdent.EnvelopeGateway:
+		if strings.HasPrefix(apiErr.Operation, "delete") {
+			return "The gateway refused the token before the request reached the service, so this request changed nothing. Repeat the command that requested the delete. If you applied a saved plan, make a fresh plan first."
+		}
 		return "The gateway refused the token before the request reached the service, so this request changed nothing. Run the apply again."
 	case apiErr.StatusCode == http.StatusUnauthorized && apiErr.Envelope == k0rdent.EnvelopeContract:
 		return "The service returned an authentication error. Check whether the operation took effect and verify the configured credentials. Make a new plan before retrying."
@@ -252,6 +305,9 @@ func refusalFallbackAdvice(apiErr *k0rdent.APIError) string {
 		return advice
 	}
 	switch {
+	case apiErr.Operation == operationCreateCluster && apiErr.StatusCode == http.StatusUnprocessableEntity &&
+		apiErr.FromService() && strings.HasPrefix(apiErr.Message, "nodePools:"):
+		return invalidArgumentGuidance[operationCreateCluster]
 	case apiErr.Operation == operationCreateNetwork && apiErr.StatusCode == http.StatusBadRequest && apiErr.Envelope == k0rdent.EnvelopeContract:
 		return "Check the network settings named in the platform's message. " +
 			"Correct them in the Terraform configuration, then run a new plan. " +

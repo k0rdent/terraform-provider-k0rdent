@@ -177,9 +177,14 @@ func (r *securityGroupResource) ops() scopedOps[securityGroupModel, securitygrou
 
 var errStaleRules = errors.New("something else changed the rules after the plan. Nothing was sent. Plan again")
 
+const securityGroupDetachAdvice = "Keep the security group in the configuration, remove its attachments and apply. " +
+	"Then remove the security group and apply again."
+
 func (r *securityGroupResource) nameTheHolders(ctx context.Context, target clusterTarget, id string, diags *diag.Diagnostics) {
 	got, err := r.meta.networkScope().Client.ListSecurityGroupAttachments(ctx, target.region, target.project, id)
 	if err != nil {
+		diags.AddWarning("Couldn't read the security group's attachments",
+			"If the group is attached, follow these steps. "+securityGroupDetachAdvice)
 		return
 	}
 
@@ -203,6 +208,8 @@ func (r *securityGroupResource) nameTheHolders(ctx context.Context, target clust
 			"detach the group from it: the platform releases the group when it finishes deleting the " +
 			"holder, so report the holder to whoever runs the landscape. " +
 			removedBlockAdvice(securityGroupKind, ResourceName(securityGroupResourceSuffix))
+	} else {
+		detail += "\n\n" + securityGroupDetachAdvice
 	}
 	diags.AddWarning("What is holding this security group", redactDiagnosticText(detail))
 }

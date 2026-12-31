@@ -139,6 +139,7 @@ const (
 
 	operationCreateCluster       = "createCluster"
 	operationCreateInstanceGroup = "createInstanceGroup"
+	operationCreateNetwork       = "createNetwork"
 	operationCreateSubnet        = "createSubnet"
 	operationCreateVPCPeering    = "createVPCPeering"
 

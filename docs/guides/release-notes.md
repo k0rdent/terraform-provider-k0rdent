@@ -80,6 +80,7 @@ BUG FIXES:
 * provider: Refuse a plan that would put one object at two addresses of a provider configuration. Removing either address would delete the object for both.
 * provider: Stop retrying a request at the operation's deadline or after 5m. Reject platform API responses larger than 32MiB.
 * provider: Keep polling through HTTP 5xx responses until the create deadline. If a read ends the create with an error, follow its `terraform untaint` steps before applying again to avoid replacement.
+* provider: Include `terraform destroy -refresh=false` in the plan errors that also stop a plain `terraform destroy`, such as a `region` that isn't the project's. A failed kubeconfig read gives the same command when deletion can proceed without the kubeconfig.
 * provider: Reject endpoints that contain `@` in `endpoint` or `K0RDENT_ENDPOINT` to prevent embedded usernames or passwords. Omit the rejected endpoint from the error.
 * resource/k0rdent_kubernetes_cluster: Add the computed `create_token_digest`, a digest of the create token that the cluster carries. After an upgrade, a refresh fills it.
 * resource/k0rdent_kubernetes_cluster: Write the new `create_token` in the same apply if the cluster recovers from `failed`. If it stays `failed`, the error gives the platform's reason and the next step.

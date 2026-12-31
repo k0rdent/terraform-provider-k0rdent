@@ -84,7 +84,7 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	}
 	if subnetRegion := region.ValueString(); subnetRegion != "" && poolRegion != subnetRegion {
 		resp.Diagnostics.AddAttributeError(path.Root(nameAddressPool), "The address pool is in another region",
-			fmt.Sprintf("The address pool is in %q and the subnet's network is in %q. Choose a pool in the network's region.",
+			fmt.Sprintf("The address pool is in %q and the subnet's network is in %q. Choose a pool in the network's region.\n\n"+refusedDestroyAdvice,
 				poolRegion, subnetRegion))
 		return
 	}
@@ -100,7 +100,7 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 		appendAsWarnings(&resp.Diagnostics, problems)
 		return
 	}
-	resp.Diagnostics.Append(problems...)
+	resp.Diagnostics.Append(explained(problems, refusedDestroyAdvice)...)
 }
 
 // subnetNeeds is the pool that a subnet comes from and its size, or "" while
@@ -191,13 +191,11 @@ func checkSubnetPoolURI(ctx context.Context, req resource.ModifyPlanRequest, res
 		return true
 	}
 	switch detail := poolURIAdvice(); {
-	case held || heldUID(ctx, req.Private) != "":
-		resp.Diagnostics.AddAttributeError(at, invalidPoolURISummary, detail+"\n\n"+refusedDestroyAdvice)
-	case found:
+	case found && !held && heldUID(ctx, req.Private) == "":
 		resp.Diagnostics.AddAttributeWarning(at, invalidPoolURISummary, detail+"\n\nA subnet with this ID exists. "+
 			"If the subnet is tainted in this state, apply keeps its state entry and refuses replacement before sending a write request. `terraform destroy` still works.")
 	default:
-		resp.Diagnostics.AddAttributeError(at, invalidPoolURISummary, detail)
+		resp.Diagnostics.AddAttributeError(at, invalidPoolURISummary, detail+"\n\n"+refusedDestroyAdvice)
 	}
 	return false
 }

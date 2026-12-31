@@ -174,7 +174,7 @@ func refuseClusterTypeRegionMove(ctx context.Context, plan tfsdk.Plan, diags *di
 		fmt.Sprintf("`cluster_type` %q names the region %q, but this %s's region is %q. "+
 			"The platform refuses a cluster type from another region, so the create would fail "+
 			"after the plan approved it. Set `region` to %q, or use the `self_link` of the "+
-			"`%s` data source read in %q. The plan was refused, so nothing was sent.",
+			"`%s` data source read in %q. The plan was refused, so nothing was sent.\n\n"+refusedDestroyAdvice,
 			clusterType.ValueString(), uriRegion, kind, region.ValueString(), uriRegion,
 			ResourceName(clusterTypeDataSourceSuffix), region.ValueString()))
 }
