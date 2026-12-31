@@ -33,6 +33,7 @@ fake-api         ci/fake-drift-accepted.json
 sdk              internal/k0rdent/**
 provider         main.go
 provider         main_test.go
+provider         serve_sigterm_*.go
 provider         internal/provider/**
 provider         internal/tlsconfig/**
 provider         terraform-registry-manifest.json
@@ -46,6 +47,10 @@ docs             CHANGELOG.md
 docs             .changelog/**
 test-harness     internal/acceptance/**
 test-harness     internal/realapi/**
+test-harness     internal/hardwareset/**
+test-harness     internal/hardwareturn/**
+test-harness     internal/poolcapacity/**
+test-harness     internal/ownership/**
 test-harness     internal/testutil/**
 test-harness     internal/testmatrix/**
 test-harness     internal/testwait/**

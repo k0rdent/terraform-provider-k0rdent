@@ -58,14 +58,14 @@ jobs:
           go-version-file: .go-release-version
           cache: false
       # internal/tools/release/tag.go holds the checks: run from main, a
-      # SemVer tag that exists, on main's own first-parent history or on its
+      # signed SemVer tag on main's own first-parent history or on its
       # own minor's release branch, that branch protected like main and
       # started from main, every commit on it the approved merge of a pull
       # request, and a new major only once its decision is made. It reads
       # main, the release branch and the tag from this checkout and fetches
       # nothing, and it needs only the standard library.
       - id: validate
-        name: Validate SemVer tag and protected-branch ancestry
+        name: Validate tag signature, SemVer and protected-branch ancestry
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}

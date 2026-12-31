@@ -159,10 +159,10 @@ func TestTagValidation(t *testing.T) {
 	g("checkout", "-q", "release-v0.1.x")
 	g("merge", "-q", "--no-ff", "-m", "merge backport", "backport")
 	merged := g("rev-parse", "HEAD")
-	g("tag", "v0.1.1")
+	g("tag", "-a", "-m", "release", "v0.1.1")
 	g("commit", "-q", "--allow-empty", "-m", "pushed straight to the branch")
-	g("tag", "v0.1.2")
-	g("tag", "v0.2.0", merged)
+	g("tag", "-a", "-m", "release", "v0.1.2")
+	g("tag", "-a", "-m", "release", "v0.2.0", merged)
 
 	// A release branch cut from inside a merged feature branch, not from main.
 	g("checkout", "-q", "-b", "release-v0.3.x", feature)
@@ -171,7 +171,7 @@ func TestTagValidation(t *testing.T) {
 	g("checkout", "-q", "release-v0.3.x")
 	g("merge", "-q", "--no-ff", "-m", "merge backport3", "backport3")
 	offMain := g("rev-parse", "HEAD")
-	g("tag", "v0.3.1")
+	g("tag", "-a", "-m", "release", "v0.3.1")
 
 	// A backport the way this repository lands one: a pull request of two
 	// cherry-picks, pushed to the release branch by fast-forward, so the
@@ -182,11 +182,11 @@ func TestTagValidation(t *testing.T) {
 	pick1 := g("rev-parse", "HEAD")
 	g("commit", "-q", "--allow-empty", "-m", "pick 2")
 	pick2 := g("rev-parse", "HEAD")
-	g("tag", "v0.4.0", pick1)
-	g("tag", "v0.4.1")
+	g("tag", "-a", "-m", "release", "v0.4.0", pick1)
+	g("tag", "-a", "-m", "release", "v0.4.1")
 	g("commit", "-q", "--allow-empty", "-m", "pushed straight to the branch")
 	straight := g("rev-parse", "HEAD")
-	g("tag", "v0.4.2")
+	g("tag", "-a", "-m", "release", "v0.4.2")
 	// A later head of the backport that never reached the branch.
 	g("checkout", "-q", "-b", "backport4", pick2)
 	g("commit", "-q", "--allow-empty", "-m", "pick 3")
@@ -196,9 +196,9 @@ func TestTagValidation(t *testing.T) {
 	// The typo from RELEASE.md's major gate: v1.0.0-rc.1 pushed for
 	// v0.1.0-rc.1. Tags can't be deleted, so it stays on main forever.
 	g("commit", "-q", "--allow-empty", "-m", "mistyped candidate")
-	g("tag", "v1.0.0-rc.1")
+	g("tag", "-a", "-m", "release", "v1.0.0-rc.1")
 	g("commit", "-q", "--allow-empty", "-m", "the real v1")
-	g("tag", "v1.0.0")
+	g("tag", "-a", "-m", "release", "v1.0.0")
 
 	// prMerge is a pull request by "author", number 7, whose head h2 merged
 	// into branch as sha, approved by approver at approvedHead.
@@ -245,8 +245,20 @@ func TestTagValidation(t *testing.T) {
 		testGit(t, clone, "remote", "set-url", "origin", filepath.Join(work, "no-such-origin"))
 		var out bytes.Buffer
 		output := filepath.Join(t.TempDir(), "output")
+		gh := func(args ...string) ([]byte, error) {
+			path := args[len(args)-1]
+			if !strings.Contains(path, "/git/tags/") {
+				return f.gh(args...)
+			}
+			id := testGit(t, clone, "rev-parse", "refs/tags/"+tag)
+			if path != "repos/k0rdent/test/git/tags/"+id {
+				return nil, fmt.Errorf("unexpected tag query %s", path)
+			}
+			commit := testGit(t, clone, "rev-parse", "refs/tags/"+tag+"^{commit}")
+			return verifiedTagResponse(id, tag, commit, true, "valid"), nil
+		}
 		code := validateTag(tagValidation{env: env{"GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "k0rdent/test",
-			"GITHUB_OUTPUT": output, "RELEASE_TAG": tag, "ALLOW_MAJOR": "0"}, gh: f.gh, dir: clone, out: cliout.New(&out)})
+			"GITHUB_OUTPUT": output, "RELEASE_TAG": tag, "ALLOW_MAJOR": "0"}, gh: gh, dir: clone, out: cliout.New(&out)})
 		if code == 0 {
 			written, err := os.ReadFile(output)
 			resolved := testGit(t, clone, "rev-parse", "--verify", "refs/tags/"+tag+"^{commit}")
@@ -467,7 +479,7 @@ func TestReleaseBranchHistoryAfterSync(t *testing.T) {
 	g("checkout", "-q", "-b", "release-v0.1.x")
 	g("commit", "-q", "--allow-empty", "-m", "unreviewed release commit")
 	tagged := g("rev-parse", "HEAD")
-	g("tag", "v0.1.1")
+	g("tag", "-a", "-m", "release", "v0.1.1")
 	g("checkout", "-q", "main")
 	g("merge", "-q", "--no-ff", "-m", "sync main from release", "release-v0.1.x")
 	g("checkout", "-q", "release-v0.1.x")
@@ -510,7 +522,7 @@ func TestReviewReviewedTagAfterMainSync(t *testing.T) {
 	tagged := g("rev-parse", "HEAD")
 	g("checkout", "-q", "main")
 	g("merge", "-q", "--no-ff", "-m", "one-way sync into main", "release-v0.1.x")
-	g("tag", "v0.1.1", tagged)
+	g("tag", "-a", "-m", "release", "v0.1.1", tagged)
 
 	clone := filepath.Join(work, "clone")
 	testGit(t, work, "clone", "-q", origin, clone)
@@ -537,11 +549,11 @@ func TestReviewedBackportAfterMainSync(t *testing.T) {
 	first := g("rev-parse", "HEAD")
 	g("checkout", "-q", "main")
 	g("merge", "-q", "--no-ff", "-m", "one-way sync into main", "release-v0.1.x")
-	g("tag", "v0.1.1")
+	g("tag", "-a", "-m", "release", "v0.1.1")
 	g("checkout", "-q", "release-v0.1.x")
 	g("commit", "-q", "--allow-empty", "-m", "reviewed backport")
 	tagged := g("rev-parse", "HEAD")
-	g("tag", "v0.1.2")
+	g("tag", "-a", "-m", "release", "v0.1.2")
 
 	clone := filepath.Join(work, "clone")
 	testGit(t, work, "clone", "-q", origin, clone)

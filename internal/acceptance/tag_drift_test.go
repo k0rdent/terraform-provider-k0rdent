@@ -153,9 +153,7 @@ func TestAccTagDrift_SendsNoWriteWithoutProof(t *testing.T) {
 		token string
 		edit  func(tags map[string]string)
 		// matches indicates whether the configured token remains after the edit. A
-		// matching token permits takeover of another object. Since the provider writes
-		// no receipt, rc-gone leaves ownership tags unchanged and changes only its
-		// other field.
+		// matching token permits takeover of another object.
 		matches bool
 	}{
 		{name: "tk-gone", token: durable, edit: func(tags map[string]string) { delete(tags, createTokenKey) }},
@@ -176,8 +174,16 @@ func TestAccTagDrift_SendsNoWriteWithoutProof(t *testing.T) {
 					t.Fatalf("the create left other ownership tags: %v", original)
 				}
 				uid, tags := fakeUID(t, k.path), maps.Clone(original)
+				if tc.name == "rc-gone" {
+					tags[receiptTag] = "legacy-receipt"
+					k.changeOutside(t, tags)
+					requireLegacyReceipt(t, k.path, true)
+				}
 				tc.edit(tags)
 				k.changeOutside(t, tags)
+				if tc.name == "rc-gone" {
+					requireLegacyReceipt(t, k.path, false)
+				}
 				c.step("plan the repair", 2, k.shown, "plan", "-detailed-exitcode")
 				c.must("apply", "-auto-approve")
 				c.step("plan after the repair", 0, "No changes", "plan", "-detailed-exitcode")

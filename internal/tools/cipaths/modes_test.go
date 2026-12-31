@@ -44,16 +44,24 @@ func TestEventMatrices(t *testing.T) {
 				"plan-quality":     {"command", []any{"terraform", "tofu"}, []any{"terraform", "tofu"}},
 			}
 			for job, tc := range want {
-				var values []any
-				for _, leg := range matrices[job] {
-					values = append(values, leg[tc.axis])
-				}
-				expected := tc.full
+				versions := tc.full
 				if event == "pull_request" {
-					expected = tc.light
+					versions = tc.light
 				}
-				if !reflect.DeepEqual(values, expected) {
-					t.Errorf("%s %s matrix = %v, want %v", job, tc.axis, values, expected)
+				var expected []map[string]any
+				if job == "testacc" || job == "testacc-opentofu" {
+					for shard := 1; shard <= 5; shard++ {
+						for _, version := range versions {
+							expected = append(expected, map[string]any{tc.axis: version, "shard": float64(shard)})
+						}
+					}
+				} else {
+					for _, version := range versions {
+						expected = append(expected, map[string]any{tc.axis: version})
+					}
+				}
+				if !reflect.DeepEqual(matrices[job], expected) {
+					t.Errorf("%s matrix = %v, want %v", job, matrices[job], expected)
 				}
 			}
 			var jobs map[string]bool

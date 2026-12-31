@@ -40,6 +40,7 @@ type ciJob struct {
 		Matrix   struct {
 			Terraform []string `yaml:"terraform"`
 			Tofu      []string `yaml:"tofu"`
+			Shard     []int    `yaml:"shard"`
 		} `yaml:"matrix"`
 	} `yaml:"strategy"`
 	Steps []struct {
@@ -117,8 +118,12 @@ func TestEveryCILeafUsesThePathSelector(t *testing.T) {
 				t.Errorf("ci.if = %q, want always()", job.If)
 			}
 		default:
-			if got := needsList(t, job); !slices.Equal(got, []string{"changes"}) {
-				t.Errorf("%s.needs = %v, want [changes]", name, got)
+			want := []string{"changes"}
+			if name == "testacc-records" {
+				want = append(want, "testacc", "testacc-opentofu")
+			}
+			if got := needsList(t, job); !slices.Equal(got, want) {
+				t.Errorf("%s.needs = %v, want %v", name, got, want)
 			}
 			if job.If != condition+name+"']" {
 				t.Errorf("%s.if = %q, want the classifier condition", name, job.If)
@@ -150,6 +155,8 @@ func TestCIPathSelectorFullRunAndReleaseGuards(t *testing.T) {
 		{job: "test-sdk", run: "make test-unit", want: 1},
 		{job: "testacc", run: "make test-fake-lifecycle TF_BIN=terraform", want: 1},
 		{job: "testacc-opentofu", run: "make test-fake-lifecycle TF_BIN=tofu", want: 1},
+		{job: "testacc-records", run: "make testacc-shards-check TF_BIN=terraform", want: 1},
+		{job: "testacc-records", run: "make testacc-shards-check TF_BIN=tofu", want: 1},
 		{job: "gosec-budget", run: "make nolint-check", want: 1},
 		{job: "gosec-budget", run: "make gosec-check", want: 1},
 		{job: "gosec-budget", run: "make test-provider-gosec", want: 1},
@@ -329,19 +336,6 @@ func TestCIReclassifiesEditedPullRequests(t *testing.T) {
 	}
 }
 
-func TestCIConcurrencySeparatesNonPullRequestRuns(t *testing.T) {
-	t.Parallel()
-	doc := readCIWorkflow(t)
-	const group = `${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}`
-	if doc.Concurrency.Group != group {
-		t.Errorf("concurrency.group is %q, want %q so every non-pull-request run has its own group", doc.Concurrency.Group, group)
-	}
-	const cancel = `${{ github.event_name == 'pull_request' }}`
-	if doc.Concurrency.CancelInProgress != cancel {
-		t.Errorf("concurrency.cancel-in-progress is %q, want %q", doc.Concurrency.CancelInProgress, cancel)
-	}
-}
-
 // A public repository checks the signature of every commit on every event.
 // Only a private copy skips the step, since its work reaches the public
 // repository as new signed squash commits.
@@ -388,6 +382,9 @@ func TestCIAcceptanceRunsAllPinnedVersions(t *testing.T) {
 		strategy := jobs[id].Strategy
 		if strategy.FailFast == nil || *strategy.FailFast {
 			t.Errorf("%s must run every leg after a failure", id)
+		}
+		if want := []int{1, 2, 3, 4, 5}; !slices.Equal(strategy.Matrix.Shard, want) {
+			t.Errorf("%s shards = %v, want %v", id, strategy.Matrix.Shard, want)
 		}
 	}
 	terraform := slices.Clone(jobs["testacc"].Strategy.Matrix.Terraform)

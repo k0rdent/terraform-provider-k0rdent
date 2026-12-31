@@ -70,7 +70,9 @@ func finishAttributeRecord(code int) error {
 	attributeMu.Lock()
 	rows := slices.Sorted(maps.Keys(attributeObservations))
 	attributeMu.Unlock()
-	if len(rows) == 0 {
+	// Some shards may have no attribute assertions. The merged record still
+	// has to pass attributeproof against the same baseline.
+	if len(rows) == 0 && os.Getenv("TESTACC_SHARD") == "" {
 		return errors.New("the acceptance suite recorded no managed resource attribute checks")
 	}
 	root, err := os.OpenRoot(filepath.Dir(path))
@@ -78,5 +80,9 @@ func finishAttributeRecord(code int) error {
 		return err
 	}
 	defer root.Close()
-	return root.WriteFile(filepath.Base(path), []byte(strings.Join(rows, "\n")+"\n"), 0o600)
+	var record []byte
+	if len(rows) != 0 {
+		record = []byte(strings.Join(rows, "\n") + "\n")
+	}
+	return root.WriteFile(filepath.Base(path), record, 0o600)
 }

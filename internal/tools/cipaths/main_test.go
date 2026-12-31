@@ -26,7 +26,7 @@ func selectedJobs(s selection) []string {
 }
 
 const wholeTreeJobs = "tracked-ignored records public-text secrets fixture-quality"
-const goJobs = "testacc testacc-opentofu build sonar-quality lint vulncheck vulncheck-binary gosec-budget test code-size"
+const goJobs = "testacc testacc-opentofu testacc-records build sonar-quality lint vulncheck vulncheck-binary gosec-budget test code-size"
 const lifecycleJobs = "cbd-recovery cbd-recovery-opentofu real-api-hardware against-fake formal plan-quality upgrade upgrade-tofu"
 const productJobs = goJobs + " " + lifecycleJobs + " real-api-record docs release-validation test-slow"
 const everyPRJob = wholeTreeJobs + " " + productJobs + " workflow-audit osv release-checkout test-sdk"
@@ -65,6 +65,7 @@ func TestPathGroups(t *testing.T) {
 		}, selected: wholeTreeJobs + " docs test"},
 		{group: "slow-unit-inputs", paths: []string{
 			"TESTING.md", "docs/guides/known-limitations.md", "docs/guides/local-demo.md", "docs/design/fake-api-behavior.md",
+			"docs/guides/release-notes.md",
 			"docs/index.md", "docs/resources/kubernetes_cluster.md", "docs/data-sources/webhook_subscription.md",
 			"docs/actions/cluster_cancel_operation.md", "templates/_partials/related.tsv",
 			"examples/resources/project/resource.tf", "examples/demo/main.tf",
@@ -73,29 +74,47 @@ func TestPathGroups(t *testing.T) {
 		{group: "formal", paths: []string{"formal/ClusterCreate.tla", "formal/README.md"}, selected: wholeTreeJobs + " formal"},
 		{group: "formal-go", paths: []string{"formal/drift/main.go", "formal/drift/main_test.go"}, selected: wholeTreeJobs + " " + goJobs + " formal"},
 		{group: "walkthrough-examples", paths: []string{"examples/walkthrough/full/main.tf", "examples/walkthrough/setup.sh"},
-			selected: wholeTreeJobs + " docs test testacc testacc-opentofu against-fake plan-quality real-api-hardware test-slow"},
+			selected: wholeTreeJobs + " docs test testacc testacc-opentofu testacc-records against-fake plan-quality real-api-hardware test-slow"},
 		{group: "gpu-cluster-example", paths: []string{"examples/gpu-cluster-pipeline/main.tf"},
 			selected: wholeTreeJobs + " docs test against-fake test-slow"},
-		{group: "data-source-examples", paths: []string{"examples/data-sources/k0rdent_vpc/data-source.tf", "examples/data-sources/k0rdent_security_group/data-source.tf"},
-			selected: wholeTreeJobs + " docs test testacc testacc-opentofu test-slow"},
+		{group: "gpu-cluster-guide", paths: []string{"docs/guides/gpu-cluster-pipeline.md", "templates/guides/gpu-cluster-pipeline.md.tmpl"},
+			selected: wholeTreeJobs + " docs test against-fake"},
+		{group: "data-source-examples", paths: []string{"examples/data-sources/k0rdent_vpc/data-source.tf"},
+			selected: wholeTreeJobs + " docs test testacc testacc-opentofu testacc-records test-slow"},
+		{group: "published-data-source-examples", paths: []string{
+			"examples/data-sources/k0rdent_security_group/data-source.tf", "examples/data-sources/k0rdent_subnets/data-source.tf",
+			"examples/data-sources/k0rdent_networks/data-source.tf",
+		}, selected: wholeTreeJobs + " docs test testacc testacc-opentofu testacc-records against-fake test-slow"},
+		{group: "published-network-examples", paths: []string{
+			"docs/data-sources/security_group.md", "docs/data-sources/subnets.md", "docs/data-sources/networks.md",
+			"examples/resources/k0rdent_subnet/resource-single-host.tf", "docs/resources/subnet.md",
+		}, selected: wholeTreeJobs + " docs test against-fake test-slow"},
+		{group: "published-infiniband-example", paths: []string{
+			"examples/resources/k0rdent_network/resource.tf", "docs/resources/network.md",
+		}, selected: wholeTreeJobs + " docs test against-fake upgrade upgrade-tofu test-slow"},
+		{group: "upgrade-guide", paths: []string{"docs/guides/upgrade-to-1-0.md"},
+			selected: wholeTreeJobs + " docs test upgrade upgrade-tofu test-slow"},
+		{group: "upgrade-guide-template", paths: []string{"templates/guides/upgrade-to-1-0.md.tmpl"},
+			selected: wholeTreeJobs + " docs test upgrade upgrade-tofu"},
 		{group: "walkthrough-docs", paths: []string{"docs/guides/walkthrough-api.md", "docs/guides/walkthrough-hardware.md"},
 			selected: wholeTreeJobs + " docs test against-fake"},
 		{group: "live-examples", paths: []string{"examples/live/storage/main.tf"}, selected: wholeTreeJobs + " docs test real-api-record test-slow"},
 		{group: "signing-key", paths: []string{"docs/signing-key.asc"}, selected: wholeTreeJobs + " docs test release-validation"},
+		{group: "fake-api-operations", paths: []string{"docs/design/fake-api-operations.md"}, selected: wholeTreeJobs + " docs test test-sdk"},
 		{group: "upgrade-changelog", paths: []string{"CHANGELOG.md"}, selected: wholeTreeJobs + " docs test upgrade upgrade-tofu test-slow"},
 		{group: "code", paths: []string{"internal/tools/commentratchet/main.go", "internal/tools/newtool/x.go"}, selected: wholeTreeJobs + " " + goJobs},
 		{group: "provider", paths: []string{"main.go", "main_test.go", "version.go", "internal/provider/cluster.go", "internal/testmatrix/record.go"},
 			selected: wholeTreeJobs + " " + productJobs, release: true},
-		{group: "sdk", paths: []string{"internal/k0rdent/sdk/client.go", "internal/k0rdent/fake/main.go"}, selected: wholeTreeJobs + " " + productJobs + " test-sdk", release: true},
+		{group: "sdk", paths: []string{"internal/k0rdent/sdk/client.go", "internal/k0rdent/fake/main.go", "internal/hardwaremint/x.go"}, selected: wholeTreeJobs + " " + productJobs + " test-sdk", release: true},
 		{group: "sdk-non-go", paths: []string{"internal/k0rdent/README.md", "internal/k0rdent/spec/openapi.yaml"},
-			selected: wholeTreeJobs + " " + lifecycleJobs + " testacc testacc-opentofu build real-api-record docs release-validation test-slow test-sdk", release: true},
+			selected: wholeTreeJobs + " " + lifecycleJobs + " testacc testacc-opentofu testacc-records build real-api-record docs release-validation test-slow test-sdk", release: true},
 		{group: "sdk-generator", paths: []string{"internal/openapi/k0rdent.yaml"}, selected: wholeTreeJobs + " build"},
 		{group: "behavior", paths: []string{"internal/acceptance/import_test.go"},
 			selected: wholeTreeJobs + " " + goJobs + " " + lifecycleJobs + " docs release-validation"},
 		{group: "record", paths: []string{"internal/tools/demo/main.go"}, selected: wholeTreeJobs + " " + goJobs + " real-api-record test-slow"},
 		{group: "record-dependencies", paths: []string{"internal/cliout/x.go", "internal/testutil/git.go", "internal/walkthrough/walkthrough.go"},
 			selected: wholeTreeJobs + " " + goJobs + " " + lifecycleJobs + " docs real-api-record release-validation"},
-		{group: "attribute-proof", paths: []string{"internal/tools/attributeproof/testdata/attributes.tsv"}, selected: wholeTreeJobs + " testacc testacc-opentofu"},
+		{group: "attribute-proof", paths: []string{"internal/tools/attributeproof/testdata/attributes.tsv"}, selected: wholeTreeJobs + " testacc testacc-opentofu testacc-records"},
 		{group: "docs-generator", paths: []string{"internal/tools/docsections/main.go"}, selected: wholeTreeJobs + " " + goJobs + " docs"},
 		{group: "bench", paths: []string{"internal/tools/bench/budget.json"}, selected: wholeTreeJobs + " lint"},
 		{group: "provider-lines", paths: []string{"internal/tools/providerlines/testdata/budget.tsv"}, selected: wholeTreeJobs + " lint"},
@@ -158,7 +177,7 @@ func TestDependencyPathsSelectRootJobs(t *testing.T) {
 		release bool
 	}{
 		{pattern: ".", jobs: productJobs, release: true},
-		{pattern: "./internal/acceptance", jobs: "testacc testacc-opentofu cbd-recovery cbd-recovery-opentofu against-fake plan-quality upgrade upgrade-tofu docs"},
+		{pattern: "./internal/acceptance", jobs: "testacc testacc-opentofu testacc-records cbd-recovery cbd-recovery-opentofu against-fake plan-quality upgrade upgrade-tofu docs"},
 		{pattern: "./internal/realapi", jobs: "real-api-hardware real-api-record"},
 		{pattern: "./formal/...", jobs: "formal"},
 		{pattern: "./internal/tools/release/...", jobs: "release-validation"},

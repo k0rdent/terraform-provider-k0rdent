@@ -16,7 +16,7 @@ import (
 )
 
 func (v tagValidation) tagCommit(tag string) (string, error) {
-	ref := "refs/tags/" + tag
+	ref := tagRefPrefix + tag
 	repo, err := gitread.OpenDir(v.dir)
 	if err != nil {
 		return "", err
@@ -31,13 +31,25 @@ func (v tagValidation) tagCommit(tag string) (string, error) {
 	return commit.Hash.String(), nil
 }
 
+func (v tagValidation) tagObjectID(tag string) (string, error) {
+	repo, err := gitread.OpenDir(v.dir)
+	if err != nil {
+		return "", err
+	}
+	ref, err := repo.Reference(plumbing.ReferenceName(tagRefPrefix+tag), true)
+	if err != nil {
+		return "", err
+	}
+	return ref.Hash().String(), nil
+}
+
 func exactRefCommit(repo *git.Repository, name string) (*object.Commit, error) {
 	if _, err := repo.Reference(plumbing.ReferenceName(name), true); err != nil {
 		return nil, err
 	}
 	// Git warns when any other DWIM candidate also names a reference, even
 	// when the caller passed the full name of the intended reference.
-	for _, candidate := range []string{"refs/" + name, "refs/tags/" + name,
+	for _, candidate := range []string{"refs/" + name, tagRefPrefix + name,
 		"refs/heads/" + name, "refs/remotes/" + name, "refs/remotes/" + name + "/HEAD"} {
 		if _, err := repo.Reference(plumbing.ReferenceName(candidate), true); err == nil {
 			return nil, errAmbiguousRef

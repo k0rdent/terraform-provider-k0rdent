@@ -138,6 +138,7 @@ func decodePages(out []byte, into any) error {
 }
 
 const (
+	tagRefPrefix = "refs/tags/"
 	remoteBranch = "refs/remotes/origin/"
 	mainRef      = remoteBranch + "main"
 )
@@ -191,6 +192,13 @@ func validateTag(v tagValidation) int {
 		return 1
 	}
 
+	return v.writeVerifiedTag(repo, tag, tagCommit)
+}
+
+func (v tagValidation) writeVerifiedTag(repo, tag, tagCommit string) int {
+	if err := v.verifyTagSignature(repo, tag, tagCommit); err != nil {
+		return v.refuse("Release tag signature", "%s. Follow the signed tag steps in RELEASE.md and dispatch again.", err)
+	}
 	if err := writeReleaseOutputs(v.env, "tag=%s\ntag_commit=%s\n", tag, tagCommit); err != nil {
 		v.out.Println("GITHUB_OUTPUT:", err)
 		return 1

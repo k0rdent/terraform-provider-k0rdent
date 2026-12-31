@@ -45,12 +45,28 @@ func (v tagValidation) firstParentHistory(ref string) (string, error) {
 		return "", err
 	}
 	// #nosec G204 -- runGit checks the operation and pins the selected Git path to an absolute regular file. The exact branch was checked by show-ref and is one revision after --end-of-options.
-	return v.runGit(exec.Command("git", "-c", warnAmbiguousRefs, "rev-list", "--first-parent", "--end-of-options", ref, "--"))
+	history, err := v.runGit(exec.Command("git", "-c", warnAmbiguousRefs, "rev-list", "--first-parent", "--end-of-options", ref, "--"))
+	if errors.Is(err, errAmbiguousRef) {
+		return "", fmt.Errorf("git rev-list --first-parent %s: %w", ref, errAmbiguousRef)
+	}
+	return history, err
 }
 
 func (v tagValidation) tagCommit(tag string) (string, error) {
-	// #nosec G204 -- runGit checks the operation and pins the selected Git path to an absolute regular file. The tag names one commit revision after --end-of-options and the ambiguity setting is fixed.
-	id, err := v.runGit(exec.Command("git", "-c", warnAmbiguousRefs, "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/tags/"+tag+"^{commit}"))
+	return v.resolveTagObject(tag, true)
+}
+
+func (v tagValidation) tagObjectID(tag string) (string, error) {
+	return v.resolveTagObject(tag, false)
+}
+
+func (v tagValidation) resolveTagObject(tag string, commit bool) (string, error) {
+	peel := ""
+	if commit {
+		peel = "^{commit}"
+	}
+	// #nosec G204 -- runGit checks the operation and pins Git. Callers select the tag object or its commit through a fixed suffix, in a single revision after --end-of-options.
+	id, err := v.runGit(exec.Command("git", "-c", warnAmbiguousRefs, "rev-parse", "--verify", "--quiet", "--end-of-options", tagRefPrefix+tag+peel))
 	if err != nil {
 		return "", err
 	}

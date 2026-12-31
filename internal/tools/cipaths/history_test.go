@@ -269,7 +269,7 @@ func TestMainHistory(t *testing.T) {
 			"internal/k0rdent/sdk/client_test.go",
 		}},
 		{name: "walkthrough-example", paths: []string{"examples/walkthrough/full/main.tf"},
-			jobs: wholeTreeJobs + " docs test testacc testacc-opentofu against-fake plan-quality real-api-hardware test-slow", skipRehearsal: true},
+			jobs: wholeTreeJobs + " docs test testacc testacc-opentofu testacc-records against-fake plan-quality real-api-hardware test-slow", skipRehearsal: true},
 		{name: "formal-go", paths: []string{"formal/drift/main.go"},
 			jobs: wholeTreeJobs + " " + goJobs + " formal", skipRehearsal: true},
 		{name: "release-tool", paths: []string{"internal/tools/release/artifacts.go"},
