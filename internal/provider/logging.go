@@ -21,7 +21,7 @@ func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	started := time.Now()
 	fields := requestAttemptFields(map[string]any{
 		nameMethod: req.Method,
-		"path":     req.URL.Path,
+		"path":     k0rdent.RequestPathWithoutEndpoint(req.URL),
 	}, req)
 	tflog.Trace(ctx, "platform request", maps.Clone(fields))
 

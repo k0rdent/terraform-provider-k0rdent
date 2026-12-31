@@ -201,7 +201,7 @@ func (r *kubeconfigRelay) proxyError(w http.ResponseWriter, req *http.Request, e
 	}
 	tflog.Warn(r.ctx, "kubeconfig relay could not complete a request", map[string]any{
 		nameMethod: req.Method,
-		"path":     req.URL.Path,
+		"path":     redactDiagnosticText(req.URL.Path),
 		nameError:  redactDiagnosticText(err.Error()),
 	})
 	writeRelayStatus(w, http.StatusBadGateway, "BadGateway", redactDiagnosticText(err.Error()))
