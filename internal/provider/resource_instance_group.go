@@ -113,6 +113,7 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 		})
 	}
 	create.timeoutID = timeoutMetadataID("instanceGroupId")
+	create.freed = newFreedRetry(r.meta, target, false)
 	// An address pool changed during the create, and the contract says to retry it.
 	create.retryOn = []string{conflictVersion}
 	create.retryWait = r.meta.Wait
@@ -214,13 +215,18 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 }
 
 func (r *instanceGroupResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var sent *freedCapacity
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at instanceGroupModel) (string, error) {
 		return deleteRequestPath(k0rdent.NewDeleteInstanceGroupRequest(deleteRequestOrigin(r.meta.Endpoint), t.region, t.project, at.ID.ValueString()))
 	}, scopedDelete(func(ctx context.Context, t clusterTarget, at instanceGroupModel) (behavior.Response, error) {
+		sent = &freedCapacity{kind: nameInstanceGroup, region: t.region, project: t.project, amounts: at.freedAmounts(ctx)}
 		return managedWrite(ctx, func(ctx context.Context) (behavior.Response, error) {
 			return r.meta.instanceGroupScope().Client.DeleteInstanceGroup(ctx, t.region, t.project, at.ID.ValueString())
 		})
 	}))
+	if sent != nil && !resp.Diagnostics.HasError() {
+		r.meta.freed.add(*sent)
+	}
 }
 
 func (r *instanceGroupResource) ops() scopedOps[instanceGroupModel, instancegroup.Group] {

@@ -5,18 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-framework/diag"
-
 	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
 )
-
-func (s *createSubmission) runWithSDK(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
-	for {
-		if end, ok := s.sdkAttempt(ctx); ok {
-			return end.outcome, end.made, s.diags
-		}
-	}
-}
 
 func (s *createSubmission) sdkAttempt(ctx context.Context) (createEnd, bool) {
 	c := s.c
@@ -25,7 +15,7 @@ func (s *createSubmission) sdkAttempt(ctx context.Context) (createEnd, bool) {
 	var last createLookup
 	receipt, err := sdk.CreateOrAdopt(ctx, key, false,
 		func(ctx context.Context) (createdAs, sdk.CreateIdentity, int, error) {
-			a := c.send(ctx)
+			a := s.send(ctx)
 			sent = &a
 			return createdAs{id: a.id, uid: a.uid}, sdk.CreateIdentity{ID: a.id, UID: a.uid}, statusOf(a.resp), a.err
 		},
@@ -79,11 +69,14 @@ func (s *createSubmission) sdkRefusal(ctx context.Context, sent *createAnswer, l
 		return s.failed()
 	}
 	if sent != nil {
-		if sent.conflicted() && l.absent() {
+		if s.unanswered == nil && sent.conflicted() && l.absent() {
 			return s.conflict(ctx, *sent, l)
 		}
 		// Status-specific waits and lost responses still use the existing retry rules.
 		return s.answer(ctx, *sent)
+	}
+	if s.unanswered != nil {
+		return s.unconfirmed(errResendUnchecked, &l)
 	}
 	if l.failed() {
 		c.addUnread(&s.diags, c.key.id, l)

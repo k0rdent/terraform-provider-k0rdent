@@ -66,7 +66,7 @@ func (rows Subscriptions) ByID(id string) (Subscription, bool) {
 // Matching returns rows with the exact endpoint and event set. An empty
 // or omitted filter selects every event.
 func (rows Subscriptions) Matching(endpoint string, events []string) Subscriptions {
-	want := eventSet(events)
+	want := EventSet(events)
 	var matches Subscriptions
 	for _, row := range rows {
 		if row.Url == nil || *row.Url != endpoint {
@@ -76,14 +76,15 @@ func (rows Subscriptions) Matching(endpoint string, events []string) Subscriptio
 		if row.EventTypes != nil {
 			filter = *row.EventTypes
 		}
-		if slices.Equal(eventSet(filter), want) {
+		if slices.Equal(EventSet(filter), want) {
 			matches = append(matches, row)
 		}
 	}
 	return matches
 }
 
-func eventSet(events []string) []string {
+// EventSet returns the event types sorted and without repeats.
+func EventSet(events []string) []string {
 	return slices.Compact(slices.Sorted(slices.Values(events)))
 }
 

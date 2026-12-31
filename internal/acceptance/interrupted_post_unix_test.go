@@ -336,8 +336,8 @@ func requireUntaintedUID(t *testing.T, c *cliRun, address, uid string) {
 	}
 }
 
-// The wait for the answer is short, and running out of it changes nothing: the
-// apply records no row, says how to check, and sends no other create.
+// The wait for the answer is short. If it runs out, the apply reads the object
+// back once, records it, and sends no other create.
 func TestAccCreate_InterruptedPostStopsWithoutAnAnswer(t *testing.T) {
 	fakeOnly(t, "it holds the fake's answer to a create")
 	t.Parallel()
@@ -356,8 +356,10 @@ func TestAccCreate_InterruptedPostStopsWithoutAnAnswer(t *testing.T) {
 			if took > 7*time.Second {
 				t.Errorf("the apply took %s to stop. A CI cancel allows 7.5 seconds", took)
 			}
-			mustSay(t, "interrupted apply", out, "Could not confirm the "+tc.name+" was created", "Nothing is recorded in state")
-			requireNoManagedState(t, p.c)
+			mustSay(t, "interrupted apply", out, "The "+tc.name+" was created, though the create did not say so")
+			if got, want := p.c.heldUID(tc.address), fakeUID(t, tc.api); got != want {
+				t.Errorf("the row holds UID %q, want %q", got, want)
+			}
 			if n := p.creates(tc.collection); n != 1 {
 				t.Errorf("sent %d creates, want 1", n)
 			}

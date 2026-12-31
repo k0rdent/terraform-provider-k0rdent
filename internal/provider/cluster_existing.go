@@ -223,6 +223,13 @@ func reportClusterReplacement(h heldCluster, a clusterAnswer, ds *diag.Diagnosti
 func (h heldCluster) confirmAdoption(ctx context.Context, req *resource.UpdateRequest, resp *resource.UpdateResponse, plan, state clusterModel) {
 	ctx = watchPin(ctx, heldPin(ctx, req.Private, h.target, h.id, h.uid))
 	live := h.get(ctx)
+	record := loadCreateRecord(ctx, req.Private, h.uid)
+	if live.kind == clusterGone && state.State.ValueString() == stateDeleting && record.failed() {
+		// The interrupted delete finished after the plan. Keep the row until
+		// the destroy refresh, which drops it if the old UID is gone.
+		resp.Diagnostics.Append(resp.State.Set(ctx, planOverPrior(plan, state))...)
+		return
+	}
 	if live.kind != clusterSame {
 		if live.kind == clusterUnreadable {
 			addAPIError(&resp.Diagnostics, opReadCluster, live.response, live.raw, live.transport)
@@ -233,7 +240,6 @@ func (h heldCluster) confirmAdoption(ctx context.Context, req *resource.UpdateRe
 		return
 	}
 	resp.Diagnostics.Append(restoreUID(ctx, h.uid, resp.Private)...)
-	record := loadCreateRecord(ctx, req.Private, h.uid)
 	record.observeTag(h.uid, createTokenOf(presentMap(live.cluster.Tags)))
 	if live.snapshot().confirmsCreate(h.uid, record.executionForSuccess(ctx, req.Private)) {
 		resp.Diagnostics.Append(record.saveSuccess(ctx, resp.Private)...)

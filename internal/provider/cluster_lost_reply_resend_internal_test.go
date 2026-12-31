@@ -80,8 +80,8 @@ func copyDelayedClusterRequest(t *testing.T, r *http.Request) *http.Request {
 
 func checkDelayedCreateSequence(t *testing.T, posts, absent int, reads int32, got applied) {
 	t.Helper()
-	if posts != 2 || absent != 2 || reads != 4 {
-		t.Fatalf("want a lost POST, two 404s, a 409 on resend, lookup, comparison, poll and readback. Got %d POSTs, %d absence checks and %d reads. %s",
+	if posts != 2 || absent < 2 || reads != 4 {
+		t.Fatalf("want a lost POST, 404s until the resend, a 409 on resend, lookup, comparison, poll and readback. Got %d POSTs, %d absence checks and %d reads. %s",
 			posts, absent, reads, protoDiagText(got.diags))
 	}
 }

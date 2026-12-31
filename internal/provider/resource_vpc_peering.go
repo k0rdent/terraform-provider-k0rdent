@@ -196,6 +196,7 @@ func (r *vpcPeeringResource) createScoped(ctx context.Context, target clusterTar
 	importID := nestedScopedImportID(target, vpc)
 	held := &heldAnswer[k0rdent.VPCPeering]{}
 	create := vpcPeeringStates.newCreate(operationCreateVPCPeering, key, importID)
+	create.retryWait = r.meta.Wait
 	create.place = place
 	create.waitDeleting = func(ctx context.Context, id string) error {
 		return vpcPeeringStates.awaitNameFree(ctx, r.meta.Wait, vpcPeeringReader(r.meta, target, vpc, id))

@@ -629,8 +629,8 @@ func checkOtherBindingDestroy(t *testing.T, replaced bool) {
 		uid: heldUpdateUID, unsettledList: true,
 	}
 	first, obj := bindingProvider(t, plat)
-	newer := bindingApply(t, first, obj, nil, nil, []string{"h"})
 	older := bindingApply(t, first, obj, nil, nil, []string{"g"})
+	newer := bindingApply(t, first, obj, nil, nil, []string{"h"})
 	if len(plat.posted) != 2 {
 		t.Fatalf("the two creates sent %d POSTs, want 2", len(plat.posted))
 	}

@@ -465,6 +465,8 @@ type Meta struct {
 
 	plannedShrinks plannedShrinks
 
+	freed freedLedger
+
 	DeleteNonemptyProjects bool
 
 	// Only the synthetic upgrade tests enable this policy.
@@ -514,6 +516,7 @@ type familyCaches struct {
 	adoptedWebhooks   sync.Map // the IDs of the subscriptions a create took over
 	deletedWebhooks   sync.Map // the IDs of the subscriptions a delete removed
 	droppedWebhooks   sync.Map // the IDs of the rows a refresh dropped
+	webhookCreates    sync.Map // a queue of one per endpoint and event set
 
 	vpcBindings bindingLedger
 

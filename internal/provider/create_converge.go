@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -13,18 +12,34 @@ import (
 func (c convergingCreate) run(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
 	ctx = k0rdent.WithRequestOperation(withPermit(ctx, createPermit(c)), c.operation)
 	ctx = awaitsCreateAnswer(ctx, c.operation)
+	outcome, made, diags := c.converge(ctx)
+	c.freed.report(&diags, c.kind, outcome == createDone)
+	return outcome, made, diags
+}
+
+func (c convergingCreate) converge(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
 	s := &createSubmission{c: c}
+	end := s.submit(ctx)
+	if end.made.uid == "" && s.open != nil && ctx.Err() != nil {
+		end = s.lookAfterStop(ctx, end)
+	}
+	return end.outcome, end.made, s.diags
+}
+
+func (s *createSubmission) submit(ctx context.Context) createEnd {
+	c := s.c
 	if c.lookupBeforeSend {
 		if end, ok := s.recoverExisting(ctx); ok {
-			return end.outcome, end.made, s.diags
+			return end
 		}
 	}
+	attempt := func(ctx context.Context) (createEnd, bool) { return s.answer(ctx, s.send(ctx)) }
 	if c.useSDK && c.key.durableToken {
-		return s.runWithSDK(ctx)
+		attempt = s.sdkAttempt
 	}
 	for {
-		if end, ok := s.answer(ctx, c.send(ctx)); ok {
-			return end.outcome, end.made, s.diags
+		if end, ok := attempt(ctx); ok {
+			return end
 		}
 	}
 }
@@ -61,7 +76,7 @@ func createPermit(c convergingCreate) writePermit {
 		}
 		answer := c.lookup(ctx, c.key.id)
 		if answer.failed() || answer.found {
-			return errors.New("cannot resend create without confirming absence. Check ownership and plan again")
+			return errResendUnchecked
 		}
 		return nil
 	}

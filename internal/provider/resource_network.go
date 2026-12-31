@@ -74,29 +74,9 @@ func (r *networkResource) createScoped(ctx context.Context, target clusterTarget
 		return networkStates.awaitNameFree(ctx, r.meta.Wait, r.reader(target, id))
 	}
 	create.send = func(ctx context.Context) createAnswer {
-		result, sendErr := managedWrite(ctx, func(ctx context.Context) (behavior.Result[network.Network], error) {
-			return r.meta.networkScope().Client.CreateNetwork(ctx, target.region, target.project, body)
-		})
-		if fabric.IsNetworkScopeMismatch(sendErr) {
-			return createAnswer{rejected: sendErr}
-		}
-		created, resp, raw, err := sdkResult(result, sendErr)
-		answer := createAnswer{resp: resp, body: raw, err: err}
-		if created != nil {
-			view := networkIdentity(created)
-			answer.id, answer.uid = view.ID, uidOf(view.UID)
-			holdNetworkAnswer(held, created, answer.uid, err)
-		}
-		if statusOf(resp)/100 == 2 && answer.id == "" && answer.uid == "" {
-			if sendErr == nil {
-				failure := k0rdent.NewAPIErrorForOperation(resp, nil, "createNetwork")
-				failure.Message = "The network create reply did not identify the network"
-				sendErr = failure
-			}
-			return createAnswer{resp: resp, body: raw, err: sendErr}
-		}
-		return answer
+		return r.submitNetworkCreate(ctx, target, body, held)
 	}
+	create.retryWait = r.meta.Wait
 	create.lookup = func(ctx context.Context, id string) createLookup {
 		return lookupCreate(ctx, r.getNetwork(target, id), func(found *network.Network) createLookup {
 			view := networkIdentity(found)
@@ -132,6 +112,31 @@ func (r *networkResource) createScoped(ctx context.Context, target clusterTarget
 		return got, differs, failed
 	}
 	finish.run(ctx, create, createRecordingOf(r.meta, req, resp))
+}
+
+func (r *networkResource) submitNetworkCreate(ctx context.Context, target clusterTarget, body k0rdent.NetworkCreateRequest, held *heldAnswer[networkView]) createAnswer {
+	result, sendErr := managedWrite(ctx, func(ctx context.Context) (behavior.Result[network.Network], error) {
+		return r.meta.networkScope().Client.CreateNetwork(ctx, target.region, target.project, body)
+	})
+	if fabric.IsNetworkScopeMismatch(sendErr) {
+		return createAnswer{rejected: sendErr}
+	}
+	created, resp, raw, err := sdkResult(result, sendErr)
+	answer := createAnswer{resp: resp, body: raw, err: err}
+	if created != nil {
+		view := networkIdentity(created)
+		answer.id, answer.uid = view.ID, uidOf(view.UID)
+		holdNetworkAnswer(held, created, answer.uid, err)
+	}
+	if statusOf(resp)/100 == 2 && answer.id == "" && answer.uid == "" {
+		if sendErr == nil {
+			failure := k0rdent.NewAPIErrorForOperation(resp, nil, "createNetwork")
+			failure.Message = "The network create reply did not identify the network"
+			sendErr = failure
+		}
+		return createAnswer{resp: resp, body: raw, err: sendErr}
+	}
+	return answer
 }
 
 func holdNetworkAnswer(held *heldAnswer[networkView], created *network.Network, uid string, err error) {

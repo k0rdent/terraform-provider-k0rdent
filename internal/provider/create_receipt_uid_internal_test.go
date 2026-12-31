@@ -354,18 +354,14 @@ func checkOwnObjectRecovered(t *testing.T, kind receiptKind, id tftypes.Value, t
 	got := kind.create(t, id, token, &receiptPlatform{
 		receipt: func(id string) (int, string) { return http.StatusCreated, `{"id":"` + id + `"}` },
 		readback: func(read int, id string, sent map[string]any) (int, map[string]any) {
-			// Both the recovery lookup and the fresh resend check must see absence.
+			// A read can lag the create it follows.
 			if firstMissing && read <= 2 {
 				return http.StatusNotFound, nil
 			}
 			return http.StatusOK, kind.activeAs(id, ownUID, sent)
 		},
 	})
-	wantPosts := 1
-	if firstMissing {
-		wantPosts = 2
-	}
-	if !got.adopted || got.errors != "" || got.posts != wantPosts {
+	if !got.adopted || got.errors != "" || got.posts != 1 {
 		t.Fatalf("adopted=%t after %d creates and %d reads, errors:\n%s", got.adopted, got.posts, got.reads, got.errors)
 	}
 }

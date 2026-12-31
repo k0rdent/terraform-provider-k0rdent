@@ -322,6 +322,10 @@ const (
 
 	replaces = "PlanReplacement ReplaceFailed " + first + createPattern
 
+	// createSends matches ClusterCreate.Attempts. An apply can resend a create
+	// once if its response may have been lost.
+	createSends = 2
+
 	// differs starts the takeover sequence for a mismatched worker count. The
 	// provider reads the cluster, resizes the pool, and reads it again before
 	// saving a row.
@@ -343,10 +347,16 @@ type family struct {
 // The action patterns name the fault injection points the protocol harness
 // can drive. The graph supplies every successor and every expected state.
 func coreFamilies() []family {
+	// An apply sends a create at most createSends times. If every response is
+	// lost, the apply fails and the next apply tries the remaining sends.
 	lost := func(prefix string, counts ...int) []string {
 		var out []string
 		for _, n := range counts {
-			out = append(out, first+strings.Repeat(dropPattern+" ", n)+prefix)
+			pattern := first
+			for ; n >= createSends; n -= createSends {
+				pattern += strings.Repeat(dropPattern+" ", createSends) + "Reapply " + first
+			}
+			out = append(out, pattern+strings.Repeat(dropPattern+" ", n)+prefix)
 		}
 		return out
 	}
@@ -370,7 +380,7 @@ func coreFamilies() []family {
 		// request. The platform returns 409 to the second request.
 		{"takeover-after-conflict", []string{
 			first + "Send KillRunner " + otherPools + claimPattern + " active " + scaleOpen + scaleEnds,
-			first + dropPattern + " " + dropPattern + " Send KillRunner " + otherPools + claimPattern + " active " + scaleOpen + scaleEnds,
+			first + dropPattern + " Send KillRunner " + otherPools + claimPattern + " active " + scaleOpen + scaleEnds,
 			first + "Send " + hardStop + claimPattern + " StopTakeover" + takeAgain + activePattern,
 		}},
 		// A takeover stopped at each step, then the next plain apply.
@@ -438,7 +448,7 @@ func boundaryFamilies() []family {
 	return []family{
 		{"provisional-failure", []string{first + createPattern + " " + heldStop + " provisional " + activePattern}},
 		{"persistent-failure", []string{first + createPattern + " " + heldStop + " failed RecordFailure " + replaces + " failed RecordFailure"}},
-		{"transport-outage", []string{hardStop + dropPattern + " " + dropPattern + " " + dropPattern}},
+		{"transport-outage", []string{hardStop + dropPattern + " " + dropPattern}},
 	}
 }
 
@@ -541,8 +551,8 @@ func createCases(baseline, boundaries machine, seed uint64, rounds int) ([]map[s
 // mixedRetries samples the loss budgets of both applies separately, then
 // whether the outstanding original POST expires or lands during recovery.
 func mixedRetries(m machine, rng *rand.Rand, index int) (map[string]any, error) {
-	original := first + strings.Repeat(dropPattern+" ", rng.IntN(3))
-	recovery := strings.Repeat(dropPattern+" ", rng.IntN(3))
+	original := first + strings.Repeat(dropPattern+" ", rng.IntN(createSends))
+	recovery := strings.Repeat(dropPattern+" ", rng.IntN(createSends))
 	pattern := original + "Send " + hardStop + recovery + claimPattern + " " + activePattern
 	if rng.IntN(2) == 1 {
 		pattern = original + "Send KillRunner Expire Reapply " + first + recovery + createPattern + " " + activePattern

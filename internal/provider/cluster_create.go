@@ -98,6 +98,7 @@ func (r *clusterResource) createScoped(ctx context.Context, target clusterTarget
 		return err
 	}
 	create.timeoutID = timeoutID
+	create.freed = newFreedRetry(r.meta, target, true)
 	create.retryOn = []string{conflictVersion}
 	create.retryWait = r.meta.Wait
 	clusterCreate{r: r, model: plan, observed: &observed, resp: resp}.finish(ctx, create, target, req.Plan)

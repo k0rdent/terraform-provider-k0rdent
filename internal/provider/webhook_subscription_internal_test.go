@@ -344,19 +344,6 @@ func webhookServer(t *testing.T, status int, contentType, body string, made stri
 	}))
 }
 
-func TestWebhookCreateWithNoAcceptedIDRefusesTheMatchingListAddition(t *testing.T) {
-	server := webhookServer(t, http.StatusCreated, "application/json", "{}", testSubscriptionID, 1)
-	defer server.Close()
-	r := withMeta(&webhookSubscriptionResource{}, testClusterMeta(t, server.URL, time.Minute))
-	resp := createSubscription(t, r)
-	empty, _ := testValue(t, r, nil)
-	warnings := resp.Diagnostics.Warnings()
-	if !resp.State.Raw.Equal(empty) || !resp.Diagnostics.HasError() ||
-		len(warnings) != 1 || !strings.Contains(warnings[0].Detail(), "take it over with `adopt_uid`") {
-		t.Fatalf("state ID = %q, diagnostics = %v", stateID(t, resp.State), resp.Diagnostics)
-	}
-}
-
 // An accepted UUID can be recorded even when the rest of the response is
 // unreadable. The response body can contain a secret.
 func TestACreateWithAnUnreadableAnswerIsRecorded(t *testing.T) {

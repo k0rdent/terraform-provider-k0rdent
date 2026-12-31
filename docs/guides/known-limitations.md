@@ -302,6 +302,16 @@ has the details. These limits are left:
 - `terraform destroy` without a state can't find anything, because Terraform
   doesn't call the provider for a resource without a row. Record a cluster with
   an `adopt_only` apply first. For the other resources, run a normal apply.
+- If a run is killed while it waits for a failed cluster to be deleted during
+  replacement, run `terraform apply` again. The apply waits for the earlier
+  delete and then creates the replacement. To finish removing the failed
+  cluster, run `terraform destroy`.
+- If a run is killed while it replaces an object, state can still name the old
+  object, or nothing. `terraform destroy` then leaves the new object, and can say
+  "No objects need to be destroyed". Run `terraform plan` before the destroy. It
+  warns that the object already exists. Take that object over first, with a normal
+  apply if the plan says that the create token matches, or else with the
+  `adopt_uid` line that it gives.
 - The create token and the UID are visible to anyone who can read the object.
   Two states that use one token can both hold the object, and each can delete
   it. Give each object a unique token across all workspaces.

@@ -184,3 +184,14 @@ type groupUpdate struct {
 	group heldGroup
 	resp  *resource.UpdateResponse
 }
+
+// freedAmounts is the quota the group gives back once it's gone.
+func (m instanceGroupModel) freedAmounts(ctx context.Context) map[string]int64 {
+	var pools map[string]instanceGroupPoolModel
+	m.NodePool.ElementsAs(ctx, &pools, false)
+	var nodes int64
+	for _, p := range pools {
+		nodes += p.Size.ValueInt64()
+	}
+	return map[string]int64{quotaNodes: nodes}
+}

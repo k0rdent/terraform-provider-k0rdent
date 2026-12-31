@@ -69,7 +69,6 @@ func startVPCBindingResume(t *testing.T, operation string) (*slowPlatform, *prot
 		}
 		values["security_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("g2")})
 		run.config = tftypes.NewValue(run.obj, values)
-		platform.body["securityGroups"] = []any{"g2"}
 		platform.createState = "updating"
 	} else {
 		prior = tftypes.NewValue(run.obj, nil)
@@ -78,6 +77,10 @@ func startVPCBindingResume(t *testing.T, operation string) (*slowPlatform, *prot
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	platform.setAnswer(func(req *http.Request, body map[string]any) {
+		if operation == "update" && req.Method == http.MethodPost {
+			body["securityGroups"] = []any{"g2"}
+			platform.setField("securityGroups", body["securityGroups"])
+		}
 		if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/"+platform.id) &&
 			(body["state"] == "creating" || body["state"] == "updating") {
 			cancel()

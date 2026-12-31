@@ -47,8 +47,12 @@ func (v bindingVPC) reportNotBound(diags *diag.Diagnostics, sent bindingSubmissi
 	case !gone && !replaced && !leaving:
 		return false
 	case sent.posted:
+		said := "This create tried to send the groups to VPC %q before that. The provider couldn't confirm whether the platform took the request"
+		if sent.accepted {
+			said = "This create had sent the groups to VPC %q before that. The platform's answer doesn't show which VPC has them"
+		}
 		diags.AddAttributeError(path.Root("vpc"), "The VPC changed while its security groups were being attached",
-			fmt.Sprintf("This create had sent the groups to VPC %q before that. The platform's answer doesn't show which VPC has them, so this state holds no binding. "+
+			fmt.Sprintf(said+", so this state holds no binding. "+
 				"Look at the VPC's groups in the console or the CLI, and plan again.\n\n%s", v.id, err))
 	case gone:
 		v.addMissing(diags)

@@ -4,13 +4,18 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 func submissionAnswer(status int, body string) createAnswer {
@@ -119,10 +124,13 @@ func summaries(diags diag.Diagnostics) []string {
 	return out
 }
 
-// A lost answer whose id keeps reading as absent is sent createAttempts times
-// in all, then reported, with nothing to record.
-func TestALostAnswerIsSentAtMostCreateAttemptsTimes(t *testing.T) {
-	c, sends, reads := submissionCreate(createAnswer{err: errors.New("connection reset")}, createLookup{})
+// errNoConnection is a create that never reached the platform.
+var errNoConnection = &url.Error{Op: "Post", URL: "https://k0rdent.test", Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}}
+
+// A create that can't reach the platform is sent createAttempts times in all,
+// then reported, with nothing to record.
+func TestAnUnsentCreateIsSentAtMostCreateAttemptsTimes(t *testing.T) {
+	c, sends, reads := submissionCreate(createAnswer{err: errNoConnection}, createLookup{})
 	outcome, made, diags := c.run(context.Background())
 	if outcome != createFailed || made.id != "" || !diags.HasError() {
 		t.Errorf("outcome %v, made %+v, diags %v, want a failure with nothing made", outcome, made, summaries(diags))
@@ -131,45 +139,151 @@ func TestALostAnswerIsSentAtMostCreateAttemptsTimes(t *testing.T) {
 		t.Errorf("creates sent = %d, want %d", *sends, createAttempts)
 	}
 	if *reads != createAttempts {
-		t.Errorf("readbacks = %d, want one after each of %d lost answers", *reads, createAttempts)
+		t.Errorf("readbacks = %d, want one after each of %d failed sends", *reads, createAttempts)
 	}
 }
 
-func TestASecondLostAnswerIsReadBack(t *testing.T) {
+// A create that may have reached the platform is looked for until the window
+// ends. If nothing shows up it's sent once more, under the ID that the platform
+// takes only once. After a 201 it isn't, since the object was made.
+func TestACreateThatMayHaveLandedIsSentOnceMore(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answer createAnswer
+		sends  int
+	}{
+		"no answer":          {createAnswer{err: errors.New("connection reset")}, 2},
+		"reset while read":   {createAnswer{err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}}, 2},
+		"no token":           {createAnswer{err: errors.Join(k0rdent.ErrTokenMint, errNoConnection)}, 2},
+		"200 without ID":     {createAnswer{resp: &http.Response{StatusCode: http.StatusOK, Status: "200 OK"}}, 2},
+		"201 without ID":     {createAnswer{resp: &http.Response{StatusCode: http.StatusCreated, Status: "201 Created"}}, 1},
+		"201 that broke off": {createAnswer{err: &k0rdent.APIError{StatusCode: http.StatusCreated}}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, sends, reads := submissionCreate(tc.answer, createLookup{})
+			var waited time.Duration
+			c.sleep = func(_ context.Context, d time.Duration) error { waited += d; return nil }
+			outcome, made, diags := c.run(t.Context())
+			if outcome != createFailed || made != (createdAs{}) || !diags.HasError() {
+				t.Errorf("outcome %v, made %+v, diags %v, want an error and nothing recorded", outcome, made, summaries(diags))
+			}
+			if *sends != tc.sends || *reads < 2*tc.sends || waited < time.Duration(tc.sends)*createVisibilityWindow {
+				t.Errorf("%d sends, %d reads over %s, want %d sends and a full window of reads after each", *sends, *reads, waited, tc.sends)
+			}
+		})
+	}
+}
+
+// The first create can land after the last read that looked for it. The second
+// is then refused, and the object the first one made is recovered by its token.
+func TestARefusedSecondSendFindsTheFirstOne(t *testing.T) {
+	refusals := map[string]createAnswer{
+		"409":           {resp: &http.Response{StatusCode: http.StatusConflict, Status: "409 Conflict"}, body: []byte(`{"error":{"code":409,"message":"already exists"}}`)},
+		"quota taken":   {resp: &http.Response{StatusCode: http.StatusConflict, Status: "409 Conflict"}, body: []byte(`{"error":{"code":409,"message":"quota","reason":"QUOTA_EXCEEDED"}}`)},
+		"no servers":    {resp: &http.Response{StatusCode: http.StatusUnprocessableEntity, Status: "422"}, body: []byte(`{"error":{"code":422,"message":"no servers"}}`)},
+		"lost again":    {err: errors.New("connection reset")},
+		"seen at check": {rejected: errors.New("cannot resend create without confirming absence")},
+	}
+	for name, second := range refusals {
+		for owner, token := range map[string]string{"ours": "t", "another's": "other", "unseen": ""} {
+			t.Run(name+"/"+owner, func(t *testing.T) {
+				c, sends, _ := submissionCreate(createAnswer{}, createLookup{})
+				late := 3
+				c.sleep = func(context.Context, time.Duration) error { return nil }
+				c.send = func(context.Context) createAnswer {
+					*sends++
+					if *sends == 1 {
+						return createAnswer{err: errors.New("connection reset")}
+					}
+					return second
+				}
+				c.lookup = func(context.Context, string) createLookup {
+					if *sends == 2 && token != "" {
+						late--
+					}
+					return createLookup{found: late < 0, token: token, uid: "first-create"}
+				}
+				if token == "" {
+					c.lookup = func(context.Context, string) createLookup { return createLookup{} }
+				}
+				createVisibilityReads(c)
+				outcome, made, diags := c.run(t.Context())
+				if *sends != 2 {
+					t.Errorf("%d sends, want 2", *sends)
+				}
+				if owner == "ours" {
+					if outcome != createDone || made.uid != "first-create" || diags.HasError() {
+						t.Errorf("outcome %v, made %+v, %s", outcome, made, diagText(diags))
+					}
+					return
+				}
+				want := "Could not confirm the cluster was created"
+				if owner != "unseen" {
+					want = "already exists"
+				}
+				if errs := diags.Errors(); outcome != createFailed || made != (createdAs{}) || len(errs) != 1 || !strings.Contains(errs[0].Summary(), want) {
+					t.Errorf("outcome %v, made %+v, %s, want one error with %q and nothing recorded", outcome, made, diagText(diags), want)
+				}
+			})
+		}
+	}
+}
+
+// createVisibilityReads makes the window hold several reads.
+func createVisibilityReads(c *convergingCreate) {
+	c.retryWait.Interval = createVisibilityWindow / 20
+}
+
+func TestALostAnswerIsReadUntilTheObjectShows(t *testing.T) {
 	c, sends, reads := submissionCreate(createAnswer{err: errors.New("connection reset")}, createLookup{})
+	c.sleep = func(context.Context, time.Duration) error { return nil }
+	createVisibilityReads(c)
 	c.lookup = func(context.Context, string) createLookup {
 		*reads++
 		if *reads == 2 {
-			return createLookup{found: true, token: "t", uid: "created-on-second-send"}
+			return createLookup{found: true, token: "t", uid: "seen-late"}
 		}
 		return createLookup{}
 	}
 	outcome, made, diags := c.run(context.Background())
-	if outcome != createDone || made.uid != "created-on-second-send" || diags.HasError() {
-		t.Errorf("outcome %v, made %+v, diags %v, want the second send recovered", outcome, made, summaries(diags))
+	if outcome != createDone || made.uid != "seen-late" || diags.HasError() {
+		t.Errorf("outcome %v, made %+v, diags %v, want the create recovered", outcome, made, summaries(diags))
 	}
-	if *sends != 2 || *reads != 2 {
-		t.Errorf("sends %d, readbacks %d, want two of each", *sends, *reads)
+	if *sends != 1 || *reads != 2 {
+		t.Errorf("sends %d, readbacks %d, want one send and two reads", *sends, *reads)
 	}
 }
 
-// A send cut short by the run's own interrupt isn't read back, since the read
-// would fail the same way. Nothing is recorded, and the error doesn't claim a
-// read was tried.
-func TestAnInterruptedCreateIsNotReadBack(t *testing.T) {
-	c, sends, reads := submissionCreate(createAnswer{err: context.Canceled}, createLookup{})
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	outcome, made, diags := c.run(ctx)
-	if outcome != createFailed || made != (createdAs{}) || !diags.HasError() {
-		t.Errorf("outcome %v, made %+v, diags %v, want an error and nothing recorded", outcome, made, summaries(diags))
-	}
-	if *sends != 1 || *reads != 0 {
-		t.Errorf("sends %d, reads %d, want one send and no read", *sends, *reads)
-	}
-	for _, d := range diags.Errors() {
-		if strings.Contains(d.Detail(), "back to see whether it landed") {
-			t.Errorf("the error claims a read back: %s", d.Detail())
+// A send cut short by the run's own interrupt is read back once, with a time
+// limit of its own. An object it finds is recorded only if it's the create's
+// own, and nothing is sent again.
+func TestAnInterruptedCreateIsReadBackOnce(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		seen createLookup
+		want createOutcome
+		uid  string
+	}{
+		"its own":      {seen: createLookup{found: true, token: "t", uid: "made"}, want: createDone, uid: "made"},
+		"another one":  {seen: createLookup{found: true, token: "other", uid: "theirs"}, want: createFailed},
+		"nothing":      {want: createFailed},
+		"a failed one": {seen: createLookup{err: context.DeadlineExceeded}, want: createFailed},
+	} {
+		c, sends, reads := submissionCreate(createAnswer{err: context.Canceled}, tc.seen)
+		read := c.lookup
+		c.lookup = func(ctx context.Context, id string) createLookup {
+			if ctx.Err() != nil {
+				t.Errorf("%s: the read runs on the cancelled context", name)
+			}
+			return read(ctx, id)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		outcome, made, diags := c.run(ctx)
+		if outcome != tc.want || made.uid != tc.uid || diags.HasError() != (tc.want == createFailed) {
+			t.Errorf("%s: outcome %v, made %+v, diags %v", name, outcome, made, summaries(diags))
+		}
+		if *sends != 1 || *reads != 1 {
+			t.Errorf("%s: sends %d, reads %d, want one of each", name, *sends, *reads)
 		}
 	}
 }
