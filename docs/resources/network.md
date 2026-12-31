@@ -54,6 +54,8 @@ resource "k0rdent_network" "gpu_interconnect" {
   infiniband = {
     partition  = "training"
     ip_over_ib = true
+    # Send false at creation so v0.1.0 can read the fabric after a rollback.
+    index0 = false
   }
 }
 

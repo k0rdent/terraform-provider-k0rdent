@@ -30,8 +30,7 @@ func TestCredentialsStayOutOfThePagesHistory(t *testing.T) {
 		assignment := regexp.MustCompile(`(?m)(?:^|[ \t;&|])(?:export[ \t]+)?K0RDENT_CLIENT_SECRET=("[^"\n]*"|'[^'\n]*'|[^\s;&|]+)`)
 		reference := regexp.MustCompile(`^\$[A-Za-z_][A-Za-z0-9_]*$|^\$\{[A-Za-z_][A-Za-z0-9_]*\}$`)
 		for _, doc := range []string{"README.md", "TESTING.md", "docs/index.md", "docs/guides/authentication.md",
-			"templates/guides/authentication.md.tmpl", "docs/guides/auth-service-account.md",
-			"templates/guides/auth-service-account.md.tmpl", "examples/provider/provider.tf"} {
+			"docs/guides/auth-service-account.md", "examples/provider/provider.tf"} {
 			body, err := os.ReadFile(filepath.Join(root, doc))
 			if err != nil {
 				t.Fatal(err)
@@ -55,8 +54,8 @@ func TestCredentialsStayOutOfThePagesHistory(t *testing.T) {
 	})
 	fixture := func(readme string) string {
 		files := map[string]string{"README.md": readme}
-		for _, name := range []string{"TESTING.md", "docs/index.md", "docs/guides/authentication.md", "templates/guides/authentication.md.tmpl", "docs/guides/auth-service-account.md",
-			"templates/guides/auth-service-account.md.tmpl", "examples/provider/provider.tf",
+		for _, name := range []string{"TESTING.md", "docs/index.md", "docs/guides/authentication.md", "docs/guides/auth-service-account.md",
+			"examples/provider/provider.tf",
 			"docs/guides/walkthrough.md", "docs/guides/walkthrough-hardware.md", "docs/guides/walkthrough-api.md"} {
 			files[name] = ""
 		}

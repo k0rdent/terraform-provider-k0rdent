@@ -1,3 +1,5 @@
+# The cluster is the one from the k0rdent_kubernetes_cluster resource example.
+#
 # The cluster's merged desired security groups, its own and its VPCs',
 # in the order the fabric is asked to apply them.
 data "k0rdent_effective_security_groups" "training" {

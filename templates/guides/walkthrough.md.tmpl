@@ -28,6 +28,9 @@ Check prerequisites from the source directory with:
 go run ./internal/tools/doctor
 ```
 
+The command checks for `golangci-lint` for the lint checks. You can
+continue the walkthrough without it.
+
 ## 1. Build the provider and start the fake
 
 Paste this whole block from the repository root. It defines a function,

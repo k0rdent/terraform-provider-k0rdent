@@ -802,7 +802,7 @@ assertions need no record edit.
   records written in the test: the week's edge, a hold, the refused releases
   and the oldest supported Terraform.
 - A new minor also changes the versions in `docs/guides/support-matrix.md` and
-  `templates/guides/getting-started.md.tmpl`.
+  `docs/guides/getting-started.md`.
 - `make workflow-actions-test` holds the newest two entries to adjacent
   minors, permits one older pinned Terraform line, and refuses any additional
   version. It also requires a matrix check name that shows its version and a

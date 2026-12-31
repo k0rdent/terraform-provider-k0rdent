@@ -690,7 +690,7 @@ func checkWalkthroughExampleLinks(t *testing.T, root, guide string, examples []s
 func TestFailedClusterRetryGuidance(t *testing.T) {
 	t.Parallel()
 	for path, promises := range map[string][]string{
-		"templates/guides/apply-lifecycle.md.tmpl": {
+		"docs/guides/apply-lifecycle.md": {
 			"There is no row, and the object of an earlier run has failed. The apply sends it nothing and fails.",
 			"If the platform shows that the create is what failed, state records the object, and the next plan replaces it.",
 			"It records nothing and replaces nothing, and the error says what to do.",
@@ -765,7 +765,7 @@ func TestReplacementGuideQualifications(t *testing.T) {
 		want []string
 	}{
 		{
-			path: "templates/guides/apply-lifecycle.md.tmpl",
+			path: "docs/guides/apply-lifecycle.md",
 			want: []string{
 				"By default, replacement deletes the old store and its data before creating an empty one.",
 				"`create_before_destroy = true`",

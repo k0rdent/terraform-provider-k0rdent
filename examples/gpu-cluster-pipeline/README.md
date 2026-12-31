@@ -31,7 +31,7 @@ In API v1.3.1, `getClusterTypeVersion` reports the pool machine types.
 ## Set the variables
 
 From this directory, save a `terraform.tfvars` file with the following shape.
-Replace the example endpoint, region, project, ClusterType ID, version UUID
+Replace the example endpoint, region, project, ClusterType ID, version UUID,
 and pool IDs with values from your deployment. Set `api_version` to the
 deployed API version supplied by your operator.
 

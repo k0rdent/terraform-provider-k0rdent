@@ -1,4 +1,5 @@
 # Warns in the plan two weeks before the account's last credential expires.
+# The caller needs the `iam-admin` role on the organization.
 
 data "k0rdent_service_account_credentials" "deployer" {
   organization_id    = "org-ml-platform"

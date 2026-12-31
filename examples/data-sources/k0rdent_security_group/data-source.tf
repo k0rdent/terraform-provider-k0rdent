@@ -13,23 +13,35 @@ check "group_is_ours" {
   }
 }
 
-# A VPC's default group, which the platform owns. Its id is random, so take it
-# off the VPC's binding, which holds only that group until you bind others.
-# A held read after an interrupted destroy has state == null and an empty
-# security_groups list, so one(security_groups) fails. Run
+# Read the platform's default group when it's attached to this VPC.
+# If the VPC has already gone during an interrupted destroy, run
 # terraform destroy -refresh=false to finish the teardown.
 data "k0rdent_vpc" "training" {
   id = "training-vpc"
 }
 
-data "k0rdent_security_group" "training_default" {
-  id = one(data.k0rdent_vpc.training.security_groups)
+data "k0rdent_security_groups" "training" {
+  region  = data.k0rdent_vpc.training.region
+  project = data.k0rdent_vpc.training.project
 }
 
-# What it allows, one line per rule, in the order they're matched.
+locals {
+  training_default_group_id = one([
+    for group in data.k0rdent_security_groups.training.security_groups : group.id
+    if group.owner_kind == "vpc" && contains(data.k0rdent_vpc.training.security_groups, group.id)
+  ])
+}
+
+# Use the group already read above as a fallback for the lookup. Its rules
+# stay out of the output when the VPC has no attached default group.
+data "k0rdent_security_group" "training_default" {
+  id = coalesce(local.training_default_group_id, data.k0rdent_security_group.shared_ingress.id)
+}
+
+# One line per rule, in match order. Empty when the default group is detached.
 output "training_default_rules" {
-  description = "Ingress and egress rules on the training VPC's default group."
-  value = concat(
+  description = "Ingress and egress rules on the training VPC's attached default group."
+  value = local.training_default_group_id == null ? [] : concat(
     [for r in data.k0rdent_security_group.training_default.ingress : "in:  ${r.action} ${r.protocol} ${r.source_prefix} to ${r.destination_prefix}"],
     [for r in data.k0rdent_security_group.training_default.egress : "out: ${r.action} ${r.protocol} ${r.source_prefix} to ${r.destination_prefix}"],
   )

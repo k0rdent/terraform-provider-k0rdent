@@ -2,7 +2,10 @@ package acceptance
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -285,4 +288,113 @@ data %q "all" {
 			),
 		}},
 	})
+}
+
+func TestAccNetworkingDataSources_PublishedVPCDefaultGroup(t *testing.T) {
+	if !againstFake(t) {
+		return
+	}
+	t.Parallel()
+
+	const cluster, tenantGroup = "acc-published-vpc", "shared-ingress"
+	owner := newCLIRun(t)
+	owner.write(vpcOwnerConfig(cluster) + securityGroupConfig(tenantGroup, false) + vpcDefaultGroupConfig() + `
+output "default_group" {
+  value = data.k0rdent_security_group.vpc_default.id
+}
+`)
+	owner.must("apply", "-auto-approve")
+	defaultID := strings.TrimSpace(owner.must("output", "-raw", "default_group"))
+	vpc, err := clusterVPC(accProject, cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := setVPCGroupsOutOfBand(t, accProject, vpc, []string{defaultID}); err != nil {
+			t.Error(err)
+		}
+		owner.must("destroy", "-auto-approve")
+	})
+	if err := setVPCGroupsOutOfBand(t, accProject, vpc, []string{tenantGroup, defaultID}); err != nil {
+		t.Fatal(err)
+	}
+
+	example := readPublishedFile(t, "examples/data-sources/k0rdent_security_group/data-source.tf")
+	t.Run("VPC created in the same apply", func(t *testing.T) {
+		const id = "acc-published-vpc-new"
+		c := newCLIRunWithConfig(t, func() string { return pipelineFastMirror.rc(t) })
+		t.Cleanup(func() { cancelAndRemoveFromFake(t, id) })
+		c.write(vpcOwnerConfig(id) + strings.ReplaceAll(example, `"training-vpc"`, clusterAddr+".vpc"))
+		checkPublishedVPCDefaultGroup(t, c)
+		awaitFakeGone(t, clusterAPIPath(id))
+	})
+	t.Run("module with depends_on", func(t *testing.T) {
+		c := newCLIRunWithConfig(t, func() string { return pipelineFastMirror.rc(t) })
+		child := *c
+		child.dir = filepath.Join(c.dir, "example")
+		if err := os.Mkdir(child.dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		child.write(strings.ReplaceAll(example, "training-vpc", vpc))
+		c.write(`
+resource "terraform_data" "ready" {}
+
+module "example" {
+  source     = "./example"
+  depends_on = [terraform_data.ready]
+}
+
+output "training_default_rules" {
+  value = module.example.training_default_rules
+}
+`)
+		checkPublishedVPCDefaultGroup(t, c)
+	})
+	t.Run("detached default group", func(t *testing.T) {
+		checkDetachedPublishedVPCDefaultGroup(t, strings.ReplaceAll(example, "training-vpc", vpc), vpc, tenantGroup, defaultID)
+	})
+}
+
+func checkPublishedVPCDefaultGroup(t *testing.T, c *cliRun) {
+	t.Helper()
+	c.must("init")
+	c.must("plan")
+	c.must("apply", "-auto-approve")
+	out := c.must("output", "-json", "training_default_rules")
+	mustSay(t, "default group rules", out, "in: permit", "out: permit")
+	c.must("plan", "-detailed-exitcode")
+	c.must("destroy", "-auto-approve")
+	requireNoManagedState(t, c)
+}
+
+func checkDetachedPublishedVPCDefaultGroup(t *testing.T, example, vpc, tenantGroup, defaultID string) {
+	t.Helper()
+	c := newCLIRunWithConfig(t, func() string { return pipelineFastMirror.rc(t) })
+	c.write(example + `
+resource "terraform_data" "example" {
+  input      = "training"
+  depends_on = [data.k0rdent_security_group.training_default]
+}
+`)
+	c.must("init")
+	c.must("plan")
+	c.must("apply", "-auto-approve")
+	if out := c.must("state", "list", "-id="+defaultID); !strings.HasPrefix(out, "data.k0rdent_security_group.training_default") {
+		t.Fatalf("the example didn't read the attached default group %q: %s", defaultID, out)
+	}
+	c.must("plan", "-detailed-exitcode")
+	if err := setVPCGroupsOutOfBand(t, accProject, vpc, []string{tenantGroup}); err != nil {
+		t.Fatal(err)
+	}
+	c.step("plan with the default group detached", 2, "without changing any real infrastructure", "plan", "-detailed-exitcode")
+	c.must("destroy", "-auto-approve")
+	requireNoManagedState(t, c)
+	c.must("plan")
+	c.must("apply", "-auto-approve")
+	if got := strings.TrimSpace(c.must("output", "-json", "training_default_rules")); got != `[]` {
+		t.Fatalf("rules with the default group detached = %s, want []", got)
+	}
+	c.must("plan", "-detailed-exitcode")
+	c.must("destroy", "-auto-approve")
+	requireNoManagedState(t, c)
 }

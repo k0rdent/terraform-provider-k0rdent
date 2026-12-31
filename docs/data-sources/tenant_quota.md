@@ -13,6 +13,7 @@ What an organization is allowed and what it has used, per quota dimension. There
 ## Example Usage
 
 ```terraform
+# `chosen` is your k0rdent_cluster_type data source.
 data "k0rdent_tenant_quota" "org" {
   organization_id = "org-example"
 }

@@ -8,7 +8,7 @@ import (
 func TestRecoveryDocumentsOwnershipAndReadiness(t *testing.T) {
 	root := repoRoot(t)
 	requirePageText(t, root, "templates/guides/import.md.tmpl", "saves the row last", "completion time", "Continue only if it doesn't replace the cluster", "Missing execution ID")
-	requirePageText(t, root, "templates/guides/apply-lifecycle.md.tmpl", "`terraform untaint` clears Terraform's taint only", "fresh token", "import")
+	requirePageText(t, root, "docs/guides/apply-lifecycle.md", "`terraform untaint` clears Terraform's taint only", "fresh token", "import")
 	requirePageText(t, root, "internal/provider/provider.go", "ready", "ownership work", "active-state postcondition")
 }
 
@@ -49,9 +49,8 @@ func TestRecoveryNeedsMoreThanAnEmptyPlan(t *testing.T) {
 
 func TestRecoverySentenceLength(t *testing.T) {
 	for file, starts := range map[string][]string{
-		"templates/guides/apply-lifecycle.md.tmpl": {"`terraform untaint` clears Terraform's taint only"},
-		"docs/guides/apply-lifecycle.md":           {"`terraform untaint` clears Terraform's taint only"},
-		"docs/design/shared-lifecycle.md":          {"With `on_create_timeout = \"keep\"`", "For an accepted cluster with a verified UID"},
+		"docs/guides/apply-lifecycle.md":  {"`terraform untaint` clears Terraform's taint only"},
+		"docs/design/shared-lifecycle.md": {"With `on_create_timeout = \"keep\"`", "For an accepted cluster with a verified UID"},
 	} {
 		for _, start := range starts {
 			page := requirePageText(t, repoRoot(t), file, start)
