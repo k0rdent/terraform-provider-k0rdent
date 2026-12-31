@@ -95,8 +95,9 @@ func planOneAddress(ctx context.Context, req resource.ModifyPlanRequest, resp *r
 
 // markOldCount marks a planned row whose count of other rows is from the
 // refresh of an earlier command, unless this walk met another row as well.
+// `terraform destroy` refreshes in one walk and plans the deletes in the next.
 func (m *Meta) markOldCount(ctx context.Context, uid string, resp *resource.ModifyPlanResponse) {
-	if leave, _ := leaveObjectKey.get(ctx, resp.Private); leave > 0 && !m.plannedIDs.confirmed(uid) {
+	if leave, _ := leaveObjectKey.get(ctx, resp.Private); leave > 0 && !m.plannedIDs.confirmed(uid) && !m.readByThisCommand(ctx, resp.Private) {
 		resp.Diagnostics.Append(oldCountKey.set(ctx, resp.Private, true)...)
 		return
 	}
@@ -150,12 +151,22 @@ func (m *Meta) countRefresh(ctx context.Context, public string, req resource.Rea
 	m.plannedIDs.read(uid, mark)
 	return func() {
 		resp.Diagnostics.Append(oldCountKey.clear(ctx, resp.Private)...)
+		resp.Diagnostics.Append(readByKey.clear(ctx, resp.Private)...)
+		if moving, _ := movingKey.get(ctx, req.Private); moving {
+			resp.Diagnostics.Append(readByKey.set(ctx, resp.Private, m.command)...)
+		}
 		if others := m.plannedIDs.others(uid, mark); others > 0 {
 			resp.Diagnostics.Append(leaveObjectKey.set(ctx, resp.Private, others)...)
+			resp.Diagnostics.Append(readByKey.set(ctx, resp.Private, m.command)...)
 			return
 		}
 		resp.Diagnostics.Append(leaveObjectKey.clear(ctx, resp.Private)...)
 	}
+}
+
+func (m *Meta) readByThisCommand(ctx context.Context, private privateState) bool {
+	by, _ := readByKey.get(ctx, private)
+	return by != "" && by == m.command
 }
 
 func addRowConflict(conflict rowConflict, row heldRow, diags *diag.Diagnostics) {

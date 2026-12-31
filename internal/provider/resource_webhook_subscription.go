@@ -147,7 +147,7 @@ func (r *webhookSubscriptionResource) Delete(ctx context.Context, req resource.D
 		addAPIError(&resp.Diagnostics, "delete the webhook subscription", nil, nil, err)
 		return
 	}
-	held := deleteIdentity{id: state.ID.ValueString(), uid: state.ID.ValueString()}
+	held := deleteIdentity{id: state.ID.ValueString(), uid: state.ID.ValueString(), deposedAdvice: webhookDeposedAdvice}
 	done, ours := r.meta.startDelete(ctx, "webhook subscription", held, req, resp)
 	if !ours {
 		return
@@ -161,6 +161,10 @@ func (r *webhookSubscriptionResource) Delete(ctx context.Context, req resource.D
 	webhookListOf(r.meta).forget()
 	if answer.HTTP != nil && (answer.HTTP.StatusCode == http.StatusNoContent || isNotFound(answer.HTTP, answer.Body)) {
 		r.meta.caches.deletedWebhooks.Store(held.id, struct{}{})
+		if spent, _ := webhookAdoptUIDSpentKey.get(ctx, req.Private); spent != "" {
+			// The create half of a replacement gets no private data.
+			r.meta.caches.deletedWebhooks.Store(spent, struct{}{})
+		}
 		return
 	}
 	httpResp, body, deleteErr := sdkHTTPResult(answer, err)

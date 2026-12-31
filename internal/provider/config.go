@@ -456,6 +456,9 @@ type Meta struct {
 
 	listedLeftovers memo[string, []leftover]
 
+	// command names the Terraform command of this walk, or is empty.
+	command string
+
 	caches     familyCaches
 	plannedIDs plannedIDs
 	takeovers  *takeovers

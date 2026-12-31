@@ -20,10 +20,21 @@ var (
 	leaveObjectKey = privateKey[int]{"leave_object", "that another row has the object"}
 	// oldCountKey tells a delete that leaveObjectKey is from an earlier command.
 	oldCountKey = privateKey[bool]{"leave_object_old", "that an earlier refresh counted the rows"}
+	// readByKey names the command that last refreshed a row with leaveObjectKey or
+	// movingKey.
+	readByKey = privateKey[string]{"read_by", "which command refreshed the row"}
 	// movingKey marks a row whose delete stopped because its object was moving to
 	// another address. No refresh clears it, so the next plan can refuse to repeat
 	// that delete. It means nothing while the row keeps its address and ID.
 	movingKey = privateKey[bool]{"moving", "that the object was moving to another address"}
+	// movingDeposedKey says that the moving row is a deposed copy. Terraform plans
+	// its delete again during the apply, so that delete can't be told to stop.
+	movingDeposedKey = privateKey[bool]{"moving_deposed", "that the row of the moving object is a deposed copy"}
+	// movingRemovedKey marks the planned delete of a moving row that an apply
+	// removes. Terraform refreshes such a row and plans its delete in one walk.
+	// The walk that plans a destroy refreshes nothing, and neither does a plan
+	// with `-refresh=false`.
+	movingRemovedKey = privateKey[bool]{"moving_removed", "that an apply removes a row whose object was moving"}
 )
 
 // take begins the takeover of uid for a new row, and marks that row. It reports
@@ -76,6 +87,13 @@ func (m *Meta) startDelete(ctx context.Context, kind string, held deleteIdentity
 	wait, cancel := m.takeoverWait(ctx)
 	defer cancel()
 	object := deletedObject{uid: held.uid, at: held.at, deposed: m.plannedIDs.replanned(held.uid)}
+	if removed, _ := movingRemovedKey.get(ctx, req.Private); removed && leave == 0 && m.takeovers.unclaimed(object, mark, m.failedCreates) {
+		resp.Diagnostics.Append(movingKey.set(ctx, resp.Private, true)...)
+		addMovingRemovedError(kind, held.id, &resp.Diagnostics)
+		return func() {
+			// No delete was registered.
+		}, false
+	}
 	done, fate := m.takeovers.startDelete(object, mark, m.failedCreates)
 	for fate == beingTaken && m.takeovers.await(wait, object) {
 		done, fate = m.takeovers.startDelete(object, mark, m.failedCreates)
@@ -97,7 +115,12 @@ func (m *Meta) startDelete(ctx context.Context, kind string, held deleteIdentity
 		fallthrough
 	case takeoverFailed:
 		resp.Diagnostics.Append(movingKey.set(ctx, resp.Private, true)...)
-		addBeingTakenError(kind, held.id, fate == takeoverFailed, &resp.Diagnostics)
+		advice := keepObjectAdvice
+		if held.deposedAdvice != "" && object.deposed {
+			resp.Diagnostics.Append(movingDeposedKey.set(ctx, resp.Private, true)...)
+			advice = held.deposedAdvice
+		}
+		addBeingTakenError(kind, held.id, advice, fate == takeoverFailed, &resp.Diagnostics)
 	default:
 		resp.Diagnostics.AddWarning("The replacement adopted the same object", redactDiagnosticText(fmt.Sprintf(
 			"This run's replacement, or another address, now holds the %s %q. The provider dropped this copy from state and sent no delete. "+
@@ -127,7 +150,7 @@ const keepObjectAdvice = "To keep the object, don't apply this configuration as 
 	"    terraform apply\n\n" +
 	"In a counted list, first do that for every address whose ID the configuration now gives to another address."
 
-func addBeingTakenError(kind, id string, failed bool, diags *diag.Diagnostics) {
+func addBeingTakenError(kind, id, advice string, failed bool, diags *diag.Diagnostics) {
 	why := "that create is still looking for it or taking it over"
 	if failed {
 		why = "that create failed or ended without taking it over"
@@ -135,7 +158,19 @@ func addBeingTakenError(kind, id string, failed bool, diags *diag.Diagnostics) {
 	diags.AddError("The "+kind+" is moving to another address", redactDiagnosticText(fmt.Sprintf(
 		"This run also creates another address for the %s %q, and %s. "+
 			"Nothing was deleted, and the row stays in state."+
-			"\n\n"+keepObjectAdvice, kind, id, why)))
+			"\n\n%s", kind, id, why, advice)))
+}
+
+const deleteMovingAdvice = "To delete the object, even if the new address has it by now, run this and check its plan before you confirm it:\n\n" +
+	"    terraform destroy -target=<old address>"
+
+// addMovingRemovedError stops a delete that repeats the one an earlier apply
+// stopped. The create that takes the object over may not have started yet.
+func addMovingRemovedError(kind, id string, diags *diag.Diagnostics) {
+	diags.AddError("The "+kind+" may still be moving to another address", redactDiagnosticText(fmt.Sprintf(
+		"An earlier apply kept this row of the %s %q, because the object hadn't safely reached its new address. "+
+			"This apply was going to remove the row, but the provider can't tell whether another address still has to take the object over. "+
+			"Nothing was deleted, and the row stays in state. If this apply gave the object to the new address, applying again finishes the move.\n\n"+keepObjectAdvice+"\n\n"+deleteMovingAdvice, kind, id)))
 }
 
 func addOldCountError(kind, id string, diags *diag.Diagnostics) {

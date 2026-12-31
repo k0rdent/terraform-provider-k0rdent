@@ -49,6 +49,9 @@ type deleteIdentity struct {
 	// at is the object's place, as placeOf names it. Only a delete that a create
 	// can meet has one.
 	at string
+	// deposedAdvice replaces the advice for a move that stopped at the old copy of
+	// a create_before_destroy replacement, if the kind has its own.
+	deposedAdvice string
 }
 
 func (d deleteIdentity) identifies(id, uid string) bool {
