@@ -3,7 +3,8 @@ resource "k0rdent_subnet" "api_vip" {
   id      = "api-vip"
   network = k0rdent_network.training.id
 
-  address_pool  = "/v1/regions/us-texas-1/networking/address-pools/tenant"
+  # Choose a pool in your region whose prefix length range includes /32.
+  address_pool  = "/v1/regions/us-texas-1/networking/address-pools/vip"
   prefix_length = 32
 }
 

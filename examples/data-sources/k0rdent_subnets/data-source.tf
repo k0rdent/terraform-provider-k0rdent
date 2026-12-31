@@ -1,8 +1,13 @@
-# The platform picks a cluster's CIDRs, so read them to write rules against.
+# Find this ID in the k0rdent_networks inventory after the cluster exists.
+# Choose the network that carries the pod subnets.
+variable "cluster_network_id" {
+  description = "ID of the cluster network whose subnet CIDRs the rules permit."
+  type        = string
+}
+
 data "k0rdent_subnets" "pods" {
-  # The one network a cluster made for itself. one() fails the plan if there
-  # isn't exactly one.
-  network = one([for n in data.k0rdent_networks.all.networks : n.id if n.cluster_id != null])
+  # If this apply creates the cluster, add depends_on for its resource.
+  network = var.cluster_network_id
 }
 
 resource "k0rdent_security_group" "from_pods" {

@@ -102,8 +102,8 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			createTokenAttribute:     withRecoveryText(durableCreateTokenAttribute("security group"), securityGroupRecoveryText),
 			"id": derivableIDAttribute("Group name, unique in the project among live groups. Set it, or set `create_token` and " +
 				"the provider derives it, the same on every retry.\n\nA group " +
-				"mid-teardown keeps its name: recreating one with the same `id` is refused with `409` until the " +
-				"old one has finished deleting."),
+				"keeps its name while deletion is in progress. The platform returns HTTP 409 if you try to create " +
+				"another group with the same `id` before deletion finishes."),
 			nameDisplayName: metadataStringAttribute("Human-friendly name. Free text, not unique."),
 			nameDescription: metadataStringAttribute(descFreeForm),
 			"tags": schema.MapAttribute{

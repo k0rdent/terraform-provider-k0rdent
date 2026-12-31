@@ -17,7 +17,9 @@ A service account's `roles`, as `k0rdent_service_accounts` reports them, are rol
 
 ```terraform
 # The roles a project binding can take, and which service accounts hold a role
-# that no longer exists.
+# that the project role list doesn't include. To read roles, the caller needs
+# `iam-viewer` or `iam-admin` on the organization. To read service accounts,
+# the caller needs `iam-admin` on the organization.
 
 data "k0rdent_roles" "project" {
   organization_id = "org-ml-platform"

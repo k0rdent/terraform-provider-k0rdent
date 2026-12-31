@@ -94,7 +94,7 @@ func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.Sch
 			"The provider parses `host`, `cluster_ca_certificate` and `token` from the current kubeconfig " +
 			"context. Use the values as arguments of the same name in the Kubernetes and Helm providers. " +
 			"With no `current-context`, a kubeconfig with exactly one context uses that one, a leniency " +
-			"kubectl doesn't share.\n\nThe parse fails closed and never fails the open. All parsed " +
+			"kubectl doesn't share.\n\nThe parse fails closed. Only a CA bundle without a valid certificate fails the open. All parsed " +
 			"attributes, including `host`, are null if the context or credential can't be used. A context " +
 			"may be missing, ambiguous or refer to a missing cluster or user. Unsupported credentials " +
 			"include exec plugins, auth providers and token or certificate files. Terraform warns with the " +

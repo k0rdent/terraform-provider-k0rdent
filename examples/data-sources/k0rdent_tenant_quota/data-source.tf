@@ -1,3 +1,4 @@
+# `chosen` is your k0rdent_cluster_type data source.
 data "k0rdent_tenant_quota" "org" {
   organization_id = "org-example"
 }

@@ -1,5 +1,5 @@
 # A service account another configuration owns. Fails the plan if it isn't
-# active.
+# active. The caller needs the `iam-admin` role on the organization.
 
 data "k0rdent_service_account" "deployer" {
   organization_id = "org-ml-platform"

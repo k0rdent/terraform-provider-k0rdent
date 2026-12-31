@@ -19,6 +19,10 @@ For instance groups, a host's `mac_address` or `guid` narrows a `k0rdent_file_st
 ## Example Usage
 
 ```terraform
+# Replace each `k0rdent_instance_group.trainers` reference with your instance
+# group resource address. The worker lookup uses the cluster from the
+# `k0rdent_kubernetes_cluster` resource example.
+#
 # The hosts one instance group holds, and a file store grant narrowed to one
 # host's Ethernet interface.
 data "k0rdent_instances" "trainers" {

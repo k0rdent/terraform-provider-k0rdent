@@ -20,6 +20,7 @@ Use it to see which accounts exist, what roles each holds, and whether it's stil
 
 ```terraform
 # Service accounts in an organization and its projects, and the roles each holds.
+# The caller needs the `iam-admin` role on the organization.
 
 data "k0rdent_service_accounts" "all" {
   organization_id = "org-ml-platform"

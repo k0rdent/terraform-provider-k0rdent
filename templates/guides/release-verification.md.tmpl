@@ -26,7 +26,8 @@ Save this block as `signing-key.asc` beside the downloads.
 
 Run this block in Bash with GPG and GNU `sha256sum`. Set `version` and
 `platform` to match the archive you downloaded. Repeat for each platform
-you mirror. Each archive must report `OK`.
+you mirror. Each archive must report `OK`. On macOS, install GNU coreutils and use `gsha256sum` in place of
+`sha256sum`.
 
 ```bash
 (

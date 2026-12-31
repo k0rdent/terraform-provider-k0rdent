@@ -1,3 +1,5 @@
+# The cluster is the one from the k0rdent_kubernetes_cluster resource example.
+#
 # Includes networks a cluster made for itself. Those have a `cluster_id` and
 # can't be managed.
 data "k0rdent_networks" "all" {

@@ -206,6 +206,16 @@ limit.
 **Plan and refresh time.** See [performance](performance.md). The supported
 limit is 1,000 resources in one configuration.
 
+## Growing one node pool and shrinking another in one apply
+
+If one plan grows a cluster's node pool and shrinks another, the provider
+grows first and shrinks once the platform reports the growth as finished. If
+the platform reports that but the new servers aren't there, the shrink still
+runs, and the cluster ends up with fewer servers than before.
+
+If you need the new servers before you give up the old ones, use two applies.
+Grow the first pool, check its node count, then shrink the other one.
+
 ## A list read while objects are deleted
 
 The platform pages its lists of projects, organizations, roles, service

@@ -15,6 +15,6 @@ output "vlan" {
 check "network_is_ours_to_manage" {
   assert {
     condition     = data.k0rdent_network.training.cluster_id == null
-    error_message = "training-fabric was provisioned by cluster ${data.k0rdent_network.training.cluster_id} and cannot be managed through the provider."
+    error_message = "Cluster ${coalesce(data.k0rdent_network.training.cluster_id, "unknown")} provisioned training-fabric. The k0rdent_network resource can't manage cluster-owned networks."
   }
 }
