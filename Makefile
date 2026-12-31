@@ -81,7 +81,7 @@ sdk-gates: ## List the SDK release checks for TREE=<sha>
 	  '  FORMAL_TLA_JAR="$$JAR" JAVA_BIN="$$JAVA" go test ./formal/... -count=1 -v -timeout 15m' \
 	  '  Run the human-facing checker on the public text and review the commit messages.' \
 	  '' 'First computer' \
-	  '  Use Terraform 1.15.5, 1.16.7, 1.17.3 and the 1.15.8 control, plus OpenTofu 1.12.13 and 1.13.11.' \
+	  '  Use Terraform 1.15.5, 1.16.7, 1.17.3 and the 1.15.8 control, plus OpenTofu 1.12.15 and 1.13.13.' \
 	  '  Put each verified CLI on PATH in turn and set CLI to terraform or tofu.' \
 	  '  make test-fake-lifecycle test-fake-plan-quality test-fake-upgrade TF_BIN="$$CLI" UPGRADE_CLIS="$$CLI" PREVIOUS=v0.1.0' \
 	  '  Set TESTACC_ATTRIBUTE_RECORD=1 on Terraform 1.15.5 and compare the record with ci/tested-resource-attributes.tsv.' \

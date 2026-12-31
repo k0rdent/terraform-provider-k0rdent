@@ -243,7 +243,7 @@ With a data source in the configuration,
 `terraform plan -refresh-only -detailed-exitcode` can exit 2 although it prints
 "No changes". That's Terraform's behavior, not the provider's. Terraform 1.15.5,
 1.16.7 and 1.17.3 do it even in a configuration that has only a
-`terraform_remote_state` data source. OpenTofu 1.12.13 and 1.13.11 exit 0 there.
+`terraform_remote_state` data source. OpenTofu 1.12.15 and 1.13.13 exit 0 there.
 
 If a pipeline uses this command to find drift, let it read the changes that the
 plan lists, and not only the exit code.

@@ -128,7 +128,7 @@ whose [create failed](#when-the-object-has-failed) does get a row.
   kept the same way.
 - **A second interrupt or SIGTERM arrived before Terraform finished stopping.**
   Terraform exits at once, so an object can be left with no row at any of
-  these points. OpenTofu 1.13.11 can need a third. GNU `timeout`
+  these points. OpenTofu 1.13.13 can need a third. GNU `timeout`
   directly in front of `terraform` sends it two SIGTERMs, so add
   `--foreground`, which sends one. Leave `--foreground` off when `timeout`
   runs a script, because then only the script gets the signal and Terraform

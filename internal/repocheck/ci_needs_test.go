@@ -397,7 +397,7 @@ func TestCIAcceptanceRunsAllPinnedVersions(t *testing.T) {
 	}
 	tofu := slices.Clone(jobs["testacc-opentofu"].Strategy.Matrix.Tofu)
 	slices.Sort(tofu)
-	if want := []string{"1.12.13", "1.13.11"}; !slices.Equal(tofu, want) {
+	if want := []string{"1.12.15", "1.13.13"}; !slices.Equal(tofu, want) {
 		t.Errorf("OpenTofu acceptance versions = %v, want %v", tofu, want)
 	}
 }

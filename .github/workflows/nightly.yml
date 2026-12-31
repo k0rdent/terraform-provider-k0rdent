@@ -35,7 +35,7 @@ jobs:
       matrix:
         cli: [terraform, tofu]
     env:
-      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/${{ matrix.cli == 'terraform' && 'terraform-1.17.3' || 'tofu-1.13.11' }}
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/${{ matrix.cli == 'terraform' && 'terraform-1.17.3' || 'tofu-1.13.13' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -58,7 +58,7 @@ jobs:
       - name: Install the pinned OpenTofu
         if: matrix.cli == 'tofu'
         env:
-          TOFU_VERSION: "1.13.11"
+          TOFU_VERSION: "1.13.13"
         run: make install-cli
       - name: demo
         env:
