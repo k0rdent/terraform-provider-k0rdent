@@ -396,7 +396,8 @@ type cluster struct {
 	replacementIncomplete   bool
 	legacyTimeoutEventStage bool
 
-	nodeLocalTaints map[string][]fakeTaint
+	nodeTaintEdits map[string]nodeTaintEdit
+	peeringProbe   string
 
 	kubeconfigReads  int // kubeconfig reads since the cluster became active
 	kubeconfigIssued bool

@@ -519,9 +519,10 @@ func TestReviewPreserveKeptRun(t *testing.T) {
 // kubernetes resources from state and destroys the cluster alone. When that
 // fails too, the result says the cluster may still exist.
 func TestStorageCleansUpWithoutTheKubeconfig(t *testing.T) {
+	example := readText("../../examples/live/storage/main.tf")
 	for _, targeted := range []string{"ok", "fail"} {
 		repo := t.TempDir()
-		write(t, filepath.Join(repo, "examples/live/storage/main.tf"), "")
+		write(t, filepath.Join(repo, "examples/live/storage/main.tf"), example)
 		bin, calls := t.TempDir(), t.TempDir()
 		stub(t, bin, "go", `case "$1" in env) echo test ;; build) while [ $# -gt 0 ]; do [ "$1" = -o ] && { : > "$2"; break; }; shift; done ;; esac`)
 		tf := stub(t, bin, "tf", `echo "$*" >> "`+calls+`/argv"

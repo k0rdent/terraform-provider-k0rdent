@@ -42,7 +42,9 @@ func (r *pipelineRecorder) editAndRecord(resp *http.Response) (*pipelineResponse
 		index = len(r.rows) - 1
 	}
 	r.rows[index].status = resp.StatusCode
-	r.recordCreatedUID(resp)
+	if err := realapi.RecordSweepCreateAnswer(resp); err != nil {
+		r.reportLostCreate(err)
+	}
 	uid, err := r.recordAcceptedCreate(resp, r.rows[index])
 	if err != nil {
 		return nil, err
@@ -136,21 +138,20 @@ func readPipelineResponseBody(resp *http.Response) ([]byte, error) {
 	return decoded, errors.Join(err, body.Close())
 }
 
-// recordCreatedUID records the UID from each create response for the sweep,
-// even if the runner never receives the response.
-func (r *pipelineRecorder) recordCreatedUID(resp *http.Response) {
+func pipelineSweepList(upstream *url.URL) realapi.SweepList {
 	list := hardwareSweepList(os.Getenv(provider.EnvVar("ENDPOINT")))
-	upstream := resp.Request.URL
 	if target, err := url.Parse(list.Endpoint); err != nil ||
 		!strings.EqualFold(target.Scheme, upstream.Scheme) || !strings.EqualFold(target.Host, upstream.Host) {
 		list.Endpoint = ""
 	}
-	if err := realapi.RecordCreate(list, resp); err != nil {
-		if r.lost != nil {
-			r.lost(err)
-		} else {
-			log.Printf("the sweep won't know what this create made: %v", err)
-		}
+	return list
+}
+
+func (r *pipelineRecorder) reportLostCreate(err error) {
+	if r.lost != nil {
+		r.lost(err)
+	} else {
+		log.Printf("the sweep won't know what this create made: %v", err)
 	}
 }
 

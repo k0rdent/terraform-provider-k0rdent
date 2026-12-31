@@ -15,9 +15,46 @@ type PoolWalkthroughLayout struct {
 	Grown                          int
 	Baseline, Create, Grow         int64
 	Skip, GrowSkip                 string
+	// FromZero empties the primary pool and grows it back to Grown, because no
+	// worker pool of the type can hold two nodes.
+	FromZero bool
+}
+
+func (l PoolWalkthroughLayout) initialCounts() map[string]int {
+	counts := map[string]int{l.Primary: l.Initial}
+	if l.Control != "" {
+		counts[l.Control] = 1
+	}
+	if l.Secondary != "" {
+		counts[l.Secondary] = l.Second
+	}
+	return counts
 }
 
 func (l PoolWalkthroughLayout) Peak() int64 { return max(l.Baseline, l.Create, l.Grow) }
+
+// OrGrowthFromZero shows the growth from zero to one on a cluster type whose worker
+// pools hold one node at most. Any pool with room for two leaves the layout as it is.
+func (l PoolWalkthroughLayout) OrGrowthFromZero(pools []k0rdent.ClusterTypeNodePool) PoolWalkthroughLayout {
+	if l.Primary == "" || l.Grown != 0 || l.Initial != 1 {
+		return l
+	}
+	for _, p := range pools {
+		if p.Role == k0rdent.NodePoolRoleWorker && (poolFits(p, 2) || p.Id == l.Primary && poolMinimum(p) > 0) {
+			return l
+		}
+	}
+	l.FromZero, l.Grown, l.Grow, l.GrowSkip = true, 1, l.Create, ""
+	return l
+}
+
+// grownFrom is the primary pool's size right before the growth.
+func (l PoolWalkthroughLayout) grownFrom() int {
+	if l.FromZero {
+		return 0
+	}
+	return l.Initial
+}
 
 // MachineNeeds gives the most machines of each type the full walkthrough
 // needs in any one of its baseline, create and growth steps.
@@ -85,13 +122,18 @@ func baselinePools(pools []k0rdent.ClusterTypeNodePool) (map[string]int, string)
 		}
 	}
 	if host == "" {
-		for _, p := range pools {
-			if poolFits(p, 1) {
-				return counts, p.Id
-			}
-		}
+		host = firstPoolForHost(pools)
 	}
 	return counts, host
+}
+
+func firstPoolForHost(pools []k0rdent.ClusterTypeNodePool) string {
+	for _, p := range pools {
+		if poolFits(p, 1) {
+			return p.Id
+		}
+	}
+	return ""
 }
 
 func baselinePeak(pools []k0rdent.ClusterTypeNodePool, counts map[string]int, host string, cluster, hosts bool) int64 {

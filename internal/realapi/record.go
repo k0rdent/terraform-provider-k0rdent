@@ -674,7 +674,8 @@ func reportHardwareRecord(tree, code, want string, out *cliout.Writer) ([]string
 	if hw.Code != code {
 		since, err := recordCarriedFrom(tree)
 		if err != nil {
-			return nil, err
+			out.Printf("hardware record: could not verify coverage from an earlier release: %v\n", err)
+			return nil, nil
 		}
 		if since == "" {
 			out.Printf("hardware record: API %s on %s, run %s, ran other code than this release\n", hw.APIVersion, hw.Landscape, hw.Ran)

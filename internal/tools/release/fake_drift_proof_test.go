@@ -93,17 +93,17 @@ func TestJudgingUsesTheIDFromTheHardwareCommand(t *testing.T) {
 	}
 	d.do["REST_HARDWARE_SETUP_TEST_BINARY"] = binary
 	d.do["TF_BIN"] = tf
-	d.do["REAL_API_VERSION"] = "v1.3.2"
+	d.do["REAL_API_VERSION"] = d.progress.Receipt.APIVersion
 	d.do["REAL_API_CLUSTER_TYPE"] = "type"
 	d.do["K0RDENT_CLIENT_ID"] = "fixture"
 	d.do["K0RDENT_CLIENT_SECRET"] = "fixture"
 	recordRestForJudge(t, d, "REAL_API_KUBE_CONTEXT= REAL_API_HEARTBEAT=invalid "+
 		"\"$REST_HARDWARE_SETUP_TEST_BINARY\" -test.run='^TestRestHardwareSetupHelper$' || exit $?\n")
 	dirs, err := os.ReadDir(filepath.Join(s.dir, ".real-api", "hardware"))
-	if err != nil || len(dirs) != 1 || !dirs[0].IsDir() {
-		t.Fatalf("want one hardware run directory, got %v, %v", dirs, err)
+	if err != nil || len(dirs) != 2 || dirs[0].Name() != "h.lock" || !dirs[0].Type().IsRegular() || !dirs[1].IsDir() {
+		t.Fatalf("want the lock file and one hardware run directory, got %v, %v", dirs, err)
 	}
-	id := dirs[0].Name()
+	id := dirs[1].Name()
 	s.write(t, hardwareRecordFixture, fmt.Sprintf(`{"runs":[{"id":%q,"fake_drift":"PASS"}]}`, id))
 	assertJudgeWritesReceipt(t, d, s, id)
 }

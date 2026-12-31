@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"os/exec"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
@@ -19,6 +17,11 @@ const unreadyCreateReason = "The cluster didn't become ready. The platform confi
 
 func (d *hardwareReleaseDriver) failedCommand(ctx context.Context, step releaseStep, log io.ReadSeeker, cause error) error {
 	failure := errors.Join(previousReleaseFailure(ctx, step, log, cause), quotaRefusalIn(log))
+	if step.Step == stepRest || step.Step == stepUpgradeWalkthroughs {
+		if fileStoreErr := walkthroughFileStoreFailure(ctx, log, cause, failure); fileStoreErr != nil {
+			return fileStoreErr
+		}
+	}
 	if step.Step == stepStorage {
 		if left := d.storageVolumeFailure(ctx, log, cause, failure); left != nil {
 			return errors.Join(failure, left)
@@ -76,10 +79,7 @@ func recordedClusterGone(ctx context.Context, api *k0rdent.ClientWithResponses, 
 			continue
 		}
 		found = true
-		_, err := behavior.Call[k0rdent.Cluster](ctx, behavior.DefaultRetryPolicy(), http.MethodGet, "getCluster", func(ctx context.Context) (*http.Response, error) {
-			return api.GetCluster(ctx, o.Region, o.Project, o.ID, nil)
-		}, http.StatusOK)
-		if !errors.Is(err, k0rdent.ErrNotFound) {
+		if realapi.ConfirmServerHolderGone(ctx, api, o) != nil {
 			return false
 		}
 	}

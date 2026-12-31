@@ -49,6 +49,9 @@ type proofStepFixture struct {
 	Status             string `json:"status"`
 	Reason             string `json:"reason,omitempty"`
 	PoolGrowth         string `json:"pool_growth,omitempty"`
+	GrowthShown        string `json:"growth_shown,omitempty"`
+	ClearedTaint       string `json:"cleared_taint,omitempty"`
+	ClusterTypeUpgrade string `json:"cluster_type_upgrade,omitempty"`
 	FakeDrift          string `json:"fake_drift,omitempty"`
 	WaitingForHardware bool   `json:"waiting_for_hardware,omitempty"`
 }
@@ -65,7 +68,7 @@ func proofFixtures() (proofRecordFixture, proofRecordFixture) {
 		{"terraform/1.15.5", "pipeline-early-deletes"},
 		{"terraform/1.15.5", "sweep"},
 	} {
-		hardware.Steps = append(hardware.Steps, proofStepFixture{CLI: step[0], Step: step[1], Status: "passed", PoolGrowth: fixtureGrowth(step[1]), FakeDrift: fixtureGrowth(step[1])})
+		hardware.Steps = append(hardware.Steps, proofStepFixture{CLI: step[0], Step: step[1], Status: "passed", PoolGrowth: fixtureGrowth(step[1]), GrowthShown: fixtureShown(step[1]), ClusterTypeUpgrade: fixtureGrowth(step[1]), ClearedTaint: fixtureCleared(step[1]), FakeDrift: fixtureGrowth(step[1])})
 	}
 	for _, cli := range []string{"terraform/1.15.5", "terraform/1.16.7", "terraform/1.17.2", "tofu/1.12.13", "tofu/1.13.11"} {
 		for _, step := range []string{"verify", "upgrade", "pipeline", "TestAccPipeline_CreateFails/adopt-destroy", "TestAccPipeline_CreateFails/replace-destroy"} {

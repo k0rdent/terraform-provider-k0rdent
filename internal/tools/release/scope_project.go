@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
@@ -25,19 +26,48 @@ func (d *hardwareReleaseDriver) prepareScopeProject(ctx context.Context, kind bo
 		if project == d.do["K0RDENT_PROJECT"] {
 			return fmt.Errorf("set %s to a second authorized project in the same region", pipelineScopeProject)
 		}
-		return nil
+		return d.checkSuppliedScopeProject(ctx, project, kind)
 	}
+	project, err := realapi.PrepareScopeProject(ctx, d.scopeProjectEnvironment(kind))
+	if err != nil {
+		return fmt.Errorf("cannot provision the token-scope project: %w. Use an organization credential with organizations-admin and cross-project compute read access, or set %s to a second authorized project in the same region", err, pipelineScopeProject)
+	}
+	d.scopeProject = project
+	return nil
+}
+
+func (d *hardwareReleaseDriver) scopeProjectEnvironment(kind bool) env {
 	environment := maps.Clone(d.do)
 	if kind {
 		environment["K0RDENT_CLIENT_ID"] = environment["REAL_API_ORG_CLIENT_ID"]
 		environment["K0RDENT_CLIENT_SECRET"] = environment["REAL_API_ORG_CLIENT_SECRET"]
 		environment["K0RDENT_API_KEY"] = ""
 	}
-	project, err := realapi.PrepareScopeProject(ctx, environment)
-	if err != nil {
-		return fmt.Errorf("cannot provision the token-scope project: %w. Use an organization credential with organizations-admin and cross-project compute read access, or set %s to a second authorized project in the same region", err, pipelineScopeProject)
+	return environment
+}
+
+func (d *hardwareReleaseDriver) checkSuppliedScopeProject(ctx context.Context, project string, kind bool) error {
+	region := d.do["K0RDENT_REGION"]
+	account := "the run's service account"
+	getClient := d.client
+	if kind {
+		account = "the kind organization service account"
+		getClient = func() (*k0rdent.ClientWithResponses, error) {
+			return hardwareCapacityAPI(d.scopeProjectEnvironment(true))
+		}
 	}
-	d.scopeProject = project
+	message := fmt.Sprintf("set %s to a second project that %s can read in region %s", pipelineScopeProject, account, region)
+	api, err := getClient()
+	if err != nil {
+		return fmt.Errorf("%s. Check the API endpoint and service account settings", message)
+	}
+	page, err := api.ListClustersWithResponse(ctx, region, project, &k0rdent.ListClustersParams{Limit: new(k0rdent.Limit(1))})
+	if err != nil {
+		return fmt.Errorf("%s. The cluster read failed", message)
+	}
+	if page.JSON200 == nil {
+		return fmt.Errorf("%s. The cluster read returned HTTP %d", message, page.StatusCode())
+	}
 	return nil
 }
 

@@ -798,6 +798,11 @@ func TestHardwareSweepRetriesFailedTeardown(t *testing.T) {
 			want: "GET active, DELETE 204, GET failed, DELETE 409, GET failed, DELETE 204, GET 404",
 		},
 		{
+			name: "first teardown resumes after retry conflict", reads: []sweepReadStep{active, failed, deleting, failed, {}},
+			replies: []sweepReply{accepted, conflict},
+			want:    "GET active, DELETE 204, GET failed, DELETE 409, GET deleting, GET failed, DELETE 204, GET 404",
+		},
+		{
 			name: "cancelled create", reads: []sweepReadStep{{state: "creating"}, {state: "creating"}, failed, deleting, {}},
 			replies: []sweepReply{accepted, conflict},
 			want:    "GET creating, DELETE 204, GET creating, GET failed, DELETE 409, GET deleting, GET 404",

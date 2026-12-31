@@ -1,0 +1,156 @@
+# Local Path Provisioner v0.0.32 deployment and RBAC, scoped to this run.
+# https://github.com/rancher/local-path-provisioner/tree/v0.0.32
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: INSTALL_NAME
+  labels:
+    pod-security.kubernetes.io/enforce: privileged # Volume helpers mount node-local directories.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: INSTALL_NAME
+  namespace: INSTALL_NAME
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: INSTALL_NAME
+  namespace: INSTALL_NAME
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, create, patch, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: INSTALL_NAME
+rules:
+  - apiGroups: [""]
+    resources: [nodes, persistentvolumeclaims, configmaps, pods, pods/log]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get, list, watch, create, patch, update, delete]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: INSTALL_NAME
+  namespace: INSTALL_NAME
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: INSTALL_NAME
+subjects:
+  - kind: ServiceAccount
+    name: INSTALL_NAME
+    namespace: INSTALL_NAME
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: INSTALL_NAME
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: INSTALL_NAME
+subjects:
+  - kind: ServiceAccount
+    name: INSTALL_NAME
+    namespace: INSTALL_NAME
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: INSTALL_NAME
+  namespace: INSTALL_NAME
+data:
+  config.json: |-
+    {"nodePathMap":[{"node":"DEFAULT_PATH_FOR_NON_LISTED_NODES","paths":["/opt/local-path-provisioner"]}]}
+  setup: |-
+    #!/bin/sh
+    set -eu
+    mkdir -m 0777 -p "$VOL_DIR"
+  teardown: |-
+    #!/bin/sh
+    set -eu
+    rm -rf "$VOL_DIR"
+  helperPod.yaml: |-
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: helper-pod
+    spec:
+      automountServiceAccountToken: false
+      tolerations:
+        - key: node.kubernetes.io/disk-pressure
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: helper-pod
+          image: HELPER_IMAGE
+          imagePullPolicy: IfNotPresent
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: INSTALL_NAME
+  namespace: INSTALL_NAME
+spec:
+  replicas: 1
+  minReadySeconds: 3
+  selector:
+    matchLabels:
+      app: INSTALL_NAME
+  template:
+    metadata:
+      labels:
+        app: INSTALL_NAME
+    spec:
+      serviceAccountName: INSTALL_NAME
+      containers:
+        - name: provisioner
+          image: PROVISIONER_IMAGE
+          imagePullPolicy: IfNotPresent
+          command:
+            - local-path-provisioner
+            - start
+            - --config
+            - /etc/config/config.json
+            - --configmap-name
+            - INSTALL_NAME
+            - --service-account-name
+            - INSTALL_NAME
+            - --provisioner-name
+            - walkthrough.example.com/INSTALL_NAME
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CONFIG_MOUNT_PATH
+              value: /etc/config/
+          volumeMounts:
+            - name: config
+              mountPath: /etc/config/
+      volumes:
+        - name: config
+          configMap:
+            name: INSTALL_NAME
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: INSTALL_NAME
+provisioner: walkthrough.example.com/INSTALL_NAME
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer

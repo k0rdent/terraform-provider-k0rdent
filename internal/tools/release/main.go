@@ -25,7 +25,7 @@ func run(args []string, e env, stdout, stderr io.Writer) int {
 
 func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 	if len(args) == 0 {
-		stderr.Println("usage: release tag|registry-install|proof|proof-commit|record-binaries|artifacts|signatures|signing-reminder|hardware|hardware-quota|kind|kind-pipeline-fixture ...")
+		stderr.Println("usage: release tag|registry-install|proof|proof-commit|record-binaries|artifacts|signatures|signing-reminder|hardware|hardware-quota|hardware-sweep-review|kind|kind-pipeline-fixture ...")
 		return 2
 	}
 	switch args[0] {
@@ -55,6 +55,8 @@ func releaseCheckSubcommand(args []string, e env, stdout, stderr *cliout.Writer)
 		return runReleaseCheck(args, e, stdout, stderr, startHardwareRelease)
 	case "hardware-quota":
 		return runReleaseCheck(args, e, stdout, stderr, showQuota)
+	case "hardware-sweep-review":
+		return reviewHardwareSweep(args[1:], e, stdout, stderr)
 	case "kind":
 		return runReleaseCheck(args, e, stdout, stderr, startKindRelease)
 	case "kind-api-check":

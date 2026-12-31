@@ -32,7 +32,8 @@ func TestHardwareRepeatsTerraformReads(t *testing.T) {
 				t.Fatal(err)
 			}
 			write(t, filepath.Join(dir, "first"), tc.first)
-			script := `if [ ! -e called ] || [ -e always ]; then
+			script := `if [ "$1" = show ] && [ -e show ]; then cat show; exit 0; fi
+if [ ! -e called ] || [ -e always ]; then
   touch called
   cat first
   exit 1
@@ -44,6 +45,10 @@ exit 0`
 			r := &tfRun{o: newOutput(io.Discard, io.Discard), dir: side, results: filepath.Join(dir, "results"),
 				bin:      testTerraformCLI(t, stub(t, t.TempDir(), "tf", script)),
 				hardware: true, readRetry: retryWindow{limit: 300 * time.Millisecond, pause: 5 * time.Millisecond}}
+			if tc.name == "late VPC" {
+				write(t, filepath.Join(dir, "show"), retryVPCState)
+				r.env = retryVPCEnvironment(t, 200)
+			}
 			step := fullEverything + "-apply"
 			err := r.step(t.Context(), step, dir, tc.action)
 			if (err == nil) != tc.pass {

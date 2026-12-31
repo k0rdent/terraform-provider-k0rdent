@@ -105,6 +105,15 @@ type releaseProofRow struct {
 	Status     string `json:"status"`
 	Reason     string `json:"reason,omitempty"`
 	PoolGrowth string `json:"pool_growth,omitempty"`
+	// ClusterTypeUpgrade is rest's in-place upgrade verdict.
+	ClusterTypeUpgrade string `json:"cluster_type_upgrade,omitempty"`
+	// GrowthShown is the growth that rest showed, growthBeside or growthFromZero.
+	GrowthShown string `json:"growth_shown,omitempty"`
+	// ClearedTaint is taintStayedAway, taintPutBack, or taintUnproven.
+	ClearedTaint string `json:"cleared_taint,omitempty"`
+	// WorkerMaximum is the most nodes any worker pool of the cluster type holds. Only
+	// a growth from zero records it, and only a maximum of one allows that growth.
+	WorkerMaximum int64 `json:"worker_maximum,omitempty"`
 	// FakeDrift is the verdict on the recordings that rest made. It never
 	// changes Status, and a release needs both.
 	FakeDrift          string `json:"fake_drift,omitempty"`
@@ -186,7 +195,7 @@ func verifyReleaseProof(commit, dir, tag string, clis []string, read proofReceip
 }
 
 func (r releaseReceipt) releaseNotes() string {
-	return r.kindNotes() + r.Override.releaseNotes() + extraNotes(r.Extra)
+	return r.kindNotes() + r.growthNotes() + r.clearedTaintNotes() + r.clusterTypeUpgradeNotes() + r.Override.releaseNotes() + extraNotes(r.Extra)
 }
 
 var workflowHeaders = regexp.MustCompile(`(?m)^([a-zA-Z0-9_-]+):[^\r\n]*`)
@@ -429,6 +438,20 @@ func decodeProofJSON(data []byte, value any) error {
 	return nil
 }
 
+// verifyRest checks what the hardware step rest has to show besides its status.
+func (r releaseProofRow) verifyRest() error {
+	if r.PoolGrowth != proofPassed {
+		return fmt.Errorf("hardware receipt lacks a pass for %s", testmatrix.HardwarePoolGrowth)
+	}
+	if err := errors.Join(r.verifyGrowthShown(), r.verifyClearedTaint(), r.verifyClusterTypeUpgrade()); err != nil {
+		return err
+	}
+	if r.FakeDrift != proofPassed {
+		return fmt.Errorf("%w. It says %q", errFakeDriftUnproven, r.FakeDrift)
+	}
+	return nil
+}
+
 func verifyReceiptSteps(environment string, rows []releaseProofRow, required []releaseStep, acceptWait bool) error {
 	seen := make(map[releaseStep]bool, len(required))
 	for _, row := range rows {
@@ -442,11 +465,10 @@ func verifyReceiptSteps(environment string, rows []releaseProofRow, required []r
 		if err := verifyReceiptStatus(environment, row, acceptWait); err != nil {
 			return err
 		}
-		if environment == proofHardware && row.Step == stepRest && row.PoolGrowth != proofPassed {
-			return fmt.Errorf("hardware receipt lacks a pass for %s", testmatrix.HardwarePoolGrowth)
-		}
-		if environment == proofHardware && row.Step == stepRest && row.FakeDrift != proofPassed {
-			return fmt.Errorf("%w. It says %q", errFakeDriftUnproven, row.FakeDrift)
+		if environment == proofHardware && row.Step == stepRest {
+			if err := row.verifyRest(); err != nil {
+				return err
+			}
 		}
 		seen[key] = true
 	}

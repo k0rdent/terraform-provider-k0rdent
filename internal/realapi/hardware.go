@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -36,10 +35,12 @@ var hwSwitchResources = map[string][]string{
 
 type hwRun struct {
 	o                                          *output
-	id, dir, results, lock                     string
+	id, dir, results                           string
+	lock                                       *os.File
 	endpoint, host, clientID, secret           string
 	region, project, clusterType               string
 	clusterVersion                             string
+	upgradeSelected                            bool
 	preflightRetry                             retryWindow
 	label, api, apiSource, want, fake, code    string
 	off, onSwitches                            []string
@@ -56,6 +57,7 @@ type hwRun struct {
 	hostPool                                   string
 	baselineFallback, groupGrows, noWorkerPool bool
 	r                                          *tfRun
+	checkFileStoreFailure                      bool
 }
 
 const (
@@ -263,10 +265,28 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 }
 
 func (hw *hwRun) unlock() {
-	if hw.lock != "" {
-		_ = os.Remove(filepath.Join(hw.lock, "pid"))
-		_ = os.Remove(hw.lock)
+	if hw.lock != nil {
+		_ = hw.lock.Close()
+		hw.lock = nil
 	}
+}
+
+var errHardwareLocked = errors.New("hardware lock held")
+
+func openHardwareLock(path, host string) (*os.File, error) {
+	// The file stays so each run locks the same inode. Closing it, including
+	// when the process is killed, releases the lock.
+	f, err := openHardwareLockFile(path)
+	if err != nil {
+		if errors.Is(err, errHardwareLocked) {
+			return nil, fail("another hardware run against %s holds %s", host, path)
+		}
+		if info, statErr := os.Lstat(path); statErr == nil && info.IsDir() {
+			return nil, fail("an older hardware runner uses the lock directory %s. After that runner stops, remove the pid file and lock directory, then rerun the hardware check", path)
+		}
+		return nil, fmt.Errorf("lock hardware run: %w", err)
+	}
+	return f, nil
 }
 
 func (hw *hwRun) setup(repo string, bin execpath.TerraformCLI) (time.Duration, error) {
@@ -274,7 +294,7 @@ func (hw *hwRun) setup(repo string, bin execpath.TerraformCLI) (time.Duration, e
 		return 0, err
 	}
 	hw.start = time.Now()
-	hw.id = fmt.Sprintf("rapi-hw-%d", time.Now().Unix()%1000000)
+	hw.id = fmt.Sprintf("rapi-hw-%d", time.Now().Unix())
 	if err := privateDir(filepath.Join(repo, realAPIDir)); err != nil {
 		return 0, err
 	}
@@ -283,13 +303,11 @@ func (hw *hwRun) setup(repo string, bin execpath.TerraformCLI) (time.Duration, e
 		return 0, fail("could not make %s: %v", hw.dir, err)
 	}
 	lock := filepath.Join(repo, realAPIDir, "hardware", hw.host+".lock")
-	if err := os.Mkdir(lock, 0o700); err != nil {
-		return 0, fail("another hardware run against %s holds %s (pid %s). If none is running, remove the directory", hw.host, lock, strings.TrimSpace(readText(filepath.Join(lock, "pid"))))
+	file, lockErr := openHardwareLock(lock, hw.host)
+	if lockErr != nil {
+		return 0, lockErr
 	}
-	hw.lock = lock
-	if err := os.WriteFile(filepath.Join(hw.lock, "pid"), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
-		return 0, err
-	}
+	hw.lock = file
 	hw.results = filepath.Join(hw.dir, "results.txt")
 	hw.recordSays = "no record written: the run didn't finish"
 	if err := os.WriteFile(hw.results, fmt.Appendf(nil, "k0rdent AI Terraform provider: real-API check on hardware\nrun:          %s\ndate:         %s\nlandscape:    %s (%s)\napi version:  %s, %s. The provider tracks %s\nwhere:        region %s, project %s, cluster type %s\nswitches on:  %s\nprovider:     %s\n\n",
@@ -316,7 +334,7 @@ func (hw *hwRun) setup(repo string, bin execpath.TerraformCLI) (time.Duration, e
 		return 0, err
 	}
 	hw.r = &tfRun{o: hw.o, bin: bin, results: hw.results, heartbeat: heartbeat, ownGroup: true, hardware: true,
-		lost: map[string]bool{}, readRetry: retryWindow{limit: wait}}
+		lost: map[string]bool{}, readRetry: retryWindow{limit: wait}, hardwareLock: hw.lock}
 	hw.r.creates = &createGuard{api: hw.reader, region: hw.region, project: hw.project, unread: wait, pause: createPause, say: hw.o.warn,
 		ours: func(id string) bool { return strings.HasPrefix(id, hw.id) }}
 	return pace, nil
@@ -340,27 +358,40 @@ func (hw *hwRun) execute(ctx context.Context, repo string, bin execpath.Terrafor
 		return err
 	}
 	side := hw.runners(t)
-	fakeErr := hw.fakeHalf(ctx, repo, t, side, &servers)
-	if errors.Is(fakeErr, errStopped) {
-		return fakeErr
+	upgrade := os.Getenv(HardwareVersionUpgrade) == "1"
+	var fakeErr error
+	if !upgrade {
+		fakeErr = hw.fakeHalf(ctx, repo, t, side, &servers)
+		if errors.Is(fakeErr, errStopped) {
+			return fakeErr
+		}
 	}
-	o.step("The landscape: look/ and full-everything on " + hw.host)
-	land, err := startRecorder(ctx, t.drift, filepath.Join(hw.dir, "real.ndjson.log"), hw.endpoint, filepath.Join(hw.dir, "real.ndjson"))
-	if err != nil {
-		return errors.Join(fakeErr, err)
+	realErr := hw.realHalf(ctx, repo, t, side, &servers, pace)
+	// The fake exercises the upgrade only if the landscape could select a pair.
+	if upgrade && !errors.Is(realErr, errStopped) && ctx.Err() == nil {
+		fakeErr = hw.fakeHalf(ctx, repo, t, side, &servers)
 	}
-	servers = append(servers, land)
-	realRunner := side("real", land.url, hw.clientID, hw.secret, pace)
-	realRunner.sweepEndpoint = land.upstream
-	if hw.land, err = hw.lateReads(hw.pools); err != nil {
-		return errors.Join(fakeErr, err)
-	}
-	realErr := walkthroughs(ctx, realRunner, repo, hwReal, hw)
+	hw.checkFileStoreFailure = fakeErr == nil && (realErr == nil || onlyWalkthroughStoreExits(realErr))
 	if err := errors.Join(fakeErr, realErr); err != nil {
-		hw.r.result("SKIP", stepFakeDrift, "a walkthrough didn't finish. Both recordings stay in "+hw.dir)
+		hw.r.result("SKIP", stepFakeDrift, "a walkthrough didn't finish. Results stay in "+hw.dir)
 		return err
 	}
 	return hw.compareAndRecord(ctx, repo, t.drift, bin)
+}
+
+func (hw *hwRun) realHalf(ctx context.Context, repo string, t tools, side runnerFor, servers *[]*server, pace time.Duration) error {
+	hw.o.step("The landscape: look/ and full-everything on " + hw.host)
+	land, err := startRecorder(ctx, t.drift, filepath.Join(hw.dir, "real.ndjson.log"), hw.endpoint, filepath.Join(hw.dir, "real.ndjson"))
+	if err != nil {
+		return err
+	}
+	*servers = append(*servers, land)
+	realRunner := side("real", land.url, hw.clientID, hw.secret, pace)
+	realRunner.sweepEndpoint = land.upstream
+	if hw.land, err = hw.lateReads(hw.pools); err != nil {
+		return err
+	}
+	return walkthroughs(ctx, realRunner, repo, hwReal, hw)
 }
 
 type runnerFor func(name, endpoint, id, secret string, pace time.Duration) *tfRun
@@ -424,6 +455,9 @@ func (hw *hwRun) finish(ctx context.Context, servers []*server, err *error) {
 	hw.cleanup(ctx)
 	leftover := hw.reportPlannedLeftovers()
 	hw.summary(leftover != nil)
+	if ctx.Err() == nil && hw.checkFileStoreFailure && leftover == nil && !hw.claim && os.Getenv("REAL_API_KEEP") != "1" {
+		*err = errors.Join(*err, hw.reportFileStoreFailure(ctx))
+	}
 	if sig := stoppedBy(ctx); sig != nil {
 		*err = sig
 	}
@@ -527,6 +561,9 @@ func (hw *hwRun) recordBuild() map[string]string {
 		build["pool_metadata"] = "on"
 		if hw.layout.GrowSkip != "" {
 			build["pool_metadata_growth"] = "skipped, " + hw.layout.GrowSkip
+		}
+		if hw.layout.FromZero {
+			build["pool_metadata_growth"] = "0 to 1, because no worker pool can hold two nodes"
 		}
 	}
 	return build
@@ -703,6 +740,9 @@ func (hw *hwRun) preflightShareTypes(ctx context.Context, api *k0rdent.ClientWit
 	if EmptyShareTypeCatalog(page) {
 		hw.noShareTypes = true
 		hw.onSwitches = slices.DeleteFunc(hw.onSwitches, func(name string) bool { return name == "file_store" })
+		if hw.r != nil {
+			hw.r.result("SKIP", "file store", "storage not proven because the region reports zero share types")
+		}
 		hw.o.note("%s", UpgradeStorageSkip)
 		return nil
 	}

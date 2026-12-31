@@ -49,6 +49,8 @@ func runCommand(ctx context.Context, o *output, repo string, args []string) erro
 		return storageValidate(ctx, o, repo)
 	case "storage run":
 		return storageRun(ctx, o, repo)
+	case "storage hardware-class":
+		return prepareHardwareStorageClass(ctx, o, repo, args[2:])
 	default:
 		return runSingleCommand(ctx, o, repo, args)
 	}

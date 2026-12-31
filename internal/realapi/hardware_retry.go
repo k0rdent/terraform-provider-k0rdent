@@ -50,7 +50,7 @@ func (r *tfRun) runStep(ctx context.Context, name, sub string, action tfAction) 
 	log := filepath.Join(r.dir, name+".log")
 	for attempt := 1; ; attempt++ {
 		result := r.attemptStep(ctx, name, sub, action)
-		why := r.canRetryStep(action, result, log)
+		why := r.canRetryStep(ctx, sub, action, result, log)
 		if len(why) == 0 || ctx.Err() != nil {
 			return result, retryDetail(attempt-1, reasons)
 		}
@@ -81,14 +81,24 @@ func (r *tfRun) runStep(ctx context.Context, name, sub string, action tfAction) 
 	}
 }
 
-func (r *tfRun) canRetryStep(action tfAction, result stepAttempt, log string) []string {
+func (r *tfRun) canRetryStep(ctx context.Context, sub string, action tfAction, result stepAttempt, log string) []string {
 	exit, ok := result.err.(*exec.ExitError)
 	if !r.hardware || result.stopped || !ok || exit.ExitCode() <= 0 {
 		return nil
 	}
 	switch {
 	case action.operation == tfPlan, action.operation == tfDestroy, action.operation == tfApply && action.file == "":
-		return passingErrors(readText(log), action.operation != tfPlan)
+		raw := readText(log)
+		why := passingErrors(raw, action.operation != tfPlan)
+		if len(why) != 0 && action.operation == tfApply {
+			if needed := vpcRetryOwners(commandErrors(raw)); len(needed) != 0 {
+				if err := r.verifyVPCRetry(ctx, sub, log, needed); err != nil {
+					r.o.warn("could not verify the VPC delay before repeating Terraform: %v", err)
+					return nil
+				}
+			}
+		}
+		return why
 	}
 	return nil
 }

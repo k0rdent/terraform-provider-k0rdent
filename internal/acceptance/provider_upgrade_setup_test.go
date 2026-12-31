@@ -114,7 +114,7 @@ func setUpUpgrade(t *testing.T) (upgradeRun, bool) {
 		up.oneFull = true
 	}
 	up.omitted = up.coverageExceptions(t)
-	look := copyWalkthrough(t, up.walkthrough, "look", t.TempDir(), nil)
+	look := copyWalkthrough(t, up.walkthrough, "look", t.TempDir(), nil).paceUpgradeMints()
 	look.run("init", "-input=false")
 	pick := pickLook(look)
 	sshKey, secret := walkthroughSecrets(t)
@@ -497,7 +497,7 @@ func (up upgradeRun) runWalkthroughs(t *testing.T, cover func(*tfjson.State)) in
 // whichever release last installed, whatever happened.
 func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjson.State)) {
 	t.Helper()
-	w := copyWalkthrough(t, up.walkthrough, dir, up.workDir(t), upgradeEnv(dir))
+	w := copyWalkthrough(t, up.walkthrough, dir, up.workDir(t), upgradeEnv(dir)).paceUpgradeMints()
 	vars := up.vars(dir)
 	merged := up.oneFull && dir == "full-everything"
 	if merged {

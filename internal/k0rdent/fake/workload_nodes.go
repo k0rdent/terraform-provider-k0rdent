@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -22,14 +24,33 @@ type fakeWorkloadNode struct {
 	} `json:"spec"`
 }
 
+// nodeTaintEdit is what a client changed on a Node, apart from its pool's set.
+type nodeTaintEdit struct{ added, cleared []fakeTaint }
+
+func newNodeTaintEdit(pool, node []fakeTaint) nodeTaintEdit {
+	return nodeTaintEdit{added: taintsOutside(node, pool), cleared: taintsOutside(pool, node)}
+}
+
+func (e nodeTaintEdit) apply(pool []fakeTaint) []fakeTaint {
+	return append(taintsOutside(pool, e.cleared), e.added...)
+}
+
+func taintsOutside(taints, other []fakeTaint) []fakeTaint {
+	return slices.DeleteFunc(slices.Clone(taints), func(t fakeTaint) bool {
+		return slices.ContainsFunc(other, func(o fakeTaint) bool { return reflect.DeepEqual(t, o) })
+	})
+}
+
 const workloadNodesPath = "/api/v1/nodes"
 
-// The mock workload serves stable Node identities and keeps a Node-local
-// replacement separate from the metadata the platform reports for the pool.
+// The mock workload serves stable Node identities and keeps a Node's own taint
+// edits apart from the pool's set. A cleared pool taint stays away until that
+// taint itself changes.
 func (s *state) serveWorkloadNodes(w http.ResponseWriter, r *http.Request, c *cluster) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	nodes := make([]fakeWorkloadNode, 0)
+	poolTaints := map[string][]fakeTaint{}
 	for _, pool := range sortedMapKeys(c.pools) {
 		for i := range c.pools[pool] {
 			node := fakeWorkloadNode{APIVersion: "v1", Kind: "Node"}
@@ -38,12 +59,18 @@ func (s *state) serveWorkloadNodes(w http.ResponseWriter, r *http.Request, c *cl
 			metadata := c.readPoolMetadata(pool)
 			node.Metadata.Labels = metadata.labels
 			node.Spec.Taints = metadata.taints
-			if taints, ok := c.nodeLocalTaints[node.Metadata.Name]; ok {
-				node.Spec.Taints = taints
+			if edit, ok := c.nodeTaintEdits[node.Metadata.Name]; ok {
+				node.Spec.Taints = edit.apply(metadata.taints)
 			}
+			poolTaints[node.Metadata.Name] = metadata.taints
 			nodes = append(nodes, node)
 		}
 	}
+	// A Node that left takes its edits with it.
+	maps.DeleteFunc(c.nodeTaintEdits, func(name string, _ nodeTaintEdit) bool {
+		_, there := poolTaints[name]
+		return !there
+	})
 	if r.Method == http.MethodGet && r.URL.Path == workloadNodesPath {
 		writeJSON(w, http.StatusOK, map[string]any{"apiVersion": "v1", "kind": "NodeList", "items": nodes})
 		return
@@ -64,10 +91,10 @@ func (s *state) serveWorkloadNodes(w http.ResponseWriter, r *http.Request, c *cl
 			clusterStatus(w, http.StatusBadRequest, "BadRequest", "invalid Node replacement")
 			return
 		}
-		if c.nodeLocalTaints == nil {
-			c.nodeLocalTaints = make(map[string][]fakeTaint)
+		if c.nodeTaintEdits == nil {
+			c.nodeTaintEdits = make(map[string]nodeTaintEdit)
 		}
-		c.nodeLocalTaints[name] = update.Spec.Taints
+		c.nodeTaintEdits[name] = newNodeTaintEdit(poolTaints[name], update.Spec.Taints)
 		node.Spec.Taints = update.Spec.Taints
 		writeWorkloadNode(w, node)
 	default:

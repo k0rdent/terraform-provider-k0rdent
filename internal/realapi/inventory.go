@@ -19,16 +19,17 @@ import (
 )
 
 type inventoryRow struct {
-	OrganizationID string                 `json:"organizationId"`
-	ID             string                 `json:"id"`
-	State          string                 `json:"state"`
-	Kind           string                 `json:"kind"`
-	ClusterID      string                 `json:"clusterId"`
-	OwnerKind      string                 `json:"ownerKind"`
-	SecurityGroups []string               `json:"securityGroups"`
-	Consumers      []struct{ Ref string } `json:"consumers"`
-	ConsumerStatus []struct{ Ref string } `json:"consumerStatus"`
-	NodePools      []struct {
+	OrganizationID           string                 `json:"organizationId"`
+	ID                       string                 `json:"id"`
+	State                    string                 `json:"state"`
+	TargetClusterTypeVersion string                 `json:"targetClusterTypeVersionId"`
+	Kind                     string                 `json:"kind"`
+	ClusterID                string                 `json:"clusterId"`
+	OwnerKind                string                 `json:"ownerKind"`
+	SecurityGroups           []string               `json:"securityGroups"`
+	Consumers                []struct{ Ref string } `json:"consumers"`
+	ConsumerStatus           []struct{ Ref string } `json:"consumerStatus"`
+	NodePools                []struct {
 		NodeCount    int64 `json:"nodeCount"`
 		DesiredCount int64 `json:"desiredCount"`
 	} `json:"nodePools"`

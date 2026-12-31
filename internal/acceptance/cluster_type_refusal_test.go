@@ -192,6 +192,11 @@ func TestAccCluster_AbsoluteClusterTypeCreates(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
+	runAbsoluteClusterTypeCreates(t)
+}
+
+func runAbsoluteClusterTypeCreates(t *testing.T) {
+	t.Helper()
 	var ref = "/v1/regions/" + accRegion + "/compute/cluster-types/" + accClusterType
 	for _, tc := range []struct {
 		name   string
@@ -208,7 +213,7 @@ func TestAccCluster_AbsoluteClusterTypeCreates(t *testing.T) {
 			recordSweepName(t, tc.name, name)
 			recorder := newPipelineRecorder(t, endpoint)
 			c.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
-			c.write(tc.config(name, recorder.endpoint+ref))
+			c.write(tc.config(name, recorder.origin+ref))
 			if out, ok := c.run("apply", "-auto-approve"); !ok {
 				t.Fatalf("the create with an absolute cluster_type failed:\n%s", out)
 			}

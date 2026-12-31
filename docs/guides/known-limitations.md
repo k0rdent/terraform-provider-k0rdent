@@ -119,7 +119,7 @@ show configured inputs and intended actions for those resources.
 | `k0rdent_project` | Project status and the platform's self link. |
 | `k0rdent_security_group` | Lifecycle state, ownership and the reported rule count. |
 | `k0rdent_subnet` | Lifecycle state and network settings the platform derives, such as gateway. |
-| `k0rdent_vpc_peering` | This side's lifecycle state and resolved VPC endpoints. Use a platform receipt to verify connectivity across the peering. |
+| `k0rdent_vpc_peering` | This side's lifecycle state and resolved VPC endpoints. The hardware release run checks connectivity on its own peering by reading an SSH banner on a private host address from a cluster node. For another peering, test connectivity from one VPC to the other. |
 | `k0rdent_vpc_security_groups` | The attachment result and the security groups the VPC reports. |
 | `k0rdent_webhook_subscription` | Subscription ID, timestamps and secret version. |
 

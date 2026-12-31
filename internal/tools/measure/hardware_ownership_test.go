@@ -23,8 +23,13 @@ func TestHardwareHelpersHaveProductOwners(t *testing.T) {
 		}
 	}
 	git("init", "-q")
-	paths := []string{"internal/hardwareset/hardwareset.go", "internal/hardwareturn/hardwareturn.go", "internal/poolcapacity/poolcapacity.go"}
-	for _, path := range paths {
+	wantOwners := map[string]string{
+		"internal/hardwaremint/config.go":       "provider",
+		"internal/hardwareset/hardwareset.go":   "test-harness",
+		"internal/hardwareturn/hardwareturn.go": "test-harness",
+		"internal/poolcapacity/poolcapacity.go": "test-harness",
+	}
+	for path := range wantOwners {
 		name := filepath.Join(dir, path)
 		if err := os.MkdirAll(filepath.Dir(name), 0o750); err != nil {
 			t.Fatal(err)
@@ -38,9 +43,9 @@ func TestHardwareHelpersHaveProductOwners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range paths {
-		if owners[path] != "test-harness" {
-			t.Errorf("%s belongs to %q, want test-harness", path, owners[path])
+	for path, want := range wantOwners {
+		if owners[path] != want {
+			t.Errorf("%s belongs to %q, want %s", path, owners[path], want)
 		}
 	}
 }

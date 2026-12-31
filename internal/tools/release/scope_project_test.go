@@ -80,8 +80,12 @@ func scopePreflightServer(t *testing.T, want []permissionTarget, denied string) 
 
 func TestReleaseScopeProjectKeepsSuppliedProject(t *testing.T) {
 	t.Parallel()
+	api := suppliedScopeProjectServer(t, http.StatusOK)
 	for _, kind := range []bool{false, true} {
 		driver := hardwareReleaseDriver{do: env{
+			"K0RDENT_ENDPOINT": api.URL, "K0RDENT_REGION": "local",
+			"K0RDENT_CLIENT_ID": "test", "K0RDENT_CLIENT_SECRET": "test-secret",
+			"REAL_API_ORG_CLIENT_ID": "org", "REAL_API_ORG_CLIENT_SECRET": "org-secret",
 			"K0RDENT_PROJECT": "main-project", pipelineScopeProject: "existing-project",
 			"REAL_API_OTHER_PROJECT": "existing-inventory-exception",
 		}}

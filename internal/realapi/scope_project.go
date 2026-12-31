@@ -132,8 +132,13 @@ func (p *ScopeProject) Run(ctx context.Context, proofDir, binary string, out io.
 	e := maps.Clone(p.environment)
 	e["TF_CLI_CONFIG_FILE"] = rc
 	e["TF_DATA_DIR"] = filepath.Join(dir, ".terraform")
+	lock, err := LockHardwareChildren(proofDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	runner := tfRun{o: o, bin: cli, dir: dir, env: scopeTerraformEnv(e), results: filepath.Join(dir, "summary"), ownGroup: true,
-		sweepEndpoint: e[envVar("ENDPOINT")]}
+		sweepEndpoint: e[envVar("ENDPOINT")], hardwareLock: lock}
 	fmt.Fprintf(out, "Run %s: temporary project %s/%s in %s. Terraform state, logs and cleanup instructions: %s\n", runID, p.org, id, p.region, dir)
 	note := fmt.Sprintf("Temporary project %s/%s in %s. Use the same endpoint and organization credential as preflight.\n"+
 		"For kind, export the saved REAL_API_ORG_CLIENT_ID and REAL_API_ORG_CLIENT_SECRET as K0RDENT_CLIENT_ID and K0RDENT_CLIENT_SECRET.\n"+

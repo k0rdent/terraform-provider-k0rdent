@@ -90,6 +90,7 @@ type HardwareSweepList struct {
 	Names   map[string]bool
 	Before  map[SweepObject]bool
 	Made    map[SweepObject]bool
+	Proofs  []SweepCreateProof
 	Damaged []string
 }
 
@@ -100,15 +101,25 @@ func ReadHardwareSweep(path, run, endpoint string) (HardwareSweepList, error) {
 	if err != nil {
 		return HardwareSweepList{}, err
 	}
+	list, pending := readSweepRecords(records)
+	list.Damaged = append(list.Damaged, pending.unresolved()...)
+	list.Proofs = slices.DeleteFunc(list.Proofs, func(proof SweepCreateProof) bool {
+		return proof.receipt != "" && pending[proof.receipt] == ""
+	})
+	return list, nil
+}
+
+func readSweepRecords(records string) (HardwareSweepList, sweepPendingCreates) {
 	list := HardwareSweepList{Names: map[string]bool{}, Before: map[SweepObject]bool{}, Made: map[SweepObject]bool{}}
+	pending := make(sweepPendingCreates)
 	number := 1
 	for line := range strings.Lines(records) {
 		number++
-		if err := list.readLine(line); err != nil {
+		if err := pending.readLine(&list, line); err != nil {
 			list.Damaged = append(list.Damaged, fmt.Sprintf("line %d: %v", number, err))
 		}
 	}
-	return list, nil
+	return list, pending
 }
 
 func (list SweepList) readRecords() (string, error) {
@@ -175,6 +186,12 @@ func (list *HardwareSweepList) readLine(line string) error {
 			return err
 		}
 		list.Made[o] = true
+	case sweepCreateProof:
+		proof, err := parseSweepCreateProof(fields)
+		if err != nil {
+			return err
+		}
+		list.Proofs = append(list.Proofs, proof)
 	case SweepBefore:
 		if len(fields) != 7 || !validSweepFields(fields) {
 			return errors.New("invalid hardware sweep before record")
@@ -303,11 +320,15 @@ func checkSweepScope(o SweepObject) error {
 // CreatedObject identifies the object in a 2xx create response. Other responses
 // yield an empty kind. The caller can reread the response body.
 func CreatedObject(resp *http.Response) (SweepObject, error) {
+	return createdSweepObject(resp, "")
+}
+
+func createdSweepObject(resp *http.Response, base string) (SweepObject, error) {
 	if resp == nil || resp.Request == nil || resp.Request.URL == nil ||
 		resp.Request.Method != http.MethodPost || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return SweepObject{}, nil
 	}
-	o := sweepCreateCollection(resp.Request.URL)
+	o := sweepCreateCollection(resp.Request.URL, base)
 	if o.Kind == "" {
 		return o, nil
 	}
@@ -321,15 +342,28 @@ const LostCreate = "a create isn't safely in the sweep's list"
 
 // RecordCreate records the UID in the platform's answer to a create.
 func RecordCreate(list SweepList, resp *http.Response) error {
+	return recordCreate(list, resp, nil)
+}
+
+func recordCreate(list SweepList, resp *http.Response, upstream *url.URL) error {
 	if list.Path == "" {
 		return nil
 	}
-	o, err := CreatedObject(resp)
+	if upstream == nil {
+		var err error
+		if upstream, err = url.Parse(list.Endpoint); err != nil {
+			return fmt.Errorf(LostCreate+": invalid sweep endpoint: %w", err)
+		}
+	}
+	o, err := createdSweepObject(resp, strings.TrimSuffix(upstream.EscapedPath(), "/"))
 	if o.Kind == "" {
 		return nil
 	}
 	if err == nil {
 		err = appendSweepCreate(list, o)
+		if err == nil {
+			err = recordWalkthroughServer(o)
+		}
 	}
 	if o.Kind == objectCluster && o.UID != "" {
 		// The release runner counts the servers of each of its tests.
@@ -353,8 +387,8 @@ var sweepCreateCollections = map[[2]string]string{
 	{"networking", "security-groups"}: objectSecurityGroup,
 }
 
-func sweepCreateCollection(u *url.URL) SweepObject {
-	escaped, absolute := strings.CutPrefix(u.EscapedPath(), "/")
+func sweepCreateCollection(u *url.URL, base string) SweepObject {
+	escaped, absolute := strings.CutPrefix(u.EscapedPath(), base+"/")
 	if !absolute {
 		return SweepObject{}
 	}
@@ -470,9 +504,8 @@ func checkSweepList(list SweepList) error {
 	return errors.Join(checkSweepBinding(f, list), f.Close())
 }
 
-// startSweepProxy records creates during apply. The recorder listens only while
-// Terraform runs. A second local client that finds the port could add its own
-// creates to the list.
+// startSweepProxy records creates during apply. It gives Terraform a private
+// path on the loopback recorder and closes the recorder when the apply ends.
 func startSweepProxy(cmd *exec.Cmd, action tfAction, endpoint string, lost, warn func(error)) (func(), error) {
 	if action.operation != tfApply || endpoint == "" {
 		return func() {
@@ -506,13 +539,14 @@ func startSweepProxy(cmd *exec.Cmd, action tfAction, endpoint string, lost, warn
 		return nil, fmt.Errorf("start sweep recorder: %w", err)
 	}
 	address := listener.Addr().String()
-	server := &http.Server{Handler: sweepProxyHandler(address, upstream, list, lost), ReadHeaderTimeout: 5 * time.Second}
+	prefix, handler := ProtectSweepRecorder(sweepProxyHandler(address, upstream, list, lost))
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if serveErr := server.Serve(listener); !errors.Is(serveErr, http.ErrServerClosed) {
 			warn(fmt.Errorf("serve sweep recorder: %w", serveErr))
 		}
 	}()
-	cmd.Env = append(environment, key+"=http://"+address)
+	cmd.Env = append(environment, key+"=http://"+address+prefix)
 	return func() {
 		// A create can still be on its way after Terraform was killed.
 		ctx, cancel := context.WithTimeout(context.Background(), sweepAnswerLimit)
@@ -549,9 +583,10 @@ func dropConnection(w http.ResponseWriter) {
 
 func sweepProxyHandler(address string, upstream *url.URL, list SweepList, lost func(error)) http.Handler {
 	proxy := &httputil.ReverseProxy{
-		Rewrite: func(req *httputil.ProxyRequest) { req.SetURL(upstream) },
+		Transport: k0rdent.PaceHardwareMints(nil, os.Getenv),
+		Rewrite:   func(req *httputil.ProxyRequest) { req.SetURL(upstream) },
 		ModifyResponse: func(resp *http.Response) error {
-			if err := RecordCreate(list, resp); err != nil {
+			if err := RecordSweepCreateAnswer(resp); err != nil {
 				lost(err)
 			}
 			return nil
@@ -567,7 +602,13 @@ func sweepProxyHandler(address string, upstream *url.URL, list SweepList, lost f
 		// capture the response.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), sweepAnswerLimit)
 		defer cancel()
-		proxy.ServeHTTP(w, req.WithContext(ctx))
+		tracked, err := RecordSweepCreateRequest(list, req.WithContext(ctx))
+		if err != nil {
+			lost(err)
+			http.Error(w, "the sweep recorder could not record the create", http.StatusServiceUnavailable)
+			return
+		}
+		proxy.ServeHTTP(w, tracked)
 	})
 }
 
@@ -594,6 +635,10 @@ func appendSweepLine(list SweepList, fields ...string) error {
 	if !validSweepFields(fields) {
 		return errors.New("invalid hardware sweep record")
 	}
+	return appendCheckedSweepLine(list, strings.Join(fields, "\t"), nil)
+}
+
+func appendCheckedSweepLine(list SweepList, record string, check func(*os.File) error) error {
 	f, err := os.OpenFile(list.Path, os.O_APPEND|os.O_RDWR, 0)
 	if err != nil {
 		return err
@@ -604,11 +649,16 @@ func appendSweepLine(list SweepList, fields ...string) error {
 	if err = checkSweepBinding(f, list); err != nil {
 		return errors.Join(err, f.Close())
 	}
+	if check != nil {
+		if err = check(f); err != nil {
+			return errors.Join(err, f.Close())
+		}
+	}
 	prefix, err := sweepLinePrefix(f)
 	if err != nil {
 		return errors.Join(err, f.Close())
 	}
-	return writeSweepLine(f, prefix+strings.Join(fields, "\t")+"\n")
+	return writeSweepLine(f, prefix+record+"\n")
 }
 
 func sweepLinePrefix(f *os.File) (string, error) {

@@ -8,14 +8,14 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
-	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwaremint"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
@@ -28,11 +28,24 @@ func (w walkthroughDir) applyRecorded() ([]byte, error) {
 	endpointKey := provider.EnvVar("ENDPOINT")
 	recorder := newPipelineRecorder(w.t, os.Getenv(endpointKey))
 	recorder.setResponseEdit(w.noteMade)
+	return w.withRecorder(recorder).try("apply", "-auto-approve", "-input=false")
+}
+
+// paceUpgradeMints also routes the previous provider's reads and cleanup
+// through the release schedule, which that binary predates.
+func (w walkthroughDir) paceUpgradeMints() walkthroughDir {
+	if os.Getenv(hardwaremint.FileEnv) == "" || os.Getenv(hardwaremint.HostEnv) == "" {
+		return w
+	}
+	return w.withRecorder(newPipelineRecorder(w.t, os.Getenv(provider.EnvVar("ENDPOINT"))))
+}
+
+func (w walkthroughDir) withRecorder(recorder *pipelineRecorder) walkthroughDir {
 	if w.env == nil {
 		w.env = quietEnviron()
 	}
-	w.env = append(slices.Clip(w.env), endpointKey+"="+recorder.endpoint)
-	return w.try("apply", "-auto-approve", "-input=false")
+	w.env = append(slices.Clip(w.env), provider.EnvVar("ENDPOINT")+"="+recorder.endpoint)
+	return w
 }
 
 func (w walkthroughDir) noteMade(resp *http.Response) error {
@@ -216,28 +229,49 @@ func TestTheRecorderTellsTheSweepOfEveryKind(t *testing.T) {
 }
 
 func TestTheRecorderReportsALostReceiptAndForwardsTheAnswer(t *testing.T) {
-	upstream := &url.URL{Scheme: "https", Host: "api.example.test"}
-	t.Setenv(provider.EnvVar("ENDPOINT"), upstream.String())
-	t.Setenv(realapi.HardwareSweepNames, t.TempDir())
-	t.Setenv(realapi.HardwareSweepRun, sweepFixtureRun)
-	var lost []error
-	recorder := &pipelineRecorder{lost: func(err error) { lost = append(lost, err) }}
+	names := filepath.Join(t.TempDir(), "names")
+	savedNames := names + ".saved"
 	body := fmt.Sprintf(`{"id":%q,"uid":%q}`, sweptID, sweptUID)
-	proxy := &httputil.ReverseProxy{
-		Rewrite:        func(req *httputil.ProxyRequest) { req.SetURL(upstream) },
-		ModifyResponse: recorder.recordResponse,
-		Transport: capacityRoundTrip(func(req *http.Request) (*http.Response, error) {
-			return &http.Response{Request: req, StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader(body))}, nil
-		}),
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// The pending receipt is on disk by the time the platform sees the create.
+		// Move the list out of the way so recording the answer fails.
+		if err := os.Rename(names, savedNames); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	if err := realapi.StartHardwareSweep(names, sweepFixtureRun, upstream.URL); err != nil {
+		t.Fatal(err)
 	}
-	path := "/v1/regions/" + sweptRegion + "/projects/" + sweptProject + "/networking/networks/" + sweptParent + "/subnets"
-	got := httptest.NewRecorder()
-	proxy.ServeHTTP(got, httptest.NewRequest(http.MethodPost, path, nil))
-	if got.Code != http.StatusCreated || got.Body.String() != body {
-		t.Errorf("client received %d and %q, want 201 and %q", got.Code, got.Body, body)
+	t.Setenv(realapi.HardwareSweepNames, names)
+	t.Setenv(realapi.HardwareSweepRun, sweepFixtureRun)
+	t.Setenv(provider.EnvVar("ENDPOINT"), upstream.URL)
+	lost := make(chan error, 2)
+	recorder := newPipelineRecorderWithReporter(t, upstream.URL, func(err error) { lost <- err })
+	path := sweepTarget(t, "subnet").list
+	resp, err := harnessHTTP.Post(recorder.endpoint+path, "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got, readErr := io.ReadAll(resp.Body); readErr != nil || resp.StatusCode != http.StatusCreated || string(got) != body {
+		t.Errorf("client received %d and %q, want 201 and %q: %v", resp.StatusCode, got, body, readErr)
 	}
 	want := fmt.Sprintf("subnet %q in region %q, project %q, parent %q with UID %q", sweptID, sweptRegion, sweptProject, sweptParent, sweptUID)
-	if len(lost) != 1 || !strings.Contains(lost[0].Error(), want) {
-		t.Fatalf("lost called with %v, want one error containing %q", lost, want)
+	if len(lost) != 1 {
+		t.Fatalf("reported %d receipt errors, want one containing %q", len(lost), want)
+	}
+	if receiptErr := <-lost; !strings.Contains(receiptErr.Error(), want) {
+		t.Errorf("reported %v, want an error containing %q", receiptErr, want)
+	}
+	pending, err := realapi.PendingSweepCreates(sweepFixtureBinding(savedNames))
+	if err != nil || len(pending) != 1 || !slices.Contains(slices.Collect(maps.Values(pending)), path) {
+		t.Errorf("pending receipts are %v, want one for POST %s: %v", pending, path, err)
 	}
 }

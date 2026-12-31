@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/http"
 	"path"
 	"slices"
 	"strconv"
@@ -71,6 +72,9 @@ func (d *hardwareReleaseDriver) stepNodes(ctx context.Context, step string, mach
 		return 0, err
 	}
 	layout := realapi.PlanPoolWalkthrough(pools, true, true, capacity.Budget)
+	if layout.Grown == 0 {
+		layout = layout.OrGrowthFromZero(pools)
+	}
 	if layout.Grown == 0 {
 		need := realapi.PlanPoolWalkthrough(pools, true, true, math.MaxInt64)
 		if need.Grow > capacity.Budget {
@@ -222,15 +226,20 @@ func (d *hardwareReleaseDriver) clusterPools(ctx context.Context, id string) ([]
 	if err != nil {
 		return nil, errors.New("the hardware step needs a valid API endpoint")
 	}
-	result, err := api.GetClusterTypeWithResponse(ctx, d.do["K0RDENT_REGION"], id, nil)
-	if err != nil || result.JSON200 == nil || result.JSON200.Status != k0rdent.ClusterTypeVersionStatusAvailable {
+	result, err := hardwareCatalogRead[k0rdent.ClusterType](ctx, "getClusterType", func(ctx context.Context) (*http.Response, error) {
+		return api.GetClusterType(ctx, d.do["K0RDENT_REGION"], id, nil)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("could not read available hardware cluster type %s: %w", id, err)
+	}
+	if result.Status != k0rdent.ClusterTypeVersionStatusAvailable {
 		return nil, fmt.Errorf("could not read available hardware cluster type %s", id)
 	}
 	if d.catalog == nil {
 		d.catalog = make(map[string][]k0rdent.ClusterTypeNodePool)
 	}
-	d.catalog[id] = result.JSON200.NodePools
-	return result.JSON200.NodePools, nil
+	d.catalog[id] = result.NodePools
+	return result.NodePools, nil
 }
 
 func hardwareClusterNodes(pools []k0rdent.ClusterTypeNodePool, counts map[string]int64, machines machineCounts) (int64, error) {

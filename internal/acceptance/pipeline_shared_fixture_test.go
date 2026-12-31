@@ -30,7 +30,7 @@ func runSharedCluster(t *testing.T, checks []sharedCheck) {
 	t.Helper()
 	p := newPipelineRun(t, "shared")
 	defer p.verifyBackend()
-	p.addEnv("TF_VAR_cluster_type", p.recorder.endpoint+clusterTypeRef)
+	p.addEnv("TF_VAR_cluster_type", p.recorder.origin+clusterTypeRef)
 	s := &sharedCluster{pipelineRun: p, held: p, old: p.token, display: p.name, uid: p.create()}
 	s.tags = p.observe().Tags
 	for _, check := range checks {

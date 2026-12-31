@@ -69,7 +69,9 @@ func lateLandscape() *lateReads {
 			return owners[id][0], owners[id][1], nil
 		},
 		store: func(context.Context, string) (lateStore, error) {
-			return lateStore{Etag: "2", Exports: []struct{ Server, Path string }{{"10.0.0.9", "/a"}}}, nil
+			return lateStore{Etag: "2", Exports: []k0rdent.ExportLocation{
+				{Server: new("10.0.0.9"), Path: new("/a"), Preferred: new(true)},
+			}}, nil
 		},
 		hosts: func(_ context.Context, group string) ([]lateHost, error) {
 			return []lateHost{host("h1", group, "10.0.0.1", "10.1.0.1"), host("h2", group, "10.0.0.2")}, nil

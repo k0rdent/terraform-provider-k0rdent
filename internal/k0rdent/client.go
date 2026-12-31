@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 	"unicode"
@@ -225,7 +226,14 @@ func buildHTTPClient(o options) *http.Client {
 	if o.timeout != nil {
 		client.Timeout = *o.timeout
 	}
-	client.Transport = &redirectTransport{base: NewCredentialTransport(client.Transport)}
+	base := client.Transport
+	if paced, ok := base.(hardwareMintTransport); ok {
+		paced.base = NewCredentialTransport(paced.base)
+		base = paced
+	} else {
+		base = PaceHardwareMints(NewCredentialTransport(base), os.Getenv)
+	}
+	client.Transport = &redirectTransport{base: base}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return client
 }

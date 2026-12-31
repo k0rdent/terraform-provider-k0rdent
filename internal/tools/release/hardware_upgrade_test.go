@@ -128,7 +128,7 @@ func fixtureStep(name string) releaseStep {
 func passedRows(steps []releaseStep) []releaseProofRow {
 	var rows []releaseProofRow
 	for _, step := range steps {
-		rows = append(rows, releaseProofRow{releaseStep: step, Status: proofPassed, PoolGrowth: fixtureGrowth(step.Step), FakeDrift: fixtureGrowth(step.Step)})
+		rows = append(rows, releaseProofRow{releaseStep: step, Status: proofPassed, PoolGrowth: fixtureGrowth(step.Step), GrowthShown: fixtureShown(step.Step), ClusterTypeUpgrade: fixtureGrowth(step.Step), ClearedTaint: fixtureCleared(step.Step), FakeDrift: fixtureGrowth(step.Step)})
 	}
 	return rows
 }

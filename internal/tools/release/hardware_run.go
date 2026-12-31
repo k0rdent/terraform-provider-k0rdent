@@ -174,7 +174,7 @@ func (r *hardwareRun) performGated(ctx context.Context, steps []releaseStep) {
 	}
 	pool.run(ctx, steps)
 	r.stopped, r.failed = pool.stopped, pool.failed
-	r.storageLeftover = pool.storageLeftover
+	r.storageLeftover = errors.Join(r.storageLeftover, pool.storageLeftover)
 	r.unproven = append(r.unproven, pool.unproven...)
 }
 
@@ -183,12 +183,13 @@ func (r *hardwareRun) perform(ctx context.Context, steps []releaseStep, passNote
 	pool := hardwarePool{runner: r.runner, journal: r.journal, report: r.report, passNote: passNote, stopped: r.stopped, ledger: r.books()}
 	pool.run(ctx, steps)
 	r.stopped = pool.stopped
+	r.storageLeftover = errors.Join(r.storageLeftover, pool.storageLeftover)
 	r.unproven = append(r.unproven, pool.unproven...)
 }
 
 // performEarlyDeletes runs the steps that delete a cluster while it's creating,
 // one at a time after the main pool. Each could cost another server. Earlier
-// failures skip them except for a named volume whose cluster is confirmed gone.
+// failures skip them except for storage failures with verified server cleanup.
 func (r *hardwareRun) performEarlyDeletes(ctx context.Context, steps []releaseStep) {
 	r.stopped, r.failed = errors.Join(r.stopped, r.failed), nil
 	for _, step := range steps {
@@ -234,10 +235,7 @@ func (r *hardwareRun) sweep(ctx context.Context, step releaseStep) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 	defer cancel()
 	row := releaseProofRow{releaseStep: step, Status: proofPassed, started: time.Now()}
-	failure := r.runner.sweep(cleanup, step)
-	if r.storageLeftover != nil {
-		failure = errors.Join(failure, fmt.Errorf("the platform sweep can't verify the workload volume: %w", r.storageLeftover))
-	}
+	failure := errors.Join(r.runner.sweep(cleanup, step), r.storageLeftover)
 	if failure != nil {
 		failure = fmt.Errorf("%s: %w", stageName(step), failure)
 		row.Status = proofFailed

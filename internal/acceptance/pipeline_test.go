@@ -32,6 +32,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
@@ -82,7 +83,8 @@ func (r pipelineRequest) String() string {
 
 type pipelineRecorder struct {
 	lost        func(error)
-	endpoint    string
+	endpoint    string // Includes the private sweep prefix, when recording.
+	origin      string // Used to build API references, which carry no sweep prefix.
 	mu          sync.Mutex
 	rows        []pipelineRequest
 	answers     []clusterAnswer
@@ -240,18 +242,35 @@ type pipelineResponseGate struct {
 
 func newPipelineRecorder(t *testing.T, upstreamURL string) *pipelineRecorder {
 	t.Helper()
+	return newPipelineRecorderWithGuard(t, upstreamURL, nil)
+}
+
+func newPipelineRecorderWithGuard(t *testing.T, upstreamURL string, guard func(*http.Request) error) *pipelineRecorder {
+	t.Helper()
+	return newPipelineRecorderWith(t, upstreamURL, guard, func(err error) { t.Error(err) })
+}
+
+func newPipelineRecorderWithReporter(t *testing.T, upstreamURL string, lost func(error)) *pipelineRecorder {
+	t.Helper()
+	return newPipelineRecorderWith(t, upstreamURL, nil, lost)
+}
+
+func newPipelineRecorderWith(t *testing.T, upstreamURL string, guard func(*http.Request) error, lost func(error)) *pipelineRecorder {
+	t.Helper()
 	upstream, err := url.Parse(upstreamURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := &pipelineRecorder{lost: func(err error) { t.Error(err) }}
+	recorder := &pipelineRecorder{lost: lost}
+	list := pipelineSweepList(upstream)
 	answerLimit := max(harnessCallLimit, createAnswerWait(t))
 	proxy := &httputil.ReverseProxy{
 		Rewrite:        func(req *httputil.ProxyRequest) { req.SetURL(upstream) },
+		Transport:      k0rdent.PaceHardwareMints(nil, os.Getenv),
 		ModifyResponse: recorder.recordResponse,
 		ErrorHandler:   recorder.recordProxyError,
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if !pipelineRecorderClient(req) {
 			http.Error(w, "the pipeline recorder serves only its own loopback host and doesn't serve browsers", http.StatusForbidden)
 			return
@@ -261,6 +280,13 @@ func newPipelineRecorder(t *testing.T, upstreamURL string) *pipelineRecorder {
 			recorder.recordHandlerStatus(req, http.StatusForbidden)
 			http.Error(w, "the pipeline recorder refuses writes", http.StatusForbidden)
 			return
+		}
+		if guard != nil && pipelineWrite(req.Method, req.URL.Path) {
+			if err := guard(req); err != nil {
+				recorder.recordHandlerStatus(req, http.StatusForbidden)
+				http.Error(w, err.Error(), http.StatusForbidden)
+				return
+			}
 		}
 		recorder.waitForPair(req)
 		if fixture := recorder.takeFixture(req); fixture != nil {
@@ -280,10 +306,23 @@ func newPipelineRecorder(t *testing.T, upstreamURL string) *pipelineRecorder {
 			defer cancel()
 			req = req.WithContext(ctx)
 		}
-		proxy.ServeHTTP(w, req)
+		tracked, err := realapi.RecordSweepCreateRequest(list, req)
+		if err != nil {
+			recorder.reportLostCreate(err)
+			recorder.recordHandlerStatus(req, http.StatusServiceUnavailable)
+			http.Error(w, "the sweep recorder could not record the create", http.StatusServiceUnavailable)
+			return
+		}
+		proxy.ServeHTTP(w, tracked)
 	}))
+	var prefix string
+	if list.Path != "" {
+		prefix, server.Config.Handler = realapi.BindSweepRecorder(server.Config.Handler)
+	}
+	server.Start()
 	t.Cleanup(server.Close)
-	recorder.endpoint = server.URL
+	recorder.origin = server.URL
+	recorder.endpoint = recorder.origin + prefix
 	return recorder
 }
 
@@ -1502,15 +1541,11 @@ func pipelineToken(ctx context.Context) (string, error) {
 
 func (p *pipelineRun) read(ctx context.Context) *pipelineCluster {
 	p.t.Helper()
-	status, raw := p.api(ctx, http.MethodGet, p.path, nil, http.StatusOK, http.StatusNotFound)
-	if status == http.StatusNotFound {
-		return nil
-	}
-	var row pipelineCluster
-	if err := json.Unmarshal(raw, &row); err != nil {
+	row, err := p.readUntilDeadline(ctx)
+	if err != nil {
 		p.t.Fatal(err)
 	}
-	return &row
+	return row
 }
 
 func (p *pipelineRun) observe() *pipelineCluster {
@@ -1968,11 +2003,12 @@ func (p *pipelineRun) cleanup() bool {
 		p.t.Logf("cleanup left replacement UID %s in place", row.UID)
 		return true
 	}
-	// The run uses a fresh random token. If the create response was lost, cleanup
-	// relies on the token to identify the cluster.
-	if p.cleanupOnlyUID == "" && !p.owned[row.UID] && row.Tags[createTokenKey] != p.token {
-		p.t.Errorf("cleanup refused unowned UID %s: %s", row.UID, describeCluster(p.path, row.UID))
-		return false
+	// The recorder may have captured a create response that the runner missed.
+	if p.cleanupOnlyUID == "" && !p.owned[row.UID] {
+		if err := p.tryOwnCreated(row.UID); err != nil {
+			p.t.Errorf("cleanup refused unowned UID %s: %s. Check the create response before removing this cluster", row.UID, describeCluster(p.path, row.UID))
+			return false
+		}
 	}
 	return p.removeCleanupUID(ctx, row.UID)
 }

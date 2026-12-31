@@ -38,8 +38,7 @@ func (w walkthroughRun) checkFinal(ctx context.Context, plan savedPlan) (verdict
 		l.checkPeerings(ctx, &c)
 	}
 	if w.build["file_store"] {
-		l.checkAttributes(ctx, &c, "file_store", storeAddress,
-			"state", "etag", "export_locations", "preferred_export_location", "consumer_status")
+		l.checkFileStore(ctx, &c)
 	}
 	for _, name := range l.finalOutputs() {
 		change := l.plan.Outputs[name]
@@ -48,6 +47,52 @@ func (w walkthroughRun) checkFinal(ctx context.Context, plan savedPlan) (verdict
 		c.add("", v, said)
 	}
 	return c.found, c.why, c.notes
+}
+
+func (l lateValues) checkFileStore(ctx context.Context, c *snapshotChecks) {
+	l.checkAttributes(ctx, c, "file_store", storeAddress,
+		"state", "etag", "export_locations", "preferred_export_location", "consumer_status")
+	address := resourceName(storeAddress)
+	store := l.current(address)
+	mount := object(store["preferred_export_location"])
+	if text(mount["server"]) == "" || text(mount["path"]) == "" {
+		c.add(address+".preferred_export_location", pending, "has no usable mount target")
+	}
+	l.checkFileStoreSpec(ctx, c, address, store)
+	data := l.current("data." + address)
+	for _, name := range []string{"id", "share_type", "capacity_gib", "state", "preferred_export_location"} {
+		v, said := sameValue(data[name], store[name], wrong)
+		if data == nil || v != right && name == "state" {
+			v = pending
+		}
+		c.add("data."+address+"."+name, v, said)
+	}
+	if c.found == right {
+		c.notes = append(c.notes, "the file store has the requested capacity, an export and matching Terraform reads")
+	}
+}
+
+func (l lateValues) checkFileStoreSpec(ctx context.Context, c *snapshotChecks, address string, store map[string]any) {
+	capacity := number(object(l.plan.Variables["file_store"].Value)["capacity_gib"])
+	v, said := sameValue(number(store["capacity_gib"]), capacity, wrong)
+	c.add(address+".capacity_gib", v, said)
+	platform, err := l.land.store(ctx, text(store["id"]))
+	if err == nil {
+		v, said = sameValue(platform.CapacityGiB, capacity, wrong)
+		c.add(address+".capacity_gib on platform", v, said)
+	}
+	shareAddress := "data." + resourceName("share_type.chosen[0]")
+	shareType := text(l.current(shareAddress)["id"])
+	if shareType == "" {
+		c.add(shareAddress+".id", pending, "has no share type")
+		return
+	}
+	v, said = sameValue(text(store["share_type"]), shareType, wrong)
+	c.add(address+".share_type", v, said)
+	if err == nil {
+		v, said = sameValue(platform.ShareType, shareType, wrong)
+		c.add(address+".share_type on platform", v, said)
+	}
 }
 
 func (w walkthroughRun) lateRelationships(ctx context.Context, plan savedPlan, faults []planFault) snapshotChecks {

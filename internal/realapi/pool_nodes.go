@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
@@ -30,6 +32,7 @@ type walkthroughNodes struct {
 	observation string
 	worker      string // one observed worker's name
 	updated     bool   // a previously seen worker now has both updated pool sets
+	fake        bool   // the Nodes are the fake's, which changes nothing by itself
 }
 
 type walkthroughNode struct {
@@ -41,6 +44,9 @@ type walkthroughNode struct {
 	Spec struct {
 		Taints []walkthroughTaint `json:"taints"`
 	} `json:"spec"`
+	Status struct {
+		Conditions []struct{ Type, Status string } `json:"conditions"`
+	} `json:"status"`
 }
 
 const (
@@ -71,24 +77,34 @@ func (n *walkthroughNodes) kubeconfig(ctx context.Context, id string) (string, e
 	if err != nil {
 		return "", err
 	}
-	deadline, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	var body []byte
-	for {
-		body, err = get(deadline, func(ctx context.Context) (*http.Response, error) {
-			return api.GetClusterKubeconfig(ctx, n.pick.Region, n.pick.Project, id)
-		})
-		if err == nil {
-			break
-		}
-		if !temporaryConfigRead(err) || sleep(deadline, 2*time.Second) != nil {
-			return "", kubeconfigError(id, err)
-		}
+	body, err := workloadKubeconfig(ctx, api, n.pick.Region, n.pick.Project, id)
+	if err != nil {
+		return "", err
 	}
 	return n.saveKubeconfig(body)
 }
 
+func workloadKubeconfig(ctx context.Context, api *k0rdent.ClientWithResponses, region, project, id string) ([]byte, error) {
+	deadline, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	for {
+		body, err := get(deadline, func(ctx context.Context) (*http.Response, error) {
+			return api.GetClusterKubeconfig(ctx, region, project, id)
+		})
+		if err == nil {
+			return body, nil
+		}
+		if !temporaryConfigRead(err) || sleep(deadline, 2*time.Second) != nil {
+			return nil, kubeconfigError(id, err)
+		}
+	}
+}
+
 func (n *walkthroughNodes) saveKubeconfig(body []byte) (string, error) {
+	body, err := staticWorkloadConfig(body)
+	if err != nil {
+		return "", err
+	}
 	f, err := os.CreateTemp(n.dir, "workload-kubeconfig-")
 	if err != nil {
 		return "", err
@@ -100,7 +116,77 @@ func (n *walkthroughNodes) saveKubeconfig(body []byte) (string, error) {
 	return f.Name(), nil
 }
 
+// staticWorkloadConfig checks every entry because kubectl selects the context.
+func staticWorkloadConfig(body []byte) ([]byte, error) {
+	var config any
+	if err := yaml.Unmarshal(body, &config); err != nil {
+		return nil, fail("the workload kubeconfig could not be read as YAML")
+	}
+	fields, ok := config.(map[string]any)
+	if !ok {
+		switch config.(type) {
+		case nil, string:
+			// Kubectl rejects a document without kubeconfig fields.
+			return body, nil
+		default:
+			return nil, fail("the workload kubeconfig does not contain kubeconfig fields")
+		}
+	}
+	for key, value := range fields {
+		switch strings.ToLower(key) {
+		case "users":
+			if externalKubeconfigFields(value, "user", "exec", "auth-provider", "tokenfile", "client-certificate", "client-key") {
+				return nil, fail("the workload kubeconfig refers to a credential helper or local file. Use the platform's kubeconfig with embedded credentials")
+			}
+		case "clusters":
+			if externalKubeconfigFields(value, "cluster", "certificate-authority") {
+				return nil, fail("the workload kubeconfig refers to a local certificate file. Use the platform's kubeconfig with embedded certificates")
+			}
+		}
+	}
+	// Pass JSON so kubectl sees the same keys, even with YAML aliases or merges.
+	return json.Marshal(fields)
+}
+
+func externalKubeconfigFields(value any, section string, forbidden ...string) bool {
+	entries, ok := value.([]any)
+	if !ok {
+		return false
+	}
+	for _, entry := range entries {
+		fields, ok := entry.(map[string]any)
+		if ok && externalKubeconfigEntry(fields, section, forbidden) {
+			return true
+		}
+	}
+	return false
+}
+
+func externalKubeconfigEntry(fields map[string]any, section string, forbidden []string) bool {
+	for key, field := range fields {
+		if !strings.EqualFold(key, section) {
+			continue
+		}
+		properties, ok := field.(map[string]any)
+		if !ok {
+			continue
+		}
+		for name := range properties {
+			if slices.Contains(forbidden, strings.ToLower(name)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func workloadKubectl(ctx context.Context, config, verb, path string, input []byte) ([]byte, error) {
+	return workloadKubectlWithErrors(ctx, config, verb, path, input, func(stderr []byte) error {
+		return workloadCommandError(verb, stderr)
+	})
+}
+
+func workloadKubectlWithErrors(ctx context.Context, config, verb, path string, input []byte, explain func([]byte) error) ([]byte, error) {
 	args := []string{"--kubeconfig=" + config, "--request-timeout=20s", verb, "--raw=" + path}
 	if input != nil {
 		args = append(args, "-f", "-")
@@ -115,7 +201,7 @@ func workloadKubectl(ctx context.Context, config, verb, path string, input []byt
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
-			return nil, workloadCommandError(verb, exit.Stderr)
+			return nil, explain(exit.Stderr)
 		}
 		return nil, fmt.Errorf("kubectl %s: %w. Check that kubectl is installed and the workload API is reachable", verb, err)
 	}
@@ -248,14 +334,31 @@ func (c *nodeConfig) clear() error {
 
 func (n *walkthroughNodes) pollNodes(ctx context.Context, download nodeConfigDownload, id, phase string, pools map[string]*walkthroughPool, config *nodeConfig) (walkthroughNodes, string, bool, error) {
 	sample := *n
+	nodes, seen, err := n.readWorkloadNodes(ctx, download, id, config)
+	if err != nil || seen != "" {
+		return sample, seen, false, err
+	}
+	observationErr := sample.observeNodes(phase, nodes, pools)
+	switch {
+	case observationErr != nil:
+		seen = observationErr.Error()
+	case phase == "update" && !sample.updated:
+		seen = poolUpdateUnobserved + ". " + sample.observation
+	default:
+		return sample, sample.observation, true, nil
+	}
+	return sample, seen, false, nil
+}
+
+func (n *walkthroughNodes) readWorkloadNodes(ctx context.Context, download nodeConfigDownload, id string, config *nodeConfig) ([]walkthroughNode, string, error) {
 	fresh := config.path == "" || time.Since(config.opened) >= nodeConfigAge
 	if fresh {
 		retry, err := n.refreshNodeConfig(ctx, download, id, config)
 		if err != nil {
 			if retry {
-				return sample, err.Error(), false, nil
+				return nil, err.Error(), nil
 			}
-			return sample, "", false, err
+			return nil, "", err
 		}
 	}
 	read, cancel := context.WithDeadline(ctx, config.opened.Add(nodeConfigAge))
@@ -264,17 +367,11 @@ func (n *walkthroughNodes) pollNodes(ctx context.Context, download nodeConfigDow
 	if err != nil {
 		var denied nodeAccessDenied
 		if accessDenied := errors.As(err, &denied); fresh && accessDenied {
-			return sample, "", false, err
+			return nil, "", err
 		}
-		return sample, err.Error(), false, config.clear()
+		return nil, err.Error(), config.clear()
 	}
-	if err := sample.observeNodes(phase, nodes, pools); err != nil {
-		return sample, err.Error(), false, nil
-	}
-	if phase == "update" && !sample.updated {
-		return sample, poolUpdateUnobserved + ". " + sample.observation, false, nil
-	}
-	return sample, sample.observation, true, nil
+	return nodes, "", nil
 }
 
 func (n *walkthroughNodes) refreshNodeConfig(ctx context.Context, download nodeConfigDownload, id string, config *nodeConfig) (bool, error) {
@@ -436,13 +533,13 @@ func (w walkthroughRun) checkNodeLocalTaint(ctx context.Context, dir, worker str
 
 func (n *walkthroughNodes) withNodeLocalTaint(ctx context.Context, id string, replan func() error) (err error) {
 	path := nodesPath + "/" + url.PathEscape(n.worker)
-	if editErr := n.editNodeTaint(ctx, id, path, true); editErr != nil {
+	if editErr := n.editNodeTaint(ctx, id, path, nodeLocalTaint, true); editErr != nil {
 		return editErr
 	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
-		err = errors.Join(err, n.editNodeTaint(cleanup, id, path, false))
+		err = errors.Join(err, n.editNodeTaint(cleanup, id, path, nodeLocalTaint, false))
 	}()
 	if planErr := replan(); planErr != nil {
 		return planErr
@@ -467,11 +564,11 @@ func (n *walkthroughNodes) readNodeLocalTaint(ctx context.Context, config, path 
 	return nil
 }
 
-func (n *walkthroughNodes) editNodeTaint(ctx context.Context, id, path string, add bool) error {
+func (n *walkthroughNodes) editNodeTaint(ctx context.Context, id, path string, taint walkthroughTaint, add bool) error {
 	return n.withConfig(ctx, id, func(config string) error {
 		var err error
 		for range 3 {
-			err = editNodeLocalTaint(ctx, config, path, add)
+			err = replaceNodeTaint(ctx, config, path, taint, add)
 			if !errors.Is(err, errNodeConflict) {
 				return err
 			}
@@ -480,7 +577,7 @@ func (n *walkthroughNodes) editNodeTaint(ctx context.Context, id, path string, a
 	})
 }
 
-func editNodeLocalTaint(ctx context.Context, config, path string, add bool) error {
+func replaceNodeTaint(ctx context.Context, config, path string, taint walkthroughTaint, add bool) error {
 	raw, err := workloadKubectl(ctx, config, "get", path, nil)
 	if err != nil {
 		return err
@@ -500,16 +597,16 @@ func editNodeLocalTaint(ctx context.Context, config, path string, add bool) erro
 			return err
 		}
 	}
-	outside, err := json.Marshal(nodeLocalTaint)
+	edited, err := json.Marshal(taint)
 	if err != nil {
 		return err
 	}
 	taints = slices.DeleteFunc(taints, func(raw json.RawMessage) bool {
 		var t walkthroughTaint
-		return json.Unmarshal(raw, &t) == nil && t == nodeLocalTaint
+		return json.Unmarshal(raw, &t) == nil && t == taint
 	})
 	if add {
-		taints = append(taints, outside)
+		taints = append(taints, edited)
 	}
 	spec["taints"], err = json.Marshal(taints)
 	if err != nil {

@@ -33,6 +33,7 @@ type storage struct {
 	o            *output
 	bin          execpath.TerraformCLI
 	dir, run, rc string
+	executable   string
 	vars         tfVariables
 	pace         time.Duration
 	creates      *createGuard
@@ -62,6 +63,20 @@ func (s *storage) build(ctx context.Context, repo string) error {
 	return err
 }
 
+func (s *storage) lock() (*os.File, error) {
+	if err := privateDir(s.run); err != nil {
+		return nil, err
+	}
+	f, err := openRunFile(s.run, "run.lock", os.O_CREATE|os.O_RDWR)
+	if err != nil {
+		return nil, err
+	}
+	if err = lockSweepFile(f); err != nil {
+		return nil, errors.Join(fmt.Errorf("could not lock the storage run: %w", err), f.Close())
+	}
+	return f, nil
+}
+
 // Drops KUBE_* and KUBECONFIG: with a null host the kubernetes provider would bind to this shell's cluster.
 func (s *storage) tf(w io.Writer, action tfAction) int {
 	return s.tfStreams(w, w, action)
@@ -89,7 +104,8 @@ func (s *storage) runTerraform(stdout, stderr io.Writer, action tfAction) (int, 
 	cmd := exec.Command(s.bin.Path(), args...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = s.dir, stdout, stderr
 	cmd.Env = env(map[string]string{"TF_CLI_CONFIG_FILE": s.rc, "TF_DATA_DIR": filepath.Join(s.run, "tfdata"), "TF_IN_AUTOMATION": "1",
-		envVar("OPERATION_TIMEOUT"): operationLimit()}, append(kubeVariables(), callerTerraform(append(storageVariables, "TF_VAR_cluster_type_id")...)...)...)
+		"REAL_API_STORAGE_EXECUTABLE": s.executable, envVar("OPERATION_TIMEOUT"): operationLimit()},
+		append(kubeVariables(), callerTerraform(append(storageVariables, "TF_VAR_cluster_type_id")...)...)...)
 	receipt, lost := context.WithCancelCause(context.Background())
 	defer lost(nil)
 	closeProxy, err := startSweepProxy(cmd, action, getenv("ENDPOINT"), lost, func(err error) {
@@ -185,6 +201,11 @@ func storageValidate(ctx context.Context, o *output, repo string) error {
 	if err != nil {
 		return err
 	}
+	lock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	o.step("Validate examples/live/storage")
 	if err := s.build(ctx, repo); err != nil {
 		return err
@@ -210,18 +231,15 @@ func (s *storage) destroyAll(ctx context.Context, name string) int {
 	if !s.waitBeforeDestroy(ctx, f) {
 		return 2
 	}
+	if err := s.removeHardwareStorage(ctx, f); err != nil {
+		s.record("FAIL", "provisioner-cleanup", err.Error())
+		_, _ = fmt.Fprintln(f, err)
+	}
 	if s.tf(f, tfAction{operation: tfDestroy, vars: s.vars}) == 0 {
 		return 0
 	}
 	s.o.warn("the full destroy failed. Dropping the kubernetes resources from state and destroying the cluster alone")
-	var list bytes.Buffer
-	s.tf(&list, tfAction{operation: tfStateLS})
-	var kube []string
-	for _, a := range strings.Fields(list.String()) {
-		if strings.HasPrefix(a, "kubernetes_") {
-			kube = append(kube, a)
-		}
-	}
+	kube := s.storageAddresses()
 	if len(kube) > 0 && s.tf(f, tfAction{operation: tfStateRM, addresses: kube}) != 0 {
 		s.o.warn("terraform state rm failed, see %s", filepath.Join(s.run, name))
 		return 2
@@ -233,6 +251,18 @@ func (s *storage) destroyAll(ctx context.Context, name string) int {
 		return 1
 	}
 	return 2
+}
+
+func (s *storage) storageAddresses() []string {
+	var list bytes.Buffer
+	s.tf(&list, tfAction{operation: tfStateLS})
+	var kube []string
+	for _, a := range strings.Fields(list.String()) {
+		if strings.HasPrefix(a, "kubernetes_") {
+			kube = append(kube, a)
+		}
+	}
+	return kube
 }
 
 func (s *storage) waitBeforeDestroy(ctx context.Context, log io.Writer) bool {
@@ -285,7 +315,7 @@ func storageVerdict(o *output, results, target string) error {
 	if bytes.Contains(raw, []byte("\nFAIL")) {
 		return fail("FAIL against %s. See the lines above", target)
 	}
-	o.say("%s against %s: a claim bound through the cluster's own storage class.\n", o.bold(o.green+"PASS"), target)
+	o.say("%s against %s: a claim bound through the handed-over kubeconfig and its volume was reclaimed.\n", o.bold(o.green+"PASS"), target)
 	return nil
 }
 
@@ -323,18 +353,16 @@ func storageRun(ctx context.Context, o *output, repo string) (err error) {
 		return err
 	}
 	keep := os.Getenv("LIVE_KEEP") == "1"
-	if err = privateDir(s.run); err != nil {
-		return err
-	}
-	results := filepath.Join(s.run, storageResultsFile)
-	root, err := os.OpenRoot(s.run)
+	lock, err := s.lock()
 	if err != nil {
 		return err
 	}
-	defer func() { _ = root.Close() }()
-	inputs := formatProviderInputs(cmp.Or(getenv("POLL_INTERVAL"), "the provider's own"))
-	if err = root.WriteFile(storageResultsFile, fmt.Appendf(nil, "k0rdent AI Terraform provider, live storage run\ndate:       %s\nendpoint:   %s\nregion:     %s\nproject:    %s\ncluster:    %s, %s worker(s)\nclass:      %s\ninputs:     %s\nprovider:   %s\n\n",
-		now(), endpoint, region, project, cluster, workers, cmp.Or(os.Getenv("TF_VAR_storage_class_name"), "the cluster default"), storageInputs(), inputs), 0o600); err != nil {
+	defer lock.Close()
+	if err = s.prepareStorageExample(); err != nil {
+		return err
+	}
+	results := filepath.Join(s.run, storageResultsFile)
+	if err = s.startResults(endpoint, region, project); err != nil {
 		return err
 	}
 	destroyed := false
@@ -351,6 +379,19 @@ func storageRun(ctx context.Context, o *output, repo string) (err error) {
 		return err
 	}
 	return storageVerdict(o, results, h)
+}
+
+// startResults writes the head of the results file: what runs, where, and with
+// which inputs.
+func (s *storage) startResults(endpoint, region, project string) error {
+	root, err := os.OpenRoot(s.run)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	inputs := formatProviderInputs(cmp.Or(getenv("POLL_INTERVAL"), "the provider's own"))
+	return root.WriteFile(storageResultsFile, fmt.Appendf(nil, "k0rdent AI Terraform provider, live storage run\ndate:       %s\nendpoint:   %s\nregion:     %s\nproject:    %s\ncluster:    %s, %s worker(s)\nclass:      %s\ninputs:     %s\nprovider:   %s\n\n",
+		now(), endpoint, region, project, s.vars.clusterName, s.vars.workers, cmp.Or(os.Getenv("TF_VAR_storage_class_name"), "automatic (platform default or test provisioner)"), storageInputs(), inputs), 0o600)
 }
 
 func (s *storage) executeLifecycle(ctx context.Context, repo, host string, keep bool) (bool, error) {
@@ -441,6 +482,9 @@ func (s *storage) finishLifecycle(ctx context.Context, host string, keep, destro
 	}
 	if destroyed && !keep {
 		removeState(s.dir, filepath.Join(s.run, "tfdata"))
+		if err := os.Remove(filepath.Join(s.dir, storageInstallFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			o.warn("could not remove the test storage install record: %v", err)
+		}
 	}
 }
 
@@ -502,15 +546,17 @@ func (s *storage) checkBoundClaim(applyOut string) error {
 	if err != nil {
 		return s.failed("bound", "no claim output", "%v", err)
 	}
-	var claim struct {
-		Namespace, Name, Volume string
-		StorageClass            string `json:"storage_class"`
-	}
+	var claim storageClaim
 	if err = json.Unmarshal([]byte(claimOutput), &claim); err != nil {
 		o.warn("could not read the claim output: %v", err)
 		return s.failed("bound", "claim output could not be decoded", "%v", err)
 	}
 	said := fmt.Sprintf("%s/%s bound to %s through class %s", claim.Namespace, claim.Name, cmp.Or(claim.Volume, "nothing"), cmp.Or(claim.StorageClass, "none"))
+	source, err := storageClassSource(s.dir, claim.StorageClass)
+	if err != nil {
+		return s.failed("bound", err.Error(), "read the storage class selection: %v", err)
+	}
+	said += source
 	o.note("%s", said)
 	if claim.Volume == "" || claim.StorageClass == "" {
 		return s.failed("bound", said, "the claim is not bound to a volume")
@@ -558,6 +604,10 @@ func (s *storage) checkStorageReplan() error {
 
 func (s *storage) destroyStorage(ctx context.Context, host string) (bool, error) {
 	o, cluster := s.o, s.vars.clusterName
+	reclaimErr := s.reclaimStorage(ctx)
+	if reclaimErr != nil {
+		reclaimErr = s.failed("reclaim", reclaimErr.Error(), "%v", reclaimErr)
+	}
 	log := filepath.Join(s.run, "destroy.txt")
 	switch s.destroyAll(ctx, "destroy.txt") {
 	case 0:
@@ -569,7 +619,36 @@ func (s *storage) destroyStorage(ctx context.Context, host string) (bool, error)
 	default:
 		return false, s.failed("destroy", "terraform destroy failed, see "+log, "terraform destroy failed. %s may still exist on %s. Full output: %s", cluster, host, log)
 	}
-	return true, nil
+	return true, reclaimErr
+}
+
+func (s *storage) reclaimStorage(ctx context.Context) error {
+	raw, err := s.output("claim")
+	if err != nil {
+		return err
+	}
+	var claim storageClaim
+	if err = json.Unmarshal([]byte(raw), &claim); err != nil {
+		return fmt.Errorf("read the claim before destroy: %w", err)
+	}
+	api, err := s.creates.api()
+	if err != nil {
+		return err
+	}
+	err = withReclaimConfig(ctx, s.run, api, s.creates.region, s.creates.project, s.vars.clusterName, func(config string) error {
+		return destroyAndCheckReclaim(ctx, config, claim, func() error {
+			action := claimDestroyAction()
+			action.vars = s.vars
+			if code, log := s.toFile("destroy-claim.txt", action); code != 0 {
+				return fmt.Errorf("claim destroy exited %d. See %s", code, log)
+			}
+			return nil
+		})
+	})
+	if err == nil {
+		s.record("PASS", "reclaim", "the provisioner removed "+claim.Volume+" before cluster teardown")
+	}
+	return err
 }
 
 var (
@@ -944,9 +1023,9 @@ func settled(r plannedResource) bool {
 	for _, d := range differences("", r.Change.Before, r.Change.After) {
 		switch {
 		case d.path == "metadata[0].resource_version" && text(d.before) != "" && text(d.after) != "":
-		case d.path == "spec[0].node_name" && r.Address == podAddress && empty(d.before) && text(d.after) != "":
+		case d.path == "spec[0].node_name" && r.Address == podAddress && (d.before == nil || d.before == "") && text(d.after) != "":
 			// The scheduler names the node, once.
-		case slices.Contains(readBackEmpty[r.Address], d.path) && unset(d.before) && unset(d.after):
+		case emptyStorageRefresh(r.Address, d):
 		default:
 			return false
 		}
@@ -954,11 +1033,33 @@ func settled(r plannedResource) bool {
 	return true
 }
 
-// readBackEmpty lists paths where the kubernetes provider returns null on
-// create and an empty list or map on the next read.
-var readBackEmpty = map[string][]string{
-	claimAddress: {"metadata[0].annotations", "spec[0].resources[0].limits"},
-	podAddress:   {"metadata[0].annotations", "spec[0].container[0].args", "spec[0].node_selector"},
+// emptyStorageRefresh accepts null and the empty collection of the field's type.
+func emptyStorageRefresh(address string, d difference) bool {
+	switch d.path {
+	case "metadata[0].annotations":
+		return emptyCollection[map[string]any](d.before, d.after)
+	case "spec[0].resources[0].limits":
+		return address == claimAddress && emptyCollection[map[string]any](d.before, d.after)
+	case "spec[0].node_selector":
+		return address == podAddress && emptyCollection[map[string]any](d.before, d.after)
+	case "spec[0].container[0].args":
+		return address == podAddress && emptyCollection[[]any](d.before, d.after)
+	default:
+		return false
+	}
+}
+
+func emptyCollection[T map[string]any | []any](before, after any) bool {
+	for _, value := range []any{before, after} {
+		if value == nil {
+			continue
+		}
+		items, ok := value.(T)
+		if !ok || reflect.ValueOf(items).Len() != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // changedPaths names what drifted: whole attributes, and exact paths for a
@@ -972,12 +1073,6 @@ func (r plannedResource) changedPaths() []string {
 		paths = append(paths, d.path)
 	}
 	return paths
-}
-
-// unset is null or an empty list or map. An empty string is a value.
-func unset(value any) bool {
-	_, isText := value.(string)
-	return !isText && empty(value)
 }
 
 type difference struct {
@@ -1019,18 +1114,4 @@ func differences(path string, before, after any) []difference {
 		return nil
 	}
 	return []difference{{path, before, after}}
-}
-
-// empty says whether a value stands for nothing set.
-func empty(value any) bool {
-	switch v := value.(type) {
-	case nil:
-		return true
-	case map[string]any:
-		return len(v) == 0
-	case []any:
-		return len(v) == 0
-	default:
-		return v == ""
-	}
 }

@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"regexp"
 	"slices"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwaremint"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
@@ -124,10 +127,50 @@ func hardwareQuotaScope(e env) (org, project string, err error) {
 }
 
 func hardwareCapacityAPI(e env) (*k0rdent.ClientWithResponses, error) {
-	return k0rdent.New(e["K0RDENT_ENDPOINT"],
+	options := []k0rdent.Option{
 		k0rdent.WithCredential(k0rdent.NewServiceAccountCredential(e["K0RDENT_CLIENT_ID"], e["K0RDENT_CLIENT_SECRET"], nil)),
-		k0rdent.WithTimeout(hardwareRequestTimeout))
+		k0rdent.WithTimeout(hardwareRequestTimeout),
+	}
+	if e[hardwaremint.FileEnv] != "" && e[hardwaremint.HostEnv] != "" {
+		base := k0rdent.NewPlatformTransport(nil)
+		paced := k0rdent.PaceHardwareMints(base, func(key string) string { return e[key] })
+		options = append(options, k0rdent.WithTransport(paced))
+	}
+	return k0rdent.New(e["K0RDENT_ENDPOINT"], options...)
 }
+
+// hardwareCatalogRead uses the safe read retry policy. A sign-in refusal
+// arrives before a catalog response, so handle its Retry-After separately.
+func hardwareCatalogRead[T any](ctx context.Context, operation string, send func(context.Context) (*http.Response, error)) (_ T, failure error) {
+	defer func() {
+		if failure != nil {
+			failure = catalogReadError{failure}
+		}
+	}()
+	policy := behavior.DefaultRetryPolicy()
+	for attempt := 0; ; attempt++ {
+		result, err := behavior.Call[T](ctx, policy, http.MethodGet, operation, send, http.StatusOK)
+		answer, ok := errors.AsType[*k0rdent.APIError](err)
+		if attempt >= policy.Retries || !ok || !errors.Is(err, k0rdent.ErrTokenMint) || answer.StatusCode != http.StatusTooManyRequests {
+			return result, err
+		}
+		after, ok := behavior.ParseRetryAfter(answer.Header.Get("Retry-After"), time.Now())
+		if !ok {
+			after = time.Second
+		}
+		if after > policy.MaxRetryAfter {
+			return result, err
+		}
+		if stopped := pause(ctx, after); stopped != nil {
+			return result, errors.Join(err, stopped)
+		}
+	}
+}
+
+type catalogReadError struct{ error }
+
+func (e catalogReadError) Error() string { return k0rdent.RedactDiagnosticText(e.error.Error()) }
+func (e catalogReadError) Unwrap() error { return e.error }
 
 // The shared cluster must be able to request an older available version.
 func (d *hardwareReleaseDriver) requireOlderVersion(ctx context.Context) error {
@@ -142,13 +185,14 @@ func (d *hardwareReleaseDriver) requireOlderVersion(ctx context.Context) error {
 	}
 	available := 0
 	for {
-		result, err := api.ListClusterTypeVersionsWithResponse(ctx, d.do["K0RDENT_REGION"], id, &params)
-		if err != nil || result.JSON200 == nil {
-			return fmt.Errorf("could not list the versions of cluster type %s", id)
+		page, err := hardwareCatalogRead[k0rdent.ClusterTypeVersionPage](ctx, "listClusterTypeVersions", func(ctx context.Context) (*http.Response, error) {
+			return api.ListClusterTypeVersions(ctx, d.do["K0RDENT_REGION"], id, &params)
+		})
+		if err != nil {
+			return fmt.Errorf("could not list the versions of cluster type %s: %w", id, err)
 		}
-		page := result.JSON200
 		available += countAvailableVersions(page.Versions)
-		more, err := advanceVersionPage(id, page, params.Offset)
+		more, err := advanceVersionPage(id, &page, params.Offset)
 		if err != nil {
 			return err
 		}
@@ -207,12 +251,13 @@ func (d *hardwareReleaseDriver) checkStorage(ctx context.Context) error {
 	var total int64
 	complete := true
 	for {
-		result, err := api.ListShareTypesWithResponse(ctx, e["K0RDENT_REGION"], &params)
-		if err != nil || result.JSON200 == nil {
-			return errors.New("could not read the hardware storage catalog")
+		page, err := hardwareCatalogRead[k0rdent.ShareTypePage](ctx, "listShareTypes", func(ctx context.Context) (*http.Response, error) {
+			return api.ListShareTypes(ctx, e["K0RDENT_REGION"], &params)
+		})
+		if err != nil {
+			return fmt.Errorf("could not read the hardware storage catalog: %w", err)
 		}
-		page := result.JSON200
-		if done, err := checkHardwareStoragePage(page, *params.Offset, total); done {
+		if done, err := checkHardwareStoragePage(&page, *params.Offset, total); done {
 			return err
 		}
 		total = *page.TotalCount
@@ -231,7 +276,7 @@ func (d *hardwareReleaseDriver) checkStorage(ctx context.Context) error {
 
 func checkHardwareStoragePage(page *k0rdent.ShareTypePage, offset int32, total int64) (done bool, err error) {
 	if offset == 0 && realapi.EmptyShareTypeCatalog(*page) {
-		return true, fmt.Errorf("%w: the region reports zero share types", errHardwareStorageUnavailable)
+		return true, fmt.Errorf("storage not proven because the region reports zero share types: %w", errHardwareStorageUnavailable)
 	}
 	if !validHardwareStoragePage(page, offset, total) {
 		return true, nil

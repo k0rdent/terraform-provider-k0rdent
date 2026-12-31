@@ -91,17 +91,14 @@ func subtestNames(test string, checks []string) []string {
 func (n *newCluster) configure() {
 	p := n.pipelineRun
 	n.grown = 1
+	var companions []string
 	if realAPI {
-		var companions []string
 		if base := realOr("ACC_REAL_PIPELINE_SCALE_BASE_POOL", ""); base != "" {
 			companions = append(companions, base)
 		}
-		n.pools = p.configureScalePools(p.pinClusterTypeVersion(clusterTypeRef), n.start, n.grown, companions...)
-	} else {
-		n.pools = map[string]map[string]int{accControlPlanePool: {"node_count": 1}, accWorkerPool: {"node_count": n.start}}
-		p.setInterruptedWritePools(n.pools)
 	}
-	p.addEnv("TF_VAR_cluster_type", p.recorder.endpoint+clusterTypeRef)
+	n.pools = p.configureScalePools(p.pinClusterTypeVersion(clusterTypeRef), n.start, n.grown, companions...)
+	p.addEnv("TF_VAR_cluster_type", p.recorder.origin+clusterTypeRef)
 }
 
 // sub runs a check without the shared state setup.
@@ -479,7 +476,8 @@ func (d destroyTrace) refusedLast() bool {
 // applied is the row its apply starts at.
 func checkDestroyRetry(plan *tfjson.Plan, address, uid, path string, trace destroyTrace, applied int) error {
 	from := applied
-	if len(pipelineManagedChanges(plan)) == 0 {
+	empty := len(pipelineManagedChanges(plan)) == 0
+	if empty {
 		// The plan's refresh saw the cluster gone, and the apply had nothing to do.
 		from = 0
 	} else if err := checkDestroyPlan("destroy-again", plan, address, uid); err != nil {
@@ -489,6 +487,9 @@ func checkDestroyRetry(plan *tfjson.Plan, address, uid, path string, trace destr
 	for i, row := range trace.rows {
 		if !pipelineClusterPath(row.path) || !pipelineWrite(row.method, row.path) {
 			continue
+		}
+		if empty {
+			return fmt.Errorf("the empty destroy plan sent %v", row)
 		}
 		if row.method != http.MethodDelete || row.path != path || i < applied {
 			return fmt.Errorf("the second destroy sent %v, want only deletes of %s from its apply", row, path)

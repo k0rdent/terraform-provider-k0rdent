@@ -442,8 +442,7 @@ func (w walkthroughRun) run(ctx context.Context, name string) error {
 	}
 	f := walkthrough.Reader(name, w.prefix, w.key, w.pick)
 	if w.hardware() {
-		w.hw.switches(&f, w.mode)
-		if err := errors.Join(w.configureHardwareBaseline(dir, &f), raiseTimeouts(dir, getenv("OPERATION_TIMEOUT"))); err != nil {
+		if err := w.prepareHardwareConfig(dir, &f); err != nil {
 			return err
 		}
 	} else if err := kindGaps(&f, dir, name, w.mode); err != nil {

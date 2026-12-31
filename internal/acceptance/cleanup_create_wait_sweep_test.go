@@ -38,14 +38,73 @@ func TestSweepWaitsForACreate(t *testing.T) {
 			t.Run(kind+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
 				synctest.Test(t, func(t *testing.T) {
-					sweepWhileCreating(t, kind, tc.endpoint, tc.state, tc.recorded, tc.settles, tc.deletedAfter)
+					sweepWhileCreating(t, kind, tc.endpoint, tc.state, tc.recorded, tc.settles, tc.deletedAfter, 5*time.Hour, 0)
 				})
 			})
 		}
 	}
 }
 
-func sweepWhileCreating(t *testing.T, kind, endpoint, state string, recorded bool, settles, deletedAfter time.Duration) {
+func TestSweepGivesDeletionItsOwnTimeAfterUpgrade(t *testing.T) {
+	t.Parallel()
+	for name, deletingFor := range map[string]time.Duration{"finishes": 2 * time.Hour, "times out": 4 * time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sweepWhileCreating(t, "cluster", "http://127.0.0.1:8080", "updating", true, 2*time.Hour, 2*time.Hour, 3*time.Hour, deletingFor)
+			})
+		})
+	}
+}
+
+func TestSweepWaitsBeforeReadingAnAcceptedDelete(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const endpoint = "https://api.example.com"
+		start := time.Now()
+		var reads, deletes []time.Duration
+		client, err := k0rdent.New(endpoint, k0rdent.WithBearerToken("fixture"), k0rdent.WithTransport(capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
+			elapsed := time.Since(start)
+			switch {
+			case r.URL.Path == sweepWireVPCs:
+				return sweepTimedReply(r, http.StatusOK, `{"vpcs":[]}`), nil
+			case r.Method == http.MethodDelete:
+				deletes = append(deletes, elapsed)
+				if len(deletes) > 1 && elapsed < 10*time.Second {
+					return sweepTimedReply(r, http.StatusConflict, ""), nil
+				}
+				return sweepTimedReply(r, http.StatusNoContent, ""), nil
+			}
+			reads = append(reads, elapsed)
+			if elapsed >= 15*time.Second {
+				return sweepTimedReply(r, http.StatusNotFound, sweepNotFound), nil
+			}
+			state := "failed"
+			if elapsed == 5*time.Second {
+				state = "deleting"
+			}
+			return sweepTimedReply(r, http.StatusOK, `{"uid":"`+sweptUID+`","state":"`+state+`"}`), nil
+		})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		run := &sweepRun{meta: &provider.Meta{Client: client, Endpoint: endpoint}}
+		run.meta.Wait.Timeout, run.meta.Wait.Interval = 30*time.Second, 5*time.Second
+		o := realapi.SweepObject{Kind: "cluster", Region: sweptRegion, Project: sweptProject, ID: sweptID, UID: sweptUID}
+		err = run.sweepOne(t.Context(), o)
+		if err != nil || time.Since(start) != 15*time.Second || !slices.Equal(deletes, []time.Duration{0, 10 * time.Second}) {
+			t.Errorf("DELETE at %v, sweep finished after %s with %v. Want DELETE at 0s and 10s, followed by removal at 15s", deletes, time.Since(start), err)
+		}
+		if !slices.Equal(reads, []time.Duration{0, 5 * time.Second, 10 * time.Second, 15 * time.Second}) {
+			t.Errorf("GET at %v, want 0s, 5s, 10s, and 15s", reads)
+		}
+	})
+}
+
+func sweepTimedReply(r *http.Request, status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Request: r, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func sweepWhileCreating(t *testing.T, kind, endpoint, state string, recorded bool, settles, deletedAfter, timeout, deletingFor time.Duration) {
 	t.Helper()
 	start, deleted := time.Now(), time.Duration(-1)
 	client, err := k0rdent.New(endpoint, k0rdent.WithBearerToken("fixture"), k0rdent.WithTransport(capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
@@ -55,8 +114,12 @@ func sweepWhileCreating(t *testing.T, kind, endpoint, state string, recorded boo
 			deleted, status, body = time.Since(start), http.StatusNoContent, ""
 		case r.Method != http.MethodGet:
 			t.Errorf("the sweep sent %s %s", r.Method, r.URL.Path)
-		case deleted >= 0:
+		case r.URL.Path == sweepWireVPCs:
+			body = `{"vpcs":[]}`
+		case deleted >= 0 && time.Since(start)-deleted >= deletingFor:
 			status, body = http.StatusNotFound, sweepNotFound
+		case deleted >= 0:
+			body = strings.TrimSuffix(body, "}") + `,"state":"deleting"}`
 		default:
 			observed := state
 			if time.Since(start) >= settles {
@@ -64,6 +127,9 @@ func sweepWhileCreating(t *testing.T, kind, endpoint, state string, recorded boo
 			}
 			if observed != "" {
 				body = strings.TrimSuffix(body, "}") + `,"state":"` + observed + `"}`
+			}
+			if observed == "updating" {
+				body = strings.TrimSuffix(body, "}") + `,"targetClusterTypeVersionId":"next"}`
 			}
 		}
 		return &http.Response{StatusCode: status, Request: r, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
@@ -76,11 +142,18 @@ func sweepWhileCreating(t *testing.T, kind, endpoint, state string, recorded boo
 	if recorded {
 		run.names, run.made = map[string]bool{kind + "\t" + sweptID: true}, map[realapi.SweepObject]bool{o: true}
 	}
-	run.meta.Wait.Timeout, run.meta.Wait.Interval = 5*time.Hour, time.Minute
+	run.meta.Wait.Timeout, run.meta.Wait.Interval = timeout, time.Minute
 	err = run.sweepOne(t.Context(), o)
 	if deletedAfter < 0 {
 		if deleted >= 0 || !errors.Is(err, errLeftCreating) || !strings.Contains(err.Error(), sweptID) || time.Since(start) > cleanupCreateLimit+time.Minute {
 			t.Errorf("deleted after %s, and returned %v after %s. Want it named and left after %s", deleted, err, time.Since(start), cleanupCreateLimit)
+		}
+		return
+	}
+	if deletingFor >= timeout {
+		if deleted != deletedAfter || time.Since(start) != deleted+timeout || err == nil || errors.Is(err, errLeftCreating) ||
+			!strings.Contains(err.Error(), "DELETE was accepted but removal was not confirmed") {
+			t.Errorf("deleted after %s and returned %v after %s, want a deletion timeout after %s", deleted, err, time.Since(start), deletedAfter+timeout)
 		}
 		return
 	}
@@ -94,14 +167,18 @@ func TestSweepRetriesHardwareDeleteAfterAnUpdateFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const endpoint = "https://api.example.com"
 		steps := []pipelineCleanupStep{
-			{method: http.MethodGet, status: http.StatusOK, body: `{"state":"active"}`},
+			{method: http.MethodGet, status: http.StatusOK, body: `{"uid":"` + sweptUID + `","state":"active"}`},
 			{method: http.MethodDelete, status: http.StatusConflict},
-			{method: http.MethodGet, status: http.StatusOK, body: `{"state":"updating","operation":{"executionId":"scale"}}`},
-			{method: http.MethodGet, status: http.StatusOK, body: `{"state":"failed","operation":{"executionId":"scale"}}`},
+			{method: http.MethodGet, status: http.StatusOK, body: `{"uid":"` + sweptUID + `","state":"updating","operation":{"executionId":"scale"}}`},
+			{method: http.MethodGet, status: http.StatusOK, body: `{"uid":"` + sweptUID + `","state":"failed","operation":{"executionId":"scale"}}`},
+			{method: http.MethodGet, status: http.StatusOK, body: `{"uid":"` + sweptUID + `","state":"failed","operation":{"executionId":"scale"}}`},
 			{method: http.MethodDelete, status: http.StatusNoContent},
 			{method: http.MethodGet, status: http.StatusNotFound, body: sweepNotFound},
 		}
 		client, err := k0rdent.New(endpoint, k0rdent.WithBearerToken("fixture"), k0rdent.WithTransport(capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == sweepWireVPCs {
+				return &http.Response{StatusCode: http.StatusOK, Request: r, Body: io.NopCloser(strings.NewReader(`{"vpcs":[]}`))}, nil
+			}
 			if len(steps) == 0 || r.Method != steps[0].method {
 				t.Fatalf("unexpected sweep request: %s %s", r.Method, r.URL.Path)
 			}
@@ -114,7 +191,7 @@ func TestSweepRetriesHardwareDeleteAfterAnUpdateFails(t *testing.T) {
 		}
 		run := &sweepRun{meta: &provider.Meta{Client: client, Endpoint: endpoint}}
 		run.meta.Wait.Timeout, run.meta.Wait.Interval = time.Hour, time.Minute
-		o := realapi.SweepObject{Kind: "cluster", Region: sweptRegion, Project: sweptProject, ID: sweptID}
+		o := realapi.SweepObject{Kind: "cluster", Region: sweptRegion, Project: sweptProject, ID: sweptID, UID: sweptUID}
 		if err := run.sweepOne(t.Context(), o); err != nil || len(steps) != 0 {
 			t.Errorf("sweep finished with %v and %d requests left", err, len(steps))
 		}

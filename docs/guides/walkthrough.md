@@ -639,10 +639,10 @@ output "scorecard" {
 # The cluster provisions the storage itself. The provider only supplies the
 # connection the kubernetes provider needs, in the same run.
 #
-# Needs a real deployment, not kind: the cluster needs a default
-# StorageClass and a worker for the pod. TESTING.md, "make live-storage",
-# lists what a run needs. Endpoint, region, project and credential come from
-# K0RDENT_*.
+# The example needs a worker for the pod and a StorageClass for its claim.
+# Set `storage_class_name` to an existing class if the cluster has no default.
+# See the `make live-storage` section of TESTING.md for the run settings.
+# Endpoint, region, project, and credential come from K0RDENT_*.
 
 terraform {
   # Ephemeral values in a provider block arrived in 1.10.

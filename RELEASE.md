@@ -264,7 +264,15 @@ command ignores saved Go settings. Each named test must report a pass.
    4. Run `make test-hardware-release` against a landscape running that same API
       version. It writes `hardware.json`, and its `rest` step writes
       `ci/real-api/hardware-record.json`. The hardware receipt requires a
-      known `capacity_source`. For an organization reservation, opt in with
+      known `capacity_source`. After its pool growth and Node checks, `rest`
+      upgrades that same cluster by one available cluster type version and
+      verifies the binding, the original UID and node count, a Ready Node, and
+      an empty plan. The provider's update timeout applies. A resumed run
+      sweeps the interrupted upgrade's recorded cluster before retrying. The
+      sweep starts the removal timeout when the API accepts DELETE.
+      If the catalog read before cluster creation has no compatible adjacent
+      pair, the receipt and release notes give the reason for the skip.
+      For an organization reservation, opt in with
       `REAL_API_CAPACITY_SOURCE=org-machines` as described in
       [release testing](TESTING.md#release-checks). Keep the same source on
       resume. The upgrade from the previous release runs first, in a resumed
@@ -284,6 +292,13 @@ command ignores saved Go settings. Each named test must report a pass.
       directory. The results go into the same `hardware.json`, so commit the
       receipts after that. A failed extra test blocks the dispatch until
       `EXTRA_FAILURE_NOTES` records what it was.
+      If `rest` or `upgrade-walkthroughs` fails only on file-store creation
+      or deletion, the runner names the store and records a failed step.
+      Scoped reads must confirm that its clusters and instance groups are gone,
+      and the servers must be free before new release cases start. The other
+      cases and early deletes can then run. The sweep still runs and records a
+      failure, which blocks publication and overrides. After manual cleanup,
+      resume from the failed step so it can produce fresh proof.
       `rest` passes on what the provider did. Its comparison of the fake with
       the landscape is a second result, `fake_drift`, and there's no
       `hardware.json` until both pass. To repeat only the comparison from the

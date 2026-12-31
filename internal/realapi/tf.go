@@ -214,6 +214,7 @@ type tfRun struct {
 	inventory     *destroyInventory
 	sweepEndpoint string
 	hardware      bool
+	hardwareLock  *os.File
 	readRetry     retryWindow
 	lost          map[string]bool // directories a destroy found without a readable state
 	until         time.Time       // when set, no command goes on after it
@@ -303,6 +304,10 @@ func (r *tfRun) attemptStep(ctx context.Context, name, sub string, action tfActi
 	// #nosec G204 -- TerraformCLI checks the selected file identity, size, modification time and mode. tfAction fixes the Terraform operations and validates variables, targets, import operands and plan filenames.
 	cmd := exec.Command(r.bin.Path(), args...)
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = sub, r.env, f, f
+	if r.hardwareLock != nil {
+		// Terraform can still be changing the platform after the runner dies.
+		inheritHardwareLock(cmd, r.hardwareLock)
+	}
 	receipt, lost := context.WithCancelCause(context.Background())
 	defer lost(nil)
 	warnStep := func(err error) { r.o.warn("%s: %v", label, err) }
@@ -377,9 +382,18 @@ func (r *tfRun) reportStep(label, log string, start time.Time, code int, stopped
 		r.result("FAIL", label, fmt.Sprintf("exit %d after %s, %s", code, took(time.Since(start)), log)+retried)
 	}
 	if code != 0 {
-		return fail("%s exited %d. Log: %s", label, code, log)
+		return tfStepExit{label: label, code: code, log: log}
 	}
 	return nil
+}
+
+type tfStepExit struct {
+	label, log string
+	code       int
+}
+
+func (e tfStepExit) Error() string {
+	return fmt.Sprintf("%s exited %d. Log: %s", e.label, e.code, e.log)
 }
 
 func (r *tfRun) output(dir string, action tfAction) ([]byte, error) {
@@ -393,6 +407,9 @@ func (r *tfRun) output(dir string, action tfAction) ([]byte, error) {
 	// #nosec G204 -- TerraformCLI checks the selected file identity, size, modification time and mode. tfAction supplies fixed read and state operations with checked output names, state addresses and plan filenames.
 	cmd := exec.Command(r.bin.Path(), args...)
 	cmd.Dir, cmd.Env = dir, r.env
+	if r.hardwareLock != nil {
+		inheritHardwareLock(cmd, r.hardwareLock)
+	}
 	limit, err := limitFor(action.operation)
 	if err != nil {
 		return nil, err
@@ -507,9 +524,10 @@ func firstErrors(log string, n int) []string {
 	return out
 }
 
-func client(endpoint string, cred k0rdent.Credential) (*k0rdent.ClientWithResponses, error) {
-	return k0rdent.New(endpoint, k0rdent.WithCredential(cred), k0rdent.WithTimeout(30*time.Second),
-		k0rdent.WithUserAgent(provider.ProviderTypeName+"-real-api-check"))
+func client(endpoint string, cred k0rdent.Credential, options ...k0rdent.Option) (*k0rdent.ClientWithResponses, error) {
+	defaults := []k0rdent.Option{k0rdent.WithCredential(cred), k0rdent.WithTimeout(30 * time.Second),
+		k0rdent.WithUserAgent(provider.ProviderTypeName + "-real-api-check")}
+	return k0rdent.New(endpoint, append(defaults, options...)...)
 }
 
 // Cluster type versions are the largest responses because that catalog is unpaginated, while other large lists hold at most 100 rows.

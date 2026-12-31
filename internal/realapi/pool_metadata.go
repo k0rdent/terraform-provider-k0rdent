@@ -21,10 +21,12 @@ const walkthroughPoolKey = "walkthrough.example.com/pool"
 const updatedWorkerPool = "worker-updated"
 
 type walkthroughPool struct {
-	Count  int
-	Value  string
-	Labels map[string]string  `json:"labels"`
-	Taints []walkthroughTaint `json:"taints"`
+	Count int
+	Value string
+	// Startup adds startupTaint to the pool.
+	Startup bool
+	Labels  map[string]string  `json:"labels"`
+	Taints  []walkthroughTaint `json:"taints"`
 }
 
 type walkthroughTaint struct {
@@ -56,16 +58,15 @@ type poolCheck struct {
 	PoolWalkthroughLayout
 	counts map[string]int
 	labels map[string]string
+	// startup is the pool that carries startupTaint, if any.
+	startup string
 }
 
 func newPoolCheck(f walkthrough.Tfvars, l PoolWalkthroughLayout) poolCheck {
-	counts := map[string]int{l.Primary: l.Initial}
+	counts := l.initialCounts()
 	labels := map[string]string{l.Primary: "worker"}
-	if l.Control != "" {
-		counts[l.Control] = 1
-	}
 	if l.Secondary != "" {
-		counts[l.Secondary], labels[l.Secondary] = l.Second, "system"
+		labels[l.Secondary] = "system"
 	}
 	f.Settings["pool_check_counts"], f.Settings["pool_check_labels"] = counts, labels
 	return poolCheck{PoolWalkthroughLayout: l, counts: counts, labels: labels}
@@ -79,10 +80,25 @@ func (w walkthroughRun) checkPoolMetadata(ctx context.Context, dir string, f wal
 	}
 	var nodes *walkthroughNodes
 	if w.hardware() {
-		nodes = &walkthroughNodes{dir: dir, runner: w.runner, pick: w.pick}
+		nodes = &walkthroughNodes{dir: dir, runner: w.runner, pick: w.pick, fake: w.mode == hwFake}
 	}
 	if err := w.checkPools(ctx, dir, "create", pools, nodes); err != nil {
 		return err
+	}
+	var cleared *clearedTaint
+	if nodes != nil {
+		cluster, readErr := readWalkthroughCluster(w.runner, dir, "")
+		if readErr != nil {
+			w.runner.failStep(ClearedTaintStep, readErr)
+			return readErr
+		}
+		cleared = nodes.watchClearedTaint(cluster.ID)
+		defer cleared.close()
+		if clearErr := cleared.clear(ctx); clearErr != nil {
+			w.runner.failStep(ClearedTaintStep, clearErr)
+			return clearErr
+		}
+		cleared.keepWatching(ctx)
 	}
 	pools[l.Primary].Value = updatedWorkerPool
 	l.labels[l.Primary] = pools[l.Primary].Value
@@ -91,6 +107,11 @@ func (w walkthroughRun) checkPoolMetadata(ctx context.Context, dir string, f wal
 	}
 	if err := w.checkPools(ctx, dir, "update", pools, nodes); err != nil {
 		return err
+	}
+	if cleared != nil {
+		if err := cleared.finish(ctx); err != nil {
+			return err
+		}
 	}
 	if err := w.growMetadata(ctx, dir, f, l, pools, nodes); err != nil {
 		return err
@@ -114,7 +135,18 @@ func (w walkthroughRun) growMetadata(ctx context.Context, dir string, f walkthro
 		}
 		pools[l.Secondary].Count = l.SecondMinimum
 	}
-	if err := w.awaitServers(ctx, growServers, int64(l.Grown-l.Initial)); err != nil {
+	if l.FromZero {
+		// The check after it waits until the old Node is gone, so the one that
+		// comes with the growth is new.
+		counts[l.Primary], pools[l.Primary].Count = 0, 0
+		if err := w.applyPoolChange(ctx, dir, "empty", f); err != nil {
+			return err
+		}
+		if err := w.checkPools(ctx, dir, "empty", pools, nodes); err != nil {
+			return err
+		}
+	}
+	if err := w.awaitServers(ctx, growServers, int64(l.Grown-l.grownFrom())); err != nil {
 		return err
 	}
 	counts[l.Primary], pools[l.Primary].Count = l.Grown, l.Grown
@@ -124,8 +156,8 @@ func (w walkthroughRun) growMetadata(ctx context.Context, dir string, f walkthro
 	if err := w.checkPools(ctx, dir, "grow", pools, nodes); err != nil {
 		return err
 	}
-	if w.mode == hwReal && l.Control != "" && l.Initial > 0 && l.Grown > l.Initial {
-		w.runner.passPoolStep(fullEverything+"-pool-grow-worker", fmt.Sprintf("worker %s grew from %d to %d with %s at one", l.Primary, l.Initial, l.Grown, l.Control))
+	if w.mode == hwReal && l.Control != "" && l.Initial > 0 && l.Grown > l.grownFrom() {
+		w.runner.passPoolStep(fullEverything+"-pool-grow-worker", fmt.Sprintf("worker %s grew from %d to %d with %s at one", l.Primary, l.grownFrom(), l.Grown, l.Control))
 	}
 	return nil
 }
@@ -169,6 +201,7 @@ func (w walkthroughRun) poolTargets(dir string, check poolCheck) (map[string]*wa
 		}
 		pool.Value = value
 		pool.Count = check.counts[id]
+		pool.Startup = id == check.startup
 	}
 	return pools, nil
 }
@@ -229,6 +262,15 @@ func (r *tfRun) passPoolStep(step, detail string) {
 	r.o.good("%s/%s: %s", filepath.Base(r.dir), step, detail)
 }
 
+// platformStep records a step that ran to its end without a verdict on the
+// provider.
+func (r *tfRun) platformStep(step, detail string) {
+	appendLine(filepath.Join(r.dir, "steps"), step+" 0")
+	appendLine(filepath.Join(r.dir, step+".log"), detail)
+	r.result(PlatformResult, filepath.Base(r.dir)+"/"+step, detail)
+	r.o.warn("%s/%s: %s", filepath.Base(r.dir), step, detail)
+}
+
 type walkthroughCluster struct {
 	ID    string `json:"id"`
 	Pools map[string]struct {
@@ -270,9 +312,13 @@ func readWalkthroughCluster(r *tfRun, dir, plan string) (walkthroughCluster, err
 }
 
 func (p walkthroughPool) taints() []walkthroughTaint {
-	return append(slices.DeleteFunc(slices.Clone(p.Taints), func(t walkthroughTaint) bool {
+	taints := append(slices.DeleteFunc(slices.Clone(p.Taints), func(t walkthroughTaint) bool {
 		return t.Key == walkthroughPoolKey && t.Effect == "PreferNoSchedule"
 	}), walkthroughPoolTaint(p.Value))
+	if p.Startup {
+		taints = append(taints, startupTaint)
+	}
+	return taints
 }
 
 func (c walkthroughCluster) check(pools map[string]*walkthroughPool) error {
@@ -412,9 +458,15 @@ func (w walkthroughRun) runMetadata(ctx context.Context, name, dir string, f wal
 		return err
 	}
 	if w.hardware() {
+		check.startup = check.Primary
+		f.Settings[startupPoolSetting] = check.startup
 		if err := raiseTimeouts(dir, getenv("OPERATION_TIMEOUT")); err != nil {
 			return err
 		}
+	}
+	var pair hardwareVersionPair
+	if w.hardware() {
+		pair = w.pinUpgradeSource(ctx, &f, check)
 	}
 	if err := f.Fill(fullEverything, dir); err != nil {
 		w.runner.failStep(name+"-tfvars", err)
@@ -424,6 +476,9 @@ func (w walkthroughRun) runMetadata(ctx context.Context, name, dir string, f wal
 	err := w.applyAndReplan(ctx, name, dir)
 	if err == nil {
 		err = w.checkPoolMetadata(ctx, dir, f, check)
+	}
+	if err == nil && w.hardware() {
+		err = w.proveVersionUpgrade(ctx, dir, f, pair)
 	}
 	return w.finishWalkthrough(ctx, name, dir, err)
 }

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwaremint"
 )
 
 // DefaultRefreshSkew is how long before expiry a cached access token is replaced.
@@ -428,4 +430,46 @@ func refusedRedirect(req *http.Request, resp *http.Response, location string) er
 
 func validBearerToken(token string) bool {
 	return token != "" && !strings.ContainsFunc(token, func(r rune) bool { return r <= ' ' || r > '~' })
+}
+
+type hardwareMintTransport struct {
+	base       http.RoundTripper
+	file, host string
+}
+
+// PaceHardwareMints paces token requests to the release API. Requests to local recorders
+// are paced when the recorder forwards them, so each mint takes one turn.
+func PaceHardwareMints(base http.RoundTripper, get func(string) string) http.RoundTripper {
+	file, host := get(hardwaremint.FileEnv), get(hardwaremint.HostEnv)
+	if file == "" || host == "" {
+		return base
+	}
+	if prior, ok := base.(hardwareMintTransport); ok && prior.file == file && strings.EqualFold(prior.host, host) {
+		return base
+	}
+	if base == nil {
+		base = ownPool()
+	}
+	return hardwareMintTransport{base: base, file: file, host: host}
+}
+
+// RoundTrip waits for a mint turn before forwarding token requests to the release API.
+func (t hardwareMintTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.EqualFold(req.URL.Host, t.host) &&
+		strings.HasSuffix(req.URL.Path, "/v1/regions/global/auth/token") {
+		if err := hardwaremint.Wait(req.Context(), t.file); err != nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, err
+		}
+	}
+	return t.base.RoundTrip(req)
+}
+
+// CloseIdleConnections lets the client close its underlying connection pools.
+func (t hardwareMintTransport) CloseIdleConnections() {
+	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
