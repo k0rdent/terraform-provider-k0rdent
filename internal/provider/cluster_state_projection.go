@@ -114,6 +114,7 @@ func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, pri
 		UID:               uidValue(c.Uid),
 		CreateTokenDigest: knownOrNull(prior.CreateTokenDigest),
 		TakeoverShrink:    knownOrNull(prior.TakeoverShrink),
+		DoubtfulCreate:    knownOrNull(prior.DoubtfulCreate),
 		APIEndpoint:       apiEndpointOf(c.ControlPlane),
 
 		ClusterCACertificate: ca,

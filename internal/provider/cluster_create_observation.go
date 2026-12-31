@@ -3,6 +3,7 @@ package provider
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"net/http"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -12,8 +13,16 @@ import (
 type clusterCreateObservation struct {
 	uid, state     string
 	firstExecution string
-	latest         clusterNow
-	held           *cluster.Observation
+	// failedExecution is the failed create this run saw. activeAfterFailure
+	// marks an `active` answer that didn't come from that execution.
+	failedExecution    string
+	activeAfterFailure bool
+	// neverActive says that the platform shows a failed create, and that the
+	// cluster never became `active`.
+	neverActive bool
+
+	latest clusterNow
+	held   *cluster.Observation
 	// lifecycle is the last answer that admitted or proved this create's
 	// UID: the 201 naming its ID and UID, or a read that proved it. A wait
 	// stopped before its first read reports the failure this showed.
@@ -79,6 +88,7 @@ func (o *clusterCreateObservation) seeObservation(c cluster.Observation) {
 		o.latest.status == k0rdent.OperationStatusRunning {
 		o.firstExecution = o.latest.execution
 	}
+	o.rememberFailedExecution(c, o.latest)
 	o.createSucceeded = o.createSucceeded || o.latest.confirmsCreate(o.uid, o.firstExecution)
 	if state := stateString(c.State); state != "" {
 		o.state = state
@@ -127,8 +137,45 @@ func (o *clusterCreateObservation) read(h heldCluster) stateRead[cluster.Observa
 			return nil, a.response, a.raw, &clusterIdentityError{phase: "poll", field: field, written: writtenSoFar(ctx)}
 		}
 		if a.accepted() {
+			if err := o.overtaken(snapshotOfCluster(*a.cluster)); err != nil {
+				return nil, a.response, a.raw, err
+			}
 			o.seeObservation(*a.cluster)
 		}
 		return a.pollResult(ctx, "poll")
 	}
+}
+
+// sawFailedCreate reports whether this run watched the create run and then fail.
+// Only a create leaves a cluster `creating`.
+func (o *clusterCreateObservation) sawFailedCreate() bool {
+	return o.firstExecution != "" && o.latest.uid == o.uid && o.latest.state == k0rdent.ClusterStateFailed && o.latest.execution == o.firstExecution
+}
+
+func (o *clusterCreateObservation) rememberFailedExecution(c cluster.Observation, now clusterNow) {
+	if o.sawActive || o.failedExecution != "" || o.uid == "" || now.uid != o.uid ||
+		now.state != k0rdent.ClusterStateFailed || now.execution == "" {
+		return
+	}
+	// A takeover can find the create already failed. Its start time is enough
+	// to doubt a later active answer, but doesn't record proof for replacement.
+	if now.execution == o.firstExecution || c.CreatedAt != nil && !c.CreatedAt.IsZero() && now.started.Equal(*c.CreatedAt) {
+		o.failedExecution = now.execution
+	}
+}
+
+// overtaken reports a cluster whose create failed and that reads `active` under
+// another operation, such as a security group change. That doesn't show that
+// the cluster was built.
+func (o *clusterCreateObservation) overtaken(now clusterNow) error {
+	if o.failedExecution == "" || now.state != k0rdent.ClusterStateActive || now.execution == o.failedExecution {
+		return nil
+	}
+	o.activeAfterFailure = true
+	operation := "with no execution ID"
+	if now.execution != "" {
+		operation = fmt.Sprintf("under operation `%s`", now.execution)
+	}
+	return failedClusterWait{error: platformRefusal{fmt.Sprintf("the create failed in operation `%s`, and now the cluster reads `active` %s. "+
+		"That doesn't show that it was built", o.failedExecution, operation)}}
 }

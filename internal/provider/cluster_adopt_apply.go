@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -81,24 +82,43 @@ func refuseAdoptOnlyReplacement(ctx context.Context, req resource.UpdateRequest,
 // different cluster, the provider refuses the delete.
 func (r *clusterResource) refuseStrandedDelete(ctx context.Context, h heldCluster, req resource.DeleteRequest, resp *resource.DeleteResponse) bool {
 	planned, _ := deletePlannedKey.get(ctx, req.Private)
-	stranded, recorded := r.meta.adoptions.strands(planned, scopedImportID(h.target)(h.id))
-	if !stranded {
+	if !r.meta.adoptions.strands(planned, scopedImportID(h.target)(h.id)) {
 		return false
 	}
-	steps := "Put `id`, `region` and `project` back to the values of this cluster, add this line to the resource"
-	if recorded {
-		// Otherwise `adopt_only` refuses to go back from the row it just recorded.
-		steps += ", and run `terraform state rm '<address>'`. That only removes the resource's rows, and changes no cluster. Then apply"
-	} else {
-		steps += ", and apply"
-	}
+	resp.Diagnostics.Append(strandedKey.set(ctx, resp.Private, h.uid)...)
 	resp.Diagnostics.AddError(fmt.Sprintf("Cluster %q was not deleted", h.id), redactDiagnosticText(fmt.Sprintf(
-		"This apply also looked for another cluster with `adopt_only`. This row may be the one that it replaces, and with `adopt_only = true` nothing is created or deleted. "+
-			"Nothing was sent, and this state still has the row.\n\n"+
-			"The next apply deletes cluster %q with the UID %s, also with `adopt_only = true`, because it can't tell any more why the row is left over. "+
-			"To keep the cluster, don't apply again yet. %s:\n\n%s\n\n"+
-			"If you want this delete, or it belongs to another resource, apply again.", h.id, h.uid, steps, adoptLine(h.uid))))
+		"Nothing was sent, and the row stays in state. This apply also looked for another cluster, which may replace this one, and with `adopt_only = true` nothing is created or deleted.\n\n"+
+			"The next apply deletes cluster %q with the UID %s, unless it looks for another cluster again. If you want that, apply again. "+
+			"If it ends in this error too, it found no other cluster to record. Set `adopt_only = false` to create that one and delete this one.\n\n"+
+			"To keep the cluster, don't apply again yet. %s\n\n"+strandedGuide, h.id, h.uid, strandedSteps(h.uid))))
 	return true
+}
+
+// strandedKey holds the UID of a cluster that refuseStrandedDelete kept. Its row
+// is only planned for deletion after that.
+var strandedKey = privateKey[string]{"stranded", "the refused delete"}
+
+const strandedGuide = "See the section \"Limits of adopt_only\" of the guide \"Known limitations\"."
+
+// strandedSteps removes both rows, because `adopt_only` refuses to go back from
+// the row it just recorded, and a plan still deletes the old one.
+func strandedSteps(uid string) string {
+	return "Run " + shellCommands("terraform state rm '<address>'") + ", " + addressHint(ResourceName(clusterResourceSuffix)) + ". That changes no cluster. " +
+		"Then restore this cluster's `id`, `region`, and `project`, add this line, and apply:\n\n" + adoptLine(uid)
+}
+
+// warnOnStranded only warns, because a refusal would also stop
+// `terraform destroy`.
+func warnOnStranded(ctx context.Context, req resource.ModifyPlanRequest, diags *diag.Diagnostics) {
+	uid, stranded := strandedKey.get(ctx, req.Private)
+	if !stranded || !req.Plan.Raw.IsNull() {
+		return
+	}
+	var id types.String
+	diags.Append(req.State.GetAttribute(ctx, path.Root("id"), &id)...)
+	diags.AddWarning(fmt.Sprintf("This plan deletes cluster %q, which an earlier apply kept", id.ValueString()), redactDiagnosticText(fmt.Sprintf(
+		"Its UID is %s. Applying this plan deletes it, also with `adopt_only = true`, unless the apply looks for another cluster again.\n\n"+
+			"To keep the cluster, don't apply this plan. %s\n\n"+strandedGuide, uid, strandedSteps(uid))))
 }
 
 // refuseUnprovenDelete protects the cluster in a tainted row during
@@ -129,7 +149,7 @@ func (r *clusterResource) adopt(ctx context.Context, target clusterTarget, plan 
 	c := adoption{r: r, h: heldCluster{client: r.meta.Client, target: target, id: plan.ID.ValueString()}, req: req, resp: resp}
 	row, replaces := r.meta.adoptions.takeBack(scopedImportID(target)(c.h.id))
 	if !replaces {
-		r.meta.adoptions.lookFor(scopedImportID(target)(c.h.id), false)
+		r.meta.adoptions.lookFor(scopedImportID(target)(c.h.id))
 	}
 	key := clusterCreateKey(ctx, req.Config, plan, &resp.Diagnostics)
 	key.adoptOnly = true
@@ -137,9 +157,6 @@ func (r *clusterResource) adopt(ctx context.Context, target clusterTarget, plan 
 		c.record(ctx, key, row.uid)
 	}
 	if !resp.Diagnostics.HasError() {
-		if recorded := heldUID(ctx, resp.Private) != ""; recorded && !replaces {
-			r.meta.adoptions.lookFor(scopedImportID(target)(c.h.id), true)
-		}
 		return
 	}
 	// Terraform taints any row returned with a create error. Return the

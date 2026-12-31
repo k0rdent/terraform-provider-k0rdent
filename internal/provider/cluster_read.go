@@ -36,8 +36,11 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 	}
 	defer r.meta.countRefresh(ctx, h.uid, req, resp)()
 	defer r.meta.expectPlan(ctx, projectScoped(clusterResourceSuffix), resp)
+	// A row from v0.1.0 that lost its UID has it here from the live cluster, and only as an attribute.
+	// An import saves no `cluster_type` before this read, and every create saves one.
+	fromOld := !importing && !prior.ClusterType.IsNull() && (prior.UID.IsNull() || heldUID(ctx, req.Private) == "")
 	a := h.get(ctx)
-	refresh := clusterRefresh{r: r, h: h, prior: prior, req: req, resp: resp}
+	refresh := clusterRefresh{r: r, h: h, prior: prior, req: req, resp: resp, fromOld: fromOld}
 	if refresh.acceptAnswer(ctx, a) {
 		refresh.record(ctx, a)
 	}
@@ -57,6 +60,7 @@ func (c clusterRefresh) record(ctx context.Context, a clusterAnswer) {
 	c.refreshVersionIntent(ctx, &state)
 	state.CreateTokenDigest = types.StringValue(tokenDigest(state.createToken))
 	state.TakeoverShrink = types.StringNull()
+	c.refreshDoubt(ctx, &state)
 	if prior.ClusterType.IsNull() {
 		state.ClusterType = importedClusterTypeRef(ctx, r.meta, c.h.target.region, state.ClusterType)
 	}

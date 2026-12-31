@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -45,25 +46,48 @@ func (h heldCluster) readFailed(ctx context.Context) failedCluster {
 }
 
 // inCreate checks whether the specified execution shows a failed create. With
-// "", it checks any execution. Missing stages are inconclusive because failed
-// group changes have no stages and the platform discards
-// old operation records.
+// "", it checks any execution. Missing or unrecognized stages are inconclusive.
+// A create that finished didn't fail.
 func (f failedCluster) inCreate(execution string) bool {
-	if !f.startedWithTheCluster() || execution != "" && deref(f.Operation.ExecutionId) != execution {
+	if !f.startedWithTheCluster() || f.finishedItsCreate() || execution != "" && deref(f.Operation.ExecutionId) != execution {
 		return false
 	}
+	var hasCreateStage bool
 	for _, stage := range derefOrNil(f.Operation.Stages) {
-		if createStages[deref(stage.Key)] {
-			return true
+		key := deref(stage.Key)
+		// joining-workers is the legacy key for waiting for worker nodes.
+		if !k0rdent.ClusterRuntimeEventStage(key).Valid() && key != "joining-workers" {
+			return false
 		}
+		hasCreateStage = hasCreateStage || createStages[key]
 	}
-	return false
+	return hasCreateStage
 }
 
 // ranStages reports whether the last operation lists stages. A security group
 // change never does.
 func (f failedCluster) ranStages() bool {
 	return f.Observation != nil && len(derefOrNil(f.Operation.Stages)) != 0
+}
+
+// finishedItsCreate reports whether every stage of the cluster's create ended
+// well, so the cluster was built and failed later. A create that failed, timed
+// out or was cancelled lists a stage that isn't `done` or `skipped`.
+func (f failedCluster) finishedItsCreate() bool {
+	if !f.startedWithTheCluster() {
+		return false
+	}
+	stages := derefOrNil(f.Operation.Stages)
+	return len(stages) != 0 && !slices.ContainsFunc(stages, func(stage k0rdent.OperationStage) bool {
+		return stage.Status == nil || *stage.Status != k0rdent.OperationStageStatusDone && *stage.Status != k0rdent.OperationStageStatusSkipped
+	})
+}
+
+// wasReachable reports whether the platform shows a control plane that came up. It
+// adds the endpoint of a standalone one once that's reachable. A hosted one can
+// be without an endpoint, so its own block counts too.
+func (f failedCluster) wasReachable() bool {
+	return f.ControlPlane != nil && (f.ControlPlane.Endpoint != nil || f.ControlPlane.Hosted != nil)
 }
 
 // neverLeftItsCreate reports whether the cluster's last operation is its create
@@ -83,12 +107,6 @@ func (f failedCluster) startedWithTheCluster() bool {
 	}
 	started, created := f.Operation.StartedAt, f.CreatedAt
 	return started != nil && created != nil && !created.IsZero() && started.Equal(*created)
-}
-
-// sawFailedCreate reports whether this run watched the create run and then fail.
-// Only a create leaves a cluster `creating`.
-func (o *clusterCreateObservation) sawFailedCreate() bool {
-	return o.firstExecution != "" && o.latest.uid == o.uid && o.latest.state == k0rdent.ClusterStateFailed && o.latest.execution == o.firstExecution
 }
 
 // needsWholeWindow reports whether the takeover of a failed cluster reached
@@ -127,9 +145,14 @@ func (c clusterCreate) finishFailedTakeover(ctx context.Context, h heldCluster, 
 	}
 	h.uid = c.observed.uid
 	live := h.readFailed(ctx)
-	if !c.observed.sawActive && (c.observed.sawFailedCreate() || live.inCreate("") || live.neverLeftItsCreate()) {
-		failed := createVerdict{state: failedState}
-		addFailedCreateError(&failed.diagnostics, nameCluster, h.id, v.failure)
+	built := c.observed.sawActive || live.finishedItsCreate()
+	c.observed.neverActive = !built && (c.observed.sawFailedCreate() || live.inCreate("") && !live.wasReachable())
+	if !built && (c.observed.sawFailedCreate() || live.inCreate("") || live.neverLeftItsCreate()) {
+		failed, keep := createVerdict{state: failedState}, ""
+		if !c.observed.sawFailedCreate() {
+			keep = keepFailedAdvice
+		}
+		addFailedCreateError(&failed.diagnostics, nameCluster, h.id, v.failure, keep)
 		return failed
 	}
 	unknown := createVerdict{clear: true}
@@ -137,11 +160,21 @@ func (c clusterCreate) finishFailedTakeover(ctx context.Context, h heldCluster, 
 		addUnreadFailedError(&unknown.diagnostics, h.id, v.failure, live.readErr)
 		return unknown
 	}
-	addUnknownFailedError(&unknown.diagnostics, nameCluster, h.id, v.failure, c.groupsAdvice(ctx, h, live)+
+	cause := unknownFailedCause
+	if built {
+		cause = "Its create had finished, so a later failure is no reason to replace it."
+	}
+	addUnknownFailedError(&unknown.diagnostics, nameCluster, h.id, v.failure, cause, c.groupsAdvice(ctx, h, live)+
 		"To record it as it is, set `on_failed = \"keep\"` and apply again. Once it's in state, you can replace or delete it. "+
 		replaceAdvice(nameCluster, ResourceName(clusterResourceSuffix)))
 	return unknown
 }
+
+// keepFailedAdvice says how to keep a cluster whose failure looks like its
+// create's. A run that didn't watch the create can't rule out
+// that the cluster was in use before.
+var keepFailedAdvice = "\n\nIf the cluster was in use before it failed, keep it. First set `on_failed = \"keep\"` on this resource, and leave it set. " +
+	"Then run " + shellCommands("terraform untaint '<address>'") + ", " + addressHint(ResourceName(clusterResourceSuffix)) + ", and apply again. Either step alone doesn't keep it."
 
 // addUnreadFailedError reports a failed cluster whose last read, which shows what
 // failed, got no usable answer.

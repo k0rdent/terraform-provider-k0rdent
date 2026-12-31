@@ -14,18 +14,22 @@ import (
 // replacement. Otherwise the object may have been ready before, so the
 // provider returns the error without a row.
 
-func addFailedCreateError(diags *diag.Diagnostics, kind, id, failure string) {
+// addFailedCreateError reports a create that failed. keep says how to keep the
+// object, for a kind that can.
+func addFailedCreateError(diags *diag.Diagnostics, kind, id, failure, keep string) {
 	diags.AddError(fmt.Sprintf("The %s's create failed", kind), redactDiagnosticText(fmt.Sprintf(
 		"An earlier apply created %s %q, and its create failed: %s\n\nState records it, and the next plan replaces it. "+
-			"With `create_before_destroy` the create would only find it again, so remove that setting first. Nothing was changed or deleted.",
-		kind, id, failure)))
+			"With `create_before_destroy` the create would only find it again, so remove that setting first. Nothing was changed or deleted.%s",
+		kind, id, failure, keep)))
 }
 
-func addUnknownFailedError(diags *diag.Diagnostics, kind, id, failure, next string) {
+const unknownFailedCause = "The platform doesn't show whether its create or a later change failed, so the provider doesn't replace it."
+
+func addUnknownFailedError(diags *diag.Diagnostics, kind, id, failure, cause, next string) {
 	diags.AddError(fmt.Sprintf("The %s this apply found has failed", kind), redactDiagnosticText(fmt.Sprintf(
-		"An earlier apply created %s %q, and the platform reports it as failed: %s\n\nThe platform doesn't show whether its create or a later change failed, "+
-			"so the provider doesn't replace it. No state was recorded, and nothing was changed or deleted. %s",
-		kind, id, failure, next)))
+		"An earlier apply created %s %q, and the platform reports it as failed: %s\n\n%s "+
+			"No state was recorded, and nothing was changed or deleted. %s",
+		kind, id, failure, cause, next)))
 }
 
 // unsettledTakeover ends a takeover whose object didn't settle. Only an object
@@ -40,7 +44,7 @@ func (f createFinish[M]) unsettledTakeover(ctx context.Context, create convergin
 	}
 	failure := waitErrorDetail(waitErr)
 	if f.createFailed == nil || !f.createFailed(live) {
-		addUnknownFailedError(diags, create.kind, made.id, failure, fmt.Sprintf(
+		addUnknownFailedError(diags, create.kind, made.id, failure, unknownFailedCause, fmt.Sprintf(
 			"To replace or delete it, import it first, %s:\n\n%s\n\n%s",
 			addressHint(create.resourceName), shellCommands("    terraform import '<address>' "+create.importID(made.id)),
 			replaceAdvice(create.kind, create.resourceName)))
@@ -48,5 +52,5 @@ func (f createFinish[M]) unsettledTakeover(ctx context.Context, create convergin
 	}
 	diags.Append(recordUID(ctx, recording.private, made.uid)...)
 	saveCreatedState(ctx, live, recording.state, recording.private, diags)
-	addFailedCreateError(diags, create.kind, made.id, failure)
+	addFailedCreateError(diags, create.kind, made.id, failure, "")
 }

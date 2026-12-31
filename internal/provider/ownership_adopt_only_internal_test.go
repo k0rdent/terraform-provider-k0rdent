@@ -657,7 +657,7 @@ func TestAccOwnership_AdoptOnlyKeepsTheOldCluster(t *testing.T) {
 				t.Fatalf("setup: want the other cluster recorded and the old one kept, sent %q: %+v", w.sent(), done)
 			}
 			containsAll(t, "the refusal", strings.Join(done.applyErrs, "\n"),
-				fmt.Sprintf("The next apply deletes cluster %q with the UID %s", w.id, old), "Put `id`, `region` and `project` back", "terraform state rm", adoptLine(old))
+				fmt.Sprintf("The next apply deletes cluster %q with the UID %s", w.id, old), "restore this cluster's `id`, `region`, and `project`", "terraform state rm", adoptLine(old))
 			tc.then(w, c, old)
 		})
 	}

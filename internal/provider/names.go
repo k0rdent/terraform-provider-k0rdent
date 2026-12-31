@@ -122,6 +122,7 @@ const (
 	nameSelfLink              = "self_link"
 	nameServer                = "server"
 	takeoverShrinkAttribute   = "takeover_shrink"
+	doubtfulCreateAttribute   = "doubtful_create"
 	nameSSHAccess             = "ssh_access"
 	nameSSHPublicKeyRefs      = "ssh_public_key_refs"
 	nameSSHPublicKeys         = "ssh_public_keys"

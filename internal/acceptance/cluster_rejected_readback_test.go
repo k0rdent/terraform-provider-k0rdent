@@ -167,8 +167,10 @@ func TestAccCluster_RejectedReadbackFollowUp(t *testing.T) {
 			case tc.next == "gone":
 				assertOutcome(0, 1, 0, 0, false)
 			case !tc.token && tc.next == "same":
-				assertOutcome(0, 1, 1, 0, false)
-				assertClusterInstance(t, c, after, "active", false)
+				// The create saw the cluster `active`, so it can be in use.
+				assertOutcome(1, 0, 0, 0, true)
+				mustSay(t, "the refused replacement", out, keepsDoubtful)
+				assertClusterInstance(t, c, original, "active", true)
 			case tc.next == "foreign":
 				assertOutcome(1, 0, 0, 0, true)
 				mustSay(t, "the refused apply", out, "is another cluster now", "already exists", "Nothing shows that this configuration created")

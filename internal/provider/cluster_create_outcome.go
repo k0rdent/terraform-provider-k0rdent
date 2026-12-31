@@ -63,9 +63,15 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 	v := c.verdict(ctx, h, &record, recovery)
 	c.recordStop(ctx, err, v, recovery.keep)
 	if takeover {
-		if v.state == failedState && !v.clear {
+		switch {
+		case observed.activeAfterFailure:
+			v = createVerdict{clear: true}
+			addAdvisedError(&v.diagnostics, "Could not confirm that the cluster was built",
+				"No state was recorded and nothing was changed or deleted. Check on the platform that the cluster finished creating before applying again. "+
+					"To remove it, set `adopt_only = true`, run `terraform apply`, then run `terraform destroy`.", err)
+		case v.state == failedState && !v.clear:
 			v = c.finishFailedTakeover(ctx, h, v, err)
-		} else {
+		default:
 			v = finishTakeover(ctx, v, err)
 		}
 		recovery.keep = !v.clear
@@ -184,6 +190,7 @@ func (c clusterCreate) checkClaimInputs(ctx context.Context, h heldCluster) bool
 	diags := &c.resp.Diagnostics
 	answer := h.get(ctx)
 	if confirmClusterClaim(ctx, h, answer, c.observed.token, diags) && c.claim(h).confirmInputs(ctx, *answer.cluster, diags) {
+		c.observed.rememberFailedExecution(*answer.cluster, answer.snapshot())
 		return true
 	}
 	if answer.kind == clusterUnreadable || interruptedRun(ctx) {

@@ -28,6 +28,7 @@ type clusterModel struct {
 	UID                 types.String   `tfsdk:"uid"`
 	CreateTokenDigest   types.String   `tfsdk:"create_token_digest"`
 	TakeoverShrink      types.String   `tfsdk:"takeover_shrink"`
+	DoubtfulCreate      types.String   `tfsdk:"doubtful_create"`
 	Region              types.String   `tfsdk:"region"`
 	Project             types.String   `tfsdk:"project"`
 	ClusterType         types.String   `tfsdk:"cluster_type"`

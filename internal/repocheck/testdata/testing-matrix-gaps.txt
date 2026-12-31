@@ -36,6 +36,8 @@ k0rdent_kubernetes_cluster adopt_uid import
 k0rdent_kubernetes_cluster allow_replace import
 k0rdent_kubernetes_cluster adopt_only import
 k0rdent_kubernetes_cluster description import
+# An import has no create of its own to doubt. Only a later refresh or apply sets it.
+k0rdent_kubernetes_cluster doubtful_create import
 # Provider-only create policy. The platform can't return it, so an import leaves it null.
 k0rdent_kubernetes_cluster node_pool.taints import
 k0rdent_kubernetes_cluster node_pool.taints.effect import
