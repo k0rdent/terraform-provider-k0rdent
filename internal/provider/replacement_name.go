@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -22,6 +23,14 @@ type replacementMark struct {
 	Parent  string `json:"parent,omitempty"`
 	// ID is "" for a create that makes up its own name.
 	ID string `json:"id,omitempty"`
+	// Unknown is set for a configured ID that only the apply knows.
+	Unknown bool `json:"unknown,omitempty"`
+	// Unnamed is set if the configuration has no `id`, also if the ID comes from
+	// the create token.
+	Unnamed bool `json:"unnamed,omitempty"`
+	// Undecided is set if neither the new ID nor its place is known before the
+	// apply. The mark says nothing else then.
+	Undecided bool `json:"undecided,omitempty"`
 	// Needs records the additional platform requirements returned by needs.
 	Needs string `json:"needs,omitempty"`
 	// ParentCreated is set when this plan creates the destination network.
@@ -35,10 +44,15 @@ type replacementMark struct {
 	// SSH users are part of it.
 	Settings string `json:"settings,omitempty"`
 	Users    bool   `json:"users,omitempty"`
+	// TagKeys is the set of keys in a known tags_all when resource tags are
+	// omitted. Nil means the create can learn additional keys at apply.
+	TagKeys *[]string `json:"tag_keys,omitempty"`
 	// Releases has the pool of each host that the takeover releases.
 	Releases map[string]string `json:"releases,omitempty"`
 	// Refused is why the create doesn't take that object over.
 	Refused createRefusal `json:"refused"`
+	// Invalid comes from the resource configuration and also prevents adoption.
+	Invalid createRefusal `json:"create_config_refused,omitzero"`
 	// Unfit is why the platform would refuse the create itself.
 	Unfit createRefusal `json:"unfit,omitzero"`
 }
@@ -62,6 +76,25 @@ type createRefusal struct {
 
 func (r createRefusal) none() bool { return r.Summary == "" }
 
+// lacks is why a create can't count on an object that it names, as live shows it.
+func lacks(target clusterTarget, kind, id string, live createLookup) (createRefusal, error) {
+	problem := "does not exist"
+	switch {
+	case live.failed():
+		return createRefusal{}, lookupError(live)
+	case live.found && !goingAway(live.state):
+		return createRefusal{}, nil
+	case live.found:
+		problem = "is being deleted"
+	}
+	return createRefusal{
+		Summary: "Destination " + kind + " not found",
+		Detail: fmt.Sprintf("The %[1]s %[2]q %[3]s in project %[4]q of region %[5]q. Create the %[1]s or fix its ID, then apply again. "+
+			"If this configuration creates the %[1]s, refer to that resource instead of typing the ID, and Terraform creates it before what needs it.",
+			kind, id, problem, target.project, target.region),
+	}, nil
+}
+
 // nameView looks at the names of a kind whose objects can be in the way of a
 // create.
 type nameView struct {
@@ -80,6 +113,8 @@ type nameView struct {
 	free func(ctx context.Context, at plannedID) error
 	// needs records the requirements beyond the object's ID.
 	needs func(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, next plannedID) string
+	// references are the attributes that name something the new object needs.
+	references []string
 	// blocked finds an object with a different name that prevents creation.
 	// own identifies the object being replaced.
 	blocked func(ctx context.Context, next, own plannedID, needs string) (createRefusal, error)
@@ -87,7 +122,10 @@ type nameView struct {
 	unmet func(ctx context.Context, next plannedID, needs string) (createRefusal, error)
 	// unfit says why the platform would refuse a create with this configuration.
 	unfit func(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config) createRefusal
-	// unmetAtApply checks requirements only before the replacement deletes the old object.
+	// invalid warns during the first plan and checks the create on the second.
+	invalid func(ctx context.Context, req resource.ModifyPlanRequest, plan tfsdk.Plan) createRefusal
+	// unmetAtApply takes the place of unmet right before the replacement deletes
+	// the old object. It gives what the same apply creates time to appear.
 	unmetAtApply func(ctx context.Context, next plannedID, needs string) (createRefusal, error)
 	parentCheck  *replacementParent
 	// takeover reports why the provider can't adopt an object even when the
@@ -97,6 +135,8 @@ type nameView struct {
 	planTakeover func(context.Context, *plannedCreate, createLookup, *resource.ModifyPlanResponse)
 	// settings is the digest of what takeover compared, as the object has it now.
 	settings func(ctx context.Context, at plannedID, live createLookup, users bool) (string, error)
+	// checkTakeoverState checks the destination's state before deletion.
+	checkTakeoverState func(live createLookup) error
 	// unreleasable says why the takeover couldn't release these hosts now.
 	unreleasable func(ctx context.Context, at plannedID, live createLookup, hosts map[string]string) (createRefusal, error)
 	// settling reports an object that's still changing.
@@ -150,29 +190,43 @@ func (v nameView) plan(ctx context.Context, req resource.ModifyPlanRequest, resp
 	if v.meta == nil || v.meta.Client == nil || resp.Diagnostics.HasError() {
 		return
 	}
+	_, replacing := replacementKey.get(ctx, req.Private)
 	// A refused replacement leaves a marker in state. Clear it before planning
 	// a plain delete.
 	resp.Diagnostics.Append(replacementKey.clear(ctx, resp.Private)...)
 	switch {
 	case resp.Plan.Raw.IsNull():
 	case req.State.Raw.IsNull():
-		v.mark(ctx, req, resp, seen)
+		v.mark(ctx, req, resp, seen, replacing)
 	default:
 		v.warnReplacement(ctx, req, resp)
 	}
 }
 
-func (v nameView) mark(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, seen seenCreate) {
+func (v nameView) mark(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, seen seenCreate, replacing bool) {
+	if why := v.invalidCreate(ctx, req, resp.Plan); !why.none() {
+		resp.Diagnostics.Append(replacementKey.set(ctx, resp.Private, replacementMark{Invalid: why})...)
+		resp.Diagnostics.AddWarning(why.Summary, why.Detail)
+		return
+	}
+	unnamed := configuredID(ctx, req.Config, &resp.Diagnostics).IsNull()
 	next, known := v.plannedIn(ctx, v.meta, resp.Plan)
+	later := false
 	if !known {
-		if !unnamedCreate(ctx, req.Config, &resp.Diagnostics) {
-			return // The name is unknown until apply, so the lookup must wait.
-		}
+		later = !unnamedCreate(ctx, req.Config, &resp.Diagnostics)
 		if next, known = v.placeIn(ctx, v.meta, resp.Plan.GetAttribute); !known {
+			if later {
+				// Nothing about the new object can be checked. The delete can still
+				// see that the platform owns the old one.
+				if unnamed {
+					resp.Diagnostics.Append(replacementKey.set(ctx, resp.Private, replacementMark{Unnamed: true, Undecided: true})...)
+				}
+				return
+			}
 			next = plannedID{}
 		}
 	}
-	mark := replacementMark{Region: next.region, Project: next.project, Parent: next.parent, ID: next.id, ParentCreated: v.createsParent(next)}
+	mark := replacementMark{Region: next.region, Project: next.project, Parent: next.parent, ID: next.id, Unnamed: unnamed, Unknown: later, ParentCreated: v.createsParent(next)}
 	if known {
 		mark.Needs = v.needsOf(ctx, resp.Plan, req.Config, next)
 	}
@@ -180,29 +234,38 @@ func (v nameView) mark(ctx context.Context, req resource.ModifyPlanRequest, resp
 		mark.Unfit = v.unfit(ctx, resp.Plan, req.Config)
 	}
 	if seen.live.found {
-		v.judge(ctx, &mark, req, resp, seen)
+		v.judge(ctx, &mark, req, resp, seen, replacing)
+		mark.TagKeys = replacementTagKeys(ctx, v.resourceType, req.Config, resp.Plan)
 	}
 	resp.Diagnostics.Append(replacementKey.set(ctx, resp.Private, mark)...)
 }
 
+func (v nameView) invalidCreate(ctx context.Context, req resource.ModifyPlanRequest, plan tfsdk.Plan) createRefusal {
+	if v.invalid != nil {
+		return v.invalid(ctx, req, plan)
+	}
+	return createRefusal{}
+}
+
 // judge writes into the mark what the plan found, and whether the create takes
 // it over.
-func (v nameView) judge(ctx context.Context, mark *replacementMark, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, seen seenCreate) {
+func (v nameView) judge(ctx context.Context, mark *replacementMark, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, seen seenCreate, replacing bool) {
 	live := seen.live
 	mark.Refused = v.refusal(seen, keepsFailed(ctx, resp.Plan))
 	if mark.Refused.none() {
 		// Without a UID the mark describes nothing, so the delete half refuses.
 		p := &plannedCreate{plan: resp.Plan, config: req.Config}
 		why, compared := v.differs(ctx, p, mark.at(v.resourceType), live)
-		if why.none() && v.planTakeover != nil {
+		if why.none() && v.planTakeover != nil && (!replacing || !v.settling(live)) {
 			v.planTakeover(ctx, p, live, resp)
 		}
 		if !compared {
 			return
 		}
 		if mark.Refused = why; !why.none() {
+			detail := cmp.Or(missingUpgradePoolWarning(why.Detail), "Apply refuses this create and sends nothing.\n\n"+why.Detail)
 			resp.Diagnostics.AddAttributeWarning(path.Root("id"), why.Summary,
-				redactDiagnosticText(cmp.Or(missingUpgradePoolWarning(why.Detail), "Apply refuses this create and sends nothing.\n\n"+why.Detail)))
+				redactDiagnosticText(detail))
 		}
 		digest, err := v.settings(ctx, mark.at(v.resourceType), live, p.users)
 		if err != nil {
@@ -293,14 +356,38 @@ func (v nameView) warnReplacement(ctx context.Context, req resource.ModifyPlanRe
 		return
 	}
 	own, had := v.idIn(ctx, v.meta, req.State.GetAttribute)
+	if !had {
+		return
+	}
+	v.checkReplacementName(ctx, req, resp, own)
+	if why := v.invalidCreate(ctx, req, resp.Plan); !why.none() {
+		resp.Diagnostics.AddAttributeWarning(path.Root("id"), why.Summary, why.Detail)
+	}
+}
+
+func (v nameView) checkReplacementName(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, own plannedID) {
 	next, known := v.renamed(ctx, req, resp)
-	if !had || !known {
+	if !known {
+		if next, known = v.placeIn(ctx, v.meta, resp.Plan.GetAttribute); !known {
+			v.warnUnchecked(ctx, req, resp, own)
+			return
+		}
+		next.id = ""
+	}
+	live, refused := v.replacementOccupant(ctx, req, resp, own, next)
+	if !refused.none() {
+		v.warn(own, refused, &resp.Diagnostics)
 		return
 	}
-	live, occupied := v.replacementOccupant(ctx, req, resp, own, next)
-	if !occupied {
+	if !live.found {
+		v.warnUnchecked(ctx, req, resp, own)
+		v.warnChangedToken(ctx, req, resp, own, next)
 		return
 	}
+	v.warnFoundReplacement(ctx, req, resp, own, next, live)
+}
+
+func (v nameView) warnFoundReplacement(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, own, next plannedID, live createLookup) {
 	derived := matchesDerivedPlanID(ctx, req.Config, next.target(), v.resourceType, next.id)
 	key, decided := plannedKey(createsFrom(ctx, v.meta, req), req.Config, next.id, derived, v.tagged, &resp.Diagnostics)
 	why := v.refusal(seenCreate{key: key, undecided: !decided, live: live, importID: v.importID(next)}, keepsFailed(ctx, resp.Plan))
@@ -314,61 +401,105 @@ func (v nameView) warnReplacement(ctx context.Context, req resource.ModifyPlanRe
 		return
 	}
 	if !compared {
-		resp.Diagnostics.AddAttributeWarning(path.Root("id"), fmt.Sprintf("Could not compare the %s %q with the configuration", v.kind, next.id),
-			redactDiagnosticText(fmt.Sprintf("This plan replaces the %s %q by %q, which already exists. The platform reports it as `%s`. "+
-				"This plan can't tell whether it fits, because it's still changing or a setting isn't known yet. "+
-				"Unless `create_before_destroy` is set, apply refuses the replacement, sends nothing and keeps the row. "+
-				"Plan again once %q is ready and every setting is known.", v.kind, own.id, next.id, live.state, next.id)))
+		v.warnUnsettledReplacement(ctx, resp, own, next, live, p.open)
 		return
 	}
+	token := ""
+	if !key.adopts(live.uid, live.token) {
+		token = fmt.Sprintf("Use the same `create_token` for the plan and the apply. If it changes and a destroy-first replacement passes the checks, "+
+			"the create is refused after %q is deleted.\n\n", own.id)
+	}
 	resp.Diagnostics.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The %s %q already exists", v.kind, next.id),
-		redactDiagnosticText(fmt.Sprintf("This plan replaces the %s %q. Apply deletes that one first, unless `create_before_destroy` is set. "+
-			"It can then take over %q instead of creating one, because %s.\n\n"+
-			"If another address gets the ID %q, the addresses exchange their objects, and the apply can delete both. "+
-			"The plan can't always tell, for example with `-target`, with `-refresh=false` or under another provider alias. "+
-			"Don't apply it. Give each address its earlier `id` and `create_token` again. "+
-			"Or keep this configuration and move the objects in the state, through an address that nothing uses. For two addresses:\n\n"+
-			exchangeCommands+"\n\n"+
-			"If one of the objects is tainted, Terraform still replaces it. To keep it too, "+
-			"run `terraform untaint '<address>'` now for the address that has it. Then plan again.\n\n"+
-			"If no address gets the ID %q, but this plan also destroys or replaces %q at another address, don't apply it either. "+
-			"That object can then be deleted with its data and created again. "+
-			"Give each object back its earlier address. Or, if %q can be deleted, take that other address out of the state, and plan again:\n\n"+
-			"    terraform state rm '<other address>'\n\n"+
-			"A `moved` block doesn't help here, because this address already has a row in the state.\n\n"+
-			"If another address keeps %q, don't apply this plan either. That address can be under another provider alias, which this plan can't see. "+
-			"Both would manage one object, and removing or replacing one of them later can delete it without another warning. "+
-			"Before you apply, give this resource back its earlier `id` and `create_token`, or new ones that no other address uses, and remove `adopt_uid`.",
-			v.kind, own.id, next.id, key.proves(next.id, live), own.id, own.id, next.id, own.id, next.id)))
+		redactDiagnosticText(fmt.Sprintf("Unless `create_before_destroy` is set, apply checks the destination first. "+
+			"If the checks fail, apply stops and keeps the original object in state. "+
+			"If the checks pass, apply deletes the %s %q first. "+
+			"It then takes over %q instead of creating one, because %s.\n\n%s"+
+			"If another address has %q or gets the ID %q, also under another provider alias, don't apply this plan. "+
+			"It can delete both objects, or leave one object with two addresses, and removing one of those later can delete it. "+
+			"Give each address its earlier `id` and `create_token` again. "+
+			"Or, if %q can be deleted and the configuration has %q at no other address, take the other address out of the state, and plan again:\n\n"+
+			shellCommands("    terraform state rm '<other address>'")+"\n\n"+
+			"The section \"Two addresses for one object\" of the guide \"Known limitations\" has the steps that exchange two objects.",
+			v.kind, own.id, next.id, key.proves(next.id, live), token, next.id, own.id, own.id, next.id)))
 	if v.planTakeover != nil {
 		v.planTakeover(ctx, p, live, resp)
 	}
+	v.warnUnchecked(ctx, req, resp, own)
 }
 
-// replacementOccupant warns about unmet requirements when there's no object to take over.
-func (v nameView) replacementOccupant(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, own, next plannedID) (createLookup, bool) {
+func (v nameView) warnUnsettledReplacement(ctx context.Context, resp *resource.ModifyPlanResponse, own, next plannedID, live createLookup, open bool) {
+	advice := ""
+	if open {
+		advice = " If another resource supplies an unknown value, apply that resource first with " + shellCommands("terraform apply -target='<dependency-address>'") + "."
+	}
+	if v.settling(live) {
+		// The create plan runs again with no prior row. Let it recognize
+		// this replacement so it skips removals from the incomplete read.
+		resp.Diagnostics.Append(replacementKey.set(ctx, resp.Private, replacementMark{})...)
+	}
+	resp.Diagnostics.AddAttributeWarning(path.Root("id"), fmt.Sprintf("Could not compare the %s %q with the configuration", v.kind, next.id),
+		redactDiagnosticText(fmt.Sprintf("This plan replaces the %s %q by %q, which already exists. The platform reports it as `%s`. "+
+			"This plan can't tell whether it fits, because it's still changing or a setting isn't known yet. "+
+			"Unless `create_before_destroy` is set, apply refuses the replacement, sends nothing and keeps the row. "+
+			"Plan again once %q is ready and every setting is known.%s", v.kind, own.id, next.id, live.state, next.id, advice)))
+}
+
+// warnUnchecked leaves out references that this apply creates itself. Every
+// rename of a stack has those. The delete waits for their creates, but goes on
+// if one hasn't started (see awaitReference).
+func (v nameView) warnUnchecked(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, own plannedID) {
+	var open []string
+	id := configuredID(ctx, req.Config, &resp.Diagnostics)
+	if id.IsUnknown() {
+		open = append(open, fmt.Sprintf("- `id` isn't known until apply. Another %s can already have that name.", v.kind))
+	}
+	for _, name := range v.references {
+		var value attr.Value
+		if !req.Config.GetAttribute(ctx, path.Root(name), &value).HasError() && partlyUnknown(value) {
+			open = append(open, fmt.Sprintf("- `%s` isn't known until apply. It can name something that doesn't exist.", name))
+		}
+	}
+	// An unfit create is refused before the delete, so nothing is deleted then.
+	if len(open) == 0 || v.unfit != nil && !v.unfit(ctx, resp.Plan, req.Config).none() {
+		return
+	}
+	summary, detail := uncheckedReplacement(v.kind, own.id, open, id.IsUnknown() || id.IsNull() || id.ValueString() == own.id)
+	resp.Diagnostics.AddWarning(summary, redactDiagnosticText(detail))
+}
+
+func (v nameView) warnChangedToken(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, own, next plannedID) {
+	if !strings.HasPrefix(own.id, "tf-") ||
+		!matchesDerivedPlanID(ctx, req.Config, next.target(), v.resourceType, next.id) ||
+		matchesDerivedPlanID(ctx, req.Config, own.target(), v.resourceType, own.id) {
+		return
+	}
+	summary, detail := changedReplacementToken(v.kind, own.id)
+	resp.Diagnostics.AddWarning(summary, redactDiagnosticText(detail))
+}
+
+// replacementOccupant finds the object that has the new name. It also says why
+// the delete half would refuse, as far as the plan can tell without comparing.
+func (v nameView) replacementOccupant(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, own, next plannedID) (createLookup, createRefusal) {
 	if why := v.plannedParentUnmet(ctx, next, own); !why.none() {
-		v.warn(own, why, &resp.Diagnostics)
-		return createLookup{}, false
+		return createLookup{}, why
 	}
 	needs := v.needsOf(ctx, resp.Plan, req.Config, next)
 	if why, err := v.blockedBy(ctx, next, own, needs); err == nil && !why.none() {
-		v.warn(own, why, &resp.Diagnostics)
-		return createLookup{}, false
+		return createLookup{}, why
 	}
 	live := createLookup{}
 	if next.id != "" && next != own {
 		if live = v.look(ctx, next); live.failed() {
-			return createLookup{}, false
+			return createLookup{}, createRefusal{}
 		}
 	}
 	if !live.found || goingAway(live.state) || live.uid == rowUID(ctx, req, &resp.Diagnostics) {
 		if why, err := v.unmetBy(ctx, next, needs); err == nil && !why.none() {
-			v.warn(own, why, &resp.Diagnostics)
+			return createLookup{}, why
 		}
-		return createLookup{}, false
+		return createLookup{}, createRefusal{}
 	}
-	return live, true
+	return live, createRefusal{}
 }
 
 // plannedParentUnmet is what the new object's parent lacks. It's empty if this
@@ -441,9 +572,7 @@ func (v nameView) createsParent(next plannedID) bool {
 	if p == nil || p.resourceType == "" {
 		return false
 	}
-	return v.meta.plannedIDs.creates(plannedID{
-		kind: p.resourceType, region: next.region, project: next.project, id: next.parent,
-	})
+	return v.meta.plannedIDs.creates(v.parentOf(next))
 }
 
 func (v nameView) pendingParentOwner(next plannedID) bool {
@@ -451,25 +580,19 @@ func (v nameView) pendingParentOwner(next plannedID) bool {
 	return p != nil && p.pendingOwner != nil && p.pendingOwner(next.target())
 }
 
+// changesParent reports whether the new object needs a parent that the old one
+// doesn't prove.
+func (v nameView) changesParent(next, own plannedID) bool {
+	return v.parentCheck != nil && next.parent != "" && (next.parent != own.parent || next.target() != own.target())
+}
+
+func (v nameView) parentOf(next plannedID) plannedID {
+	return plannedID{kind: v.parentCheck.resourceType, region: next.region, project: next.project, id: next.parent}
+}
+
 func (v nameView) unmetParent(ctx context.Context, next, own plannedID) (createRefusal, error) {
-	p := v.parentCheck
-	if p == nil || next.parent == "" || next.parent == own.parent && next.target() == own.target() {
+	if !v.changesParent(next, own) {
 		return createRefusal{}, nil
 	}
-	live := p.lookup(ctx, next)
-	if live.failed() {
-		return createRefusal{}, lookupError(live)
-	}
-	if live.found && !goingAway(live.state) {
-		return createRefusal{}, nil
-	}
-	problem := "does not exist"
-	if live.found {
-		problem = "is being deleted"
-	}
-	return createRefusal{
-		Summary: "Destination " + p.kind + " not found",
-		Detail: fmt.Sprintf("The %s %q %s in project %q of region %q. Create the %s or fix its ID, then apply again.",
-			p.kind, next.parent, problem, next.project, next.region, p.kind),
-	}, nil
+	return lacks(next.target(), v.parentCheck.kind, next.parent, v.parentCheck.lookup(ctx, next))
 }

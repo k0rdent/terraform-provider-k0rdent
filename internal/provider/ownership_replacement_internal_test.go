@@ -357,7 +357,7 @@ func TestAReplacementStopsWhenTheOtherObjectChanged(t *testing.T) {
 				}, at, api)
 				w.between = func() { changed.change(w) }
 				done := w.keepsItsOwn()
-				containsAll(t, "the plan's warnings", strings.Join(done.planWarns, "\n"), "It can then take over")
+				containsAll(t, "the plan's warnings", strings.Join(done.planWarns, "\n"), "It then takes over")
 				containsAll(t, "the apply", strings.Join(done.applyErrs, "\n"), "changed after the plan")
 			})
 		}
@@ -525,7 +525,7 @@ func TestAPlanThatCannotCompareLeavesNoUID(t *testing.T) {
 	live := createLookup{found: true, uid: foreignUID, state: settledState}
 	mark := replacementMark{ID: "next"}
 	view.judge(t.Context(), &mark, resource.ModifyPlanRequest{}, &resp,
-		seenCreate{key: createKey{id: mark.ID, adoptUID: foreignUID}, live: live})
+		seenCreate{key: createKey{id: mark.ID, adoptUID: foreignUID}, live: live}, true)
 	if !mark.Refused.none() || mark.describes(live) {
 		t.Errorf("the mark %+v vouches for an object nobody compared", mark)
 	}

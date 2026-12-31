@@ -64,7 +64,11 @@ func (r *clusterResource) planTakeoverShrink(ctx context.Context, req resource.M
 		return
 	}
 	shrink := r.shrinkOfThisCreate(ctx, req, resp)
-	if shrink == "" || resp.Diagnostics.HasError() {
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if shrink == "" {
+		resp.Diagnostics.Append(plannedShrinkKey.clear(ctx, resp.Private)...)
 		return
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(takeoverShrinkAttribute), shrink)...)

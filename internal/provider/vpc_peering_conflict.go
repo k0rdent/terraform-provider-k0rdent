@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -248,8 +249,13 @@ func (r *vpcPeeringResource) missingRemoteVPC(ctx context.Context, next plannedI
 
 func readMissingVPC(ctx context.Context, meta *Meta, at clusterTarget, id string) (createRefusal, error) {
 	_, resp, raw, err := vpcReader(meta, at, id)(ctx)
-	if err != nil || !isNotFound(resp, raw) {
+	switch {
+	case err != nil:
 		return createRefusal{}, err
+	case statusOf(resp) >= http.StatusInternalServerError:
+		return createRefusal{}, responseError(resp, raw)
+	case !isNotFound(resp, raw):
+		return createRefusal{}, nil
 	}
 	return createRefusal{"Remote VPC not found", fmt.Sprintf("VPC %q does not exist in project %q of region %q. If its owner's teardown started, "+
 		"run `terraform destroy` to finish it. Otherwise correct `remote_vpc` or reference the owning cluster or "+

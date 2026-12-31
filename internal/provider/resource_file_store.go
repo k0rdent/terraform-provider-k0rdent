@@ -138,7 +138,8 @@ func (r *fileStoreResource) names() nameView {
 		l.state = stateString(fs.State)
 		return l
 	})
-	v.needs, v.unmet = r.replacementNeeds, r.unmetReplacement
+	v.needs, v.unmet, v.unmetAtApply = r.replacementNeeds, r.unmetReplacement, r.unmetReplacementAtApply
+	v.references = []string{nameShareType, nameConsumers}
 	v.planTakeover = planTakeoverOf(planFileStoreTakeover)
 	return comparing(v, fileStoreStates, comparison[filestore.FileStore]{refusesFileStoreTakeover, fileStoreTakeoverSettings})
 }
@@ -410,21 +411,37 @@ func (r *fileStoreResource) replacementNeeds(ctx context.Context, plan tfsdk.Pla
 }
 
 func (r *fileStoreResource) unmetReplacement(ctx context.Context, next plannedID, needs string) (createRefusal, error) {
-	var refs replacementReferences
-	if err := json.Unmarshal([]byte(needs), &refs); err != nil {
-		return createRefusal{}, err
+	refs, why, err := r.unmetShareType(ctx, next, needs)
+	if err != nil || !why.none() {
+		return why, err
 	}
-	if refs.Type != "" {
-		_, err := r.meta.shareTypeScope().Client.GetShareType(ctx, next.region, refs.Type)
-		if errors.Is(err, k0rdent.ErrNotFound) {
-			return missingCatalogReference("share type", refs.Type, next.region), nil
-		}
-		if err != nil {
-			return createRefusal{}, err
-		}
+	return unmetGroups(ctx, next, instanceGroupKind, refs.Groups, r.lookUpGroup(next))
+}
+
+func (r *fileStoreResource) unmetReplacementAtApply(ctx context.Context, next plannedID, needs string) (createRefusal, error) {
+	refs, why, err := r.unmetShareType(ctx, next, needs)
+	if err != nil || !why.none() {
+		return why, err
 	}
+	return r.meta.awaitGroups(ctx, next, instanceGroupResourceSuffix, instanceGroupKind, refs.Groups, r.lookUpGroup(next))
+}
+
+func (r *fileStoreResource) unmetShareType(ctx context.Context, next plannedID, needs string) (refs replacementReferences, why createRefusal, err error) {
+	if err = json.Unmarshal([]byte(needs), &refs); err != nil || refs.Type == "" {
+		return refs, createRefusal{}, err
+	}
+	_, err = r.meta.shareTypeScope().Client.GetShareType(ctx, next.region, refs.Type)
+	if errors.Is(err, k0rdent.ErrNotFound) {
+		return refs, missingCatalogReference("share type", refs.Type, next.region), nil
+	}
+	return refs, createRefusal{}, err
+}
+
+func (r *fileStoreResource) lookUpGroup(next plannedID) lookUpReference {
 	group := instanceGroupResource{resourceConfig: r.resourceConfig}
-	return unmetReferenceGroups(ctx, next.target(), instanceGroupKind, refs.Groups, func(id string) stateRead[instancegroup.Group] {
-		return group.reader(next.target(), id)
-	}, func(g *instancegroup.Group) string { return stateString(g.State) })
+	return func(ctx context.Context, id string) createLookup {
+		return lookupCreate(ctx, group.reader(next.target(), id), func(g *instancegroup.Group) createLookup {
+			return createLookup{state: stateString(g.State)}
+		})
+	}
 }

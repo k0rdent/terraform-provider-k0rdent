@@ -16,9 +16,9 @@ import (
 func TestAccAdviceReplacement_SecondAlias(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, "it follows advice that could delete an object")
-	const keeps, later, stop = `If another address keeps %q, don't apply this plan either.`,
-		"removing or replacing one of them later can delete it without another warning.",
-		"Before you apply, give this resource back its earlier `id` and `create_token`"
+	const keeps, later, stop = `If another address has %q or gets the ID %q, also under another provider alias, don't apply this plan.`,
+		"or leave one object with two addresses, and removing one of those later can delete it.",
+		"Give each address its earlier `id` and `create_token` again."
 	for _, k := range adoptingKinds() {
 		t.Run(k.name, func(t *testing.T) {
 			t.Parallel()
@@ -42,7 +42,7 @@ func TestAccAdviceReplacement_SecondAlias(t *testing.T) {
 
 			writeAliased(c, first, taken, beside)
 			plan := flatText(c.must("plan"))
-			mustSay(t, "the plan of the replacement", plan, fmt.Sprintf(keeps, id), later, stop)
+			mustSay(t, "the plan of the replacement", plan, fmt.Sprintf(keeps, id, id+"-own"), later, stop)
 
 			// The step: b gets its earlier ID and token back.
 			writeAliased(c, first, own, beside)

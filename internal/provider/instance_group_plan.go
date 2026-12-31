@@ -20,7 +20,10 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	refuseForcedPoolCounts(ctx, r.meta, req, resp, "size")
 	notePendingVPCOwner(ctx, r.meta, req, resp)
 	made, _ := groupCreateKey.get(ctx, req.Private)
-	planFailedCreate(ctx, req, resp, instanceGroupKind, made.Failed)
+	kept := made.Failed && r.keepsRefusedGroupCreate(ctx, req, resp)
+	if !kept {
+		planFailedCreate(ctx, req, resp, instanceGroupKind, made.Failed)
+	}
 	planOneAddress(ctx, req, resp, r.meta, projectScoped(instanceGroupResourceSuffix))
 	if resp.Diagnostics.HasError() {
 		return
@@ -38,7 +41,7 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 		refused = explained(refused, refusedDestroyAdvice)
 	}
 	resp.Diagnostics.Append(refused...)
-	if req.State.Raw.IsNull() || resp.Diagnostics.HasError() {
+	if req.State.Raw.IsNull() || resp.Diagnostics.HasError() || kept {
 		return
 	}
 	defer planStillFailed(ctx, instanceGroupKind, "", req, resp)

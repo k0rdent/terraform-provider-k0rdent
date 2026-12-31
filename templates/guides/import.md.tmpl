@@ -240,13 +240,16 @@ such as an EVPN `mtu`, an InfiniBand `pkey` or a `partition`, have to match. The
 ones you leave out are recorded as the platform reports them.
 
 If nothing shows that the object is yours, the plan and the failed apply give
-the line that takes it over:
+the line that takes it over. For an instance group, keep at least one pool in
+`node_pool` and give each configured pool its current size. This example
+recovers a group with two hosts in `gpu-workers`.
 
 ```hcl
 resource "k0rdent_instance_group" "hosts" {
   id           = "training-01-hosts"
   cluster_type = var.cluster_type
   adopt_uid    = "2b7e1c52-6a0f-4d0b-9f3e-5c1d2a7b8e90"
+  node_pool    = { gpu-workers = { size = 2 } }
 }
 ```
 

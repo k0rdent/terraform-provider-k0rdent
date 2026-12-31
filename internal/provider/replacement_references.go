@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -64,42 +67,98 @@ func (r *clusterResource) unmetReplacement(ctx context.Context, next plannedID, 
 	if err := json.Unmarshal([]byte(needs), &refs); err != nil {
 		return createRefusal{}, err
 	}
-	return unmetReferenceGroups(ctx, next.target(), "security group", refs.Groups, func(id string) stateRead[securitygroup.Group] {
-		return securityGroupReader(r.meta, next.target(), id)
-	}, func(g *securitygroup.Group) string { return stateString(g.State) })
+	return unmetGroups(ctx, next, "security group", refs.Groups, r.lookUpGroup(next))
 }
 
-func (r *clusterResource) unmetReplacementClusterType(ctx context.Context, next plannedID, needs string) (createRefusal, error) {
+func (r *clusterResource) unmetReplacementAtApply(ctx context.Context, next plannedID, needs string) (createRefusal, error) {
 	var refs replacementReferences
 	if err := json.Unmarshal([]byte(needs), &refs); err != nil {
 		return createRefusal{}, err
 	}
-	return r.meta.unmetClusterType(ctx, next, refs.Type)
+	if why, err := r.meta.unmetClusterType(ctx, next, refs.Type); err != nil || !why.none() {
+		return why, err
+	}
+	return r.meta.awaitGroups(ctx, next, securityGroupResourceSuffix, "security group", refs.Groups, r.lookUpGroup(next))
 }
 
-func unmetReferenceGroups[G any](ctx context.Context, target clusterTarget, kind string, refs []referenceGroup,
-	read func(string) stateRead[G], state func(*G) string) (createRefusal, error) {
+func (r *clusterResource) lookUpGroup(next plannedID) lookUpReference {
+	return func(ctx context.Context, id string) createLookup {
+		return lookupCreate(ctx, securityGroupReader(r.meta, next.target(), id), func(g *securitygroup.Group) createLookup {
+			return createLookup{state: stateString(g.State)}
+		})
+	}
+}
+
+type lookUpReference func(ctx context.Context, id string) createLookup
+
+// unmetGroups judges the groups that the plan doesn't create.
+func unmetGroups(ctx context.Context, next plannedID, kind string, refs []referenceGroup, look lookUpReference) (createRefusal, error) {
 	for _, ref := range refs {
 		if ref.Created {
 			continue
 		}
-		live := lookupCreate(ctx, read(ref.ID), func(g *G) createLookup { return createLookup{state: state(g)} })
-		if live.failed() {
-			return createRefusal{}, lookupError(live)
-		}
-		if !live.found || goingAway(live.state) {
-			problem := "does not exist"
-			if live.found {
-				problem = "is being deleted"
-			}
-			return createRefusal{
-				Summary: "Destination " + kind + " not found",
-				Detail: fmt.Sprintf("The %s %q %s in project %q of region %q. Create the %s or fix its ID, then apply again.",
-					kind, ref.ID, problem, target.project, target.region, kind),
-			}, nil
+		if why, err := lacks(next.target(), kind, ref.ID, look(ctx, ref.ID)); err != nil || !why.none() {
+			return why, err
 		}
 	}
 	return createRefusal{}, nil
+}
+
+// awaitGroups judges every group right before the delete. All of them share one
+// start time, so several missing groups wait no longer than one.
+func (m *Meta) awaitGroups(ctx context.Context, next plannedID, suffix, kind string, refs []referenceGroup, look lookUpReference) (createRefusal, error) {
+	start := time.Now()
+	for _, ref := range refs {
+		at := plannedID{kind: suffix, region: next.region, project: next.project, id: ref.ID}
+		live, counts := m.awaitReference(ctx, start, at, ref.Created, func(ctx context.Context) createLookup { return look(ctx, ref.ID) })
+		if !counts {
+			continue
+		}
+		if why, err := lacks(next.target(), kind, ref.ID, live); err != nil || !why.none() {
+			return why, err
+		}
+	}
+	return createRefusal{}, nil
+}
+
+// awaitReference looks for an object that a replacement needs until it's there or
+// its time since start is over. Terraform gives the delete half and that object's
+// create no order, so the delete can come first. counts is false if the plan has
+// a create for the object and nothing speaks against that create. One that isn't
+// reached soon may be waiting for this delete, which has to go on then. A read
+// that the platform didn't serve always counts, because the create meets the
+// same outage once the old object is gone.
+func (m *Meta) awaitReference(ctx context.Context, start time.Time, at plannedID, planned bool, look func(context.Context) createLookup) (live createLookup, counts bool) {
+	window := m.Wait.ReferenceWindow
+	for {
+		if live = look(ctx); !live.absent() {
+			return live, !planned || live.failed() && unserved(lookupError(live))
+		}
+		reached, limit := m.plannedIDs.creates(at), window
+		switch {
+		case reached:
+			limit = 3 * window
+		case planned:
+			limit = window / 5
+		}
+		if time.Since(start) >= limit {
+			return live, reached || !planned
+		}
+		if err := sleepOrCancel(ctx, window/10); err != nil {
+			return createLookup{err: err}, true
+		}
+	}
+}
+
+// unserved reports whether err is a 5xx or a request that got no answer. Neither
+// says anything about the object or about what the caller may read.
+func unserved(err error) bool {
+	var answer *k0rdent.APIError
+	if errors.As(err, &answer) && answer.StatusCode != 0 {
+		return answer.StatusCode >= http.StatusInternalServerError
+	}
+	var network net.Error
+	return gatewayOrDrop(nil, err) || errors.As(err, &network)
 }
 
 func missingCatalogReference(kind, ref, region string) createRefusal {

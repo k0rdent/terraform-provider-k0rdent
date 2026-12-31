@@ -204,7 +204,7 @@ func (r *subnetResource) names() nameView {
 	v.needs = func(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, _ plannedID) string {
 		return subnetCreateNeeds(ctx, plan)
 	}
-	v.unmet = r.poolWithoutTheSize
+	v.references, v.unmet = []string{nameAddressPool}, r.poolWithoutTheSize
 	v.parentCheck = &replacementParent{
 		kind: nameNetwork, resourceType: networkResourceSuffix,
 		lookup: func(ctx context.Context, at plannedID) createLookup {

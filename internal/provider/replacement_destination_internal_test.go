@@ -2,6 +2,7 @@ package provider
 
 import (
 	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,6 +105,39 @@ func TestAReplacementKeepsItsObjectForADestinationThatDoesNotFit(t *testing.T) {
 				destinationWorld(t, d, when, 3*n+i, api).keepsItsObject()
 			})
 		}
+	}
+}
+
+func TestSubnetReplacementKeepsOmittedDestinationSettings(t *testing.T) {
+	t.Parallel()
+	api, err := fake.New(fake.Options{TokenLifetime: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := destination{kind: ownership.Subnet, shows: showing(map[string]any{
+		"displayName": "destination name", "description": "destination description", "gateway": "10.0.0.254",
+	})}
+	t.Run(beforeThePlan, func(t *testing.T) {
+		w := destinationWorld(t, d, beforeThePlan, 0, api)
+		done := w.run()
+		got, want := w.ended(done), ownership.ReplacementEnd{Exit: ownership.Succeeds, Sent: "delete", Row: ownership.Bound, Own: ownership.Gone}
+		if got != want {
+			t.Fatalf("got %+v, want %+v\nplan %q\napply %q", got, want, done.planWarns, done.applyErrs)
+		}
+		containsAll(t, "the plan warning", strings.Join(done.planWarns, "\n"),
+			"deletes the subnet", w.own.id, "takes over", w.next.id, "its UID is the one in `adopt_uid`")
+		for field, want := range map[string]string{
+			nameDisplayName: "destination name", nameDescription: "destination description", nameGateway: "10.0.0.254",
+		} {
+			if got := rowText(t, done.row, field); got != want {
+				t.Errorf("%s in state is %q, want %q", field, got, want)
+			}
+		}
+	})
+	for i, when := range []string{sinceThePlan, sinceABusyPlan} {
+		t.Run(when, func(t *testing.T) {
+			destinationWorld(t, d, when, i+1, api).keepsItsObject()
+		})
 	}
 }
 

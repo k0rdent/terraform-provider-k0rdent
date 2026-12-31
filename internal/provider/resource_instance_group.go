@@ -46,12 +46,7 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 		return
 	}
 	if len(pools) == 0 {
-		resp.Diagnostics.AddAttributeError(path.Root(nameNodePool),
-			"An instance group needs at least one node pool",
-			"`node_pool` is empty. The platform creates every pool on the ClusterType, but "+
-				"refuses a create that names none. Name at least one, with its size. "+
-				"Pool ids come from the bound ClusterType version.",
-		)
+		resp.Diagnostics.Append(noGroupCreatePools())
 		return
 	}
 
@@ -194,6 +189,15 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 	if refuseUncheckedKeys(ctx, req.Private, &resp.Diagnostics) {
 		return
 	}
+	if r.refusesFailedGroupEdit(ctx, req, &resp.Diagnostics) {
+		var held instanceGroupModel
+		if read := req.State.Get(ctx, &held); !read.HasError() {
+			resp.Diagnostics.Append(resp.State.Set(ctx, &held)...)
+		} else {
+			resp.Diagnostics.Append(read...)
+		}
+		return
+	}
 	o := r.opsWithReadMode(groupUpdateReadback, "")
 	update, ok := beginScopedUpdate(ctx, o, req, resp)
 	if !ok {
@@ -309,7 +313,11 @@ func (r *instanceGroupResource) names() nameView {
 	v.needs = func(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, _ plannedID) string {
 		return plannedString(ctx, plan, nameClusterType)
 	}
-	v.unmetAtApply = r.meta.unmetClusterType
+	v.references, v.unmetAtApply = []string{nameClusterType}, r.meta.unmetClusterType
+	v.invalid = invalidGroupCreate
+	v.unfit = func(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config) createRefusal {
+		return refusalOf(r.groupCreateBoundsRefusals(ctx, plan, config))
+	}
 	v.unreleasable = r.unreleasable
 	return comparing(v, instanceGroupStates, comparison[instancegroup.Group]{r.refusesTakeover, r.takeoverSettings})
 }
