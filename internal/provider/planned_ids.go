@@ -22,26 +22,35 @@ type addressedKind struct {
 }
 
 func (k addressedKind) idIn(ctx context.Context, meta *Meta, get readsAttribute) (plannedID, bool) {
-	var id, region, project, parent types.String
-	diags := get(ctx, path.Root("id"), &id)
-	diags.Append(get(ctx, path.Root(nameRegion), &region)...)
+	var id types.String
+	if get(ctx, path.Root("id"), &id).HasError() || id.ValueString() == "" {
+		return plannedID{}, false
+	}
+	at, known := k.placeIn(ctx, meta, get)
+	at.id = id.ValueString()
+	return at, known
+}
+
+// placeIn is idIn without the ID.
+func (k addressedKind) placeIn(ctx context.Context, meta *Meta, get readsAttribute) (plannedID, bool) {
+	var region, project, parent types.String
+	diags := get(ctx, path.Root(nameRegion), &region)
 	diags.Append(get(ctx, path.Root(k.project), &project)...)
 	if k.parent != "" {
 		diags.Append(get(ctx, path.Root(k.parent), &parent)...)
 	}
-	if diags.HasError() || id.ValueString() == "" || parent.IsUnknown() {
+	if diags.HasError() || parent.IsUnknown() {
 		return plannedID{}, false
 	}
 	target, known := knownTarget(meta, region, project)
 	return plannedID{kind: k.resourceType, region: target.region, project: target.project,
-		parent: parent.ValueString(), id: id.ValueString()}, known
+		parent: parent.ValueString()}, known
 }
 
 // planOneAddress rejects duplicate creates and creates that reuse an ID
-// another row keeps. If the plan includes the old row, it also rejects a
-// replacement that reuses a derived ID. With create_before_destroy, the create
-// could adopt the object by token before the delete removes it. This last
-// check exempts confirmed create failures.
+// another row keeps. A replacement can keep its ID, whether configured or
+// derived. With create_before_destroy and the same token, the create then takes
+// the object over, and the delete leaves it (see takeovers).
 func planOneAddress(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, kind addressedKind) {
 	if meta == nil || resp.Diagnostics.HasError() {
 		return
@@ -173,7 +182,7 @@ func (k addressedKind) plannedIn(ctx context.Context, meta *Meta, plan tfsdk.Pla
 }
 
 func planCreatedID(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, next plannedID, replaced string) {
-	shared, reused := meta.plannedIDs.create(next, replaced)
+	shared := meta.plannedIDs.create(next, replaced)
 	var configured types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("id"), &configured)...)
 	if swapped := meta.plannedIDs.exchange(next); swapped != nil {
@@ -190,13 +199,11 @@ func planCreatedID(ctx context.Context, req resource.ModifyPlanRequest, resp *re
 			return
 		}
 	}
-	switch derived := configured.IsNull(); {
-	case shared && derived:
+	switch {
+	case shared && configured.IsNull():
 		addSharedTokenError(next, &resp.Diagnostics)
 	case shared:
 		addSharedIDError(next, &resp.Diagnostics)
-	case reused && derived && !replacesFailed(ctx, req.Private):
-		addReusedIDError(next.id, &resp.Diagnostics)
 	}
 }
 
@@ -315,13 +322,6 @@ func addSharedTokenError(id plannedID, ds *diag.Diagnostics) {
 		fmt.Sprintf("Another instance in this configuration or state has the same ID, %q, which comes from this `create_token`. "+
 			"Make `create_token` unique per instance. Include `each.key` for `for_each` or `count.index` for `count`. "+
 			"If you renamed the resource, use a `moved` block.\n\n"+refusedDestroyAdvice, id.id))
-}
-
-func addReusedIDError(id string, ds *diag.Diagnostics) {
-	ds.AddAttributeError(path.Root(createTokenAttribute), "The create token derives an ID already held in state",
-		fmt.Sprintf("This plan would create %q with the same ID as an object already held in state. "+
-			"Change `create_token`, for example by adding a revision, to replace the object. "+
-			"Use a new token for both create-before-destroy and destroy-first replacements.\n\n"+refusedDestroyAdvice, id))
 }
 
 func projectScoped(resourceType string) addressedKind {

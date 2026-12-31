@@ -82,10 +82,7 @@ func TestADeleteWithoutARefreshDoesNotTrustAnEarlierCount(t *testing.T) {
 			null := tftypes.NewValue(p.obj, nil)
 			second, errs := p.tryPlanBeside(null, first.private)
 			if len(errs) > 0 {
-				// A derived ID can't be replaced with the same token.
-				containsAll(t, "the refused plan", strings.Join(errs, "\n"), "The create token derives an ID already held in state")
-				s.w.keeps(s.uid)
-				return
+				t.Fatalf("the plan of the create failed: %q", errs)
 			}
 			s.refusesToGuess(s.w.core().start().apply(t.Context(), s.old.value, protoPlan{state: null, private: second.private}))
 		})

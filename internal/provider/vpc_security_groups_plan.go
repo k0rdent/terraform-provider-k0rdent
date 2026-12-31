@@ -98,17 +98,26 @@ func (r *vpcSecurityGroupsResource) ModifyPlan(ctx context.Context, req resource
 		warnBindingReplacement(&resp.Diagnostics, prior.VPC.ValueString(), oldDefault, replacing)
 		r.warnBindingDestination(ctx, planned, prior, defaultGroup, req, resp, known)
 	}
-	if pending, _ := bindingRenderKey.get(ctx, req.Private); pending {
-		switch priorState(ctx, req.State) {
-		case failedState:
-			resp.Diagnostics.Append(clearBindingRender(ctx, resp.Private)...)
-		default:
-			planWaitOn(ctx, req, resp, priorState(ctx, req.State))
-			return
-		}
+	if planPendingRender(ctx, req, resp) {
+		return
 	}
 	planRepair(ctx, req, resp, bindingKind, prior.VPC.ValueString())
 	planSettledState(ctx, vpcStates.settle, req, resp)
+}
+
+// planPendingRender plans the wait for a binding that an earlier apply wrote and
+// didn't see rendered, and reports whether it did. A failed VPC ends that wait.
+func planPendingRender(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) bool {
+	if pending, _ := bindingRenderKey.get(ctx, req.Private); !pending {
+		return false
+	}
+	state := priorState(ctx, req.State)
+	if state == failedState {
+		resp.Diagnostics.Append(clearBindingRender(ctx, resp.Private)...)
+		return false
+	}
+	planWaitOn(ctx, req, resp, state)
+	return true
 }
 
 // planVPC plans the UID of the VPC that a new binding writes to. Terraform then

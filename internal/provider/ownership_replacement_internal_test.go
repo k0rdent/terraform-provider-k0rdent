@@ -446,32 +446,50 @@ func TestAReplacementStopsForAPeeringInTheSameDirection(t *testing.T) {
 	}
 }
 
-// A replacement without `id` and `create_token` can't create anything.
-func TestAReplacementWithoutANameKeepsItsObject(t *testing.T) {
+// A replacement without `id` and `create_token` makes an object with a new name.
+// What the new object needs is still checked before the old one is deleted.
+func TestAReplacementWithoutAName(t *testing.T) {
 	t.Parallel()
 	api, err := fake.New(fake.Options{TokenLifetime: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
 	n := 0
-	for kind, change := range map[string]map[string]any{
-		ownership.Network:   {"evpn": map[string]any{"service_type": "l2vpn", "vlan_id": "auto"}},
-		ownership.Subnet:    {"prefix_length": 25},
-		ownership.FileStore: {"share_type": "another"},
+	for name, tc := range map[string]struct {
+		kind   string
+		change map[string]any
+		keeps  string // what the refusal says
+	}{
+		"network":                     {kind: ownership.Network, change: map[string]any{"evpn": map[string]any{"service_type": "l2vpn", "vlan_id": "auto"}}},
+		"subnet":                      {kind: ownership.Subnet, change: map[string]any{"prefix_length": 25}},
+		"file store":                  {kind: ownership.FileStore, change: map[string]any{"share_type": "high-speed"}},
+		"missing share type":          {kind: ownership.FileStore, change: map[string]any{"share_type": "another"}, keeps: "another"},
+		"subnet of a missing network": {kind: ownership.Subnet, change: map[string]any{"network": "not-there"}, keeps: "not-there"},
 	} {
 		n++
 		at := n
-		t.Run(kind, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			w := newRenamedWorld(t, ownership.Replacement{
-				Kind: kindNamed(t, kind), Row: ownership.ReadyRow, Order: ownership.DeleteFirst, There: ownership.Absent,
+				Kind: kindNamed(t, tc.kind), Row: ownership.ReadyRow, Order: ownership.DeleteFirst, There: ownership.Absent,
 				Proof: ownership.NoProof, Command: ownership.Apply,
 			}, at, api)
 			delete(w.config, "id")
-			maps.Copy(w.config, change)
-			done := w.keepsItsOwn()
-			w.warnsOfTheRefusal(done)
-			containsAll(t, "the apply", strings.Join(done.applyErrs, "\n"), unnamedCreateSummary)
+			maps.Copy(w.config, tc.change)
+			if tc.keeps != "" {
+				done := w.keepsItsOwn()
+				w.warnsOfTheRefusal(done)
+				containsAll(t, "the apply", strings.Join(done.applyErrs, "\n"), tc.keeps)
+				return
+			}
+			old := w.at
+			done := w.apply()
+			if done.failed() || done.row == nil || w.sent() != "delete, create" {
+				t.Fatalf("want a delete and a create, sent %q: %q %q", w.sent(), done.planErrs, done.applyErrs)
+			}
+			if id := rowText(t, done.row, "id"); id == old || !strings.HasPrefix(id, "tf-") {
+				t.Errorf("the new object has the ID %q after %q", id, old)
+			}
 		})
 	}
 }
@@ -701,9 +719,27 @@ func (w *ownedWorld) keepsThePlatformsRow() {
 	if sent := w.sent(); sent != "" {
 		w.t.Errorf("the apply sent %q", sent)
 	}
-	if said := strings.Join(done.applyErrs, "\n"); !strings.Contains(said, "owned by the platform") && !strings.Contains(said, unnamedCreateSummary) {
+	if said := strings.Join(done.applyErrs, "\n"); !strings.Contains(said, "owned by the platform") {
 		w.t.Errorf("the apply doesn't say why it refused: %q", done.applyErrs)
 	}
+}
+
+// replacesBesideThePlatforms checks a replacement that creates first, under a
+// name the provider makes up. The new object is the tenant's own. The platform's
+// object gets no write, and its row goes with a warning.
+func (w *ownedWorld) replacesBesideThePlatforms() {
+	w.t.Helper()
+	done := w.run()
+	if done.failed() || done.row == nil || w.sent() != "create" {
+		w.t.Fatalf("want one create and nothing else, sent %q: %q %q", w.sent(), done.planErrs, done.applyErrs)
+	}
+	if id := rowText(w.t, done.row, "id"); id == w.at || !strings.HasPrefix(id, "tf-") {
+		w.t.Errorf("the new object has the ID %q beside %q", id, w.at)
+	}
+	if said := strings.Join(done.applyWarn, "\n"); !strings.Contains(said, "Stopped tracking a platform-owned object") {
+		w.t.Errorf("the apply doesn't say what happened to the platform's object: %q", said)
+	}
+	w.keeps(w.uid)
 }
 
 // TestTheFailedSubnetOfAClusterIsNotReplaced checks that a failed create
@@ -770,6 +806,10 @@ func TestAccOwnership_ThePlatformsObjectOnTheCLI(t *testing.T) {
 				t.Parallel()
 				w := c.world(t, kind, ownership.Apply, at, api)
 				w.cli = cli
+				if c.unnamed && c.order == ownership.CreateFirst {
+					w.replacesBesideThePlatforms()
+					return
+				}
 				w.keepsThePlatformsRow()
 			})
 			t.Run(kind.Name+"/"+c.name+"/destroy", func(t *testing.T) {

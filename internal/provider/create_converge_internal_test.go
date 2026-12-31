@@ -1808,14 +1808,20 @@ func checkCreateOverDeleting(t *testing.T, kind string) {
 	}
 }
 
-// TestACreateKeyNeverMakesUpAnID checks that the provider uses a configured ID
-// or derives one from the create token. It may generate a token when
-// none was configured.
-func TestACreateKeyNeverMakesUpAnID(t *testing.T) {
-	for _, tagged := range []bool{false, true} {
-		if key, err := newCreateKey(types.StringNull(), tagged); !errors.Is(err, errUnnamedCreate) || key != (createKey{}) {
-			t.Errorf("a create without a name got %+v, %v", key, err)
+// TestACreateKeyMakesUpOnlyAMissingID checks that a create without a name gets
+// a new ID each time, which the search for v0.1.0's leftovers doesn't take for
+// one of those, and that a configured ID stays.
+func TestACreateKeyMakesUpOnlyAMissingID(t *testing.T) {
+	seen := map[string]bool{}
+	for n := range 100 {
+		key, err := newCreateKey(types.StringNull(), n%2 == 0)
+		if err != nil || !key.madeUp || key.derived || key.durableToken || (key.token != "") != (n%2 == 0) {
+			t.Fatalf("a create without a name got %+v, %v", key, err)
 		}
+		if !strings.HasPrefix(key.id, "tf-") || !apiIDPattern.MatchString(key.id) || madeUpID.MatchString(key.id) || seen[key.id] {
+			t.Fatalf("made up the ID %q", key.id)
+		}
+		seen[key.id] = true
 	}
 	for n := range 100 {
 		id := derivedIDScope{clusterTarget{region: "test", project: "elsewhere"}, networkResourceSuffix}.derive(fmt.Sprint("run-", n))

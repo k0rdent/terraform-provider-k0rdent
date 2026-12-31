@@ -34,27 +34,12 @@ func derivableIDAttribute(description string) schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:            true,
 		Computed:            true,
-		MarkdownDescription: description,
+		MarkdownDescription: description + " With neither, the provider makes one up, `tf-` and 20 hex digits, which is known after apply.",
 		PlanModifiers: []planmodifier.String{
 			stringplanmodifier.RequiresReplace(),
 			stringplanmodifier.UseStateForUnknown(),
-			warnUnnamedCreate{},
 		},
 		Validators: idValidators(),
-	}
-}
-
-// warnUnnamedCreate warns at plan about a create that apply won't send. A
-// refusal here would stop `terraform destroy`, which runs this plan first.
-type warnUnnamedCreate struct{ described }
-
-func (warnUnnamedCreate) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
-	if !req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || !req.ConfigValue.IsNull() {
-		return
-	}
-	if token := configuredCreateToken(ctx, req.Config, &resp.Diagnostics); token.IsNull() && !resp.Diagnostics.HasError() {
-		resp.Diagnostics.AddAttributeWarning(req.Path, unnamedCreateSummary,
-			unnamedCreateReason+" Apply won't send this create. "+unnamedCreateFix)
 	}
 }
 

@@ -126,6 +126,27 @@ func (r *resizeRun) seedStore(size int) {
 	r.untilOperation("succeeded")
 }
 
+func TestAccFileStoreResize_ReplacementWithLessCapacity(t *testing.T) {
+	t.Parallel()
+	const token = "rs-replace-smaller"
+	id := recovery.DeriveCreateID(accProject, accRegion, recovery.KindFileStore, token)
+	r := newResizeRun(t, id)
+	config := func(size int) string {
+		return strings.Replace(fileStoreConfig(id, "plain", size, oneConsumer),
+			fmt.Sprintf("id           = %q", id), fmt.Sprintf("create_token = %q\n  allow_replace = true", token), 1)
+	}
+	r.write(config(2048))
+	r.must("apply", "-auto-approve")
+	uid := fakeUID(t, r.path)
+	r.write(config(512))
+	r.must("plan", "-replace="+fileStoreAddr, "-out=replace.tfplan")
+	r.must("apply", "replace.tfplan")
+	if fakeUID(t, r.path) == uid || r.sent(512) != 0 {
+		t.Error("the replacement resized the old store")
+	}
+	r.settledAt(512)
+}
+
 func (r *resizeRun) refusesUnplannedShrink() string {
 	r.t.Helper()
 	before := r.sent(512)

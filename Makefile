@@ -500,7 +500,7 @@ plan-fake: ## The configuration-layer harness: authentication and error paths on
 
 .PHONY: walkthrough-test
 walkthrough-test: ## Run the hardware walkthrough and GPU cluster example against the fake
-	$(AGAINST_FAKE)'^(TestAccWalkthrough_ApplyAndDestroy|TestAccGPUCluster_Example)$$$$'
+	$(AGAINST_FAKE)'^(TestAccWalkthrough_ApplyAndDestroy|TestAccGPUCluster_Example|TestAccGPUCluster_DestroyWithUnavailableCatalog|TestAccNetwork_PublishedSubnetDataSource|TestAccNetworkingDataSources_PublishedVPCDefaultGroup|TestAccNetwork_PublishedSingleHostSubnet)$$$$'
 
 # Each walkthrough directory against the fake: a refresh-only plan after the
 # apply finds nothing and metadata changes retain known values.

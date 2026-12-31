@@ -11378,7 +11378,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Store name, and the id this resource is imported by. Set it, or set `create_token` and the provider derives it. The same project, region, and token derive the same ID on every retry. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Store name, and the id this resource is imported by. Set it, or set `create_token` and the provider derives it. The same project, region, and token derive the same ID on every retry. With neither, the provider makes one up, `tf-` and 20 hex digits, which is known after apply. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {
@@ -11388,10 +11388,6 @@
             {
               "Description": "Once set, the value of this attribute in state will not change.",
               "MarkdownDescription": "Once set, the value of this attribute in state will not change."
-            },
-            {
-              "Description": "",
-              "MarkdownDescription": ""
             }
           ],
           "Required": false,
@@ -13591,7 +13587,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Network name, and the id this resource is imported by. Set it, or set `create_token` and the provider derives it, the same on every retry. Cannot be changed after creation. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Network name, and the id this resource is imported by. Set it, or set `create_token` and the provider derives it, the same on every retry. Cannot be changed after creation. With neither, the provider makes one up, `tf-` and 20 hex digits, which is known after apply. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {
@@ -13601,10 +13597,6 @@
             {
               "Description": "Once set, the value of this attribute in state will not change.",
               "MarkdownDescription": "Once set, the value of this attribute in state will not change."
-            },
-            {
-              "Description": "",
-              "MarkdownDescription": ""
             }
           ],
           "Required": false,
@@ -14151,7 +14143,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Project id, the value the provider block's `project` takes. Unique inside its organization. Set it, or set `create_token` and the provider derives it from that token, the organization, and the project's region. The ID is known after apply if the token is unknown at plan time. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Project id, the value the provider block's `project` takes. Unique inside its organization. Set it, or set `create_token` and the provider derives it from that token, the organization, and the project's region. The ID is known after apply if the token is unknown at plan time. With neither, the provider makes one up, `tf-` and 20 hex digits, which is known after apply. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {
@@ -14161,10 +14153,6 @@
             {
               "Description": "Once set, the value of this attribute in state will not change.",
               "MarkdownDescription": "Once set, the value of this attribute in state will not change."
-            },
-            {
-              "Description": "",
-              "MarkdownDescription": ""
             }
           ],
           "Required": false,
@@ -14400,7 +14388,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Group name, unique in the project among live groups. Set it, or set `create_token` and the provider derives it, the same on every retry.\n\nA group keeps its name while deletion is in progress. The platform returns HTTP 409 if you try to create another group with the same `id` before deletion finishes. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Group name, unique in the project among live groups. Set it, or set `create_token` and the provider derives it, the same on every retry.\n\nA group keeps its name while deletion is in progress. The platform returns HTTP 409 if you try to create another group with the same `id` before deletion finishes. With neither, the provider makes one up, `tf-` and 20 hex digits, which is known after apply. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {
@@ -14410,10 +14398,6 @@
             {
               "Description": "Once set, the value of this attribute in state will not change.",
               "MarkdownDescription": "Once set, the value of this attribute in state will not change."
-            },
-            {
-              "Description": "",
-              "MarkdownDescription": ""
             }
           ],
           "Required": false,
@@ -15215,7 +15199,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Subnet name. Set it, or set `create_token` and the provider derives it. The same token and scope derive the same ID on a retry under the same `network`. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Subnet name. Set it, or set `create_token` and the provider derives it. The same token and scope derive the same ID on a retry under the same `network`. With neither, the provider makes one up, `tf-` and 20 hex digits, which is known after apply. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {
@@ -15225,10 +15209,6 @@
             {
               "Description": "Once set, the value of this attribute in state will not change.",
               "MarkdownDescription": "Once set, the value of this attribute in state will not change."
-            },
-            {
-              "Description": "",
-              "MarkdownDescription": ""
             }
           ],
           "Required": false,
@@ -15565,7 +15545,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "Peering name, unique within the project. Set it, or set `create_token` and the provider derives it. The same token and scope derive the same ID on a retry under the same `vpc`. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
+          "MarkdownDescription": "Peering name, unique within the project. Set it, or set `create_token` and the provider derives it. The same token and scope derive the same ID on a retry under the same `vpc`. With neither, the provider makes one up, `tf-` and 20 hex digits, which is known after apply. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.",
           "Optional": true,
           "PlanModifiers": [
             {
@@ -15575,10 +15555,6 @@
             {
               "Description": "Once set, the value of this attribute in state will not change.",
               "MarkdownDescription": "Once set, the value of this attribute in state will not change."
-            },
-            {
-              "Description": "",
-              "MarkdownDescription": ""
             }
           ],
           "Required": false,

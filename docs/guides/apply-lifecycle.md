@@ -39,10 +39,6 @@ nothing to delete and leaves the other object alone. It ends without that
 warning, because Terraform doesn't show a refresh's warnings there. With
 `-refresh=false`, the destroy checks the UID itself and warns with both UIDs.
 
-A new network, subnet, security group, VPC peering, file store, or project now
-needs an `id` or a `create_token`. See the
-[upgrade guide](upgrade-to-0-2.md#provider).
-
 For an unattended pipeline that destroys a cluster after a lost runner, add
 the [recovery module](import.md#recover-a-cluster-after-a-lost-runner). Set a
 unique `create_token` before the first create and keep it with the deployment
@@ -274,8 +270,9 @@ on every retry. Use a fresh token for each new object, also after a destroy.
 A cluster always needs an `id`. A network, subnet, security group, VPC
 peering, file store, or project can leave out `id` when it has a
 `create_token`. The provider then derives the same ID from the token on every
-retry. With neither of the two, the plan warns and the apply sends nothing,
-because a later run couldn't find the object again.
+retry. If you omit both `id` and `create_token`, the provider generates a random ID. If a run is
+killed before it saves state, the next one can't find that object and makes
+another. Set one of the two if that matters to you.
 
 An instance group and a webhook subscription have no `create_token`. After a
 lost state, they need `adopt_uid`.
@@ -380,8 +377,8 @@ the next refresh drops that row first.
 
 ### When a tainted object is kept
 
-A tainted object with `create_before_destroy` and an unchanged `create_token`
-isn't replaced. The replacement is created first, finds the object by its token
+An object with `create_before_destroy` and an unchanged `create_token` isn't
+replaced, whether it's tainted or you use `-replace`. The replacement is created first, finds the object by its token
 and takes it over. Nothing is deleted, the taint is gone, and the apply exits 0
 with the warning "The replacement adopted the same object".
 
@@ -444,9 +441,7 @@ Changing the share type therefore requires replacement.
 By default, replacement deletes the old store and its data before creating an empty one.
 The `lifecycle` block's `create_before_destroy = true` setting reverses that
 order when the replacement has a distinct destination ID.
-Use a fresh token when replacing an object with an ID derived from
-`create_token`, in either order. With the same token, the plan is refused,
-unless the object is tainted. See [replacing a derived
+If the ID is derived from `create_token`, that takes a fresh token. See [replacing a derived
 ID](known-limitations.md#replacing-a-derived-id-with-refresh-skipped).
 
 By default, the provider blocks replacements it marks for a file store at

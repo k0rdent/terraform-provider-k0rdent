@@ -33,7 +33,7 @@ func (r *webhookSubscriptionResource) planNewWebhookAddress(ctx context.Context,
 	}
 	// The create half of a replacement also ends the plan of the row it replaces.
 	address := webhookAddress(adopted)
-	shared, _ := r.meta.plannedIDs.create(address, heldUID(ctx, private))
+	shared := r.meta.plannedIDs.create(address, heldUID(ctx, private))
 	switch {
 	case adopted == "" || !shared:
 	case r.meta.plannedIDs.keeps(address):

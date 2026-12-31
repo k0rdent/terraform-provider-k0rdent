@@ -20,7 +20,7 @@ type replacementMark struct {
 	Region  string `json:"region,omitempty"`
 	Project string `json:"project,omitempty"`
 	Parent  string `json:"parent,omitempty"`
-	// ID is "" for a create that has no name.
+	// ID is "" for a create that makes up its own name.
 	ID string `json:"id,omitempty"`
 	// Needs records the additional platform requirements returned by needs.
 	Needs string `json:"needs,omitempty"`
@@ -160,21 +160,23 @@ func (v nameView) plan(ctx context.Context, req resource.ModifyPlanRequest, resp
 
 func (v nameView) mark(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, seen seenCreate) {
 	next, known := v.plannedIn(ctx, v.meta, resp.Plan)
-	var mark replacementMark
-	switch {
-	case known:
-		mark = replacementMark{Region: next.region, Project: next.project, Parent: next.parent, ID: next.id,
-			Needs: v.needsOf(ctx, resp.Plan, req.Config, next), ParentCreated: v.createsParent(next)}
-		if v.unfit != nil {
-			mark.Unfit = v.unfit(ctx, resp.Plan, req.Config)
+	if !known {
+		if !unnamedCreate(ctx, req.Config, &resp.Diagnostics) {
+			return // The name is unknown until apply, so the lookup must wait.
 		}
-		if seen.live.found {
-			v.judge(ctx, &mark, req, resp, seen)
+		if next, known = v.placeIn(ctx, v.meta, resp.Plan.GetAttribute); !known {
+			next = plannedID{}
 		}
-	case unnamedCreate(ctx, req.Config, &resp.Diagnostics):
-		mark.Refused = unnamedRefusal()
-	default:
-		return // The name is unknown until apply, so the lookup must wait.
+	}
+	mark := replacementMark{Region: next.region, Project: next.project, Parent: next.parent, ID: next.id, ParentCreated: v.createsParent(next)}
+	if known {
+		mark.Needs = v.needsOf(ctx, resp.Plan, req.Config, next)
+	}
+	if v.unfit != nil {
+		mark.Unfit = v.unfit(ctx, resp.Plan, req.Config)
+	}
+	if seen.live.found {
+		v.judge(ctx, &mark, req, resp, seen)
 	}
 	resp.Diagnostics.Append(replacementKey.set(ctx, resp.Private, mark)...)
 }
@@ -226,11 +228,8 @@ func refusalOf(ds diag.Diagnostics) createRefusal {
 	return why
 }
 
-func unnamedRefusal() createRefusal {
-	return createRefusal{unnamedCreateSummary, unnamedCreateReason + " " + unnamedCreateFix}
-}
-
 // unnamedCreate reports a configuration with neither `id` nor `create_token`.
+// The create then makes up a random ID, which no plan can know.
 func unnamedCreate(ctx context.Context, config tfsdk.Config, ds *diag.Diagnostics) bool {
 	return configuredID(ctx, config, ds).IsNull() && configuredCreateToken(ctx, config, ds).IsNull() && !ds.HasError()
 }
@@ -290,10 +289,6 @@ func (v nameView) warnReplacement(ctx context.Context, req resource.ModifyPlanRe
 		return
 	}
 	own, had := v.idIn(ctx, v.meta, req.State.GetAttribute)
-	if had && unnamedCreate(ctx, req.Config, &resp.Diagnostics) {
-		v.warn(own, unnamedRefusal(), &resp.Diagnostics)
-		return
-	}
 	next, known := v.renamed(ctx, req, resp)
 	if !had || !known {
 		return
@@ -335,11 +330,9 @@ func (v nameView) warnReplacement(ctx context.Context, req resource.ModifyPlanRe
 
 // replacementOccupant warns about unmet requirements when there's no object to take over.
 func (v nameView) replacementOccupant(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, own, next plannedID) (createLookup, bool) {
-	if !v.createsParent(next) && !v.pendingParentOwner(next) {
-		if why, err := v.unmetParent(ctx, next, own); err == nil && !why.none() {
-			v.warn(own, why, &resp.Diagnostics)
-			return createLookup{}, false
-		}
+	if why := v.plannedParentUnmet(ctx, next, own); !why.none() {
+		v.warn(own, why, &resp.Diagnostics)
+		return createLookup{}, false
 	}
 	needs := v.needsOf(ctx, resp.Plan, req.Config, next)
 	if why, err := v.blockedBy(ctx, next, own, needs); err == nil && !why.none() {
@@ -347,7 +340,7 @@ func (v nameView) replacementOccupant(ctx context.Context, req resource.ModifyPl
 		return createLookup{}, false
 	}
 	live := createLookup{}
-	if next != own {
+	if next.id != "" && next != own {
 		if live = v.look(ctx, next); live.failed() {
 			return createLookup{}, false
 		}
@@ -359,6 +352,19 @@ func (v nameView) replacementOccupant(ctx context.Context, req resource.ModifyPl
 		return createLookup{}, false
 	}
 	return live, true
+}
+
+// plannedParentUnmet is what the new object's parent lacks. It's empty if this
+// plan creates the parent, or if the parent can't be read.
+func (v nameView) plannedParentUnmet(ctx context.Context, next, own plannedID) createRefusal {
+	if v.createsParent(next) || v.pendingParentOwner(next) {
+		return createRefusal{}
+	}
+	why, err := v.unmetParent(ctx, next, own)
+	if err != nil {
+		return createRefusal{}
+	}
+	return why
 }
 
 func (v nameView) needsOf(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, next plannedID) string {
@@ -395,6 +401,10 @@ func (v nameView) renamed(ctx context.Context, req resource.ModifyPlanRequest, r
 	if !known || !configuredID(ctx, req.Config, &resp.Diagnostics).IsNull() {
 		return next, known
 	}
+	if unnamedCreate(ctx, req.Config, &resp.Diagnostics) {
+		next.id = ""
+		return next, true
+	}
 	token := configuredCreateToken(ctx, req.Config, &resp.Diagnostics).ValueString()
 	next.id = derivedIDScope{next.target(), v.resourceType}.derive(token)
 	return next, token != ""
@@ -413,21 +423,17 @@ func (v nameView) stops(ctx context.Context, req resource.DeleteRequest, ds *dia
 	if v.ownedBy != "" {
 		owner, platforms = platformOwner(ctx, v.ownedBy, v.ownedValue, req.State)
 	}
-	switch {
-	case platforms && (next == own || mark.ID == ""):
+	if platforms && (next == own || mark.ID == "") {
 		// The tenant can neither delete it nor create it again.
 		summary, detail := platformOwned(v.kind, createLookup{owner: owner, ownedBy: v.ownedBy}, own.id, v.importID(own))
 		v.refuse(own, createRefusal{summary, detail}, ds)
-		return true
-	case mark.ID == "":
-		v.refuse(own, mark.Refused, ds)
 		return true
 	}
 	why, err := v.inTheWay(ctx, mark, own, rowUIDOf(ctx, req))
 	switch {
 	case err != nil:
 		addAdvisedError(ds, fmt.Sprintf("Could not check whether the %s can be replaced", v.kind), fmt.Sprintf(
-			"This replacement checks what the create of %q needs before it deletes the %s %q. Nothing was sent, and the row stays in state.", next.id, v.kind, own.id), err)
+			"This replacement checks what the new %[1]s needs before it deletes the %[1]s %[2]q. Nothing was sent, and the row stays in state.", v.kind, own.id), err)
 	case !why.none():
 		v.refuse(own, why, ds)
 	}
@@ -444,12 +450,18 @@ func (v nameView) inTheWay(ctx context.Context, mark replacementMark, own planne
 	}
 	why, err := v.blockedBy(ctx, next, own, mark.Needs)
 	takesOver := false
-	if err == nil && why.none() && next != own {
+	if err == nil && why.none() && next.id != "" && next != own {
 		takesOver, why, err = v.occupied(ctx, mark, held)
 	}
 	if err != nil || !why.none() || takesOver {
 		return why, err
 	}
+	return v.cannotCreate(ctx, mark, next)
+}
+
+// cannotCreate is why the platform wouldn't make the new object, whatever has
+// its name.
+func (v nameView) cannotCreate(ctx context.Context, mark replacementMark, next plannedID) (createRefusal, error) {
 	if !mark.Unfit.none() {
 		return mark.Unfit, nil
 	}

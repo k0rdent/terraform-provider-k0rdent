@@ -72,49 +72,6 @@ Check for unexpected creates, deletes and replacements before applying.
 
 ## `provider`
 
-A create of a network, subnet, security group, VPC peering, file store, or
-project now needs an `id` or a `create_token`. v0.1.0 made up a random ID when
-`id` was missing. If a run then stopped before it saved state, the next one
-couldn't find the object and made a second one. v0.2.0 makes up no IDs. With
-neither of the two set, the plan warns and the apply sends nothing. Every other
-create in the same apply still goes ahead.
-
-**Before**
-
-```hcl
-resource "k0rdent_network" "training" {
-  evpn = { service_type = "l3vpn", vlan_id = "auto" }
-}
-```
-
-**After**
-
-```hcl
-resource "k0rdent_network" "training" {
-  id   = "training-fabric"
-  evpn = { service_type = "l3vpn", vlan_id = "auto" }
-}
-```
-
-Set `create_token` instead of `id` if the name doesn't matter. The provider
-then derives the ID from the token, and a retry after a lost state finds the
-object by it. See [choose a create token](apply-lifecycle.md#choose-a-create-token).
-
-**State impact**
-
-This affects new objects only. An object that's already in state keeps its ID
-and plans no change. Don't add an `id` that differs from the one in state,
-because that replaces the object. To write the ID down, copy it from
-`terraform state show <address>`.
-
-Replacing such an object needs a name for the new one. If the object is tainted
-and the configuration has neither `id` nor `create_token`, the apply sends
-nothing, and the object and its row stay. Set one of the two and apply again. To
-keep an object that hasn't failed, run `terraform untaint <address>` instead. For
-a failed object, see [failed objects in state](#failed-objects-in-state).
-
-## `provider`
-
 The first plan with v0.2.0 can replace a failed object that v0.1.0 left alone. An
 apply over a failed object that stays now fails. So an unattended pipeline can
 delete an object right after the upgrade, though nobody changed its configuration.

@@ -37,8 +37,11 @@ the platform picked isn't readable through the provider.
 On a resource where `id` is optional, the provider derives one from
 `create_token` when you leave it out: `tf-` and 16 hex digits. The plan shows
 the ID if it knows the token, the region and the project. Otherwise it's known
-after apply. With neither `id` nor `create_token`, the plan shows it as known
-after apply too, but warns, and the apply sends nothing.
+after apply. With neither `id` nor `create_token`, the provider makes one up
+during the apply: `tf-` and 20 hex digits. If the run is killed before it saves
+state, no later run finds that object. Look on the platform for such an ID that
+no state holds, and [take it over](import.md#recover-a-create-after-a-lost-runner)
+or delete it.
 
 A cluster and an instance group always need an `id`.
 
@@ -311,7 +314,8 @@ has the details. These limits are left:
   nothing for the binding, so the new VPC doesn't have the configured groups
   yet. Apply again to attach them. To avoid the error, refer to the owner's
   VPC attribute instead of writing out the ID.
-- A replacement of an object with a derived ID needs a new `create_token`. See
+- With `create_before_destroy`, a replacement of an object with a derived ID
+  needs a new `create_token`. See
   [Replacing a derived ID](#replacing-a-derived-id-with-refresh-skipped).
 - A create stops if an active webhook has the same URL and event types.
   Terraform sends creates without the replaced subscription ID. For a
@@ -494,8 +498,8 @@ except in these cases:
   digits. The plan of a new network, subnet, security group, file store or
   project warns "A stopped create may have left" one, and gives the `id` and
   `adopt_uid` lines for up to five of them. If one belongs to this resource, set
-  both lines and leave `create_token` out. Leave the object alone if another
-  state holds it. The provider can't see other states. For file stores and
+  both lines and leave `create_token` out. Leave the object alone if this state
+  or another one holds it. The provider can't see other states. For file stores and
   projects, it can also name an object whose ID was derived from another
   configuration's `create_token`.
 - **A cancelled v0.1.0 run that emptied the state.** With OpenTofu, a run
@@ -542,18 +546,16 @@ to answer, state doesn't record what the change did.
 
 ## Replacing a derived ID with refresh skipped
 
-Change `create_token` when you intend to replace a resource whose ID the
-provider derives from that token. What happens with an unchanged token depends
-on the row:
+What a replacement does with an unchanged `create_token` depends on the order.
+It's the same with `-replace`, with a changed setting and for a tainted object:
 
-- If the object isn't tainted, the plan is refused, with `-replace` and with a
-  changed setting. `terraform destroy` with that configuration is refused too.
-  Put the configuration back, or add `-refresh=false` to the destroy.
-- If the object is tainted, the default order deletes it and creates a new one
-  under the same ID.
-- If it's tainted and has `create_before_destroy`, the object is
+- The default order deletes the object and creates a new one under the same ID.
+- With `create_before_destroy`, the object is
   [kept, not replaced](apply-lifecycle.md#when-a-tainted-object-is-kept). This
-  also happens with `-refresh=false` and with a saved plan.
+  also happens with `-refresh=false` and with a saved plan. If a setting changed
+  that can't change in place, the apply fails and the object and its row stay.
+
+Change `create_token` to get a new object under another ID.
 
 ## A refused plan stops `terraform destroy` too
 
@@ -575,8 +577,6 @@ so a refusal at apply would come after the delete.
   configuration already read from state
 - A new address whose configured `id` another address in the same region and
   project already uses, in state or in the same plan
-- A replacement of an untainted object whose ID comes from its unchanged
-  `create_token`
 - An empty `security_groups` on a `k0rdent_vpc_security_groups` whose VPC has
   no default security group
 - Two addresses in state that [hold one object](#two-addresses-for-one-object)

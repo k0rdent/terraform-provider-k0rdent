@@ -269,7 +269,7 @@ func (p *plannedIDs) deletes(uid string, others int, oldCount bool) deleteFate {
 // create records a create, and reports whether another address has the ID.
 // replaced is the UID of the row this create replaces. That row's own plan came
 // first, and couldn't tell yet that it's a replacement.
-func (p *plannedIDs) create(id plannedID, replaced string) (shared, reused bool) {
+func (p *plannedIDs) create(id plannedID, replaced string) (shared bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	use := p.use(id)
@@ -277,7 +277,7 @@ func (p *plannedIDs) create(id plannedID, replaced string) (shared, reused bool)
 		prior.kept--
 		prior.replaced = true
 		p.use(prior.id).kept = false
-		if reused = prior.id == id; !reused {
+		if prior.id != id {
 			p.use(prior.id).moving = p.use(prior.id).moving || prior.moving
 			if p.next == nil {
 				p.next = map[plannedID]plannedID{}
@@ -287,7 +287,7 @@ func (p *plannedIDs) create(id plannedID, replaced string) (shared, reused bool)
 	}
 	use.creates++
 	use.fresh = use.fresh || replaced == ""
-	return use.shared(), reused
+	return use.shared()
 }
 
 // exchange follows the new IDs of the replaced rows from this one. It returns

@@ -3,21 +3,21 @@ package provider
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"maps"
 	"regexp"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
 )
 
 type createKey struct {
-	id           string
-	derived      bool
+	id      string
+	derived bool
+	// madeUp is an ID this create made up, because the configuration names none.
+	madeUp       bool
 	token        string
 	durableToken bool
 	// hasTags says that this kind of object could carry a create token. Only a
@@ -82,12 +82,19 @@ func keepCreateToken(tags *map[string]string, token string) *map[string]string {
 	return copyWithCreateToken(tags, token, token)
 }
 
-// newCreateKey identifies a create without generating a random ID. After an
-// interruption, a retry couldn't find an object with a random ID.
+// madeUpIDBytes gives an ID 20 hex digits. v0.1.0 used 16, and so does a derived ID.
+const madeUpIDBytes = 10
+
+// newCreateKey takes the configured ID, or makes one up. A run that's killed
+// before it saves state leaves an object under a made-up ID that no retry finds.
 func newCreateKey(configured types.String, carriesToken bool) (createKey, error) {
 	key := createKey{id: configured.ValueString()}
 	if key.id == "" {
-		return createKey{}, errUnnamedCreate
+		suffix, err := randomHex(madeUpIDBytes)
+		if err != nil {
+			return createKey{}, err
+		}
+		key.id, key.madeUp = "tf-"+suffix, true
 	}
 	if carriesToken {
 		token, err := randomHex(16)
@@ -99,8 +106,6 @@ func newCreateKey(configured types.String, carriesToken bool) (createKey, error)
 	return key, nil
 }
 
-var errUnnamedCreate = errors.New("neither `id` nor `create_token` is set")
-
 func randomHex(n int) (string, error) {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
@@ -111,21 +116,12 @@ func randomHex(n int) (string, error) {
 
 func checkedCreateKey(id types.String, tags bool, kind string, diags *diag.Diagnostics) (createKey, bool) {
 	key, err := newCreateKey(id, tags)
-	switch {
-	case errors.Is(err, errUnnamedCreate):
-		diags.AddAttributeError(path.Root("id"), unnamedCreateSummary, unnamedCreateReason+" Nothing was sent. "+unnamedCreateFix)
-	case err != nil:
-		diags.AddError(fmt.Sprintf("Could not make a token for the new %s", kind),
-			fmt.Sprintf("The provider makes a create token from the system's random source before it sends a create, and reading it failed: %s. Nothing was sent.", err))
+	if err != nil {
+		diags.AddError(fmt.Sprintf("Could not name the new %s", kind),
+			fmt.Sprintf("The provider makes an ID and a create token from the system's random source before it sends a create, and reading it failed: %s. Nothing was sent.", err))
 	}
 	return key, err == nil
 }
-
-const (
-	unnamedCreateSummary = "This create needs an `id` or a `create_token`"
-	unnamedCreateReason  = "Without either, the next run couldn't find the object again if this one stops before it saves state."
-	unnamedCreateFix     = "Set `id`, or set `create_token` and the provider derives the ID from it."
-)
 
 // derivedIDScope is the region, project (or organization), and resource type
 // that qualify a derived ID on a platform endpoint.
