@@ -561,7 +561,7 @@ func TestAClusterDeleteFollowsItsCancelAfterLostAnswers(t *testing.T) {
 		r := withMeta(&clusterResource{}, &Meta{Client: client, Region: "test", Project: "test", Wait: outageRun(time.Hour)})
 		h := heldTestCluster(r, identityHeld)
 		var diags diag.Diagnostics
-		ctx := clusterDeleteContext(t.Context(), h, heldPin(t.Context(), nil, h.target, h.id, h.uid), createRecord{}, false)
+		ctx := clusterDeleteContext(t.Context(), h, heldPin(t.Context(), nil, h.target, h.id, h.uid), createRecord{}, false, replacementToken{})
 		(&clusterDelete{r: r, h: h, onBusy: destroyCancels, diags: &diags}).destroy(ctx)
 		if diags.HasError() || deletes != 4 || state != "" {
 			t.Errorf("%d deletes, state %q: %s", deletes, state, diagText(diags))

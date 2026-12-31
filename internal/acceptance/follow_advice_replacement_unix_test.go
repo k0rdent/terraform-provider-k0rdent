@@ -53,7 +53,7 @@ func TestAccAdviceReplacement_SecondAlias(t *testing.T) {
 
 			// The warning was missed, and both addresses hold the object.
 			writeAliased(c, first, taken, beside)
-			c.must("apply", "-auto-approve")
+			applySavedAliasSharing(c)
 			untouched("after the takeover")
 			// The guide's step: b leaves the state, and then gets its own ID and token.
 			c.must("state", "rm", k.resource+".b")

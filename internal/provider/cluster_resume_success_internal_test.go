@@ -67,6 +67,7 @@ func TestClusterMixedResumeConfirmationFailureRetiresCreateExecution(t *testing.
 		t.Errorf("recorded display_name = %s, want %q from the settled readback", name, observedName)
 	}
 	held.Execution = ""
+	held.OwnDigest = tokenDigest("") // The read can't prove ownership of the observed tag.
 	checkRefreshSuccessRow(t, got.applied.state, got.applied.private, settledState, held)
 	if r3Marker(t, got.applied.private) {
 		t.Error("apply kept the unfinished create marker after settlement")

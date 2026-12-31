@@ -261,12 +261,14 @@ func (s *createSubmission) namedTimeout(ctx context.Context, a createAnswer, sta
 		made.uid = l.uid
 	}
 	s.diags.AddWarning(
-		fmt.Sprintf("The %s was created, and its workflow was slow to start", c.kind),
+		"The "+c.kind+slowCreateWarning,
 		fmt.Sprintf("The platform answered %d and named %s %q as created, so this apply "+
 			"waits for it to settle rather than sending the create again.", status, c.kind, named),
 	)
 	return createEnd{outcome: createDone, made: made}, true
 }
+
+const slowCreateWarning = " was created, and its workflow was slow to start"
 
 func (c convergingCreate) pause(ctx context.Context, n int) error {
 	sleep := c.sleep

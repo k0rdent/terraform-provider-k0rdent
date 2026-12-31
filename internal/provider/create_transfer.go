@@ -4,21 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-// takeOver applies pending changes to an object created by an earlier run and
-// reads it again. It saves a row only after validating the final read.
+// takeOver applies pending changes to a reserved object created by an earlier
+// run. It saves a row only after validating the final read.
 func (f createFinish[M]) takeOver(ctx context.Context, create convergingCreate, made createdAs, recording createRecording) (M, bool) {
 	var none M
 	state, private, diags := recording.state, recording.private, recording.diags
-	if !recording.taken.take(ctx, made.uid, private, diags) {
-		addDeletedElsewhere(create.kind, made.id, diags)
-		return none, false
-	}
 	ctx = watchPin(ctx, &objectPin{target: f.target, id: made.id, uid: made.uid})
 	ctx = withPermit(ctx, func(ctx context.Context) error {
 		current, _, d := f.claimed(ctx, made)
@@ -64,14 +61,33 @@ func (f createFinish[M]) takeOverNamed(ctx context.Context, create convergingCre
 		create.addUnseen(recording.diags, waitErr)
 		return none, false
 	}
-	if made.uid = create.proveAfterWait(ctx, made.id, recording.diags); made.uid == "" {
+	made.uid = create.proveAfterWait(ctx, made.id, recording.diags)
+	if made.uid == "" || made.rejectsUID(create.kind, made.uid, recording.diags) {
 		return none, false
 	}
 	if waitErr != nil {
 		f.unsettledTakeover(ctx, create, made, waitErr, recording)
 		return none, false
 	}
+	if !recording.taken.takeForCreate(ctx, made.uid, recording.private, recording.diags) {
+		addDeletedElsewhere(create.kind, made.id, recording.diags)
+		return none, false
+	}
 	return f.takeOver(ctx, create, made, recording)
+}
+
+func (m createdAs) rejectsUID(kind, uid string, diags *diag.Diagnostics) bool {
+	if m.excludedUIDs == nil {
+		return false
+	}
+	if _, excluded := (*m.excludedUIDs)[uid]; !excluded {
+		return false
+	}
+	*diags = slices.DeleteFunc(*diags, func(d diag.Diagnostic) bool {
+		return d.Summary() == "The "+kind+slowCreateWarning || d.Summary() == "The "+kind+recoveredCreateWarning
+	})
+	addDeletedElsewhere(kind, m.id, diags)
+	return true
 }
 
 const takeoverStoppedDetail = "The provider found it by `create_token` or `adopt_uid`, but this apply ended before it had confirmed every setting. " +

@@ -33,6 +33,9 @@ func (r *webhookSubscriptionResource) planNewWebhookAddress(ctx context.Context,
 	}
 	// The create half of a replacement also ends the plan of the row it replaces.
 	address, replaced := webhookAddress(adopted), heldUID(ctx, private)
+	if prior, met := r.meta.plannedIDs.remembered(replaced); met && !prior.replaced {
+		r.meta.refuseAliasReplacement(ctx, heldRow{plannedID: prior.at, uid: replaced}, ds)
+	}
 	shared := r.meta.plannedIDs.create(address, replaced)
 	at, beside := r.meta.plannedIDs.replacesBeside(replaced)
 	switch {
@@ -58,15 +61,18 @@ func (r *webhookSubscriptionResource) planWebhookRow(ctx context.Context, req re
 	resp.Diagnostics.Append(restoreUID(ctx, uid, resp.Private)...)
 	var conflict rowConflict
 	if resp.Plan.Raw.IsNull() {
-		recorded, _ := leaveObjectKey.get(ctx, req.Private)
+		recorded := r.meta.recordedOtherRows(ctx, req.Private)
 		var leave int
 		leave, conflict = r.meta.plannedIDs.drop(uid, mark, recorded)
 		resp.Diagnostics.Append(leaveObjectKey.set(ctx, resp.Private, leave)...)
 		if conflict == noConflict && leave == 0 {
 			warnSharedGoes(ctx, req, row, &resp.Diagnostics)
+			r.meta.warnAliasDelete(ctx, row, aliasDrops, &resp.Diagnostics)
 		}
 	} else {
 		conflict = r.meta.plannedIDs.row(row.plannedID, uid, mark, true)
+		r.meta.rememberAliasRow(ctx, row, goingRow{at: row.plannedID})
+		r.meta.warnAliasDelete(ctx, row, aliasKeeps, &resp.Diagnostics)
 	}
 	r.meta.markOldCount(ctx, uid, resp)
 	if conflict == sharedID {

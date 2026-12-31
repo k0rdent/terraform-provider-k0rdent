@@ -44,6 +44,7 @@ state:
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []

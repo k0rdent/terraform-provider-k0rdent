@@ -922,7 +922,7 @@ func TestATagUpdateKeepsTheCreateToken(t *testing.T) {
 type importAdviceCase struct {
 	name, kind, resourceName            string
 	durable, otherToken, exactMatch     bool
-	quiet, held, noRequests             bool
+	quiet, held, noRequests, lateID     bool
 	platformOwned, transportError       bool
 	status, wantRequests, pageTwoStatus int
 	plan, apply                         map[string]tftypes.Value
@@ -1013,7 +1013,7 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 			},
 		},
 		{
-			name: "network unknown id", kind: nameNetwork, quiet: true, noRequests: true,
+			name: "network unknown id", kind: nameNetwork, lateID: true, noRequests: true,
 			plan: func() map[string]tftypes.Value {
 				values := networkPlan("configured")
 				values["id"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
@@ -1168,7 +1168,7 @@ func importAdviceCases(t *testing.T) []importAdviceCase {
 			},
 		},
 		{
-			name: "VPC peering unknown id and remote", kind: vpcPeeringKind, quiet: true, noRequests: true,
+			name: "VPC peering unknown id and remote", kind: vpcPeeringKind, lateID: true, noRequests: true,
 			plan: func() map[string]tftypes.Value {
 				plan := peeringPlan(tftypes.NewValue(tftypes.String, tftypes.UnknownValue), str("near"))
 				plan[nameRemoteVPC] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
@@ -1264,6 +1264,7 @@ type peeringReplacementCase struct {
 	name string
 	// moves is set if the first plan sees the replacement, and looks as well.
 	moves                  bool
+	lateID                 bool
 	change                 map[string]tftypes.Value
 	marker                 []byte
 	peerings               []any
@@ -1281,7 +1282,7 @@ func TestPeeringReplacement(t *testing.T) {
 			name: "same fixed id", peerings: []any{peering("p1", far)},
 		},
 		{
-			name: "same generated id", change: map[string]tftypes.Value{
+			name: "same generated id", lateID: true, change: map[string]tftypes.Value{
 				"id": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
 			}, peerings: []any{peering("p1", far)},
 		},
@@ -1418,6 +1419,10 @@ func checkPeeringReplacement(t *testing.T, tc peeringReplacementCase, heldRemote
 	if _, ok := peeringPlannedFromStateKey.get(t.Context(), replacement.Private); ok {
 		t.Error("replacement create persisted the prior peering marker")
 	}
+	if tc.lateID {
+		checkLateIDWarning(t, replacement.Diagnostics)
+		return
+	}
 	text := diagText(replacement.Diagnostics)
 	if tc.wantWarning == "" {
 		if len(replacement.Diagnostics) != 0 {
@@ -1427,6 +1432,15 @@ func checkPeeringReplacement(t *testing.T, tc peeringReplacementCase, heldRemote
 	}
 	if !strings.Contains(text, tc.wantWarning) || !strings.Contains(text, adoptLine(tc.wantAdopt)) {
 		t.Errorf("replacement diagnostics = %q, want %q and %q", text, tc.wantWarning, adoptLine(tc.wantAdopt))
+	}
+}
+
+func checkLateIDWarning(t *testing.T, diagnostics diag.Diagnostics) {
+	t.Helper()
+	if len(diagnostics) != 1 || diagnostics.HasError() || diagnostics[0].Summary() != "The ID is known only at apply" ||
+		!strings.Contains(diagnostics[0].Detail(), "A delete at another address can still go ahead if this create is refused.") ||
+		!strings.Contains(diagnostics[0].Detail(), "set `id` to the existing ID and plan again") {
+		t.Errorf("plan diagnostics = %v, want the late-ID warning and recovery advice", diagnostics)
 	}
 }
 
@@ -1740,6 +1754,10 @@ func checkImportAdvicePlan(t *testing.T, tc importAdviceCase, resp resource.Modi
 	}
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("plan: %v", resp.Diagnostics.Errors())
+	}
+	if tc.lateID {
+		checkLateIDWarning(t, resp.Diagnostics)
+		return false
 	}
 	if tc.quiet {
 		if len(resp.Diagnostics) != 0 {

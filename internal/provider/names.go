@@ -228,3 +228,10 @@ const deleteNonemptyAttribute = "delete_nonempty_projects"
 
 // OpenTofu has no actions, so advice that names one says what it needs.
 const actionsNeedTerraform = "which needs Terraform 1.14 or later"
+
+const previousSecretExpiresAtAttribute = "previous_secret_expires_at"
+
+const webhookDisabledAtDescription = "When the platform turned the subscription off because deliveries to its `url` kept failing, as " +
+	"RFC 3339. `is_active` then reads `false`. Null while it hasn't been. You can't reenable a " +
+	"subscription once the platform turns it off. Fix the endpoint, then delete and recreate the " +
+	"subscription to resume delivery."

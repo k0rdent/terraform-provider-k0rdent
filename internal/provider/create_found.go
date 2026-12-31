@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -26,6 +27,7 @@ func (s *createSubmission) recoverExisting(ctx context.Context) (createEnd, bool
 		c.place.warnLeftovers(ctx, id, &s.diags)
 		return createEnd{}, false
 	}
+	lookedAt := time.Now()
 	l := c.lookup(ctx, id)
 	for l.found && !l.failed() && goingAway(l.state) && c.waitDeleting != nil {
 		takesNothing(ctx)
@@ -35,6 +37,7 @@ func (s *createSubmission) recoverExisting(ctx context.Context) (createEnd, bool
 		}
 		// The original object may be gone, active again, or replaced by
 		// another object with the same name.
+		lookedAt = time.Now()
 		l = c.lookup(ctx, id)
 	}
 	switch {
@@ -51,6 +54,8 @@ func (s *createSubmission) recoverExisting(ctx context.Context) (createEnd, bool
 		return s.failed()
 	case refuseAdoptionWithoutUID(&s.diags, c.kind, l.uid):
 		return s.failed()
+	case s.refusesAliasToken(ctx, l):
+		return s.failed()
 	}
 	summary := fmt.Sprintf("The %s exists from an earlier apply", c.kind)
 	if !c.key.durableToken || c.key.token != "" && c.key.token != l.token {
@@ -58,7 +63,7 @@ func (s *createSubmission) recoverExisting(ctx context.Context) (createEnd, bool
 	}
 	s.diags.AddWarning(summary, redactDiagnosticText(fmt.Sprintf(
 		"This apply takes over %q, because %s.", id, c.proof(id, l))))
-	return createEnd{outcome: createDone, made: createdAs{id: id, uid: l.uid, claimed: true}}, true
+	return createEnd{outcome: createDone, made: createdAs{id: id, uid: l.uid, claimed: true, lookedAt: lookedAt}}, true
 }
 
 // foundObject is what a plan found under the name of a create.

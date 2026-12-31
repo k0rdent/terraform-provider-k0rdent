@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // takeovers tracks object ownership for the lifetime of this provider process
@@ -13,8 +14,8 @@ import (
 //
 // If a takeover is still in progress, the delete waits for it to end. A delete
 // that failed at once would leave two rows for one object, and a later run may
-// refresh the old row before it knows of the new one. A create never waits for a
-// delete here, so the two can't wait for each other.
+// refresh the old row before it knows of the new one. A create can wait for a
+// reserved delete only before it has a takeover mark, and ends its search first.
 type takeovers struct {
 	mu sync.Mutex
 	// marks has the mark of the last row that took each UID over and was saved.
@@ -23,8 +24,17 @@ type takeovers struct {
 	running map[string]runningTakeover
 	// searches has each create that may still take an object over.
 	searches map[*search]bool
-	// deleting counts the deletes under way for each UID.
-	deleting map[string]int
+	// deleting also remembers when the last reservation ended, to catch a
+	// lookup that began before the delete finished and returned its old UID.
+	deleting map[string]*reservedDeletes
+}
+
+type reservedDeletes struct {
+	uid     string
+	count   int
+	ended   chan struct{}
+	endedAt time.Time
+	fate    deleteFate // Read after ended closes.
 }
 
 type runningTakeover struct {
@@ -54,44 +64,61 @@ func (f failedCreates) hit(held deletedObject) bool {
 // missed goes before the UID that a create named and didn't find at its place.
 const missed = "missed "
 
-// begin reports false while this process deletes the object for another row.
-func (t *takeovers) begin(uid, mark string) bool {
+// refusedCreatePlan marks a UID when the provider refused its create at plan.
+const refusedCreatePlan = "refused create plan "
+
+// begin registers a claim or returns the reservation of local deletes in
+// progress or overlapping the lookup. checked is a reservation the create
+// already waited for.
+func (t *takeovers) begin(uid, mark string, lookedAt time.Time, checked *reservedDeletes) *reservedDeletes {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.deleting[uid] > 0 {
-		return false
+	if deletes := t.deleting[uid]; deletes != nil && deletes != checked &&
+		(deletes.count > 0 || !lookedAt.IsZero() && !deletes.endedAt.Before(lookedAt)) {
+		return deletes
 	}
 	if t.running == nil {
 		t.running = map[string]runningTakeover{}
 	}
 	t.running[mark] = runningTakeover{uid: uid, ended: make(chan struct{})}
-	return true
+	return nil
 }
 
 // end completes a takeover. If the create saved no row, the provider discards
 // the takeover record, and failed remembers the object.
-func (t *takeovers) end(mark string, saved bool, failed failedCreates) {
+func (t *takeovers) end(mark string, saved bool, failed failedCreates) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	taken, found := t.running[mark]
 	if !found {
-		return
+		return ""
 	}
 	delete(t.running, mark)
 	defer close(taken.ended)
 	if !saved {
 		failed.add(taken.uid)
-		return
+		return taken.uid
 	}
 	if t.marks == nil {
 		t.marks = map[string]string{}
 	}
 	t.marks[taken.uid] = mark
+	return taken.uid
 }
 
 func (t *takeovers) saved(uid, mark string) bool {
 	taken, found := t.marks[uid]
 	return found && taken != mark
+}
+
+// tookOver reports whether this apply saved a different row for this object.
+func (t *takeovers) tookOver(uid, mark string) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.saved(uid, mark)
 }
 
 // deletedObject is the object of a row that's deleted. at is its place, as placeOf
@@ -116,21 +143,21 @@ func (t *takeovers) lookFor(ctx context.Context, at string) *search {
 		s.at = at
 		return s
 	}
-	return t.register(&search{at: at})
+	return t.register(&search{of: t, at: at})
 }
 
 // lookForUID registers a create that names its object by UID.
 func (t *takeovers) lookForUID(uid string) *search {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.register(&search{uid: uid})
+	return t.register(&search{of: t, uid: uid})
 }
 
 func (t *takeovers) register(s *search) *search {
 	if t.searches == nil {
 		t.searches = map[*search]bool{}
 	}
-	s.of, s.ended = t, make(chan struct{})
+	s.ended = make(chan struct{})
 	t.searches[s] = true
 	return s
 }
@@ -155,7 +182,16 @@ func (s *search) end() { s.settle(nil) }
 // fail ends a search without an answer, and failed remembers what it looked for.
 func (s *search) fail(failed failedCreates) { s.settle(failed) }
 
-func (s *search) settle(failed failedCreates) {
+// finishPlan remembers a plan refusal before the waiting delete can continue.
+func (s *search) finishPlan(refused bool) {
+	if s == nil || !refused {
+		s.end()
+		return
+	}
+	s.settle(s.failed, refusedCreatePlan+s.uid)
+}
+
+func (s *search) settle(failed failedCreates, extra ...string) {
 	if s == nil {
 		return
 	}
@@ -166,7 +202,14 @@ func (s *search) settle(failed failedCreates) {
 	}
 	delete(s.of.searches, s)
 	failed.add(s.at, s.uid)
+	failed.add(extra...)
 	close(s.ended)
+}
+
+func (t *takeovers) createPlanRefused(uid string, failed failedCreates) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return failed[refusedCreatePlan+uid]
 }
 
 type searchKey struct{}
@@ -180,6 +223,15 @@ func withSearch(ctx context.Context, s *search) context.Context {
 func takesNothing(ctx context.Context) {
 	if s, ok := ctx.Value(searchKey{}).(*search); ok {
 		s.end()
+	}
+}
+
+// resumeSearch protects the new lookup after a create has waited for a delete.
+func resumeSearch(ctx context.Context) {
+	if s, ok := ctx.Value(searchKey{}).(*search); ok && s != nil {
+		s.of.mu.Lock()
+		defer s.of.mu.Unlock()
+		s.of.register(s)
 	}
 }
 
@@ -207,10 +259,10 @@ func (t *takeovers) unclaimed(held deletedObject, mark string, failed failedCrea
 }
 
 // startDelete says whether the delete of a row goes out. If it does, nothing
-// can take the object over until done is called. failed has the creates that
-// failed earlier in this apply.
-func (t *takeovers) startDelete(held deletedObject, mark string, failed failedCreates) (done func(), fate deleteFate) {
-	nothing := func() {
+// can take the object over until done is called with the delete's disposition.
+// failed has the creates that failed earlier in this apply.
+func (t *takeovers) startDelete(held deletedObject, mark string, failed failedCreates) (done func(deleteFate), fate deleteFate) {
+	nothing := func(deleteFate) {
 		// This path did not register a delete to release.
 	}
 	if t == nil || held.uid == "" {
@@ -228,13 +280,25 @@ func (t *takeovers) startDelete(held deletedObject, mark string, failed failedCr
 		return nothing, takeoverFailed
 	}
 	if t.deleting == nil {
-		t.deleting = map[string]int{}
+		t.deleting = map[string]*reservedDeletes{}
 	}
-	t.deleting[held.uid]++
-	return func() {
+	deletes := t.deleting[held.uid]
+	if deletes == nil || deletes.count == 0 {
+		deletes = &reservedDeletes{uid: held.uid, ended: make(chan struct{}), fate: leavesObject}
+		t.deleting[held.uid] = deletes
+	}
+	deletes.count++
+	return func(fate deleteFate) {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		t.deleting[held.uid]--
+		if fate == goesOut || deletes.fate == leavesObject {
+			deletes.fate = fate
+		}
+		deletes.count--
+		if deletes.count == 0 {
+			deletes.endedAt = time.Now()
+			close(deletes.ended)
+		}
 	}, goesOut
 }
 
@@ -261,7 +325,8 @@ func (t *takeovers) deletes(uid string) bool {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.deleting[uid] > 0
+	deletes := t.deleting[uid]
+	return deletes != nil && deletes.count > 0
 }
 
 func (t *takeovers) underWay(held deletedObject) <-chan struct{} {

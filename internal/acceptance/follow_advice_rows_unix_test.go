@@ -260,7 +260,7 @@ func TestAccAdviceRows_AliasesThatShare(t *testing.T) {
 				c.must("apply", "-auto-approve")
 				uid := fakeUID(t, k.collection+"/"+id)
 				writeAliased(c, k.block("a", id, ""), k.block("b", id, inAlias))
-				c.must("apply", "-auto-approve")
+				applySavedAliasSharing(c)
 
 				stays := map[string]string{"a": "b", "b": "a"}[out]
 				writeAliased(c, k.block(stays, id, extra[stays]), k.block(out, id+"-own", extra[out]))

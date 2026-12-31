@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"sync"
 
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
@@ -9,8 +10,8 @@ import (
 )
 
 // createRegistry registers every create that names its object in `adopt_uid`
-// before the resource's own code runs, so no resource can leave that out. A
-// create that finds its object by ID adds the place itself, in lookFor.
+// before the resource plans or applies it. A create that finds its object by
+// ID adds the place itself, in lookFor.
 type createRegistry struct {
 	once  sync.Once
 	types map[string]tftypes.Type
@@ -30,20 +31,58 @@ func WrapProtocolServer(server tfprotov6.ProviderServer) tfprotov6.ProviderServe
 	return &registeringServer{redactingProtocolServer: &redactingProtocolServer{server: server}}
 }
 
+// WrapCLIProtocolServer lets plugin processes started by the same CLI report
+// plan conflicts that cross aliases. Debug servers lack that parent.
+func WrapCLIProtocolServer(server tfprotov6.ProviderServer, debug bool) tfprotov6.ProviderServer {
+	wrapped := WrapProtocolServer(server)
+	if registering, ok := wrapped.(*registeringServer); ok {
+		registering.shareAliasPlans = !debug
+		registering.standalonePlan = !debug && parentRunsPlan()
+	}
+	return wrapped
+}
+
 // registeringServer is the outermost layer of the provider's protocol server.
 type registeringServer struct {
 	*redactingProtocolServer
-	creates createRegistry
+	creates         createRegistry
+	shareAliasPlans bool
+	standalonePlan  bool
 }
 
 func (s *registeringServer) ConfigureProvider(ctx context.Context, req *tfprotov6.ConfigureProviderRequest) (*tfprotov6.ConfigureProviderResponse, error) {
 	return s.redactingProtocolServer.ConfigureProvider(s.creates.context(ctx), req)
 }
 
+func (s *registeringServer) ReadResource(ctx context.Context, req *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
+	if s.shareAliasPlans {
+		ctx = context.WithValue(ctx, aliasResourceKindKey{}, strings.TrimPrefix(req.TypeName, ResourcePrefix()))
+	}
+	return s.redactingProtocolServer.ReadResource(ctx, req)
+}
+
 func (s *registeringServer) ApplyResourceChange(ctx context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
-	ctx, done := s.creates.start(ctx, s.server, req)
-	resp, err := s.redactingProtocolServer.ApplyResourceChange(ctx, req)
-	done(resp)
+	meta := s.creates.configured()
+	if s.shareAliasPlans {
+		ctx = context.WithValue(ctx, aliasApplyKey{}, meta)
+		ctx = context.WithValue(ctx, aliasResourceKindKey{}, strings.TrimPrefix(req.TypeName, ResourcePrefix()))
+		if pid, ok := aliasCreatorKey.get(ctx, rawPrivate(req.PlannedPrivate)); ok {
+			ctx = context.WithValue(ctx, aliasCreatorContextKey{}, pid)
+			apply := *req
+			apply.PlannedPrivate = withoutPrivateKeys(req.PlannedPrivate, aliasCreatorKey.name)
+			req = &apply
+		}
+	}
+	var looks *search
+	if isNull(req.PriorState) && !isNull(req.PlannedState) {
+		s.creates.made(req.TypeName)
+		looks = s.creates.watch(ctx, s.server, req.TypeName, req.PlannedState)
+		if looks != nil {
+			ctx = withSearch(ctx, looks)
+		}
+	}
+	resp, err := completeAliasMove(ctx, meta, s.redactingProtocolServer, req)
+	looks.finish(resp == nil || hasProtocolError(resp.Diagnostics))
 	return resp, err
 }
 
@@ -81,31 +120,27 @@ func (c *createRegistry) configured() *Meta {
 	return c.meta
 }
 
-// start registers the create in req. The function it returns ends the search,
-// unless the create has already settled it.
-func (c *createRegistry) start(ctx context.Context, server tfprotov6.ProviderServer, req *tfprotov6.ApplyResourceChangeRequest) (context.Context, func(*tfprotov6.ApplyResourceChangeResponse)) {
-	if isNull(req.PriorState) && !isNull(req.PlannedState) {
-		c.made(req.TypeName)
-	}
+// watch registers a create for as long as this call can refuse it.
+func (c *createRegistry) watch(ctx context.Context, server tfprotov6.ProviderServer, kind string, values *tfprotov6.DynamicValue) *search {
 	meta := c.configured()
-	uid := ""
-	if meta != nil && meta.takeovers != nil {
-		uid = c.adoptedUID(ctx, server, req)
+	if meta == nil || meta.takeovers == nil || isNull(values) {
+		return nil
 	}
+	uid := c.adoptedUID(ctx, server, kind, values)
 	if uid == "" {
-		return ctx, func(*tfprotov6.ApplyResourceChangeResponse) {
-			// This create names no object by UID.
-		}
+		return nil
 	}
 	looks := meta.takeovers.lookForUID(uid)
 	looks.failed = meta.failedCreates
-	return withSearch(ctx, looks), func(resp *tfprotov6.ApplyResourceChangeResponse) {
-		if resp == nil || hasProtocolError(resp.Diagnostics) {
-			looks.fail(meta.failedCreates)
-			return
-		}
-		looks.end()
+	return looks
+}
+
+func (s *search) finish(refused bool) {
+	if s != nil && refused {
+		s.fail(s.failed)
+		return
 	}
+	s.end()
 }
 
 func (c *createRegistry) made(typeName string) {
@@ -116,37 +151,40 @@ func (c *createRegistry) made(typeName string) {
 	}
 }
 
-// adoptedUID is the `adopt_uid` of a planned create, or "".
-func (c *createRegistry) adoptedUID(ctx context.Context, server tfprotov6.ProviderServer, req *tfprotov6.ApplyResourceChangeRequest) string {
-	if !isNull(req.PriorState) || isNull(req.PlannedState) {
+// adoptedUID is the known `adopt_uid` in the create's configuration or plan.
+func (c *createRegistry) adoptedUID(ctx context.Context, server tfprotov6.ProviderServer, kind string, raw *tfprotov6.DynamicValue) string {
+	at := c.resourceType(ctx, server, kind)
+	if at == nil {
 		return ""
 	}
-	c.once.Do(func() { c.types = adoptingTypes(context.WithoutCancel(ctx), server) })
-	at, adopts := c.types[req.TypeName]
-	if !adopts {
-		return ""
-	}
-	planned, err := req.PlannedState.Unmarshal(at)
+	planned, err := raw.Unmarshal(at)
 	if err != nil {
 		return "" // The framework can't read the plan either, and refuses it.
 	}
 	var values map[string]tftypes.Value
 	var uid *string
-	if planned.As(&values) != nil || !values[adoptUIDAttribute].IsKnown() || values[adoptUIDAttribute].As(&uid) != nil {
+	if planned.As(&values) != nil {
+		return ""
+	}
+	if value, has := values[adoptUIDAttribute]; !has || !value.IsKnown() || value.As(&uid) != nil {
 		return ""
 	}
 	return deref(uid)
 }
 
-// adoptingTypes has the type of every resource with an `adopt_uid`.
-func adoptingTypes(ctx context.Context, server tfprotov6.ProviderServer) map[string]tftypes.Type {
+func (c *createRegistry) resourceType(ctx context.Context, server tfprotov6.ProviderServer, kind string) tftypes.Type {
+	c.once.Do(func() { c.types = resourceTypes(context.WithoutCancel(ctx), server) })
+	return c.types[kind]
+}
+
+func resourceTypes(ctx context.Context, server tfprotov6.ProviderServer) map[string]tftypes.Type {
 	types := map[string]tftypes.Type{}
 	schemas, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
 	if err != nil || schemas == nil {
 		return types
 	}
 	for name, schema := range schemas.ResourceSchemas {
-		if object, ok := schema.ValueType().(tftypes.Object); ok && object.AttributeTypes[adoptUIDAttribute] != nil {
+		if object, ok := schema.ValueType().(tftypes.Object); ok {
 			types[name] = object
 		}
 	}

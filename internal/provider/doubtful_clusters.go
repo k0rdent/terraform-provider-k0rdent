@@ -14,6 +14,10 @@ type doubtfulClusters struct {
 	unwarned map[string]string
 	// created says that this apply came to a create without `allow_replace`.
 	created bool
+	// allowed says that at least one create completed with `allow_replace`.
+	allowed bool
+	// createdWith holds configured token digests by scope for this apply's creates.
+	createdWith map[clusterTarget]map[string]bool
 }
 
 func (d *doubtfulClusters) mark(uid, state string) {
@@ -57,8 +61,41 @@ func (d *doubtfulClusters) creates() {
 	d.created = true
 }
 
-func (d *doubtfulClusters) hasCreated() bool {
+// replacementCreates returns whether a create needs the doubtful-row guard
+// and whether the creates so far all opted in to replacement.
+func (d *doubtfulClusters) replacementCreates() (guarded, allowed bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.created
+	return d.created, d.allowed && !d.created
+}
+
+func (d *doubtfulClusters) recordCreate(target clusterTarget, digest string, allowed bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.allowed = d.allowed || allowed
+	if d.createdWith == nil {
+		d.createdWith = map[clusterTarget]map[string]bool{}
+	}
+	if d.createdWith[target] == nil {
+		d.createdWith[target] = map[string]bool{}
+	}
+	d.createdWith[target][digest] = true
+}
+
+func (d *doubtfulClusters) createdTokenFor(target clusterTarget, observed string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	digests := d.createdWith[target]
+	if digests[observed] {
+		return observed
+	}
+	// Without a refresh the row can still show the token from before a
+	// killed update. Use a single configured digest for the live check
+	// when the observation doesn't identify one of the creates.
+	if len(digests) == 1 {
+		for digest := range digests {
+			return digest
+		}
+	}
+	return ""
 }

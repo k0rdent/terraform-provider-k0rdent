@@ -98,6 +98,8 @@ func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, pri
 		OnCreateTimeout: prior.OnCreateTimeout,
 		AdoptUID:        prior.AdoptUID,
 
+		OwnedCreateTokenDigest: ownershipDigestValue{knownOrNull(prior.OwnedCreateTokenDigest.StringValue)},
+
 		ID:                types.StringValue(c.Id),
 		Region:            prior.Region,
 		Timeouts:          prior.Timeouts,

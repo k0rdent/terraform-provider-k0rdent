@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
@@ -101,6 +103,26 @@ func (m createdAs) keptAtStop(ctx context.Context, keep bool, matches func(conte
 	readCtx, cancel := outliveOperation(ctx, time.Until(m.lookUntil))
 	defer cancel()
 	return matches(readCtx)
+}
+
+// takeForCreate reserves a proven UID against concurrent deletion. Allow the
+// local alias reservation to finish after the operation stops, even when the
+// readback has used its entire budget. API requests retain the operation context.
+func (t *takeovers) takeForCreate(ctx context.Context, uid string, private privateWriter, diags *diag.Diagnostics) bool {
+	reserve, release := createReservationContext(ctx)
+	defer release()
+	return t.take(reserve, uid, private, diags)
+}
+
+func createReservationContext(ctx context.Context) (context.Context, func()) {
+	reserve, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		time.AfterFunc(time.Second, cancel)
+	})
+	return reserve, func() {
+		stop()
+		cancel()
+	}
 }
 
 func (f createFinish[M]) matchesAtStop(made createdAs) func(context.Context) bool {

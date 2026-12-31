@@ -47,6 +47,10 @@ func (d *clusterDelete) observe(_ context.Context, a clusterAnswer) (clusterNow,
 		return clusterNow{}, errors.New("the cluster changed since the plan. Plan again before deleting it")
 	}
 	switch a.kind {
+	case clusterSame:
+		if !goingAway(string(now.state)) {
+			return now, d.token.check(*a.cluster)
+		}
 	case clusterAnother:
 		d.another, d.anotherDeleting = a.uid, a.deleting()
 		return clusterNow{another: d.another}, nil
@@ -65,6 +69,8 @@ func (d *clusterDelete) reportAnother(ctx context.Context) {
 func (d *clusterDelete) preread(ctx context.Context) deleteNext {
 	now, err := d.readThroughOutage(ctx)
 	switch {
+	case reportReplacementTokenRefusal(d.diags, err):
+		return deleteNextStop
 	case err != nil && d.h.uid != "":
 		addWaitError(d.diags, "Could not read the cluster before deleting it", err)
 		return deleteNextStop
@@ -151,7 +157,9 @@ func (d *clusterDelete) send(ctx context.Context) deleteNext {
 	case err != nil:
 		var later diag.Diagnostics
 		if reportDeleteAnswer(ctx, &later, nameCluster, err, func() {
-			addAPIError(&later, opDeleteCluster, nil, nil, err)
+			if !reportReplacementTokenRefusal(&later, err) {
+				addAPIError(&later, opDeleteCluster, nil, nil, err)
+			}
 			d.afterRefusal(ctx, later)
 		}) {
 			if deleteCutOff(ctx) && d.refused.HTTP != nil {
@@ -206,6 +214,9 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	current, err := d.readThroughOutage(ctx)
 	if err != nil {
 		reportDeleteOutcome(ctx, d.diags, nameCluster, err, func() {
+			if reportReplacementTokenRefusal(d.diags, err) {
+				return
+			}
 			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 				addWaitError(d.diags, "Could not read the cluster after the platform refused to delete it", err)
 				return

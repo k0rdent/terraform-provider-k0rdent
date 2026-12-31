@@ -4,8 +4,17 @@ import "testing"
 
 func TestAccCluster_CreateBeforeDestroyKeepsRecoveredCluster(t *testing.T) {
 	t.Parallel()
-	b := failedTaintedCluster(t, "acc-deposed-recovers", replacesLast)
-	name := b.id + "-new"
+	b, name := clusterWithDeposedCopy(t, "acc-deposed-recovers")
+	b.must("state", "rm", clusterAddr)
+	b.must("import", clusterAddr, name)
+	b.requireKept(b.must("apply", "-auto-approve"))
+	b.must("destroy", "-auto-approve")
+}
+
+func clusterWithDeposedCopy(t *testing.T, id string) (*builtCluster, string) {
+	t.Helper()
+	b := failedTaintedCluster(t, id, replacesLast)
+	name := id + "-new"
 	t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
 	b.write(createOutcomeConfig(name, "", replacesLast))
 	mustSay(t, "the saved replacement plan", b.must("plan", "-out=replace.tfplan"), "1 to add, 0 to change, 1 to destroy", "create replacement and then destroy")
@@ -20,8 +29,5 @@ func TestAccCluster_CreateBeforeDestroyKeepsRecoveredCluster(t *testing.T) {
 	if len(rows) != 2 || !rows[1].deposed || rows[1].uid != b.uid || rows[0].deposed || rows[0].uid != fakeUID(t, clusterAPIPath(name)) {
 		t.Fatalf("refused replacement saved %v, want the replacement and the original deposed row", rows)
 	}
-	b.must("state", "rm", clusterAddr)
-	b.must("import", clusterAddr, name)
-	b.requireKept(b.must("apply", "-auto-approve"))
-	b.must("destroy", "-auto-approve")
+	return b, name
 }

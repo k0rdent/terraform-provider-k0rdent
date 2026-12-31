@@ -46,16 +46,18 @@ type upgradeCase struct {
 // "terraform_data.this update" or "output.cidr update".
 type accepted struct{ from, finding, reason string }
 
-// The previous release stored no uid or api_endpoint, so the first refresh reads them.
-// A kind stack's clusters report no api_endpoint, so there only the uid moves.
+const ownedTokenDigestAttr = "owned_create_token_digest"
+
+// The first refresh of a cluster created by the previous release records its
+// API endpoint, ownership digest, and UID. A kind stack's clusters report no API endpoint.
 var (
-	clusterReadsIDs = []string{"api_endpoint", "uid"}
+	clusterReadsIDs = []string{"api_endpoint", ownedTokenDigestAttr, "uid"}
 	groupReadsUID   = []string{"uid"}
 )
 
 func clusterDrift(landscape string) []string {
 	if landscape == landscapeKind {
-		return []string{"uid"}
+		return []string{ownedTokenDigestAttr, "uid"}
 	}
 	return clusterReadsIDs
 }
@@ -377,6 +379,8 @@ func TestDriftOfDeletionEdges(t *testing.T) {
 
 func TestUpgradeUIDDrift(t *testing.T) {
 	t.Parallel()
+	tagDigest := strings.Repeat("a", sha256.Size*2)
+	emptyDigest := fmt.Sprintf("%x", sha256.Sum256(nil))
 	for _, tc := range []struct {
 		name, typ, previous string
 		before, after       map[string]any
@@ -391,6 +395,15 @@ func TestUpgradeUIDDrift(t *testing.T) {
 		{name: "reports a changed token digest", typ: networkType, previous: "0.1.0", before: map[string]any{tokenDigestAttr: "old"}, after: map[string]any{tokenDigestAttr: strings.Repeat("a", 64)}, want: []string{tokenDigestAttr}},
 		{name: "reports a token digest of another kind", typ: subnetType, previous: "0.1.0", before: map[string]any{}, after: map[string]any{tokenDigestAttr: strings.Repeat("a", 64)}, want: []string{tokenDigestAttr}},
 		{name: "reports another type", typ: clusterType, previous: "0.1.0", before: map[string]any{}, after: map[string]any{"uid": "live"}, want: []string{"uid"}},
+		{name: "reports an owned digest backfilled from the tag", typ: clusterType, previous: "0.1.0", before: map[string]any{},
+			after: map[string]any{ownedTokenDigestAttr: tagDigest, tokenDigestAttr: tagDigest}, want: []string{ownedTokenDigestAttr}},
+		{name: "reports an owned digest backfilled without tag ownership", typ: clusterType, previous: "0.1.0", before: map[string]any{},
+			after: map[string]any{ownedTokenDigestAttr: emptyDigest, tokenDigestAttr: tagDigest}, want: []string{ownedTokenDigestAttr}},
+		{name: "rejects an unrelated backfilled owned digest", typ: clusterType, previous: "0.1.0", before: map[string]any{},
+			after: map[string]any{ownedTokenDigestAttr: strings.Repeat("b", sha256.Size*2), tokenDigestAttr: tagDigest}, want: []string{ownedTokenDigestAttr + " (unexpected change)"}},
+		{name: "rejects a changed owned digest", typ: clusterType, previous: "0.1.0",
+			before: map[string]any{ownedTokenDigestAttr: emptyDigest}, after: map[string]any{ownedTokenDigestAttr: tagDigest, tokenDigestAttr: tagDigest},
+			want: []string{ownedTokenDigestAttr + " (unexpected change)"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -477,9 +490,12 @@ func driftOf(p *tfjson.Plan, baseline map[string][]string, previous string) map[
 			if k == "uid" && fillsUID(rc.Type, before, after, previous) || k == tokenDigestAttr && fillsTokenDigest(rc.Type, before, after, previous) {
 				continue
 			}
-			if rc.Type == clusterType && k == "node_pool" && before != nil && after != nil {
+			switch {
+			case rc.Type == clusterType && k == "node_pool" && before != nil && after != nil:
 				changed = append(changed, clusterPoolDrift(before[k], after[k], previous == "0.1.0" || previous == "0.1.0-rc.2")...)
-			} else {
+			case k == ownedTokenDigestAttr && !fillsOwnedTokenDigest(before, after):
+				changed = append(changed, k+" (unexpected change)")
+			default:
 				changed = append(changed, k)
 			}
 		}
@@ -494,6 +510,16 @@ func driftOf(p *tfjson.Plan, baseline map[string][]string, previous string) map[
 		slices.Sort(got[rc.Address])
 	}
 	return got
+}
+
+// A legacy row starts with either the digest of its existing provider token
+// or the digest of an empty token when it can't claim the live tag.
+func fillsOwnedTokenDigest(before, after map[string]any) bool {
+	digest, ok := after[ownedTokenDigestAttr].(string)
+	live, hasLive := after[tokenDigestAttr].(string)
+	return before != nil && before[ownedTokenDigestAttr] == nil &&
+		ok && len(digest) == sha256.Size*2 &&
+		(hasLive && digest == live || digest == fmt.Sprintf("%x", sha256.Sum256(nil)))
 }
 
 // fillsUID is whether a refresh read the UID of an object whose type stored

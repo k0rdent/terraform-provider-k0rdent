@@ -87,8 +87,8 @@ func clusterCreateLookup(h heldCluster, key createKey, observed *clusterCreateOb
 	}
 }
 
-func (o *clusterCreateObservation) submit(ctx context.Context, create convergingCreate) (createOutcome, createdAs, diag.Diagnostics) {
-	outcome, made, ds := create.run(ctx)
+func (o *clusterCreateObservation) submit(ctx context.Context, create convergingCreate, recording createRecording, reset func()) (createOutcome, createdAs, diag.Diagnostics) {
+	outcome, made, ds := create.runReserved(ctx, recording, o.reservesBeforeSend, reset)
 	if o.createdHere {
 		noteSent(ctx, "create request")
 	} else if o.lookupMatched && o.durableToken && outcome == createDone && len(ds) == 0 {
@@ -96,6 +96,10 @@ func (o *clusterCreateObservation) submit(ctx context.Context, create converging
 			redactDiagnosticText(fmt.Sprintf("This apply takes over %q, because its create token matches the one in the configuration.", made.id)))
 	}
 	return outcome, made, ds
+}
+
+func (o *clusterCreateObservation) reservesBeforeSend(made createdAs) bool {
+	return !made.lookedAt.IsZero() && o.isClaim() && (o.uid == "" || o.uid == made.uid)
 }
 
 // adopt goes by the token of a cluster whose UID is in `adopt_uid`. A

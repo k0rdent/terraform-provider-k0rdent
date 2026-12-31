@@ -13,10 +13,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-func (c clusterCreate) finish(ctx context.Context, create convergingCreate, target clusterTarget, plan tfsdk.Plan) {
+func (c clusterCreate) finish(ctx context.Context, create convergingCreate, target clusterTarget, plan tfsdk.Plan, reset func()) {
 	r, model, observed, resp := c.r, c.model, c.observed, c.resp
 	ctx = trackSent(ctx)
-	outcome, made, ds := observed.submit(ctx, create)
+	recording := createRecording{taken: r.meta.takeovers, private: resp.Private}
+	outcome, made, ds := observed.submit(ctx, create, recording, reset)
 	resp.Diagnostics.Append(ds...)
 	if outcome == createFailed {
 		return
@@ -44,7 +45,7 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 	ctx, release := keptFillReserve(ctx, keep)
 	defer release()
 	err := r.waitForCreatedCluster(ctx, observed.waitStart(budget, keep), h, observed)
-	if takeover && h.uid == "" && !c.takeFoundLate(ctx, h) {
+	if h.uid == "" && !c.allowClusterUID(ctx, made, h, takeover) {
 		return
 	}
 
@@ -82,18 +83,26 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 
 // prepareClusterClaim confirms ownership before the create is recorded in state.
 func (c clusterCreate) prepareClusterClaim(ctx context.Context, made createdAs, h heldCluster, keep bool) (takeover, ok bool) {
-	observed := c.observed
-	if observed.isClaim() && made.keptAtStop(ctx, keep, c.matchesAtStop(h)) {
-		if !c.take(ctx, h) {
-			return false, false
-		}
-		observed.createdHere = true
+	takeover = c.observed.isClaim()
+	kept := takeover && made.keptAtStop(ctx, keep, c.matchesAtStop(h))
+	if !c.allowClusterUID(ctx, made, h, takeover) {
+		return false, false
 	}
-	takeover = observed.isClaim()
-	if takeover && h.uid != "" && (!c.take(ctx, h) || !c.checkClaimInputs(ctx, h)) {
-		return takeover, false
+	if kept {
+		c.observed.createdHere = true
+		return false, true
 	}
-	return takeover, true
+	return takeover, !takeover || h.uid == "" || c.checkClaimInputs(ctx, h)
+}
+
+func (c clusterCreate) allowClusterUID(ctx context.Context, made createdAs, h heldCluster, takeover bool) bool {
+	h.uid = cmp.Or(c.observed.uid, h.uid)
+	reserved := made.reserved && made.uid == h.uid
+	if made.rejectsUID(nameCluster, h.uid, &c.resp.Diagnostics) || takeover && h.uid != "" && !reserved && !c.take(ctx, h) {
+		c.resp.State.Raw = tftypes.NewValue(c.resp.State.Raw.Type(), nil)
+		return false
+	}
+	return true
 }
 
 func (c clusterCreate) applyCreateVerdict(ctx, budget context.Context, target clusterTarget, recovery clusterCreateRecovery, v createVerdict, record *createRecord) {
@@ -117,29 +126,11 @@ func (c clusterCreate) applyCreateVerdict(ctx, budget context.Context, target cl
 }
 
 func (c clusterCreate) take(ctx context.Context, h heldCluster) bool {
-	if c.r.meta.takeovers.take(ctx, h.uid, c.resp.Private, &c.resp.Diagnostics) {
+	if c.r.meta.takeovers.takeForCreate(ctx, h.uid, c.resp.Private, &c.resp.Diagnostics) {
 		return true
 	}
 	addDeletedElsewhere(nameCluster, h.id, &c.resp.Diagnostics)
 	return false
-}
-
-// takeFoundLate calls take for a cluster whose UID became known only while
-// waiting, such as a cluster named in a 504 response before
-// reads could find it.
-func (c clusterCreate) takeFoundLate(ctx context.Context, h heldCluster) bool {
-	h.uid = c.observed.uid
-	if h.uid == "" || c.take(ctx, h) {
-		return true
-	}
-	c.resp.State.Raw = tftypes.NewValue(c.resp.State.Raw.Type(), nil)
-	return false
-}
-
-// isClaim reports whether the provider treats the cluster as a takeover
-// because it has a durable token and this run hasn't confirmed creating it.
-func (o *clusterCreateObservation) isClaim() bool {
-	return o.durableToken && !o.createdHere
 }
 
 func (c clusterCreate) verdict(ctx context.Context, h heldCluster, record *createRecord, recovery clusterCreateRecovery) createVerdict {
@@ -234,12 +225,7 @@ func (r *createRecord) saveClusterCreate(ctx context.Context, observed *clusterC
 		return
 	}
 	r.UID, r.TokenSent = observed.uid, observed.tokenConfigured
-	if r.TagDigest == "" {
-		r.TagDigest = tokenDigest(observed.token)
-	}
-	if observed.tokenConfigured && observed.token != "" {
-		r.OwnDigest = tokenDigest(observed.token)
-	}
+	r.recordCreateTag(observed)
 	if !r.CompletedAt.IsZero() || keep && observed.createdHere && !observed.createSucceeded {
 		r.Execution = observed.firstExecution
 	}
@@ -250,7 +236,26 @@ func (r *createRecord) saveClusterCreate(ctx context.Context, observed *clusterC
 		resp.Diagnostics.Append(builtClusterKey.set(ctx, resp.Private, observed.uid)...)
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uid"), types.StringValue(observed.uid))...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(ownedTokenDigestAttribute), tokenDigest(observed.token))...)
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, observed.uid)...)
 	resp.Diagnostics.Append(r.save(ctx, resp.Private)...)
 	recordTokenDigest(ctx, resp.Private, &resp.State, &resp.Diagnostics)
+}
+
+func (r *createRecord) recordCreateTag(observed *clusterCreateObservation) {
+	digest := tokenDigest(observed.token)
+	if r.TagDigest == "" {
+		r.TagDigest = digest
+	}
+	// The tag used for a UID takeover can be another state's configured
+	// token, and the final read can observe a change to it.
+	tokenless := !observed.tokenConfigured && tokenlessClusterTag(observed.token)
+	r.Tokenless = tokenless && r.TagDigest == digest
+	if tokenless && observed.createdHere && observed.token != "" && r.TagDigest == tokenDigest("") {
+		r.Tokenless = true
+		r.PendingGeneratedDigest = digest
+	}
+	if observed.tokenConfigured && observed.token != "" {
+		r.OwnDigest = digest
+	}
 }

@@ -11,10 +11,9 @@ import (
 )
 
 // TestAccExplicitCreate_RenameAcrossProvidersEndsWithOneObject checks both
-// orders of a rename across provider configurations. The two processes can't
-// coordinate the claim and delete. If the claim finishes first, the next apply
-// recreates the deleted object. If the delete finishes first, the same apply
-// recreates it.
+// orders of a rename across provider configurations. If the claim finishes
+// first, the delete drops the old row. If the delete finishes first, the same
+// apply creates another object.
 func TestAccExplicitCreate_RenameAcrossProvidersEndsWithOneObject(t *testing.T) {
 	fakeOnly(t, "it orders requests in front of the fake")
 	t.Parallel()
@@ -22,7 +21,7 @@ func TestAccExplicitCreate_RenameAcrossProvidersEndsWithOneObject(t *testing.T) 
 		for name, edit := range map[string]string{"claim-first": "", "claim-first-edited": renamedField} {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
-				deletedAfterTheClaim(t, k, "acc-alias-"+k.name+"-"+name, edit)
+				keptAfterTheClaim(t, k, "acc-alias-"+k.name+"-"+name, edit)
 			})
 		}
 		t.Run("delete-first", func(t *testing.T) {
@@ -32,17 +31,15 @@ func TestAccExplicitCreate_RenameAcrossProvidersEndsWithOneObject(t *testing.T) 
 	})
 }
 
-// deletedAfterTheClaim makes the old address wait until the new one has its row.
-// The next apply creates the object again, and sends nothing else.
-func deletedAfterTheClaim(t *testing.T, k adoptingKind, id, edit string) {
+// keptAfterTheClaim makes the old address wait until the new one has its row.
+// The delete drops the old row with the original object still in place.
+func keptAfterTheClaim(t *testing.T, k adoptingKind, id, edit string) {
 	t.Helper()
 	r := startAliasRename(t, k, id, inAlias+edit, []string{oldAddressWaits(k, 1)}, []string{oldAddressWaits(k, 0), saysClaimed(k)})
 	end := r.apply(t, orderGates{}, "rename.tfplan")
-	end.ended(t, wantedEnd{b: []heldRow{{uid: r.uid}}, sent: append(r.claims(edit), r.deletes())})
+	end.ended(t, r.claimWasFinished(r.claims(edit)))
 	r.keepsTheOther(t, "the rename")
-	r.c.step("the next plan", 2, "1 to add, 0 to change, 0 to destroy", "plan", "-detailed-exitcode")
-	r.order.sentNothing("the next plan")
-	end.recovers(t, r.creates())
+	end.recovers(t)
 	end.settled(t)
 	r.keepsTheOther(t, "the next apply")
 }

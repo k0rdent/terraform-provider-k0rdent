@@ -40,6 +40,9 @@ type replacementMark struct {
 	UID    string `json:"uid,omitempty"`
 	Token  string `json:"token,omitempty"`
 	Failed bool   `json:"failed,omitempty"`
+	// AliasTokenPlanner identifies the plan that matched the destination's
+	// configured token, so the delete can check whether a peer keeps that UID.
+	AliasTokenPlanner string `json:"alias_token_planner,omitempty"`
 	// Settings is the digest of what the plan compared, and Users is set if the
 	// SSH users are part of it.
 	Settings string `json:"settings,omitempty"`
@@ -67,14 +70,6 @@ func (m replacementMark) at(resourceType string) plannedID {
 func (m replacementMark) describes(live createLookup) bool {
 	return live.uid != "" && live.uid == m.UID && tokenDigest(live.token) == m.Token && (live.state == failedState) == m.Failed
 }
-
-// createRefusal is what the user reads about a create that can't work.
-type createRefusal struct {
-	Summary string `json:"summary,omitempty"`
-	Detail  string `json:"detail,omitempty"`
-}
-
-func (r createRefusal) none() bool { return r.Summary == "" }
 
 // lacks is why a create can't count on an object that it names, as live shows it.
 func lacks(target clusterTarget, kind, id string, live createLookup) (createRefusal, error) {
@@ -197,10 +192,23 @@ func (v nameView) plan(ctx context.Context, req resource.ModifyPlanRequest, resp
 	switch {
 	case resp.Plan.Raw.IsNull():
 	case req.State.Raw.IsNull():
+		warnLateCreateID(ctx, v.kind, req, resp)
 		v.mark(ctx, req, resp, seen, replacing)
 	default:
 		v.warnReplacement(ctx, req, resp)
 	}
+}
+
+// The create can be refused during apply before the provider can pair it with
+// a delete at another address. A random ID has no earlier object to take over.
+func warnLateCreateID(ctx context.Context, kind string, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	var id types.String
+	if resp.Plan.GetAttribute(ctx, path.Root("id"), &id).HasError() || !id.IsUnknown() || unnamedCreate(ctx, req.Config, &resp.Diagnostics) {
+		return
+	}
+	resp.Diagnostics.AddAttributeWarning(path.Root("id"), "The ID is known only at apply",
+		"A delete at another address can still go ahead if this create is refused.\n\n"+elsewhereAdvice(kind, false)+
+			" If the move still plans a replacement, set `id` to the existing ID and plan again.")
 }
 
 func (v nameView) mark(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, seen seenCreate, replacing bool) {
@@ -274,6 +282,7 @@ func (v nameView) judge(ctx context.Context, mark *replacementMark, req resource
 		mark.Settings, mark.Users, mark.Releases = digest, p.users, p.releases
 	}
 	mark.UID, mark.Token, mark.Failed = live.uid, tokenDigest(live.token), live.state == failedState
+	mark.AliasTokenPlanner = aliasReplacementTokenPlanner(ctx, seen)
 }
 
 // differs reports why the create can't adopt the object at the requested name.
@@ -375,6 +384,9 @@ func (v nameView) checkReplacementName(ctx context.Context, req resource.ModifyP
 		next.id = ""
 	}
 	live, refused := v.replacementOccupant(ctx, req, resp, own, next)
+	if live.found && v.meta != nil {
+		v.meta.plannedIDs.exists(next)
+	}
 	if !refused.none() {
 		v.warn(own, refused, &resp.Diagnostics)
 		return

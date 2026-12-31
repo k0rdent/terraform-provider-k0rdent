@@ -16,7 +16,7 @@ func TestAccRename_RefusedCreateLosesTheObject(t *testing.T) {
 	t.Parallel()
 	const wait = "  provisioner \"local-exec\" {\n    command = \"sleep 3\"\n%s  }\n"
 	for _, k := range adoptingKinds() {
-		for _, late := range []string{"token", "precondition"} {
+		for _, late := range []string{"token", "precondition", "id"} {
 			for _, first := range []string{"create", "delete"} {
 				t.Run(k.name+"/"+late+"/"+first+"-first", func(t *testing.T) {
 					t.Parallel()
@@ -40,6 +40,10 @@ func TestAccRename_RefusedCreateLosesTheObject(t *testing.T) {
 					if late == "token" {
 						renamed = strings.Replace(k.block("b", id, ""), fmt.Sprintf("create_token = %q", "token-"+id), "create_token = terraform_data.late.output", 1)
 						refusal = "create_token = terraform_data.late.output"
+					}
+					if late == "id" {
+						value = strings.Replace(value, `input = " "`, fmt.Sprintf("input = %q", id), 1)
+						renamed = strings.Replace(renamed, fmt.Sprintf("id = %q", id), "id = terraform_data.late.output", 1)
 					}
 					c := newCLIRun(t)
 					c.destroyOnCleanup()

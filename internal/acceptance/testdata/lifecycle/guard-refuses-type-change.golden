@@ -53,6 +53,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -126,6 +127,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -217,6 +219,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -287,6 +290,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -358,6 +362,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []
@@ -397,7 +402,7 @@ output:
   Plan: 1 to add, 0 to change, 1 to destroy.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["cluster_type"]]
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.workers.effective_taints node_pool.workers.labels self_link state uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.workers.effective_taints node_pool.workers.labels owned_create_token_digest self_link state uid vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
@@ -428,6 +433,7 @@ state:
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
+    owned_create_token_digest = "<digest-1>"
     project = "demo"
     region = "us-texas-1"
     security_groups = []

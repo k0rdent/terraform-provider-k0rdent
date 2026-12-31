@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/hashicorp/go-plugin"
 )
 
 const webhookCollection = "/v1/regions/global/notifications/webhooks"
@@ -149,6 +151,43 @@ func (m *stoppedWebhookMove) refused(t *testing.T, args ...string) {
 	m.requireAlive(t, m.id)
 }
 
+func (m *stoppedWebhookMove) takeOverAndDropOldRow(t *testing.T) {
+	t.Helper()
+	before := len(m.recorder.snapshot())
+	m.refused(t, "-auto-approve")
+	rotations := 0
+	for _, row := range m.recorder.snapshot()[before:] {
+		if !pipelineWrite(row.method, row.path) {
+			continue
+		}
+		if row.method != http.MethodPost || row.path != webhookCollection+"/"+m.id+"/rotate" || row.status != http.StatusOK {
+			t.Fatalf("the takeover sent an unexpected write: %v", row)
+		}
+		rotations++
+	}
+	if rotations != 1 {
+		t.Fatalf("the takeover sent %d rotations, want 1", rotations)
+	}
+	for _, address := range []string{m.place.from, m.place.to} {
+		if at := webhookIDAt(t, m.c, address); at != m.id {
+			t.Fatalf("%s holds %s before cleanup, want %s", address, at, m.id)
+		}
+	}
+	before = len(m.recorder.snapshot())
+	mustSay(t, "the second apply", m.c.must("apply", "-auto-approve"), "sent no delete")
+	for _, row := range m.recorder.snapshot()[before:] {
+		if pipelineWrite(row.method, row.path) {
+			t.Fatalf("the cleanup apply sent a write: %v", row)
+		}
+	}
+	if rows := webhookRowsAt(t, m.c, m.place.from); len(rows) != 0 {
+		t.Fatalf("%s still has rows %+v", m.place.from, rows)
+	}
+	if at := webhookIDAt(t, m.c, m.place.to); at != m.id {
+		t.Fatalf("%s holds %s, want %s", m.place.to, at, m.id)
+	}
+}
+
 func (m *stoppedWebhookMove) finish(t *testing.T) {
 	t.Helper()
 	m.c.must("plan", "-detailed-exitcode")
@@ -194,9 +233,21 @@ func TestAccWebhookSubscription_StoppedMoveKeepsIt(t *testing.T) {
 			m.finish(t)
 		},
 		"in-order": func(t *testing.T, m *stoppedWebhookMove) {
-			// The old row's delete always ends first here, and the new address still gets its turn.
-			m.c.write(m.late())
-			m.refused(t, "-auto-approve", "-parallelism=1")
+			// With only the old address targeted, the delete must stop even though
+			// the create at the new address can't start. Then apply the new address.
+			m.c.write(m.moved(""))
+			m.refused(t, "-auto-approve", "-parallelism=1", "-target="+webhookOldAddress)
+			if at := webhookIDAt(t, m.c, webhookOldAddress); at != m.id {
+				t.Fatalf("the stopped delete left %s at the old address, want %s", at, m.id)
+			}
+			if rows := webhookRowsAt(t, m.c, webhookNewAddress); len(rows) != 0 {
+				t.Fatalf("the stopped delete left rows at the new address: %+v", rows)
+			}
+			m.c.must("apply", "-auto-approve", "-parallelism=1", "-target="+webhookNewAddress)
+			if at := webhookIDAt(t, m.c, webhookNewAddress); at != m.id {
+				t.Fatalf("the takeover left %s at the new address, want %s", at, m.id)
+			}
+			m.requireAlive(t, m.id)
 			m.c.must("state", "rm", webhookOldAddress)
 			m.c.must("apply", "-auto-approve")
 			m.finish(t)
@@ -335,11 +386,7 @@ func TestAccWebhookSubscription_StoppedMoveOfEachKind(t *testing.T) {
 			t.Parallel()
 			m := stopWebhookMoveAt(t, "acc-stopped-kind-"+name, place)
 			m.c.write(m.late())
-			m.refused(t, "-auto-approve")
-			mustSay(t, "the second apply", m.c.must("apply", "-auto-approve"), "sent no delete")
-			if at := webhookIDAt(t, m.c, place.to); at != m.id {
-				t.Fatalf("%s holds %s, want %s", place.to, at, m.id)
-			}
+			m.takeOverAndDropOldRow(t)
 			m.finish(t)
 		})
 	}
@@ -404,6 +451,16 @@ func TestAccWebhookSubscription_StoppedMoveToAnotherAlias(t *testing.T) {
 	m.refused(t, "-auto-approve")
 	m.c.must("state", "rm", webhookOldAddress)
 	m.c.must("apply", "-auto-approve")
+	m.finish(t)
+}
+
+func TestAccWebhookSubscription_FinishStoppedMoveAcrossAliases(t *testing.T) {
+	t.Parallel()
+	place := webhookMoves()["alias"]
+	place.newExtra = ""
+	m := stopWebhookMoveAt(t, "acc-finish-stopped-across-aliases", place)
+	m.c.write(m.late())
+	m.takeOverAndDropOldRow(t)
 	m.finish(t)
 }
 
@@ -573,4 +630,49 @@ func TestAccWebhookSubscription_StoppedMoveGivenUpAtOnce(t *testing.T) {
 	m.c.must("plan", "-detailed-exitcode")
 	m.c.must("destroy", "-auto-approve")
 	requireNoManagedState(t, m.c)
+}
+
+func TestAccWebhookSubscription_SavedMovePlanWithDifferentTempDir(t *testing.T) {
+	t.Parallel()
+	place := webhookMoves()["alias"]
+	place.newExtra = ""
+	m := stopWebhookMoveAt(t, "acc-saved-move-new-temp-dir", place)
+	m.c.write(m.late())
+	m.refused(t, "-auto-approve")
+	for _, address := range []string{place.from, place.to} {
+		if id := webhookIDAt(t, m.c, address); id != m.id {
+			t.Fatalf("%s holds %s, want %s", address, id, m.id)
+		}
+	}
+
+	// The old alias waits for the secret rotation at the new address.
+	m.place.head = strings.Replace(place.head, `alias = "b"`, `alias = "b"`+
+		"\n  delete_nonempty_projects = "+place.to+".id != \"\"", 1)
+	bystander := m.bystander()
+	keeper := strings.TrimPrefix(m.moved(""), bystander)
+	m.c.write(bystander + strings.Replace(keeper, "secret_wo_version = 1", "secret_wo_version = 2", 1))
+	m.c.must("plan", "-out=finish.tfplan")
+	tmp := t.TempDir()
+	m.c.addEnv("TMPDIR", tmp)
+	m.c.addEnv("TMP", tmp)
+	m.c.addEnv(plugin.EnvUnixSocketDir, ".")
+	before := len(m.recorder.snapshot())
+	mustSay(t, "saved apply", m.c.must("apply", "finish.tfplan"), "sent no delete")
+	var writes []pipelineRequest
+	for _, row := range m.recorder.snapshot()[before:] {
+		if pipelineWrite(row.method, row.path) {
+			writes = append(writes, row)
+		}
+	}
+	if len(writes) != 1 || writes[0].method != http.MethodPost ||
+		writes[0].path != webhookCollection+"/"+m.id+"/rotate" || writes[0].status != http.StatusOK {
+		t.Fatalf("saved apply sent %v, want one successful secret rotation", writes)
+	}
+	if rows := webhookRowsAt(t, m.c, place.from); len(rows) != 0 {
+		t.Fatalf("%s still has rows %+v", place.from, rows)
+	}
+	if id := webhookIDAt(t, m.c, place.to); id != m.id {
+		t.Fatalf("%s holds %s, want %s", place.to, id, m.id)
+	}
+	m.finish(t)
 }

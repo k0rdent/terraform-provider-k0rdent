@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -46,10 +47,15 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	if r.planAdoptOnly(ctx, req, resp) {
 		return
 	}
-	defer guardPlan(ctx, r, clusterTenantState, req, resp)
+	var deposed bool
+	defer func() {
+		guardPlan(ctx, r, clusterTenantState, req, resp)
+		warnOnClusterTokenDeletion(ctx, req, resp, deposed)
+	}()
 	defer r.planConfiguredPoolMetadata(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	r.planSetAside(ctx, req, resp)
+	deposed = req.Plan.Raw.IsNull() && plannedDeposedDelete(ctx, resp.Private)
 	warnLateReplacementPoolCounts(ctx, req, resp, nameNodeCount)
 	refuseForcedPoolCounts(ctx, r.meta, req, resp, nameNodeCount)
 	planOneAddress(ctx, req, resp, r.meta, projectScoped(clusterResourceSuffix))
@@ -75,17 +81,21 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 
 	uid := heldUID(ctx, req.Private)
 	record := loadCreateRecord(ctx, req.Private, uid)
-	record = planClusterDestroy(ctx, req, resp, record)
+	hasPriorAndPlan := !req.State.Raw.IsNull() && !req.Plan.Raw.IsNull()
+	if hasPriorAndPlan {
+		keepManagedPoolMetadata(ctx, req.State, resp)
+		// Recovery can require a replacement that deletes the old cluster.
+		r.planClusterRecovery(ctx, req, resp, uid, record)
+	}
+	planClusterDestroy(ctx, req, resp, record)
 
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+	if !hasPriorAndPlan {
 		if req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() {
 			r.planCreatePoolMetadata(ctx, req.Config, resp)
 			r.planTakeoverShrink(ctx, req, resp)
 		}
 		return
 	}
-	keepManagedPoolMetadata(ctx, req.State, resp)
-	r.planClusterRecovery(ctx, req, resp, uid, record)
 	planCreateTokenTag(ctx, req, resp)
 	warnUnreadToken(ctx, req, resp)
 	intent := r.planClusterVersionIntent(ctx, req, resp)
@@ -101,12 +111,9 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	r.planVersionChange(ctx, req, resp, intent)
 }
 
-func planClusterDestroy(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, record createRecord) createRecord {
+func planClusterDestroy(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, record createRecord) {
 	if !req.State.Raw.IsNull() && (req.Plan.Raw.IsNull() || len(resp.RequiresReplace) > 0) {
 		warnOnBusyDestroy(ctx, req.State, record, &resp.Diagnostics)
-	}
-	if !req.State.Raw.IsNull() && (req.Plan.Raw.IsNull() || replacesCluster(ctx, req, resp)) {
-		warnOnAnothersToken(ctx, req, record, &resp.Diagnostics)
 	}
 	warnOnStranded(ctx, req, &resp.Diagnostics)
 	resp.Diagnostics.Append(replacesFailedKey.clear(ctx, resp.Private)...)
@@ -119,7 +126,6 @@ func planClusterDestroy(ctx context.Context, req resource.ModifyPlanRequest, res
 		record.forgetFailure()
 		resp.Diagnostics.Append(record.save(ctx, resp.Private)...)
 	}
-	return record
 }
 
 func (r *clusterResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -143,6 +149,7 @@ func (r *clusterResource) ImportState(ctx context.Context, req resource.ImportSt
 			return
 		}
 		resp.Diagnostics.Append(recordUID(ctx, resp.Private, answer.uid)...)
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(ownedTokenDigestAttribute), tokenDigest(createTokenOf(&answer.cluster.Tags)))...)
 		resp.Diagnostics.Append(importingKey.clear(ctx, resp.Private)...)
 	}
 }
@@ -172,20 +179,48 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 		r.meta.plannedShrinks.keep(placeOf(nameCluster, target, "", h.id), shrink)
 	}
 	held := deleteIdentity{id: h.id, uid: h.uid, at: placeOf(nameCluster, target, "", h.id)}
-	done, ours := r.meta.startDelete(ctx, nameCluster, held, req, resp)
+	ctx, done, ours := r.meta.startDelete(ctx, nameCluster, held, req, resp)
 	defer done()
 	if !ours || r.refusesSetAside(ctx, h, state, req, resp) {
 		return
 	}
-	record := loadCreateRecord(ctx, req.Private, h.uid)
-	ctx = clusterDeleteContext(ctx, h, heldPin(ctx, req.Private, h.target, h.id, h.uid), record, replacesFailed(ctx, req.Private) || deletesUnsure(ctx, state, req.Private))
-	d := &clusterDelete{r: r, h: h, onBusy: destroyBusyOf(state.OnDestroyBusy), keep: record.recoversUnattended(state.OnCreateTimeout),
-		mark: record, waitOnly: state.State.ValueString() == stateDeleting && record.failed(),
-		diags: &resp.Diagnostics, freed: freedCapacity{kind: nameCluster, region: target.region, project: target.project, amounts: state.freedAmounts(ctx)}}
-	d.destroy(ctx)
+	r.destroyHeldCluster(ctx, h, state, req.Private, resp)
 }
 
-func clusterDeleteContext(ctx context.Context, h heldCluster, p *objectPin, record createRecord, sawFailed bool) context.Context {
+func (r *clusterResource) destroyHeldCluster(ctx context.Context, h heldCluster, state clusterModel, private privateState, resp *resource.DeleteResponse) {
+	record := loadCreateRecord(ctx, private, h.uid)
+	token := replacementTokenForDelete(ctx, private, state, record)
+	var conflict string
+	if token.setAside && token.owned != "" {
+		// A retry without refresh can warn from this observation. Older rows
+		// without an ownership digest still need their prior digest as evidence.
+		token.conflict = &conflict
+	}
+	ctx = clusterDeleteContext(ctx, h, heldPin(ctx, private, h.target, h.id, h.uid), record, replacesFailed(ctx, private) || deletesUnsure(ctx, state, private), token)
+	d := &clusterDelete{r: r, h: h, onBusy: destroyBusyOf(state.OnDestroyBusy), keep: record.recoversUnattended(state.OnCreateTimeout),
+		mark: record, token: token, waitOnly: state.State.ValueString() == stateDeleting && record.failed(),
+		diags: &resp.Diagnostics, freed: freedCapacity{kind: nameCluster, region: h.target.region, project: h.target.project, amounts: state.freedAmounts(ctx)}}
+	d.destroy(ctx)
+	if conflict != "" {
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(tokenDigestAttribute), conflict)...)
+	}
+}
+
+func replacementTokenForDelete(ctx context.Context, private privateState, state clusterModel, record createRecord) replacementToken {
+	plan, replaces := doubtfulPlanKey.get(ctx, private)
+	deposed, _ := deposedTokenKey.get(ctx, private)
+	if !deposed && (!replaces || plan.Allowed) {
+		return replacementToken{}
+	}
+	configured := plan.TokenDigest
+	if deposed {
+		configured, _ = deposedConfiguredTokenKey.get(ctx, private)
+	}
+	return replacementToken{checkTag: true, setAside: plan.SetAside || deposed, configured: configured,
+		owned: ownedTokenOf(state, record), sent: record.SentDigest, observed: state.CreateTokenDigest.ValueString()}
+}
+
+func clusterDeleteContext(ctx context.Context, h heldCluster, p *objectPin, record createRecord, sawFailed bool, token replacementToken) context.Context {
 	return withPermit(ctx, func(ctx context.Context) error {
 		return verifyLive(ctx, p, h.reader("prewrite"), func(c cluster.Observation) error {
 			if sawFailed && stateString(c.State) != failedState {
@@ -194,7 +229,7 @@ func clusterDeleteContext(ctx context.Context, h heldCluster, p *objectPin, reco
 			if record.failed() && !record.matches(snapshotOfCluster(c)) {
 				return errMissingProof
 			}
-			return nil
+			return token.check(c)
 		})
 	})
 }

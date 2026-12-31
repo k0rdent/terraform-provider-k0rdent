@@ -95,6 +95,9 @@ func unansweredMintAdvice(err error) string {
 		return "This machine can't verify the endpoint's certificate. Check the host name in the configured " +
 			"endpoint. If the certificate comes from a private certificate authority, or a proxy replaces it, add " +
 			"that authority to this machine's trusted certificates."
+	case errors.Is(err, errMintTimeout):
+		return mintAdvice + " Check the token endpoint from the machine running Terraform or OpenTofu, using the network and proxy of that run. " +
+			"Once the endpoint answers, run the same command again. If it applied a saved plan, make a new plan first."
 	}
 	return mintAdvice
 }

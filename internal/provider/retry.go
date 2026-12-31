@@ -54,6 +54,16 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 
 func (t rateLimitTransport) roundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
+	if budget, ok := ctx.Value(planSignInKey{}).(*planSignInBudget); ok {
+		if operation, _ := k0rdent.OperationIDFromContext(ctx); operation == mintTokenOperation {
+			return t.mintForPlan(req, budget)
+		}
+	}
+	return t.retryRequest(req)
+}
+
+func (t rateLimitTransport) retryRequest(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
 	operation, _ := k0rdent.OperationIDFromContext(ctx)
 	if slot, probe := ctx.Value(stampProbeKey{}).(*string); probe && operation != mintTokenOperation {
 		*slot = req.Header.Get("Authorization")
@@ -223,4 +233,43 @@ func (t *rateLimitTransport) stampWith(client *k0rdent.ClientWithResponses) {
 		out.Header.Set("Authorization", bearer)
 		return out, nil
 	}
+}
+
+func (t rateLimitTransport) mintForPlan(req *http.Request, budget *planSignInBudget) (*http.Response, error) {
+	parent := req.Context()
+	left := planSignInLimit - time.Duration(budget.spent.Load())
+	if left <= 0 {
+		k0rdent.ReportDeadlineStop(parent)
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, errPlanSignInLimit
+	}
+	start := t.now()
+	ctx, cancel := context.WithDeadlineCause(parent, start.Add(left), errPlanSignInLimit)
+	defer cancel()
+	resp, err := t.retryRequest(req.WithContext(ctx))
+	if err == nil && resp != nil && resp.StatusCode == http.StatusOK && unreadableMint(resp) == nil {
+		budget.spent.Store(0)
+	} else {
+		budget.spent.Add(int64(t.now().Sub(start)))
+	}
+	if context.Cause(ctx) == errPlanSignInLimit {
+		k0rdent.ReportDeadlineStop(parent)
+	}
+	return resp, err
+}
+
+// retryUnreadableMint waits to repeat a token request whose 200 can't be
+// decoded. Without a retry left, the caller gets the answer to report.
+func (t rateLimitTransport) retryUnreadableMint(ctx context.Context, req *http.Request, resp *http.Response, cause error, attempt int) (bool, error) {
+	if !t.mayResend(req, attempt) {
+		return false, nil
+	}
+	wait := t.jitter(t.backoff(attempt))
+	if t.stopsAtDeadline(ctx, wait) {
+		return false, nil
+	}
+	_ = resp.Body.Close()
+	return true, t.sleepAfterDrop(ctx, req, cause, wait)
 }

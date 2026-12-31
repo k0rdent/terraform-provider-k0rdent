@@ -145,6 +145,9 @@ type doubtfulPlan struct {
 	ID string `json:"id,omitempty"`
 	// Allowed is `allow_replace` in the configuration.
 	Allowed bool `json:"allowed,omitempty"`
+	// TokenDigest comes from the configuration. The row can hold another
+	// deployment's last observed tag, and Delete gets no configuration.
+	TokenDigest string `json:"token_digest,omitempty"`
 	// SetAside marks a row that `create_before_destroy` set aside.
 	SetAside bool `json:"set_aside,omitempty"`
 }
@@ -176,6 +179,9 @@ func (r *clusterResource) planDoubtful(ctx context.Context, req resource.ModifyP
 	var id types.String
 	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("id"), &id)...)
 	plan := doubtfulPlan{ID: id.ValueString(), Allowed: allowsReplace(ctx, resp.Plan, &resp.Diagnostics)}
+	if token := configuredCreateToken(ctx, req.Config, &resp.Diagnostics).ValueString(); token != "" {
+		plan.TokenDigest = tokenDigest(token)
+	}
 	if !plan.Allowed && seen.live.uid != "" {
 		r.meta.doubtful.planUnwarned(seen.live.uid, seen.live.state)
 	}
@@ -199,20 +205,48 @@ func (r *clusterResource) warnOfDoubt(uid, id string, diags *diag.Diagnostics) {
 }
 
 // planSetAside marks the delete of a row that `create_before_destroy` set aside.
-// Terraform plans only such a delete again in the apply, after the create that
-// replaces it. A destroy creates nothing.
+// Terraform plans deposed deletes again during apply. The first replacement
+// apply signals the delete by creating the new cluster first.
 func (r *clusterResource) planSetAside(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	prior, _ := doubtfulPlanKey.get(ctx, req.Private)
 	resp.Diagnostics.Append(doubtfulPlanKey.clear(ctx, resp.Private)...)
 	if r.meta == nil || !req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
 		return
 	}
-	if r.meta.doubtful.hasCreated() {
-		resp.Diagnostics.Append(doubtfulPlanKey.set(ctx, resp.Private, doubtfulPlan{SetAside: true})...)
+	// A failed delete keeps its planned private data. Keep checking ownership
+	// on retries, independently of the checks that apply only to a new replacement.
+	if prior.SetAside {
+		resp.Diagnostics.Append(deposedTokenKey.set(ctx, resp.Private, true)...)
+	}
+	setAside, allowed := r.meta.doubtful.replacementCreates()
+	if setAside || deletesReplaced(ctx) {
+		if setAside {
+			resp.Diagnostics.Append(doubtfulPlanKey.set(ctx, resp.Private, doubtfulPlan{SetAside: true})...)
+		}
+		retained, _ := deposedTokenKey.get(ctx, req.Private)
+		if !prior.SetAside && !retained && !allowed {
+			r.planDeposedToken(ctx, req, resp)
+		}
 		return
 	}
 	var id types.String
 	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("id"), &id)...)
 	r.warnOfDoubt(heldUID(ctx, req.Private), id.ValueString(), &resp.Diagnostics)
+}
+
+func (r *clusterResource) planDeposedToken(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	resp.Diagnostics.Append(deposedTokenKey.set(ctx, resp.Private, true)...)
+	state := decodeModel[clusterModel](ctx, req.State.Get, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
+	if ok {
+		// The destroy plan has no configuration. The pre-write read compares
+		// the new create's configured digest alongside the old row's UID.
+		digest := r.meta.doubtful.createdTokenFor(target, state.CreateTokenDigest.ValueString())
+		resp.Diagnostics.Append(deposedConfiguredTokenKey.set(ctx, resp.Private, digest)...)
+	}
 }
 
 const doubtfulReason = "Its create ended in an error, or it failed before this provider saw it finish. The platform reports it `active` or did so before, so it can be in use."
@@ -278,4 +312,13 @@ var errClusterRecovered = errors.New("the cluster isn't `failed` any more, so it
 func deletesUnsure(ctx context.Context, state clusterModel, private privateState) bool {
 	planned, replaces := doubtfulPlanKey.get(ctx, private)
 	return replaces && !planned.Allowed && state.State.ValueString() == failedState && state.OnFailed.ValueString() != failedKept
+}
+
+var deposedTokenKey = privateKey[bool]{"deposed_token_check", "the old cluster's token check"}
+var deposedConfiguredTokenKey = privateKey[string]{"deposed_configured_token", "the old cluster's configured token digest"}
+
+func plannedDeposedDelete(ctx context.Context, private privateState) bool {
+	plan, _ := doubtfulPlanKey.get(ctx, private)
+	retained, _ := deposedTokenKey.get(ctx, private)
+	return plan.SetAside || retained
 }

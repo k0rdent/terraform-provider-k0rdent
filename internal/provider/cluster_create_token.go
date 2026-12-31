@@ -14,6 +14,7 @@ import (
 )
 
 const createTokenAttribute = "create_token"
+const ownedTokenDigestAttribute = "owned_create_token_digest"
 
 const adoptOnlyAttribute = "adopt_only"
 

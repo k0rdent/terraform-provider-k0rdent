@@ -40,7 +40,7 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 	if decrease, planned := fileStoreDecreaseKey.get(ctx, req.Private); planned {
 		r.meta.plannedShrinks.keep(identity.at, decrease)
 	}
-	done, ours := r.meta.startDelete(ctx, fileStoreStates.name, identity, req, resp)
+	ctx, done, ours := r.meta.startDelete(ctx, fileStoreStates.name, identity, req, resp)
 	defer done()
 	if !ours {
 		return

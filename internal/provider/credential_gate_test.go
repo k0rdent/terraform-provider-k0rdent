@@ -87,6 +87,15 @@ func TestTheCredentialGateRefusesWhatItShould(t *testing.T) {
 		{"a create token digest that a configuration can set", PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
 			tokenDigestAttribute: rschema.StringAttribute{Optional: true, Computed: true},
 		}}, tokenDigestAttribute + " is named like a credential"},
+		{"an ownership digest that a configuration can set", PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
+			ownedTokenDigestAttribute: rschema.StringAttribute{Optional: true, Computed: true, CustomType: ownershipDigestType{}},
+		}}, ownedTokenDigestAttribute + " is named like a credential"},
+		{"an owned create token digest that a configuration can set without the digest type", PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
+			ownedTokenDigestAttribute: rschema.StringAttribute{Optional: true, Computed: true},
+		}}, ownedTokenDigestAttribute + " is named like a credential"},
+		{"an ownership digest without the digest type", PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
+			ownedTokenDigestAttribute: rschema.StringAttribute{Computed: true},
+		}}, ownedTokenDigestAttribute + " is named like a credential"},
 		{"a provider block's Sensitive attribute", PersistedSurface, pschema.Schema{Attributes: map[string]pschema.Attribute{
 			"endpoint": pschema.StringAttribute{Optional: true, Sensitive: true},
 		}}, "endpoint is marked Sensitive"},
@@ -131,6 +140,17 @@ func TestTheCredentialGateRefusesWhatItShould(t *testing.T) {
 				t.Errorf("violations = %q, want one starting %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestOwnershipDigestRejectsRawTokens(t *testing.T) {
+	t.Parallel()
+	typ := ownershipDigestType{}
+	if _, ds := typ.ValueFromString(t.Context(), types.StringValue("a raw token")); !ds.HasError() {
+		t.Error("the digest type accepted a raw token")
+	}
+	if _, ds := typ.ValueFromString(t.Context(), types.StringValue(tokenDigest("a raw token"))); ds.HasError() {
+		t.Errorf("the digest type rejected a digest: %v", ds)
 	}
 }
 

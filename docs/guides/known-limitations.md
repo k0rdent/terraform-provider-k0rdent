@@ -167,6 +167,14 @@ If runs from that address are getting credential refusals, fix the credentials
 before retrying. A token 429 without that header is the gateway's own
 per-address limit.
 
+On Linux, when the provider can identify a `terraform plan` or `tofu plan`
+command, resource and action lookups under each provider block share up to
+six minutes to get an access token, including retries. If the endpoint stays
+silent, the plan warns that it skipped checks. Check the endpoint and network,
+then run `terraform plan` again. An apply uses the usual retries both when
+it checks the planned changes again and when it sends them. If it can't
+first sign in, it sends no resource changes.
+
 For ordinary GET, HEAD, PUT, and DELETE requests, the provider can retry a
 502, 503, 504, or a dropped connection. A destroy keeps trying through such an
 outage for about ten minutes, or until its `delete` timeout if that's sooner.
@@ -241,6 +249,22 @@ then refuses the delete with `409 CONFLICT_IN_USE`.
 Keep the security group in the configuration, remove its attachments and apply.
 For example, remove it from the cluster's `security_groups` list. Then
 remove the security group and apply again.
+
+## A cluster replaced outside Terraform
+
+If another tool deletes a cluster and creates a new one under the same ID, the
+next refresh drops the old cluster from state and warns that the cluster is
+another cluster now. The provider sends nothing to the new cluster. A
+`terraform destroy` can then report no changes while the new cluster keeps
+running, so run `terraform plan` before a destroy and look for the warning.
+
+To remove the new cluster:
+
+1. Check its UID and who owns it.
+2. Add a temporary cluster resource block at an address of its own.
+3. Run `terraform import '<recovery address>' '<id>'` with the cluster's import ID.
+4. Run `terraform destroy -target='<recovery address>'`.
+5. Remove the temporary block.
 
 ## A list read while objects are deleted
 
@@ -363,30 +387,83 @@ If two addresses in state hold one object, removing either address deletes it
 for both. The provider refuses a plan that would lead there, with these
 exceptions:
 
-- **Two provider aliases.** Each alias runs in its own process and can't see the
-  other's addresses. If a resource under each alias has the same `create_token`
-  and `id`, the second one takes over the object of the first. That also happens
-  if you give a resource that has its own object the `id` and `create_token` of
-  the other one. Only the plan that does this warns. Later plans show no change.
-  If you then remove or replace either address, the object is deleted without
-  another warning. Give each resource its own `id` and `create_token` before you
-  apply. If the state already holds the object at both addresses, changing them
-  on one address would delete the object. Run `terraform state rm '<address>'`
-  for one address first, and then give that one its own `id` and `create_token`.
+- **Two provider aliases.** A plan can warn that an object already exists at
+  the requested ID. During apply, if the create finds that object by
+  `create_token` and a plan from the same command shows that another alias
+  keeps it, the provider refuses the takeover. A replacement whose destination
+  is known checks the same thing before deleting its original object. The
+  check uses the runner's private temporary directory. A targeted apply, a
+  saved plan applied by another command, or an unavailable shared directory can
+  hide the kept row and let both addresses take the same object. If both
+  already hold it, a later plan can warn when it sees one address removed and
+  the other kept. Applying that plan deletes the object for both addresses. A
+  replacement can delete an object that two provider aliases hold. The plan
+  warns or is refused when it sees the replacement and the address that stays.
+  A targeted destroy can omit the address under the other alias and delete the
+  object without a warning.
+  A tainted replacement can also hide the old row and delete the object without
+  a warning. Give each resource its own `id` and `create_token`. If both
+  addresses already hold the object, run `terraform state rm '<address>'` for
+  one address first, then give that address its own `id` and `create_token`.
 - **Two states.** If two states use the same `create_token` for one `id`, both
-  hold the same object, and a destroy in either state deletes it for both. The
-  provider can't tell the second state from a run that recovers after its state
-  was lost, so it doesn't warn. Give each state its own `create_token` before its
-  first apply. If two states already hold the object, take the block out of one
-  configuration and run `terraform state rm '<address>'` there.
+  hold the same object, and a destroy or replacement in either state can delete
+  it for both. The provider can't tell the second state from a run that recovers
+  after its state was lost. The provider warns when it plans to delete or replace
+  a cluster with evidence that `create_token` was set, including with `-refresh=false`.
+  For a takeover with `adopt_uid` and no `create_token`, with or without
+  `adopt_only`, the plan skips the sharing warning if the cluster's
+  `terraform-provider-k0rdent/create-token` tag is absent, empty, or consists of
+  `v2-` followed by exactly 32 lowercase hexadecimal digits (`0`–`9`, `a`–`f`)
+  at takeover. A tag of 32 hexadecimal digits without the prefix triggers the
+  warning. v0.1.0 generated these unprefixed tags when it created clusters.
+  If a later refresh sees the tag change, the plan warns. With
+  `-refresh=false`, the plan uses the last observation saved in state.
+  The provider also warns if older state can't tell whether `create_token` was
+  set. A replacement the CLI itself plans after taint or with `-replace` can be
+  silent.
+  Give each state its own `create_token` before its first apply. If two states
+  already hold the object, take the block out of one configuration and run
+  `terraform state rm '<address>'` there.
 
   Another state can also import your cluster and set its own `create_token`.
-  Your next plan that deletes or replaces the cluster then warns. It's only a
-  warning, so applying that plan deletes the cluster for both states. There's no
-  warning if the plan replaces a tainted cluster, if you use `-replace`, or if
-  your state has no record of writing a `create_token` to the cluster. With
-  `-refresh=false`, the plan warns only if an earlier refresh saved the other
-  token in state.
+  If your state recorded the configured token it wrote, a destroy or replacement
+  plan that sees the other token warns about it. In a destroy-first replacement
+  after taint or `-replace`, the apply checks the cluster's live token against
+  `create_token` and `owned_create_token_digest`. The second value records the
+  token this state accepted or wrote, even when `create_token` was left out.
+  A refresh updates `create_token_digest` to show the current tag and keeps
+  the ownership digest. With `-refresh=false`, a plan uses the saved observation.
+  If the live tag carries a different token, the apply refuses the delete and
+  keeps the row. A matching configured token lets a run replace its own cluster
+  after an earlier runner was killed. With `create_before_destroy`, the
+  provider checks the old row's live token after it creates the replacement.
+  Plan with refresh enabled. A plan with `-refresh=false` can miss the tag
+  written by the interrupted run. Refresh helps identify the matching token
+  when the apply creates multiple clusters with different tokens in the same
+  project. A plan to delete that
+  row can warn even if it was created without `create_token`. If the check
+  refuses the delete, both rows stay in state. Later applies check the old
+  row's token again, including the apply of a destroy plan. To leave the old
+  cluster with the other deployment, run `terraform state rm '<address>'`.
+  If the replacement still exists, run
+  `terraform import '<address>' '<replacement-id>'` to manage it again.
+
+  When the provider first confirms a v0.1.0 row during a refresh or update,
+  it records the tag in `owned_create_token_digest` if it has the form of a
+  generated token and matches any previously saved tag digest.
+  Later refreshes keep the ownership digest, so a later claim with a
+  different token is caught even if the new token has the same format.
+  A claim made before this provider saved any digest can still be missed.
+  v0.1.0 saved no digest, and the API gives only the current tag. A token
+  another deployment set in the same format as the 32 hexadecimal digits
+  v0.1.0 generated looks the same as the original token.
+  Verify who owns the cluster before setting `allow_replace = true` to permit
+  the replacement. With `create_before_destroy`, this permits the first delete
+  when all cluster creates in the apply using this provider configuration opt
+  in. A plain destroy of a cluster outside a replacement can still delete the
+  cluster for both states.
+  To leave it with the other state, remove the resource from the configuration
+  and run `terraform state rm '<address>'`.
 - **An `id` that's known only during the apply.** The plan can't compare it. If
   the token matches, the second address takes the object over. If both addresses
   stay in the configuration, the next plan says "Two addresses in state hold one
@@ -395,10 +472,35 @@ exceptions:
   plain `terraform destroy`. `terraform destroy -refresh=false` works. The
   message has the steps that keep the object. If you only remove the newer address from the configuration,
   the plan either leaves the object to the address that stays or is refused
-  with "This plan would delete an object that this address keeps". Run
+  with "This plan would delete an object that this address keeps" if the
+  delete missed the kept row and the deleted row has a later takeover mark. Run
   `terraform state rm '<address>'` for the removed address, then apply again.
   `terraform destroy` can be refused the same way.
   `terraform destroy -refresh=false` works.
+
+  When both rows have takeover marks, a later mark on the deleted row only
+  triggers this refusal if its timestamp is at or before the current time. A
+  future mark shows that the clocks disagree. The plan then warns about a
+  delete that missed the kept row. If the plan says "This plan can delete an
+  object with two takeover marks" and it
+  destroys a different address, applying it will delete the object for both
+  addresses. Take the removed address out of the state and plan again. If the
+  plan only drops a deposed copy of the same address and updates the current
+  copy in place, apply it to recover the stopped replacement.
+
+  A stopped `create_before_destroy` replacement can also get the refusal if
+  a fast runner's mark on the deposed copy is now in the past. The plan labels
+  the old copy as a deposed object at the same address. Both copies stay in
+  state. `terraform state rm` removes both copies, so verify the live object's
+  UID and find its import ID in the resource's Import section first. Then back
+  up the state, remove the address, and import the live object at that address:
+
+  ```console
+  terraform state pull > takeover.tfstate
+  terraform state rm '<address>'
+  terraform import '<address>' '<import-id>'
+  terraform plan
+  ```
 
   If you remove the older address, the provider can't tell that from a stopped
   `create_before_destroy` replacement. The plan can delete the object and only
@@ -428,12 +530,20 @@ both addresses have the same `create_token`:
   delete fails with "is moving to another address" and keeps its row, so the
   apply fails too.
 
-A create can also fail before the provider starts it, because a `precondition` or
-a value that's known only during the apply is refused. That doesn't stop the
-delete at the old address, in either order, and the object is gone. So act on the
-plan: it warns that an object already has the ID, as long as the new `id` is known
-by then. A webhook subscription gets no warning if its `adopt_uid` is known only
-during the apply.
+If the new address names the old object's UID in `adopt_uid` and reaches the
+same provider configuration first, a refusal while the provider plans the
+create again during apply also stops the delete and keeps the old address in
+state. To delete the object after this refusal, restore the configuration the
+old address had before the change, remove the new address, and run
+`terraform destroy`. A failure before that plan reaches the provider, such as a
+failed `precondition`, can still leave the object deleted. The delete can also
+go first.
+
+The plan warns that an object already has the ID, if the new `id` is known.
+If the plan sees an address being removed or replaced and another address
+names the same UID in `adopt_uid`, it warns or refuses the change when the new
+ID or scope differs or is known only during apply. The plan needs a known
+`adopt_uid` to connect the two addresses.
 
 Don't run the same configuration again after "is moving to another address". The next plan is
 refused if it would delete the object. It can also find that the new address has
@@ -453,11 +563,32 @@ take one of these steps or remove the new address from the configuration.
 
 Always add a `moved` block from the old address to the new one, and plan again.
 If the plan still destroys or replaces an object that you want to keep, don't
-apply it. Moving a resource from one provider alias to another without `moved`
-is riskier. The aliases can't see each other, so the delete can also remove the
-object during the takeover or after it. The apply can then succeed although the
-object is gone, and the next plan creates a new one. The plan of the takeover
-warns about this, but it isn't refused. `moved` works between aliases too:
+apply it. Provider aliases in the same command coordinate through a private
+directory under the runner's temporary directory.
+When they can share it, the old address waits for a takeover that has started.
+If the takeover succeeds, Terraform removes the old state entry and keeps the
+object. On Unix, the provider uses only directories with mode `0700`. If it
+can't use such a directory or runs in debug mode, a delete can still remove the object during or after takeover. A delete that starts before the
+takeover can still remove the object. `moved` works between aliases too.
+
+If both addresses have the object after a stopped move between aliases, take
+the old address out of the configuration and run
+`terraform state rm '<old address>'` before applying. When only the original
+row is in state, use the `moved` block or restore the original resource block
+before applying. That apply clears the stopped move from the row so you can
+destroy or replace it later. On Linux, if the takeover ended without saving a
+row, a plain `terraform destroy` can remove the original object directly.
+
+If a replacement creates its new object first, Terraform can keep the old copy
+in state while it waits to delete it. Run `terraform apply` with refresh, without
+a saved plan or a target, to finish the replacement. If another address has the
+old object, keep its resource block in the configuration for that apply. When
+the provider sees that address keeping the object, it removes the old copy
+without deleting the object. If the takeover was still running when the delete
+stopped and the old copy still stays, add a resource block for the old object
+under another provider alias and run `terraform import '<new address>' '<import ID>'`
+using the import ID from that resource's documentation. Then run
+`terraform apply` so the imported address keeps the object.
 
 ```terraform
 moved {
@@ -537,9 +668,22 @@ same refusal. The message says which objects to move in the state first.
 To exchange the objects of two addresses, keep the new configuration and move
 the objects in the state, through an address that nothing uses. Then plan again:
 
-- With `-refresh=false`, the plan doesn't see the tainted row. It only warns that
-  the object can be deleted, and gives the steps that keep it.
-- If every row of the exchange is tainted, Terraform replaces all of them.
+    terraform state mv '<address 1>' '<unused address>'
+    terraform state mv '<address 2>' '<address 1>'
+    terraform state mv '<unused address>' '<address 2>'
+
+Terraform still replaces an object that's tainted. To keep it, also run
+`terraform untaint '<address>'` for its new address before you plan again.
+
+With `-refresh=false`, the plan doesn't see the tainted row. If the new ID of a
+replaced row already exists, the plan is refused with "This plan may exchange the
+IDs of existing resources", and nothing is sent. Plan again without
+`-refresh=false`. That plan gives the steps above. `terraform destroy
+-refresh=false` doesn't plan the configuration, so it isn't refused.
+
+If every row of the exchange is tainted, the plan isn't refused. Terraform
+replaces every tainted object, as it does after the steps above. The provider
+can't tell that plan from tainted rows that keep their IDs.
 
 ## A `create_before_destroy` replacement that was stopped
 
@@ -550,27 +694,23 @@ the object alone. If the old copy is planned before the new row, for example
 with `-parallelism=1` or for a subnet that waits for its parent, the plan also
 updates `state`, `status` or `created_at` of the new row. This update sends
 nothing. It makes Terraform look at the new row again before it drops the old
-copy. The plan warns "This plan can delete an object that another row keeps" or
-"This plan drops the older of two rows for one object". Three things to look for:
-
-- With `-refresh=false`, the plan may leave the new row unchanged. That plan can
-  delete the object, and the apply after that creates a new one. Plan again
-  without `-refresh=false`.
+copy. The plan warns "This plan can delete an object that another address keeps" or
+"This plan drops the older of two addresses for one object". Two things to look for:
 - The update replaces a resource that names the whole address in
   `replace_triggered_by`. To avoid that, name the `id` of the address there.
 - Terraform reads a data source with `depends_on` on the address only during the
   apply, as for any update. The plan can then replace a resource that takes a
   value from it. Check the plan for replacements before you apply it.
 
-Three more cases can follow such a stop:
+Two more cases can follow such a stop:
 
 - `terraform destroy` can fail once and leave the object. Run it again.
 - A delete that was planned with `-refresh=false` can fail with "Another address
   may hold the" object, and its row stays. Run the command again without
   `-refresh=false`. For a saved plan, make a new plan.
-- If you take the new row out with `terraform state rm` and then apply with
-  `-refresh=false`, the old row can go without deleting the object. Nothing in
-  state holds the object after that. Keep the refresh on.
+
+`terraform state rm` and a `removed` block take the old copy out of the state
+together with the new row, and leave the object alone.
 
 ## Limits of `adopt_only`
 

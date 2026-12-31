@@ -23,7 +23,7 @@ func TestAccUpgrade_RollbackRowLosesItsUID(t *testing.T) {
 	forgetToken(t, c)
 	editStateRow(t, c, clusterAddr, func(row map[string]json.RawMessage) {
 		for _, attr := range []string{"adopt_uid", "adopt_only", "api_endpoint", "cluster_ca_certificate", "create_token",
-			"doubtful_create", "on_create_timeout", "takeover_shrink"} {
+			"doubtful_create", "on_create_timeout", "owned_create_token_digest", "takeover_shrink"} {
 			delete(row, attr)
 		}
 	})

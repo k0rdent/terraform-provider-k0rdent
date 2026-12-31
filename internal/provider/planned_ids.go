@@ -16,11 +16,6 @@ import (
 
 type readsAttribute func(context.Context, path.Path, any) diag.Diagnostics
 
-// addressedKind is a resource type, with the attributes that qualify its ID.
-type addressedKind struct {
-	resourceType, project, parent string
-}
-
 func (k addressedKind) idIn(ctx context.Context, meta *Meta, get readsAttribute) (plannedID, bool) {
 	var id types.String
 	if get(ctx, path.Root("id"), &id).HasError() || id.ValueString() == "" {
@@ -59,8 +54,10 @@ func planOneAddress(ctx context.Context, req resource.ModifyPlanRequest, resp *r
 	if req.State.Raw.IsNull() {
 		if has {
 			planCreatedID(ctx, req, resp, meta, next, heldUID(ctx, req.Private))
+		} else {
+			meta.noteLateAliasCreator(ctx, kind.resourceType, req.Config)
 		}
-		planAdoption(ctx, req, resp, meta, next, has)
+		planAdoption(ctx, req, resp, meta, kind.resourceType, next, has)
 		planAdoptedRowReplaced(ctx, req, resp, meta)
 		return
 	}
@@ -84,6 +81,9 @@ func planOneAddress(ctx context.Context, req resource.ModifyPlanRequest, resp *r
 		return
 	}
 	addRowConflict(meta.plannedIDs.row(prior, row.uid, row.mark, has && next == prior), row, &resp.Diagnostics)
+	if has && next == prior {
+		meta.warnAliasDelete(ctx, row, aliasKeeps, &resp.Diagnostics)
+	}
 	planAdoptedRowStays(ctx, req, resp, meta, row)
 	meta.plannedIDs.showsItself(ctx, row.uid, row.mark)
 	// If this becomes a replacement, its delete gets this private data.
@@ -93,7 +93,7 @@ func planOneAddress(ctx context.Context, req resource.ModifyPlanRequest, resp *r
 // planRowDelete plans the delete of a row. moving is set if an earlier apply kept
 // the row because its object was moving to another address.
 func planRowDelete(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, row heldRow, moving bool) {
-	recorded, _ := leaveObjectKey.get(ctx, req.Private)
+	recorded := meta.recordedOtherRows(ctx, req.Private)
 	leave, conflict := meta.plannedIDs.drop(row.uid, row.mark, recorded)
 	resp.Diagnostics.Append(leaveObjectKey.set(ctx, resp.Private, leave)...)
 	meta.markOldCount(ctx, row.uid, resp)
@@ -103,6 +103,7 @@ func planRowDelete(ctx context.Context, req resource.ModifyPlanRequest, resp *re
 	addRowConflict(conflict, row, &resp.Diagnostics)
 	if conflict == noConflict && leave == 0 {
 		warnSharedGoes(ctx, req, row, &resp.Diagnostics)
+		meta.warnAliasDelete(ctx, row, aliasDrops, &resp.Diagnostics)
 	}
 	planAdoptedRowGoes(ctx, req, resp, meta, row)
 }
@@ -172,7 +173,7 @@ func (m *Meta) countRefresh(ctx context.Context, public string, req resource.Rea
 		}
 	}
 	mark, _ := takenOverKey.get(ctx, req.Private)
-	m.plannedIDs.read(uid, mark)
+	m.aliasRead(ctx, uid, m.plannedIDs.read(uid, mark))
 	return func() {
 		resp.Diagnostics.Append(oldCountKey.clear(ctx, resp.Private)...)
 		resp.Diagnostics.Append(readByKey.clear(ctx, resp.Private)...)
@@ -184,13 +185,30 @@ func (m *Meta) countRefresh(ctx context.Context, public string, req resource.Rea
 		} else {
 			resp.Diagnostics.Append(sharedObjectKey.clear(ctx, resp.Private)...)
 		}
-		if others := m.plannedIDs.others(uid, mark); others > 0 {
+		others, currentOnly := m.plannedIDs.others(uid, mark)
+		if currentOnly && others > 0 {
+			resp.Diagnostics.Append(refreshedCountKey.set(ctx, resp.Private, others)...)
+			resp.Diagnostics.Append(readByKey.set(ctx, resp.Private, m.command)...)
+			resp.Diagnostics.Append(leaveObjectKey.clear(ctx, resp.Private)...)
+			return
+		}
+		resp.Diagnostics.Append(refreshedCountKey.clear(ctx, resp.Private)...)
+		if others > 0 {
 			resp.Diagnostics.Append(leaveObjectKey.set(ctx, resp.Private, others)...)
 			resp.Diagnostics.Append(readByKey.set(ctx, resp.Private, m.command)...)
 			return
 		}
 		resp.Diagnostics.Append(leaveObjectKey.clear(ctx, resp.Private)...)
 	}
+}
+
+func (m *Meta) recordedOtherRows(ctx context.Context, private privateState) int {
+	leave, _ := leaveObjectKey.get(ctx, private)
+	if m.readByThisCommand(ctx, private) {
+		count, _ := refreshedCountKey.get(ctx, private)
+		return max(leave, count)
+	}
+	return leave
 }
 
 func (m *Meta) readByThisCommand(ctx context.Context, private privateState) bool {
@@ -214,6 +232,8 @@ func addRowConflict(conflict rowConflict, row heldRow, diags *diag.Diagnostics) 
 		addLaterRowGoesError(row, diags)
 	case movingRowGoes:
 		addMovingRowGoesError(row.plannedID, diags)
+	case markedRowGoes:
+		warnMarkedRowGoes(row, diags)
 	case noConflict:
 	}
 }
@@ -244,6 +264,10 @@ func planCreatedID(ctx context.Context, req resource.ModifyPlanRequest, resp *re
 	if !shared {
 		if open := meta.plannedIDs.awaitExchange(ctx); open != nil {
 			addTaintedExchangeError(open, &resp.Diagnostics)
+			return
+		}
+		if open := meta.plannedIDs.unrefreshedExchange(); open != nil {
+			addUnrefreshedExchangeError(open, &resp.Diagnostics)
 			return
 		}
 	}
@@ -290,6 +314,19 @@ func addTaintedExchangeError(ids []plannedID, ds *diag.Diagnostics) {
 			"Once each address has its own object again, run "+shellCommands("terraform untaint '<address>'")+" to keep the tainted one too.\n\n"+
 			"The section \"Two addresses for one object\" of the guide \"Known limitations\" has more on this.",
 			ResourceName(ids[0].kind), exchangedNames(ids), exchangedNames(last), strings.Join(idNames(moving), ", "))))
+}
+
+// addUnrefreshedExchangeError refuses a plan with `-refresh=false` that may pass
+// IDs round through a tainted row. Without a refresh, the plan can't see that row.
+func addUnrefreshedExchangeError(ids []plannedID, ds *diag.Diagnostics) {
+	last := ids[len(ids)-1:]
+	ds.AddAttributeError(path.Root("id"), "This plan may exchange the IDs of existing resources",
+		redactDiagnosticText(fmt.Sprintf("The `%s` IDs %s move between addresses that this state already holds, and %s already exists. "+
+			"This plan didn't refresh the state, so it can't tell whether a tainted address in this state has %s. "+
+			"The apply could delete an object that the configuration keeps, so this plan was refused. Nothing was sent.\n\n"+
+			"Plan again without `-refresh=false`. If an address is tainted, that plan is refused too, and its message has the steps that keep the objects.\n\n"+
+			"`terraform destroy -refresh=false` doesn't plan this configuration, so it isn't refused.",
+			ResourceName(ids[0].kind), exchangedNames(ids), exchangedNames(last), strings.Join(idNames(last), ", "))))
 }
 
 // exchangedNames names IDs alphabetically.
@@ -362,12 +399,17 @@ func warnTwoRows(row heldRow, ds *diag.Diagnostics) {
 
 func addLaterRowGoesError(row heldRow, ds *diag.Diagnostics) {
 	ds.AddAttributeError(path.Root("id"), "This plan would delete an object that this address keeps",
-		redactDiagnosticText(fmt.Sprintf(twoAddressesHold+
-			"The other address took it over later. This plan deletes that address, usually because the configuration no longer has it. "+
-			"That would delete the object for this address too. This plan was refused. "+
-			"To keep the object, take the other address out of the state and apply again:\n\n"+
-			"    terraform state rm '<address>'\n"+
-			"    terraform apply\n\n"+refusedDestroyAdvice, ResourceName(row.kind), row.id, row.uid)))
+		redactDiagnosticText(fmt.Sprintf("Two state rows hold the `%s` %q with the UID %q. This plan would delete one row and could remove the object that the other row keeps. "+
+			"The provider refused the plan. Check which row the plan would destroy.\n\n"+
+			"If the plan destroys a different address, remove only that address from state and apply again:\n\n"+
+			shellCommands("    terraform state rm '<address>'\n"+
+				"    terraform apply")+"\n\n"+
+			"If the plan destroys a deposed object, it is an old copy of the same address after a stopped replacement. `terraform state rm` removes both copies. "+
+			"Verify the live UID and find the import ID in the resource's Import section. Then back up the state and import the live object at the same address:\n\n"+
+			shellCommands("    terraform state pull > takeover.tfstate\n"+
+				"    terraform state rm '<address>'\n"+
+				"    terraform import '<address>' '<import-id>'\n"+
+				"    terraform plan")+"\n\n"+refusedDestroyAdvice, ResourceName(row.kind), row.id, row.uid)))
 }
 
 // addMovingRowGoesError refuses a plan that repeats an apply whose delete kept
@@ -397,6 +439,14 @@ func warnObjectGoes(row heldRow, ds *diag.Diagnostics) {
 			"If it used `-refresh=false`, plan again without that. "+
 			"If refresh was enabled, run `terraform state rm` for the address that this plan destroys and leave the other address in state. Then plan again. "+
 			"The section \"Two addresses for one object\" of the guide \"Known limitations\" has the details.",
+			ResourceName(row.kind), row.id, row.uid)))
+}
+
+func warnMarkedRowGoes(row heldRow, ds *diag.Diagnostics) {
+	ds.AddAttributeWarning(path.Root("id"), "This plan can delete an object with two takeover marks",
+		redactDiagnosticText(fmt.Sprintf(twoAddressesHold+"Both state entries record earlier takeovers. Their timestamps may come from clocks that disagree. The provider hadn't counted the entry that stays when Terraform planned the deletion.\n\n"+
+			"If this plan destroys a different address, applying it will delete the object for both addresses. To keep it, take only the address this plan destroys out of state with "+shellCommands("terraform state rm '<address>'")+", then plan again. "+
+			"If this plan destroys a deposed copy of this same address after a stopped replacement, leave the state alone and apply again.",
 			ResourceName(row.kind), row.id, row.uid)))
 }
 

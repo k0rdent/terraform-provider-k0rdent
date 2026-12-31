@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 )
+
+var parentCommandStart = sync.OnceValue(func() string { return commandStart(os.Getppid()) })
 
 // thisCommand names the Terraform command that started this provider process, or
 // is empty if that isn't certain. A command starts a new provider process for
@@ -19,15 +20,9 @@ var thisCommand = sync.OnceValue(func() string {
 		return ""
 	}
 	parent := os.Getppid()
-	started := ""
-	if runtime.GOOS == "linux" {
-		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", parent))
-		if err != nil {
-			return ""
-		}
-		if started = processStart(string(stat)); started == "" {
-			return ""
-		}
+	started := parentCommandStart()
+	if started == "" && runtime.GOOS == "linux" {
+		return ""
 	}
 	return commandID(host, parent, started)
 })
@@ -37,17 +32,4 @@ var thisCommand = sync.OnceValue(func() string {
 func commandID(host string, pid int, started string) string {
 	sum := sha256.Sum256(fmt.Appendf(nil, "%q %d %s", host, pid, started))
 	return hex.EncodeToString(sum[:8])
-}
-
-// processStart is field 22 of /proc/<pid>/stat, in clock ticks since the boot.
-// The second field is the program's name in brackets, which can hold spaces and
-// brackets itself.
-func processStart(stat string) string {
-	const afterName = 22 - 3
-	end := strings.LastIndex(stat, ")")
-	fields := strings.Fields(stat[end+1:])
-	if end < 0 || len(fields) <= afterName {
-		return ""
-	}
-	return fields[afterName]
 }

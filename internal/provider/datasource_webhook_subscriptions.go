@@ -66,7 +66,7 @@ func webhookSubscriptionViewAttributes() map[string]schema.Attribute {
 			"delivery."),
 		nameCreatedAt: computedString("When the subscription was created, as RFC 3339."),
 		"rotated_at":  computedString("When the secret was last rotated. Null if it never has been."),
-		"previous_secret_expires_at": computedString("When the previous secret stops being accepted. Only set while a " +
+		previousSecretExpiresAtAttribute: computedString("When the previous secret stops being accepted. Only set while a " +
 			"rotation's overlap is open."),
 		"last_success_at": computedString("When the endpoint last accepted a delivery with a 2xx. Null if it never has."),
 		"consecutive_failures": computedInt64("Deliveries dead-lettered since `last_success_at`, not counting one still " +
@@ -77,11 +77,6 @@ func webhookSubscriptionViewAttributes() map[string]schema.Attribute {
 		nameDisabledAt: computedString(webhookDisabledAtDescription),
 	}
 }
-
-const webhookDisabledAtDescription = "When the platform turned the subscription off because deliveries to its `url` kept failing, as " +
-	"RFC 3339. `is_active` then reads `false`. Null while it hasn't been. You can't reenable a " +
-	"subscription once the platform turns it off. Fix the endpoint, then delete and recreate the " +
-	"subscription to resume delivery."
 
 func (d *webhookSubscriptionDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	attrs := webhookSubscriptionViewAttributes()

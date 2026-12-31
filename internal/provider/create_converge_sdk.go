@@ -28,7 +28,7 @@ func (s *createSubmission) sdkAttempt(ctx context.Context) (createEnd, bool) {
 	if !receipt.Adopted {
 		return s.accepted(ctx, *sent)
 	}
-	if refuseAdoptionWithoutUID(&s.diags, c.kind, receipt.Identity.UID) {
+	if refuseAdoptionWithoutUID(&s.diags, c.kind, receipt.Identity.UID) || s.refusesAliasToken(ctx, last) {
 		return s.failed()
 	}
 	proof := c.proof(key.ID, last)

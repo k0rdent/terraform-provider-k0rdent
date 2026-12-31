@@ -1,10 +1,14 @@
 package repocheck
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -16,6 +20,7 @@ const addressCommand = `((terraform|tofu)( -chdir=\S+)? (state (rm|show|mv)|impo
 
 var unquotedAddress = regexp.MustCompile(addressCommand +
 	`(<|ADDRESS|%[sq]|\\?"|[a-z][a-z0-9_]*\.[a-z_<%])`)
+var posixAddress = regexp.MustCompile(addressCommand + "'")
 
 var windowsInlineCommand = regexp.MustCompile("(?i)in Windows cmd\\.exe, use `([^`]+)`")
 var windowsQuotedArg = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
@@ -81,6 +86,9 @@ func TestPrintedCommandsQuoteTheAddress(t *testing.T) {
 				return err
 			}
 			read++
+			if dir == "internal/provider" && filepath.Ext(path) == ".go" {
+				checkProviderCommandForms(t, path, text)
+			}
 			for i, line := range strings.Split(string(text), "\n") {
 				if found := addressQuoteProblem(line); found != "" {
 					t.Errorf("%s:%d prints %q without a quote before the address", path, i+1, found)
@@ -125,4 +133,34 @@ func windowsAddressQuoteProblem(command string) bool {
 		return true
 	}
 	return unquotedAddress.MatchString(windowsQuotedArg.ReplaceAllString(command, "'address'"))
+}
+
+// Require provider command literals with a single-quoted address to also
+// render a cmd.exe form. The POSIX quote check still scans every source line.
+func checkProviderCommandForms(t *testing.T, path string, source []byte) {
+	t.Helper()
+	files := token.NewFileSet()
+	file, err := parser.ParseFile(files, path, source, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			if name, ok := n.Fun.(*ast.Ident); ok && name.Name == "shellCommands" {
+				return false
+			}
+		case *ast.BasicLit:
+			if n.Kind == token.STRING {
+				value, err := strconv.Unquote(n.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if posixAddress.MatchString(value) {
+					t.Errorf("%s prints a POSIX-only address. Use shellCommands to include the Windows cmd.exe form", files.Position(n.Pos()))
+				}
+			}
+		}
+		return true
+	})
 }

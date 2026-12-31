@@ -37,7 +37,7 @@ func firstReleaseAttributes(t *testing.T, c *cliRun, address string) {
 		instance["private"] = mustJSON(t, []byte(mustJSON(t, map[string][]byte{"uid": uid})))
 	})
 	editStateRow(t, c, address, func(row map[string]json.RawMessage) {
-		for _, name := range []string{"uid", "create_token", "create_receipt_digest", "create_token_digest", "on_create_timeout",
+		for _, name := range []string{"uid", "create_token", "create_receipt_digest", "create_token_digest", "owned_create_token_digest", "on_create_timeout",
 			"adopt_only", "api_endpoint", "cluster_ca_certificate", "release_instances"} {
 			delete(row, name)
 		}

@@ -148,7 +148,7 @@ func (r *webhookSubscriptionResource) Delete(ctx context.Context, req resource.D
 		return
 	}
 	held := deleteIdentity{id: state.ID.ValueString(), uid: state.ID.ValueString(), deposedAdvice: webhookDeposedAdvice}
-	done, ours := r.meta.startDelete(ctx, "webhook subscription", held, req, resp)
+	ctx, done, ours := r.meta.startDelete(ctx, "webhook subscription", held, req, resp)
 	if !ours {
 		return
 	}

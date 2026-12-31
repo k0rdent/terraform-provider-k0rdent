@@ -4,7 +4,9 @@ package acceptance
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -78,17 +80,20 @@ func (tc unseenExchange) check(t *testing.T, k adoptingKind) {
 		}
 		c.must("plan", "-detailed-exitcode")
 	}
-	exchange := func() (warning string) {
+	exchange := func() []string {
 		t.Helper()
 		if tc.taint {
 			c.must("taint", k.resource+".a")
 		}
 		write(ids[1], ids[0])
-		_, warning, found := strings.Cut(flatText(c.must(append([]string{"plan"}, tc.args...)...)), "This plan replaces the "+strings.ReplaceAll(k.name, "-", " "))
+		if tc.taint {
+			return refusedUnseenExchange(t, c, tc.args)
+		}
+		_, warning, found := strings.Cut(flatText(c.must(append([]string{"plan"}, tc.args...)...)), "apply deletes the "+strings.ReplaceAll(k.name, "-", " "))
 		if !found {
 			t.Fatal("the plan doesn't warn of the replacement")
 		}
-		return warning
+		return exchangeSteps(t, warning)
 	}
 
 	exchange()
@@ -96,8 +101,7 @@ func (tc unseenExchange) check(t *testing.T, k adoptingKind) {
 	untaint("a")
 	settles("going back to the earlier IDs")
 
-	// Under two aliases both rows warn, with the same three commands.
-	commands := printedMove.FindAllString(exchange(), 3)
+	commands := exchange()
 	for _, command := range commands {
 		typed := strings.NewReplacer("terraform", "'"+c.terraform+"'", "<address 1>", k.resource+".a", "<address 2>", k.resource+".b",
 			"<unused address>", k.resource+".unused").Replace(command)
@@ -107,9 +111,7 @@ func (tc unseenExchange) check(t *testing.T, k adoptingKind) {
 			t.Fatalf("%s: %v\n%s", typed, err, out)
 		}
 	}
-	if len(commands) > 0 {
-		untaint("b")
-	}
+	untaint("b")
 	settles("the apply after the printed commands")
 	untouched("the exchange")
 
@@ -125,6 +127,23 @@ func (tc unseenExchange) check(t *testing.T, k adoptingKind) {
 		}
 	}
 	requireNoManagedState(t, c)
+}
+
+// exchangeSteps are the commands of the guide that the warning sends the user to.
+func exchangeSteps(t *testing.T, warning string) []string {
+	t.Helper()
+	mustSay(t, "the warning", warning, "don't apply this plan. It can delete both objects",
+		`The section "Two addresses for one object" of the guide "Known limitations" has the steps that exchange two objects.`)
+	guide, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", "known-limitations.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, steps, _ := strings.Cut(string(guide), "\nTo exchange the objects of two addresses,")
+	commands := printedMove.FindAllString(steps, 3)
+	if len(commands) != 3 {
+		t.Fatalf("the guide has the commands %q, want three", commands)
+	}
+	return commands
 }
 
 var printedMove = regexp.MustCompile(`terraform state mv '[^']+' '[^']+'`)

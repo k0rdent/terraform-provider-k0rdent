@@ -4,56 +4,43 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 )
 
-var (
-	// takenOverKey identifies the row that took ownership. The mark starts
-	// with a timestamp so the later row has the greater mark.
-	takenOverKey = privateKey[string]{"taken_over", "the mark of the takeover"}
-	// leaveObjectKey records how many other rows must release this object
-	// before deleting this row can remove it.
-	leaveObjectKey = privateKey[int]{"leave_object", "that another row has the object"}
-	// sharedObjectKey records that a refresh met another row for the object. The
-	// walk that plans a destroy refreshes nothing, and with `-target` it may not
-	// meet that row at all.
-	sharedObjectKey = privateKey[bool]{"shared_object", "that two rows have the object"}
-	// oldCountKey tells a delete that leaveObjectKey is from an earlier command.
-	oldCountKey = privateKey[bool]{"leave_object_old", "that an earlier refresh counted the rows"}
-	// readByKey names the command that last refreshed a row with leaveObjectKey or
-	// movingKey.
-	readByKey = privateKey[string]{"read_by", "which command refreshed the row"}
-	// movingKey marks a row whose delete stopped because its object was moving to
-	// another address. No refresh clears it, so the next plan can refuse to repeat
-	// that delete. It means nothing while the row keeps its address and ID.
-	movingKey = privateKey[bool]{"moving", "that the object was moving to another address"}
-	// movingDeposedKey says that the moving row is a deposed copy. Terraform plans
-	// its delete again during the apply, so that delete can't be told to stop.
-	movingDeposedKey = privateKey[bool]{"moving_deposed", "that the row of the moving object is a deposed copy"}
-	// movingRemovedKey marks the planned delete of a moving row that an apply
-	// removes. Terraform refreshes such a row and plans its delete in one walk.
-	// The walk that plans a destroy refreshes nothing, and neither does a plan
-	// with `-refresh=false`.
-	movingRemovedKey = privateKey[bool]{"moving_removed", "that an apply removes a row whose object was moving"}
-)
-
 // take begins the takeover of uid for a new row, and marks that row. It reports
 // false while this process deletes the object for another row. The create ends
 // it with endTakeover.
 func (t *takeovers) take(ctx context.Context, uid string, private privateWriter, diags *diag.Diagnostics) bool {
+	taken, _ := t.reserve(ctx, uid, time.Time{}, nil, private, diags)
+	return taken
+}
+
+// reserve distinguishes a local delete from a refusal by the shared alias
+// store. Only a local delete returns a reservation to wait for.
+func (t *takeovers) reserve(ctx context.Context, uid string, lookedAt time.Time, checked *reservedDeletes, private privateWriter, diags *diag.Diagnostics) (taken bool, deleting *reservedDeletes) {
 	if t == nil || uid == "" {
-		return true
+		return true, nil
 	}
-	mark := time.Now().UTC().Format("20060102T150405.000000000") + "-" + rand.Text()
-	if !t.begin(uid, mark) {
-		return false
+	mark := time.Now().UTC().Format(takeoverTimeLayout) + "-" + rand.Text()
+	if deleting := t.begin(uid, mark, lookedAt, checked); deleting != nil {
+		return false, deleting
+	}
+	alias := aliasApplyFor(ctx, uid)
+	if alias.root != nil && !alias.begin(ctx, mark) {
+		t.end(mark, false, nil)
+		return false, nil
 	}
 	diags.Append(takenOverKey.set(ctx, private, mark)...)
-	return true
+	return true, nil
 }
 
 // endTakeover is the last step of a create. From here on the row it saved has
@@ -63,7 +50,11 @@ func (m *Meta) endTakeover(ctx context.Context, resp *resource.CreateResponse) {
 		return
 	}
 	if mark, _ := takenOverKey.get(ctx, resp.Private); mark != "" {
-		m.takeovers.end(mark, !resp.State.Raw.IsNull(), m.failedCreates)
+		saved := !resp.State.Raw.IsNull()
+		uid := m.takeovers.end(mark, saved, m.failedCreates)
+		if alias := aliasApplyFor(ctx, uid); alias.root != nil {
+			alias.finish(ctx, mark, saved)
+		}
 	}
 }
 
@@ -84,31 +75,164 @@ func (m *Meta) endCreate(ctx context.Context, looks *search, resp *resource.Crea
 // out, for as long as the delete's own timeout. One that doesn't end, one that
 // failed at any time in this apply, or an unconfirmed count of other rows blocks
 // deletion and keeps this row in state.
-func (m *Meta) startDelete(ctx context.Context, kind string, held deleteIdentity, req resource.DeleteRequest, resp *resource.DeleteResponse) (done func(), ours bool) {
+func (m *Meta) startDelete(ctx context.Context, kind string, held deleteIdentity, req resource.DeleteRequest, resp *resource.DeleteResponse) (context.Context, func(), bool) {
 	mark, _ := takenOverKey.get(ctx, req.Private)
 	leave, _ := leaveObjectKey.get(ctx, req.Private)
 	old, _ := oldCountKey.get(ctx, req.Private)
-	wait, cancel := m.takeoverWait(ctx)
+	wait, cancel := m.Wait.takeoverWait(ctx)
 	defer cancel()
-	object := deletedObject{uid: held.uid, at: held.at, deposed: m.plannedIDs.replanned(held.uid)}
+	object := deletedObject{uid: held.uid, at: held.at, deposed: m.plannedIDs.replanned(held.uid, mark)}
 	if removed, _ := movingRemovedKey.get(ctx, req.Private); removed && leave == 0 && m.takeovers.unclaimed(object, mark, m.failedCreates) {
+		if m.webhookTakeoverKept(ctx, held.uid, mark) {
+			m.reportDeleteFate(ctx, kind, held, leave, object.deposed, leavesObject, resp)
+			return ctx, noDeleteCleanup, false
+		}
 		resp.Diagnostics.Append(movingKey.set(ctx, resp.Private, true)...)
 		addMovingRemovedError(kind, held.id, &resp.Diagnostics)
-		return func() {
-			// No delete was registered.
-		}, false
+		return ctx, noDeleteCleanup, false
 	}
 	done, fate := m.takeovers.startDelete(object, mark, m.failedCreates)
 	for fate == beingTaken && m.takeovers.await(wait, object) {
 		done, fate = m.takeovers.startDelete(object, mark, m.failedCreates)
 	}
 	if fate == goesOut {
-		fate = m.plannedIDs.deletes(held.uid, leave, old)
+		fate = m.plannedIDs.deletes(held.uid, deposedRowCount(ctx, req.Private, object.deposed, leave), old)
 	}
 	if fate == goesOut {
-		return done, true
+		row := aliasDeleteRow{kind: kind, held: held, leave: leave, deposed: object.deposed}
+		ctx = watchDeleteAnswers(ctx, "", m.Wait.outage())
+		cleanup, ours := m.startAliasDelete(wait, ctx, row, mark, req.Private, done, resp)
+		return ctx, cleanup, ours
 	}
-	done()
+	done(fate)
+	m.reportDeleteFate(ctx, kind, held, leave, object.deposed, fate, resp)
+	return ctx, noDeleteCleanup, false
+}
+
+type aliasDeleteRow struct {
+	kind    string
+	held    deleteIdentity
+	leave   int
+	deposed bool
+}
+
+func (m *Meta) startAliasDelete(ctx, operation context.Context, row aliasDeleteRow, mark string, private privateState, done func(deleteFate), resp *resource.DeleteResponse) (func(), bool) {
+	alias := aliasApplyFor(ctx, row.held.uid)
+	release, fate, err := alias.deletion(ctx, mark)
+	if fate == goesOut {
+		finish := func() {
+			release()
+			done(reservedDeleteOutcome(operation, resp))
+		}
+		stopped, _ := aliasMoveStoppedKey.get(ctx, private)
+		if stopped {
+			failed, _ := aliasClaimFailedKey.get(ctx, private)
+			// A full destroy removes every address. A confirmed failed
+			// takeover saved no peer row in the interrupted command.
+			if !failed || row.deposed || !parentRunsFullDestroy() {
+				return m.finishStoppedAliasDelete(ctx, row, failed, release, finish, done, resp)
+			}
+		}
+		return finish, true
+	}
+	done(fate)
+	interrupted := ctx.Err()
+	ctx = context.WithoutCancel(ctx)
+	if fate == beingTaken || fate == takeoverFailed {
+		resp.Diagnostics.Append(aliasMoveStoppedKey.set(ctx, resp.Private, true)...)
+		resp.Diagnostics.Append(aliasMoveIDKey.set(ctx, resp.Private, rand.Text())...)
+		resp.Diagnostics.Append(aliasClaimFailedKey.set(ctx, resp.Private, fate == takeoverFailed)...)
+	}
+	if err != nil && (fate != beingTaken || !errors.Is(err, interrupted)) {
+		resp.Diagnostics.AddError("Could not check for a takeover by another provider alias",
+			"Nothing was deleted, and the row stays in state. Check that Terraform and its provider processes can write to the runner's temporary directory. Then plan and apply again.")
+		return noDeleteCleanup, false
+	}
+	m.reportDeleteFate(ctx, row.kind, row.held, row.leave, row.deposed, fate, resp)
+	return noDeleteCleanup, false
+}
+
+func reservedDeleteOutcome(ctx context.Context, resp *resource.DeleteResponse) deleteFate {
+	if !resp.Diagnostics.HasError() {
+		return goesOut
+	}
+	if ctx.Err() == nil && deleteLeftObject(ctx) {
+		return leavesObject
+	}
+	return deleteUnfinished
+}
+
+func (m *Meta) finishStoppedAliasDelete(ctx context.Context, row aliasDeleteRow, failed bool, release, finish func(), done func(deleteFate), resp *resource.DeleteResponse) (func(), bool) {
+	if row.deposed {
+		switch deposedAliasMoveFate(ctx, row.held.uid, failed) {
+		case goesOut:
+			return finish, true
+		case leavesObject:
+			release()
+			done(leavesObject)
+			m.reportDeleteFate(ctx, row.kind, row.held, row.leave, row.deposed, leavesObject, resp)
+			return noDeleteCleanup, false
+		}
+		resp.Diagnostics.AddError("A move across provider aliases stopped",
+			"Nothing was deleted, and the old copy stays in state. To finish replacing it, run terraform apply with refresh and without a saved plan or a target. "+
+				"Use the regular CLI with a private temporary directory that both provider processes can write. "+
+				"If another address still has the old object, keep its resource block in the configuration for that apply. "+
+				"If the old copy still stays, add a resource block for the old object under another provider alias. Run "+shellCommands("terraform import '<new address>' '<import ID>'")+" using the resource's documented import ID, then run terraform apply. "+
+				"The imported address keeps the object while Terraform removes the old copy.")
+	} else {
+		addAliasMoveStoppedError(row.kind, row.held.id, &resp.Diagnostics)
+	}
+	release()
+	done(cannotTell)
+	return noDeleteCleanup, false
+}
+
+// Core plans a deposed delete again during apply and uses the old copy's
+// private data. That copy can't clear its stopped move with an update.
+func deposedAliasMoveFate(ctx context.Context, uid string, failed bool) deleteFate {
+	meta, hasMeta := ctx.Value(aliasApplyKey{}).(*Meta)
+	kind, hasKind := ctx.Value(aliasResourceKindKey{}).(string)
+	if !hasMeta || !hasKind || meta == nil || meta.command == "" || kind == "" {
+		return cannotTell
+	}
+	root, dir := meta.aliasObject(uid, kind)
+	if root == nil {
+		return cannotTell
+	}
+	facts, err := fs.ReadDir(root.FS(), dir)
+	if err != nil {
+		return cannotTell
+	}
+	return deposedAliasReadFate(root, dir, facts, failed)
+}
+
+func deposedAliasReadFate(root *os.Root, dir string, facts []fs.DirEntry, failed bool) deleteFate {
+	// A target or a saved plan can hide a row. If the takeover was still
+	// running when the delete stopped, require a kept row to retire the copy.
+	canDelete := failed && countAliasReads(facts) == 1
+	self := strconv.Itoa(os.Getpid())
+	for _, fact := range facts {
+		name := fact.Name()
+		if aliasKeepsFromPeer(root, dir, name, self, "", "") {
+			return leavesObject
+		}
+		if strings.HasPrefix(name, string(aliasReadAgain)+"-") {
+			canDelete = false
+		}
+	}
+	if canDelete {
+		return goesOut
+	}
+	return cannotTell
+}
+func addAliasMoveStoppedError(kind, id string, ds *diag.Diagnostics) {
+	ds.AddError("A move across provider aliases stopped", redactDiagnosticText(fmt.Sprintf(
+		"An earlier apply stopped while moving the %s %q to another address. Nothing was deleted, and the row stays in state. "+
+			"If the new address has the object, run "+shellCommands("terraform state rm '<old address>'")+", then run `terraform apply` to keep the object or `terraform destroy` to delete it. "+
+			"If only the old address has it, use a `moved` block and run `terraform apply` to finish the move. To delete it instead, restore the old resource block, run `terraform apply`, then run `terraform destroy`.", kind, id)))
+}
+
+func (m *Meta) reportDeleteFate(ctx context.Context, kind string, held deleteIdentity, leave int, deposed bool, fate deleteFate, resp *resource.DeleteResponse) {
 	switch fate {
 	case cannotTell:
 		addOldCountError(kind, held.id, &resp.Diagnostics)
@@ -120,9 +244,12 @@ func (m *Meta) startDelete(ctx context.Context, kind string, held deleteIdentity
 	case takeoverFailed:
 		resp.Diagnostics.Append(movingKey.set(ctx, resp.Private, true)...)
 		advice := keepObjectAdvice
-		if held.deposedAdvice != "" && object.deposed {
+		if held.deposedAdvice != "" && deposed {
 			resp.Diagnostics.Append(movingDeposedKey.set(ctx, resp.Private, true)...)
 			advice = held.deposedAdvice
+		} else if m.takeovers.createPlanRefused(held.uid, m.failedCreates) {
+			advice = "To keep the object, restore the old address's configuration and remove the new address. " +
+				"To delete the object, make the same edits and run `terraform destroy`."
 		}
 		addBeingTakenError(kind, held.id, advice, fate == takeoverFailed, &resp.Diagnostics)
 	default:
@@ -130,17 +257,25 @@ func (m *Meta) startDelete(ctx context.Context, kind string, held deleteIdentity
 			"This run's replacement, or another address, now holds the %s %q. The provider dropped this copy from state and sent no delete. "+
 				"To replace the object, use a new `create_token`, and a new `id` if you set one.", kind, held.id)))
 	}
-	return func() {
-		// The delete callback has already been called.
-	}, false
+}
+
+// deposedRowCount preserves the marked rows counted by the saved plan's refresh.
+// Terraform replans a deposed delete from refreshed state in a new command, so
+// its plan no longer counts those rows. Ordinary deletes still need fresh evidence.
+func deposedRowCount(ctx context.Context, private privateState, deposed bool, leave int) int {
+	if deposed {
+		count, _ := refreshedCountKey.get(ctx, private)
+		return max(leave, count)
+	}
+	return leave
 }
 
 // takeoverWait bounds the wait of a kind whose delete has no timeout.
-func (m *Meta) takeoverWait(ctx context.Context) (context.Context, context.CancelFunc) {
+func (c waitConfig) takeoverWait(ctx context.Context) (context.Context, context.CancelFunc) {
 	if _, bounded := ctx.Deadline(); bounded {
 		return context.WithCancel(ctx)
 	}
-	return context.WithTimeout(ctx, cmp.Or(m.Wait.Timeout, DefaultOperationTimeout))
+	return context.WithTimeout(ctx, cmp.Or(c.Timeout, DefaultOperationTimeout))
 }
 
 // keepObjectAdvice keeps the object of a row that stays in state after its move

@@ -73,6 +73,7 @@ func TestAccCluster_FailedRetryRechecksSavedDelete(t *testing.T) { //nolint:para
 			if code != 0 || !strings.Contains(out, "1 to add, 0 to change, 1 to destroy") {
 				t.Fatalf("retry plan exited %d:\n%s", code, out)
 			}
+			mustSay(t, "the failed-create replacement plan", out, "This plan can delete a cluster shared by two states")
 			changed.Store(true)
 			unchanged := clusterWrites(t, path)
 			creates := countRequests(t, http.MethodPost, clusterCollection)

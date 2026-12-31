@@ -51,7 +51,7 @@ func run(args []string, serve providerServe, opts providerserver.ServeOpts) erro
 		serverOpts = append(serverOpts, tf6server.WithManagedDebug())
 	}
 	server := func() tfprotov6.ProviderServer {
-		return provider.WrapProtocolServer(providerserver.NewProtocol6(factory())())
+		return provider.WrapCLIProtocolServer(providerserver.NewProtocol6(factory())(), debug)
 	}
 
 	if err := validateProviderServeOpts(opts); err != nil {

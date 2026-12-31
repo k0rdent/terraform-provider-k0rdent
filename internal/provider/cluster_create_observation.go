@@ -68,6 +68,12 @@ func (o *clusterCreateObservation) requiresProofAfterWaitError() bool {
 	return o.needsProof || o.token != ""
 }
 
+// isClaim reports whether the provider treats the cluster as a takeover
+// because it has a durable token and this run hasn't confirmed creating it.
+func (o *clusterCreateObservation) isClaim() bool {
+	return o.durableToken && !o.createdHere
+}
+
 func (o *clusterCreateObservation) createdWithUID() bool {
 	return o.createdHere && o.uid != ""
 }
