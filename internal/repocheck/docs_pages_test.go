@@ -34,7 +34,7 @@ const releaseSuffix = `(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+
 var generatedContract = regexp.MustCompile(`generated from (?:API )?(v\d+\.\d+\.\d+` + releaseSuffix + `)\b`)
 var apiReleaseTag = regexp.MustCompile(`\bv1\.\d+\.\d+` + releaseSuffix + `\b|\bv\d+\.\d+\.\d+-[a-z]+\.\d+\b`)
 
-var supportedAPIReleases = []string{"v1.3.1"}
+var supportedAPIReleases = []string{"v1.3.1", "v1.3.2"}
 
 // clientVersion is a client version a page names in prose, from when the
 // client was a separate module pinned by version.

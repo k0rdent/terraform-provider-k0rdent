@@ -146,3 +146,29 @@ func TestAClustersSSHAccessIsServedAtItsOwnPath(t *testing.T) {
 		t.Errorf("ssh-access of a missing cluster = %d, want 404", code)
 	}
 }
+
+// API v1.3.3 requires sshAccess on hosts that are provisioned with it, and
+// refuses the create before it makes anything.
+func TestAGroupOnNICoHostsNeedsSSHAccess(t *testing.T) {
+	s, err := newCommandState(commandCatalog{vpcWait: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := func(access string) string {
+		return `{"id":"x","clusterType":"/v1/regions/r/compute/cluster-types/bare-metal-nico",` +
+			`"nodePools":[{"nodePool":"workers","size":1}]` + access + `}`
+	}
+	code, out := in(t, s.createInstanceGroup, http.MethodPost, "r", "p", nil, group(""))
+	if text := fmt.Sprint(out); code != http.StatusUnprocessableEntity ||
+		!strings.Contains(text, "sshAccess: required") || !strings.Contains(text, "workers") {
+		t.Fatalf("create without sshAccess: %d %v, want a 422 that names sshAccess and the pool", code, out)
+	}
+	if code, out = in(t, s.getInstanceGroup, http.MethodGet, "r", "p", map[string]string{"id": "x"}, ""); code != http.StatusNotFound {
+		t.Fatalf("the refused group answers %d %v, want 404", code, out)
+	}
+	code, out = in(t, s.createInstanceGroup, http.MethodPost, "r", "p", nil,
+		group(`,"sshAccess":[{"username":"ops","sshPublicKeys":["abe"]}]`))
+	if code != http.StatusCreated {
+		t.Fatalf("create with sshAccess: %d %v", code, out)
+	}
+}

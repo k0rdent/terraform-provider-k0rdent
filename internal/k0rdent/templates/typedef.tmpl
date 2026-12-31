@@ -1,5 +1,23 @@
 {{range .Types}}
 {{ .DocComment }}
+{{if eq .TypeName "ControlPlaneBootstrapConfig" -}}
+{{/* Name k0sConfig so its legacy decoder is scoped to that field. */ -}}
+type ControlPlaneBootstrapConfig struct {
+{{range $index, $property := .Schema.Properties -}}
+{{if $index}}
+{{end -}}
+{{toGoComment .Description .GoFieldName}}
+{{.GoFieldName}} {{if eq .JsonFieldName "k0sConfig"}}*ControlPlaneK0sConfig{{else}}{{.GoTypeDef}}{{end}} `json:"{{.JsonFieldName}}{{if not .Required}},omitempty{{end}}"`
+{{end -}}
+}
+{{range .Schema.Properties -}}
+{{if eq .JsonFieldName "k0sConfig" -}}
+// ControlPlaneK0sConfig holds the k0s settings of a ClusterType.
+type ControlPlaneK0sConfig {{.Schema.TypeDecl}}
+{{end -}}
+{{end -}}
+{{else -}}
 type {{.TypeName}} {{if .IsAlias }}={{end}} {{.Schema.TypeDecl}}
+{{end -}}
 {{template "credential-json.tmpl" .TypeName}}
 {{end}}

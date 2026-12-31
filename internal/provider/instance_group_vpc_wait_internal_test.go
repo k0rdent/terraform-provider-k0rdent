@@ -107,6 +107,23 @@ func TestInstanceGroupCreateWithNoVPCDoesNotWait(t *testing.T) {
 	}
 }
 
+// API v1.3.3 refuses a group without `ssh_access` on hosts that need it. The
+// error has to carry the platform's reason, and nothing may reach state.
+func TestInstanceGroupCreateReportsRequiredSSHAccess(t *testing.T) {
+	fake := startLifecycleFakeWithVPCWaitTypes(t)
+	run := ownedVPCInstanceGroupRun(t, fake, "group-no-ssh", "bare-metal-nico", 30*time.Millisecond)
+	null := tftypes.NewValue(run.obj, nil)
+	refused := run.apply(t.Context(), null, run.plan(null, nil))
+
+	text := protoDiagText(refused.diags)
+	if len(diagnosticErrors(refused.diags)) == 0 || !strings.Contains(text, "sshAccess: required") {
+		t.Errorf("diagnostics don't carry the platform's reason:\n%s", text)
+	}
+	if !refused.state.IsNull() {
+		t.Error("the refused create left an instance group in state")
+	}
+}
+
 func TestInstanceGroupCreateWarnsWhenItsOwnedVPCStaysMissing(t *testing.T) {
 	fake := startLifecycleFake(t)
 	run := ownedVPCInstanceGroupRun(t, fake, "group-vpc-missing", "mixed-cpu-gpu", 200*time.Millisecond)

@@ -2002,6 +2002,14 @@ type ClientInterface interface {
 	// only from `active`); reaching a version further ahead requires one
 	// UpgradeCluster call per step.
 	//
+	// On a standalone control plane, an upgrade that changes settings k0s
+	// reads only when a controller starts, such as the etcd flags of
+	// `k8s.controlPlane.bootstrapConfig.k0sConfig.storage` reaching a Cluster
+	// created before they were applied, makes k0smotron v2.3.5 or later
+	// replace the Cluster's controllers one at a time. On bare metal each
+	// replacement provisions a server again (see `k0sConfig.storage` in
+	// ControlPlaneBootstrapConfig).
+	//
 	// A cluster with a hosted control plane is upgraded the same way, and its
 	// control plane keeps the settings its ClusterType's HCPConfig sets.
 	// **Not yet applied:** declared ahead of its implementation.
@@ -2033,6 +2041,14 @@ type ClientInterface interface {
 	// `failed` cluster is **not** retryable via this call (upgrade is admitted
 	// only from `active`); reaching a version further ahead requires one
 	// UpgradeCluster call per step.
+	//
+	// On a standalone control plane, an upgrade that changes settings k0s
+	// reads only when a controller starts, such as the etcd flags of
+	// `k8s.controlPlane.bootstrapConfig.k0sConfig.storage` reaching a Cluster
+	// created before they were applied, makes k0smotron v2.3.5 or later
+	// replace the Cluster's controllers one at a time. On bare metal each
+	// replacement provisions a server again (see `k0sConfig.storage` in
+	// ControlPlaneBootstrapConfig).
 	//
 	// A cluster with a hosted control plane is upgraded the same way, and its
 	// control plane keeps the settings its ClusterType's HCPConfig sets.
@@ -5425,6 +5441,14 @@ func (c *Client) ScaleCluster(ctx context.Context, region RegionPathParam, proje
 // only from `active`); reaching a version further ahead requires one
 // UpgradeCluster call per step.
 //
+// On a standalone control plane, an upgrade that changes settings k0s
+// reads only when a controller starts, such as the etcd flags of
+// `k8s.controlPlane.bootstrapConfig.k0sConfig.storage` reaching a Cluster
+// created before they were applied, makes k0smotron v2.3.5 or later
+// replace the Cluster's controllers one at a time. On bare metal each
+// replacement provisions a server again (see `k0sConfig.storage` in
+// ControlPlaneBootstrapConfig).
+//
 // A cluster with a hosted control plane is upgraded the same way, and its
 // control plane keeps the settings its ClusterType's HCPConfig sets.
 // **Not yet applied:** declared ahead of its implementation.
@@ -5467,6 +5491,14 @@ func (c *Client) UpgradeClusterWithBody(ctx context.Context, region RegionPathPa
 // `failed` cluster is **not** retryable via this call (upgrade is admitted
 // only from `active`); reaching a version further ahead requires one
 // UpgradeCluster call per step.
+//
+// On a standalone control plane, an upgrade that changes settings k0s
+// reads only when a controller starts, such as the etcd flags of
+// `k8s.controlPlane.bootstrapConfig.k0sConfig.storage` reaching a Cluster
+// created before they were applied, makes k0smotron v2.3.5 or later
+// replace the Cluster's controllers one at a time. On bare metal each
+// replacement provisions a server again (see `k0sConfig.storage` in
+// ControlPlaneBootstrapConfig).
 //
 // A cluster with a hosted control plane is upgraded the same way, and its
 // control plane keeps the settings its ClusterType's HCPConfig sets.
@@ -14186,7 +14218,7 @@ var Operations = map[string]OperationInfo{
 			403: {Description: "Forbidden", Ref: "#/components/responses/Forbidden"},
 			409: {Description: "Three deterministic conflicts, none of which creates an instance-group\nrow (a duplicate `id` can still have taken a short-lived quota hold that\nis released asynchronously):\n\n- An instance group with the same `id` already exists in the project.\n  `details[].reason` is `CONFLICT_DUPLICATE`.\n- `QUOTA_EXCEEDED`: the create would exceed a node-count\n  quota limit at the organization or the project scope; the limits are\n  independent gates and the request must fit at both. Instance groups\n  consume the same servers as clusters and count against the same\n  `node_count` dimension. `error.reason` is `QUOTA_EXCEEDED` and\n  `error.details[]` carries one entry per refused dimension with\n  `dimension`, `requested` (the sum of the requested pool sizes),\n  `admissible` (the largest node count that would have been admitted),\n  `bindingScope` (`tenant` or `project`) and `scopes` (every gating\n  scope's `limit`, `used` and `headroom`) — see `Error`. Retrying\n  without freeing capacity, asking for `admissible` or less, or raising\n  the binding limit returns the same result.\n- `QUOTA_UNASSIGNED`: the organization holds no quota limits\n  while the platform requires them (a default profile is\n  designated), so the create is refused before any limit is measured.\n  `error.reason` is `QUOTA_UNASSIGNED` with no `details[]`. Retrying\n  returns the same result until an operator gives the organization\n  limits, by applying a profile or setting them directly.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
 			413: {Description: "Request body exceeds the 1 MB per-handler cap enforced by\n`http.MaxBytesReader` inside the service's `readJSON` helper. The\nresponse carries the standard error envelope; no further body parsing\noccurs once the limit is hit.\n\nFIRST FAULT WINS. The cap raises only once a read crosses it, so a body\nthat is oversized AND invalid in some other way may be reported as that\nother fault — a body opening with an unrecognised field, for instance,\nis refused for the field before enough of it has been read to trip the\nlimit. Every such answer is still a 4xx naming the more specific\nproblem; the cap exists to bound the work a request can cause, not to\ntake precedence over faults found earlier. Do not treat the absence of\na 413 as evidence that a body was within the limit.\n", Ref: "#/components/responses/PayloadTooLarge"},
-			422: {Description: "Validation failure (missing/empty `clusterType` or `nodePools`, an unknown node pool, a `size` outside the pool's bounds, a deprecated ClusterType, etc.). `details[].reason` is `INVALID_ARGUMENT`.", Ref: ""},
+			422: {Description: "Validation failure (missing/empty `clusterType` or `nodePools`, an unknown node pool, a `size` outside the pool's bounds, a deprecated ClusterType, a missing or empty `sshAccess` when a node pool's machine type has `infrastructureProvider: nico`, etc.). `details[].reason` is `INVALID_ARGUMENT`.", Ref: ""},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 			503: {Description: "Service unavailable. The server is temporarily unable to handle the\nrequest because a required dependency is not configured (e.g., an upstream\ndependency is not wired up) or cannot be reached. Distinct from 504\nGateway Timeout, which signals a transient upstream stall.\n", Ref: "#/components/responses/ServiceUnavailable"},
 			504: {Description: "Gateway timeout. The server, while acting as a gateway, did not receive a\ntimely response from an upstream dependency. Retries with backoff are\nappropriate.\n", Ref: "#/components/responses/GatewayTimeout"},
@@ -16732,6 +16764,14 @@ type ClientWithResponsesInterface interface {
 	// only from `active`); reaching a version further ahead requires one
 	// UpgradeCluster call per step.
 	//
+	// On a standalone control plane, an upgrade that changes settings k0s
+	// reads only when a controller starts, such as the etcd flags of
+	// `k8s.controlPlane.bootstrapConfig.k0sConfig.storage` reaching a Cluster
+	// created before they were applied, makes k0smotron v2.3.5 or later
+	// replace the Cluster's controllers one at a time. On bare metal each
+	// replacement provisions a server again (see `k0sConfig.storage` in
+	// ControlPlaneBootstrapConfig).
+	//
 	// A cluster with a hosted control plane is upgraded the same way, and its
 	// control plane keeps the settings its ClusterType's HCPConfig sets.
 	// **Not yet applied:** declared ahead of its implementation.
@@ -16763,6 +16803,14 @@ type ClientWithResponsesInterface interface {
 	// `failed` cluster is **not** retryable via this call (upgrade is admitted
 	// only from `active`); reaching a version further ahead requires one
 	// UpgradeCluster call per step.
+	//
+	// On a standalone control plane, an upgrade that changes settings k0s
+	// reads only when a controller starts, such as the etcd flags of
+	// `k8s.controlPlane.bootstrapConfig.k0sConfig.storage` reaching a Cluster
+	// created before they were applied, makes k0smotron v2.3.5 or later
+	// replace the Cluster's controllers one at a time. On bare metal each
+	// replacement provisions a server again (see `k0sConfig.storage` in
+	// ControlPlaneBootstrapConfig).
 	//
 	// A cluster with a hosted control plane is upgraded the same way, and its
 	// control plane keeps the settings its ClusterType's HCPConfig sets.
@@ -27209,6 +27257,14 @@ func (c *ClientWithResponses) ScaleClusterWithResponse(ctx context.Context, regi
 // only from `active`); reaching a version further ahead requires one
 // UpgradeCluster call per step.
 //
+// On a standalone control plane, an upgrade that changes settings k0s
+// reads only when a controller starts, such as the etcd flags of
+// `k8s.controlPlane.bootstrapConfig.k0sConfig.storage` reaching a Cluster
+// created before they were applied, makes k0smotron v2.3.5 or later
+// replace the Cluster's controllers one at a time. On bare metal each
+// replacement provisions a server again (see `k0sConfig.storage` in
+// ControlPlaneBootstrapConfig).
+//
 // A cluster with a hosted control plane is upgraded the same way, and its
 // control plane keeps the settings its ClusterType's HCPConfig sets.
 // **Not yet applied:** declared ahead of its implementation.
@@ -27246,6 +27302,14 @@ func (c *ClientWithResponses) UpgradeClusterWithBodyWithResponse(ctx context.Con
 // `failed` cluster is **not** retryable via this call (upgrade is admitted
 // only from `active`); reaching a version further ahead requires one
 // UpgradeCluster call per step.
+//
+// On a standalone control plane, an upgrade that changes settings k0s
+// reads only when a controller starts, such as the etcd flags of
+// `k8s.controlPlane.bootstrapConfig.k0sConfig.storage` reaching a Cluster
+// created before they were applied, makes k0smotron v2.3.5 or later
+// replace the Cluster's controllers one at a time. On bare metal each
+// replacement provisions a server again (see `k0sConfig.storage` in
+// ControlPlaneBootstrapConfig).
 //
 // A cluster with a hosted control plane is upgraded the same way, and its
 // control plane keeps the settings its ClusterType's HCPConfig sets.
