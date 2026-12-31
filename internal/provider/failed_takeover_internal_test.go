@@ -4,7 +4,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/ownership"
 )
 
@@ -81,8 +83,83 @@ func TestTheNextApplyReplacesAProvenFailedCreate(t *testing.T) {
 	}
 }
 
+// dropStages hides the stages of the last operation, as the platform does once
+// it has purged the operation's record.
+func (w *ownedWorld) dropStages() {
+	w.editOperation(func(_, op map[string]any) { delete(op, "stages") })
+}
+
+// startedAfterTheCreate moves the last operation's start by the smallest step
+// that the platform records.
+func (w *ownedWorld) startedAfterTheCreate() {
+	w.editOperation(func(cluster, op map[string]any) {
+		created, isText := cluster["createdAt"].(string)
+		at, err := time.Parse(time.RFC3339Nano, created)
+		if !isText || err != nil {
+			w.t.Errorf("the cluster has no usable createdAt: %v", cluster["createdAt"])
+			return
+		}
+		op["startedAt"] = at.Add(time.Microsecond).Format(time.RFC3339Nano)
+	})
+}
+
+// TestATakeoverKnowsAFailedCreateWithoutItsStages checks that a lost run's
+// failed create is recorded and replaced after the platform purged its stages.
+func TestATakeoverKnowsAFailedCreateWithoutItsStages(t *testing.T) {
+	t.Parallel()
+	w := start(t, ownership.Cluster, ownership.NoRow, ownership.FailedCreate, ownership.TokenProof)
+	uid := w.uid
+	w.dropStages()
+	if done := w.failsWithoutAWrite(uid, "create failed", "the next plan replaces it"); done.row == nil || !done.row.tainted || w.boundTo(done.row) != uid {
+		t.Fatalf("the failed cluster isn't recorded for the next plan to replace: %+v", done.row)
+	}
+	w.applies()
+	if w.liveUID() == uid {
+		t.Fatal("the next apply didn't replace the failed cluster")
+	}
+	w.settled()
+}
+
+// TestAFailedCreateWithoutItsStagesStillNeedsProofOfOwnership checks that the
+// time of a create says nothing about whose cluster it is.
+func TestAFailedCreateWithoutItsStagesStillNeedsProofOfOwnership(t *testing.T) {
+	t.Parallel()
+	for _, proof := range []ownership.Proof{ownership.OtherToken, ownership.LostToken, ownership.NoProof} {
+		t.Run(string(proof), func(t *testing.T) {
+			t.Parallel()
+			w := start(t, ownership.Cluster, ownership.NoRow, ownership.FailedCreate, proof)
+			w.dropStages()
+			for range 2 {
+				if done := w.failsWithoutAWrite(w.uid); done.row != nil {
+					t.Fatalf("somebody else's cluster is in state: %+v", done.row)
+				}
+			}
+		})
+	}
+}
+
+// TestARunningCreateWithoutItsStagesIsLeftAlone checks that a create that still
+// runs isn't taken for a failed one.
+func TestARunningCreateWithoutItsStagesIsLeftAlone(t *testing.T) {
+	t.Parallel()
+	w := start(t, ownership.Cluster, ownership.NoRow, ownership.FailedCreate, ownership.TokenProof)
+	w.editOperation(func(cluster, op map[string]any) {
+		delete(op, "stages")
+		delete(op, "completedAt")
+		cluster["state"], op["status"] = creatingState, "running"
+	})
+	w.createsWithin("1s")
+	w.p.forget()
+	done := w.apply()
+	if len(done.planErrs) > 0 || len(done.applyErrs) == 0 || done.row != nil || w.sent() != "" {
+		t.Fatalf("want an apply that fails, saves nothing and sends nothing, sent %q and left %+v: %q %q", w.sent(), done.row, done.planErrs, done.applyErrs)
+	}
+	w.keeps(w.uid)
+}
+
 // A failed group change leaves no stages, and neither does a failed create once
-// the platform dropped its record.
+// the platform dropped its record. The times then tell them apart, if the
+// platform reports them.
 func TestATakeoverLeavesAnUnknownFailureAlone(t *testing.T) {
 	t.Parallel()
 	for name, fail := range map[string]func(t *testing.T) *ownedWorld{
@@ -91,10 +168,20 @@ func TestATakeoverLeavesAnUnknownFailureAlone(t *testing.T) {
 		},
 		"a create whose record is gone": func(t *testing.T) *ownedWorld {
 			w := start(t, ownership.Cluster, ownership.NoRow, ownership.FailedCreate, ownership.TokenProof)
-			w.p.showAs(w.uid, func(o map[string]any) {
-				if op, ok := o["operation"].(map[string]any); ok {
-					delete(op, "stages")
-				}
+			w.dropStages()
+			w.editOperation(func(_, op map[string]any) { delete(op, "startedAt") })
+			return w
+		},
+		"an operation right after the create": func(t *testing.T) *ownedWorld {
+			w := start(t, ownership.Cluster, ownership.NoRow, ownership.FailedCreate, ownership.TokenProof)
+			w.dropStages()
+			w.startedAfterTheCreate()
+			return w
+		},
+		"the stages are of another operation": func(t *testing.T) *ownedWorld {
+			w := start(t, ownership.Cluster, ownership.NoRow, ownership.FailedCreate, ownership.TokenProof)
+			w.editOperation(func(_, op map[string]any) {
+				op["stages"] = []any{map[string]any{"key": k0rdent.ClusterRuntimeEventStageUpdatingCluster, "status": "failed"}}
 			})
 			return w
 		},

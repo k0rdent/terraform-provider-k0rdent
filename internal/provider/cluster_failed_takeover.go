@@ -51,6 +51,19 @@ func (f failedCluster) inCreate(execution string) bool {
 	return false
 }
 
+// neverLeftItsCreate reports whether the cluster's last operation is its create
+// although the platform no longer lists that operation's stages. The platform
+// writes `createdAt` and the create's `startedAt` with one clock reading, and
+// every later operation starts later. The contract doesn't promise this, so
+// listed stages come first, and a missing or different time proves nothing.
+func (f failedCluster) neverLeftItsCreate() bool {
+	if f.Observation == nil || len(derefOrNil(f.Operation.Stages)) > 0 {
+		return false
+	}
+	started, created := f.Operation.StartedAt, f.CreatedAt
+	return started != nil && created != nil && !created.IsZero() && started.Equal(*created)
+}
+
 // sawFailedCreate reports whether this run watched the create run and then fail.
 // Only a create leaves a cluster `creating`.
 func (o *clusterCreateObservation) sawFailedCreate() bool {
@@ -74,7 +87,7 @@ func (c clusterCreate) finishFailedTakeover(ctx context.Context, h heldCluster, 
 	}
 	h.uid = c.observed.uid
 	live := h.readFailed(ctx)
-	if c.observed.sawFailedCreate() || live.inCreate("") {
+	if c.observed.sawFailedCreate() || live.inCreate("") || live.neverLeftItsCreate() {
 		failed := createVerdict{state: failedState}
 		addFailedCreateError(&failed.diagnostics, nameCluster, h.id, v.failure)
 		return failed

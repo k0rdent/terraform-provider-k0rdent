@@ -35,6 +35,8 @@ type replacementMark struct {
 	// SSH users are part of it.
 	Settings string `json:"settings,omitempty"`
 	Users    bool   `json:"users,omitempty"`
+	// Releases has the pool of each host that the takeover releases.
+	Releases map[string]string `json:"releases,omitempty"`
 	// Refused is why the create doesn't take that object over.
 	Refused createRefusal `json:"refused"`
 	// Unfit is why the platform would refuse the create itself.
@@ -95,6 +97,8 @@ type nameView struct {
 	planTakeover func(context.Context, *plannedCreate, createLookup, *resource.ModifyPlanResponse)
 	// settings is the digest of what takeover compared, as the object has it now.
 	settings func(ctx context.Context, at plannedID, live createLookup, users bool) (string, error)
+	// unreleasable says why the takeover couldn't release these hosts now.
+	unreleasable func(ctx context.Context, at plannedID, live createLookup, hosts map[string]string) (createRefusal, error)
 	// settling reports an object that's still changing.
 	settling func(live createLookup) bool
 }
@@ -204,7 +208,7 @@ func (v nameView) judge(ctx context.Context, mark *replacementMark, req resource
 		if err != nil {
 			return
 		}
-		mark.Settings, mark.Users = digest, p.users
+		mark.Settings, mark.Users, mark.Releases = digest, p.users, p.releases
 	}
 	mark.UID, mark.Token, mark.Failed = live.uid, tokenDigest(live.token), live.state == failedState
 }
@@ -429,7 +433,16 @@ func (v nameView) stops(ctx context.Context, req resource.DeleteRequest, ds *dia
 		v.refuse(own, createRefusal{summary, detail}, ds)
 		return true
 	}
-	why, err := v.inTheWay(ctx, mark, own, rowUIDOf(ctx, req))
+	held := rowUIDOf(ctx, req)
+	changed, err := v.recovered(ctx, mark, held)
+	if err == nil && !changed.none() {
+		ds.AddError(changed.Summary, changed.Detail)
+		return true
+	}
+	var why createRefusal
+	if err == nil {
+		why, err = v.inTheWay(ctx, mark, own, held)
+	}
 	switch {
 	case err != nil:
 		addAdvisedError(ds, fmt.Sprintf("Could not check whether the %s can be replaced", v.kind), fmt.Sprintf(
@@ -473,6 +486,24 @@ func (v nameView) cannotCreate(ctx context.Context, mark replacementMark, next p
 	return v.unmetBy(ctx, next, mark.Needs)
 }
 
+// recovered refuses to delete the row's own object if the plan saw it failed
+// and it has come back since. held is the row's UID.
+func (v nameView) recovered(ctx context.Context, mark replacementMark, held string) (createRefusal, error) {
+	if !mark.Failed || held == "" || mark.UID != held {
+		return createRefusal{}, nil
+	}
+	next := mark.at(v.resourceType)
+	live := v.look(ctx, next)
+	switch {
+	case live.failed():
+		return createRefusal{}, lookupError(live)
+	case !live.found, live.uid != held, live.state == failedState, goingAway(live.state):
+		return createRefusal{}, nil
+	}
+	return createRefusal{fmt.Sprintf("The %s %q isn't `failed` any more", v.kind, next.id),
+		fmt.Sprintf("The platform reports it as `%s`, so it changed since the plan. Nothing was deleted, and the row stays in state. Plan again before deleting it.", live.state)}, nil
+}
+
 // occupied rechecks the destination name immediately before deletion. held is
 // the original object's UID. The same object can appear at the destination
 // because a project's name excludes its region. there is false when creation
@@ -505,7 +536,15 @@ func (v nameView) occupied(ctx context.Context, mark replacementMark, held strin
 	if now != mark.Settings {
 		return true, v.unjudged(next.id, live), nil
 	}
-	return true, createRefusal{}, nil
+	why, err = v.checkReleases(ctx, next, live, mark.Releases)
+	return true, why, err
+}
+
+func (v nameView) checkReleases(ctx context.Context, next plannedID, live createLookup, hosts map[string]string) (createRefusal, error) {
+	if v.unreleasable == nil || len(hosts) == 0 {
+		return createRefusal{}, nil
+	}
+	return v.unreleasable(ctx, next, live, hosts)
 }
 
 // unjudged refuses an object that the plan didn't compare as it is now.

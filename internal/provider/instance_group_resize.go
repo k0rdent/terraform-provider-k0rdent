@@ -20,6 +20,8 @@ import (
 // current host count. A release identifies hosts by IDs that the
 // platform doesn't reuse.
 
+const releaseRefusal = "Could not shrink the instance group"
+
 // groupResize is what one apply sends to move a settled group to its configured sizes.
 type groupResize struct {
 	want    map[string]int64
@@ -160,7 +162,7 @@ func (u groupUpdate) planResize(group *instancegroup.Group, want, prior map[stri
 	}
 	resize.release = steps.release
 	if err := resize.release.checkIdle(); err != nil {
-		diags.AddAttributeError(path.Root(nameGroupReleaseInstances), "Could not shrink the instance group", err.Error())
+		diags.AddAttributeError(path.Root(nameGroupReleaseInstances), releaseRefusal, err.Error())
 		return resize
 	}
 	resize.correct, resize.grow = groupPoolTargets(steps.correct, diags), groupPoolTargets(steps.grow, diags)
@@ -171,7 +173,7 @@ func (u groupUpdate) resizeGroup(resize groupResize) {
 	ctx, resp, g := u.ctx, u.resp, u.group
 	if len(resize.release) != 0 {
 		if err := g.releaseHosts(ctx, resize.release, resize.want); err != nil {
-			addAdvisedError(&resp.Diagnostics, "Could not shrink the instance group", releaseAdvice(err), err)
+			addAdvisedError(&resp.Diagnostics, releaseRefusal, releaseAdvice(err), err)
 			return
 		}
 	}

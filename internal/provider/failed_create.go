@@ -23,6 +23,10 @@ func planFailedCreate(ctx context.Context, req resource.ModifyPlanRequest, resp 
 		return // The second plan of a replacement keeps the mark of the first.
 	}
 	resp.Diagnostics.Append(replacesFailedKey.clear(ctx, resp.Private)...)
+	if proven && resp.Plan.Raw.IsNull() && deletesReplaced(ctx) && priorState(ctx, req.State) == failedState {
+		// The delete half of a create_before_destroy replacement got no mark.
+		resp.Diagnostics.Append(replacesFailedKey.set(ctx, resp.Private, true)...)
+	}
 	if !proven || resp.Plan.Raw.IsNull() || resp.Diagnostics.HasError() {
 		return
 	}
@@ -52,12 +56,16 @@ func (o scopedOps[M, B]) deletable(ctx context.Context, private privateState) fu
 // failed during another operation, such as deletion.
 func (o scopedOps[M, B]) stillFailedCreate(ctx context.Context, private privateState, body B) error {
 	if state, _ := o.states.state(body); state != failedState {
-		return errors.New("the " + o.states.name + " isn't `failed` any more, so it changed since the plan. Nothing was deleted. Plan again")
+		return errNoLongerFailed(o.states.name)
 	}
 	if o.sameFailure != nil && !o.sameFailure(ctx, private, body) {
 		return errors.New("the " + o.states.name + " is `failed`, but no longer because of its create, so it changed since the plan. Nothing was deleted. Plan again")
 	}
 	return nil
+}
+
+func errNoLongerFailed(kind string) error {
+	return errors.New("the " + kind + " isn't `failed` any more, so it changed since the plan. Nothing was deleted. Plan again")
 }
 
 // unfinishedFailureKey marks a failed object whose create this state never saw

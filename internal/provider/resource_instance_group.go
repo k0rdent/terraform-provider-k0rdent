@@ -297,6 +297,7 @@ func (r *instanceGroupResource) names() nameView {
 		return plannedString(ctx, plan, nameClusterType)
 	}
 	v.unmetAtApply = r.meta.unmetClusterType
+	v.unreleasable = r.unreleasable
 	return comparing(v, instanceGroupStates, comparison[instancegroup.Group]{r.refusesTakeover, r.takeoverSettings})
 }
 
@@ -347,10 +348,31 @@ func (r *instanceGroupResource) refusesResize(ctx context.Context, p *plannedCre
 			p.open = true
 			return
 		}
-		u.planResize(got, sizes, before, names)
+		p.releases = u.planResize(got, sizes, before, names).release.pools()
 	}
 	ds.Append(resp.Diagnostics.Errors()...)
 	ds.Append(refusePoolBounds(ctx, r.meta, at.region, got.ClusterType, poolResizeCounts{want: counts, have: before}, "size", false)...)
+}
+
+// unreleasable reads the hosts again that a takeover releases. One can have
+// started to run since the plan.
+func (r *instanceGroupResource) unreleasable(ctx context.Context, at plannedID, live createLookup, hosts map[string]string) (createRefusal, error) {
+	got, isKind := live.object.(*instancegroup.Group)
+	if !isKind || got == nil {
+		return createRefusal{}, errMissingProof
+	}
+	present, err := r.group(at.target(), deleteIdentity{id: at.id, uid: live.uid}).presentHosts(ctx, got, hosts)
+	if err != nil {
+		return createRefusal{}, err
+	}
+	return refusedRelease(present.checkIdle()), nil
+}
+
+func refusedRelease(busy error) createRefusal {
+	if busy == nil {
+		return createRefusal{}
+	}
+	return createRefusal{releaseRefusal, busy.Error()}
 }
 
 func (r *instanceGroupResource) takeoverSettings(ctx context.Context, _ plannedID, got *instancegroup.Group, users bool) (any, error) {

@@ -51,6 +51,17 @@ type failedCreateCase struct {
 func failedCreateCases() []failedCreateCase {
 	return []failedCreateCase{
 		{name: "the next apply replaces it", run: replacesTheFailedCreate},
+		{name: "its end was recorded again", kinds: []string{ownership.Cluster}, run: func(w *ownedWorld) {
+			recordsTheEndAgain(w)
+			replacesTheFailedCreate(w)
+		}},
+		{name: "destroyed after its end was recorded again", kinds: []string{ownership.Cluster}, run: func(w *ownedWorld) {
+			recordsTheEndAgain(w)
+			w.cell.Command = ownership.Destroy
+			if done := w.step(); done.failed() || done.row != nil || w.sent() != "delete" {
+				w.t.Errorf("the destroy left a row (%t) or sent %q: %q %q", done.row != nil, w.sent(), done.planErrs, done.applyErrs)
+			}
+		}},
 		{name: "it came back after the plan", run: sparesARepairedObject},
 		{name: "it failed again after the plan", kinds: []string{ownership.InstanceGroup, ownership.Subnet}, run: sparesALaterFailure},
 		{name: "destroyed after it came back", run: destroysARepairedObject},
@@ -360,34 +371,67 @@ func TestThePlanOfAFailingCreateDoesNotLookAtTheClock(t *testing.T) {
 	}
 }
 
-// TestAnotherFailureOfTheSameClusterIsNotReplaced checks that an execution,
-// completion time, and outcome identify only the original create failure. The
-// cluster may have served workloads before failing again.
+// recordsTheEndAgain saves the failure in the row. Then the platform records a
+// later end of the same create, as it does when a run that its watchdog gave up
+// on really ends.
+func recordsTheEndAgain(w *ownedWorld) {
+	w.t.Helper()
+	done := w.core().refreshOnly(w.row)
+	if done.failed() {
+		w.t.Fatalf("setup: the refresh failed: %q", done.planErrs)
+	}
+	w.row = done.row
+	if err := checkHeldCreateRecord(w.row.private, "failed", w.uid); err != nil {
+		w.t.Fatalf("setup: the refresh saved no proof: %v", err)
+	}
+	w.p.showAs(w.uid, func(o map[string]any) {
+		if operation, has := o["operation"].(map[string]any); has {
+			movesTheEnd(w.t, operation, time.Microsecond)
+		}
+	})
+}
+
+func movesTheEnd(t *testing.T, operation map[string]any, by time.Duration) {
+	t.Helper()
+	text, ended := operation["completedAt"].(string)
+	if !ended {
+		return // A later operation runs.
+	}
+	completed, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		t.Errorf("the operation has no usable end: %v", operation)
+	}
+	operation["completedAt"] = completed.Add(by).Format(time.RFC3339Nano)
+}
+
+// TestAnotherFailureOfTheSameClusterIsNotReplaced checks that another
+// execution, another outcome or an earlier end isn't taken for the create
+// failure in the row. The cluster may have served workloads before it failed
+// that way.
 func TestAnotherFailureOfTheSameClusterIsNotReplaced(t *testing.T) {
 	t.Parallel()
+	const cancelledLater = "the same execution ended again, cancelled"
 	for _, tc := range []struct {
 		name string
 		// recorded has the proof in the row before the operation changes. An
 		// import has none, so its refresh asks for the stages of a create.
 		recorded bool
-		change   func(t *testing.T, operation map[string]any)
+		change   func(t *testing.T, object, operation map[string]any)
 	}{
-		{"the same execution ended again", true, func(t *testing.T, operation map[string]any) {
+		{"the same execution ended earlier", true, func(t *testing.T, _, operation map[string]any) {
 			t.Helper()
-			text, ended := operation["completedAt"].(string)
-			if !ended {
-				return // A later operation runs.
-			}
-			completed, err := time.Parse(time.RFC3339Nano, text)
-			if err != nil {
-				t.Errorf("the operation has no usable end: %v", operation)
-			}
-			operation["completedAt"] = completed.Add(time.Microsecond).Format(time.RFC3339Nano)
+			movesTheEnd(t, operation, -time.Microsecond)
 		}},
-		{"the same execution was cancelled", true, func(_ *testing.T, operation map[string]any) {
+		{"the same execution was cancelled", true, func(_ *testing.T, _, operation map[string]any) {
 			operation["status"] = string(k0rdent.OperationStatusCancelled)
 		}},
-		{"the stages are of another execution", false, func(_ *testing.T, operation map[string]any) {
+		{cancelledLater, true, func(t *testing.T, object, operation map[string]any) {
+			t.Helper()
+			object["stateReason"] = string(k0rdent.StateReasonCANCELLED)
+			operation["status"] = string(k0rdent.OperationStatusCancelled)
+			movesTheEnd(t, operation, time.Microsecond)
+		}},
+		{"the stages are of another execution", false, func(_ *testing.T, _, operation map[string]any) {
 			if _, staged := operation["stages"]; staged {
 				operation["executionId"] = "another-execution"
 			}
@@ -405,15 +449,17 @@ func TestAnotherFailureOfTheSameClusterIsNotReplaced(t *testing.T) {
 			}
 			w.p.showAs(w.uid, func(o map[string]any) {
 				if operation, has := o["operation"].(map[string]any); has {
-					tc.change(t, operation)
+					tc.change(t, o, operation)
 				}
 			})
 			if !tc.recorded {
 				w.row = w.imported()
 			}
 			done := w.step()
-			if done.action == coreReplace || w.sent() != "" || len(done.applyErrs) == 0 {
-				t.Errorf("want an apply that fails and sends nothing, it plans %q and sends %q: %q %q", done.action, w.sent(), done.planErrs, done.applyErrs)
+			// A cancelled operation is final, so its apply has nothing to wait for.
+			fails := tc.name != cancelledLater
+			if done.action == coreReplace || w.sent() != "" || fails != (len(done.applyErrs) > 0) {
+				t.Errorf("want an apply that sends nothing and fails (%t), it plans %q and sends %q: %q %q", fails, done.action, w.sent(), done.planErrs, done.applyErrs)
 			}
 			w.keeps(w.uid)
 		})

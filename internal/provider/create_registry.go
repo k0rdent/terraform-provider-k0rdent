@@ -17,6 +17,8 @@ type createRegistry struct {
 
 	mu   sync.Mutex
 	meta *Meta
+	// creates has the resource types that this apply made an object of.
+	creates map[string]bool
 }
 
 // WrapProtocolServer is the final boundary for provider diagnostics, and
@@ -45,6 +47,22 @@ func (s *registeringServer) ApplyResourceChange(ctx context.Context, req *tfprot
 	return resp, err
 }
 
+func (s *registeringServer) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
+	return s.redactingProtocolServer.PlanResourceChange(s.creates.planning(ctx, req.TypeName), req)
+}
+
+// planning marks the plan of a resource type that this apply made an object of.
+// Terraform plans the delete of a deposed copy again after the create that
+// replaces it.
+func (c *createRegistry) planning(ctx context.Context, typeName string) context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.creates[typeName] {
+		return ctx
+	}
+	return replacing(ctx)
+}
+
 type createRegistryKey struct{}
 
 func (c *createRegistry) context(ctx context.Context) context.Context {
@@ -57,7 +75,7 @@ func registerCreatesOf(ctx context.Context, meta *Meta) {
 	if c, ok := ctx.Value(createRegistryKey{}).(*createRegistry); ok {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		c.meta = meta
+		c.meta, c.creates = meta, map[string]bool{}
 	}
 }
 
@@ -70,6 +88,9 @@ func (c *createRegistry) configured() *Meta {
 // start registers the create in req. The function it returns ends the search,
 // unless the create has already settled it.
 func (c *createRegistry) start(ctx context.Context, server tfprotov6.ProviderServer, req *tfprotov6.ApplyResourceChangeRequest) (context.Context, func(*tfprotov6.ApplyResourceChangeResponse)) {
+	if isNull(req.PriorState) && !isNull(req.PlannedState) {
+		c.made(req.TypeName)
+	}
 	meta := c.configured()
 	uid := ""
 	if meta != nil && meta.takeovers != nil {
@@ -87,6 +108,14 @@ func (c *createRegistry) start(ctx context.Context, server tfprotov6.ProviderSer
 			return
 		}
 		looks.end()
+	}
+}
+
+func (c *createRegistry) made(typeName string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.creates != nil {
+		c.creates[typeName] = true
 	}
 }
 

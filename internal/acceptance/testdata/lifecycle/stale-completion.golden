@@ -165,6 +165,7 @@ state:
 == terraform apply retry.tfplan
 exit 1
 requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion -> 200
   GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion -> 200
 output:
