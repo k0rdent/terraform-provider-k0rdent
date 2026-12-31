@@ -725,6 +725,12 @@ func TestClusterCreateModelReplay(t *testing.T) {
 	window := ProvisionalFailureWindow
 	ProvisionalFailureWindow = 2 * time.Second
 	t.Cleanup(func() { ProvisionalFailureWindow = window })
+	// The model's Lookup is one read. The window for a create to show up after a
+	// lost answer polls the ID more often the longer it is, so it's shut here and
+	// awaitVisible reads once.
+	visible := createVisibilityWindow
+	createVisibilityWindow = 0
+	t.Cleanup(func() { createVisibilityWindow = visible })
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

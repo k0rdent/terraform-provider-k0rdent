@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -255,9 +256,17 @@ func recordPlan(plan tfsdk.Plan, state *tfsdk.State) diag.Diagnostics {
 	return diags
 }
 
-func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error, l *createLookup) {
-	detail := fmt.Sprintf("The create for %s %q got no answer: %s", c.kind, c.key.id, sendErr)
-	if l != nil {
+func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, unanswered, sendErr error, l *createLookup) {
+	detail := fmt.Sprintf("The create for %s %q got no answer: %s", c.kind, c.key.id, cmp.Or(unanswered, sendErr))
+	second := secondCreateOf(unanswered, sendErr)
+	if second != secondNotTried {
+		detail += "\n\n" + second.said(sendErr)
+	}
+	switch {
+	case l == nil:
+	case l.absent():
+		detail += "\n\n" + c.unseenDetail(second)
+	default:
 		detail += fmt.Sprintf("\n\nReading %q back to see whether it landed failed too: %s",
 			c.key.id, lookupErrorText(*l))
 	}
@@ -273,6 +282,19 @@ func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error,
 			"and may name a %s this state does not manage. The next plan reads it, and gives the `adopt_uid` line if it's there.", c.key.id, c.kind)
 	}
 	diags.AddError(fmt.Sprintf("Could not confirm the %s was created", c.kind), redactDiagnosticText(detail))
+}
+
+// unseenDetail says what was done about a create that wasn't found.
+func (c convergingCreate) unseenDetail(second secondCreate) string {
+	switch second {
+	case secondNotSent:
+		return fmt.Sprintf("Reading %q back found nothing. The platform may still have accepted the first create.", c.key.id)
+	case secondRefused:
+		return fmt.Sprintf("Reading %q back found nothing, before and after it was sent again. The platform may still have accepted the first one.", c.key.id)
+	case secondUnclear:
+		return fmt.Sprintf("Reading %q back found nothing, before and after it was sent again. The platform may still have accepted one of them.", c.key.id)
+	}
+	return fmt.Sprintf("Reading %q back found nothing. The platform may still have accepted the create, so the provider didn't send it again.", c.key.id)
 }
 
 // matchesClaimedCreate checks an object being taken over. A kind without tags

@@ -67,6 +67,9 @@ type createdAs struct {
 	id, uid string
 	// claimed is set for an object that an earlier run can have made.
 	claimed bool
+	// lookUntil is set for an object that only the read after a stop proved. It's
+	// when the reads after that stop have to end.
+	lookUntil time.Time
 }
 
 type convergingCreate struct {
@@ -86,6 +89,7 @@ type convergingCreate struct {
 	waitDeleting   func(ctx context.Context, id string) error
 	timeoutID      func(resp *http.Response, body []byte) string
 	busy           *busyRetry
+	freed          *freedRetry
 	retryOn        []string
 	retryWait      waitConfig
 	sleep          func(context.Context, time.Duration) error
@@ -97,6 +101,14 @@ type createSubmission struct {
 	c           convergingCreate
 	diags       diag.Diagnostics
 	lost, raced int
+	// unanswered is why the first send may have made the object unseen. It's
+	// set once the create was sent again after that.
+	unanswered error
+	// open is the last answer that leaves open whether its create made the
+	// object, nil if there was none.
+	open *createAnswer
+	// unclear is the error that unconfirmed last reported.
+	unclear error
 }
 
 type createEnd struct {

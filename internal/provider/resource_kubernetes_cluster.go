@@ -172,7 +172,8 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	record := loadCreateRecord(ctx, req.Private, h.uid)
 	ctx = clusterDeleteContext(ctx, h, heldPin(ctx, req.Private, h.target, h.id, h.uid), record, replacesFailed(ctx, req.Private))
 	d := &clusterDelete{r: r, h: h, onBusy: destroyBusyOf(state.OnDestroyBusy), keep: record.recoversUnattended(state.OnCreateTimeout),
-		mark: record, diags: &resp.Diagnostics}
+		mark: record, waitOnly: state.State.ValueString() == stateDeleting && record.failed(),
+		diags: &resp.Diagnostics, freed: freedCapacity{kind: nameCluster, region: target.region, project: target.project, amounts: state.freedAmounts(ctx)}}
 	d.destroy(ctx)
 }
 
@@ -202,6 +203,9 @@ func (d *clusterDelete) destroy(ctx context.Context) {
 		return
 	}
 	err = r.waitForDeleted(ctx, h)
+	if err == nil || errors.Is(err, errHeldClusterGone) {
+		r.meta.freed.add(d.freed)
+	}
 	var another anotherObject
 	switch {
 	case errors.Is(err, errHeldClusterGone):

@@ -66,6 +66,7 @@ func (r *fileStoreResource) createScoped(ctx context.Context, target clusterTarg
 			return l
 		})
 	}
+	create.retryWait = r.meta.Wait
 	create.timeoutID = timeoutMetadataID("fileStoreId")
 	finish := newCreateFinish(target, plan, fileStoreProvisioning, func(ctx context.Context, target clusterTarget, id, what string) error {
 		return r.waitForSettled(ctx, target, id, what, held)

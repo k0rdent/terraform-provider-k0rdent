@@ -88,6 +88,11 @@ func (r *clusterResource) planClusterRecovery(ctx context.Context, req resource.
 	case creatingState:
 		planClusterWait(ctx, req, resp, creatingState)
 		return
+	case stateDeleting:
+		if record.failed() {
+			r.planVerdict(ctx, req, resp, createVerdict{replace: true}, true)
+		}
+		return
 	case "":
 		var state clusterModel
 		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)

@@ -257,3 +257,14 @@ func boundRef(m clusterModel) string {
 	}
 	return m.ClusterType.ValueString()
 }
+
+// freedAmounts is the quota the cluster gives back once it's gone.
+func (m clusterModel) freedAmounts(ctx context.Context) map[string]int64 {
+	var pools map[string]clusterNodePoolModel
+	m.NodePool.ElementsAs(ctx, &pools, false)
+	var nodes int64
+	for _, p := range pools {
+		nodes += p.NodeCount.ValueInt64()
+	}
+	return map[string]int64{quotaNodes: nodes, quotaStorage: m.StorageCeilingGiB.ValueInt64()}
+}

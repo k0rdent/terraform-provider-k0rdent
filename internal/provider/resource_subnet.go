@@ -301,6 +301,7 @@ func (r *subnetResource) createScoped(ctx context.Context, target clusterTarget,
 	importID := nestedScopedImportID(target, networkID)
 	held := &heldAnswer[network.Subnet]{}
 	create := subnetStates.newCreate(operationCreateSubnet, key, importID)
+	create.retryWait = r.meta.Wait
 	create.place = place
 	create.waitDeleting = func(ctx context.Context, id string) error {
 		return subnetStates.awaitNameFree(ctx, r.meta.Wait, r.reader(target, networkID, id))

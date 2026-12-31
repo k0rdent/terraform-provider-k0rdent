@@ -868,7 +868,8 @@ func TestATimedOutCreateKeepsTheDestroySettings(t *testing.T) {
 }
 
 // A configured id isn't enough to record a create whose answer never arrived:
-// it may name a cluster this state has never managed.
+// it may name a cluster this state has never managed. The provider reads the id
+// once more, and the cluster there doesn't show that this create made it.
 func TestATimeoutBeforeTheCreateAnswerRecordsNothing(t *testing.T) {
 	ctx := newTestDeadline(t)
 	release := make(chan struct{})
@@ -880,8 +881,10 @@ func TestATimeoutBeforeTheCreateAnswerRecordsNothing(t *testing.T) {
 			return
 		}
 		if r.Method != http.MethodPost {
-			t.Errorf("request after the unanswered POST: %s %s", r.Method, r.URL.Path)
-			writeJSON(w, map[string]any{"id": "c1", "state": "creating"})
+			if r.Method != http.MethodGet {
+				t.Errorf("request after the unanswered POST: %s %s", r.Method, r.URL.Path)
+			}
+			writeJSON(w, map[string]any{"id": "c1", "uid": "11111111-2222-4333-8444-555555555555", "state": "creating"})
 			return
 		}
 		posted.Store(true)
@@ -902,7 +905,7 @@ func TestATimeoutBeforeTheCreateAnswerRecordsNothing(t *testing.T) {
 		t.Errorf("id in state = %q, want nothing recorded", stateAttr(t, resp.State, "id"))
 	}
 	text := diagText(resp.Diagnostics)
-	for _, want := range []string{"got no answer", "Nothing is recorded in state", "The next plan reads it, and gives the `adopt_uid` line"} {
+	for _, want := range []string{"lost its answer", "adopt_uid", "11111111-2222-4333-8444-555555555555"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic does not say %q:\n%s", want, text)
 		}

@@ -40,7 +40,6 @@ func (r *vpcSecurityGroupsResource) scopedOps() scopedOps[vpcSecurityGroupsModel
 func (r *vpcSecurityGroupsResource) apply(ctx context.Context, op scopedOperation, result bindingApplyState,
 	prior *vpcSecurityGroupsModel, previous privateState) {
 	private, diags := result.private, result.diagnostics
-	const action = "attach the security groups to the VPC"
 	var plan vpcSecurityGroupsModel
 	ctx, cancel, target, ok := r.scopedOps().begin(ctx, op, &plan, diags)
 	if !ok {
@@ -59,8 +58,15 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, op scopedOperatio
 	}
 	if pending, _ := bindingRenderKey.get(ctx, private); pending {
 		watch, held := startWatch()
-		if watch == nil || !r.resumeBindingRender(ctx, plan, result, watch, held) {
+		if watch == nil {
 			return
+		}
+		settled, proceed := r.resumeBindingRender(ctx, plan, result, watch, held)
+		if !proceed {
+			return
+		}
+		if prior != nil {
+			prior = &settled
 		}
 	}
 
@@ -78,27 +84,34 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, op scopedOperatio
 	if watch == nil {
 		return
 	}
-	repairs, ds := repairedBinding(ctx, prior)
+	from, ds := bindingUpdateOrigin(ctx, prior)
 	diags.Append(ds...)
 	if diags.HasError() {
 		return
 	}
-	sent, token := r.submitBinding(ctx, at, groups, bindingOrigin{updating: prior != nil, repairs: repairs}, watch)
-	if !checkBindingWrite(diags, action, at, sent, uidOf(watch.UID()), prior == nil) {
+	r.writeBinding(ctx, at, groups, from, watch, result, plan)
+}
+
+func (r *vpcSecurityGroupsResource) writeBinding(ctx context.Context, at bindingVPC, groups []string, from bindingOrigin,
+	watch *vpcapi.BindingWatch, result bindingApplyState, plan vpcSecurityGroupsModel) {
+	private, diags := result.private, result.diagnostics
+	const action = "attach the security groups to the VPC"
+	sent, token := r.submitBinding(ctx, at, groups, from, watch)
+	if !checkBindingWrite(diags, action, at, sent, uidOf(watch.UID()), from) {
 		return
 	}
 
 	// The 202 committed the binding, so state records it before the wait.
 	diags.Append(recordUID(ctx, private, uidOf(watch.UID()))...)
 	diags.Append(bindingWriteKey.set(ctx, private, token)...)
-	setPendingBinding(ctx, result, plan, target, sent.groups)
+	setPendingBinding(ctx, result, plan, at.target, sent.groups)
 	diags.Append(bindingRenderKey.set(ctx, private, true)...)
-	diags.Append(bindingTargetKey.set(ctx, private, bindingTarget{VPC: vpc, Groups: groups})...)
+	diags.Append(bindingTargetKey.set(ctx, private, bindingTarget{VPC: at.id, Groups: groups})...)
 	if diags.HasError() {
 		return
 	}
 
-	r.finishBindingApply(ctx, plan, result, watch, prior == nil)
+	r.finishBindingApply(ctx, plan, result, watch, !from.updating)
 }
 
 func (r *vpcSecurityGroupsResource) confirmBindingUpdate(ctx context.Context, target clusterTarget,
@@ -142,11 +155,10 @@ func (r *vpcSecurityGroupsResource) finishBindingApply(ctx context.Context, plan
 	}
 }
 
-// repairedBinding is the list a failed binding was left with. A repair sends
-// it again, so the VPC must still hold it.
-func repairedBinding(ctx context.Context, prior *vpcSecurityGroupsModel) ([]string, diag.Diagnostics) {
-	if prior == nil || prior.State.ValueString() != failedState {
-		return nil, nil
+func bindingUpdateOrigin(ctx context.Context, prior *vpcSecurityGroupsModel) (bindingOrigin, diag.Diagnostics) {
+	if prior == nil {
+		return bindingOrigin{}, nil
 	}
-	return lastReadBinding(ctx, *prior)
+	groups, diags := lastReadBinding(ctx, *prior)
+	return bindingOrigin{updating: true, repairing: prior.State.ValueString() == failedState, lastRead: groups}, diags
 }

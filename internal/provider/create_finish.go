@@ -44,7 +44,13 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, recor
 		if made.uid == "" {
 			return f.takeOverNamed(ctx, create, made, recording)
 		}
-		return f.takeOver(ctx, create, made, recording)
+		if !made.keptAtStop(ctx, f.keepOnTimeout, f.matchesAtStop(made)) {
+			return f.takeOver(ctx, create, made, recording)
+		}
+		if !recording.taken.take(ctx, made.uid, recording.private, diags) {
+			addDeletedElsewhere(create.kind, made.id, diags)
+			return none, false
+		}
 	}
 	return f.finish(ctx, create, made, recording)
 }

@@ -16,7 +16,7 @@ import (
 )
 
 func (r *vpcSecurityGroupsResource) resumeBindingRender(ctx context.Context, plan vpcSecurityGroupsModel,
-	result bindingApplyState, watch *vpcapi.BindingWatch, held string) bool {
+	result bindingApplyState, watch *vpcapi.BindingWatch, held string) (vpcSecurityGroupsModel, bool) {
 	dst, private, diags := result.state, result.private, result.diagnostics
 	accepted, known := bindingTargetKey.get(ctx, private)
 	expected := plan
@@ -27,7 +27,7 @@ func (r *vpcSecurityGroupsResource) resumeBindingRender(ctx context.Context, pla
 	// observation to what the POST requested, before considering an edit.
 	out, found := r.waitForRender(ctx, expected, watch, false, diags)
 	if !found {
-		return false
+		return out, false
 	}
 	if known {
 		expected.VPC = types.StringValue(accepted.VPC)
@@ -39,11 +39,11 @@ func (r *vpcSecurityGroupsResource) resumeBindingRender(ctx context.Context, pla
 			diags.Append(bindingRenderKey.clear(ctx, private)...)
 			diags.Append(dst.Set(ctx, &out)...)
 		}
-		return false
+		return out, false
 	}
 	diags.Append(clearBindingRender(ctx, private)...)
 	diags.Append(dst.Set(ctx, &out)...)
-	return !plan.SecurityGroups.Equal(out.SecurityGroups) && !diags.HasError()
+	return out, !plan.SecurityGroups.Equal(out.SecurityGroups) && !diags.HasError()
 }
 
 // lookBeforeBinding reads the VPC before the first write and returns a watch
@@ -93,11 +93,10 @@ func (r *vpcSecurityGroupsResource) lookBeforeBinding(ctx context.Context, at bi
 	return watch
 }
 
-// bindingOrigin says what an update of a binding starts from. repairs is the
-// list a failed one left behind.
 type bindingOrigin struct {
-	updating bool
-	repairs  []string
+	updating  bool
+	repairing bool
+	lastRead  []string
 }
 
 func (r *vpcSecurityGroupsResource) submitBinding(ctx context.Context, at bindingVPC,
@@ -105,7 +104,10 @@ func (r *vpcSecurityGroupsResource) submitBinding(ctx context.Context, at bindin
 	target, vpc := at.target, at.id
 	identity := deleteIdentity{id: vpc, uid: uidOf(watch.UID())}
 	owned := vpcStates.deleteTarget(identity, r.bindingReader(target, vpc, from.updating))
-	owned.same = sameBinding(from.repairs)
+	owned.same = sameBinding(from.lastRead)
+	if from.updating && owned.same == nil {
+		owned.same = trackBindingBeforeUpdate()
+	}
 	verify := verifyBinding(owned)
 	check := bindingCheck{write: verify, resend: verify}
 	if !from.updating {
@@ -115,25 +117,25 @@ func (r *vpcSecurityGroupsResource) submitBinding(ctx context.Context, at bindin
 	ledger := vpcBindingsOf(r.meta)
 	release := ledger.hold(target, vpc)
 	defer release()
-	sent := r.sendBinding(ctx, at, groups, watch, check)
+	sent := r.recoverBinding(ctx, groups, watch, r.sendBinding(ctx, at, groups, watch, check), from.updating)
 	if sent.accepted && r.afterBindingWrite != nil {
 		r.afterBindingWrite()
 	}
 	return sent, sent.remember(ledger, target, vpc)
 }
 
-func checkBindingWrite(diags *diag.Diagnostics, action apiCall, at bindingVPC, sent bindingSubmission, expectedUID string, creating bool) bool {
+func checkBindingWrite(diags *diag.Diagnostics, action apiCall, at bindingVPC, sent bindingSubmission, expectedUID string, from bindingOrigin) bool {
 	target, vpc := at.target, at.id
 	err := sent.answer.err
 	if sent.accepted && (sent.receiptUID != nil || sent.groups != nil) {
 		err = (deleteIdentity{id: vpc, uid: expectedUID}).check("VPC", uidOf(sent.receiptUID))
 	}
-	if creating && at.reportNotBound(diags, sent, err) {
+	if !from.updating && at.reportNotBound(diags, sent, err) {
 		return false
 	}
 	var stale changedBindingError
 	if errors.As(err, &stale) {
-		addStaleRepair(diags, vpcStates.name, vpc)
+		reportBindingUpdateChange(diags, vpc, from.repairing, sent.posted)
 		return false
 	}
 	var changed anotherObject
@@ -145,6 +147,20 @@ func checkBindingWrite(diags *diag.Diagnostics, action apiCall, at bindingVPC, s
 	return sent.admitted(diags, action, func(answer sdkHTTPAnswer) {
 		reportBindingWriteRefusal(diags, action, target, vpc, answer)
 	})
+}
+
+func reportBindingUpdateChange(diags *diag.Diagnostics, vpc string, repairing, posted bool) {
+	const next = "Check which groups are attached and include any you want to keep in your configuration. " +
+		"Then run `terraform plan -out=vpc-binding.tfplan` and `terraform apply vpc-binding.tfplan`."
+	switch {
+	case posted:
+		diags.AddError("The VPC's security groups changed before the update could be retried",
+			"The provider already sent an update request. A later read showed different groups, so the provider stopped before sending another update. "+next)
+	case repairing:
+		addStaleRepair(diags, vpcStates.name, vpc)
+	default:
+		diags.AddError("The VPC's security groups differ from the last read", "No update was sent. "+next)
+	}
 }
 
 func setPendingBinding(ctx context.Context, result bindingApplyState, plan vpcSecurityGroupsModel, target clusterTarget, groups []string) {

@@ -59,6 +59,7 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 	importID := func(id string) string { return org + "/" + id }
 	var got *k0rdent.Project
 	create := projectStates.newCreate(operationCreateProjectInOrg, key, importID)
+	create.retryWait = r.meta.Wait
 	create.place = place
 	create.waitDeleting = func(ctx context.Context, id string) error {
 		return projectStates.awaitNameFree(ctx, r.meta.Wait, r.reader(org, id))

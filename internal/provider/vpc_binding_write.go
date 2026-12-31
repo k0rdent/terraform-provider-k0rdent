@@ -128,6 +128,20 @@ func sameBinding(lastRead []string) func(vpcapi.BindingObservation) error {
 	}
 }
 
+// If state recorded no group list, use the first writable read under the lock.
+func trackBindingBeforeUpdate() func(vpcapi.BindingObservation) error {
+	var compare func(vpcapi.BindingObservation) error
+	return func(current vpcapi.BindingObservation) error {
+		if compare != nil {
+			return compare(current)
+		}
+		if state, _ := current.LifecycleState(); takesBinding(state) {
+			compare = sameBinding(current.Groups)
+		}
+		return nil
+	}
+}
+
 func warnChangedBinding(diags *diag.Diagnostics, vpc string, live, lastRead []string) {
 	diags.AddWarning(
 		"Left a binding this resource no longer holds",

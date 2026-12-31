@@ -56,7 +56,7 @@ func TestAnUnconfirmedCreateSaysHowTheNextRunFindsIt(t *testing.T) {
 	} {
 		c := convergingCreate{kind: nameProject, key: tc.key, importID: func(id string) string { return "org/" + id }}
 		var ds diag.Diagnostics
-		c.addUnconfirmed(&ds, errors.New("lost"), &createLookup{err: errors.New("unreadable")})
+		c.addUnconfirmed(&ds, nil, errors.New("lost"), &createLookup{err: errors.New("unreadable")})
 		text := diagText(ds)
 		containsAll(t, name, text, "Nothing is recorded", tc.key.id, tc.says)
 		if strings.Contains(text, tc.silence) {

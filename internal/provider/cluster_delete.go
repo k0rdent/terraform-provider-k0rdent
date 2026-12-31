@@ -41,7 +41,7 @@ func (d *clusterDelete) observe(_ context.Context, a clusterAnswer) (clusterNow,
 		return clusterNow{}, nil
 	}
 	now := a.snapshot()
-	if d.mark.failed() && (a.kind != clusterSame || !d.mark.matchesOperation(now)) {
+	if d.mark.failed() && !d.waitOnly && (a.kind != clusterSame || !d.mark.matchesOperation(now)) {
 		return clusterNow{}, errors.New("the cluster changed since the plan. Plan again before deleting it")
 	}
 	switch a.kind {
@@ -74,6 +74,11 @@ func (d *clusterDelete) preread(ctx context.Context) deleteNext {
 		tflog.Info(ctx, "the cluster is already being deleted, so that delete is waited out rather than sent again",
 			map[string]any{nameCluster: d.h.id})
 		return deleteNextWait
+	case d.waitOnly:
+		d.diags.AddError("The cluster is no longer deleting",
+			"Nothing was sent, and the row stays in state. Run `terraform plan` to check the cluster again. "+
+				"To remove it without creating a replacement, run `terraform destroy`.")
+		return deleteNextStop
 	}
 	return deleteNextAsk
 }

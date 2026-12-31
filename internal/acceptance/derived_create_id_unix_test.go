@@ -261,6 +261,29 @@ func checkMadeUpName(t *testing.T, tc generatedCreateCase, mode string) {
 	requireGoneFromFake(t, tc.collection+"/"+second)
 }
 
+// Nothing records a made-up name before the row is saved, so the next run can't
+// find the object of a killed one. The guide says so. A `create_token` or an
+// `id` protects against it, which other tests check.
+func TestAccGeneratedCreate_AKilledCreateIsLostWithoutAToken(t *testing.T) {
+	fakeOnly(t, "it kills Terraform after the fake admits a create")
+	t.Parallel()
+	const marker = "acc-made-up-killed"
+	c := newCLIRun(t)
+	collection := generatedProjectPath + accProject + "/networking/networks"
+	recorder, admitted := recordGeneratedCreates(t, c, collection)
+	c.write(generatedCreateConfig(networkType, marker, generatedNetworkFabric, false))
+	lost := killGeneratedCreate(t, c, recorder, admitted, collection)
+	requireNoManagedState(t, c)
+	c.must("apply", "-auto-approve")
+	assertGeneratedObjects(t, collection, marker, []string{lost, admitted.idAt(t, 1)})
+	c.must("destroy", "-auto-approve")
+	assertGeneratedObjects(t, collection, marker, []string{lost})
+	// Nobody read the lost network, and the fake settles it only when read.
+	for range 10 {
+		sendFake(t, http.MethodGet, collection+"/"+lost, "")
+	}
+}
+
 // requireGoneFromFake also passes if the destroy took the object's parent.
 func requireGoneFromFake(t *testing.T, api string) {
 	t.Helper()

@@ -71,6 +71,7 @@ func (r *securityGroupResource) createScoped(ctx context.Context, target cluster
 	held := &heldAnswer[securitygroup.Group]{}
 	create := securityGroupStates.newCreate("createSecurityGroup", key, importID)
 	create.place = scope
+	create.retryWait = r.meta.Wait
 	create.useSDK = true
 	create.waitDeleting = func(ctx context.Context, id string) error {
 		return securityGroupStates.awaitNameFree(ctx, r.meta.Wait, securityGroupReader(r.meta, target, id))

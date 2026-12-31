@@ -267,7 +267,9 @@ peering, file store, or project can leave out `id` when it has a
 `create_token`. The provider then derives the same ID from the token on every
 retry. If you omit both `id` and `create_token`, the provider generates a random ID. If a run is
 killed before it saves state, the next one can't find that object and makes
-another. Set one of the two if that matters to you.
+another. Nothing tracks the first one then. If the platform accepted the create, apply again with the same
+`create_token` to recover the object. With only an `id`, the next apply
+stops at the object and gives the `adopt_uid` line that takes it over.
 
 An instance group and a webhook subscription have no `create_token`. After a
 lost state, they need `adopt_uid`.

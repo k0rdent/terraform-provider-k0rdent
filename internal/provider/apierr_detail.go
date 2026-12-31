@@ -44,6 +44,9 @@ func apiErrorDetailNext(apiErr *k0rdent.APIError, next string) string {
 		fmt.Fprintf(&b, "\n\nAttempt %d failed without a complete response.", apiErr.LastIncompleteAttempt)
 	}
 	switch {
+	case apiErr.Envelope == k0rdent.EnvelopeGateway && apiErr.StatusCode >= http.StatusInternalServerError:
+		b.WriteString("\n\nThe API gateway answered this request. " +
+			"The request may still have reached the service and taken effect.")
 	case apiErr.Envelope == k0rdent.EnvelopeGateway:
 		b.WriteString("\n\nThe API gateway answered this, so the request didn't reach the service. " +
 			"The gateway's answers describe an authentication, authorization or routing decision.")

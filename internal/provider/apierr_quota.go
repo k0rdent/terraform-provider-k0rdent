@@ -8,6 +8,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
+const reasonQuotaExceeded = "QUOTA_EXCEEDED"
+
 type quotaRefusal struct {
 	Dimension    string `json:"dimension"`
 	Requested    int64  `json:"requested"`
@@ -25,7 +27,7 @@ type quotaRefusal struct {
 func quotaRefusals(apiErr *k0rdent.APIError) []quotaRefusal {
 	var out []quotaRefusal
 	for _, d := range apiErr.Details {
-		if d[nameReason] != "QUOTA_EXCEEDED" || d["metadata"] == nil {
+		if d[nameReason] != reasonQuotaExceeded || d["metadata"] == nil {
 			continue
 		}
 		raw, err := json.Marshal(d["metadata"])

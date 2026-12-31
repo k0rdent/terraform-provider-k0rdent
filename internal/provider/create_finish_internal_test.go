@@ -207,6 +207,11 @@ func TestCreateFinish(t *testing.T) {
 			wantOK: true, wantSends: 2, wantWaits: 1, wantReads: 1,
 			wantState: finished,
 		},
+		"a create that never left, and the resend lands": {
+			answers: []createAnswer{{err: errNoConnection}, answerCreated(key.id)}, readFound: true,
+			wantOK: true, wantSends: 2, wantWaits: 1, wantReads: 1,
+			wantState: finished,
+		},
 		// Nothing goes to state, since the ID may name an object this state
 		// never managed. The next apply sends the same ID again.
 		"lost answer that a read cannot settle": {

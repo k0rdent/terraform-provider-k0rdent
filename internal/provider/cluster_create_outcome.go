@@ -22,11 +22,11 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 		return
 	}
 	h := heldCluster{r.meta.Client, target, made.id, cmp.Or(observed.uid, made.uid)}
-	takeover, ok := c.prepareClusterClaim(ctx, h)
+	keep := model.OnCreateTimeout.ValueString() == createTimeoutKeeps
+	takeover, ok := c.prepareClusterClaim(ctx, made, h, keep)
 	if !ok {
 		return
 	}
-	keep := model.OnCreateTimeout.ValueString() == createTimeoutKeeps
 	var reply createEvent = claimedCreateReply{uid: observed.uid}
 	if observed.createdHere {
 		reply = acceptedCreateReply{now: clusterNow{uid: observed.uid}}
@@ -75,8 +75,15 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 }
 
 // prepareClusterClaim confirms ownership before the create is recorded in state.
-func (c clusterCreate) prepareClusterClaim(ctx context.Context, h heldCluster) (takeover, ok bool) {
-	takeover = c.observed.isClaim()
+func (c clusterCreate) prepareClusterClaim(ctx context.Context, made createdAs, h heldCluster, keep bool) (takeover, ok bool) {
+	observed := c.observed
+	if observed.isClaim() && made.keptAtStop(ctx, keep, c.matchesAtStop(h)) {
+		if !c.take(ctx, h) {
+			return false, false
+		}
+		observed.createdHere = true
+	}
+	takeover = observed.isClaim()
 	if takeover && h.uid != "" && (!c.take(ctx, h) || !c.checkClaimInputs(ctx, h)) {
 		return takeover, false
 	}

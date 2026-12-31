@@ -12,7 +12,9 @@ ASSUME /\ Plant \in {"none", "orphan", "duplicate", "convergence", "skip-confirm
        /\ ChangeFails \in BOOLEAN
        /\ CheckPlans \in BOOLEAN
 
-Attempts == 3
+\* A create whose answer may have been lost goes out once more under the same ID
+\* (create_answer_recovery.go#createSubmission.mayResend), so an apply sends it twice.
+Attempts == 2
 OtherUID == 3
 Gone == 4
 Forbidden == 5
@@ -165,7 +167,8 @@ Lookup ==
          [] remaining > 1 -> /\ phase' = "send"
                               /\ remaining' = remaining - 1
                               /\ UNCHANGED <<candidate, takeover>>
-         [] OTHER -> /\ phase' = IF recovery THEN "exhausted" ELSE "stopped"
+         \* The apply fails and records nothing, whichever apply it is.
+         [] OTHER -> /\ phase' = "exhausted"
                      /\ UNCHANGED <<candidate, takeover, remaining>>
     /\ UNCHANGED <<remote, held, recovery, outstanding>>
     /\ UNCHANGED <<readbackUID, plan, priorOutstanding, faults>>
@@ -218,9 +221,10 @@ StartApply(nextPlan) ==
 
 \* The refresh proves a cancelled create at once, so its plan is a replacement and
 \* no wait. A create that failed can still be waited for while the window is open.
+\* The apply after one that ran out of sends starts over the same way.
 Reapply ==
     /\ ~recovery
-    /\ phase = "stopped"
+    /\ phase \in {"stopped", "exhausted"}
     /\ \E nextPlan \in Plans(held, TRUE):
            /\ nextPlan.path = "resume" => remote.state # "cancelled"
            /\ StartApply(nextPlan)

@@ -1825,12 +1825,8 @@ func checkProjectRecoversDerivedID(t *testing.T, contentType, receipt, read stri
 	platform.mu.Lock()
 	defer platform.mu.Unlock()
 	sent := platform.sent
-	wantPosts := 1
-	if read == "first read 404" {
-		wantPosts = 2
-	}
-	if len(sent) != wantPosts || len(slices.Compact(slices.Clone(sent))) != 1 {
-		t.Fatalf("creates sent %v, want %d under one id: %v", sent, wantPosts, resp.Diagnostics)
+	if len(sent) != 1 {
+		t.Fatalf("creates sent %v, want one: %v", sent, resp.Diagnostics)
 	}
 	if want := sdk.DeriveCreateID("org-ml", "local", projectResourceSuffix, lostProjectToken); sent[0] != want {
 		t.Fatalf("the create sent %q, want the derived %q", sent[0], want)

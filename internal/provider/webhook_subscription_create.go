@@ -36,6 +36,12 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 	}
 
 	events := derefOrNil(body.EventTypes)
+	done, err := r.oneWebhookCreate(ctx, body.Url, events)
+	if err != nil {
+		resp.Diagnostics.AddError("The apply stopped before this webhook subscription's turn", "No create request was sent. "+err.Error())
+		return
+	}
+	defer done()
 	before, listed := readWebhookSubscriptions(ctx, r.meta)
 	resp.Diagnostics.Append(listed...)
 	if listed.HasError() {
@@ -55,21 +61,24 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 		return
 	}
 
-	ctx = awaitsCreateAnswer(ctx, "createWebhookSubscription")
-	ctx = withPermit(ctx, afterInitial(true, checkWebhookResend(r, body, before)))
-	created, err := managedWrite(ctx, func(ctx context.Context) (webhook.CreateReceipt, error) {
+	sending := awaitsCreateAnswer(ctx, "createWebhookSubscription")
+	sending = withPermit(sending, afterInitial(true, checkWebhookResend(r, body, before)))
+	created, err := managedWrite(sending, func(ctx context.Context) (webhook.CreateReceipt, error) {
 		return r.meta.webhookScope().Client.CreateWebhookSubscription(ctx, body)
 	})
 	webhookListOf(r.meta).forget()
 	if err != nil {
 		if id := recoverableWebhookID(before, created); id != "" {
-			r.recordAcceptedCreate(ctx, plan, id, types.StringNull(), resp)
-		} else {
-			reportWebhookCreateFailure(&resp.Diagnostics, deref(body.Secret), created, err)
+			r.recordAcceptedCreate(sending, plan, id, types.StringNull(), resp)
+			return
+		}
+		reportWebhookCreateFailure(&resp.Diagnostics, deref(body.Secret), created, err)
+		if webhookMayExist(created) && !createNeverSent(err) {
+			addNewWebhookMatches(lostWebhookCreate{body.Url, events, before}.find(ctx, r.meta), &resp.Diagnostics)
 		}
 		return
 	}
-	r.recordAcceptedCreate(ctx, plan, created.Value.Id.String(), timeOrNull(&created.Value.CreatedAt), resp)
+	r.recordAcceptedCreate(sending, plan, created.Value.Id.String(), timeOrNull(&created.Value.CreatedAt), resp)
 }
 
 func (r *webhookSubscriptionResource) recordAcceptedCreate(ctx context.Context, plan webhookSubscriptionModel, id string, createdAt types.String, resp *resource.CreateResponse) {
@@ -103,9 +112,15 @@ func recoverableWebhookID(before webhook.Subscriptions, created webhook.CreateRe
 func reportWebhookCreateFailure(diags *diag.Diagnostics, secret string, created webhook.CreateReceipt, err error) {
 	answer := created.Answer
 	addWebhookWriteError(diags, secret, "create the webhook subscription", answer, err)
-	if answer.HTTP == nil || answer.HTTP.StatusCode/100 == 2 || answer.HTTP.StatusCode >= http.StatusInternalServerError {
+	if webhookMayExist(created) {
 		addLostCreateAdvice(diags)
 	}
+}
+
+// webhookMayExist reports whether a failed create can have made a subscription.
+func webhookMayExist(created webhook.CreateReceipt) bool {
+	answer := created.Answer.HTTP
+	return answer == nil || answer.StatusCode/100 == 2 || answer.StatusCode >= http.StatusInternalServerError
 }
 
 func (r *webhookSubscriptionResource) webhookDeadline() time.Time {
@@ -114,8 +129,8 @@ func (r *webhookSubscriptionResource) webhookDeadline() time.Time {
 
 func addLostCreateAdvice(diags *diag.Diagnostics) {
 	diags.AddWarning("The subscription may have been created anyway",
-		fmt.Sprintf("When a create fails this way the platform may still have made the subscription, and "+
-			"there's no id to look it up by. Before applying again, read the `%s` data source with this `url`. "+
+		fmt.Sprintf("The create didn't return a confirmed subscription ID. Before applying again, read the "+
+			"`%s` data source with this `url`. If the error lists matching IDs, use them to find those entries. "+
 			"Compare `created_at`, `is_active`, and `event_types` with the interrupted create, "+
 			"even if only one entry matches. If you can confirm that an entry was created by that attempt, "+
 			"take it over with `adopt_uid` set to its `id`, and apply again. "+

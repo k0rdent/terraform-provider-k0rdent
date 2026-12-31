@@ -287,9 +287,12 @@ type clusterDelete struct {
 	diags  *diag.Diagnostics
 	read   clusterNowRead
 
+	waitOnly     bool
 	asked, waits int
 	cancelled    bool
 	refused      behavior.Response
 	another      string
 	gone         bool
+	// freed is what the cluster gives back once it's gone.
+	freed freedCapacity
 }
