@@ -15,10 +15,11 @@ import (
 
 func timeoutProse(hardware bool) schemaprose.Timeouts {
 	return schemaprose.Timeouts{
-		Default:     schemaprose.ShortDuration(DefaultOperationTimeout),
-		LongDefault: schemaprose.ShortDuration(DefaultLongOperationTimeout),
-		Env:         EnvVar(envOperationTimeout),
-		Hardware:    hardware,
+		Default:              schemaprose.ShortDuration(DefaultOperationTimeout),
+		LongDefault:          schemaprose.ShortDuration(DefaultLongOperationTimeout),
+		ClusterUpdateDefault: schemaprose.ShortDuration(DefaultClusterUpdateTimeout),
+		Env:                  EnvVar(envOperationTimeout),
+		Hardware:             hardware,
 	}
 }
 
@@ -41,37 +42,50 @@ func describeTimeouts(blocks reflect.Value, render func(string, any) string) {
 	attrs := block.FieldByName("Attributes")
 	for it := attrs.MapRange(); it.Next(); {
 		name := it.Key().String()
-		long := hasHardwareTimeouts && (name == nameCreate || name == nameDelete)
+		defaultTemplate := "timeout-default"
+		switch {
+		case hasHardwareTimeouts && (name == nameCreate || name == nameDelete):
+			defaultTemplate = "timeout-long-default"
+		case hardware.cluster && name == "update":
+			defaultTemplate = "timeout-cluster-update-default"
+		}
 		key := it.Key()
-		attr := describeTimeout(name, schemawalk.Concrete(it.Value()), long, render)
+		attr := describeTimeout(name, schemawalk.Concrete(it.Value()), defaultTemplate, render)
 		attrs.SetMapIndex(key, attr)
 	}
 	out := reflect.New(block.Type()).Elem()
 	out.Set(block)
-	out.FieldByName("MarkdownDescription").SetString(render("timeouts", timeoutProse(hasHardwareTimeouts)))
+	prose := timeoutProse(hasHardwareTimeouts)
+	prose.Cluster = hardware.cluster
+	out.FieldByName("MarkdownDescription").SetString(render("timeouts", prose))
 	blocks.SetMapIndex(reflect.ValueOf(nameTimeouts), out)
 }
 
-func describeTimeout(name string, attr reflect.Value, long bool, render func(string, any) string) reflect.Value {
+func describeTimeout(name string, attr reflect.Value, defaultTemplate string, render func(string, any) string) reflect.Value {
 	out := reflect.New(attr.Type()).Elem()
 	out.Set(attr)
 	field := out.FieldByName("MarkdownDescription")
-	defaultTemplate := "timeout-default"
-	if long {
-		defaultTemplate = "timeout-long-default"
-	}
 	field.SetString(strings.TrimSpace(render("timeout-operation", name) + " " +
-		render(defaultTemplate, timeoutProse(long))))
+		render(defaultTemplate, timeoutProse(false))))
 	// The library accepts negative durations, which withTimeout would treat as the default.
 	out.FieldByName("Validators").Set(reflect.ValueOf([]validator.String{positiveDuration}))
 	return out
 }
 
-type hardwareTimeoutBlock struct{ schema.Block }
+type hardwareTimeoutBlock struct {
+	schema.Block
+
+	cluster bool
+}
 
 // Building or freeing hardware can outlast the default operation timeout.
 func hardwareTimeouts(ctx context.Context) schema.Block {
-	return hardwareTimeoutBlock{createUpdateDeleteTimeouts(ctx)}
+	return hardwareTimeoutBlock{Block: createUpdateDeleteTimeouts(ctx)}
+}
+
+// A cluster upgrade can replace every control plane node, one at a time.
+func clusterTimeouts(ctx context.Context) schema.Block {
+	return hardwareTimeoutBlock{Block: createUpdateDeleteTimeouts(ctx), cluster: true}
 }
 
 func shortDuration(d time.Duration) string {

@@ -87,7 +87,8 @@ The template determines whether reconciliation keeps them on the Node. Check tha
 A startup taint such as `example.com/startup=pending:NoSchedule` goes in the pool's `taints`.
 Your controller removes it from each node once it's ready. The pool's set still lists it
 for nodes that join, so the plan stays empty and the provider doesn't put it back.
-Check whether the platform's reconciliation puts it back on the Node before relying on this workflow.
+The platform can reapply the taint to that Node because it's still configured on the pool.
+Check for that on your platform before relying on this workflow. No argument limits a taint to a node's start.
 Changing the pool's `labels` sends no taints. Changing its `taints` sends the whole set, including the startup taint.
 Check how your platform applies a change to existing nodes before changing that pool's `taints`.
 
@@ -116,20 +117,10 @@ The platform handles any change another client makes between that read and the r
 ## What an upgrade keeps
 
 A ClusterType upgrade leaves the cluster's labels and taints in place.
-A new pool starts with the defaults from the first version on the upgrade path that lists it.
-Later steps keep those defaults. When you upgrade from version 1 to 3, a pool that version 2 adds
-keeps version 2's defaults even if version 3 has different defaults.
-
-During an upgrade, a pool missing from a read counts as new only if the cluster's current ClusterType version doesn't list it.
-In the apply that adds the pool, another set of labels or taints is refused. The plan warns about it, and the apply sends nothing.
-The upgrade can't carry those sets, so the pool's first nodes would join without them.
-Sets that equal the defaults need no write and can plan with the upgrade.
-Examples are `{}` and `[]` for a pool with no defaults.
-Apply checks them again against the route each step takes. If a version on the route changed status after the plan,
-the pool might first appear at another version with other defaults. Apply refuses that step before sending it.
-To use other sets, apply the upgrade first, then set the pool's `labels` and `taints`.
-If the upgrade stops before the step that adds the pool, state doesn't record the pool.
-The next plan adds it with the rest of the upgrade.
+An upgrade doesn't add a node pool. If the configuration names a pool that the cluster doesn't have,
+the plan warns, and apply stops before it changes the cluster. This also applies to a pool with `node_count = 0`.
+Remove the pool from `node_pool` to upgrade the cluster. To get the pool, create a separate cluster with a ClusterType
+version that lists it, or replace the cluster.
 
 Apply compares the sets the plan shows the upgrade keeping with a settled read.
 If another client changed them after the plan, apply refuses before sending anything.
@@ -152,11 +143,9 @@ and the apply refuses the whole change before it sends anything. `terraform dest
 
 Keys reserved for Kubernetes or the platform's machines are refused.
 When the plan can read the ClusterType, it refuses labels or taints on pools other than worker pools
-and on a ClusterType without Kubernetes. For a pool an upgrade adds, it allows only the defaults
-from the first version that lists the pool on the upgrade path.
+and on a ClusterType without Kubernetes.
 If you set one of a pool's `labels` or `taints` and the omitted set has a key reserved on the pool's machines,
 the plan refuses the change. This can happen with an old ClusterType. Set both sets.
 A set whose value resolves during apply still counts as set.
 For a replacement with another ClusterType or `id`, the plan checks the input as a create against its ClusterType.
-If the plan can't read the ClusterType, apply refuses a pool the upgrade adds before sending anything.
 The platform refuses any other invalid sets.

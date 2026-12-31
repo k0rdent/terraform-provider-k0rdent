@@ -136,7 +136,7 @@ func TestAccCluster_PoolMetadataUpgradeRouteChangesBeforeDispatch(t *testing.T) 
 	for available := int32(0); available <= 4; available++ {
 		t.Run(fmt.Sprintf("listed-available-%d-times", available), func(t *testing.T) {
 			name := fmt.Sprintf("acc-pool-metadata-route-change-%d", available)
-			p := newPoolRun(t, name)
+			p := newSyntheticPoolGrowthRun(t, name)
 			version := func(n int) string { return boundsVersion("gpu-poolgrow-skip", "aeaeaeae", n) }
 			base := poolConfig(name, version(1), 2)
 			t.Cleanup(func() {
@@ -174,7 +174,7 @@ func TestAccCluster_PoolMetadataUpgradeRouteChangesBeforeDispatch(t *testing.T) 
 			})
 			code, out, writes := p.command("apply", "route.tfplan")
 			p.tr.setEdit(nil)
-			if code != 1 || len(writes) != 0 || !strings.Contains(out, "pool the upgrade adds") {
+			if code != 1 || len(writes) != 0 || !strings.Contains(out, "Labels and taints need an existing node pool") {
 				t.Fatalf("the apply exited %d after %d version lists and sent %v, want the added-pool refusal with nothing sent:\n%s",
 					code, lists.Load(), writes, out)
 			}
@@ -213,6 +213,11 @@ func TestAccCluster_PoolMetadataTaintedCreateRecordsTheReadSets(t *testing.T) {
 // recordedPools is the IDs of the pools Terraform state records for the cluster.
 func (p *poolRun) recordedPools() []string {
 	p.t.Helper()
+	return p.tr.c.recordedPools()
+}
+
+func (c *cliRun) recordedPools() []string {
+	c.t.Helper()
 	var shown struct {
 		Values struct {
 			RootModule struct {
@@ -225,15 +230,15 @@ func (p *poolRun) recordedPools() []string {
 			} `json:"root_module"`
 		}
 	}
-	if err := json.Unmarshal([]byte(p.tr.c.must("show", "-json")), &shown); err != nil {
-		p.t.Fatal(err)
+	if err := json.Unmarshal([]byte(c.must("show", "-json")), &shown); err != nil {
+		c.t.Fatal(err)
 	}
 	for _, r := range shown.Values.RootModule.Resources {
 		if r.Address == clusterAddr {
 			return slices.Sorted(maps.Keys(r.Values.NodePool))
 		}
 	}
-	p.t.Fatalf("state has no %s", clusterAddr)
+	c.t.Fatalf("state has no %s", clusterAddr)
 	return nil
 }
 
@@ -247,9 +252,9 @@ func TestAccCluster_PoolMetadataUpgradeRetriesAfterARouteRefusal(t *testing.T) {
 	fakeOnly(t, "it changes a fake version's status between the reads of one apply")
 	t.Parallel()
 	const name = "acc-pool-metadata-route-retry"
-	p := newPoolRun(t, name)
+	p := newSyntheticPoolGrowthRun(t, name)
 	version := func(n int) string { return boundsVersion("gpu-poolgrow", "eeeeeeee", n) }
-	base := poolConfig(name, version(1), 2)
+	base := poolGrowthConfig(name, version(1), 2)
 	t.Cleanup(func() {
 		p.tr.setEdit(nil)
 		p.config(base)
@@ -257,7 +262,7 @@ func TestAccCluster_PoolMetadataUpgradeRetriesAfterARouteRefusal(t *testing.T) {
 	})
 	p.config(base)
 	p.must("apply", "-auto-approve")
-	p.config(strings.Replace(poolConfig(name, version(3), 2), "node_pool = {",
+	p.config(strings.Replace(poolGrowthConfig(name, version(3), 2), "node_pool = {",
 		"node_pool = {\n    system = { node_count = 1, labels = {} }", 1))
 	p.must("plan", "-out=route.tfplan")
 	versions := fmt.Sprintf("/v1/regions/%s/compute/cluster-types/gpu-poolgrow/versions", accRegion)
@@ -288,7 +293,7 @@ func TestAccCluster_PoolMetadataUpgradeRetriesAfterARouteRefusal(t *testing.T) {
 	})
 	code, out, writes := p.command("apply", "route.tfplan")
 	p.tr.setEdit(nil)
-	if code != 1 || len(writes) != 0 || !changed.Load() || !strings.Contains(out, "pool the upgrade adds") {
+	if code != 1 || len(writes) != 0 || !changed.Load() || !strings.Contains(out, "Labels and taints need an existing node pool") {
 		t.Fatalf("the apply exited %d and sent %v, with the route changed before its first step: %t. "+
 			"Want the added-pool refusal with nothing sent:\n%s", code, writes, changed.Load(), out)
 	}

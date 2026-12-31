@@ -26,7 +26,7 @@ The `timeouts` block sets how long each operation may take before it fails:
 - `{{ .Name }}` (default `{{ .Default }}`). {{ .Description }}
 {{ end }}
 {{- if .Hardware }}
-A create or a delete builds or frees hardware, which can take more than 2 hours, so it defaults to `{{ .Defaults.LongDefault }}`. Every other default is the provider's `operation_timeout`, which is `{{ .Defaults.Default }}` unless the provider block or `{{ .Defaults.Env }}` sets it. Once it's set, it's every operation's default, these two included.{{ " " -}}
+A create or a delete builds or frees hardware, which can take more than 2 hours, so it defaults to `{{ .Defaults.LongDefault }}`.{{ if eq .Page "resources/kubernetes_cluster" }} An upgrade can replace the control plane nodes one at a time, and the platform allows it 6 hours, so an update defaults to `{{ .Defaults.ClusterUpdateDefault }}`. The provider's `operation_timeout`, once the provider block or `{{ .Defaults.Env }}` sets it, is the default of all three.{{ else }} Every other default is the provider's `operation_timeout`, which is `{{ .Defaults.Default }}` unless the provider block or `{{ .Defaults.Env }}` sets it. Once it's set, it's every operation's default, these two included.{{ end }}{{ " " -}}
 {{- else }}
 Each default is the provider's `operation_timeout`, which is `{{ .Defaults.Default }}` unless the provider block or `{{ .Defaults.Env }}` sets it. An operation the block leaves out takes that value, so raising `operation_timeout` raises all of them at once.{{ " " -}}
 {{- end -}}
@@ -129,6 +129,13 @@ Durations vary with how long the hardware takes to provision.
 In other hardware runs, creating the control plane alone took 29 to 57
 minutes. A cluster with one worker usually took just under 2 hours, and once
 2h35m. Keep `timeouts.create` above the longest time you expect.
+
+In one hardware run, growing a pool was still unfinished after 3 hours while
+the platform retried a failed server. No upgrade that replaces three control
+plane nodes has been timed. An upgrade through several versions runs one
+operation for each version, and they share one `timeouts.update`. After an
+update times out, the next apply waits for the same operation and goes on. A
+timeout alone doesn't replace the cluster.
 {{- end }}
 {{- if .Links }}
 {{ if .Timeouts }}

@@ -1347,19 +1347,23 @@ func TestAScaleIsReportedCancelledOnlyWhenItsOperationWas(t *testing.T) {
 	for _, tc := range []struct {
 		name, execution string
 		after           k0rdent.Cluster
-		cancelled       bool
+		summary         string
 	}{
-		{"cancelled", "scale-1", settled("scale-1", k0rdent.OperationStatusCancelled), true},
-		{"landed", "scale-1", settled("scale-1", k0rdent.OperationStatusSucceeded), false},
-		{"another operation cancelled", "scale-1", settled("scale-2", k0rdent.OperationStatusCancelled), false},
-		{"ID-less response and another operation cancelled", "", settled("scale-2", k0rdent.OperationStatusCancelled), false},
+		{"cancelled", "scale-1", settled("scale-1", k0rdent.OperationStatusCancelled), "The scale was cancelled"},
+		{"landed", "scale-1", settled("scale-1", k0rdent.OperationStatusSucceeded), ""},
+		{"another operation cancelled", "scale-1", settled("scale-2", k0rdent.OperationStatusCancelled), "The scale could not be confirmed"},
+		{"ID-less response and another operation cancelled", "", settled("scale-2", k0rdent.OperationStatusCancelled), ""},
 	} {
 		var diags diag.Diagnostics
 		addObservedScaleOutcomeError(&diags, tc.execution, body, cluster.FromWire(tc.after))
-		if diags.HasError() != tc.cancelled {
-			t.Errorf("%s: reported cancelled %v, want %v: %v", tc.name, diags.HasError(), tc.cancelled, diags)
+		if tc.summary == "" && len(diags) == 0 {
+			continue
 		}
-		if tc.cancelled && !strings.Contains(diags[0].Detail(), "2 node(s) in `workers` (requested 3)") {
+		if len(diags) != 1 || !diags.HasError() || diags[0].Summary() != tc.summary {
+			t.Errorf("%s: want %q, got %v", tc.name, tc.summary, diags)
+			continue
+		}
+		if !strings.Contains(diags[0].Detail(), "2 node(s) in `workers` (requested 3)") {
 			t.Errorf("%s: %s", tc.name, diags[0].Detail())
 		}
 	}

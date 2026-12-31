@@ -76,7 +76,7 @@ func (r *clusterResource) claimUpdatePlan(ctx context.Context, plan clusterModel
 
 func (u *clusterUpdate) applyClaimChanges(ctx context.Context, answer clusterAnswer) clusterAnswer {
 	ds := &u.resp.Diagnostics
-	ctx, cancel := withTimeout(ctx, u.plan.Timeouts.Update, u.r.meta.Wait.Timeout, ds)
+	ctx, cancel := u.updateContext(ctx)
 	defer cancel()
 	if ds.HasError() || !u.writeChanges(ctx) {
 		return answer

@@ -63,7 +63,7 @@ func (r *clusterResource) planConfiguredPoolMetadata(ctx context.Context, req re
 		return
 	}
 	var found diag.Diagnostics
-	r.refuseInvalidPoolMetadata(ctx, req, resp, sent, creating, &found)
+	r.refuseInvalidPoolMetadata(ctx, req, resp, sent, creating, true, &found)
 	r.refusePoolMetadata(ctx, req, resp, found)
 }
 
@@ -205,7 +205,7 @@ func (want poolMetadata) without(have poolMetadata) poolMetadata {
 // keys in its own ClusterType. An update checks the bound ClusterType and
 // refuses sets for pools added by the upgrade unless they match their defaults.
 func (r *clusterResource) refuseInvalidPoolMetadata(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
-	sent map[string]poolMetadata, creating bool, found *diag.Diagnostics) {
+	sent map[string]poolMetadata, creating, planning bool, found *diag.Diagnostics) {
 	written := configuredFields(ctx, req.Config)
 	if !creating {
 		refuseKeptReservedKeys(ctx, req.State, sent, written, found)
@@ -225,7 +225,12 @@ func (r *clusterResource) refuseInvalidPoolMetadata(ctx context.Context, req res
 		case listed:
 			refusePoolSets(source.snapshot, pool, sent[id], written[id], creating, found)
 		case upgrade && !r.atIntroducedDefaults(ctx, region.ValueString(), ref.ValueString(), planned.ValueString(), id, sent[id]):
-			addIntroducedPoolMetadataError(found, id)
+			if planning {
+				found.AddAttributeWarning(path.Root(nameNodePool).AtMapKey(id), missingPoolMetadata,
+					redactDiagnosticText(missingUpgradePoolWarning(missingPoolRefusal(id))))
+			} else {
+				addIntroducedPoolMetadataError(found, id)
+			}
 		}
 	}
 }
@@ -302,15 +307,10 @@ func (want poolMetadata) matches(pool template.ClusterTypeNodePool) bool {
 	return (want.labels == nil || sameLabels(want.labels, pool.Labels)) && (want.taints == nil || sameTaints(want.taints, pool.Taints))
 }
 
-// addIntroducedPoolMetadataError refuses labels or taints for a pool the
-// cluster gets only from an upgrade. The upgrade request carries no pool
-// sets and a nodePools update names only pools the cluster has, so the
-// pool's first nodes would join without them.
+const missingPoolMetadata = "Labels and taints need an existing node pool"
+
 func addIntroducedPoolMetadataError(diags *diag.Diagnostics, id string) {
-	diags.AddAttributeError(path.Root(nameNodePool).AtMapKey(id), "Labels and taints can't be set on a pool the upgrade adds",
-		fmt.Sprintf("The cluster has no `%s` pool until this ClusterType upgrade adds it. The upgrade can't carry the pool's labels or taints, "+
-			"so its first nodes would join with the new ClusterType's defaults instead. Apply the upgrade with `labels` and `taints` "+
-			"left out of `node_pool[%q]` or equal to those defaults, then set them in a later apply.", id, id))
+	diags.AddAttributeError(path.Root(nameNodePool).AtMapKey(id), missingPoolMetadata, missingPoolRefusal(id))
 }
 
 // refuseInheritedReservedKey refuses a create that sets one of a pool's sets

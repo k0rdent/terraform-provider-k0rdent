@@ -81,14 +81,16 @@ type upgradeRoute struct {
 	steps  []k0rdent.ClusterTypeVersion
 	bounds []versionBounds
 	// catalogs is the bound version's snapshot, then each step's.
-	catalogs   []template.ClusterType
-	kubernetes string
+	catalogs            []template.ClusterType
+	kubernetes          string
+	syntheticPoolGrowth bool
 }
 
-// firstListing is pool id from the first version on the route whose catalog
-// lists it, the bound one included: a pool materializes on the step to that
-// version, with its sets, and keeps them through the later steps. at is that
-// version's place on the route, 0 for the bound one.
+// Set by the acceptance harness only for the binary that exercises synthetic pool additions.
+var linkedSyntheticUpgradePoolGrowth string
+
+// firstListing finds the first catalog that lists id, including the bound
+// version's catalog at index 0.
 func (rt upgradeRoute) firstListing(id string) (pool template.ClusterTypeNodePool, at int, found bool) {
 	for i, catalog := range rt.catalogs {
 		for _, listed := range catalog.NodePools {
@@ -118,6 +120,7 @@ func (r *clusterResource) route(ctx context.Context, region, bound, want string,
 		return upgradeRoute{}, "", false
 	}
 	out := upgradeRoute{steps: steps, bounds: []versionBounds{newVersionBounds(*from.Version, held.NodePools)}, catalogs: []template.ClusterType{held}}
+	out.syntheticPoolGrowth = r.meta.syntheticUpgradePoolGrowth || linkedSyntheticUpgradePoolGrowth == "true"
 	for _, step := range steps {
 		v, found := readHistoryVersion(ctx, r.meta, region, typeID, step, diags)
 		if !found {
@@ -137,8 +140,16 @@ func (r *clusterResource) route(ctx context.Context, region, bound, want string,
 	return out, "", true
 }
 
-// at[pool] = k sends that pool's scale while the cluster is on route[k], before step k+1.
-func schedulePools(have, want map[string]int, route []versionBounds) (map[string]int, string) {
+// at[pool] = k sends that pool's scale while the cluster is on bounds[k], before step k+1.
+func schedulePools(have, want map[string]int, rt upgradeRoute) (map[string]int, string) {
+	if refusal := rt.refuseMissingPool(have, want); refusal != "" {
+		return nil, refusal
+	}
+	return rt.scheduleExistingPools(have, want)
+}
+
+func (rt upgradeRoute) scheduleExistingPools(have, want map[string]int) (map[string]int, string) {
+	route := rt.bounds
 	at := map[string]int{}
 	for _, pool := range sortedKeys(have) {
 		c := have[pool]
@@ -168,7 +179,87 @@ func schedulePools(have, want map[string]int, route []versionBounds) (map[string
 			at[pool] = k
 		}
 	}
+	rt.deferShrinks(have, want, at)
 	return at, ""
+}
+
+const missingUpgradePool = "An upgrade cannot add node pool "
+
+func missingUpgradePoolWarning(refusal string) string {
+	if !strings.Contains(refusal, missingUpgradePool) {
+		return ""
+	}
+	return strings.Replace(refusal, missingUpgradePool, "An in-place upgrade can't add node pool ", 1) +
+		" A replacement can create the pool if the target ClusterType version lists it." +
+		" If apply would upgrade the existing cluster and the pool is still missing, apply stops before changing the cluster." +
+		" Terraform can delete dependents before it asks for the upgrade." +
+		" If the plan shows an in-place update and deletes a dependent, undo the pool edit and plan again." +
+		" `terraform destroy` isn't affected."
+}
+
+func (rt upgradeRoute) refuseMissingPool(have, want map[string]int) string {
+	for _, pool := range sortedKeys(want) {
+		if _, present := have[pool]; present {
+			continue
+		}
+		if rt.syntheticPoolGrowth {
+			if _, at, listed := rt.firstListing(pool); listed && at > 0 {
+				continue
+			}
+		}
+		if len(rt.bounds) != 0 {
+			if _, listed := rt.bounds[0].pools[pool]; listed {
+				return fmt.Sprintf("The platform reports no pool %q on this cluster, though the cluster's ClusterType version lists it. ", pool) + missingPoolRefusal(pool)
+			}
+		}
+		return missingPoolRefusal(pool)
+	}
+	return ""
+}
+
+func missingPoolRefusal(pool string) string {
+	return fmt.Sprintf(missingUpgradePool+"%q. Remove `node_pool[%q]` from the configuration to update this cluster. "+
+		"To keep the pool and its settings, create a separate cluster using a ClusterType version that lists it.", pool, pool)
+}
+
+// Keep the old nodes until the last growth can run, as long as the next
+// version still admits their count.
+func (rt upgradeRoute) deferShrinks(have, want, at map[string]int) {
+	lastGrowth := rt.lastGrowthStep(have, want, at)
+	for pool, step := range at {
+		if want[pool] >= have[pool] {
+			continue
+		}
+		for step < lastGrowth && rt.bounds[step+1].fits(pool, have[pool]) {
+			step++
+		}
+		at[pool] = step
+	}
+}
+
+func (rt upgradeRoute) lastGrowthStep(have, want, at map[string]int) int {
+	last := 0
+	for pool, desired := range want {
+		if current, present := have[pool]; present {
+			if desired > current {
+				last = max(last, at[pool])
+			}
+			continue
+		}
+		listed, addedAt, found := rt.firstListing(pool)
+		if !found || addedAt == 0 {
+			continue
+		}
+		if listed.NodeCountDefault != nil && desired <= int(*listed.NodeCountDefault) {
+			if *listed.NodeCountDefault > 0 {
+				last = max(last, addedAt)
+			}
+			continue
+		}
+		// Recheck after the new pool reports its actual count.
+		last = len(rt.bounds) - 1
+	}
+	return last
 }
 
 func earliestStep(pool string, current, desired int, route []versionBounds) (int, bool) {

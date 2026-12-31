@@ -940,9 +940,10 @@ func TestDocumentedReadinessLimits(t *testing.T) {
 	timeout := regexp.MustCompile("(?m)^- `([^\x60]+)` \\(default `([^\x60]+)`\\)\\.")
 	defaults := map[string]map[string]string{}
 	sectionsByPage, err := schemadocs.PageSections(t.Context(), provider.New("docs")(), os.DirFS(filepath.Join(root, "templates/_partials")), schemaprose.Timeouts{
-		Default:     schemaprose.ShortDuration(provider.DefaultOperationTimeout),
-		LongDefault: schemaprose.ShortDuration(provider.DefaultLongOperationTimeout),
-		Env:         provider.EnvVar("OPERATION_TIMEOUT"),
+		Default:              schemaprose.ShortDuration(provider.DefaultOperationTimeout),
+		LongDefault:          schemaprose.ShortDuration(provider.DefaultLongOperationTimeout),
+		ClusterUpdateDefault: schemaprose.ShortDuration(provider.DefaultClusterUpdateTimeout),
+		Env:                  provider.EnvVar("OPERATION_TIMEOUT"),
 	})
 	if err != nil {
 		t.Fatal(err)

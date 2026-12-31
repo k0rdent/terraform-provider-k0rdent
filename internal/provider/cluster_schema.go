@@ -30,7 +30,8 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"asynchronously. The resource waits for each to settle, up to its " +
 			"`timeouts` block. Create and delete default to `" +
 			shortDuration(DefaultLongOperationTimeout) +
-			"`, the rest to the provider's `operation_timeout`.\n\n" +
+			"` and update to `" + shortDuration(DefaultClusterUpdateTimeout) +
+			"`, unless the provider's `operation_timeout` is set.\n\n" +
 			"A timeout or interruption stops the wait. The operation can keep running. " +
 			"An interrupted wait for an accepted create with a verified UID keeps the row untainted by default. The next apply waits for the same cluster. " +
 			"A timeout taints a retained create row by default. Verify its UID before running `terraform untaint <address>` to keep it. If the cluster has failed, set `on_failed = \"keep\"` first. " +
@@ -58,7 +59,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			ResourceName(clusterCancelOperationActionSuffix) +
 			"` action.",
 		Blocks: map[string]schema.Block{
-			nameTimeouts: hardwareTimeouts(ctx),
+			nameTimeouts: clusterTimeouts(ctx),
 		},
 		Attributes: map[string]schema.Attribute{
 			nameRegion:              regionAttribute(),

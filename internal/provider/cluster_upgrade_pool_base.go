@@ -61,10 +61,8 @@ func (b *upgradePoolBase) checkCounts(live map[string]int64, scale scaleCheck) e
 	return nil
 }
 
-func (h heldCluster) readUpgradePools(ctx context.Context) clusterAnswer {
-	answer := h.get(ctx)
-	base := upgradePoolBaseFrom(ctx)
-	if base == nil || answer.kind != clusterSame || checkSavedPoolPresence(base.ids, answer.cluster.SettledSizes().ByID) == nil {
+func (h heldCluster) readUpgradePools(ctx context.Context, answer clusterAnswer, want map[string]int) clusterAnswer {
+	if answer.kind != clusterSame || !upgradeReadOmittedPool(ctx, answer.cluster.SettledSizes().ByID, want) {
 		return answer
 	}
 	if fresh := h.get(ctx); fresh.kind == clusterSame {
@@ -72,6 +70,18 @@ func (h heldCluster) readUpgradePools(ctx context.Context) clusterAnswer {
 	}
 	// Keep the binding from the verified read. Its missing count still refuses the change.
 	return answer
+}
+
+func upgradeReadOmittedPool(ctx context.Context, live map[string]int64, want map[string]int) bool {
+	if base := upgradePoolBaseFrom(ctx); base != nil && checkSavedPoolPresence(base.ids, live) != nil {
+		return true
+	}
+	for pool := range want {
+		if _, present := live[pool]; !present {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *upgradePoolBase) recordSize(id string, count int64) bool {

@@ -120,6 +120,10 @@ func (d *pageData) collectTimeouts() error {
 	if err != nil {
 		return err
 	}
+	clusterUpdateDefault, err := schemaprose.Render("timeout-cluster-update-default", d.Defaults)
+	if err != nil {
+		return err
+	}
 	regularDefault, err := schemaprose.Render("timeout-default", d.Defaults)
 	if err != nil {
 		return err
@@ -135,6 +139,9 @@ func (d *pageData) collectTimeouts() error {
 		if before, _, long := strings.Cut(markdown, " "+longDefault); long {
 			d.Hardware = true
 			def = d.Defaults.LongDefault
+			description = before
+		} else if before, _, update := strings.Cut(markdown, " "+clusterUpdateDefault); update {
+			def = d.Defaults.ClusterUpdateDefault
 			description = before
 		}
 		d.CanCreate = d.CanCreate || name == "create"

@@ -19,12 +19,14 @@ type poolCatalog struct {
 	snapshot template.ClusterType
 	typeID   string
 	pin      string
+	readErr  error
 }
 
 type poolCatalogPlanReadKey struct{}
 
 type poolCatalogPlanRead struct {
 	failedRef string
+	failedErr error
 	// refused is why the platform wouldn't create anything with each reference read.
 	refused map[string]string
 }
@@ -57,21 +59,24 @@ func readPoolCatalog(ctx context.Context, meta *Meta, region, configured types.S
 	}
 	planRead, tracked := ctx.Value(poolCatalogPlanReadKey{}).(*poolCatalogPlanRead)
 	if tracked && planRead != nil && planRead.failedRef == ref {
-		return poolCatalog{}, false
+		return poolCatalog{readErr: planRead.failedErr}, false
 	}
 	// Fetch under the memo's lock so concurrent plans share a single
 	// successful read of the reference. A failed read can be tried again.
 	id, pin := refTypeAndVersion(ref)
+	var readErr error
 	ct, ok := meta.poolCatalogs.get(ref, func() (template.ClusterType, bool) {
 		ct, err := readPoolSnapshot(ctx, meta.clusterTypeScope().Client, catalogRegion, id, pin)
+		readErr = err
 		planRead.noteFailure(ref, err)
 		return ct, ct.NodePools != nil
 	})
 	planRead.noteStatus(ref, ct.Status)
 	if !ok && planRead != nil {
 		planRead.failedRef = ref
+		planRead.failedErr = readErr
 	}
-	return poolCatalog{ct, id, pin}, ok
+	return poolCatalog{ct, id, pin, readErr}, ok
 }
 
 // A catalog data source may already have read the same available snapshot

@@ -220,6 +220,11 @@ The provider checks the platform's node counts. If you need to verify that the
 new Kubernetes nodes are Ready, grow the first pool in a separate apply.
 Check that its nodes are Ready before applying the shrink.
 
+During a ClusterType upgrade, the provider defers a shrink until after growth
+where the version bounds allow it. A step can still require the shrink first.
+For example, the next version may lower the maximum for one pool before a
+later version raises the maximum for the other.
+
 ## A list read while objects are deleted
 
 The platform pages its lists of projects, organizations, roles, service

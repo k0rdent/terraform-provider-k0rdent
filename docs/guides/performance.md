@@ -80,8 +80,10 @@ baseline, not a measurement of the current build:
 
 The provider's `operation_timeout` defaults to `2h`. Cluster and instance
 group creation and deletion allow `3h` when that setting is omitted because
-hardware provisioning and release can exceed the general wait. An explicit
-provider timeout applies to all operations unless the resource overrides it.
+hardware provisioning and release can exceed the general wait. Cluster updates
+allow `6h30m`, because an upgrade can replace the control plane nodes one at a
+time. An explicit provider timeout applies to all operations unless the
+resource overrides it.
 These are wait limits. Actual durations depend on the operation and deployment.
 
 | Resource or action | Operation | Default | Published platform timing used by the default |
@@ -93,7 +95,7 @@ These are wait limits. Actual durations depend on the operation and deployment.
 | [Instance group](../resources/instance_group.md#timeouts) | `update` | `2h` | No published figure |
 | [Instance group](../resources/instance_group.md#timeouts) | `delete` | `3h` | No published figure |
 | [Kubernetes cluster](../resources/kubernetes_cluster.md#timeouts) | `create` | `3h` | No published figure |
-| [Kubernetes cluster](../resources/kubernetes_cluster.md#timeouts) | `update` | `2h` | No published figure |
+| [Kubernetes cluster](../resources/kubernetes_cluster.md#timeouts) | `update` | `6h30m` | No published figure |
 | [Kubernetes cluster](../resources/kubernetes_cluster.md#timeouts) | `delete` | `3h` | No published figure |
 | [Network](../resources/network.md#timeouts) | `create` | `2h` | No published figure |
 | [Network](../resources/network.md#timeouts) | `update` | `2h` | No published figure |

@@ -133,7 +133,9 @@ func (u *clusterUpdate) resumeRead(ctx context.Context) (clusterModel, bool, dia
 	a := u.h.get(ctx)
 	u.observeRecoveryAnswer(a)
 	prior := u.observed
-	if len(addedPoolIDs(u.plan.NodePool.Elements(), prior.NodePool.Elements())) != 0 {
+	// A refused edit must not leave a pool in state that the cluster lacks.
+	if len(addedPoolIDs(u.plan.NodePool.Elements(), prior.NodePool.Elements())) != 0 &&
+		len(addedPoolIDs(u.plan.NodePool.Elements(), u.confirmedPoolCounts)) == 0 {
 		prior.NodePool = u.plan.NodePool
 	}
 	got, readback, diags := u.r.projectAnswer(ctx, a, prior, clusterAnswerProjection{phase: "readback", action: "read the cluster", waitVPC: true}, u.resp.Private)

@@ -282,13 +282,14 @@ func TestAccCluster_UpgradesAcrossTwoVersions(t *testing.T) {
 	})
 }
 
-// An upgrade can move the node total with no pool scaled: gpu-poolgrow's
+// The fake can simulate a changed node total with no pool scaled: gpu-poolgrow's
 // second version brings a one-node system pool. node_count has to be unknown
 // at plan, so the apply can land the new total. A plan that kept the old total
 // known fails this at apply with Terraform's "Provider produced inconsistent
 // result after apply". That's the check here, so it has no plan check of its
 // own: TestAccCluster_UpgradesAcrossTwoVersions checks the plan.
 func TestAccCluster_UpgradeThatBringsAPoolMovesTheNodeTotal(t *testing.T) {
+	fakeOnly(t, "it injects a new pool during an upgrade")
 	t.Parallel()
 	const name = "acc-upgrade-pool-grow"
 	from, to := boundsVersion("gpu-poolgrow", "eeeeeeee", 1), boundsVersion("gpu-poolgrow", "eeeeeeee", 2)
@@ -297,11 +298,11 @@ func TestAccCluster_UpgradeThatBringsAPoolMovesTheNodeTotal(t *testing.T) {
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
 			{
-				Config: poolConfig(name, from, 2),
+				Config: poolGrowthConfig(name, from, 2),
 				Check:  recordTestCheckResourceAttr(clusterAddr, "node_count", "3"),
 			},
 			{
-				Config:           poolConfig(name, to, 2),
+				Config:           poolGrowthConfig(name, to, 2),
 				ConfigPlanChecks: inPlace(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", to),
@@ -309,7 +310,7 @@ func TestAccCluster_UpgradeThatBringsAPoolMovesTheNodeTotal(t *testing.T) {
 					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.node_count", "2"),
 				),
 			},
-			{Config: poolConfig(name, to, 2), PlanOnly: true},
+			{Config: poolGrowthConfig(name, to, 2), PlanOnly: true},
 		},
 	})
 }

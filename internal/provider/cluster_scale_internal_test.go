@@ -175,8 +175,10 @@ func TestScaleOutcomeMatchesItsOperation(t *testing.T) {
 	}{
 		{"own timeout", "scale-1", "failed", 2, true, false},
 		{"own cancellation", "scale-1", "cancelled", 2, true, false},
-		{"later timeout", "scale-2", "failed", 2, false, false},
-		{"later cancellation", "scale-2", "cancelled", 2, false, false},
+		{"later timeout with requested size", "scale-2", "failed", 3, false, false},
+		{"later timeout with different size", "scale-2", "failed", 2, true, false},
+		{"later cancellation with requested size", "scale-2", "cancelled", 3, false, false},
+		{"later cancellation with different size", "scale-2", "cancelled", 2, true, false},
 		{"success", "scale-1", "succeeded", 3, false, false},
 		{"ID-less response and later cancellation", "scale-2", "cancelled", 3, false, true},
 		{"ID-less response with unconfirmed size", "scale-2", "cancelled", 2, true, true},

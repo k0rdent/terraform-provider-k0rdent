@@ -183,7 +183,7 @@ func (r *clusterResource) failedRecoveryLimit(ctx context.Context, resp *resourc
 	if record.pending() {
 		return create
 	}
-	return min(create, configuredTimeout(ctx, limits.Update, cmp.Or(cfg.Timeout, DefaultOperationTimeout), &resp.Diagnostics))
+	return min(create, configuredTimeout(ctx, limits.Update, cmp.Or(cfg.clusterUpdate(), DefaultClusterUpdateTimeout), &resp.Diagnostics))
 }
 
 func (policy failedCreatePlanPolicy) planCreateVerdict(id, remoteDetail string, failure failedRead, event heldCreatePoll, record createRecord) (v createVerdict) {

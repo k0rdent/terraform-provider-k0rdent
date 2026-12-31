@@ -10,7 +10,7 @@ description: |-
 
 A Kubernetes cluster, created from a ClusterType in a project.
 
-Requires `region` and `project`, on the provider block or on this resource. Create, scale and destroy run asynchronously. The resource waits for each to settle, up to its `timeouts` block. Create and delete default to `3h`, the rest to the provider's `operation_timeout`.
+Requires `region` and `project`, on the provider block or on this resource. Create, scale and destroy run asynchronously. The resource waits for each to settle, up to its `timeouts` block. Create and delete default to `3h` and update to `6h30m`, unless the provider's `operation_timeout` is set.
 
 A timeout or interruption stops the wait. The operation can keep running. An interrupted wait for an accepted create with a verified UID keeps the row untainted by default. The next apply waits for the same cluster. A timeout taints a retained create row by default. Verify its UID before running `terraform untaint <address>` to keep it. If the cluster has failed, set `on_failed = "keep"` first. For an accepted create with a verified UID, `on_create_timeout = "keep"` preserves the row without taint after a timeout too. An apply that finds the cluster of an earlier run and can't finish it saves no row, unless the platform shows that its create failed. Apply again with the same `create_token` or `adopt_uid`. Apply waits for an unfinished create when the plan schedules recovery. A refresh reporting `failed` follows `on_failed`. An unsuccessful GET cannot confirm failure. Use an active-state postcondition to require readiness.
 
@@ -77,7 +77,7 @@ resource "k0rdent_kubernetes_cluster" "inference" {
   cluster_type = data.k0rdent_cluster_type_version.inference.self_link
 
   timeouts {
-    update = "2h"
+    update = "6h30m"
   }
 }
 
@@ -218,7 +218,7 @@ A refresh reads the users the platform reports, so an import fills this in and a
 
 It can be raised in place and never lowered: the plan warns about a lower value, and the apply refuses it, as the platform does. Left out, the cluster keeps whatever ceiling it has, and removing it from configuration doesn't clear it. The provider sends an increase once the cluster is `active`. If the API refuses it while the cluster or its quota accounting settles, the provider retries after the cluster settles. A raise past a quota is refused with the amount that would be admitted. **Constraints:** Value must be between 1 and 1048576.
 - `tags` (Map of String) User-defined labels. Terraform owns the whole map, and the next apply removes a tag set another way. An apply with `adopt_only = true` keeps the platform's tags. Mutable. **Constraints:** The provider reserves `terraform-provider-k0rdent/create-token`. No value is null.
-- `timeouts` (Block, Optional) How long each operation may take before it fails. By default, `create` and `delete` each wait up to `3h`. Every other operation defaults to the provider's `operation_timeout`. That timeout is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. (see [below for nested schema](#nestedblock--timeouts))
+- `timeouts` (Block, Optional) How long each operation may take before it fails. By default, `create` and `delete` each wait up to `3h`, and `update` up to `6h30m`. The provider's `operation_timeout` replaces all three once the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. (see [below for nested schema](#nestedblock--timeouts))
 
 ### Read-Only
 
@@ -245,7 +245,7 @@ Required:
 Optional:
 
 - `labels` (Map of String) Kubernetes labels this worker pool's nodes register with. Left out, the provider sends none and reads the pool's labels without planning a change. A new cluster's pool then takes its ClusterType's defaults, and a cluster that the apply takes over keeps its own. Set, Terraform owns the pool's whole set, and `{}` removes them all. Removing the argument leaves the labels as they are. A change is made in place. A key that's reserved for the platform, or that a node can't register with, is refused. See [Pool labels and taints](#pool-labels-and-taints). Labels require a ClusterTemplate built with the `cluster-nico` chart 0.11.2 or later. **Constraints:** Map must contain at most 64 elements. Each key uses Kubernetes label key syntax. No value is null. Each value uses Kubernetes label value syntax.
-- `taints` (Attributes List) Kubernetes taints this worker pool's nodes register with. Left out, the provider sends none and the pool keeps the taints it has, which `effective_taints` reports. A new cluster's pool then takes its ClusterType's defaults, and a cluster that the apply takes over keeps its own. Set, Terraform owns the pool's whole set, and `[]` removes them all. Removing the argument after setting it removes them all too, and so does removing the pool's entry or the whole `node_pool`. Import leaves it null. A change is made in place. The platform reports taints sorted by key and effect. Reordering them in the configuration plans an update that sends nothing. See [Pool labels and taints](#pool-labels-and-taints). **Constraints:** List must contain at most 32 elements. Each key and effect pair appears once. (see [below for nested schema](#nestedatt--node_pool--taints))
+- `taints` (Attributes List) Kubernetes taints this worker pool's nodes register with. Left out, the provider sends none and the pool keeps the taints it has, which `effective_taints` reports. A new cluster's pool then takes its ClusterType's defaults, and a cluster that the apply takes over keeps its own. Set, Terraform owns the pool's whole set, and `[]` removes them all. Removing the argument after setting it removes them all too, and so does removing the pool's entry or the whole `node_pool`. Import leaves it null. A change is made in place. The platform reports taints sorted by key and effect. Reordering them in the configuration plans an update that sends nothing. If a controller or `kubectl` removes one from a node, the plan stays empty. The provider doesn't send it again until you change this set. The taint can still come back on that node, because the pool's set still has it, and nodes that join later start with it. No argument limits a taint to a node's start. See [Pool labels and taints](#pool-labels-and-taints). **Constraints:** List must contain at most 32 elements. Each key and effect pair appears once. (see [below for nested schema](#nestedatt--node_pool--taints))
 
 Read-Only:
 
@@ -297,7 +297,7 @@ Optional:
 
 - `create` (String) Bounds the whole create, including the wait until the platform reports it ready. Left out, it defaults to `3h`, or to the provider's `operation_timeout` once the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. **Constraints:** Must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`.
 - `delete` (String) Bounds the whole destroy, including the wait until the platform reports it gone. Left out, it defaults to `3h`, or to the provider's `operation_timeout` once the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. **Constraints:** Must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`.
-- `update` (String) Bounds the whole update, including the wait until the platform settles. Left out, it defaults to the provider's `operation_timeout`, which is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. **Constraints:** Must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`.
+- `update` (String) Bounds the whole update, including the wait until the platform settles. Left out, it defaults to `6h30m`, or to the provider's `operation_timeout` once the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. **Constraints:** Must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`.
 
 ## Pool labels and taints
 
@@ -322,10 +322,10 @@ After a resize, apply reads the cluster again. If the platform finished the chan
 The `timeouts` block sets how long each operation may take before it fails:
 
 - `create` (default `3h`). Bounds the whole create, including the wait until the platform reports it ready.
-- `update` (default `2h`). Bounds the whole update, including the wait until the platform settles.
+- `update` (default `6h30m`). Bounds the whole update, including the wait until the platform settles.
 - `delete` (default `3h`). Bounds the whole destroy, including the wait until the platform reports it gone.
 
-A create or a delete builds or frees hardware, which can take more than 2 hours, so it defaults to `3h`. Every other default is the provider's `operation_timeout`, which is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. Once it's set, it's every operation's default, these two included. A value of zero or less is refused at plan time rather than read as no limit.
+A create or a delete builds or frees hardware, which can take more than 2 hours, so it defaults to `3h`. An upgrade can replace the control plane nodes one at a time, and the platform allows it 6 hours, so an update defaults to `6h30m`. The provider's `operation_timeout`, once the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it, is the default of all three. A value of zero or less is refused at plan time rather than read as no limit.
 
 A wait that runs out, or a run that is interrupted, stops nothing on the platform. An interrupted wait for an accepted create with a verified UID keeps the row untainted. So does a timeout with `on_create_timeout = "keep"`. If Terraform taints a retained create row, run `terraform untaint` before applying to keep it. Apply resumes while the create is unfinished. If the cluster has failed, set `on_failed = "keep"` before you untaint it. Otherwise the next plan can still replace it. An apply that finds the cluster of an earlier run and can't finish it saves no row unless the platform confirms that creation failed. Apply again with the same `create_token` or `adopt_uid`. A busy wait can expire before acceptance. After an accepted delete, the next `terraform destroy` waits for the same delete without sending another.
 
@@ -336,7 +336,7 @@ resource "k0rdent_kubernetes_cluster" "example" {
 
   timeouts {
     create = "3h"
-    update = "2h"
+    update = "6h30m"
     delete = "3h"
   }
 }
@@ -356,6 +356,13 @@ Durations vary with how long the hardware takes to provision.
 In other hardware runs, creating the control plane alone took 29 to 57
 minutes. A cluster with one worker usually took just under 2 hours, and once
 2h35m. Keep `timeouts.create` above the longest time you expect.
+
+In one hardware run, growing a pool was still unfinished after 3 hours while
+the platform retried a failed server. No upgrade that replaces three control
+plane nodes has been timed. An upgrade through several versions runs one
+operation for each version, and they share one `timeouts.update`. After an
+update times out, the next apply waits for the same operation and goes on. A
+timeout alone doesn't replace the cluster.
 
 ## Related
 

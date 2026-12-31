@@ -199,11 +199,6 @@ func (u *clusterUpdate) dispatchUpdate(ctx context.Context, resumed resumable[cl
 	}
 }
 
-// updateContext starts the single budget for preflight, admission and writes.
-func (u *clusterUpdate) updateContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return withTimeout(ctx, u.plan.Timeouts.Update, u.r.meta.Wait.Timeout, &u.resp.Diagnostics)
-}
-
 func (u *clusterUpdate) write(ctx context.Context, resumed resumable[clusterModel]) bool {
 	if !u.writeChanges(ctx) {
 		return false

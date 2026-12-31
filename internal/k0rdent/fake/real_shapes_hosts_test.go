@@ -1,6 +1,7 @@
 package fake
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 )
@@ -12,7 +13,8 @@ import (
 // the fired hosts are there only while the operation runs.
 func TestAnInstanceGroupPoolReportsItsReservation(t *testing.T) {
 	s := newState()
-	body := `{"id":"x","clusterType":"` + inferenceRef + `/versions/` + inferenceV2 + `","displayName":"` + createsSlowly + `","nodePools":[{"nodePool":"workers","size":2}]}`
+	const group = "x"
+	body := `{"id":"` + group + `","clusterType":"` + inferenceRef + `/versions/` + inferenceV2 + `","displayName":"` + createsSlowly + `","nodePools":[{"nodePool":"workers","size":2}]}`
 	code, created := in(t, s.createInstanceGroup, http.MethodPost, "r", "p", nil, body)
 	if code != http.StatusCreated {
 		t.Fatalf("create: %d %v", code, created)
@@ -22,13 +24,12 @@ func TestAnInstanceGroupPoolReportsItsReservation(t *testing.T) {
 	}
 	var phases []any
 	var id any
+	var final map[string]any
 	for range slowReads + 5 {
-		_, out := in(t, s.getInstanceGroup, http.MethodGet, "r", "p", map[string]string{"id": "x"}, "")
+		_, out := in(t, s.getInstanceGroup, http.MethodGet, "r", "p", map[string]string{"id": group}, "")
 		pool := poolsOf(t, out)["workers"]
 		if out["state"] != "creating" {
-			if id == nil || pool["reservationId"] != id || pool["reservationPhase"] != nil || pool["hostsFired"] != nil {
-				t.Errorf("settled pool %v, want reservation %v and nothing in flight", pool, id)
-			}
+			final = out
 			break
 		}
 		if id = pool["reservationId"]; id == nil || pool["hostsFired"] != float64(2) {
@@ -41,12 +42,42 @@ func TestAnInstanceGroupPoolReportsItsReservation(t *testing.T) {
 	if len(phases) != 2 || phases[0] != "acquiring" || phases[1] != "reserved" {
 		t.Errorf("phases %v, want acquiring then reserved", phases)
 	}
-	_, list := in(t, s.listInstances, http.MethodGet, "r", "p", nil, "")
-	for _, row := range listOf(t, list["instances"]) {
-		if host := object(t, row); host["nodePool"] == "workers" && host["reservationUuid"] != id {
-			t.Errorf("a host of the group has reservation %v, want the pool's %v", host["reservationUuid"], id)
+	code, list := in(t, func(w http.ResponseWriter, r *http.Request) {
+		r.URL.RawQuery = "limit=200"
+		s.listInstances(w, r)
+	}, http.MethodGet, "r", "p", nil, "")
+	if code != http.StatusOK {
+		t.Fatalf("list instances: %d %v", code, list)
+	}
+	if err := checkGroupReservation(t, group, final, listOf(t, list["instances"]), id); err != nil {
+		t.Error(err)
+	}
+}
+
+func checkGroupReservation(t *testing.T, group string, final map[string]any, hosts []any, id any) error {
+	t.Helper()
+	if final["state"] != "active" {
+		return fmt.Errorf("group did not settle as active: %v", final)
+	}
+	pool := poolsOf(t, final)["workers"]
+	if id == nil || pool["reservationId"] != id || pool["reservationPhase"] != nil || pool["hostsFired"] != nil {
+		return fmt.Errorf("settled pool %v, want reservation %v and nothing in flight", pool, id)
+	}
+	count := 0
+	for _, row := range hosts {
+		host := object(t, row)
+		if host["instanceGroupId"] != group || host["nodePool"] != "workers" {
+			continue
+		}
+		count++
+		if host["reservationUuid"] != id {
+			return fmt.Errorf("a host of the group has reservation %v, want the pool's %v", host["reservationUuid"], id)
 		}
 	}
+	if count != 2 {
+		return fmt.Errorf("the group's workers pool has %d hosts, want 2", count)
+	}
+	return nil
 }
 
 func TestAProvisionedHostAnswersItsInventoryAndHealth(t *testing.T) {

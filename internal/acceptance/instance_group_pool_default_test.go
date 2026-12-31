@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/fakeserver"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
@@ -14,9 +15,15 @@ import (
 // Catalog writes would change the types listed by unrelated tests.
 func newCatalogRun(t *testing.T) (*cliRun, acceptanceAPI, *orphanCheck, string) {
 	t.Helper()
-	fakeOnly(t, "the test adds its own cluster type")
+	return newOwnFakeRun(t)
+}
+
+// newOwnFakeRun is a run against a fake that no other test uses.
+func newOwnFakeRun(t *testing.T, with ...func(*fakeserver.Options)) (*cliRun, acceptanceAPI, *orphanCheck, string) {
+	t.Helper()
+	fakeOnly(t, "the test starts a fake of its own")
 	c := newCLIRun(t)
-	fake, err := startAcceptanceFake(t.TempDir())
+	fake, err := startAcceptanceFake(t.TempDir(), with...)
 	if err != nil {
 		t.Fatal(err)
 	}

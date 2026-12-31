@@ -26,7 +26,7 @@ func (u *clusterUpdate) admitInPlace(ctx context.Context) bool {
 	sent := plannedPoolMetadataWrites(ctx, req, false)
 	u.refusePoolCounts(ctx, changedClusterPoolCounts(ctx, req, &planned), len(sent) != 0, &found)
 	if len(sent) != 0 {
-		u.r.refuseInvalidPoolMetadata(ctx, req, &planned, sent, false, &found)
+		u.r.refuseInvalidPoolMetadata(ctx, req, &planned, sent, false, false, &found)
 	}
 	found.Append(planned.Diagnostics...)
 	if u.record.failed() && u.prior.State.ValueString() == failedState && u.plan.OnFailed.ValueString() != failedKept {

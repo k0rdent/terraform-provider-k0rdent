@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	resizeGroupPath = "/v1/regions/test/projects/test/compute/instance-groups/pig"
-	resizeHostsPath = "/v1/regions/test/projects/test/compute/instances"
+	resizeGroupPath   = "/v1/regions/test/projects/test/compute/instance-groups/pig"
+	resizeHostsPath   = "/v1/regions/test/projects/test/compute/instances"
+	resizeTypePath    = "/v1/regions/test/compute/cluster-types/r22-igt"
+	resizeClusterType = resizeTypePath + "/versions/00000000-0000-4000-8000-000000000001"
 )
 
 type resizeHost struct{ id, uid, pool, state string }
@@ -145,8 +147,6 @@ func (f *resizePlatform) group() map[string]any {
 	return body
 }
 
-const resizeClusterType = "/v1/regions/test/compute/cluster-types/r22-igt/versions/00000000-0000-4000-8000-000000000001"
-
 func resizePoolUID(i int) string { return fmt.Sprintf("30000000-0000-4000-8000-%012d", i) }
 
 func (f *resizePlatform) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -182,15 +182,15 @@ func (f *resizePlatform) interrupted() (*http.Response, error) {
 
 func (f *resizePlatform) serve(w *httptest.ResponseRecorder, req *http.Request) {
 	switch {
-	case req.Method == http.MethodGet && req.URL.Path == resizeClusterType:
-		writeTestJSON(f.t, w, http.StatusOK, map[string]any{
-			"status": "available", "version": 1, "nodePools": []any{
-				map[string]any{"id": "hosts", "nodeCountMin": 0, "nodeCountMax": 8, "nodeCountDefault": 1},
-				map[string]any{"id": "other", "nodeCountMin": 0, "nodeCountMax": 8, "nodeCountDefault": 1},
-			},
-		})
 	case strings.HasSuffix(req.URL.Path, "/networking/vpcs"):
 		writeTestJSON(f.t, w, http.StatusOK, map[string]any{"items": []any{}})
+	case req.Method == http.MethodGet && (req.URL.Path == resizeTypePath || req.URL.Path == resizeClusterType):
+		writeTestJSON(f.t, w, http.StatusOK, map[string]any{
+			"id": "r22-igt", "status": "available", "version": 1, "nodePools": []any{
+				map[string]any{"id": "hosts", "role": "worker", "nodeCountMin": 0, "nodeCountMax": 8, "nodeCountDefault": 1},
+				map[string]any{"id": "other", "role": "worker", "nodeCountMin": 0, "nodeCountMax": 8, "nodeCountDefault": 1},
+			},
+		})
 	case f.gone:
 		writeTestError(f.t, w, http.StatusNotFound, "not found")
 	case req.Method == http.MethodGet && req.URL.Path == resizeGroupPath:
@@ -603,7 +603,7 @@ func TestInstanceGroupFailedReleaseStaysPlanned(t *testing.T) {
 	unnamed := groupProtocol(t, r.platform, time.Minute)(groupConfig{sizes: map[string]int{"hosts": 2}})
 	state, private := unnamed.read(result.state, result.private)
 	if plan = unnamed.plan(state, private); len(plan.replace) != 0 || !plan.state.Equal(state) {
-		t.Fatalf("a plan that names no host changes the group: replaces %v", plan.replace)
+		t.Fatalf("a plan that names no host changes the group: replaces %v\nprior: %s\nplan: %s", plan.replace, state, plan.state)
 	}
 	r.current = result
 	r.converge()

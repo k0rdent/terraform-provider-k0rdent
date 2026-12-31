@@ -37,6 +37,10 @@ func (r *clusterResource) confirmScaleOutcome(ctx context.Context, h heldCluster
 	}
 	a := h.get(ctx)
 	execution := executionOf(scaled)
+	// An unreadable confirmation can't erase an operation change the wait saw.
+	if a.kind == clusterUnreadable && execution != "" && last.snapshot().execution != execution {
+		a = last
+	}
 	if execution == "" && len(body.NodePools) != 0 {
 		confirmUntrackedScale(&diags, a, body)
 	} else if a.accepted() && a.cluster != nil {
@@ -61,16 +65,20 @@ func confirmUntrackedScale(diags *diag.Diagnostics, a clusterAnswer, body k0rden
 }
 
 func confirmedClusterScale(a clusterAnswer, body k0rdent.ClusterScaleRequest) bool {
-	if len(body.NodePools) == 0 || !a.accepted() || a.cluster == nil || a.cluster.State == nil {
+	return a.accepted() && a.cluster != nil && observedScaleCounts(*a.cluster, body)
+}
+
+func observedScaleCounts(after cluster.Observation, body k0rdent.ClusterScaleRequest) bool {
+	if len(body.NodePools) == 0 || after.State == nil {
 		return false
 	}
-	switch *a.cluster.State {
+	switch *after.State {
 	case k0rdent.ClusterStateActive, k0rdent.ClusterStateUpdating:
 	default:
 		return false
 	}
-	pools := make(map[string]cluster.Pool, len(a.cluster.NodePools))
-	for _, pool := range a.cluster.NodePools {
+	pools := make(map[string]cluster.Pool, len(after.NodePools))
+	for _, pool := range after.NodePools {
 		pools[pool.Id] = pool
 	}
 	for _, want := range body.NodePools {
@@ -106,7 +114,15 @@ func judgeClusterWrite(taken bool, resp *http.Response, raw []byte, mayRetry fun
 
 func addObservedScaleOutcomeError(diags *diag.Diagnostics, execution string, body k0rdent.ClusterScaleRequest, after cluster.Observation) {
 	now := snapshotOfCluster(after)
-	if execution == "" || now.execution != execution {
+	if execution == "" {
+		return
+	}
+	if now.execution != execution {
+		if !observedScaleCounts(after, body) {
+			diags.AddError("The scale could not be confirmed", redactDiagnosticText(
+				"The platform no longer reports the scale operation. The cluster reports "+scalePoolCounts(body, after)+
+					". Run `terraform plan` to check the counts before retrying the scale."))
+		}
 		return
 	}
 	reason := reasonString(after.Operation.Reason)
@@ -140,7 +156,11 @@ func scalePoolCounts(body k0rdent.ClusterScaleRequest, after cluster.Observation
 	counts := after.SettledSizes().ByID
 	var pools []string
 	for _, want := range body.NodePools {
-		pools = append(pools, fmt.Sprintf("%d node(s) in `%s` (requested %d)", counts[want.Id], want.Id, want.NodeCount))
+		if count, reported := counts[want.Id]; reported {
+			pools = append(pools, fmt.Sprintf("%d node(s) in `%s` (requested %d)", count, want.Id, want.NodeCount))
+		} else {
+			pools = append(pools, fmt.Sprintf("no count for `%s` (requested %d)", want.Id, want.NodeCount))
+		}
 	}
 	return strings.Join(pools, ", ")
 }

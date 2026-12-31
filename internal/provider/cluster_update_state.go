@@ -333,3 +333,8 @@ type savedPoolCount struct {
 	known             bool
 	unmanagedBaseline int64
 }
+
+// updateContext starts the single budget for preflight, admission, and writes.
+func (u *clusterUpdate) updateContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return withTimeout(ctx, u.plan.Timeouts.Update, u.r.meta.Wait.clusterUpdate(), &u.resp.Diagnostics)
+}

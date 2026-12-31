@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 func (r *clusterResource) planUpgradeRoute(ctx context.Context, prior clusterModel, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, bound, want string) {
@@ -27,11 +30,15 @@ func (r *clusterResource) planUpgradeRoute(ctx context.Context, prior clusterMod
 		refuseAtApply(ctx, nameCluster, req, resp, unread)
 		return
 	}
+	// The catalog fixes the target version even when pool checks are pending.
+	if rt.kubernetes != "" {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameKubernetesVersion), types.StringValue(rt.kubernetes))...)
+	}
 	resp.Diagnostics.Append(unread...)
 	if refusal == "" && len(rt.steps) > 0 {
 		h := heldCluster{client: r.meta.Client, target: target, id: prior.ID.ValueString()}
-		refusal, ok = h.planPools(ctx, req, rt, &unread)
-		if !ok {
+		refusal = h.planPools(ctx, req, rt, &unread)
+		if unread.HasError() {
 			refuseAtApply(ctx, nameCluster, req, resp, unread)
 			return
 		}
@@ -48,14 +55,12 @@ func (r *clusterResource) planUpgradeRoute(ctx context.Context, prior clusterMod
 		}
 	}
 	if refusal != "" {
-		resp.Diagnostics.AddAttributeWarning(attr, versionRefusal, redactDiagnosticText(refusal+refusedAtApply(bound, false)))
+		detail := cmp.Or(missingUpgradePoolWarning(refusal), refusal+refusedAtApply(bound, false))
+		resp.Diagnostics.AddAttributeWarning(attr, versionRefusal, redactDiagnosticText(detail))
 		return
 	}
 	if len(rt.steps) == 0 {
 		return
-	}
-	if rt.kubernetes != "" {
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameKubernetesVersion), types.StringValue(rt.kubernetes))...)
 	}
 	numbers := make([]string, len(rt.steps))
 	for i, s := range rt.steps {
@@ -72,21 +77,38 @@ func (r *clusterResource) planUpgradeRoute(ctx context.Context, prior clusterMod
 			strings.Join(numbers, ", then ")))
 }
 
-func (h heldCluster) planPools(ctx context.Context, req resource.ModifyPlanRequest, rt upgradeRoute, diags *diag.Diagnostics) (string, bool) {
+func (h heldCluster) planPools(ctx context.Context, req resource.ModifyPlanRequest, rt upgradeRoute, diags *diag.Diagnostics) string {
 	var planned types.Map
 	diags.Append(req.Plan.GetAttribute(ctx, path.Root(nameNodePool), &planned)...)
-	if diags.HasError() || planned.IsUnknown() || anyPoolCountUnknown(planned) {
-		return "", !diags.HasError()
+	if diags.HasError() || planned.IsUnknown() {
+		return ""
 	}
-	want, d := clusterPoolsFromModel(ctx, planned)
-	diags.Append(d...)
+	// The plan can name a pool before it knows the pool's count.
+	pools := planned.Elements()
+	want := make(map[string]int, len(pools))
+	for id := range pools {
+		want[id] = 0
+	}
 	h.uid = heldUID(ctx, req.Private)
-	have, ok := nodeCountsOf(ctx, readPlannedCluster(ctx, h), diags)
+	answer := h.readUpgradePools(ctx, readPlannedCluster(ctx, h), want)
+	have, ok := nodeCountsOf(ctx, answer, diags)
 	if !ok {
-		return "", false
+		return ""
 	}
-	_, refusal := schedulePools(have, want, rt.bounds)
-	return refusal, true
+	if refusal := rt.refuseMissingPool(have, want); refusal != "" {
+		// Check the pool after the running operation settles.
+		if cancellable(cluster.LifecycleState(*answer.cluster)) {
+			return ""
+		}
+		return refusal
+	}
+	if anyPoolCountUnknown(planned) {
+		return ""
+	}
+	counts, d := clusterPoolsFromModel(ctx, planned)
+	diags.Append(d...)
+	_, refusal := rt.scheduleExistingPools(have, counts)
+	return refusal
 }
 
 func anyPoolCountUnknown(pools types.Map) bool {

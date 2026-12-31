@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // releaseRun drives one group with three workers through named releases, and
@@ -20,6 +21,12 @@ type releaseRun struct {
 	name, path string
 	scales     atomic.Int32
 	loseAnswer atomic.Bool // the next release is accepted, and its answer is lost
+	delay      atomic.Bool // the next release gets no answer and stays on its way
+	refuseNext atomic.Bool // the next release is refused with an answer
+	late       atomic.Pointer[string]
+	landAt     atomic.Int32 // the host list, counted down from here, before which the delayed release lands
+	sentAt     atomic.Pointer[time.Time]
+	extra      string // more arguments for the group
 }
 
 func newReleaseRun(t *testing.T, name string) (*releaseRun, []string) {
@@ -30,10 +37,32 @@ func newReleaseRun(t *testing.T, name string) (*releaseRun, []string) {
 		path: instanceGroupPath(map[string]string{"region": accRegion, "project": accProject, "id": name}),
 	}
 	proxyClusterRequests(t, r.cliRun, nil, func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/instances") && req.URL.Query().Get("instanceGroupId") == name &&
+			r.landAt.Load() > 0 && r.landAt.Add(-1) == 0 {
+			r.lands(http.StatusOK)
+		}
 		if req.Method != http.MethodPost || req.URL.Path != r.path+"/scale" {
 			return false
 		}
 		r.scales.Add(1)
+		r.sentAt.Store(new(time.Now()))
+		if r.refuseNext.CompareAndSwap(true, false) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			if _, err := io.WriteString(w, `{"code":"FORBIDDEN","message":"not allowed"}`); err != nil {
+				t.Errorf("answer the release: %v", err)
+			}
+			return true
+		}
+		if r.delay.CompareAndSwap(true, false) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Errorf("read the release: %v", err)
+			}
+			r.late.Store(new(string(body)))
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return true
+		}
 		if !r.loseAnswer.CompareAndSwap(true, false) {
 			return false
 		}
@@ -69,8 +98,8 @@ resource %q "test" {
   cluster_type      = %q
   node_pool         = { %q = { size = %d } }
   release_instances = %s
-}
-`, instanceGroupType, r.name, clusterTypeRef, accWorkerPool, size, named))
+%s}
+`, instanceGroupType, r.name, clusterTypeRef, accWorkerPool, size, named, r.extra))
 }
 
 func (r *releaseRun) workers() []string {
@@ -157,6 +186,84 @@ func TestAccInstanceGroup_ReleaseSavedPlanAfterADeprovision(t *testing.T) {
 	r.deprovision(workers[0])
 	r.must("apply", "release.tfplan")
 	r.settled(1, workers[0], workers[2])
+}
+
+func TestAccInstanceGroup_ReleaseRecoversAfterCatalogReturnsBounds(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, countsServed)
+	const name = "acc-release-catalog-outage"
+	r := &releaseRun{
+		cliRun: newCLIRun(t), name: name,
+		path: poolComputeCollection("instance-groups") + "/" + name,
+	}
+	var catalogStatus, unavailableReads atomic.Int32
+	proxyClusterRequests(t, r.cliRun, nil, func(w http.ResponseWriter, req *http.Request) bool {
+		status := int(catalogStatus.Load())
+		if req.Method != http.MethodGet || !strings.HasPrefix(req.URL.Path, clusterTypeRef+"/versions/") || status == 0 {
+			return false
+		}
+		unavailableReads.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		body := map[string]any{}
+		if status != http.StatusOK {
+			body["error"] = map[string]any{"code": status, "message": http.StatusText(status)}
+		}
+		writeAcceptanceFixture(t, w, body)
+		return true
+	})
+	r.configure(3)
+	r.destroyOnCleanup()
+	r.must("apply", "-auto-approve")
+	workers := r.workers()
+	if len(workers) != 3 {
+		t.Fatalf("want three workers, got %v", workers)
+	}
+	r.deprovision(workers[1])
+	scales := countRequests(t, http.MethodPost, r.path+"/scale")
+
+	r.configure(2, workers[1])
+	for _, tc := range []struct {
+		status int
+		access bool
+	}{
+		{http.StatusUnauthorized, true},
+		{http.StatusForbidden, true},
+		{http.StatusInternalServerError, false},
+		{http.StatusServiceUnavailable, false},
+		{http.StatusOK, false},
+	} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			catalogStatus.Store(int32(tc.status))
+			unavailableReads.Store(0)
+			out, code := r.runCode("apply", "-auto-approve")
+			if code != 1 || unavailableReads.Load() == 0 {
+				t.Errorf("apply exited %d after %d catalog reads, want 1 and at least one read:\n%s", code, unavailableReads.Load(), out)
+			}
+			mustSay(t, "release refusal", out, "Could not check the node pool bounds",
+				"Plan and apply again once the catalog returns the node pool bounds.", "terraform destroy")
+			if tc.access {
+				mustSay(t, "release refusal", out, "Check that the provider's credential can read that ClusterType version.")
+			} else {
+				mustNotSay(t, "release refusal", out, "credential")
+			}
+			scales(0)
+			if got := r.workers(); !slices.Equal(got, workers) {
+				t.Errorf("workers after the refusal are %v, want %v", got, workers)
+			}
+		})
+	}
+
+	catalogStatus.Store(0)
+	r.must("plan", "-out=release.tfplan")
+	r.must("apply", "release.tfplan")
+	scales(1)
+	if got, want := r.workers(), []string{workers[0], workers[2]}; !slices.Equal(got, want) {
+		t.Errorf("workers after the retry are %v, want %v", got, want)
+	}
+	catalogStatus.Store(http.StatusForbidden)
+	r.must("destroy", "-auto-approve")
+	requireNoManagedState(t, r.cliRun)
 }
 
 // TestAccInstanceGroup_ReleaseIsSentOnce simulates a run killed after the

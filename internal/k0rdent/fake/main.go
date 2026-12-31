@@ -3081,7 +3081,7 @@ func groupPoolBody(o *objects, g *instanceGroup, id string) map[string]any {
 		pool["reservationPhase"] = g.rollback
 	}
 	acquiring := g.acquires(id)
-	if _, held := g.held[id]; held || acquiring {
+	if _, held := g.held[id]; held || acquiring || slices.Contains(g.unfired, id) {
 		pool["reservationId"] = g.reservation(o.scope, id)
 	}
 	if acquiring && g.rollback == "" {
