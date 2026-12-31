@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 )
 
 func TestCallersTerraformSettingsStayOut(t *testing.T) {
@@ -81,6 +83,35 @@ func TestRecordNeedsEveryAddress(t *testing.T) {
 	}
 }
 
+// A role on one project can't read the organization, so neither side may try.
+func TestReservedServersLeaveTheOrganizationReadsOut(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		reads  bool
+	}{{"", true}, {poolcapacity.OrgMachines, false}} {
+		t.Run(tc.source, func(t *testing.T) {
+			t.Setenv(poolcapacity.SourceSetting, tc.source)
+			t.Setenv("TF_VAR_read_organization", "true")
+			hw := &hwRun{r: &tfRun{}, onSwitches: []string{"cluster"}}
+			side := hw.runners(tools{})
+			for _, env := range [][]string{hw.r.env, side("fake", "", "", "", 0).env, side("real", "", "", "", 0).env} {
+				if slices.Contains(env, "TF_VAR_read_organization=false") == tc.reads || slices.Contains(env, "TF_VAR_read_organization=true") {
+					t.Errorf("a side of the run doesn't match read_organization = %t", tc.reads)
+				}
+			}
+			want := expected(hw.builds())
+			for _, read := range []string{"organization.this[0]", "project_quota.this[0]", "tenant_quota.this[0]"} {
+				if slices.Contains(want.reads, resourceName(read)) != tc.reads {
+					t.Errorf("the record needs %s: %t, want %t", read, !tc.reads, tc.reads)
+				}
+			}
+			if slices.Contains(want.checks, "data."+resourceName("organization.this[0]")) != tc.reads {
+				t.Errorf("a plan needs the organization's check: %t, want %t", !tc.reads, tc.reads)
+			}
+		})
+	}
+}
+
 // A journal that can't be written has no line for its step.
 func TestRecordNeedsEveryStepInBothJournals(t *testing.T) {
 	hw := &hwRun{dir: t.TempDir(), onSwitches: slices.Clone(hwBuildOn), layout: PoolWalkthroughLayout{Primary: "w", Control: "cp", Initial: 1, Grown: 2}}
@@ -94,7 +125,8 @@ func TestRecordNeedsEveryStepInBothJournals(t *testing.T) {
 		write(t, filepath.Join(hw.dir, side, "steps"), lines.String())
 	}
 	for _, tc := range []struct{ side, without string }{{"", ""}, {"fake", "look"}, {"real", fullEverything + "-destroy"},
-		{"real", fullEverything + "-pool-grow-worker"}, {"real", nodeLocalStep}, {"fake", hardwareMetadataDir + "-replan"}} {
+		{"real", fullEverything + "-pool-grow-worker"}, {"real", nodeLocalStep}, {"fake", hardwareMetadataDir + "-replan"},
+		{"real", workerServers}, {"real", growServers}} {
 		journal("fake", "")
 		journal("real", "")
 		want := []string(nil)

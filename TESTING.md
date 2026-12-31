@@ -67,6 +67,15 @@ provided by `organizations-admin`, plus organization-level compute read
 access. If the credential lacks any of these permissions, preflight stops
 before Terraform runs. Set `ACC_REAL_TOKEN_SCOPE_PROJECT` to a second
 authorized project in the same region to use that project instead.
+With a credential for one project only, set
+`REAL_API_SECOND_PROJECT_CHECKS=kind` for the hardware run. It skips the
+`token-scope-project` check of `TestAccPipeline_NewReleaseCluster` and nothing
+else. The receipt names the two checks that hold the same assertions on kind,
+`TestAccPipeline_CreateTokenChecksProjectAndRegion/project` and
+`TestAccPipeline_SharedCluster/token-scope-project`. The release proof accepts
+that only if `kind.json` has both passed on every CLI version, for the same
+tree and API version. The release notes name them. A resumed run can't change
+the setting, and the kind run ignores it.
 The temporary project needs no nodes. Its scope case only reads compute
 inventory. The runner destroys the project on success, failure or Ctrl-C.
 Each project name starts with its run ID. If the runner is killed, find
@@ -125,9 +134,63 @@ under `RELEASE_PROOF_DIR`.
   `ACC_REAL_PIPELINE_REFUSAL_WAIT` is how long it may go on refusing a delete,
   two hours by default. The runner passes the last two on.
 
+  For a landscape whose allocator confines the test machine type to servers
+  reserved for the test organization, set
+  `REAL_API_CAPACITY_SOURCE=org-machines`. Set `REAL_API_ORGANIZATION_ID`,
+  `REAL_API_NODE_BUDGET`, and exactly one `REAL_API_CAPACITY_POOLS` entry.
+  The entry must describe the reservation's region and machine type.
+  `REAL_API_KUBE_CONTEXT` needs cluster-wide list access to
+  `machines.nico.mirantis.com`. The runner counts Machines with
+  `spec.labels["k0rdent.io/org_pool"]` equal to the organization ID.
+  A Machine is free when it is `Ready`, has no deletion timestamp, and has
+  neither `spec.instanceTypeId` nor `spec.instanceId`. The reservation
+  provides the cap, and the project cluster list provides usage. A Machine in
+  any other phase counts toward the cap and isn't free. An empty, partial, or
+  unreadable list can't confirm that any servers are free. The run doesn't start with such a list.
+  A run that has started reads again, and stops after an hour without a usable
+  list. A wrong setting, or a reservation larger than the budget, stops it at
+  once. Machines of other organizations aren't checked. Early deletes need every reserved server free
+  before the create and again after the delete. The credential needs a role on the project only. `look/` runs with
+  `read_organization = false` and `full/` with `quota_checks = false`, on the
+  landscape and on the fake, and the record doesn't ask for those reads.
+  Leave the source unset for quota and Prometheus.
+  `hardware-quota` reads the selected capacity source without creating objects.
+
+  For the physical server return check, use an isolated release
+  project with `REAL_API_NODE_BUDGET=3`. Start with running cases holding all
+  three servers and a pending case that needs at least one. Record each
+  cluster's scoped create UID and its Machine IDs. Let one case finish its
+  delete while its Machine is still returning. Record the times of its first
+  scoped cluster 404, the next admission and the Machine's return to `Ready`.
+
+  For `org-machines`, save this listing before the delete, at the 404, on
+  each capacity check through the next admission and when the Machine is free.
+  Use a new sample file for each reading and keep the timestamps with the
+  runner's journal.
+
+  ```sh
+  kubectl --context="$REAL_API_KUBE_CONTEXT" get --raw=/apis/nico.mirantis.com/v1alpha1/machines > "$sample"
+  jq --arg org "$REAL_API_ORGANIZATION_ID" '
+    .metadata.resourceVersion,
+    [.items[] | select(.spec.labels["k0rdent.io/org_pool"] == $org) |
+      {machine: .metadata.name, deleting: .metadata.deletionTimestamp,
+       phase: .spec.phase, instance: .spec.instanceId, type: .spec.instanceTypeId}]
+  ' "$sample"
+  ```
+
+  For `quota-prometheus`, record the enforced node quota's `used` and the
+  runner's free-server reading at the same points. Also keep the physical
+  allocator's Machine IDs and return times. Count distinct Machines held by
+  running cases or still returning. The count must stay at three or fewer.
+  With all three held at the 404, the new case must wait for a confirmed free
+  server. Capture at least one capacity reading between the 404 and the
+  return to show that the case waited while the server was still held.
+
   Preflight requires two or more `available` versions of
   `ACC_REAL_CLUSTER_TYPE` for the refused version check. It stops before the
-  first cluster if there are fewer.
+  first cluster if there are fewer. It also stops there if a step creates nodes
+  of a machine type that `REAL_API_CAPACITY_POOLS` doesn't name. The name is the
+  last part of the cluster type's `machineType`.
 
   The runner checks HEAD, the tree and clean status before each step and
   before accepting results. It chooses the previous release from local tags,
@@ -189,19 +252,28 @@ under `RELEASE_PROOF_DIR`.
   The early deletes run alone, after all other cluster work, because the
   platform can answer 404 for such a cluster and still keep its server. Each
   check counts the free servers of every pool in `REAL_API_CAPACITY_POOLS`
-  before its create. After the cluster is gone it waits three minutes for the
-  count to settle, and then up to 30 for every pool to have as many free servers
-  as before. If one doesn't, or the count can't be read, the check fails with
+  before its create. Servers reserved for the organization all have to be free
+  by then, for which it waits up to two hours. A server that earlier work
+  returned late could otherwise hide a missing one. After the cluster is gone it waits three minutes for the
+  count to settle, and then up to two hours for every pool to have as many free
+  servers as before. A returned server is wiped first, which took about 25
+  minutes both times it was measured. If one doesn't, or the count can't be read, the check fails with
   both counts, and no later check starts. Other people use the same pools, so
   the failure can't say whose servers are missing. A server that somebody else
-  returns meanwhile can also hide a missing one. If any other step failed, the
-  early deletes are skipped, and the resumed run does them last.
+  returns meanwhile can also hide a missing one. An earlier failed step leaves
+  the early deletes for the resumed run, except when `storage` names a stuck
+  volume and a read of its recorded cluster confirms it is gone. In that
+  case the early deletes still wait for the servers. `storage` stays failed,
+  and the sweep records that it can't verify removal of the workload volume.
   `TestAccPipeline_DeleteWhileCreating` in the extra set does the same check and
   comes after the other extra tests, on one CLI version at a time.
-  On hardware, the cleanup after a failed pipeline or upgrade test waits up to
-  three hours for a cluster that's still creating. After that it deletes the
-  cluster anyway and logs that its server may stay reserved. The early deletes
-  don't wait.
+  Nothing else on hardware deletes a cluster or an instance group that's still
+  creating or updating. Every cleanup waits up to three hours for it, also in a
+  run that was stopped: the failed pipeline and upgrade tests, `rest`,
+  `networks`, `storage`, the final sweep and the one that starts a resumed run.
+  What hasn't settled by then stays, and so does one whose state can't be read.
+  The step fails and names it. Destroy it by hand, or run the sweep again, once
+  it's active or failed. Only the early deletes don't wait.
 
   Until the upgrade has passed its gate, nothing else that needs a server
   starts. After that, the runner starts tests of any step side by side while
@@ -211,14 +283,32 @@ under `RELEASE_PROOF_DIR`.
   no other test holds them and the landscape doesn't free them within three
   hours, the runner refuses. The test then fails its scale checks and goes on
   to its destroy. A test starts only if every running test can still reach its
-  peak. A failure
-  past the gate fails the run, but the other tests go on. Larger tests start
-  first and smaller ones fill the space beside them. A test that needs the
-  whole budget goes
-  last. The runner refuses a test that can't fit. If the landscape hasn't
-  freed a server yet and nothing is running, the runner reports the shortage
-  and waits up to three hours, because a returned server can take two to be
-  wiped. ReusedName waits up to three hours for the quota between its clusters.
+  peak. A failure past the gate fails the run, but the other tests go on. The
+  runner refuses a test that can't fit.
+
+  Once the gate is open, the tests that need the whole budget run first, one at
+  a time. With three servers they're `upgrade-walkthroughs` and `rest`. Losing a
+  server later then can't make them impossible. While one of them waits or runs,
+  only tests without servers may start. After them the larger tests go first,
+  and smaller ones fill the space beside them. `storage` waits until the other
+  cases in its pool have started, including all pipeline cases in that pool,
+  even if there are free servers. This lets those cases start before a stuck
+  storage cleanup can stop the run. A resumed run keeps this order. The runner
+  prints it before the first of these tests.
+
+  If the landscape hasn't freed a server yet and nothing is running, the runner
+  reports the shortage and waits up to three hours, because a returned server
+  can take two to be wiped. If there are still too few for the next test, the
+  smaller tests run on the servers that are free. Once the missing server is
+  back, no further smaller test starts until the larger ones have run. If it
+  stays away, each larger test waits up to three hours again at the end. The
+  report names each one that didn't run.
+
+  The platform accepts a create or a growth that it has no server for, and
+  fails the cluster later, so a step that deletes a cluster and makes the next
+  one waits as well, up to three hours. The reused-name test waits between
+  deleting its first cluster and creating the second. The `rest` step waits
+  before creating its second cluster and again before growing the worker pool.
 
   A finished test's servers count against the budget until the project's quota
   usage shows that they're off it, whatever the capacity pools have free.
@@ -232,7 +322,7 @@ under `RELEASE_PROOF_DIR`.
   Creating a cluster with the previous release can fail for reasons that say
   nothing about this build. When it does, `upgrade` creates
   it again, up to three times, and only once the platform answers 404 for the
-  leftover. The report and the journal name each try and its error. Nothing
+  leftover and every declared server is free again. The report and the journal name each try and its error. Nothing
   this build does is tried again.
 
   If all three tries fail, the step is recorded as `not proven`, never as
@@ -274,7 +364,9 @@ under `RELEASE_PROOF_DIR`.
 - The hardware results journal records the outcome and tier for each step.
   Set `FROM` to the failed step, such as `FROM=pipeline-recovery`, to resume
   with the same Git tree and landscape. If several steps failed or didn't
-  start, name the first one in the order above. A resumed run starts with the
+  start, name the first one in the order above. A resumed run must use the
+  same capacity source. The receipt records it as `quota-prometheus` or
+  `org-machines`. The resumed run starts with the
   preflight and the upgrade, even if the upgrade passed before. It runs the
   named step and every step without a pass. Tests that passed before the
   failure aren't run again, except `pipeline-core` when the upgrade isn't
@@ -314,6 +406,9 @@ under `RELEASE_PROOF_DIR`.
   every required step passed on hardware.
   - Stop the run whenever you like and start the same command again. Each test
     that passed is saved, and the run goes on with the others.
+  - If extra tests are still waiting for servers, the run sweeps and reports
+    the wait. Rerun with `EXTRA_CLI_TESTS=1 ACCEPT_TIER_3_HARDWARE_WAIT=1` to
+    accept the wait, or continue the release with the saved required proof.
   - Results go into `hardware.json` beside the required steps, which the extra
     tests never change. The run ends with a list of every extra test as
     `passed`, `failed` or `not run`.
@@ -1791,6 +1886,7 @@ records without those lists, it uses the saved total.
 | `REAL_API_CLUSTER_TYPE` | A cluster type in the region with two worker-role pools for the metadata check. For a three-node budget with a standalone control plane, choose two zero-minimum worker pools and a type whose group defaults fit after the cluster workers are released |
 | `REAL_API_VERSION` or `REAL_API_KUBE_CONTEXT` | The landscape's API version, stated, or a kube context to read it from the API's images. The record says which |
 | `REAL_API_LANDSCAPE` | A deployment-specific label for the record, never a host name. Default `hardware`, which is ineligible for merging |
+| `REAL_API_CAPACITY_WAIT` | How many seconds the run waits for free servers before its second cluster and before the growth. Default: 10800 |
 | `REAL_API_ORGANIZATION` | The organization the quota checks read. Default: the first `look/` lists |
 | `REAL_API_ADDRESS_POOL` | A pool that isn't routable. Default: the first active one |
 | `REAL_API_BUILD_OFF` | Switches to turn off as well, such as `file_store` when the landscape's storage is down, or `cluster vpc_peering` for a run of the instance group alone. The record lists what they leave uncovered |

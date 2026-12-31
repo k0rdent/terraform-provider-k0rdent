@@ -159,9 +159,9 @@ func (d *hardwareReleaseDriver) finishedProof() (releaseReceipt, error) {
 	if err := d.checkSource(); err != nil {
 		return releaseReceipt{}, err
 	}
-	raw, err := os.ReadFile(filepath.Join(d.directory, hardwareProofFile))
-	if errors.Is(err, os.ErrNotExist) && d.do[extraFailureNotes] == "" {
-		raw, err = os.ReadFile(filepath.Join(d.directory, pendingExtras))
+	raw, err := os.ReadFile(filepath.Join(d.directory, pendingExtras))
+	if errors.Is(err, os.ErrNotExist) {
+		raw, err = os.ReadFile(filepath.Join(d.directory, hardwareProofFile))
 	}
 	if err != nil {
 		return releaseReceipt{}, fmt.Errorf("read the finished hardware proof: %w", err)
@@ -170,6 +170,12 @@ func (d *hardwareReleaseDriver) finishedProof() (releaseReceipt, error) {
 	if err != nil {
 		return releaseReceipt{}, fmt.Errorf("decode the finished hardware proof: %w", err)
 	}
+	if receipt.CapacitySource != d.progress.Receipt.CapacitySource {
+		return releaseReceipt{}, errors.New("the finished hardware proof used a different capacity source")
+	}
+	if !slices.Equal(receipt.ProvenOnKind, d.progress.Receipt.ProvenOnKind) {
+		return releaseReceipt{}, fmt.Errorf("the finished hardware proof used another %s", secondProjectSetting)
+	}
 	if !samePrevious(receipt.Set, d.progress.Receipt.Set) || receipt.Tree != d.progress.Receipt.Tree || receipt.GoVersion != d.progress.Receipt.GoVersion {
 		return releaseReceipt{}, errors.New("the finished hardware proof is for a different tree or Go version")
 	}
@@ -177,6 +183,19 @@ func (d *hardwareReleaseDriver) finishedProof() (releaseReceipt, error) {
 		return releaseReceipt{}, fmt.Errorf("the extra tests start only after the required set passed: %w", err)
 	}
 	return receipt, nil
+}
+
+// A required run would publish a receipt without the unfinished extra results.
+func (d *hardwareReleaseDriver) requireFinishedExtras() error {
+	_, err := os.Lstat(filepath.Join(d.directory, pendingExtras))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	default:
+		return errors.New("the extra tests still need their sweep. Resume them first with env -u FROM -u HARDWARE_OVERRIDE_FILE -u JUDGE_FAKE_DRIFT make test-hardware-release EXTRA_CLI_TESTS=1")
+	}
 }
 
 // requiredSetFinished is whether this directory already holds the proof of a
@@ -207,9 +226,16 @@ func (d *hardwareReleaseDriver) runExtraTests(ctx context.Context) error {
 		return err
 	}
 	left := d.remainingExtras(receipt)
-	err = d.performExtras(ctx, &receipt, left)
+	acceptedWaits, err := d.performExtras(ctx, &receipt, left)
 	fmt.Fprint(d.report, extraReport(receipt.Extra, d.extra))
-	return err
+	if err != nil {
+		return err
+	}
+	left = slices.DeleteFunc(d.remainingExtras(receipt), func(step releaseStep) bool { return acceptedWaits[step] })
+	if len(left) != 0 {
+		return fmt.Errorf("%d extra tests still need hardware. When enough servers are available, run make test-hardware-release EXTRA_CLI_TESTS=1 FROM=", len(left))
+	}
+	return nil
 }
 
 func (d *hardwareReleaseDriver) remainingExtras(receipt releaseReceipt) []releaseStep {
@@ -226,39 +252,91 @@ func (d *hardwareReleaseDriver) remainingExtras(receipt releaseReceipt) []releas
 	return append(fresh, again...)
 }
 
-func (d *hardwareReleaseDriver) performExtras(ctx context.Context, receipt *releaseReceipt, left []releaseStep) error {
-	proof, pending := filepath.Join(d.directory, hardwareProofFile), filepath.Join(d.directory, pendingExtras)
+func (d *hardwareReleaseDriver) performExtras(ctx context.Context, receipt *releaseReceipt, left []releaseStep) (map[releaseStep]bool, error) {
+	pending := filepath.Join(d.directory, pendingExtras)
+	proof := filepath.Join(d.directory, hardwareProofFile)
 	_, pendingErr := os.Stat(pending)
 	if len(left) == 0 && errors.Is(pendingErr, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
-	if pendingErr != nil {
-		if err := os.Rename(proof, pending); err != nil {
-			return err
-		}
+	if err := beginExtraProof(proof, pending, pendingErr); err != nil {
+		return nil, err
 	}
+	var waiting error
+	acceptedWaits := make(map[releaseStep]bool)
+	acceptWait := d.do[acceptWaitingHardware] == "1"
 	run := hardwareRun{runner: d, report: d.report, ledger: &d.ledger, journal: func(row releaseProofRow, cause error) error {
+		delete(acceptedWaits, row.releaseStep)
+		if qualifiesForHardwareWait(row) {
+			if acceptWait {
+				acceptedWaits[row.releaseStep] = true
+			} else {
+				waiting = errors.Join(waiting, fmt.Errorf("%s is waiting for hardware. %s", stageName(row.releaseStep), row.Reason))
+			}
+		}
 		return d.recordExtra(receipt, row, cause)
 	}}
 	if pendingErr == nil { // an earlier attempt didn't get to its sweep
 		if err := d.cleanUpEarlier(ctx); err != nil {
-			return err
+			return nil, err
 		}
 	}
+	previous := slices.Clone(receipt.Extra)
 	run.confirmReleases(ctx)
 	early := slices.DeleteFunc(slices.Clone(left), func(step releaseStep) bool { return !deletesWhileCreating(step) })
 	run.perform(ctx, slices.DeleteFunc(slices.Clone(left), deletesWhileCreating), "")
+	run.retryUnproven(ctx)
 	run.performEarlyDeletes(ctx, early)
 	run.confirmReleases(ctx)
 	err := run.sweep(ctx, releaseStep{hardwareTerraform, stepSweep})
 
+	if d.progress.Receipt.APIVersion != "" {
+		if versionErr := d.checkAPIVersion(ctx); versionErr != nil {
+			receipt.Extra = retainExtraFailures(previous, receipt.Extra)
+			return nil, errors.Join(err, versionErr, writeHardwareJSON(pending, *receipt))
+		}
+	}
 	if run.swept {
 		if sourceErr := d.checkSource(); sourceErr != nil {
-			return sourceErr
+			return nil, sourceErr
 		}
 		err = errors.Join(err, os.Rename(pending, proof))
 	}
-	return err
+	if waiting != nil && err == nil {
+		waiting = fmt.Errorf("%w\nWhen enough servers are available, run make test-hardware-release EXTRA_CLI_TESTS=1 FROM=. "+
+			"Rerun with %s=1 to accept the wait, or continue the release with the saved required proof", waiting, acceptWaitingHardware)
+	}
+	return acceptedWaits, errors.Join(err, waiting)
+}
+
+// retainExtraFailures keeps the prior results when the runner couldn't
+// confirm the API version. New failures still need release notes after a
+// passing retry.
+func retainExtraFailures(previous, attempted []extraProofRow) []extraProofRow {
+	for _, row := range attempted {
+		if row.Failures == 0 {
+			continue
+		}
+		i := slices.IndexFunc(previous, func(old extraProofRow) bool { return old.releaseStep == row.releaseStep })
+		if i < 0 {
+			previous = append(previous, extraProofRow{releaseStep: row.releaseStep, Status: proofFailed, Failures: row.Failures})
+		} else if row.Failures > previous[i].Failures {
+			previous[i].Failures, previous[i].Note = row.Failures, ""
+		}
+	}
+	return previous
+}
+
+func beginExtraProof(proof, pending string, pendingErr error) error {
+	switch {
+	case errors.Is(pendingErr, os.ErrNotExist):
+		return os.Rename(proof, pending)
+	case pendingErr != nil:
+		return pendingErr
+	default:
+		// Older runners could publish the required receipt while extras were pending.
+		return archiveHardwareProof(proof)
+	}
 }
 
 // recordExtra saves an extra test's result beside the required steps, which it
@@ -294,6 +372,9 @@ func (d *hardwareReleaseDriver) recordExtra(receipt *releaseReceipt, row release
 // noteExtraFailures records what failed extra tests were, without running
 // anything.
 func (d *hardwareReleaseDriver) noteExtraFailures() error {
+	if err := d.requireFinishedExtras(); err != nil {
+		return err
+	}
 	if err := d.loadProgress(); err != nil {
 		return err
 	}

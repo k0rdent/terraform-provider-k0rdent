@@ -66,7 +66,11 @@ func (a capacityAPI) send(req *http.Request, expected []int) ([]byte, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if !slices.Contains(expected, resp.StatusCode) {
-		return nil, &unexpectedAnswer{request: req.Method + " " + req.URL.Path, status: resp.StatusCode, want: expected}
+		raw, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			raw = nil // The status still decides.
+		}
+		return nil, &unexpectedAnswer{request: req.Method + " " + req.URL.Path, status: resp.StatusCode, want: expected, body: raw}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, nil

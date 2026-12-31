@@ -51,13 +51,14 @@ type usageLedger struct {
 // pendingRelease is what a case gave back and the platform may still count. The
 // oldest is first in the ledger.
 type pendingRelease struct {
-	name   string
-	maker  string
-	uid    string // of a running case's deleted cluster
-	nodes  int64
-	since  time.Time
-	absent bool      // the last reading didn't have its cluster
-	gone   time.Time // the second reading in a row without it
+	name     string
+	maker    string
+	uid      string // of a running case's deleted cluster
+	nodes    int64
+	since    time.Time
+	absent   bool      // the last reading didn't have its cluster
+	gone     time.Time // the second reading in a row without it
+	reported int64     // count last reported while the cluster was absent
 }
 
 // stage is 0 once a release's cluster is known to be gone, 1 after the first
@@ -214,7 +215,7 @@ func (l *usageLedger) noteGone(left []projectCluster) {
 		})
 		switch {
 		case listed:
-			p.absent, p.gone = false, time.Time{}
+			p.absent, p.gone, p.reported = false, time.Time{}, 0
 		case !p.absent:
 			p.absent = true
 		case p.gone.IsZero():

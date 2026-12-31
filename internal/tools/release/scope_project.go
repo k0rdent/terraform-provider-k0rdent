@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
@@ -16,6 +17,10 @@ type scopeProjectRunner interface {
 }
 
 func (d *hardwareReleaseDriver) prepareScopeProject(ctx context.Context, kind bool) error {
+	if left := d.progress.Receipt.ProvenOnKind; len(left) != 0 {
+		fmt.Fprintf(d.report, "No second project. The release takes these checks from the kind run of this tree and API version: %s.\n", strings.Join(left, ", "))
+		return nil
+	}
 	if project := d.do[pipelineScopeProject]; project != "" {
 		if project == d.do["K0RDENT_PROJECT"] {
 			return fmt.Errorf("set %s to a second authorized project in the same region", pipelineScopeProject)
@@ -38,8 +43,8 @@ func (d *hardwareReleaseDriver) prepareScopeProject(ctx context.Context, kind bo
 
 // needsScopeProject is whether a case looks for a cluster in a second project.
 func needsScopeProject(name string) bool {
-	return name == pipelineTokenScope+"/project" ||
-		name == testmatrix.PipelineSharedClusterTest+"/"+testmatrix.SharedScopeProject
+	return name == testmatrix.PipelineNewClusterTest+"/"+testmatrix.SharedScopeProject ||
+		slices.Contains(testmatrix.SecondProjectChecks(), name)
 }
 
 func (d *hardwareReleaseDriver) withScopeProject(ctx context.Context, step releaseStep, cases []string, kind bool, run func(*hardwareReleaseDriver) error) error {

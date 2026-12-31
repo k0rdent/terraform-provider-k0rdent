@@ -10,11 +10,22 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
 const hardwareJournalNoFollow = syscall.O_NOFOLLOW
 
-func lockHardwareDirectory(dir string) (*os.File, error) {
+// hardwareLock holds a proof directory. A process that another goroutine is
+// starting has a copy of the file until its exec, so closing alone may leave
+// the lock held for a moment.
+type hardwareLock struct{ file *os.File }
+
+func (l *hardwareLock) Close() error {
+	return errors.Join(syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN), l.file.Close())
+}
+
+func lockHardwareDirectory(dir string) (*hardwareLock, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
@@ -27,31 +38,24 @@ func lockHardwareDirectory(dir string) (*os.File, error) {
 	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return nil, errors.Join(fmt.Errorf("lock hardware proof directory: %w", err), file.Close())
 	}
-	return file, nil
+	return &hardwareLock{file}, nil
 }
 
-func openChildLock(dir string) (*os.File, error) {
-	root, err := os.OpenRoot(dir)
+// hardwareChildStatus reports a held lock or the PID of a child that no longer holds it.
+func hardwareChildStatus(dir string) (locked bool, detachedPID int, err error) {
+	lock, err := realapi.OpenHardwareChildLock(dir)
 	if err != nil {
-		return nil, err
+		return false, 0, err
 	}
-	defer root.Close()
-	return root.OpenFile("children.lock", os.O_CREATE|os.O_RDWR|hardwareJournalNoFollow, 0o600)
-}
-
-// hardwareChildrenAlive is whether anything that a step of this proof directory
-// started still runs, in whatever process group.
-func hardwareChildrenAlive(dir string) (bool, error) {
-	lock, err := openChildLock(dir)
-	if err != nil {
-		return false, err
-	}
-	defer lock.Close()
 	err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
-		return true, nil
+		return true, 0, lock.Close()
 	}
-	return false, err
+	if err != nil {
+		return false, 0, errors.Join(err, lock.Close())
+	}
+	pid, err := detachedHardwareChildPID(lock)
+	return false, pid, errors.Join(err, (&hardwareLock{lock}).Close())
 }
 
 func runHardwareProcess(ctx context.Context, cmd *exec.Cmd, grace time.Duration) error {
@@ -128,15 +132,12 @@ func hardwareGroupAlive(group int) bool {
 //
 // Processes that inherit Make's child lock keep the proof directory in use even
 // if they run in a separate process group.
-func runTrackedProcess(ctx context.Context, cmd *exec.Cmd, dir string, save func(int) error) error {
-	lock, err := openChildLock(dir)
+func runTrackedProcess(ctx context.Context, cmd *exec.Cmd, dir string, grace time.Duration, save func(int) error) error {
+	lock, err := realapi.LockHardwareChildren(dir)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("lock for the hardware children: %w", err)
-	}
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return err
@@ -148,7 +149,10 @@ func runTrackedProcess(ctx context.Context, cmd *exec.Cmd, dir string, save func
 	child.Args = append(child.Args, cmd.Args[1:]...)
 	child.Env, child.Stdin, child.Stdout, child.Stderr = cmd.Env, reader, cmd.Stdout, cmd.Stderr
 	child.ExtraFiles = []*os.File{lock}
-	return startHardwareProcess(ctx, child, hardwareInterruptGrace, func(group int) error {
+	if err := markHardwareChild(child, lock); err != nil {
+		return err
+	}
+	return startHardwareProcess(ctx, child, grace, func(group int) error {
 		if err := save(group); err != nil {
 			return err
 		}

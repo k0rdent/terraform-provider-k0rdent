@@ -2,10 +2,9 @@ package acceptance
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
-	"os"
-	"os/exec"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -41,6 +40,78 @@ func TestPipelineCleanupWaitsForHardwareCreate(t *testing.T) { //nolint:parallel
 	})
 }
 
+func TestPipelineCleanupWaitsWhenHardwareClusterBecomesBusyAgain(t *testing.T) { //nolint:paralleltest // changes the pipeline landscape
+	setCleanupLandscape(t, true, "https://hardware.example", "")
+	for _, tc := range []struct{ name, body string }{
+		{"with an execution", `{"uid":"fixture","state":"updating","operation":{"executionId":"scale"}}`},
+		{"without an execution", `{"uid":"fixture","state":"updating"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				updating := pipelineCleanupStep{method: http.MethodGet, status: http.StatusOK, body: tc.body}
+				p := creatingCleanupFixture(t, cleanupCreating,
+					pipelineCleanupStep{method: http.MethodGet, status: http.StatusOK, body: `{"uid":"fixture","state":"active"}`},
+					pipelineCleanupStep{method: http.MethodDelete, status: http.StatusConflict},
+					updating, updating,
+					pipelineCleanupStep{method: http.MethodGet, status: http.StatusOK, body: `{"uid":"fixture","state":"failed"}`},
+					pipelineCleanupStep{method: http.MethodDelete, status: http.StatusNoContent},
+					pipelineCleanupStep{method: http.MethodGet, status: http.StatusNotFound},
+				)
+				checkImmediateCreatingCleanup(t, p)
+			})
+		})
+	}
+}
+
+func TestPipelineCleanupLeavesHardwareClusterWithUnknownState(t *testing.T) { //nolint:paralleltest // changes the pipeline landscape
+	setCleanupLandscape(t, true, "https://hardware.example", "")
+	missing := pipelineCleanupStep{method: http.MethodGet, status: http.StatusOK, body: `{"uid":"fixture"}`}
+	unknown := pipelineCleanupStep{method: http.MethodGet, status: http.StatusOK, body: `{"uid":"fixture","state":"reconciling"}`}
+	for _, tc := range []struct {
+		name  string
+		steps []pipelineCleanupStep
+	}{
+		{"omitted", []pipelineCleanupStep{missing, missing, missing, missing}},
+		{"unrecognized after a conflict", []pipelineCleanupStep{
+			cleanupCreating,
+			{method: http.MethodGet, status: http.StatusOK, body: `{"uid":"fixture","state":"active"}`},
+			{method: http.MethodDelete, status: http.StatusConflict},
+			unknown, unknown,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := creatingCleanupFixture(t, tc.steps...)
+				p.deleteInterval = 2 * time.Minute
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+				defer cancel()
+				err := p.tryRemoveCleanupUID(ctx, "fixture")
+				if !errors.Is(err, errLeftCreating) || !strings.Contains(err.Error(), "/fixture (UID fixture)") {
+					t.Errorf("cleanup returned %v, want the cluster named and left", err)
+				}
+				if got := time.Since(start); got != 5*time.Minute {
+					t.Errorf("cleanup waited %s, want the original 5m deadline", got)
+				}
+			})
+		})
+	}
+}
+
+func TestPipelineFixtureDeleteWaitsForHardwareUpdate(t *testing.T) { //nolint:paralleltest // changes the pipeline landscape
+	setCleanupLandscape(t, true, "https://hardware.example", "")
+	synctest.Test(t, func(t *testing.T) {
+		p := creatingCleanupFixture(t,
+			pipelineCleanupStep{method: http.MethodGet, status: http.StatusOK, body: `{"uid":"fixture","state":"updating"}`},
+			pipelineCleanupStep{method: http.MethodGet, status: http.StatusOK, body: `{"uid":"fixture","state":"failed"}`},
+			pipelineCleanupStep{method: http.MethodDelete, status: http.StatusNoContent},
+			pipelineCleanupStep{method: http.MethodGet, status: http.StatusNotFound},
+		)
+		p.owned = map[string]bool{"fixture": true}
+		p.delete("fixture")
+	})
+}
+
 func TestPipelineCleanupKeepsEarlyWritesOnFakeAndKind(t *testing.T) { //nolint:paralleltest // changes the pipeline landscape
 	t.Run("fake", func(t *testing.T) {
 		setCleanupLandscape(t, false, "https://fake.example", "")
@@ -66,12 +137,9 @@ func checkImmediateCreatingCleanup(t *testing.T, p *pipelineRun) {
 	}
 }
 
-func TestPipelineCleanupCreateBound(t *testing.T) { //nolint:paralleltest // changes the pipeline landscape
-	const child = "K0RDENT_TEST_CLEANUP_CREATE_BOUND"
-	if os.Getenv(child) == "" {
-		requireCleanupWarning(t, child, "/fixture (UID fixture)", 3)
-		return
-	}
+// A cluster that never settles is left alone. Deleted while it's creating, it can
+// take its server with it.
+func TestPipelineCleanupLeavesAStuckCreate(t *testing.T) { //nolint:paralleltest // changes the pipeline landscape
 	setCleanupLandscape(t, true, "https://hardware.example", "")
 	for _, tc := range []struct{ budget, wait time.Duration }{
 		{10 * time.Minute, 5 * time.Minute},
@@ -80,42 +148,21 @@ func TestPipelineCleanupCreateBound(t *testing.T) { //nolint:paralleltest // cha
 	} {
 		t.Run(tc.budget.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				p := creatingCleanupFixture(t, append([]pipelineCleanupStep{cleanupCreating, cleanupCreating}, cleanupCreatingWrites...)...)
-				// The next poll would cross the bound. Use a short pause after the cancel.
-				p.deleteInterval = tc.wait + time.Second
+				// The fixture refuses any request but these two reads.
+				p := creatingCleanupFixture(t, cleanupCreating, cleanupCreating)
+				p.deleteInterval = tc.wait + time.Second // the next poll would cross the bound
 				start := time.Now()
-				stub := p.client.Transport
-				p.client.Transport = capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
-					if r.Method == http.MethodGet && time.Since(start) == tc.wait {
-						p.deleteInterval = time.Millisecond
-					}
-					if r.Method == http.MethodPost {
-						if elapsed := time.Since(start); elapsed != tc.wait {
-							t.Errorf("canceled after %s, want %s", elapsed, tc.wait)
-						}
-					}
-					return stub.RoundTrip(r)
-				})
 				ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
 				defer cancel()
-				if err := p.tryRemoveCleanupUID(ctx, "fixture"); err != nil {
-					t.Fatal(err)
+				err := p.tryRemoveCleanupUID(ctx, "fixture")
+				if !errors.Is(err, errLeftCreating) || !strings.Contains(err.Error(), "/fixture (UID fixture)") {
+					t.Errorf("the cleanup returned %v, want the cluster named and left", err)
+				}
+				if waited := time.Since(start); waited != tc.wait {
+					t.Errorf("gave up after %s, want %s", waited, tc.wait)
 				}
 			})
 		})
-	}
-}
-
-func requireCleanupWarning(t *testing.T, child, cluster string, count int) {
-	t.Helper()
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=1m")
-	cmd.Env = append(os.Environ(), "TF_ACC=", child+"=1")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("cleanup test exited with %v:\n%s", err, out)
-	}
-	if got := strings.Count(string(out), cluster+" was deleted while still creating, so the pool may not get its server back"); got != count {
-		t.Errorf("got %d warnings, want %d:\n%s", got, count, out)
 	}
 }
 

@@ -114,6 +114,9 @@ func (w walkthroughRun) growMetadata(ctx context.Context, dir string, f walkthro
 		}
 		pools[l.Secondary].Count = l.SecondMinimum
 	}
+	if err := w.awaitServers(ctx, growServers, int64(l.Grown-l.Initial)); err != nil {
+		return err
+	}
 	counts[l.Primary], pools[l.Primary].Count = l.Grown, l.Grown
 	if err := w.applyPoolChange(ctx, dir, "grow", f); err != nil {
 		return err
@@ -357,6 +360,10 @@ func (w walkthroughRun) runHardwareMetadata(ctx context.Context) error {
 			w.runner.result("SKIP", "pool metadata", "REAL_API_KEEP retains the baseline resources and their capacity")
 		}
 		return nil
+	}
+	// The full example's servers aren't free the moment its destroy ends.
+	if err := w.awaitServers(ctx, workerServers, w.hw.layout.Create); err != nil {
+		return err
 	}
 	dir := filepath.Join(w.runner.dir, hardwareMetadataDir)
 	if err := os.CopyFS(dir, os.DirFS(filepath.Join(w.examples, "full"))); err != nil {

@@ -64,6 +64,9 @@ func startKindRelease(ctx context.Context, e env, report io.Writer) error {
 	if cliErr := driver.confirmCLIs(ctx, clis); cliErr != nil {
 		return cliErr
 	}
+	if versionErr := driver.readAPIVersion(ctx); versionErr != nil {
+		return versionErr
+	}
 	steps := kindRunSteps(clis)
 	receipt, err := newReleaseReceipt(e, "kind", tree)
 	if err != nil {
@@ -72,6 +75,10 @@ func startKindRelease(ctx context.Context, e env, report io.Writer) error {
 	if err := runKindReleaseSteps(ctx, &driver, host, steps, &receipt); err != nil {
 		return err
 	}
+	if err := driver.checkAPIVersion(ctx); err != nil {
+		return err
+	}
+	receipt.APIVersion = driver.progress.Receipt.APIVersion
 	return writeReleaseReceipt(directory, receipt)
 }
 
@@ -104,8 +111,11 @@ func runKindReleaseSteps(ctx context.Context, driver *hardwareReleaseDriver, hos
 			row.Reason = "The guard refused before a cluster write. The separate kind probe reproduced the platform's INTERNAL failure."
 		}
 		receipt.Steps = append(receipt.Steps, row)
-		// A passed pipeline has checked both cases in the reservation fixture log.
+		// A passed pipeline has checked every case in its logs.
 		if step.Step == stepPipeline {
+			for _, check := range provenSecondProjectChecks(driver.pipeline) {
+				receipt.SecondProject = append(receipt.SecondProject, releaseStep{step.CLI, check})
+			}
 			for _, failedCreate := range kindFailedCreateSteps(step.CLI) {
 				receipt.Steps = append(receipt.Steps, releaseProofRow{releaseStep: failedCreate, Status: proofPassed})
 			}

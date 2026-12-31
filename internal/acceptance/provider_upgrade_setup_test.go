@@ -13,6 +13,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -32,6 +33,7 @@ import (
 	"golang.org/x/mod/semver"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
@@ -122,7 +124,8 @@ func setUpUpgrade(t *testing.T) (upgradeRun, bool) {
 	up.vars = func(dir string) tfvars {
 		f := up.landscapeTfvars(readerTfvars(dir, up.prefix, sshKey, pick), dir)
 		// 0.1.0-rc.1 and rc.2 read the project quota before own_project creates the project, which the API answers 404.
-		if dir == "full-everything" && (up.previous == "0.1.0-rc.1" || up.previous == "0.1.0-rc.2") {
+		if dir == "full-everything" && (os.Getenv(poolcapacity.SourceSetting) == poolcapacity.OrgMachines ||
+			up.previous == "0.1.0-rc.1" || up.previous == "0.1.0-rc.2") {
 			f.Settings["quota_checks"] = false
 		}
 		return f
@@ -536,7 +539,10 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 		if !leftover {
 			return
 		}
-		up.settleLeftover(t)
+		if err := up.settleLeftover(t, dir); err != nil {
+			t.Errorf("what %s built may still be there, and nothing was destroyed: %v", dir, err)
+			return
+		}
 		if _, err := w.try("destroy", "-auto-approve", "-input=false"); err != nil {
 			t.Errorf("what %s built may still be there: %v", dir, err)
 		}
@@ -573,6 +579,10 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 			w := w
 			w.t = t
 			w.requireMade(upgradedCluster(t, w, w.fullClusterAddress()).path())
+			if err := up.settleLeftover(t, dir); err != nil {
+				leftover = false // A refused destroy must leave the cluster for the sweep.
+				t.Fatalf("nothing was destroyed: %v", err)
+			}
 			w.destroyWithoutToken(&leftover)
 		})
 	case dir == changedWalkthrough:
@@ -637,7 +647,7 @@ func (up upgradeRun) confirmNothingLeft(t *testing.T, w walkthroughDir, createEr
 	t.Helper()
 	path := up.clusterPath()
 	if up.landscape == landscapeHardware {
-		if err := waitForLeftoverCreate(t, path, *w.madeUID); err != nil {
+		if err := waitForHardwareCleanup(t, hardwareCleanupTarget{path: path, uid: *w.madeUID}); err != nil {
 			return fmt.Errorf("the previous release's create failed: %v\nCleanup stopped: %w", createErr, err)
 		}
 	}
@@ -658,48 +668,83 @@ func (up upgradeRun) confirmNothingLeft(t *testing.T, w walkthroughDir, createEr
 	return nil
 }
 
-// settleLeftover waits for a walkthrough's cluster that's still creating. The
-// destroy follows in any case.
-func (up upgradeRun) settleLeftover(t *testing.T) {
+// settleLeftover waits for a walkthrough's cluster and hosts that are still being
+// created. After an error nothing may be destroyed.
+func (up upgradeRun) settleLeftover(t *testing.T, dir string) error {
 	t.Helper()
 	if up.landscape != landscapeHardware {
-		return
+		return nil
 	}
-	if err := waitForLeftoverCreate(t, up.clusterPath(), ""); err != nil {
-		t.Log(err)
+	path := up.clusterPath()
+	leftovers := []hardwareCleanupTarget{{path: path}}
+	if strings.HasPrefix(dir, "full") {
+		hosts := strings.Replace(path, "/compute/clusters/", "/compute/instance-groups/", 1) + "-hosts"
+		leftovers = append(leftovers, hardwareCleanupTarget{path: hosts})
 	}
+	return waitForHardwareCleanup(t, leftovers...)
 }
 
-// waitForLeftoverCreate waits until the cluster at path stops creating. Its error
-// means that another cluster has the name now, so nothing may be destroyed.
-func waitForLeftoverCreate(t *testing.T, path, uid string) error {
+// waitForHardwareCleanup checks all the test's server holders each round.
+// A cluster can start updating while the host group is still settling.
+func waitForHardwareCleanup(t *testing.T, leftovers ...hardwareCleanupTarget) error {
 	t.Helper()
 	ctx, cancel := context.WithDeadline(context.WithoutCancel(t.Context()), cleanupCreateDeadline(pipelineDeadline(t)))
 	defer cancel()
-	p := landscapeCluster(t, path, &pipelineRecorder{endpoint: os.Getenv(provider.EnvVar("ENDPOINT"))})
-	row, err := p.readUntilDeadline(ctx)
-	if err != nil {
-		t.Logf("could not read %s before destroy: %v", path, err)
-		return nil
+	recorder := &pipelineRecorder{endpoint: os.Getenv(provider.EnvVar("ENDPOINT"))}
+	for i := range leftovers {
+		leftovers[i].run = landscapeCluster(t, leftovers[i].path, recorder)
 	}
-	if row == nil {
-		return nil
-	}
-	uid = cmp.Or(uid, row.UID)
-	if row.UID == uid {
-		row, err = p.waitCleanupCreate(ctx, row, landscapePause)
-	}
-	if isCreatingUID(row, uid) {
-		if ctx.Err() == nil {
-			t.Logf("could not read %s again before destroy: %v", path, err)
+	for {
+		var pending error
+		for i := range leftovers {
+			done, err := leftovers[i].check(ctx)
+			pending = errors.Join(pending, err)
+			if done && err != nil {
+				return pending
+			}
 		}
-		p.warnCleanupCreating(uid)
-		return nil
+		if pending == nil || waitCleanupPoll(ctx, landscapePause) != nil {
+			return pending
+		}
 	}
-	if row != nil && row.UID != uid {
-		return fmt.Errorf("the UID changed from %s to %s at %s", uid, row.UID, path)
+}
+
+type hardwareCleanupTarget struct {
+	path, uid string
+	run       *pipelineRun
+	busy      bool
+	refused   int
+}
+
+// check returns an error while destroy is unsafe. A final error ends the wait.
+func (c *hardwareCleanupTarget) check(ctx context.Context) (final bool, problem error) {
+	row, err := c.run.readUntilDeadline(ctx)
+	if err != nil {
+		c.refused++
+		if c.busy {
+			err = errors.Join(c.refusal(), err)
+		} else {
+			err = fmt.Errorf("could not read whether %s is still being created: %w", c.path, err)
+		}
+		return c.refused >= refusedReadLimit || ctx.Err() != nil, err
 	}
-	return nil
+	c.refused, c.busy = 0, false
+	if row == nil {
+		return true, nil
+	}
+	c.uid = cmp.Or(c.uid, row.UID)
+	if row.UID != c.uid {
+		return true, fmt.Errorf("the UID changed from %s to %s at %s", c.uid, row.UID, c.path)
+	}
+	c.busy = cleanupBlockedUID(row, c.uid)
+	if c.busy {
+		return false, c.refusal()
+	}
+	return true, nil
+}
+
+func (c *hardwareCleanupTarget) refusal() error {
+	return fmt.Errorf("%s: %w", describeCluster(c.path, c.uid), errLeftCreating)
 }
 
 // clusterPath is where the platform serves the cluster of cluster/, known
@@ -744,7 +789,9 @@ esac
 		t.Setenv("UPGRADE_INIT_TIMEOUT", "")
 		up := upgradeRun{
 			previous: "0.1.0", landscape: landscape, walkthrough: root,
-			dirs: []string{"first", "second"}, vars: func(string) tfvars { return tfvars{} },
+			dirs: []string{"first", "second"}, vars: func(string) tfvars {
+				return tfvars{Values: map[string]any{"prefix": "up", "region": "east", "project": "demo"}}
+			},
 		}
 		for _, dir := range up.dirs {
 			path := filepath.Join(up.walkthrough, dir)
@@ -775,6 +822,9 @@ esac
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestUpgradeWalkthroughStopsAfterFailure$", "-test.v")
 			cmd.Env = append(quietEnviron(), "TF_ACC=", child+"="+tc.landscape, "UPGRADE_WALKTHROUGH_FAIL="+tc.fail,
 				"UPGRADE_WALKTHROUGH_CALLS="+calls, "UPGRADE_WALKTHROUGH_OBJECTS="+objects)
+			if tc.landscape == landscapeHardware {
+				cmd.Env = append(cmd.Env, provider.EnvVar("ENDPOINT")+"="+activeWalkthroughCluster(t))
+			}
 			out, err := cmd.CombinedOutput()
 			if tc.fail == "none" {
 				if err != nil {
@@ -822,6 +872,27 @@ esac
 			}
 		})
 	}
+}
+
+// activeWalkthroughCluster serves a walkthrough's cluster that's done creating. On
+// hardware the cleanup destroys nothing until it has read that.
+func activeWalkthroughCluster(t *testing.T) string {
+	t.Helper()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /v1/regions/global/auth/token":
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write([]byte(`{"access_token":"fixture","expires_in":900,"token_type":"Bearer"}`)); err != nil {
+				t.Error(err)
+			}
+		case "GET /v1/regions/east/projects/demo/compute/clusters/up-walkthrough":
+			answerCluster(t, w, "held", "active")
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	t.Cleanup(api.Close)
+	return api.URL
 }
 
 // previousReleaseTypes is every resource type the previous release registers,

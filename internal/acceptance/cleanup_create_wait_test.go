@@ -2,62 +2,71 @@ package acceptance
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
 )
 
-// cleanupCreateLimit is longer than any create on hardware that succeeded so far.
-// A create that takes longer is stuck, and waiting for it only holds its server.
-const cleanupCreateLimit = 3 * time.Hour
+const cleanupCreateLimit = hardwareturn.CreateLimit
+
+// errLeftCreating ends a cleanup without a delete. A cluster that's deleted while
+// it's creating can take its server with it, and a leftover can be deleted later.
+var errLeftCreating = errors.New("it may still be creating or updating, so it was left alone. Deleted now, it can take its server with it. Delete it once it's active or failed")
 
 // cleanupCreateDeadline is when cleanup stops waiting for a create, so that it
-// still has time to delete the cluster before its own deadline.
+// still has time to delete a cluster that settled late.
 func cleanupCreateDeadline(deadline time.Time) time.Time {
 	left := time.Until(deadline)
 	return time.Now().Add(min(cleanupCreateLimit, left-min(30*time.Minute, left/2)))
 }
 
-// cleanupReader reads the cluster for its cleanup. On hardware the first read that
-// finds it creating returns once the create settles, because the platform can keep
-// the server of a cluster that's deleted before that.
-func (p *pipelineRun) cleanupReader(uid string) func(context.Context) (*pipelineCluster, error) {
+// cleanupReader waits for an owned hardware cluster to settle before each write.
+// Every wait shares one deadline so a later update can't extend the cleanup.
+func (p *pipelineRun) cleanupReader(ctx context.Context, uid string) func() (*pipelineCluster, error) {
+	read := func() (*pipelineCluster, error) { return p.readUntilDeadline(ctx) }
 	if p.deleteWhileCreating || !pipelineOnHardware() {
-		return p.readUntilDeadline
+		return read
 	}
-	waited := false
-	return func(ctx context.Context) (*pipelineCluster, error) {
-		row, err := p.readUntilDeadline(ctx)
-		deadline, bounded := ctx.Deadline()
-		if err != nil || !isCreatingUID(row, uid) || waited || !bounded {
+	deadline := time.Now().Add(cleanupCreateLimit)
+	if end, bounded := ctx.Deadline(); bounded {
+		deadline = cleanupCreateDeadline(end)
+	}
+	return func() (*pipelineCluster, error) {
+		row, err := read()
+		if err != nil || !cleanupBlockedUID(row, uid) {
 			return row, err
 		}
-		waited = true
-		waiting, cancel := context.WithDeadline(ctx, cleanupCreateDeadline(deadline))
+		if !time.Now().Before(deadline) {
+			return row, errLeftCreating
+		}
+		waiting, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
 		row, err = p.waitCleanupCreate(waiting, row, p.deletePollInterval())
-		if waiting.Err() != context.DeadlineExceeded || !isCreatingUID(row, uid) {
+		if waiting.Err() != context.DeadlineExceeded || !cleanupBlockedUID(row, uid) {
 			return row, err
 		}
 		// Read again before writing in case the cluster changed at the deadline.
-		row, err = p.readUntilDeadline(ctx)
-		if err == nil && isCreatingUID(row, uid) {
-			p.warnCleanupCreating(uid)
+		row, err = read()
+		if err == nil && cleanupBlockedUID(row, uid) {
+			err = errLeftCreating
 		}
 		return row, err
 	}
 }
 
-func isCreatingUID(row *pipelineCluster, uid string) bool {
-	return row != nil && row.UID == uid && row.State == "creating"
+func cleanupBlockedUID(row *pipelineCluster, uid string) bool {
+	return row != nil && row.UID == uid && hardwareturn.CleanupBlocked(row.State)
 }
 
 // refusedReadLimit is how many reads in a row may fail before the wait gives up.
 // The platform refuses a single read now and then.
 const refusedReadLimit = 5
 
-// waitCleanupCreate keeps the last creating row when it gives up.
+// waitCleanupCreate keeps the last busy row when it gives up.
 func (p *pipelineRun) waitCleanupCreate(ctx context.Context, row *pipelineCluster, pause time.Duration) (*pipelineCluster, error) {
 	uid, refused := row.UID, 0
-	for isCreatingUID(row, uid) {
+	for cleanupBlockedUID(row, uid) {
 		if err := waitCleanupPoll(ctx, pause); err != nil {
 			return row, err
 		}
@@ -73,9 +82,4 @@ func (p *pipelineRun) waitCleanupCreate(ctx context.Context, row *pipelineCluste
 		}
 	}
 	return row, nil
-}
-
-func (p *pipelineRun) warnCleanupCreating(uid string) {
-	p.t.Helper()
-	p.t.Logf("cleanup warning: %s was deleted while still creating, so the pool may not get its server back", describeCluster(p.path, uid))
 }

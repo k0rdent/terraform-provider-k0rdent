@@ -389,7 +389,10 @@ func (b *bookedPlatform) requirePrompt(patience time.Duration) {
 		}
 	}
 	var largest int64
+	whole := false // a case that needs every server waits or runs, and the smaller ones wait for it
 	for i, use := range b.uses {
+		_, runs := b.running[i]
+		whole = whole || use.nodes == mostServers && (runs || b.started[i].IsZero())
 		if b.started[i].IsZero() {
 			largest = max(largest, use.nodes)
 		}
@@ -400,7 +403,7 @@ func (b *bookedPlatform) requirePrompt(patience time.Duration) {
 			free = b.free() >= mostServers && held+largest <= mostServers
 		}
 		switch {
-		case !b.started[i].IsZero() || held+use.nodes > mostServers || !free:
+		case !b.started[i].IsZero() || held+use.nodes > mostServers || !free || whole && use.nodes > 0 && use.nodes < mostServers:
 			delete(b.fits, i)
 		case b.fits[i].IsZero():
 			b.fits[i] = time.Now()
@@ -682,7 +685,7 @@ func TestALiftedQuotaStopsTheRun(t *testing.T) {
 		"seen with the free servers": {[]bookedCase{small, small, small, small}, time.Hour, true, 3},
 		"while the last case runs":   {[]bookedCase{small}, time.Hour, false, 1},
 		"between two cases":          {wholeCap(), 100*time.Minute + 20*time.Second, false, 1},
-		"while a case waits to grow": {[]bookedCase{{nodes: 1, peak: 3, clusters: 1, run: 2 * time.Hour, delete: time.Hour}, small}, time.Hour, false, 2},
+		"while a case waits to grow": {[]bookedCase{{nodes: 1, peak: 2, clusters: 1, run: 2 * time.Hour, delete: time.Hour}, {nodes: 2, clusters: 1, run: 5 * time.Hour, delete: 40 * time.Minute}}, time.Hour, false, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -706,7 +709,7 @@ func TestALiftedQuotaStopsTheRun(t *testing.T) {
 				if len(b.started) != tc.started || len(b.running) > 0 || len(b.listed) > 0 {
 					t.Errorf("%d cases started, want %d. %d still run, and %v is still there", len(b.started), tc.started, len(b.running), b.listed)
 				}
-				if b.peak > 3 || tc.uses[0].peak > 0 && b.peak > 2 {
+				if b.peak > 3 || b.grown > 0 {
 					t.Errorf("held %d servers, so a case grew after the quota was gone", b.peak)
 				}
 			})

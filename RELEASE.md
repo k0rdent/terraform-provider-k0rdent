@@ -263,12 +263,20 @@ command ignores saved Go settings. Each named test must report a pass.
       `ci/real-api/record.json`.
    4. Run `make test-hardware-release` against a landscape running that same API
       version. It writes `hardware.json`, and its `rest` step writes
-      `ci/real-api/hardware-record.json`. The upgrade from the previous
-      release runs first, in a resumed run too. If it fails on a cluster the
+      `ci/real-api/hardware-record.json`. The hardware receipt requires a
+      known `capacity_source`. For an organization reservation, opt in with
+      `REAL_API_CAPACITY_SOURCE=org-machines` as described in
+      [release testing](TESTING.md#release-checks). Keep the same source on
+      resume. The upgrade from the previous release runs first, in a resumed
+      run too. If it fails on a cluster the
       previous release created, nothing else runs. If the previous release
-      can't create that cluster in three tries, the step is `not proven`: the
+      can't create that cluster in three tries, each after the last one's
+      servers are free again, the step is `not proven`: the
       other steps run, the upgrade is tried again at the end, and there's no
-      `hardware.json` until it passes. Fetch the previous release's tag
+      `hardware.json` until it passes. After the upgrade, the steps that need
+      all the servers run first. `storage` starts after the other cases in
+      its pool have started, including the pipeline cases. The early deletes
+      run in a separate pool after that work. Fetch the previous release's tag
       first, since the run compares the checkout with it. Every release runs
       every step. That's the required set, and it's all the release needs. To
       repeat the hardware tests on the other CLI versions too, run
@@ -315,8 +323,12 @@ command ignores saved Go settings. Each named test must report a pass.
    The kind and hardware release runners create and destroy a temporary
    `k0rdent_project` for the token-scope case. Set
    `ACC_REAL_TOKEN_SCOPE_PROJECT` to reuse an authorized project in the same
-   region. [Release testing](TESTING.md#release-checks) covers preflight and
-   recovery after an interrupted run.
+   region. If the hardware credential can't use a second project, set
+   `REAL_API_SECOND_PROJECT_CHECKS=kind` for the hardware run. The release then
+   takes the two checks that need one from `kind.json`, and its notes name
+   them. The kind run must be of the same tree and API version.
+   [Release testing](TESTING.md#release-checks) covers preflight and recovery
+   after an interrupted run.
 
    CI runs the `upgrade` and `upgrade-tofu` jobs in
    [ci.yml](.github/workflows/ci.yml) against the fake. See

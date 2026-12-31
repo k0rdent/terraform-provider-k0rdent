@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 // readOutageLimit caps consecutive failed reads when there's no deadline. With
@@ -19,6 +22,10 @@ const readOutageLimit = 24
 // throttling. A read goes again after that, until its own deadline.
 const harnessCallLimit = 3 * time.Minute
 
+// forbiddenLimit is how long a read may answer 403 without a reason. The
+// provider's own waits allow the same (forbiddenGrace).
+const forbiddenLimit = time.Minute
+
 // readContext uses the operation timeout so the test can tolerate a platform
 // outage for the full duration of the operation.
 func (p *pipelineRun) readContext() (context.Context, context.CancelFunc) {
@@ -28,15 +35,44 @@ func (p *pipelineRun) readContext() (context.Context, context.CancelFunc) {
 
 // readOutage counts the reads in a row that got no usable answer.
 type readOutage struct {
-	misses int
-	logf   func(string, ...any)
-	sleep  func(time.Duration)
+	misses    int
+	forbidden forbiddenSpell
+	logf      func(string, ...any)
+	sleep     func(time.Duration)
+}
+
+// forbiddenSpell is a row of reads that all answered 403 without a reason. The
+// platform can do that for a few seconds in the middle of a long operation.
+type forbiddenSpell struct{ since time.Time }
+
+func (s *forbiddenSpell) passing(err error) bool {
+	if !unexplainedForbidden(err) {
+		s.since = time.Time{}
+		return false
+	}
+	if s.since.IsZero() {
+		s.since = time.Now()
+	}
+	return time.Since(s.since) < forbiddenLimit
+}
+
+// unexplainedForbidden reports a 403 that names no reason. One with a reason,
+// such as a missing role, is an answer and not an outage.
+func unexplainedForbidden(err error) bool {
+	var answer *unexpectedAnswer
+	if !errors.As(err, &answer) || answer.status != http.StatusForbidden {
+		return false
+	}
+	api := k0rdent.NewAPIError(&http.Response{StatusCode: answer.status, Header: http.Header{}}, answer.body)
+	message := strings.TrimSpace(cmp.Or(api.Message, string(answer.body)))
+	return api.Reason == "" && len(api.Details) == 0 &&
+		(message == "" || strings.EqualFold(message, http.StatusText(http.StatusForbidden)))
 }
 
 // ride waits before retrying a read that failed with err. It returns an error
 // if err doesn't indicate an outage or the outage has lasted too long.
 func (o *readOutage) ride(ctx context.Context, read string, err error) error {
-	if !passingOutage(err) {
+	if forbidden := o.forbidden.passing(err); !forbidden && !passingOutage(err) {
 		return err
 	}
 	return o.retry(ctx, read, err)

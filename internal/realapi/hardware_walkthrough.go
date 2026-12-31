@@ -20,8 +20,10 @@ import (
 	"github.com/google/uuid"
 	tfjson "github.com/hashicorp/terraform-json"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/quota"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
 
@@ -244,6 +246,12 @@ func (hw *hwRun) quotaOrganization(ctx context.Context, api *k0rdent.ClientWithR
 }
 
 func (hw *hwRun) nodeBudget(ctx context.Context, api *k0rdent.ClientWithResponses) (int64, error) {
+	if os.Getenv(poolcapacity.SourceSetting) != "" {
+		return preflightRead(ctx, hw.preflightRetry, func(ctx context.Context) (int64, error) {
+			pool, total, err := poolcapacity.ReadReservation(ctx, os.Getenv, nil)
+			return min(pool.Required, total), err
+		})
+	}
 	org, err := hw.quotaOrganization(ctx, api, hw.preflightGet)
 	if err != nil {
 		return 0, err
@@ -343,6 +351,7 @@ func (hw *hwRun) planWalkthrough(pools []k0rdent.ClusterTypeNodePool, budget int
 	if hw.claim {
 		budget = min(budget, maxClaimServers)
 	}
+	hw.budget = budget
 	hw.layout = PlanPoolWalkthrough(pools, hw.on("cluster"), hw.on("instance_group"), budget)
 	if hw.layout.Baseline > budget {
 		return fail("hardware walkthrough needs %d nodes, above the %d-node project budget", hw.layout.Baseline, budget)
@@ -571,18 +580,18 @@ func (c *workerCluster) takeOver(ctx context.Context) (string, error) {
 // waitForRoom waits until the platform can give this many more servers: under
 // the run's own limit, within the project's quota, and free on the landscape.
 // An object that's gone from the lists can still hold its quota.
-func (c *workerCluster) waitForRoom(ctx context.Context, need int64) (string, error) {
-	if c.mode != hwReal {
+func (w walkthroughRun) waitForRoom(ctx context.Context, need int64) (string, error) {
+	if w.mode != hwReal {
 		return "the fake has room", nil
 	}
-	wait, err := seconds("REAL_API_CAPACITY_WAIT", 3600)
+	wait, err := seconds("REAL_API_CAPACITY_WAIT", int(hardwareturn.ServerWait/time.Second))
 	if err != nil {
 		return "", err
 	}
 	deadline, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	for {
-		detail, short := c.hw.room(deadline, need)
+		detail, short := w.hw.room(deadline, need)
 		if short == nil {
 			return detail, nil
 		}
@@ -595,6 +604,35 @@ func (c *workerCluster) waitForRoom(ctx context.Context, need int64) (string, er
 	}
 }
 
+// awaitServers waits for the servers a step is about to ask for. The platform
+// accepts a create or a growth that it has no server for, and fails it later.
+func (w walkthroughRun) awaitServers(ctx context.Context, step string, need int64) error {
+	if w.mode != hwReal {
+		return nil
+	}
+	detail, err := w.waitForRoom(ctx, need)
+	switch {
+	case err == nil:
+		w.runner.passPoolStep(step, detail)
+	case !errors.Is(err, errStopped):
+		w.runner.failStep(step, err)
+	}
+	return err
+}
+
+// reservedRoom checks whether the reservation has `need` free servers and
+// enough capacity for those servers plus the `held` servers.
+func reservedRoom(ctx context.Context, held, need int64) (string, error) {
+	pool, total, err := poolcapacity.ReadReservation(ctx, os.Getenv, nil)
+	if err != nil {
+		return "", err
+	}
+	if held+need > min(total, pool.Required) || pool.Free < need {
+		return "", fail("the reservation has %d free Machines of %d, holds %d for this run and needs %d more", pool.Free, total, held, need)
+	}
+	return fmt.Sprintf("needs %d more, holds %d, %d free reserved Machines", need, held, pool.Free), nil
+}
+
 func (hw *hwRun) room(ctx context.Context, need int64) (string, error) {
 	api, err := hw.reader()
 	if err != nil {
@@ -604,8 +642,15 @@ func (hw *hwRun) room(ctx context.Context, need int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if held+need > maxClaimServers {
-		return "", fail("this run still holds %d servers of its %d", held, maxClaimServers)
+	most := hw.budget
+	if hw.claim {
+		most = maxClaimServers
+	}
+	if held+need > most {
+		return "", fail("this run still holds %d servers of its %d", held, most)
+	}
+	if os.Getenv(poolcapacity.SourceSetting) != "" {
+		return reservedRoom(ctx, held, need)
 	}
 	org, err := hw.quotaOrganization(ctx, api, get)
 	if err != nil {
@@ -640,10 +685,7 @@ func (hw *hwRun) room(ctx context.Context, need int64) (string, error) {
 // lists for this run, the ones being deleted too.
 func (hw *hwRun) serversHeld(ctx context.Context, api *k0rdent.ClientWithResponses) (int64, error) {
 	var held int64
-	for _, collection := range (projectInventory{c: api, region: hw.region, project: hw.project}).collections() {
-		if collection.label != "clusters" && collection.label != "instance-groups" {
-			continue
-		}
+	for _, collection := range (projectInventory{c: api, region: hw.region, project: hw.project}).serverHolders() {
 		rows, err := collection.inventoryList.rows(ctx)
 		if err != nil {
 			return 0, err

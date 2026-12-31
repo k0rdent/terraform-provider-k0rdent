@@ -23,6 +23,9 @@ const (
 	skippedAfterStop    = "the run was stopped"
 )
 
+// A confirmed storage cluster deletion still leaves volume cleanup to prove.
+var errStorageVolumeLeftover = errors.New("the storage volume's removal is unconfirmed")
+
 // hardwareCase is one test of a step. It holds its nodes from its start until
 // its cluster is deleted.
 type hardwareCase struct {
@@ -39,6 +42,8 @@ type hardwareCase struct {
 	// cluster is a fixed cluster name, if the case uses one. Two cases with the
 	// same one never overlap.
 	cluster string
+	// runsLast waits for the pool's other cases to take their turn.
+	runsLast bool
 	// run returns a note for the report when the case passed with an exception.
 	run func(context.Context) (string, error)
 }
@@ -71,13 +76,12 @@ type hardwarePool struct {
 	waiting   []pooledCase
 	clusters  map[string]bool
 	ledger    *usageLedger
-	usageDue  time.Time       // when the usage is looked at again
-	blind     outage          // of the quota and its usage
-	dark      outage          // of the free servers
-	foreign   int64           // the nodes last reported as somebody else's
-	others    int64           // and as other projects'
-	fatal     error           // a reading that no later one can mend
-	named     *pendingRelease // the release last reported as waited for
+	usageDue  time.Time // when the usage is looked at again
+	blind     outage    // of the quota and its usage
+	dark      outage    // of the free servers
+	foreign   int64     // the nodes last reported as somebody else's
+	others    int64     // and as other projects'
+	fatal     error     // a reading that no later one can mend
 	available machineCounts
 	poolCount int
 	recheck   time.Time
@@ -85,7 +89,7 @@ type hardwarePool struct {
 	running   int
 	results   chan pooledResult
 	stopped   error
-	unproven  []releaseStep
+	unproven  []unprovenStep
 	// gates are the steps that decide, one after the other, whether a case that
 	// needs a server may start. Once one has passed its gate, all are open.
 	gates  []string
@@ -94,6 +98,12 @@ type hardwarePool struct {
 	// keepGoing starts the other cases after one past the gates failed.
 	keepGoing bool
 	failed    error
+	// A named storage volume blocks proof but holds no servers once its
+	// cluster is confirmed gone. The ledger still tracks the server release.
+	storageLeftover error
+	room            int64     // what the last idle reading left for the run
+	printed         bool      // the planned order
+	changed         time.Time // when a case last took servers
 }
 
 type pooledStep struct {
@@ -112,6 +122,7 @@ type pooledCase struct {
 	step    *pooledStep
 	place   int
 	refused time.Time // since when somebody else's server keeps it out
+	aside   bool      // it needed more servers than there were, and waits for the end
 }
 
 type pooledResult struct {
@@ -212,6 +223,9 @@ func (p *hardwarePool) reserveBeside(ctx context.Context, next pooledCase, growi
 		if p.fatal != nil {
 			return false, false, p.fatal
 		}
+		if p.outranked(next) {
+			return false, false, nil
+		}
 	}
 	fits, short = p.fitsBeside(*free, next)
 	if fits {
@@ -246,7 +260,7 @@ func (p *hardwarePool) collectReady(ctx context.Context) bool {
 // measure waits until the next case fits an idle landscape. Its limit only runs
 // while everything can be read and nothing of the run's own is being released.
 // The largest case goes first, so a smaller one that fits already waits with it
-// for a slow release.
+// for a slow release. After the full wait the smaller ones go first.
 func (p *hardwarePool) measure(ctx context.Context) error {
 	var short time.Time
 	for attempt := 0; ; attempt++ {
@@ -264,22 +278,31 @@ func (p *hardwarePool) measure(ctx context.Context) error {
 			return late
 		}
 		p.reportWait(next.name, attempt)
-		if len(p.ledger.pending) > 0 || p.unknown() {
-			short = time.Time{}
-		} else if short.IsZero() {
-			short = time.Now()
-		}
-		left := capacityRecheck
-		if !short.IsZero() {
-			left = serverWait - time.Since(short)
-		}
+		var left time.Duration
+		left, short = p.serverWaitLeft(short)
 		if left <= 0 {
+			if p.setAside(p.room) {
+				attempt, short = -1, time.Time{}
+				continue
+			}
 			return p.neverFree(next.name)
 		}
 		if err := pause(ctx, min(capacityRecheck, left)); err != nil {
 			return err
 		}
 	}
+}
+
+// serverWaitLeft returns what is left of the wait for servers, and when that wait
+// began. It starts over while the run releases nodes or can't read everything.
+func (p *hardwarePool) serverWaitLeft(began time.Time) (time.Duration, time.Time) {
+	if len(p.ledger.pending) > 0 || p.unknown() {
+		return capacityRecheck, time.Time{}
+	}
+	if began.IsZero() {
+		began = time.Now()
+	}
+	return serverWait - time.Since(began), began
 }
 
 // measureIdle checks whether the largest waiting case can start on this reading.
@@ -289,14 +312,19 @@ func (p *hardwarePool) measureIdle(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	free := p.free(c)
+	if p.room = min(free, p.limit-p.inUse()); enough && p.room >= p.limit {
+		p.takeBack()
+	}
 	slices.SortFunc(p.waiting, p.before)
 	next := p.waiting[0]
 	if p.dark.since.IsZero() {
+		p.printOrder()
 		if peak := c.checkPeak(next.name, next.most()); peak != nil {
 			return false, peak
 		}
 	}
-	return enough && p.free(c) >= next.nodes && p.available.fits(next.machines) && (next.nodes == 0 || known && p.inUse()+next.nodes <= p.limit), nil
+	return (enough || p.runsOn(free, next)) && free >= next.nodes && p.available.fits(next.machines) && (next.nodes == 0 || known && p.inUse()+next.nodes <= p.limit), nil
 }
 
 // readFree reads what an idle landscape has free. enough is whether that worked
@@ -319,7 +347,7 @@ func (p *hardwarePool) readFree(ctx context.Context) (c hardwareCapacity, enough
 		p.unread(&p.dark, began, err)
 		return c, false, nil
 	}
-	p.dark = outage{}
+	p.recovered(&p.dark, "free server")
 	p.setLimit(c)
 	return c, !short, nil
 }
@@ -360,6 +388,7 @@ func (p *hardwarePool) neverFree(name string) error {
 	if p.ledger.others > 0 {
 		who += fmt.Sprintf(". Other projects have %d nodes on the organization's quota", p.ledger.others)
 	}
+	fmt.Fprintf(p.report, "%s didn't run. It waited %s for servers%s.\n", name, serverWait, who)
 	return fmt.Errorf("%w: servers still unavailable after %s for %s%s", errHardwareCapacityInsufficient, serverWait, name, who)
 }
 
@@ -368,30 +397,30 @@ func (p *hardwarePool) reportWait(name string, attempt int) {
 	if attempt == 0 {
 		fmt.Fprintf(p.report, "Waiting up to %s for servers before %s.\n", serverWait, name)
 	}
-	if len(p.ledger.pending) > 0 && p.ledger.pending[0] != p.named {
-		p.named = p.ledger.pending[0]
-		fmt.Fprintf(p.report, "The project still counts %d nodes of %s.\n", p.named.nodes, p.named.name)
-	}
 }
 
 // setLimit takes what the run may hold from a complete reading. How much of it
 // is free right now doesn't change it.
 func (p *hardwarePool) setLimit(c hardwareCapacity) { p.poolCount, p.limit = len(c.Pools), c.limit() }
 
-// before schedules larger cases first and fills unused capacity with smaller
-// cases. Cases that require the entire budget run alone and go last so other
-// cases can report results sooner.
+// before schedules the cases that need the entire budget first, while every
+// server is there. Then come the larger cases, and smaller ones fill the space
+// beside them. Cases marked to run last follow even those set aside for later.
 func (p *hardwarePool) before(a, b pooledCase) int {
-	last := func(c pooledCase) int {
+	rank := func(c pooledCase) int {
 		switch {
+		case c.runsLast:
+			return 4
 		case !p.open(c):
+			return 3
+		case c.aside:
 			return 2
-		case c.most() >= p.limit:
-			return 1
+		case p.whole(c.hardwareCase):
+			return 0
 		}
-		return 0
+		return 1
 	}
-	return cmp.Or(cmp.Compare(last(a), last(b)), cmp.Compare(b.most(), a.most()), cmp.Compare(a.place, b.place))
+	return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(b.most(), a.most()), cmp.Compare(a.place, b.place))
 }
 
 // observe requires a complete inventory. Running cases can leave fewer servers
@@ -406,7 +435,7 @@ func (p *hardwarePool) observe(ctx context.Context) int64 {
 		p.unread(&p.dark, began, err)
 		return 0
 	}
-	p.dark = outage{}
+	p.recovered(&p.dark, "free server")
 	var declared int64
 	for _, pool := range capacity.Pools {
 		declared += pool.Required
@@ -414,7 +443,13 @@ func (p *hardwarePool) observe(ctx context.Context) int64 {
 	if len(capacity.Pools) < p.poolCount || declared < p.limit {
 		return 0
 	}
+	if capacity.reserved {
+		p.limit = capacity.limit()
+	}
 	free := p.free(capacity)
+	if free+p.inUse() >= p.limit && len(p.ledger.pending) == 0 && !began.Before(p.changed.Add(capacityRecheck)) {
+		p.takeBack() // every server is there again, free or with a case
+	}
 	for _, c := range p.active {
 		// An immediate reread can still show the machines a case just reserved.
 		if began.Before(c.started.Add(capacityRecheck)) {
@@ -455,6 +490,7 @@ func (p *hardwarePool) begin(ctx context.Context, next pooledCase) {
 	}
 	p.available.reserve(next.machines)
 	p.running++
+	p.changed = time.Now()
 	p.clusters[next.cluster] = true
 	own, cancel := context.WithCancel(ctx)
 	p.active = append(p.active, &activeCase{pooledCase: next, holds: next.nodes, started: time.Now(), cancel: cancel})
@@ -529,17 +565,20 @@ func (p *hardwarePool) finish(ctx context.Context, result pooledResult) {
 	p.settle(step)
 }
 
-// fail notes why a case didn't pass. The run only goes on when the case waits
-// for hardware, or when the previous release never created its cluster.
+// fail notes why a case didn't pass. After the gates, a keep-going pool can
+// continue if the failure leaves server usage known.
 func (p *hardwarePool) fail(step *pooledStep, err error) {
 	step.err = errors.Join(step.err, err)
 	unsafe := errors.Is(err, errHardwareLeftover) || errors.Is(err, errUsageUnknown) || beyondRepair(err)
 	if row := failedHardwareRow(step.releaseStep, err); unsafe || !row.WaitingForHardware && row.Status != proofNotProven {
 		err = fmt.Errorf("%s: %w", stageName(step.releaseStep), err)
-		if p.keepGoing && !unsafe && (len(p.gates) == 0 || step.Step != p.gates[0]) {
-			p.failed = errors.Join(p.failed, err)
-		} else {
+		switch {
+		case unsafe || !p.keepGoing || len(p.gates) > 0 && step.Step == p.gates[0]:
 			p.stopped = errors.Join(p.stopped, err)
+		case errors.Is(err, errStorageVolumeLeftover):
+			p.storageLeftover = errors.Join(p.storageLeftover, err)
+		default:
+			p.failed = errors.Join(p.failed, err)
 		}
 	}
 }
@@ -561,7 +600,7 @@ func (p *hardwarePool) settle(step *pooledStep) {
 		row.Reason = step.note
 	}
 	if row.Status == proofNotProven {
-		p.unproven = append(p.unproven, step.releaseStep)
+		p.unproven = append(p.unproven, unprovenStep{step.releaseStep, step.err})
 	}
 	p.closeGate(step, row.Status == proofPassed)
 	p.record(step, row)
@@ -586,8 +625,11 @@ func failedHardwareRow(step releaseStep, err error) releaseProofRow {
 	if errors.Is(err, errHardwareScaleMinimum) {
 		row.Reason = err.Error()
 	}
-	if errors.Is(err, errPreviousReleaseCreate) {
+	switch {
+	case errors.Is(err, errPreviousReleaseCreate):
 		row.Status, row.Reason = proofNotProven, notProvenReason
+	case errors.Is(err, errUnreadyCreate) && !errors.Is(err, errHardwareLeftover):
+		row.Status, row.Reason = proofNotProven, unreadyCreateReason
 	}
 	return row
 }

@@ -30,7 +30,7 @@ type deskLandscape struct {
 }
 
 func (d *deskLandscape) cases(context.Context, releaseStep) ([]hardwareCase, error) {
-	asks := hardwareCase{name: "asks", nodes: 1, peak: 2}
+	asks := hardwareCase{name: "asks", nodes: 1, peak: 2, cluster: "one"}
 	if err := (&hardwareReleaseDriver{directory: d.dir}).openDesk(&asks); err != nil {
 		return nil, err
 	}
@@ -56,7 +56,7 @@ func (d *deskLandscape) cases(context.Context, releaseStep) ([]hardwareCase, err
 			d.besides = ctx.Err()
 			return "", nil
 		}},
-		{name: "later", nodes: 3, run: func(context.Context) (string, error) {
+		{name: "later", nodes: 1, cluster: "one", run: func(context.Context) (string, error) {
 			d.later = true
 			return "", nil
 		}}}, nil
@@ -148,7 +148,8 @@ func TestAnUnreadableGateStopsNoCase(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		phases := requiredPhases(false)
-		l := &phasedLandscape{landscape: landscape{budget: 3}, phases: phases, dir: dir}
+		// With more servers than any case needs, the smaller ones start at the gate.
+		l := &phasedLandscape{landscape: landscape{budget: 12}, phases: phases, dir: dir}
 		if err := l.schedule(t, ""); err != nil {
 			t.Fatal(err)
 		}
@@ -156,7 +157,7 @@ func TestAnUnreadableGateStopsNoCase(t *testing.T) {
 		if opened.start.After(l.phaseEnd(stepUpgrade, 1)) {
 			t.Fatal("nothing starts at the gate, so this shows nothing")
 		}
-		l = &phasedLandscape{landscape: landscape{budget: 3}, phases: phases, dir: dir, spoilGates: true}
+		l = &phasedLandscape{landscape: landscape{budget: 12}, phases: phases, dir: dir, spoilGates: true}
 		if err := l.schedule(t, ""); err != nil {
 			t.Fatalf("a gate that can't be read stopped the run: %v", err)
 		}

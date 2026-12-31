@@ -28,7 +28,7 @@ func TestTheComparisonHasItsOwnVerdict(t *testing.T) {
 			if err != nil || row.Status != proofPassed || row.PoolGrowth != proofPassed || row.FakeDrift != tc.want {
 				t.Fatalf("rest: %+v, %v, want it to pass with comparison %q", row, err, tc.want)
 			}
-			receipt := releaseReceipt{Steps: []releaseProofRow{row, {releaseStep: sweep, Status: proofPassed}}}
+			receipt := releaseReceipt{CapacitySource: fixtureCapacitySource, Steps: []releaseProofRow{row, {releaseStep: sweep, Status: proofPassed}}}
 			err = verifyHardwareReceipt(receipt, []releaseStep{step, sweep}, "", "", true)
 			if passed := tc.want == proofPassed; (err == nil) != passed || !passed && !errors.Is(err, errFakeDriftUnproven) {
 				t.Errorf("the release gate says %v", err)
@@ -46,6 +46,9 @@ func TestTheComparisonHasItsOwnVerdict(t *testing.T) {
 func judgedDriver(t *testing.T, id string, change func(*releaseProofRow)) (*hardwareReleaseDriver, releaseSequence) {
 	t.Helper()
 	d, s := evidenceDriver(t)
+	t.Setenv("REAL_API_KUBE_CONTEXT", "")
+	t.Setenv("REAL_API_VERSION", "v1.3.3")
+	d.progress.Receipt.APIVersion = "v1.3.3"
 	d.progress.RestRunID = id
 	d.progress.Receipt.Steps = passedRows(d.steps)
 	for i := range d.progress.Receipt.Steps {

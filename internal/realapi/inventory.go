@@ -21,6 +21,7 @@ import (
 type inventoryRow struct {
 	OrganizationID string                 `json:"organizationId"`
 	ID             string                 `json:"id"`
+	State          string                 `json:"state"`
 	Kind           string                 `json:"kind"`
 	ClusterID      string                 `json:"clusterId"`
 	OwnerKind      string                 `json:"ownerKind"`
@@ -87,17 +88,11 @@ func (l inventoryList) rows(ctx context.Context) ([]inventoryRow, error) {
 		}
 		all = append(all, rows...)
 		if !l.offset {
-			var next string
-			if raw := page["nextPageToken"]; raw != nil && json.Unmarshal(raw, &next) != nil {
-				return all, fail("reading %s returned an invalid nextPageToken", l.path)
+			next, tokenErr := l.nextPageToken(page, tokens)
+			if tokenErr != nil || next == nil {
+				return all, tokenErr
 			}
-			if next == "" {
-				return all, nil
-			}
-			if tokens[next] {
-				return all, fail("reading %s repeated a page token", l.path)
-			}
-			tokens[next], query.token = true, &next
+			query.token = next
 			continue
 		}
 		done, err := l.advanceOffset(page, &offset, rows)
@@ -106,6 +101,21 @@ func (l inventoryList) rows(ctx context.Context) ([]inventoryRow, error) {
 		}
 	}
 	return all, fail("reading %s exceeded 1000 pages", l.path)
+}
+
+func (l inventoryList) nextPageToken(page map[string]json.RawMessage, seen map[string]bool) (*string, error) {
+	var next string
+	if raw := page["nextPageToken"]; raw != nil && json.Unmarshal(raw, &next) != nil {
+		return nil, fail("reading %s returned an invalid nextPageToken", l.path)
+	}
+	if next == "" {
+		return nil, nil
+	}
+	if seen[next] {
+		return nil, fail("reading %s repeated a page token", l.path)
+	}
+	seen[next] = true
+	return &next, nil
 }
 
 func (l inventoryList) advanceOffset(page map[string]json.RawMessage, offset *int32, rows []inventoryRow) (bool, error) {
@@ -195,6 +205,13 @@ func (p projectInventory) collections() []projectInventoryList {
 			return c.ListFileStores(ctx, r, id, &k0rdent.ListFileStoresParams{PageToken: q.token})
 		}}},
 	}
+}
+
+// serverHolders are the lists of what holds servers.
+func (p projectInventory) serverHolders() []projectInventoryList {
+	return slices.DeleteFunc(p.collections(), func(c projectInventoryList) bool {
+		return c.label != "clusters" && c.label != "instance-groups"
+	})
 }
 
 func (c projectInventoryList) hasPlatformRows() bool {

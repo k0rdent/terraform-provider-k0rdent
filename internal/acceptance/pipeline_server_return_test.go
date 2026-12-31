@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/kindtarget"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 )
@@ -24,13 +26,17 @@ type serverReturn struct {
 	// cluster took. limit is how long the server may take after that.
 	settle, limit, pause time.Duration
 	cluster              *pipelineRun // the cluster the current check made
+	whole                bool         // the pool is a reservation, which has to be all free before and after
 	lost                 string       // why no further check may start
 }
 
 // poolServers reads the pools that the hardware runner declares. On kind and on
-// the fake a cluster holds no real server.
+// the fake a cluster holds no real server. A deleted cluster's server is wiped
+// before it's free, which took about 25 minutes both times it was measured. The
+// check has the runner's own limit for that, so a slow wipe isn't a lost server.
 func poolServers() *serverReturn {
-	s := &serverReturn{settle: poolcapacity.MaxAge + time.Minute, limit: 30 * time.Minute, pause: 30 * time.Second}
+	s := &serverReturn{settle: poolcapacity.MaxAge + time.Minute, limit: hardwareturn.ReleaseLimit, pause: 30 * time.Second}
+	s.whole = os.Getenv(poolcapacity.SourceSetting) != ""
 	if pipelineOnHardware() {
 		s.free = readPoolServers
 	}
@@ -42,9 +48,24 @@ func pipelineOnHardware() bool {
 }
 
 func readPoolServers(ctx context.Context) ([]poolcapacity.Pool, error) {
+	if os.Getenv(poolcapacity.SourceSetting) != "" {
+		pool, total, err := poolcapacity.ReadReservation(ctx, os.Getenv, nil)
+		if err != nil {
+			return nil, err
+		}
+		pool.Required = total // every reserved server, however few the run declared
+		return []poolcapacity.Pool{pool}, nil
+	}
+	return readMachinePoolServers(ctx, nil)
+}
+
+func readMachinePoolServers(ctx context.Context, needs map[string]int64) ([]poolcapacity.Pool, error) {
 	pools, err := poolcapacity.ParsePools(accRegion, os.Getenv("REAL_API_CAPACITY_POOLS"))
 	if err != nil {
 		return nil, err
+	}
+	if needs != nil {
+		pools = slices.DeleteFunc(pools, func(pool poolcapacity.Pool) bool { return needs[pool.MachineType] == 0 })
 	}
 	reader, err := poolcapacity.New(os.Getenv("REAL_API_PROMETHEUS_URL"), os.Getenv("REAL_API_PROMETHEUS_TOKEN"))
 	if err != nil {
@@ -74,7 +95,11 @@ func (s *serverReturn) follow(t *testing.T) {
 	var before []poolcapacity.Pool
 	if s.free != nil {
 		var err error
-		if before, err = s.count(t.Context(), s.settle, func([]poolcapacity.Pool) bool { return true }); err != nil {
+		if before, err = s.baseline(t.Context()); err != nil {
+			if errors.Is(err, errServersMissing) {
+				s.lost = "not all reserved servers came back from earlier work"
+				t.Fatalf("not started, because reserved servers are still missing before the create. Free: %s", describePools(before))
+			}
 			s.lost = "the free servers couldn't be read"
 			t.Fatalf("not started, because the free servers can't be read before the create: %v", err)
 		}
@@ -94,7 +119,21 @@ func (s *serverReturn) follow(t *testing.T) {
 	})
 }
 
-// await returns nil once every pool has as many free servers as before.
+// baseline counts the free servers before a create. A server of earlier work that
+// comes back later would hide a missing one, so a reservation has to be all free.
+func (s *serverReturn) baseline(ctx context.Context) ([]poolcapacity.Pool, error) {
+	if s.whole {
+		return s.count(ctx, s.limit, allFree)
+	}
+	return s.count(ctx, s.settle, func([]poolcapacity.Pool) bool { return true })
+}
+
+func allFree(pools []poolcapacity.Pool) bool {
+	return !slices.ContainsFunc(pools, func(pool poolcapacity.Pool) bool { return pool.Free != pool.Required })
+}
+
+// await returns nil once every pool has as many free servers as before. A
+// reservation has to be all free again too, in case it got another server.
 func (s *serverReturn) await(ctx context.Context, before []poolcapacity.Pool, cluster string) error {
 	// An older sample can predate the cluster, and would show its server as free.
 	<-time.After(s.settle)
@@ -104,7 +143,7 @@ func (s *serverReturn) await(ctx context.Context, before []poolcapacity.Pool, cl
 				return false
 			}
 		}
-		return true
+		return !s.whole || allFree(now)
 	})
 	const unknown = "Other people use this pool too, so this test can't tell whose servers are missing. No further cluster is deleted while it's creating."
 	switch {

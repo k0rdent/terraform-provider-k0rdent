@@ -56,7 +56,8 @@ func (f setsFixture) start(extra bool) error {
 	d.report = &lockedWriter{w: f.report}
 	d.steps, d.extra = hardwareReleaseSteps(clis), hardwareExtraSteps(clis)
 	d.progress = hardwareProgress{Scope: "fixture", Cases: map[string][]string{}, Receipt: releaseReceipt{
-		Version: sourceReceiptVersion, Environment: proofHardware, Tree: proofCommitFixture, GoVersion: "go1.27.5"}}
+		Version: sourceReceiptVersion, Environment: proofHardware, CapacitySource: fixtureCapacitySource, Tree: proofCommitFixture, GoVersion: "go1.27.5",
+		APIVersion: f.base.progress.Receipt.APIVersion}}
 	if d.do[extraFailureNotes] != "" {
 		return d.noteExtraFailures()
 	}

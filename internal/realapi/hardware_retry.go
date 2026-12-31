@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 )
 
 // readWait limits how long the runner retries a command after a read failure.
@@ -63,6 +64,9 @@ func (r *tfRun) runStep(ctx context.Context, name, sub string, action tfAction) 
 		if time.Until(deadline) <= pause || sleep(ctx, pause) != nil || !time.Now().Before(deadline) {
 			result.stopped = ctx.Err() != nil
 			return result, retryDetail(attempt-1, reasons)
+		}
+		if err := r.waitBeforeDestroy(ctx, sub, action); err != nil {
+			return stepAttempt{err: err}, retryDetail(attempt-1, reasons)
 		}
 		archived := filepath.Join(r.dir, fmt.Sprintf("%s-try-%d.log", name, attempt))
 		if err := os.Rename(log, archived); err != nil {
@@ -130,14 +134,22 @@ func preflightJSON[T any](ctx context.Context, hw *hwRun, call func(context.Cont
 	return result, err
 }
 
+// preflightRead repeats a read until it answers or the window ends. A read that
+// the end cuts off says only that, so the error keeps the last full failure.
 func preflightRead[T any](ctx context.Context, retry retryWindow, read func(context.Context) (T, error)) (T, error) {
 	window := retry.defaults(10 * time.Minute)
 	ctx, cancel := context.WithTimeout(ctx, window.limit)
 	defer cancel()
+	var last error
 	for attempt := 1; ; attempt++ {
 		value, err := read(ctx)
 		if !transientRead(err) {
 			return value, err
+		}
+		if ctx.Err() == nil {
+			last = err
+		} else {
+			err = errors.Join(last, err)
 		}
 		if sleep(ctx, window.delay(attempt)) != nil {
 			return value, errors.Join(err, ctx.Err())
@@ -151,6 +163,9 @@ func preflightRead[T any](ctx context.Context, retry retryWindow, read func(cont
 func transientRead(err error) bool {
 	if api, ok := errors.AsType[*k0rdent.APIError](err); ok && api.StatusCode/100 != 2 && api.StatusCode != 0 {
 		return passingStatus(api.StatusCode)
+	}
+	if errors.Is(err, poolcapacity.ErrReservationUnread) {
+		return true
 	}
 	var op *net.OpError
 	network := errors.As(err, &op)

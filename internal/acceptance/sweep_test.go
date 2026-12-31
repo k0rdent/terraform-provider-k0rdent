@@ -23,6 +23,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
@@ -569,6 +570,7 @@ type sweepProgress struct {
 	deletingAgain    bool // a read showed the second teardown under way
 	deleteConflict   bool
 	cancelled        map[string]bool
+	createDeadline   time.Time
 }
 
 func (r *sweepRun) sweepRound(ctx context.Context, o realapi.SweepObject, p *sweepProgress) (bool, error) {
@@ -603,6 +605,13 @@ func (r *sweepRun) sweepRound(ctx context.Context, o realapi.SweepObject, p *swe
 }
 
 func (r *sweepRun) continueSweep(ctx context.Context, o realapi.SweepObject, view sweepView, p *sweepProgress) (bool, error) {
+	if sweepCleanupBlocked(o.Kind, view.State) && r.onHardware() {
+		if p.createDeadline.IsZero() {
+			p.createDeadline = time.Now().Add(cleanupCreateLimit)
+			log.Printf("sweep: %s %s may still be creating or updating, waiting up to %s for that", o.Kind, o.ID, cleanupCreateLimit)
+		}
+		return !time.Now().Before(p.createDeadline), fmt.Errorf("%s %q: %w", o.Kind, o.ID, errLeftCreating)
+	}
 	state := view.State
 	if o.Kind == "project" {
 		state = view.Status
@@ -632,10 +641,14 @@ func (r *sweepRun) continueSweep(ctx context.Context, o realapi.SweepObject, vie
 	return r.writeSweepObject(ctx, o, view, p)
 }
 
+func sweepCleanupBlocked(kind, state string) bool {
+	return (kind == "cluster" || kind == "instance group") && hardwareturn.CleanupBlocked(state)
+}
+
 func (r *sweepRun) writeSweepObject(ctx context.Context, o realapi.SweepObject, view sweepView, p *sweepProgress) (bool, error) {
 	operation := view.Operation.ExecutionID
 	switch {
-	case o.Kind == "cluster" && p.deleteConflict && operation != "" && !p.cancelled[operation]:
+	case o.Kind == "cluster" && p.deleteConflict && operation != "" && !p.cancelled[operation] && !r.onHardware():
 		return r.cancelSweepCluster(ctx, o, view, p)
 	case o.Kind == "instance group" && view.State == "updating":
 		return false, nil
@@ -651,6 +664,13 @@ func (r *sweepRun) writeSweepObject(ctx context.Context, o realapi.SweepObject, 
 	}
 	code, err := r.deleteSweepObject(ctx, o, view.authorizeWrite)
 	return p.deleteAnswer(o, operation, code, err)
+}
+
+// onHardware is whether a delete can cost the landscape a server. The fake and a
+// kind stack are on this machine.
+func (r *sweepRun) onHardware() bool {
+	target, err := url.Parse(r.meta.Endpoint)
+	return err != nil || !slices.Contains([]string{"localhost", "127.0.0.1", "::1"}, target.Hostname())
 }
 
 func (r *sweepRun) clearSweepConsumers(ctx context.Context, o realapi.SweepObject, view sweepView) (bool, error) {

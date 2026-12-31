@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 type permissionTarget struct {
@@ -109,6 +111,24 @@ type testScopeProject string
 
 func (p testScopeProject) Run(_ context.Context, _, _ string, _ io.Writer, use func(string) error) error {
 	return use(string(p))
+}
+
+// Every test that looks for a cluster in the second project gets it.
+func TestEveryScopeProjectCheckGetsTheTemporaryProject(t *testing.T) {
+	t.Parallel()
+	const id = "acc-run-token-scope"
+	for _, test := range []string{testmatrix.PipelineNewClusterTest, testmatrix.PipelineSharedClusterTest, pipelineTokenScope + "/project"} {
+		driver := hardwareReleaseDriver{do: env{}, scopeProject: testScopeProject(id)}
+		err := driver.withScopeProject(t.Context(), releaseStep{CLI: hardwareTerraform}, requiredPipelineChecks(test, nil), false, func(child *hardwareReleaseDriver) error {
+			if got := child.do[pipelineScopeProject]; got != id {
+				t.Errorf("%s got project %q, want %q", test, got, id)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestReleaseScopeProjectAllowsTemporaryProjectInKindInventory(t *testing.T) {

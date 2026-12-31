@@ -21,6 +21,7 @@ var leftoverMarkers = []string{
 	"cleanup didn't remove", "cleanup stopped because UID changed", "cleanup refused unowned UID",
 	realapi.LostCreate, "may still be there", "a leftover may remain", "is still there after a destroy",
 	"FAIL cleanup ", "panic: test timed out after", "the cleanup destroy FAILED", "the landscape still has, named for this run",
+	realapi.NothingDestroyed,
 }
 
 // leftoverIn reads a failed step's log for a cleanup that failed too.

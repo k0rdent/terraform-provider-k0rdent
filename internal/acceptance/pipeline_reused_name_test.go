@@ -6,12 +6,15 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
@@ -138,10 +141,16 @@ func (p *pipelineRun) subtest(t *testing.T, name string, run func()) bool {
 }
 
 // reuseName deletes the original outside Terraform and creates another cluster
-// with its name and a token of its own.
+// with its name and a token of its own. The platform accepts a create that it has
+// too few servers for and fails the cluster later, so this waits for enough.
 func (p *pipelineRun) reuseName(original string) (replacement, token string) {
 	p.t.Helper()
-	p.delete(original)
+	deleted := p.delete(original)
+	var nodes int64
+	for _, pool := range deleted.NodePools {
+		nodes += int64(pool.NodeCount)
+	}
+	awaitCreateRoom(p.t, max(1, nodes))
 	token = pipelineRandomHex(p.t, 32)
 	replacement = p.seed(token)
 	if replacement == original {
@@ -255,6 +264,155 @@ func (p *pipelineRun) applyDestroyOverReuse(label, original, replacement, token 
 	}
 }
 
+// The platform accepts a create that it has no server for and fails the cluster
+// later, so the replacement has to wait until enough servers are free.
+//
+//nolint:paralleltest // It sets the landscape and the environment that the wait reads.
+func TestReuseNameWaitsForAFreeServer(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		nodes        int
+	}{
+		{"one server in the reservation", poolcapacity.OrgMachines, 1},
+		{"two servers in the reservation", poolcapacity.OrgMachines, 2},
+		{"one server with quota room", "", 1},
+		{"two servers with quota room", "", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkReuseNameServerRoom(t, tc.source, tc.nodes)
+		})
+	}
+}
+
+func checkReuseNameServerRoom(t *testing.T, source string, nodes int) {
+	t.Helper()
+	const secondServerReading = 3
+	server, readingsAtCreate := reuseNameServer(t, nodes, secondServerReading)
+	p := newPipelineDeletionFixture(t, server)
+	p.path = clusterCollection + "/" + p.name
+	p.owned = map[string]bool{"original": true}
+
+	was := quotaRoomWaits
+	t.Cleanup(func() { quotaRoomWaits = was })
+	quotaRoomWaits = quotaWaits{room: 3 * time.Second, outage: 3 * time.Second, pause: 10 * time.Millisecond}
+	setCleanupLandscape(t, true, server.URL, "fixture")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte("#!/bin/sh\nexec curl -fsS '"+server.URL+"/machines'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range map[string]string{
+		"PATH":                     dir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		poolcapacity.SourceSetting: source, "K0RDENT_REGION": accRegion, quotaOrganization: "org-a",
+		"REAL_API_NODE_BUDGET": "3", "REAL_API_CAPACITY_POOLS": "nico/gpu=3",
+		"REAL_API_PROMETHEUS_URL": server.URL + "/api/v1/query", "REAL_API_PROMETHEUS_TOKEN": "",
+		realConfirm: "fixture", "ACC_REAL_PIPELINE_NODE_POOL": fmt.Sprintf(`{"gpu-workers":{"node_count":%d}}`, nodes-1),
+		provider.EnvVar("CLIENT_ID"): "fixture-client", provider.EnvVar("CLIENT_SECRET"): "fixture-quota-secret",
+	} {
+		t.Setenv(key, value)
+	}
+	replacement, _ := p.reuseName("original")
+	wantReads := 1
+	if nodes == 2 {
+		wantReads = secondServerReading
+	}
+	if readings := readingsAtCreate(); replacement != "replacement" || readings != wantReads {
+		t.Errorf("the name went to %q after %d server readings, want the replacement after %d readings for %d nodes", replacement, readings, wantReads, nodes)
+	}
+}
+
+func reuseNameServer(t *testing.T, nodes, secondServerReading int) (*httptest.Server, func() int) {
+	t.Helper()
+	var mu sync.Mutex
+	held, readings, atCreate := "original", 0, 0
+	readFree := func() int {
+		readings++
+		if readings < secondServerReading {
+			return 1
+		}
+		return 2
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/machines":
+			writeReuseNameMachines(w, readFree())
+			return
+		case r.URL.Path == "/api/v1/query":
+			writeReuseNameCapacity(w, r, readFree)
+			return
+		case strings.HasSuffix(r.URL.Path, "/auth/token"):
+			_, _ = fmt.Fprint(w, `{"access_token":"fixture-quota-token","token_type":"Bearer","expires_in":900}`)
+			return
+		case strings.HasSuffix(r.URL.Path, "/quota"):
+			_, _ = fmt.Fprintf(w, `{"dimensions":[{"dimension":"node_count","enforced":true,"headroom":2,"bindingScope":"project",
+				"scopes":[{"scope":"tenant","targetId":"org-a"},{"scope":"project","targetId":%q,"limit":3,"used":1,"headroom":2}]}]}`, accProject)
+			return
+		case r.URL.Path == clusterTypeRef:
+			_, _ = fmt.Fprint(w, `{"nodePools":[{"id":"control-plane","machineType":"/compute/machine-types/gpu","nodeCountDefault":1},
+				{"id":"gpu-workers","machineType":"/compute/machine-types/gpu","nodeCountDefault":0}]}`)
+			return
+		case r.Method == http.MethodDelete:
+			held = ""
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case r.Method == http.MethodPost:
+			atCreate = readings
+			var request pipelineCluster
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.nodesIn("gpu-workers") != nodes-1 {
+				t.Errorf("replacement requested pools %v, %v, want %d workers", request.NodePools, err, nodes-1)
+			}
+			held = "replacement"
+			w.WriteHeader(http.StatusCreated)
+		case held == "":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprint(w, pipelineNotFound)
+			return
+		}
+		if _, err := fmt.Fprintf(w, `{"uid":%q,"state":"active","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":%d}]}`, held, nodes-1); err != nil {
+			t.Error(err)
+		}
+	}))
+	return server, func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return atCreate
+	}
+}
+
+func writeReuseNameMachines(w http.ResponseWriter, free int) {
+	items := make([]string, 0, 3)
+	for i := range 3 {
+		state := `"phase":"Ready"`
+		if i >= free {
+			state = `"phase":"Ready","instanceTypeId":"old-type"`
+		}
+		items = append(items, fmt.Sprintf(`{"metadata":{"name":"machine-%d"},"spec":{"labels":{"k0rdent.io/org_pool":"org-a"},%s}}`, i, state))
+	}
+	_, _ = fmt.Fprintf(w, `{"kind":"MachineList","apiVersion":"nico.mirantis.com/v1alpha1","metadata":{"resourceVersion":"10"},"items":[%s]}`, strings.Join(items, ","))
+}
+
+func writeReuseNameCapacity(w http.ResponseWriter, r *http.Request, readFree func() int) {
+	query := r.URL.Query()
+	now := query.Get("time")
+	value := now
+	if !strings.HasPrefix(query.Get("query"), "timestamp(") {
+		value = fmt.Sprint(readFree())
+	}
+	_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"kind":"free","provider":"nico","region":%q,"machine_type":"gpu"},"value":[%s,%q]}]}}`, accRegion, now, value)
+}
+
+// A server came back about 25 minutes after its cluster's delete both times it
+// was measured. A check that gives up near that calls a slow wipe a lost server.
+func TestTheEarlyDeleteCheckOutlastsAWipe(t *testing.T) {
+	t.Parallel()
+	const measured = 25 * time.Minute
+	if s := poolServers(); s.settle+s.limit < 2*measured {
+		t.Errorf("the check gives up after %s, and a server took %s to come back", s.settle+s.limit, measured)
+	}
+}
+
 // The platform can hold a deleted cluster's quota for a while after its 404, and
 // the replacement's create has to wait for that.
 func TestReuseNameWaitsForTheOriginalsQuota(t *testing.T) {
@@ -279,6 +437,7 @@ func TestReuseNameWaitsForTheOriginalsQuota(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 		case held == "":
 			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprint(w, pipelineNotFound)
 			return
 		}
 		if err := json.NewEncoder(w).Encode(pipelineCluster{UID: held, State: "active"}); err != nil {

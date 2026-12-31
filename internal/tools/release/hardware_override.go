@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"slices"
 	"strings"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
@@ -81,6 +83,14 @@ func (approval *hardwareOverride) requiredSteps(tag, rulesRoot string, scheduled
 }
 
 func verifyHardwareReceipt(receipt releaseReceipt, scheduled []releaseStep, tag, rulesRoot string, acceptWait bool) error {
+	switch receipt.CapacitySource {
+	case poolcapacity.QuotaPrometheus, poolcapacity.OrgMachines:
+	default:
+		return errors.New("the hardware receipt needs a known capacity source")
+	}
+	if err := receipt.verifyLeftToKind(); err != nil {
+		return err
+	}
 	required := scheduled
 	if receipt.Override != nil {
 		var err error
@@ -115,7 +125,7 @@ func (approval *hardwareOverride) releaseNotes() string {
 	return notes.String()
 }
 
-func (d *hardwareReleaseDriver) finalizeOverride() error {
+func (d *hardwareReleaseDriver) finalizeOverride(ctx context.Context) error {
 	if d.do["FROM"] != "" {
 		return errors.New("unset FROM to finalize the saved run with a hardware override")
 	}
@@ -147,6 +157,9 @@ func (d *hardwareReleaseDriver) finalizeOverride() error {
 		return row.Status != proofPassed
 	})
 	if err := verifyHardwareReceipt(receipt, d.steps, d.do["RELEASE_TAG"], "", false); err != nil {
+		return err
+	}
+	if err := d.checkAPIVersion(ctx); err != nil {
 		return err
 	}
 	if err := d.preservePreviousHardwareProof(""); err != nil {

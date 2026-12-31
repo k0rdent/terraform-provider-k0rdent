@@ -101,6 +101,30 @@ func TestHarnessTokenLimit(t *testing.T) {
 	}
 }
 
+// A 403 without a reason doesn't end the wait for a deletion until it has
+// lasted a minute.
+func TestUpgradeDeletionRidesOutAForbiddenWithoutAReason(t *testing.T) {
+	t.Setenv("K0RDENT_ENDPOINT", "https://fixture.invalid")
+	for lasts, want := range map[time.Duration]int{50 * time.Second: http.StatusNotFound, 2 * time.Minute: http.StatusForbidden} {
+		t.Run(lasts.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				harnessReplies(t, false, func(*http.Request) int { return http.StatusNotFound })
+				began, replies := time.Now(), harnessHTTP.Transport
+				harnessHTTP = &http.Client{Transport: capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(r.URL.Path, "/auth/token") || time.Since(began) >= lasts {
+						return replies.RoundTrip(r)
+					}
+					<-time.After(5 * time.Second) // The pause between two reads of a real platform.
+					return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+				})}
+				if got, _ := waitForUpgradeDeletion(t, deletionFixturePath); got != want {
+					t.Errorf("got %d after %s, want %d", got, time.Since(began), want)
+				}
+			})
+		})
+	}
+}
+
 func TestUpgradeDeletionOutages(t *testing.T) {
 	t.Setenv("K0RDENT_ENDPOINT", "https://fixture.invalid")
 	for _, code := range []int{0, -1, 500, 503, 401, 403} {

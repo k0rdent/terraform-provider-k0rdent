@@ -7,13 +7,14 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/poolcapacity"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
 // usage lists project clusters before and after reading quota usage. It counts
 // only clusters present in both lists so a cluster deleted between reads can't
 // mask another cluster's usage. The sweep list identifies clusters created by
-// the run.
+// the run. With reserved capacity the project list supplies the usage count.
 func (d *hardwareReleaseDriver) usage(ctx context.Context) (projectUsage, error) {
 	u := projectUsage{at: time.Now()}
 	_, project, err := hardwareQuotaScope(d.do)
@@ -28,14 +29,23 @@ func (d *hardwareReleaseDriver) usage(ctx context.Context) (projectUsage, error)
 	if err != nil {
 		return u, err
 	}
-	quota, err := d.readQuota(ctx)
-	if err != nil {
-		return u, err
-	}
-	u.used, u.shared = quota.Used, quota.Shared()
-	after, err := d.projectClusters(ctx, api, project)
-	if err != nil {
-		return u, err
+	after := before
+	if d.do[poolcapacity.SourceSetting] == "" {
+		quota, quotaErr := d.readQuota(ctx)
+		if quotaErr != nil {
+			return u, quotaErr
+		}
+		u.used, u.shared = quota.Used, quota.Shared()
+		after, err = d.projectClusters(ctx, api, project)
+		if err != nil {
+			return u, err
+		}
+	} else {
+		var used int64
+		for _, nodes := range before {
+			used += nodes
+		}
+		u.used = &used
 	}
 	made, err := d.madeClusters()
 	if err != nil {

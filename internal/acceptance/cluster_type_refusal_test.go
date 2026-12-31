@@ -196,9 +196,10 @@ func TestAccCluster_AbsoluteClusterTypeCreates(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		config func(name, clusterType string) string
+		path   func(map[string]string) string
 	}{
-		{"cluster", clusterAtRef},
-		{"instance group", instanceGroupAtRef},
+		{"cluster", clusterAtRef, clusterPath},
+		{"instance group", instanceGroupAtRef, instanceGroupPath},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -212,8 +213,9 @@ func TestAccCluster_AbsoluteClusterTypeCreates(t *testing.T) {
 				t.Fatalf("the create with an absolute cluster_type failed:\n%s", out)
 			}
 			t.Cleanup(func() {
-				if out, ok := c.run("destroy", "-auto-approve"); !ok {
-					t.Errorf("cleanup destroy failed:\n%s", out)
+				path := tc.path(map[string]string{"region": accRegion, "project": accProject, "id": name})
+				if err := cleanupAbsoluteClusterType(c, path); err != nil {
+					t.Error(err)
 				}
 			})
 			if out, code := c.runCode("plan", "-detailed-exitcode"); code != 0 {
@@ -221,4 +223,17 @@ func TestAccCluster_AbsoluteClusterTypeCreates(t *testing.T) {
 			}
 		})
 	}
+}
+
+func cleanupAbsoluteClusterType(c *cliRun, path string) error {
+	c.t.Helper()
+	if pipelineOnHardware() {
+		if err := waitForHardwareCleanup(c.t, hardwareCleanupTarget{path: path}); err != nil {
+			return fmt.Errorf("cleanup didn't remove %s: %w", path, err)
+		}
+	}
+	if out, ok := c.run("destroy", "-auto-approve"); !ok {
+		return fmt.Errorf("cleanup destroy failed:\n%s", out)
+	}
+	return nil
 }

@@ -103,5 +103,8 @@ func (d *hardwareReleaseDriver) judgeFakeDrift(ctx context.Context) error {
 	if err := verifyHardwareReceipt(d.progress.Receipt, d.steps, "", "", true); err != nil {
 		return fmt.Errorf("the comparison passed, and the run isn't complete yet: %w", err)
 	}
+	if err := d.checkAPIVersion(ctx); err != nil {
+		return err
+	}
 	return writeReleaseReceipt(d.directory, d.progress.Receipt)
 }

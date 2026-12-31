@@ -31,10 +31,14 @@ func (e *expectation) read(names ...string) {
 // here as an address that's missing.
 func expected(build map[string]bool) expectation {
 	data := func(name string) string { return "data." + resourceName(name) }
-	e := expectation{resources: []string{"terraform_data.made"}, checks: []string{data("organization.this[0]"), data("regions.all"), data("cluster_type_version.pinned[0]"),
+	e := expectation{resources: []string{"terraform_data.made"}, checks: []string{data("regions.all"), data("cluster_type_version.pinned[0]"),
 		"output.cluster", "var.build", "var.subnets", "var.worker_counts"}}
 	e.read("project.existing[0]", "cluster_types.available", "cluster_type.chosen", "cluster_type_version.pinned[0]", "cluster_type_versions.chosen", "regions.all",
-		"organization.this[0]", "project_quota.this[0]", "tenant_quota.this[0]", "vpcs.all", "networks.tagged", "security_groups.tagged")
+		"vpcs.all", "networks.tagged", "security_groups.tagged")
+	if readsOrganization() {
+		e.read("organization.this[0]", "project_quota.this[0]", "tenant_quota.this[0]")
+		e.checks = append(e.checks, data("organization.this[0]"))
+	}
 	if !build["own_project"] {
 		e.checks = append(e.checks, data("project.existing[0]"))
 	}
@@ -168,8 +172,14 @@ func (hw *hwRun) expectedSteps(landscape bool) []string {
 	steps = append(steps, workerApply, workerReplan, workerDestroy,
 		poolStep+"create-state", poolCreateNodes, poolUpdateApply, poolStep+"update-replan", poolStep+"update-state", poolStep+"update-nodes",
 		nodeLocalStep+replanStepSuffix, nodeLocalStep)
+	if landscape {
+		steps = append(steps, workerServers)
+	}
 	if l.Grown == 0 {
 		return steps
+	}
+	if landscape {
+		steps = append(steps, growServers)
 	}
 	if l.Secondary != "" && l.SecondMinimum < l.Second {
 		steps = append(steps, poolStep+"drain-system-apply", poolStep+"drain-system-replan")

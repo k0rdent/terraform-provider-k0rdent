@@ -65,11 +65,11 @@ func TestAMissingServerLeavesNoProof(t *testing.T) {
 			t.Errorf("recorded %+v, want the early deletes failed and a sweep after them", l.rows)
 		}
 		steps := fixtureHardwareSteps()
-		if err := verifyHardwareReceipt(releaseReceipt{Steps: l.rows}, steps, "", "", true); err == nil {
+		if err := verifyHardwareReceipt(releaseReceipt{CapacitySource: fixtureCapacitySource, Steps: l.rows}, steps, "", "", true); err == nil {
 			t.Error("a run that stopped early counts as proof")
 		}
 		left := slices.DeleteFunc(slices.Clone(l.rows), func(row releaseProofRow) bool { return row.Step == stepEarlyDeletes })
-		if err := verifyHardwareReceipt(releaseReceipt{Steps: left}, steps, "", "", true); err == nil || !strings.Contains(err.Error(), stepEarlyDeletes) {
+		if err := verifyHardwareReceipt(releaseReceipt{CapacitySource: fixtureCapacitySource, Steps: left}, steps, "", "", true); err == nil || !strings.Contains(err.Error(), stepEarlyDeletes) {
 			t.Errorf("a receipt without the early deletes returned %v", err)
 		}
 	})

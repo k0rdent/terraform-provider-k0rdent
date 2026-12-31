@@ -221,3 +221,98 @@ func TestCapacityBlockerRidesOutAnOutage(t *testing.T) {
 		})
 	}
 }
+
+// TestReadsRideOutAForbiddenWithoutAReason covers the pipeline's reads and the
+// capacity blocker's. The platform can answer 403 with no reason for a few
+// seconds, and the provider's own waits allow that for a minute.
+func TestReadsRideOutAForbiddenWithoutAReason(t *testing.T) {
+	t.Parallel()
+	const bare, reason = `{"error":{"code":403,"message":"forbidden"}}`, `{"error":{"code":403,"reason":"PERMISSION_DENIED","message":"forbidden"}}`
+	for name, tc := range map[string]struct {
+		body    string
+		lasts   time.Duration
+		between bool // a 503 comes in the middle, so no 403s are in a row for a minute
+		rides   bool
+	}{
+		"short":             {body: bare, lasts: 50 * time.Second, rides: true},
+		"no body":           {lasts: 50 * time.Second, rides: true},
+		"too long":          {body: bare, lasts: 2 * time.Minute},
+		"broken by a 503":   {body: bare, lasts: 90 * time.Second, between: true, rides: true},
+		"with a reason":     {body: reason, lasts: time.Second},
+		"with another text": {body: `{"error":{"code":403,"message":"the project is closed"}}`, lasts: time.Second},
+	} {
+		for reader, read := range forbiddenReaders() {
+			t.Run(name+"/"+reader, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					began := time.Now()
+					broke := false
+					p := outageRun(t, nil)
+					p.client = &http.Client{Transport: capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
+						code, body := http.StatusForbidden, tc.body
+						switch past := time.Since(began); {
+						case past >= tc.lasts:
+							code, body = http.StatusOK, `{"uid":"one","state":"active"}`
+						case tc.between && !broke && past >= tc.lasts/2:
+							broke, code = true, http.StatusServiceUnavailable
+						}
+						return &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+					})}
+					err := read(t, p)
+					if (err == nil) != tc.rides {
+						t.Fatalf("the read ended after %s with %v, want an answer: %t", time.Since(began), err, tc.rides)
+					}
+					if took := time.Since(began); !tc.rides && tc.body != bare && took != 0 {
+						t.Errorf("an explained 403 was read again for %s", took)
+					}
+					if err != nil && !strings.Contains(err.Error(), "answered HTTP 403") {
+						t.Errorf("the failure is %v", err)
+					}
+				})
+			})
+		}
+	}
+}
+
+func forbiddenReaders() map[string]func(*testing.T, *pipelineRun) error {
+	return map[string]func(*testing.T, *pipelineRun) error{
+		"until a deadline": func(t *testing.T, p *pipelineRun) error {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+			defer cancel()
+			_, err := p.readUntilDeadline(ctx)
+			return err
+		},
+		"one read": func(t *testing.T, p *pipelineRun) error {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+			defer cancel()
+			outage := readOutage{sleep: func(time.Duration) { <-time.After(5 * time.Second) }}
+			for {
+				_, _, err := p.send(ctx, http.MethodGet, p.path, nil, []int{http.StatusOK})
+				if err == nil {
+					return nil
+				}
+				if stop := outage.ride(ctx, "GET "+p.path, err); stop != nil {
+					return stop
+				}
+			}
+		},
+		"capacity blocker": func(t *testing.T, p *pipelineRun) error {
+			t.Helper()
+			b := &capacityBlocker{name: "one", path: p.path, window: time.Hour, pause: time.Second, now: time.Now,
+				sleep: func(time.Duration) { <-time.After(5 * time.Second) }, logf: t.Logf,
+				api: capacityAPI{endpoint: p.recorder.endpoint, client: p.client, token: p.mintToken, now: time.Now}}
+			outage := readOutage{logf: b.logf, sleep: b.sleep}
+			for {
+				_, err := b.read(t.Context(), time.Now().Add(time.Hour))
+				if err == nil {
+					return nil
+				}
+				if stop := outage.ride(t.Context(), "GET "+b.path, err); stop != nil {
+					return stop
+				}
+			}
+		},
+	}
+}

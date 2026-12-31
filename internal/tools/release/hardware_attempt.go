@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
@@ -63,16 +64,25 @@ func samePrevious(a, b *hardwareSet) bool {
 // still run. Terraform can continue creating servers after the runner stops, so
 // cleanup could overlap with creation.
 func (d *hardwareReleaseDriver) childrenGone() error {
-	alive, err := hardwareChildrenAlive(d.directory)
-	if err == nil && alive {
-		err = errors.New("a process that an earlier step started is still running. Find it with lsof on children.lock in the proof directory, and let it finish or stop it")
+	locked, pid, err := hardwareChildStatus(d.directory)
+	if err != nil {
+		return err
 	}
-	return err
+	if locked {
+		path := filepath.Join(d.directory, "children.lock")
+		return fmt.Errorf("a process that an earlier step started is still running. Find it with this command.\n  lsof '%s'\nLet it finish or stop it, then retry",
+			strings.ReplaceAll(path, "'", "'\"'\"'"))
+	}
+	if pid != 0 {
+		return fmt.Errorf("a process that an earlier step started is still running. Check it with this command.\n  ps -p %d -o pid= -o args=\n"+
+			"Let it finish, or stop it after confirming the process.\n  kill -TERM %d\nThen retry", pid, pid)
+	}
+	return nil
 }
 
 func (d *hardwareReleaseDriver) checkResume(progress hardwareProgress) error {
 	for name, group := range progress.InFlight {
-		if group > 0 && hardwareGroupAlive(group) {
+		if recordedHardwareGroupAlive(group, progress.InFlightBirth[name]) {
 			return fmt.Errorf("%s process group %d is still running", name, group)
 		}
 	}
@@ -89,6 +99,10 @@ func (d *hardwareReleaseDriver) checkResume(progress hardwareProgress) error {
 		return errors.New("interrupted run needs a new sweep")
 	}
 	return d.checkSource()
+}
+
+func recordedHardwareGroupAlive(group int, birth string) bool {
+	return group > 0 && hardwareGroupAlive(group) && (birth == "" || hardwareGroupMatches(group, birth))
 }
 
 // Persist the invalidation before any work, including provisioning a scope
@@ -114,8 +128,18 @@ func (d *hardwareReleaseDriver) startAttempt(step releaseStep) error {
 }
 
 func (d *hardwareReleaseDriver) runChild(ctx context.Context, cmd *exec.Cmd, step releaseStep, log string) error {
+	grace := hardwareInterruptGrace
+	if step.Step == stepRest || step.Step == stepNetworks {
+		// The full example can wait for a create to settle before its own
+		// destroy. Give that cleanup the same time as the fallback sweep.
+		var err error
+		grace, err = d.sweepLimit()
+		if err != nil {
+			return err
+		}
+	}
 	if d.owner == nil {
-		return runHardwareProcess(ctx, cmd, hardwareInterruptGrace)
+		return runHardwareProcess(ctx, cmd, grace)
 	}
 	if err := d.startAttempt(step); err != nil {
 		return err
@@ -130,27 +154,41 @@ func (d *hardwareReleaseDriver) runChild(ctx context.Context, cmd *exec.Cmd, ste
 	}
 	root := d.owner
 	key := filepath.Base(log)
-	save := func(group int) error {
+	save := func(group int, birth string) error {
 		root.progressMu.Lock()
 		defer root.progressMu.Unlock()
 		if group < 0 {
 			delete(root.progress.InFlight, key)
+			delete(root.progress.InFlightBirth, key)
 		} else {
 			root.progress.InFlight[key] = group
+			if root.progress.InFlightBirth == nil {
+				root.progress.InFlightBirth = map[string]string{}
+			}
+			root.progress.InFlightBirth[key] = birth
 		}
 		return writeHardwareJSON(filepath.Join(root.directory, hardwareProgressFile), root.progress)
 	}
-	if err := save(0); err != nil {
+	if err := save(0, ""); err != nil {
 		return err
 	}
 	var pid int
-	err := runTrackedProcess(ctx, cmd, root.directory, func(group int) error { pid = group; return save(group) })
+	var birth string
+	err := runTrackedProcess(ctx, cmd, root.directory, grace, func(group int) error {
+		var err error
+		pid = group
+		birth, err = hardwareGroupBirth(group)
+		if err != nil {
+			return err
+		}
+		return save(group, birth)
+	})
 	// Helpers can outlive Make briefly, including after an interrupt.
 	if pid > 0 && !testwait.Within(context.WithoutCancel(ctx), cmp.Or(d.groupGrace, 30*time.Second), 100*time.Millisecond,
-		func(context.Context) bool { return !hardwareGroupAlive(pid) }) {
+		func(context.Context) bool { return !recordedHardwareGroupAlive(pid, birth) }) {
 		return errors.Join(err, fmt.Errorf("%s process group %d still running", step.Step, pid))
 	}
-	return errors.Join(err, save(-1))
+	return errors.Join(err, save(-1, ""))
 }
 
 // cleanUpEarlier removes clusters from an interrupted attempt before starting

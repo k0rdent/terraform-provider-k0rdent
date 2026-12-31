@@ -498,7 +498,7 @@ func landscapeAnswer(t *testing.T, path string, status int) (int, []byte) {
 }
 
 // The generated client refreshes expiring tokens and retries a rejected
-// bearer once. A second 401 or a 403 ends the check immediately.
+// bearer once. A second 401 or a 403 with a reason ends the check immediately.
 func waitForUpgradeDeletion(t *testing.T, path string) (int, []byte) {
 	t.Helper()
 	parts := strings.Split(path, "/")
@@ -547,10 +547,15 @@ func readUpgradeDeletion(ctx context.Context, api *k0rdent.ClientWithResponses, 
 		if err == nil {
 			body, readErr := readAndClose(resp)
 			switch {
-			case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+			case resp.StatusCode == http.StatusUnauthorized:
 				return resp.StatusCode, nil, nil
 			case readErr != nil:
 				err = &droppedBody{readErr}
+			case resp.StatusCode == http.StatusForbidden:
+				err = &unexpectedAnswer{request: read, status: resp.StatusCode, want: []int{http.StatusNotFound}, body: body}
+				if !outage.forbidden.passing(err) {
+					return resp.StatusCode, nil, nil
+				}
 			case resp.StatusCode == http.StatusNotFound && !k0rdent.NewAPIError(resp, body).IsServiceNotFound():
 				err = errGatewayNotFound
 			case resp.StatusCode >= 500 && resp.StatusCode < 600:

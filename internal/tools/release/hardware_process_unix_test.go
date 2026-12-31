@@ -241,3 +241,27 @@ func TestNothingCleansUpBesideADetachedChild(t *testing.T) {
 		t.Error("the lock outlived the detached child")
 	}
 }
+
+func TestClosingTheHardwareLockReleasesItForAnInheritedCopy(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	lock, err := lockHardwareDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherited, err := syscall.Dup(int(lock.file.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(inherited)
+	if err = lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := lockHardwareDirectory(dir)
+	if err != nil {
+		t.Fatalf("the closed lock is still held: %v", err)
+	}
+	if err := next.Close(); err != nil {
+		t.Error(err)
+	}
+}
