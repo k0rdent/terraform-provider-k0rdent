@@ -31,7 +31,12 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	release := plannedGroupRelease(ctx, req.Config, &resp.Diagnostics)
+	var refused diag.Diagnostics
+	release := plannedGroupRelease(ctx, req.Config, &refused)
+	if !req.State.Raw.IsNull() {
+		refused = explained(refused, refusedDestroyAdvice)
+	}
+	resp.Diagnostics.Append(refused...)
 	if req.State.Raw.IsNull() || resp.Diagnostics.HasError() {
 		return
 	}

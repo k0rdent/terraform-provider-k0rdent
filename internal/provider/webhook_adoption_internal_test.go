@@ -218,3 +218,13 @@ func TestTwoNewAddressesCantAdoptOneInstanceGroup(t *testing.T) {
 	_, errs := p.tryPlanBeside(null, nil)
 	containsAll(t, "the refusal", strings.Join(errs, "\n"), "Two addresses use the same ID", w.id)
 }
+
+func TestStoppedWebhookTakeoverOnlyDescribesTheSubscriptionItFound(t *testing.T) {
+	var ds diag.Diagnostics
+	stopWebhookTakeover(identityHeld, types.StringNull(), &ds)
+	detail := diagText(ds)
+	containsAll(t, "the stopped takeover", detail, identityHeld, "No state was recorded", "may have rotated", "Give the receivers")
+	if strings.Contains(detail, "nothing was deleted") {
+		t.Fatalf("the takeover cannot account for an earlier replacement delete: %s", detail)
+	}
+}

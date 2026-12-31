@@ -135,7 +135,7 @@ func checkRegionMatchesProject(ctx context.Context, meta *Meta, region, project 
 	diags.AddAttributeError(path.Root(nameRegion), "This resource's region isn't its project's",
 		redactDiagnosticText(fmt.Sprintf("Project %q is in region %q, and this resource would be created in "+
 			"%q. A project is locked to one region, and the platform refuses every request for it in another, "+
-			"so set `region` to %q here, or in the provider block.", project, home, region, home)))
+			"so set `region` to %q here, or in the provider block.\n\n"+refusedDestroyAdvice, project, home, region, home)))
 }
 
 func remoteVPCURI(target clusterTarget, remote string) string {

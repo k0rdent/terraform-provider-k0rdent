@@ -237,7 +237,7 @@ func stopWebhookTakeover(id string, until types.String, ds *diag.Diagnostics) {
 		window = ", which otherwise works until " + last + "."
 	}
 	ds.AddError(takeoverStoppedSummary(webhookSubscriptionKind), fmt.Sprintf("This apply ended before it had confirmed subscription %s, which `adopt_uid` names. "+
-		"No state was recorded, and nothing was deleted. The platform may have rotated the secret to `secret_wo` already.\n\n"+
+		"No state was recorded for this subscription. The platform may have rotated the secret to `secret_wo` already.\n\n"+
 		"Give the receivers `secret_wo` before the next apply. That apply takes the subscription over and rotates again, "+
 		"which ends the secret from before this apply at once%s", id, window))
 }

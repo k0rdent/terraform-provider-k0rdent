@@ -80,7 +80,8 @@ func (r *vpcPeeringResource) sameDirection(ctx context.Context, next, own planne
 			continue
 		}
 		direction := vpcPeeringDirection{localVPC: next.parent, remoteVPC: deref(peer.RemoteVpc)}
-		return createRefusal{direction.summary(at.id), direction.recoveryAdvice(at.id, uidOf(peer.Uid), "")}, nil
+		return createRefusal{direction.summary(at.id), "The existing peering already connects these VPCs in this direction. " +
+			"Restore this resource's previous peering settings and plan again."}, nil
 	}
 	return createRefusal{}, err
 }

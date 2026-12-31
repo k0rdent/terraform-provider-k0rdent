@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -438,9 +439,19 @@ func TestAReplacementStopsForAPeeringInTheSameDirection(t *testing.T) {
 			body["id"], body["remoteVpc"] = w.id+"-third", anotherRemoteVPC
 			w.p.must(http.MethodPost, w.p.posted.path, body)
 			done := w.keepsItsOwn()
-			containsAll(t, "the apply", strings.Join(done.applyErrs, "\n"), w.id+"-third")
+			checkConflict := func(when string, messages []string) {
+				detail := strings.Join(messages, "\n")
+				containsAll(t, when, detail, w.id+"-third", "Restore this resource's previous peering settings")
+				if adoptLines.MatchString(detail) {
+					t.Errorf("%s suggests taking over the peering in the way: %s", when, detail)
+				}
+			}
+			checkConflict("the apply", done.applyErrs)
 			if row == ownership.ReadyRow {
 				w.warnsOfTheRefusal(done)
+				// The create half warns too. It can't know that it replaces something,
+				// so it names both ways out.
+				checkConflict("the plan", slices.DeleteFunc(slices.Clone(done.planWarns), func(said string) bool { return !strings.Contains(said, "Apply refuses that") }))
 			}
 		})
 	}
@@ -821,5 +832,32 @@ func TestAccOwnership_ThePlatformsObjectOnTheCLI(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPeeringReplacementDirectionRefusalDoesNotOfferAdoption(t *testing.T) {
+	target := clusterTarget{region: "test", project: "test"}
+	remote := "/v1/regions/test/projects/test/networking/vpcs/far"
+	wire := retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || !strings.HasSuffix(req.URL.Path, "/peerings") {
+			t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
+		}
+		reply := httptest.NewRecorder()
+		body := map[string]any{"id": "already-there", "uid": identityHeld, "state": settledState, "remoteVpc": remote,
+			"tags": map[string]string{createTokenTag(): "other-owner"}}
+		writeTestJSON(t, reply, http.StatusOK, map[string]any{"peerings": []any{body}})
+		return reply.Result(), nil
+	})
+	r := withMeta(&vpcPeeringResource{}, resendMetaWithTransport(t, "https://example.test", wire))
+	next := plannedID{kind: vpcPeeringResourceSuffix, region: target.region, project: target.project, parent: "near", id: "next"}
+	own := next
+	own.id = "ours"
+	refusal, err := r.sameDirection(t.Context(), next, own, remote)
+	if err != nil || refusal.none() {
+		t.Fatalf("did not find the blocking peering: %+v, %v", refusal, err)
+	}
+	containsAll(t, "the refusal", refusal.Detail, "Restore this resource's previous peering settings")
+	if strings.Contains(refusal.Detail, "adopt_uid") {
+		t.Errorf("the refusal suggests adopting the blocking peering: %s", refusal.Detail)
 	}
 }

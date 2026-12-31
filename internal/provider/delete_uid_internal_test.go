@@ -32,6 +32,7 @@ type deleteUIDCase struct {
 	name, suffix, path, write string
 	lists                     string
 	holds                     bool
+	noAttachments             bool
 	identity                  map[string]string
 	busy, timeout             string
 	staysAfterWrite           bool
@@ -105,7 +106,11 @@ func (a *deleteUIDAPI) handler() http.Handler {
 	mux.HandleFunc(a.c.write+" "+a.c.path, a.serveWrite)
 	if a.c.suffix == securityGroupResourceSuffix {
 		mux.HandleFunc("GET "+a.c.path+"/attachments", func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(w, map[string]any{"attachments": []any{map[string]any{"kind": "cluster", "id": "c1", "state": "active"}}})
+			attachments := []any{}
+			if !a.c.noAttachments {
+				attachments = append(attachments, map[string]any{"kind": "cluster", "id": "c1", "state": "active"})
+			}
+			writeJSON(w, map[string]any{"attachments": attachments})
 		})
 	}
 	if a.c.lists != "" {

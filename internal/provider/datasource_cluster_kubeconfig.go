@@ -280,16 +280,21 @@ type kubeconfigFailure struct {
 func (f kubeconfigFailure) Error() string { return f.detail }
 
 func addKubeconfigError(diags *diag.Diagnostics, summary string, err error) {
+	const destroyAdvice = "If you're destroying resources that don't need this kubeconfig for deletion, run `terraform destroy -refresh=false`."
 	var f kubeconfigFailure
 	if !errors.As(err, &f) {
-		addWaitError(diags, summary, err)
+		var failure diag.Diagnostics
+		addWaitError(&failure, summary, err)
+		for _, d := range failure.Errors() {
+			diags.AddError(d.Summary(), withErrorAdvice(d.Detail(), destroyAdvice))
+		}
 		return
 	}
 	detail := f.detail
 	if f.api != nil {
 		detail += "\n\n" + apiErrorDetail(f.api)
 	}
-	diags.AddError(f.summary, redactDiagnosticText(detail))
+	diags.AddError(f.summary, withErrorAdvice(redactDiagnosticText(detail), destroyAdvice))
 }
 
 func pickKubeconfig(items kubeconfig.MetadataList, want types.String, clusterID string) (kubeconfig.Selection, diag.Diagnostics) {

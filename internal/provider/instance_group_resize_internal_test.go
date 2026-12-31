@@ -748,3 +748,35 @@ func TestInstanceGroupNamedReleaseFromAnotherGroupIsRefused(t *testing.T) {
 		t.Errorf("the plan sent %v", r.platform.admitted)
 	}
 }
+
+// These errors stop `terraform destroy` too, so they say how to get past that.
+func TestARefusedReleaseSaysHowToDestroy(t *testing.T) {
+	const id = "inst-0123456789abcdef0123456789abcdef"
+	unknown := tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, tftypes.UnknownValue)
+	named := func(ids ...string) tftypes.Value {
+		var values []tftypes.Value
+		for _, one := range ids {
+			values = append(values, str(one))
+		}
+		return tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, values)
+	}
+	for name, release := range map[string]map[string]tftypes.Value{
+		"not an instance ID": {"hosts": named("not-an-instance-id")},
+		"under two pools":    {"hosts": named(id), "others": named(id)},
+		"not known yet":      {"hosts": unknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			platform := newResizePlatform(t, 2)
+			run := groupProtocol(t, platform, time.Minute)
+			initial := run(groupConfig{sizes: map[string]int{"hosts": 2}})
+			state, private := initial.read(initial.config, nil)
+			changed := run(groupConfig{sizes: map[string]int{"hosts": 2}})
+			changed.config = withValues(t, changed.config, map[string]tftypes.Value{nameGroupReleaseInstances: tftypes.NewValue(
+				tftypes.Map{ElementType: tftypes.Set{ElementType: tftypes.String}}, release)})
+			_, errs := changed.tryPlan(state, private)
+			if said := strings.Join(errs, "\n"); len(errs) == 0 || !strings.Contains(said, "terraform destroy -refresh=false") {
+				t.Errorf("the plan's error doesn't say how to destroy: %q", said)
+			}
+		})
+	}
+}

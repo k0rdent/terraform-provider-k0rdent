@@ -19,7 +19,7 @@ import (
 func refuseAtApply(ctx context.Context, kind string, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, found diag.Diagnostics) {
 	replacements, known := plannedReplacements(ctx, req, resp)
 	if !found.HasError() || req.State.Raw.IsNull() || !known || len(replacements) != 0 {
-		resp.Diagnostics.Append(found...)
+		resp.Diagnostics.Append(explained(found, refusedDestroyAdvice)...)
 		return
 	}
 	appendAsWarnings(&resp.Diagnostics, explained(found,

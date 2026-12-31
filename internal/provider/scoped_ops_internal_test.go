@@ -414,6 +414,24 @@ func TestSecurityGroupDeleteConflictSurvivesFollowUpReadFailure(t *testing.T) {
 	t.Run("while busy", func(t *testing.T) { checkSecurityGroupDeleteConflict(t, c, 4) })
 }
 
+func TestSecurityGroupDeleteConflictWithoutAttachments(t *testing.T) {
+	c := deleteUIDCaseNamed(t, "security group")
+	c.noAttachments = true
+	run := c.destroy(t, func(_, _ int) deleteView {
+		return deleteView{uid: heldDeleteUID, state: "active"}
+	}, always(http.StatusConflict))
+	run.checkKeptSaying(t, 1, "CONFLICT_IN_USE", "still attached", "creating or updating")
+	var details []string
+	for _, d := range run.resp.Diagnostics {
+		details = append(details, d.Detail)
+	}
+	text := strings.Join(details, "\n")
+	containsAll(t, "security group delete refusal", text, "attachment list is empty")
+	if strings.Contains(text, "remove its attachments") || strings.Contains(text, "Detach it") {
+		t.Errorf("the refusal advises detaching an empty list:\n%s", text)
+	}
+}
+
 func checkSecurityGroupDeleteConflict(t *testing.T, c deleteUIDCase, failureRead int) {
 	t.Helper()
 	read := func(_, reads int) deleteView {

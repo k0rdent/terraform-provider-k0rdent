@@ -646,3 +646,65 @@ func TestAStoreThatCantGrowIsNotToldToChangeItsShareType(t *testing.T) {
 		t.Errorf("the advice reads %q", got)
 	}
 }
+
+func TestClusterDeleteGatewayRefusalRepeatsTheOriginalCommand(t *testing.T) {
+	t.Parallel()
+	resp := &http.Response{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}
+	err := k0rdent.NewAPIErrorForOperation(resp, []byte(`{"message":"Unauthorized"}`), "deleteCluster")
+	detail := apiErrorDetail(err)
+	if !strings.Contains(detail, "this request changed nothing") ||
+		!strings.Contains(detail, "Repeat the command that requested the delete") ||
+		strings.Contains(detail, "Run the apply again") {
+		t.Fatalf("the destroy received the wrong advice: %s", detail)
+	}
+}
+
+func TestClusterCreatePoolRefusalWithoutAReasonNamesNodePool(t *testing.T) {
+	resp := &http.Response{StatusCode: http.StatusUnprocessableEntity, Status: "422 Unprocessable Content"}
+	body := []byte(`{"error":{"code":422,"message":"nodePools: count is out of range","requestId":"req-test"}}`)
+	err := k0rdent.NewAPIErrorForOperation(resp, body, operationCreateCluster)
+	containsAll(t, "the create refusal", apiErrorDetail(err), "nodePools: count is out of range", "Check each `node_pool`")
+}
+
+func TestInstanceGroupCreateSSHRefusalNamesSSHAccess(t *testing.T) {
+	resp, body := refusal(t, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "sshAccess is required for this cluster type", true)
+	err := k0rdent.NewAPIErrorForOperation(resp, body, operationCreateInstanceGroup)
+	detail := apiErrorDetail(err)
+	if !strings.Contains(detail, "Set `ssh_access`") || strings.Contains(detail, "`node_pool`") {
+		t.Fatalf("the SSH refusal received the wrong advice: %s", detail)
+	}
+}
+
+func TestInstanceGroupSSHRefusalNamesFieldAnywhere(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, envelope string
+		wantSSH        bool
+	}{
+		{"middle of message", `"message":"node pool workers needs sshAccess for this machine type","reason":"INVALID_ARGUMENT"`, true},
+		{"detail message", `"message":"invalid input","details":[{"reason":"INVALID_ARGUMENT","message":"node pool workers needs sshAccess"}]`, true},
+		{"nested field", `"message":"invalid input","details":[{"reason":"INVALID_ARGUMENT","field":"sshAccess[0].username"}]`, true},
+		{"exact field", `"message":"invalid input","details":[{"reason":"INVALID_ARGUMENT","field":"sshAccess"}]`, true},
+		{"similar field", `"message":"node pool workers needs sshAccessPolicy","reason":"INVALID_ARGUMENT"`, false},
+		{"indexed pool requires SSH", `"message":"nodePools[0]: machine type for workers requires sshAccess","reason":"INVALID_ARGUMENT"`, true},
+		{"pool needs SSH", `"message":"nodePools: pool workers needs sshAccess for this machine type","reason":"INVALID_ARGUMENT","details":[{"metadata":{"field":"nodePools"}}]`, true},
+		{"pool missing", `"message":"no pool named sshAccess","reason":"INVALID_ARGUMENT","details":[{"metadata":{"field":"nodePools"}}]`, false},
+		{"SSH field metadata", `"message":"invalid instance group","reason":"INVALID_ARGUMENT","details":[{"metadata":{"field":"sshAccess"}}]`, true},
+		{"SSH colon", `"message":"sshAccess: required","reason":"INVALID_ARGUMENT"`, true},
+		{"SSH is required", `"message":"sshAccess is required for this cluster type","reason":"INVALID_ARGUMENT"`, true},
+		{"SSH required", `"message":"sshAccess required for node pool workers","reason":"INVALID_ARGUMENT"`, true},
+		{"SSH must be set", `"message":"sshAccess must be set for node pool workers","reason":"INVALID_ARGUMENT"`, true},
+		{"SSH empty", `"message":"sshAccess cannot be empty","reason":"INVALID_ARGUMENT"`, true},
+		{"SSH detail", `"message":"invalid instance group","reason":"INVALID_ARGUMENT","details":[{"message":"sshAccess must be set for node pool workers"}]`, true},
+		{"another field", `"message":"displayName: machine type for workers requires sshAccess","reason":"INVALID_ARGUMENT"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{StatusCode: http.StatusUnprocessableEntity, Status: "422 Unprocessable Content"}
+			body := []byte(`{"error":{"code":422,"requestId":"req-guide",` + tc.envelope + `}}`)
+			detail := apiErrorDetail(k0rdent.NewAPIErrorForOperation(resp, body, operationCreateInstanceGroup))
+			if strings.Contains(detail, "Set `ssh_access`") != tc.wantSSH || strings.Contains(detail, "`node_pool`") == tc.wantSSH {
+				t.Fatalf("the refusal received the wrong advice: %s", detail)
+			}
+		})
+	}
+}
