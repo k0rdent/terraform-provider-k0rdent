@@ -254,6 +254,57 @@ func TestClusterUpdateRecordsThePoolsAfterAFailedScale(t *testing.T) {
 	}
 }
 
+// An update that stops waiting for its accepted scale records the counts that
+// the cluster has by then.
+func TestAnAcceptedScaleThatDoesNotSettleRecordsTheCounts(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		refusedReads int32
+		workers      int64
+		stale        bool
+	}{
+		"the reads come back":  {1, 3, false},
+		"the reads don't work": {1 << 20, 2, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var posts, reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				workers := 2
+				if req.Method == http.MethodPost {
+					posts.Add(1)
+				}
+				if posts.Load() > 0 {
+					workers = 3
+					if req.Method == http.MethodGet && reads.Add(1) <= tc.refusedReads {
+						writeTestError(t, w, http.StatusForbidden, "fixture refused the read")
+						return
+					}
+				}
+				writeTestJSON(t, w, http.StatusOK, map[string]any{
+					"id": "c1", "uid": identityHeld, "state": "active", "clusterType": verRef(1),
+					"nodePools": []map[string]any{{"id": "workers", "nodeCount": workers}},
+				})
+			}))
+			t.Cleanup(server.Close)
+			r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Second))
+			raw, schema := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "active"))
+			planRaw, _ := testValue(t, r, clusterValues(verRef(1), verRef(1), 3, "active"))
+			resp := resource.UpdateResponse{State: tfsdk.State{Raw: raw, Schema: schema.Schema}}
+			r.Update(t.Context(), resource.UpdateRequest{State: resp.State, Plan: tfsdk.Plan{Raw: planRaw, Schema: schema.Schema}}, &resp)
+			var got types.Int64
+			resp.Diagnostics.Append(resp.State.GetAttribute(t.Context(), path.Root(nameNodePool).AtMapKey("workers").AtName(nameNodeCount), &got)...)
+			text := diagText(resp.Diagnostics)
+			if !resp.Diagnostics.HasError() || posts.Load() != 1 || got.ValueInt64() != tc.workers {
+				t.Errorf("%d scales, %v workers in state, want one and %d: %s", posts.Load(), got, tc.workers, text)
+			}
+			if strings.Contains(text, "The counts in state may be stale") != tc.stale {
+				t.Errorf("want a warning about stale counts %t: %s", tc.stale, text)
+			}
+		})
+	}
+}
+
 func TestScaleReportsTheOperationReasonAndMessage(t *testing.T) {
 	t.Parallel()
 	up, _ := poolChanges(map[string]int{"workers": 3}, map[string]int{"workers": 1})

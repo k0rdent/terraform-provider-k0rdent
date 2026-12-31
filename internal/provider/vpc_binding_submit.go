@@ -201,7 +201,11 @@ func taintedBindingAfterFailedRead(diags diag.Diagnostics, err error) diag.Diagn
 
 func (r *vpcSecurityGroupsResource) waitForRender(ctx context.Context, plan vpcSecurityGroupsModel, watch *vpcapi.BindingWatch, creating bool, diags *diag.Diagnostics) (vpcSecurityGroupsModel, bool) {
 	read := sdkHTTPReader(watch.Reader(false))
-	rendered, err := vpcStates.awaitObservation(ctx, r.meta.Wait, bindingRenderWait, read)
+	poll := ctx
+	if creating {
+		poll = createPollContext(ctx)
+	}
+	rendered, err := vpcStates.awaitObservation(poll, r.meta.Wait, bindingRenderWait, read)
 	if err != nil {
 		var stopped diag.Diagnostics
 		addWaitError(&stopped, "The VPC did not settle after the security groups were attached", err)

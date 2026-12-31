@@ -14,6 +14,9 @@ func (r *clusterResource) waitForCreatedCluster(ctx context.Context, start clust
 	if observed.createdHere && observed.sentCreate && !observed.lostReply && h.uid != "" {
 		read = afterAcceptedWrite(r.meta.Wait, read)
 	}
+	if observed.createdHere || observed.sentCreate {
+		ctx = createPollContext(ctx)
+	}
 	_, err := r.settleCluster(ctx, h, clusterSettlement{"the cluster to finish creating", read, clusterReadStates}, start)
 	return err
 }

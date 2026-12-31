@@ -41,6 +41,15 @@ func checkRecoveryInitial(t *testing.T, kind, state string) {
 	}
 	null := tftypes.NewValue(r.obj, nil)
 	f := r.apply(ctx, null, r.plan(null, nil))
+	if kind == "instance group" && state == updatingState {
+		// This run made the group and saw it active, so it's kept, untainted, and
+		// the next plan waits for it.
+		if n < 2 || len(diagnosticErrors(f.diags)) != 0 || !r3Marker(t, f.private) || stateOf(t, f.state) != updatingState ||
+			!strings.Contains(protoDiagText(f.diags), "updating after create") {
+			t.Errorf("reads=%d state=%s: %s", n, stateOf(t, f.state), protoDiagText(f.diags))
+		}
+		return
+	}
 	if n < 2 || len(diagnosticErrors(f.diags)) == 0 || r3Marker(t, f.private) != initialRecoveryCanRetry(state) {
 		t.Errorf("reads=%d state=%s retry=%t: %s", n, stateOf(t, f.state), r3Marker(t, f.private), protoDiagText(f.diags))
 	}

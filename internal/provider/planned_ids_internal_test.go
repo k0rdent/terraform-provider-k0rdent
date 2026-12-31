@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"math/rand/v2"
 	"slices"
@@ -464,6 +465,38 @@ func TestAwaitExchangeStopsAtAnInterrupt(t *testing.T) {
 	if ids := plans.awaitExchange(ctx); !slices.Equal(ids, []plannedID{at("y"), at("x")}) || time.Since(began) > plansSettle/2 {
 		t.Errorf("found %v after %v", ids, time.Since(began))
 	}
+}
+
+// A row whose plan never comes, as after a failed precondition, refuses one
+// create. The others don't wait their turn for the same answer.
+func TestAwaitExchangeRefusesOnce(t *testing.T) {
+	t.Parallel()
+	at := func(id string) plannedID { return plannedID{kind: networkResourceSuffix, id: id} }
+	synctest.Test(t, func(t *testing.T) {
+		var plans plannedIDs
+		plans.refreshed(at("x"))
+		plans.row(at("y"), "uid-y", "", false)
+		plans.create(at("x"), "uid-y")
+		plans.create(at("y"), "")
+		var refused atomic.Int32
+		var all sync.WaitGroup
+		began := time.Now()
+		// Two at a time, as with -parallelism=2.
+		for worker := range 2 {
+			all.Go(func() {
+				for i := range 6 {
+					plans.create(at(fmt.Sprintf("new-%d-%d", worker, i)), "")
+					if plans.awaitExchange(t.Context()) != nil {
+						refused.Add(1)
+					}
+				}
+			})
+		}
+		all.Wait()
+		if refused.Load() != 1 || time.Since(began) != plansSettle {
+			t.Errorf("%d creates refused after %v, want one after %v", refused.Load(), time.Since(began), plansSettle)
+		}
+	})
 }
 
 // The refresh of every kind with an ID announces the row under the ID that its

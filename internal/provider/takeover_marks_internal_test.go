@@ -141,6 +141,30 @@ func TestSettleFollowsTheSearch(t *testing.T) {
 	}
 }
 
+// A create that names an object by UID and doesn't find it at its place holds up
+// the delete of another address. The old copy of its own replacement still goes.
+func TestAMissedUIDKeepsAnotherAddressesObject(t *testing.T) {
+	t.Parallel()
+	const uid = "uid"
+	var marks takeovers
+	failed := failedCreates{}
+	looks := marks.lookForUID(uid)
+	looks.failed = failed
+	missesUID(withSearch(t.Context(), looks))
+	for name, tc := range map[string]struct {
+		held deletedObject
+		want deleteFate
+	}{
+		"another address": {deletedObject{uid: uid}, takeoverFailed},
+		"the old copy":    {deletedObject{uid: uid, deposed: true}, goesOut},
+		"another object":  {deletedObject{uid: "uid-other"}, goesOut},
+	} {
+		if got := marks.settled(t.Context(), tc.held, failed); got != tc.want {
+			t.Errorf("the delete of %s is %d, want %d", name, got, tc.want)
+		}
+	}
+}
+
 // The refusal says whether the takeover failed or is still under way.
 func TestBeingTakenErrorSaysWhy(t *testing.T) {
 	t.Parallel()

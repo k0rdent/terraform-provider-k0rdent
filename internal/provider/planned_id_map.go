@@ -20,8 +20,11 @@ type plannedIDs struct {
 	// plan of a tainted row comes as a create that doesn't name the row, so its
 	// count stays.
 	unplanned map[plannedID]int
-	// planned closes when a row leaves unplanned.
+	// planned closes when a row leaves unplanned, and when undecided is set.
 	planned chan struct{}
+	// undecided is set once a create was refused because the plan of another
+	// row didn't come. The walk fails with that, so no later create waits.
+	undecided bool
 }
 
 type plannedID struct {
@@ -231,6 +234,15 @@ func (p *plannedIDs) drop(uid, mark string, recorded int) (leave int, conflict r
 	return max(known, rows.seen()) - 1, conflict
 }
 
+// replanned reports whether this walk planned a delete of the object's row. In an
+// apply, Terraform does that for a deposed copy alone.
+func (p *plannedIDs) replanned(uid string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rows := p.rows[uid]
+	return rows != nil && rows.deleted > 0
+}
+
 type deleteFate uint8
 
 const (
@@ -324,10 +336,26 @@ func (p *plannedIDs) reached(id plannedID) {
 		return
 	}
 	p.unplanned[id]--
+	p.wake()
+}
+
+func (p *plannedIDs) wake() {
 	if p.planned != nil {
 		close(p.planned)
 		p.planned = nil
 	}
+}
+
+// refuseOnce reports whether this create is the first to give up its wait.
+func (p *plannedIDs) refuseOnce() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.undecided {
+		return false
+	}
+	p.undecided = true
+	p.wake()
+	return true
 }
 
 // openExchange looks for an exchange that a tainted row hides. Replaced rows pass
@@ -337,6 +365,9 @@ func (p *plannedIDs) reached(id plannedID) {
 func (p *plannedIDs) openExchange() (ids []plannedID, changed <-chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.undecided {
+		return nil, nil
+	}
 	passedOn := make(map[plannedID]bool, len(p.next))
 	for _, next := range p.next {
 		passedOn[next] = true
@@ -361,7 +392,8 @@ func (p *plannedIDs) openExchange() (ids []plannedID, changed <-chan struct{}) {
 
 // awaitExchange is openExchange once the plans that are under way have come. A
 // row that Terraform has refreshed is planned next, before anything else in its
-// turn, so only a tainted row is still open when the limit ends.
+// turn, so only a tainted row is still open when the limit ends. The first create
+// whose limit ends gets the IDs, and every other one goes on.
 func (p *plannedIDs) awaitExchange(ctx context.Context) []plannedID {
 	limit, cancel := context.WithTimeout(ctx, plansSettle)
 	defer cancel()
@@ -373,6 +405,9 @@ func (p *plannedIDs) awaitExchange(ctx context.Context) []plannedID {
 		select {
 		case <-changed:
 		case <-limit.Done():
+			if ctx.Err() == nil && !p.refuseOnce() {
+				return nil
+			}
 			return ids
 		}
 	}

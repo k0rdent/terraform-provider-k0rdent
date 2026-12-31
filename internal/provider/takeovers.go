@@ -75,7 +75,7 @@ func (m *Meta) startDelete(ctx context.Context, kind string, held deleteIdentity
 	old, _ := oldCountKey.get(ctx, req.Private)
 	wait, cancel := m.takeoverWait(ctx)
 	defer cancel()
-	object := deletedObject{uid: held.uid, at: held.at}
+	object := deletedObject{uid: held.uid, at: held.at, deposed: m.plannedIDs.replanned(held.uid)}
 	done, fate := m.takeovers.startDelete(object, mark, m.failedCreates)
 	for fate == beingTaken && m.takeovers.await(wait, object) {
 		done, fate = m.takeovers.startDelete(object, mark, m.failedCreates)
@@ -130,7 +130,7 @@ const keepObjectAdvice = "To keep the object, don't apply this configuration as 
 func addBeingTakenError(kind, id string, failed bool, diags *diag.Diagnostics) {
 	why := "that create is still looking for it or taking it over"
 	if failed {
-		why = "that create failed before it had taken it over"
+		why = "that create failed or ended without taking it over"
 	}
 	diags.AddError("The "+kind+" is moving to another address", redactDiagnosticText(fmt.Sprintf(
 		"This run also creates another address for the %s %q, and %s. "+

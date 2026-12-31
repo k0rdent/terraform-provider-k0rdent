@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// One read answers 500 after the platform accepted the binding.
+// One read is denied after the platform accepted the binding.
 func TestAccVPCSecurityGroups_FailedReadKeepsTheBinding(t *testing.T) {
 	fakeOnly(t, "it changes the fake's answer to a read")
 	t.Parallel()
@@ -33,7 +33,7 @@ func TestAccVPCSecurityGroups_FailedReadKeepsTheBinding(t *testing.T) {
 		if r.URL.Path != vpc || writes.Load() == 0 || !failed.CompareAndSwap(false, true) {
 			return false
 		}
-		answerServerError(t, w)
+		answerDeniedRead(t, w)
 		return true
 	})
 	c.destroyOnCleanup()

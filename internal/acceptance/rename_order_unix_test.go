@@ -675,7 +675,7 @@ func TestAccExplicitCreate_AFailedCreateKeepsTheObject(t *testing.T) {
 				r.c.must("plan", "-out=rename.tfplan")
 				end := r.apply(t, orderGates{claimFails: true, claims: readsTwice(r.object())}, "rename.tfplan")
 				end.ended(t, wantedEnd{code: 1, a: []heldRow{{uid: r.uid}}, live: r.uid, says: []string{
-					"is moving to another address", "that create failed before it had taken it over", "Nothing was deleted", "add a `moved` block", "terraform state rm <old address>",
+					"is moving to another address", "that create failed or ended without taking it over", "Nothing was deleted", "add a `moved` block", "terraform state rm <old address>",
 				}})
 				for _, args := range [][]string{nil, {"-parallelism=1"}} {
 					if !r.appliesAgain(t, args...) {

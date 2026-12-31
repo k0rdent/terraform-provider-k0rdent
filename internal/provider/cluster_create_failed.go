@@ -328,6 +328,7 @@ type createReadbackIntent struct {
 	state                    string
 	keep, created, succeeded bool
 	durableToken             bool
+	sawActive                bool
 }
 
 func readbackVerdict(id string, received receivedReadback, diagnostics diag.Diagnostics) createVerdict {
@@ -356,6 +357,10 @@ func readbackVerdict(id string, received receivedReadback, diagnostics diag.Diag
 		diagnostics.AddError("The new cluster could not be read back", fmt.Sprintf("`createCluster` reported %q as created but reading it answered 404.", id))
 	case event.now.state == k0rdent.ClusterStateActive:
 		return createVerdict{project: true, diagnostics: diagnostics}
+	case intent.created && intent.sawActive && uid != "" && event.now.uid == uid && event.now.state == k0rdent.ClusterStateUpdating:
+		diagnostics.Append(updatingReadbackWarning(nameCluster))
+		// The create stays unfinished, so the next plan waits for the same cluster.
+		return createVerdict{project: true, unresolved: true, diagnostics: diagnostics}
 	default:
 		diagnostics.AddError(clusterCreateWaitSummary, fmt.Sprintf("The cluster readback reports %q.", event.now.state))
 	}

@@ -173,6 +173,22 @@ func (c waitConfig) pollInterval() time.Duration {
 	return DefaultPollInterval
 }
 
+type createPollKey struct{}
+
+func createPollContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, createPollKey{}, true)
+}
+
+func retryCreatePoll(ctx context.Context, err error) bool {
+	// Token mint retries already ran before the read could be sent. Preserve
+	// the sign-in error so the create can explain how to keep the object.
+	if ctx.Value(createPollKey{}) != true || errors.Is(err, k0rdent.ErrTokenMint) {
+		return false
+	}
+	answer, ok := errors.AsType[*k0rdent.APIError](err)
+	return ok && answer.StatusCode/100 == 5
+}
+
 func waitFor(ctx context.Context, cfg waitConfig, what string, probe func(context.Context) (bool, error)) error {
 	interval := cfg.pollInterval()
 	timeout := cfg.Timeout
@@ -201,6 +217,8 @@ func waitFor(ctx context.Context, cfg waitConfig, what string, probe func(contex
 			return err
 		case err != nil && ctx.Err() != nil:
 			return cfg.stopped(ctx, what, started)
+		case retryCreatePoll(ctx, err):
+			// With no new state to evaluate, keep polling within the same deadline.
 		case err != nil:
 			return err
 		default:

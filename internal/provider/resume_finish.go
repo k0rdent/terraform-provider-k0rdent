@@ -80,7 +80,7 @@ func (p resumable[M]) saveConfirmed(ctx context.Context, req resource.UpdateRequ
 }
 
 func (p resumable[M]) waitForCreate(ctx context.Context, resp *resource.UpdateResponse, failed bool, last *string) bool {
-	err := p.wait(ctx)
+	err := p.wait(createPollContext(ctx))
 	if p.identityError != nil && p.identityError(ctx, err, &resp.Diagnostics) {
 		return false
 	}

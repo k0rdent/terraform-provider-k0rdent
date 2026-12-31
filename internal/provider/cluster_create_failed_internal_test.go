@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -385,34 +386,42 @@ func TestAFirstPollWithoutTheDerivedCreateTokenRecordsNoUID(t *testing.T) {
 }
 
 // A kept create whose reply omitted the UID uses the UID its wait learned
-// when the readback fails. The poll supplies no newer lifecycle state, so
-// the warning keeps the last observed state and leaves the row untainted.
+// when a poll or the final readback fails. The warning keeps the last
+// observed lifecycle state and leaves the row untainted.
 func TestAKeptCreateUsesTheUIDItsWaitLearnedWhenReadbackFails(t *testing.T) {
 	t.Parallel()
-	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
+	for _, tc := range []struct {
+		status    int
+		goodReads int32
+	}{
+		{http.StatusForbidden, 1},
+		{http.StatusNotFound, 1},
+		{http.StatusInternalServerError, 2}, // A 5xx during polling is retried. Fail the final readback.
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
 			t.Parallel()
-			platform := keptCreateReadbackFailurePlatform(t, status)
+			platform := keptCreateReadbackFailurePlatform(t, tc.status, tc.goodReads)
 			run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
 				onCreateTimeoutAttribute: str(createTimeoutKeeps),
 			}, map[string]string{"create": "5s", "update": "5s"})
 			null := tftypes.NewValue(run.obj, nil)
 			got := run.apply(context.Background(), null, run.plan(null, nil))
-			assertKeptCreateReadbackResult(t, platform, got)
+			assertKeptCreateReadbackResult(t, platform, got, 3+int(tc.goodReads))
 		})
 	}
 }
 
-func keptCreateReadbackFailurePlatform(t *testing.T, status int) *slowPlatform {
+func keptCreateReadbackFailurePlatform(t *testing.T, status int, goodReads int32) *slowPlatform {
 	t.Helper()
 	platform := hardwarePlatform(t, "cluster")
 	platform.createState = "updating"
+	var reads atomic.Int32
 	platform.answer = func(r *http.Request, body map[string]any) {
 		if r.Method == http.MethodPost {
 			delete(body, "uid")
 			return
 		}
-		if !strings.HasSuffix(r.URL.Path, "/c1") || body["state"] == "" {
+		if !strings.HasSuffix(r.URL.Path, "/c1") || body["state"] == "" || reads.Add(1) != goodReads {
 			return
 		}
 		delete(body, "state")
@@ -421,7 +430,7 @@ func keptCreateReadbackFailurePlatform(t *testing.T, status int) *slowPlatform {
 	return platform
 }
 
-func assertKeptCreateReadbackResult(t *testing.T, platform *slowPlatform, got applied) {
+func assertKeptCreateReadbackResult(t *testing.T, platform *slowPlatform, got applied, wantReads int) {
 	t.Helper()
 	if errs := diagnosticErrors(got.diags); len(errs) != 0 {
 		t.Errorf("readback returned errors, want one warning and an untainted row: %v", errs)
@@ -447,8 +456,8 @@ func assertKeptCreateReadbackResult(t *testing.T, platform *slowPlatform, got ap
 	if state := protoStateOf(t, got.state); state != "updating" {
 		t.Errorf("lifecycle state = %q, want the last observed updating state", state)
 	}
-	if reads := platform.sent(http.MethodGet, "/c1"); reads != 4 {
-		t.Errorf("cluster reads = %d, want the reads of the plan and of the create, the wait poll and the failed readback", reads)
+	if reads := platform.sent(http.MethodGet, "/c1"); reads != wantReads {
+		t.Errorf("cluster reads = %d, want %d including the failed read", reads, wantReads)
 	}
 }
 

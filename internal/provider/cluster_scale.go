@@ -33,7 +33,7 @@ func (r *clusterResource) scaleEach(ctx context.Context, h heldCluster, requests
 		}
 		diags.Append(d...)
 		if diags.HasError() {
-			return failed, completedWrite, diags
+			return failed, completedWrite || accepted, diags
 		}
 		completedWrite = completedWrite || accepted
 		if base := upgradePoolBaseFrom(ctx); base != nil {

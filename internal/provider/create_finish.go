@@ -61,7 +61,7 @@ func (f createFinish[M]) finish(ctx context.Context, create convergingCreate, ma
 	if made.uid != "" {
 		ctx = watchPin(ctx, &objectPin{target: f.target, id: id, uid: made.uid})
 	}
-	return f.afterWait(ctx, create, made, f.wait(ctx, id), recording)
+	return f.afterWait(ctx, create, made, f.wait(createPollContext(ctx), id), recording)
 }
 
 // afterWait decides the row from how the create's wait ended, and from the
@@ -102,7 +102,8 @@ func (f createFinish[M]) afterWait(ctx context.Context, create convergingCreate,
 	if !ok {
 		return bound, false
 	}
-	return bound, f.readyAfterCreate(ctx, create, bound, private, diags)
+	sawActive := held && projected.scoped().settlement.name == settledState
+	return bound, f.readyAfterCreate(ctx, create, bound, sawActive, private, diags)
 }
 
 func (f createFinish[M]) recordStopped(ctx context.Context, waitErr error, stop createStop, recording createRecording) {
@@ -121,12 +122,17 @@ func (f createFinish[M]) recordStopped(ctx context.Context, waitErr error, stop 
 	}
 }
 
-func (f createFinish[M]) readyAfterCreate(ctx context.Context, create convergingCreate, bound M, private privateWriter, diags *diag.Diagnostics) bool {
+func (f createFinish[M]) readyAfterCreate(ctx context.Context, create convergingCreate, bound M, sawActive bool, private privateWriter, diags *diag.Diagnostics) bool {
 	// Only the projected read can establish readiness, including grants
 	// and the far side of a peering. A prior successful poll can be stale.
 	current := bound.scoped().settlement
 	switch {
 	case current.outcome == settled:
+		return true
+	case f.keepUpdatingReadback && sawActive && current.name == updatingState:
+		diags.Append(updatingReadbackWarning(create.kind))
+		// The create stays unfinished, so the next plan waits for the same object.
+		diags.Append(unsettledCreateKey.set(ctx, private, true)...)
 		return true
 	case f.reportSettlement(create, current, diags):
 	default:
