@@ -121,12 +121,9 @@ func runKindPipelineFixture(ctx context.Context, args []string, e env, out io.Wr
 	if err := target.validate(ctx, e); err != nil {
 		return err
 	}
-	version, stackErr := realapi.StackCheck(ctx, out, ".")
-	if stackErr != nil {
-		return stackErr
+	if _, err := realapi.StackCheck(ctx, out, "."); err != nil {
+		return err
 	}
-	e["K0RDENT_API_VERSION"] = version
-	e["ACC_REAL_PIPELINE_SCALE_PROBE"] = "1"
 	fixture := kindPipelineFixture{kindFixtureHTTP: newKindFixtureHTTP(), env: e, out: out, mode: mode}
 	if mode == kindFixtureCleanup {
 		return fixture.cleanupFromManifest(ctx, target, args[1])
@@ -552,7 +549,7 @@ func (f kindPipelineFixture) runCases(ctx context.Context, cli string) error {
 	var selectors []string
 	if f.mode == kindFixtureKilledUpdate {
 		selectors = []string{pipelineCaseSelector(pipelineKilledUpdate), pipelineCaseSelector(testmatrix.PipelineKilledScaleTest)}
-		makeEnv = append(makeEnv, "ACC_REAL_PIPELINE_NODE_POOL=", "ACC_REAL_PIPELINE_SCALE_PROBE=0")
+		makeEnv = append(makeEnv, "ACC_REAL_PIPELINE_NODE_POOL=")
 	} else {
 		selectors = []string{
 			"RUN=^TestAccPipeline_CreateFails/^(adopt-destroy|replace-destroy)",

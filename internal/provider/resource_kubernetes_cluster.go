@@ -91,7 +91,6 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	planSettledState(ctx, clusterStates.settle, req, resp)
 	planClusterPoolReadback(ctx, req, resp, intent)
 	r.planVersionChange(ctx, req, resp, intent)
-	r.warnEmptyPoolScale(ctx, req, resp)
 }
 
 func planClusterDestroy(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, record createRecord) createRecord {

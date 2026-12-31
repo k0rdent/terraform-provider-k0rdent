@@ -163,7 +163,6 @@ func TestAccCluster_PoolMetadataUpgradeAddsAPoolAtItsDefaults(t *testing.T) {
 	const name = "acc-pool-metadata-upgrade-defaults"
 	p := newPoolRun(t, name)
 	// An earlier or unknown version can't confirm the added pool's count.
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 	t.Cleanup(func() { p.command("destroy", "-auto-approve") })
 	p.config(poolConfig(name, boundsVersion("gpu-poolgrow", "eeeeeeee", 1), 2))
 	p.must("apply", "-auto-approve")
@@ -321,28 +320,6 @@ func TestAccCluster_PoolMetadataUnreportedAfterTheChangeFails(t *testing.T) {
 	}
 }
 
-// An `api_version` older than v1.3.2-rc.2 predates settable pool labels and
-// taints, so the plan refuses a configuration that sets them, naming the
-// pool, and sends nothing. The same configuration without them plans.
-func TestAccCluster_PoolMetadataRefusedOnAnOlderAPIVersion(t *testing.T) {
-	fakeOnly(t, "it declares an API version older than the fake's")
-	t.Parallel()
-	const name = "acc-pool-metadata-older-api"
-	p := newPoolRun(t, name)
-	p.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.1")
-	p.config(poolMetadataConfig(name, "acceptance", map[string]string{"cpu-workers": `node_count = 1, labels = { role = "batch" }`}))
-	code, out, writes := p.command("plan", "-detailed-exitcode")
-	flat := strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " ")
-	if code != 1 || len(writes) != 0 || !strings.Contains(flat, "This API version can't set node pool labels or taints") ||
-		!strings.Contains(flat, "`api_version` is v1.3.1") || !strings.Contains(flat, "out of `node_pool[\"cpu-workers\"]`") {
-		t.Errorf("the plan exited %d and sent %v, want a refusal naming the API version and the pool:\n%s", code, writes, out)
-	}
-	p.config(poolMetadataConfig(name, "acceptance", map[string]string{"cpu-workers": `node_count = 1`}))
-	if code, out, _ := p.command("plan", "-detailed-exitcode"); code != 2 {
-		t.Errorf("the plan without labels exited %d, want 2:\n%s", code, out)
-	}
-}
-
 // `effective_taints` is known at plan where the catalog or the prior state
 // decides it: on a create whose ClusterType gives the pool no taints, and on
 // the existing pools of an upgrade, which keeps both sets on an API that
@@ -365,7 +342,6 @@ func TestAccCluster_EffectiveTaintsKnownAtPlan(t *testing.T) {
 			t.Parallel()
 			name := "acc-effective-known-" + tc.name
 			s := &taintsScenario{t: t, tr: newLifecycleTrace(t, name), name: name, pool: tc.pool, ref: tc.from, display: "acceptance", count: 1}
-			s.tr.c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
 			t.Cleanup(func() { s.tr.c.runCode("destroy", "-auto-approve") })
 			s.write("")
 			if tc.to != "" {

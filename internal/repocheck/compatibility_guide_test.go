@@ -23,7 +23,7 @@ func TestRegistryReadersCanFindProviderGuides(t *testing.T) {
 		"](../guides/cluster-type-upgrades.md)",
 		"](../list-resources/kubernetes_cluster.md)")
 	requirePageText(t, root, "docs/guides/cluster-type-upgrades.md",
-		"API v1.3.2 contract", "`upgradeCluster`",
+		"API v1.3.3 contract", "upgrades for clusters with a hosted\ncontrol plane", "`upgradeCluster`",
 		"](../resources/kubernetes_cluster.md#required)")
 	requirePageText(t, root, "docs/guides/gpu-cluster-pipeline.md",
 		"](#example-files)",

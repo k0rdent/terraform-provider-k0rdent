@@ -19,7 +19,7 @@ on behavior that needs a particular platform build.
 
 ## Choose a ClusterType version
 
-Use provider 0.2.x for `api_version`, `uid`, `api_endpoint` and
+Use provider 0.2.x for `uid`, `api_endpoint`, and
 `cluster_ca_certificate`. Give the
 runner access to the provider through the registry or a Terraform provider
 mirror. Set the service account credential in the runner's environment.
@@ -40,14 +40,12 @@ In API v1.3.1, `getClusterTypeVersion` reports the pool machine types.
 
 From this directory, save a `terraform.tfvars` file with the following shape.
 Replace the example endpoint, region, project, ClusterType ID, version UUID
-and pool IDs with values from your deployment. Set `api_version` to the
-deployed API version supplied by your operator.
+and pool IDs with values from your deployment.
 
 ```hcl
 endpoint                = "https://api.example.com"
 region                  = "region-1"
 project                 = "training"
-api_version             = "1.3.2"
 cluster_id              = "training-cluster"
 cluster_type_id         = "mixed-compute"
 cluster_type_version_id = "11111111-1111-4111-8111-111111111111"
@@ -76,16 +74,14 @@ worker_pools = {
 Include every worker pool from the pinned version. Use zero for an idle pool
 if its bounds and future scale needs allow it. Otherwise use at least its
 catalog minimum. The example requires at least two nodes in the system pool.
-Use three if the pool's bounds and available capacity allow it. With provider
-v0.2.0, a GPU worker pool can start at zero and grow on API v1.3.2-rc.1 and
-later 1.3.x builds. On affected deployments, start a GPU pool you plan to use
-later at a positive count within its bounds.
+Use three if the pool's bounds and available capacity allow it. A GPU worker
+pool can start at zero and grow later on a platform with API v1.3.2 or later.
 [Scale from zero](../resources/kubernetes_cluster.md#known-platform-limitations)
 
 Set `labels` and `taints` to replace the pool's whole default set. Omit either
 field when you create the cluster to keep the ClusterType's defaults. If you
 set `taints` and omit them later, the pool loses its taints. Setting either
-field needs API v1.3.2-rc.2 or later. Keys can have a DNS prefix, such as `example.com/pool`, or none, such
+field needs API v1.3.2 or later. Keys can have a DNS prefix, such as `example.com/pool`, or none, such
 as `dedicated`. For a taint without a value, omit `value`.
 [Worker pool labels and taints](worker-pool-metadata.md)
 
@@ -168,18 +164,16 @@ platform chooses which machines to remove during shrink. Use zero only where
 the API allows it. An idle pool stays in the catalog even if the live cluster
 omits it. A resize can't add or remove a pool definition.
 
-Before growing a pool from zero, confirm that both compute and the workflow
-worker run API v1.3.2-rc.1 or a later build with the fix. API v1.3.1 can
-reject a resize with HTTP 422 if the pool has no bound reservation.
+Growing a pool from zero needs a platform with API v1.3.2 or later.
+API v1.3.1 can reject a resize with HTTP 422 if the pool has no bound reservation.
 In API v1.3.1, `scaleCluster` takes absolute counts for existing pools.
 
-Where the deployment supports `upgradeCluster`, set
+To move the cluster to a newer version, set
 `cluster_type_version_id` to the next available version of the same
 ClusterType. Choose a version with Kubernetes configuration and keep the
 worker counts within the bounds of both versions.
-Check the plan for an in-place update before applying. The pinned spec marks
-the operation as declared ahead of implementation. See the upgrade guide for
-the contract and the path on deployments where it is unavailable.
+Check the plan for an in-place update before applying. The upgrade guide says
+what the platform does and which clusters it may not upgrade yet.
 [ClusterType upgrades](cluster-type-upgrades.md)
 
 When you're finished with the cluster, run `terraform destroy` with the same
@@ -204,10 +198,9 @@ terraform {
 }
 
 provider "k0rdent" {
-  endpoint    = var.endpoint
-  region      = var.region
-  project     = var.project
-  api_version = var.api_version
+  endpoint = var.endpoint
+  region   = var.region
+  project  = var.project
 }
 
 data "k0rdent_cluster_type_version" "pinned" {
@@ -306,12 +299,6 @@ variable "region" {
 variable "project" {
   type        = string
   description = "ID of the existing project."
-  nullable    = false
-}
-
-variable "api_version" {
-  type        = string
-  description = "Deployed API version supplied by the platform operator."
   nullable    = false
 }
 

@@ -90,12 +90,6 @@ func (p *aiProvider) Schema(ctx context.Context, _ provider.SchemaRequest, resp 
 				MarkdownDescription: "Base URL of the k0rdent AI API, for example `" + DefaultEndpoint + "`. " +
 					fallsBack(envEndpoint, DefaultEndpoint) + ". This default comes from the API contract. The default hasn't been verified against a deployment.",
 			},
-			"api_version": schema.StringAttribute{
-				Optional: true,
-				MarkdownDescription: "Deployed API version used for version-specific platform behavior, for example `v1.4.0`. " +
-					"Set it on each provider alias that targets an installation running a different version. " +
-					fallsBack(envAPIVersion, "") + ".",
-			},
 			nameRegion: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Region id for regional resources, used as the `{region}` URL segment. " +
@@ -221,7 +215,6 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 type providerBlock struct {
 	AdoptOnly        types.Bool   `tfsdk:"adopt_only"`
 	Endpoint         types.String `tfsdk:"endpoint"`
-	APIVersion       types.String `tfsdk:"api_version"`
 	Region           types.String `tfsdk:"region"`
 	Project          types.String `tfsdk:"project"`
 	OperationTimeout types.String `tfsdk:"operation_timeout"`
@@ -250,7 +243,6 @@ func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
 	}
 
 	bad := unknown("endpoint", envEndpoint, b.Endpoint)
-	bad = unknown("api_version", envAPIVersion, b.APIVersion) || bad
 	bad = unknown(nameRegion, envRegion, b.Region) || bad
 	bad = unknown(nameProject, envProject, b.Project) || bad
 	bad = unknown("operation_timeout", envOperationTimeout, b.OperationTimeout) || bad
@@ -267,7 +259,6 @@ func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
 
 	return blockValues{
 		Endpoint:         b.Endpoint.ValueString(),
-		APIVersion:       b.APIVersion.ValueString(),
 		Region:           b.Region.ValueString(),
 		Project:          b.Project.ValueString(),
 		OperationTimeout: b.OperationTimeout.ValueString(),
@@ -373,7 +364,6 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 	meta := &Meta{
 		Client:                 client,
 		Endpoint:               s.Endpoint,
-		apiVersion:             s.apiVersion,
 		Region:                 s.Region,
 		Project:                s.Project,
 		DeleteNonemptyProjects: s.DeleteNonemptyProjects,

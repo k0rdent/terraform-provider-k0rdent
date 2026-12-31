@@ -208,13 +208,16 @@ limit is 1,000 resources in one configuration.
 
 ## Growing one node pool and shrinking another in one apply
 
-If one plan grows a cluster's node pool and shrinks another, the provider
-grows first and shrinks once the platform reports the growth as finished. If
-the platform reports that but the new servers aren't there, the shrink still
-runs, and the cluster ends up with fewer servers than before.
+When a scale grows one pool and shrinks another at the same ClusterType
+version, the provider grows first. Before sending the shrink, it checks that
+the platform reports at least the requested number of nodes in each pool that
+was meant to grow. If a pool is still short, the apply stops before sending
+the shrink. Run `terraform plan` and `terraform apply` again once the platform
+can add the nodes.
 
-If you need the new servers before you give up the old ones, use two applies.
-Grow the first pool, check its node count, then shrink the other one.
+The provider checks the platform's node counts. If you need to verify that the
+new Kubernetes nodes are Ready, grow the first pool in a separate apply.
+Check that its nodes are Ready before applying the shrink.
 
 ## A list read while objects are deleted
 
@@ -664,8 +667,8 @@ has to change to remove it. In short:
   taints have cleared once initialization finishes.
 - The Kubernetes version, directly. It comes from the cluster type
   version, and `kubernetes_version` is read-only.
-  - On deployments that implement `upgradeCluster`, pinning `cluster_type` to
-    a later version upgrades the cluster in place, one version per step.
+  - Pinning `cluster_type` to a later version upgrades the cluster in place,
+    one version per step.
     [ClusterType upgrades](cluster-type-upgrades.md)
   - An earlier version plans with a warning and fails the apply before it
     changes the cluster, since upgrades only go forward. So does any other

@@ -3,6 +3,8 @@ package template
 
 import (
 	"encoding/json"
+	"errors"
+	"reflect"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -17,6 +19,31 @@ type ClusterType struct {
 	NetworkSchema NetworkSchema `json:"networkSchema"`
 
 	NodePools []ClusterTypeNodePool `json:"nodePools"`
+}
+
+// UnmarshalJSON decodes a cluster type and reports k0sConfig type errors at their offset in the full document.
+func (t *ClusterType) UnmarshalJSON(data []byte) error {
+	type fields ClusterType
+	err := json.Unmarshal(data, (*fields)(t))
+	mismatch, ok := errors.AsType[*json.UnmarshalTypeError](err)
+	if !ok || mismatch.Type != reflect.TypeFor[k0rdent.ControlPlaneK0sConfig]() {
+		return err
+	}
+	// The nested decoder counts bytes from the start of k0sConfig. Ask the
+	// standard decoder for the offset in the full response on this error path.
+	var shape struct {
+		K8s struct {
+			ControlPlane struct {
+				BootstrapConfig struct {
+					K0sConfig *struct{} `json:"k0sConfig"`
+				} `json:"bootstrapConfig"`
+			} `json:"controlPlane"`
+		} `json:"k8s"`
+	}
+	if shapeErr := json.Unmarshal(data, &shape); shapeErr != nil {
+		return shapeErr
+	}
+	return err
 }
 
 // K0sVersion returns the k0s version the template installs, or nil when the
@@ -36,34 +63,6 @@ type ClusterTypeNodePool struct {
 	clusterTypeNodePoolFields
 
 	NetworkAttachment NetworkAttachment `json:"networkAttachment"`
-
-	LabelsPresent bool `json:"-"`
-	TaintsPresent bool `json:"-"`
-}
-
-// UnmarshalJSON distinguishes an explicit null from a field omitted by an older API.
-func (p *ClusterTypeNodePool) UnmarshalJSON(data []byte) error {
-	type pool ClusterTypeNodePool
-	var wire struct {
-		*pool
-		Labels json.RawMessage `json:"labels"`
-		Taints json.RawMessage `json:"taints"`
-	}
-	wire.pool = (*pool)(p)
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return err
-	}
-	p.LabelsPresent = len(wire.Labels) > 0
-	p.TaintsPresent = len(wire.Taints) > 0
-	if p.LabelsPresent {
-		if err := json.Unmarshal(wire.Labels, &p.Labels); err != nil {
-			return err
-		}
-	}
-	if p.TaintsPresent {
-		return json.Unmarshal(wire.Taints, &p.Taints)
-	}
-	return nil
 }
 
 type networkAttachmentFields k0rdent.NetworkAttachment

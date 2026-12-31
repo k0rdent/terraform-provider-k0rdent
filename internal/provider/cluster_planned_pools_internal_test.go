@@ -54,7 +54,7 @@ func labelledWorkers(t *testing.T, size int) tftypes.Value {
 // alongside a separate edit.
 func planBeside(t *testing.T, from int, edit map[string]tftypes.Value) stoppedApply {
 	t.Helper()
-	s := planOverRunningScale(t, "", from, 1, from)
+	s := planOverRunningScale(t, from, 1, from)
 	s.run.config = withValues(t, s.run.config, edit)
 	s.plan = s.run.plan(s.prior, s.plan.private)
 	return s
@@ -212,7 +212,7 @@ func TestNoPoolIsScaledWhenAnotherOneMoved(t *testing.T) {
 	} {
 		for when, lands := range landings {
 			t.Run(tc.name+"/"+when, func(t *testing.T) {
-				run, fixture := newSavedClusterRun(t, "")
+				run, fixture := newSavedClusterRun(t)
 				fixture.setGPU(2)
 				run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(2, 2)})
 				made, private := createSavedCluster(t, run)
@@ -260,7 +260,7 @@ func TestAPoolAtItsSizeLeavesTheScaleRequest(t *testing.T) {
 	} {
 		for when, lands := range landings {
 			t.Run(tc.name+"/"+when, func(t *testing.T) {
-				run, fixture := newSavedClusterRun(t, "")
+				run, fixture := newSavedClusterRun(t)
 				fixture.setGPU(2)
 				run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(2, 2)})
 				made, private := createSavedCluster(t, run)
@@ -310,7 +310,7 @@ func TestOnlyThePlannedOperationShortensTheRequest(t *testing.T) {
 func TestTheSecondScaleStopsForSomebodyElses(t *testing.T) {
 	for name, theirs := range map[string]int{"part of the way": 3, "past it": 1, "the other way": 7} {
 		t.Run(name, func(t *testing.T) {
-			run, fixture := newSavedClusterRun(t, "")
+			run, fixture := newSavedClusterRun(t)
 			fixture.setGPU(4)
 			run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(2, 4)})
 			prior, private := createSavedCluster(t, run)
@@ -439,7 +439,7 @@ func TestAPoolJoinsOrLeavesWhileAStoppedScaleRuns(t *testing.T) {
 	} {
 		for when, lands := range landings {
 			t.Run(tc.name+"/"+when, func(t *testing.T) {
-				run, fixture := newSavedClusterRun(t, "1.4.0")
+				run, fixture := newSavedClusterRun(t)
 				fixture.setGPU(1)
 				run.config = withValues(t, run.config, map[string]tftypes.Value{nameNodePool: savedClusterPools(2, tc.managed)})
 				made, private := createSavedCluster(t, run)

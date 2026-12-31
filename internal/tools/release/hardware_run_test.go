@@ -484,8 +484,7 @@ func TestReleaseUpgradeRunsTheFullSuiteWithAReleaseDeadline(t *testing.T) {
 		{"hardware first step", hardware("upgrade"), []string{cluster, "DIRS=cluster", "UPGRADE_EXCEPT="}, "40h"},
 		{"hardware other directories", hardware("upgrade-walkthroughs"), []string{upgrade, "DIRS=", "UPGRADE_EXCEPT=cluster full network"}, "40h"},
 		{"kind", func(ctx context.Context, driver *hardwareReleaseDriver) error {
-			_, err := runKindReleaseStep(ctx, driver, "localhost", releaseStep{CLI: hardwareTerraform, Step: stepUpgrade})
-			return err
+			return runKindReleaseStep(ctx, driver, "localhost", releaseStep{CLI: hardwareTerraform, Step: stepUpgrade})
 		}, []string{"UPGRADE_RUN=", "DIRS=", "UPGRADE_EXCEPT="}, "24h"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -728,31 +727,5 @@ func TestHardwareEventsOnlyIncludeTheFailureWindow(t *testing.T) {
 	if err != nil || len(got) != 2 || !strings.Contains(string(got[0]), "new replica event") ||
 		!strings.Contains(string(got[1]), "new singular event") {
 		t.Fatalf("filtered hardware events = %q, error %v", got, err)
-	}
-}
-
-func TestReservedKindRequiresBothEmptyPoolChecksOnAffectedAPI(t *testing.T) {
-	const affected = "✓ the stack runs API v1.3.1-rc.4\n"
-	const fixed = "✓ the stack runs API v1.4.0\n"
-	const guard = "empty-pool guard on gpu-worker warned and refused before any cluster write\n"
-	const probe = "expected platform failure waiting on item 22: gpu-worker returned INTERNAL after its scale write\n"
-	for _, tc := range []struct {
-		name, log       string
-		waiting, failed bool
-	}{
-		{"affected API with both results", affected + guard + probe, true, false},
-		{"missing guard", affected + probe, false, true},
-		{"missing probe", affected + guard, false, true},
-		{"ordinary fixed API success", fixed, false, false},
-		{"fixed API with a long diagnostic", strings.Repeat("x", 70<<10) + "\n" + fixed, false, false},
-		{"fixed API cannot claim platform wait", fixed + guard + probe, false, true},
-		{"no API version", guard + probe, false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			waiting, err := kindEmptyPoolEvidence(strings.NewReader(tc.log))
-			if waiting != tc.waiting || (err != nil) != tc.failed {
-				t.Fatalf("waiting: %t, error: %v", waiting, err)
-			}
-		})
 	}
 }

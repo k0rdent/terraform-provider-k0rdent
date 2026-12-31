@@ -79,9 +79,6 @@ func (r *clusterResource) takeStep(ctx context.Context, recording clusterRecordi
 			now[pool] = step.wantPools[pool]
 		}
 	}
-	if r.blocksResize(now, step.have, diags) {
-		return "", false
-	}
 	up, down := poolChanges(now, step.have)
 	observed, _, scaleDiags := r.applyScale(ctx, recording, up, down)
 	if diags.Append(scaleDiags...); diags.HasError() {
@@ -245,13 +242,9 @@ func verifiedUpgradeBinding(settled *cluster.Observation, bound string, next k0r
 }
 
 func (r *clusterResource) finishUpgradeScale(ctx context.Context, recording clusterRecording, want, have map[string]int) diag.Diagnostics {
-	var diags diag.Diagnostics
-	if r.blocksResize(want, have, &diags) {
-		return diags
-	}
 	up, down := poolChanges(want, have)
-	_, _, scaleDiags := r.applyScale(ctx, recording, up, down)
-	return scaleDiags
+	_, _, diags := r.applyScale(ctx, recording, up, down)
+	return diags
 }
 
 func (r *clusterResource) upgradeRefused(ctx context.Context, h heldCluster, step upgradeStepPlan, answer sdkHTTPAnswer, diags *diag.Diagnostics) {

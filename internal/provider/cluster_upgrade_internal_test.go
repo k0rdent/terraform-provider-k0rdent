@@ -52,6 +52,8 @@ type upgradeAPI struct {
 	refuse    map[int]int     // status to answer an upgrade into this version with
 	bare404   *notFoundAnswer // when set, a refused 404 is answered with this instead
 	calls     []string        // "upgrade N" and "scale N", in order
+	// trackScales gives an accepted scale an execution ID in its answer.
+	trackScales bool
 
 	goneAtRead int    // the cluster read with this number, from 1, and every later one answer 404
 	stuck      bool   // an accepted upgrade settles `active` without moving the version
@@ -347,7 +349,12 @@ func (a *upgradeAPI) handler(t *testing.T) http.Handler {
 			refuseWith(w, http.StatusUnprocessableEntity)
 		default:
 			a.workers, a.state = n, "updating"
-			writeJSON(w, map[string]any{"id": "c1", "clusterType": verRef(a.bound), "state": a.state})
+			answer := map[string]any{"id": "c1", "clusterType": verRef(a.bound), "state": a.state}
+			if a.trackScales {
+				a.execution = fmt.Sprint("scale-", len(a.calls))
+				answer["operation"] = a.operation()
+			}
+			writeJSON(w, answer)
 		}
 	})
 	mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/compute/clusters/{id}/runtime/events", a.events.serve(t))
@@ -410,7 +417,7 @@ func stateAttr(t *testing.T, s tfsdk.State, name string) string {
 	return v.ValueString()
 }
 
-func TestRefusedVersionPlanLeavesPoolMetadataOpenForRecovery(t *testing.T) {
+func TestRefusedVersionPlanKeepsPoolMetadata(t *testing.T) {
 	r := &clusterResource{}
 	priorRaw, schema := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "failed"))
 	plannedRaw, _ := testValue(t, r, clusterValues(verRef(2), verRef(1), 2, "failed"))
@@ -425,8 +432,8 @@ func TestRefusedVersionPlanLeavesPoolMetadataOpenForRecovery(t *testing.T) {
 		if d := resp.Plan.GetAttribute(t.Context(), path.Root(nameNodePool).AtMapKey("workers").AtName(name), &planned); d.HasError() {
 			t.Fatal(d)
 		}
-		if !planned.IsUnknown() {
-			t.Errorf("%s = %v, want unknown so the cluster can recover and upgrade", name, planned)
+		if !planned.IsNull() {
+			t.Errorf("%s = %v, want the null state records, which an upgrade keeps", name, planned)
 		}
 	}
 }

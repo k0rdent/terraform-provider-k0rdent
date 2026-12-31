@@ -13,15 +13,7 @@ import (
 func TestPlainKindAPICheckUsesReservations(t *testing.T) {
 	repo := t.TempDir()
 	t.Chdir(repo)
-	version := filepath.Join(repo, "ci", "real-api")
-	if err := os.MkdirAll(version, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(version, "api-version"), []byte("v1.3.1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	const goScript = `#!/bin/sh
-[ "${K0RDENT_API_VERSION:-}" = v1.3.1 ] || exit 3
 if [ "$#" -ne 5 ] || [ "$1 $2 $3" != "test -c -o" ] || [ "$5" != "./internal/tools/release" ]; then
     exit 2
 fi
@@ -51,20 +43,12 @@ FIXTURE
 	}
 }
 
-func TestKindAPICheckPassesAPIVersionToLiveRun(t *testing.T) {
+func TestKindAPICheckWithAReservedTypeRunsLive(t *testing.T) {
 	repo := t.TempDir()
 	t.Chdir(repo)
-	version := filepath.Join(repo, "ci", "real-api")
-	if err := os.MkdirAll(version, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(version, "api-version"), []byte("v1.4.0\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	const goScript = `#!/bin/sh
-[ "${K0RDENT_API_VERSION:-}" = v1.4.0 ] || exit 3
 [ "$#" -eq 3 ] && [ "$1 $2 $3" = "run ./internal/tools/realapi run" ] || exit 2
-printf 'live run received the API version\n'
+printf 'live run selected\n'
 `
 	if err := os.WriteFile(filepath.Join(repo, "go"), []byte(goScript), 0o700); err != nil {
 		t.Fatal(err)
@@ -73,7 +57,7 @@ printf 'live run received the API version\n'
 
 	var output bytes.Buffer
 	code := run([]string{"kind-api-check"}, env{"REAL_API_POOL_METADATA_CLUSTER_TYPE": "reserved-test"}, &output, &output)
-	if code != 0 || !strings.Contains(output.String(), "live run received the API version") {
-		t.Fatalf("kind check exited %d, want the live run with its API version:\n%s", code, &output)
+	if code != 0 || !strings.Contains(output.String(), "live run selected") {
+		t.Fatalf("kind check exited %d, want the live run:\n%s", code, &output)
 	}
 }

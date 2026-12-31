@@ -481,7 +481,7 @@ func callerTerraform(keep ...string) []string {
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
 		sets := strings.HasPrefix(name, "TF_VAR_") || strings.HasPrefix(name, "TF_CLI_ARGS") || slices.Contains([]string{"TF_WORKSPACE", "TF_REATTACH_PROVIDERS", "TF_DATA_DIR"}, name)
-		sets = sets || name == envVar("API_VERSION") || name == envVar("DELETE_NONEMPTY_PROJECTS")
+		sets = sets || name == envVar("DELETE_NONEMPTY_PROJECTS")
 		if sets && !slices.Contains(keep, name) {
 			names = append(names, name)
 		}

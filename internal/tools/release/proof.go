@@ -23,7 +23,6 @@ import (
 const hardwareTerraform = "terraform/1.15.5"
 const proofPassed = "passed"
 const proofFailed = "failed"
-const mixedPoolPlatformAsk = 22
 const treeReceiptVersion = 2
 const sourceReceiptVersion = 3
 
@@ -110,7 +109,6 @@ type releaseProofRow struct {
 	// changes Status, and a release needs both.
 	FakeDrift          string `json:"fake_drift,omitempty"`
 	WaitingForHardware bool   `json:"waiting_for_hardware,omitempty"`
-	WaitingForPlatform int    `json:"waiting_for_platform,omitempty"`
 	// restRunID travels with the attempt's result into hardware progress.
 	restRunID string
 	// started is when the step's first case began. Only the journal uses it.
@@ -462,8 +460,6 @@ func verifyReceiptSteps(environment string, rows []releaseProofRow, required []r
 
 func verifyReceiptStatus(environment string, row releaseProofRow, acceptWait bool) error {
 	switch {
-	case row.WaitingForPlatform != 0 && !qualifiesForPlatformWait(environment, row):
-		return fmt.Errorf("%s receipt cannot defer %s %s for platform ask %d", environment, row.CLI, row.Step, row.WaitingForPlatform)
 	case row.WaitingForHardware && (environment != proofHardware || !qualifiesForHardwareWait(row)):
 		return fmt.Errorf("%s receipt cannot defer %s %s for hardware", environment, row.CLI, row.Step)
 	case row.WaitingForHardware && !acceptWait:
@@ -476,9 +472,4 @@ func verifyReceiptStatus(environment string, row releaseProofRow, acceptWait boo
 
 func qualifiesForHardwareWait(row releaseProofRow) bool {
 	return hardwareTier(row.releaseStep) == 3 && row.Status == proofFailed && row.WaitingForHardware && strings.TrimSpace(row.Reason) != ""
-}
-
-func qualifiesForPlatformWait(environment string, row releaseProofRow) bool {
-	return environment == "kind" && row.Step == stepPipeline && row.Status == proofPassed &&
-		row.WaitingForPlatform == mixedPoolPlatformAsk && !row.WaitingForHardware && strings.TrimSpace(row.Reason) != ""
 }

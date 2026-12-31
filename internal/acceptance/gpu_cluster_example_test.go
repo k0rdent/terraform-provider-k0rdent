@@ -29,7 +29,6 @@ func TestAccGPUCluster_Example(t *testing.T) {
 		writeFile(t, filepath.Join(c.dir, "terraform.tfvars"), fmt.Sprintf(`
 region                  = %q
 project                 = %q
-api_version             = "1.3.2"
 cluster_id              = %q
 cluster_type_id         = "mixed-cpu-gpu"
 cluster_type_version_id = "abababab-0000-4000-8000-000000000001"

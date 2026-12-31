@@ -110,7 +110,7 @@ func TestSchemaExposesExactlyTheTargetingAttributes(t *testing.T) {
 	newProvider(t).Schema(context.Background(), fwprovider.SchemaRequest{}, &resp)
 
 	want := map[string]bool{
-		"endpoint": true, "api_version": true, "region": true, "project": true,
+		"endpoint": true, "region": true, "project": true,
 		"operation_timeout": true, "poll_interval": true, "default_tags": true,
 		"delete_nonempty_projects": true, "adopt_only": true,
 	}

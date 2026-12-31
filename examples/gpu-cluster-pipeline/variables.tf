@@ -16,12 +16,6 @@ variable "project" {
   nullable    = false
 }
 
-variable "api_version" {
-  type        = string
-  description = "Deployed API version supplied by the platform operator."
-  nullable    = false
-}
-
 variable "cluster_id" {
   type        = string
   description = "ID to give the cluster in the project."

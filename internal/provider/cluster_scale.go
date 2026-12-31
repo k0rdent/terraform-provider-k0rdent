@@ -23,8 +23,14 @@ func (r *clusterResource) scaleEach(ctx context.Context, h heldCluster, requests
 		if len(body.NodePools) == 0 {
 			continue
 		}
-		check := scaleCheck{request: body, growing: i == 0, requirePositive: r.guardsEmptyPoolScale()}
+		check := scaleCheck{request: body, growing: i == 0}
+		if !check.growing {
+			check.growBeforeShrink = requests[0].NodePools
+		}
 		failed, accepted, d := r.scaleOnce(context.WithValue(ctx, scaleRequestKey{}, check), h, body)
+		if accepted && completedWrite {
+			noteSent(ctx, "request to shrink the node pools")
+		}
 		diags.Append(d...)
 		if diags.HasError() {
 			return failed, completedWrite, diags

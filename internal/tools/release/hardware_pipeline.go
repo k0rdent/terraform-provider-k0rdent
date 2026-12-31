@@ -11,7 +11,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareset"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/hardwareturn"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
@@ -148,7 +147,7 @@ func (d *hardwareReleaseDriver) pipelineCases(ctx context.Context, step releaseS
 			fmt.Fprintf(d.report, "%s already passed on %s in this run.\n", test, step.CLI)
 			continue
 		}
-		c, err := d.pipelineCase(ctx, step, test, pools)
+		c, err := d.pipelineCase(step, test, pools)
 		if err != nil {
 			return nil, err
 		}
@@ -157,31 +156,15 @@ func (d *hardwareReleaseDriver) pipelineCases(ctx context.Context, step releaseS
 	return cases, nil
 }
 
-func (d *hardwareReleaseDriver) pipelineCase(ctx context.Context, step releaseStep, test string, pools []k0rdent.ClusterTypeNodePool) (hardwareCase, error) {
-	machines := machineCounts{}
-	nodes, err := pipelineMachines(pools, d.do, test, machines)
-	base := nodes
-	if err == nil && (test == testmatrix.PipelineKilledScaleTest || test == testmatrix.PipelineNewClusterTest) {
-		nodes, err = growingPoolNodes(ctx, nodes)
-	}
+func (d *hardwareReleaseDriver) pipelineCase(step releaseStep, test string, pools []k0rdent.ClusterTypeNodePool) (hardwareCase, error) {
+	c, err := d.pipelineReservation(test, pools)
 	if err != nil {
 		return hardwareCase{}, err
 	}
+	reserved := c
 	job := *d
-	c := hardwareCase{name: test, nodes: nodes, machines: machines,
-		run: func(ctx context.Context) (string, error) { return "", job.runPipelineTest(ctx, step, test) }}
-	if test == testmatrix.PipelineNewClusterTest {
-		// It starts without the server that its scale adds.
-		c.nodes, c.peak = nodes-1, nodes
-	}
-	if c.nodes != base || c.peak > c.nodes {
-		c.growth = machineCounts{}
-		for _, pool := range pools {
-			if pool.Id == d.do["ACC_REAL_WORKER_POOL"] {
-				c.machines.add(pool, c.nodes-base)
-				c.growth.add(pool, c.most()-c.nodes)
-			}
-		}
+	c.run = func(ctx context.Context) (string, error) {
+		return "", job.runPipelineTest(ctx, step, reserved)
 	}
 	if err := job.openDesk(&c); err != nil {
 		return hardwareCase{}, err
@@ -190,6 +173,51 @@ func (d *hardwareReleaseDriver) pipelineCase(ctx context.Context, step releaseSt
 		job.do[testmatrix.OtherCLIsEnv] = strings.Join(job.otherCLIs(step.CLI), " ")
 	}
 	return c, nil
+}
+
+func (d *hardwareReleaseDriver) pipelineReservation(test string, pools []k0rdent.ClusterTypeNodePool) (hardwareCase, error) {
+	machines := machineCounts{}
+	nodes, err := pipelineMachines(pools, d.do, test, machines)
+	if err != nil {
+		return hardwareCase{}, err
+	}
+	c := hardwareCase{name: test, nodes: nodes, machines: machines}
+	if test == testmatrix.PipelineNewClusterTest {
+		// It starts without the server that its scale adds.
+		c.nodes, c.peak = nodes-1, nodes
+		c.growth = machineCounts{}
+		for _, pool := range pools {
+			if pool.Id == d.do["ACC_REAL_WORKER_POOL"] {
+				c.machines.add(pool, -1)
+				c.growth.add(pool, 1)
+			}
+		}
+	}
+	return c, nil
+}
+
+// pipelineStillFits reads the current version without using the scheduling catalog.
+func (d *hardwareReleaseDriver) pipelineStillFits(ctx context.Context, reserved hardwareCase) error {
+	if reserved.machines == nil || reserved.name == pipelineTestPrefix+"SkipDestroyWhenNoClusterExists" {
+		return nil
+	}
+	now := hardwareReleaseDriver{do: d.do, api: d.api}
+	pools, err := now.clusterPools(ctx, d.do["ACC_REAL_CLUSTER_TYPE"])
+	if err != nil {
+		return fmt.Errorf("size %s again: %w", reserved.name, err)
+	}
+	current, err := now.pipelineReservation(reserved.name, pools)
+	if err != nil {
+		return fmt.Errorf("size %s again: %w", reserved.name, err)
+	}
+	if current.most() > reserved.most() {
+		return fmt.Errorf("%w: the cluster type's current version needs %d nodes for %s, and the run set aside %d", errHardwareCapacityInsufficient, current.most(), reserved.name, reserved.most())
+	}
+	if !reserved.machines.fits(current.machines) || !reserved.growth.fits(current.growth) {
+		return fmt.Errorf("%w: the cluster type's current version needs %v to start and %v to grow for %s. The run set aside %v to start and %v to grow",
+			errHardwareCapacityInsufficient, current.machines, current.growth, reserved.name, reserved.machines, reserved.growth)
+	}
+	return nil
 }
 
 // openDesk makes the directory where a case asks for servers and says which
@@ -223,17 +251,13 @@ func (d *hardwareReleaseDriver) otherCLIs(own string) []string {
 	return paths
 }
 
-func (d *hardwareReleaseDriver) runPipelineTest(ctx context.Context, step releaseStep, test string) error {
-	version, _, err := realapi.LandscapeAPIVersion(ctx)
-	if err != nil {
-		return err
-	}
+func (d *hardwareReleaseDriver) runPipelineTest(ctx context.Context, step releaseStep, c hardwareCase) error {
+	test := c.name
 	duration, seconds, outer, err := hardwareTimeout(d.do)
 	if err != nil {
 		return err
 	}
 	args := []string{targetPipelineReal, "ACC_REAL_CONFIRM=" + d.do["REAL_API_CONFIRM"],
-		"K0RDENT_API_VERSION=" + version, "ACC_REAL_PIPELINE_SCALE_PROBE=0",
 		"ACC_REAL_PIPELINE_TIMING=1",
 		pipelineCreateLimit + "=" + duration,
 		pipelineWaitLimit + "=" + seconds,
@@ -247,6 +271,9 @@ func (d *hardwareReleaseDriver) runPipelineTest(ctx context.Context, step releas
 	}
 	required := requiredPipelineChecks(test, d.do)
 	return d.withScopeProject(ctx, step, required, false, func(d *hardwareReleaseDriver) error {
+		if err := d.pipelineStillFits(ctx, c); err != nil {
+			return err
+		}
 		return d.runMake(ctx, step, args, required)
 	})
 }

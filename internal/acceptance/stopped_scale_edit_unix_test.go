@@ -10,8 +10,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
 // besideScale are the edits that can come with a new size. Each makes the apply
@@ -269,7 +267,6 @@ resource %q "test" {
 					name := fmt.Sprintf("stopjoin-%s-%d-%d", strings.ReplaceAll(tc.name, " ", "-"), storage, reads)
 					c := newCLIRun(t)
 					t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
-					c.addEnv(provider.EnvVar("API_VERSION"), "1.3.2") // An earlier one can't grow a pool from zero.
 					h := holdOperation(t, c, name, false, scaleRequest)
 					c.write(config(name, 100, tc.before))
 					c.must("apply", "-auto-approve")

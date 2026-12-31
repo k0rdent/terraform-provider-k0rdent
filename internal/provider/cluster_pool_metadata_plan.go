@@ -10,7 +10,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"golang.org/x/mod/semver"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
@@ -60,15 +59,6 @@ func (r *clusterResource) planConfiguredPoolMetadata(ctx context.Context, req re
 	if len(sent) == 0 {
 		return
 	}
-	if r.meta != nil && PoolMetadataUnsupported(r.meta.apiVersion) {
-		for _, id := range sortedKeys(sent) {
-			resp.Diagnostics.AddAttributeError(path.Root(nameNodePool).AtMapKey(id), "This API version can't set node pool labels or taints",
-				fmt.Sprintf("`api_version` is %s. Setting a pool's labels or taints needs API v1.3.2-rc.2 or later. "+
-					"Leave `labels` and `taints` out of `node_pool[%q]`, or set `api_version` to the deployed version if it's later.",
-					r.meta.apiVersion, id))
-		}
-		return
-	}
 	r.refuseInvalidPoolMetadata(ctx, req, resp, sent, creating)
 }
 
@@ -106,20 +96,6 @@ func configuredFields(ctx context.Context, config tfsdk.Config) map[string]field
 		}
 	}
 	return out
-}
-
-// PoolMetadataUnsupported reports an API version known to predate settable
-// pool labels and taints, which v1.3.2-rc.2 added. An unknown version is
-// left to the platform.
-func PoolMetadataUnsupported(version string) bool {
-	v := deployedAPIVersion(version)
-	return v != "" && semver.Compare(semver.MajorMinor(v), "v1.3") <= 0 && semver.Compare(v, "v1.3.2-rc.2") < 0
-}
-
-// apiReportsPoolMetadata reports a declared API version that reports pool
-// labels and taints and keeps them through an upgrade: v1.3.2-rc.2 or later.
-func apiReportsPoolMetadata(version string) bool {
-	return deployedAPIVersion(version) != "" && !PoolMetadataUnsupported(version)
 }
 
 // plannedPoolMetadataWrites is the configured labels and taints the apply

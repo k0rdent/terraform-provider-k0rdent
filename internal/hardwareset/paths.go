@@ -50,7 +50,7 @@ type rule struct {
 // code, and needs every step.
 var featureRules = []rule{
 	{[]string{Upgrade, Shared, Scale}, []string{
-		"provider/cluster_scale*.go", "provider/cluster_empty_pool_scale.go", "provider/cluster_update*.go",
+		"provider/cluster_scale*.go", "provider/cluster_grown_pools.go", "provider/cluster_update*.go",
 		"provider/cluster_pool_*.go", "provider/cluster_planned_pools.go", "provider/cluster_saved_pool_base.go",
 		"provider/cluster_write_base.go", "provider/pool_*.go",
 	}},

@@ -189,9 +189,6 @@ func checkSavedPlanPoolAddition(t *testing.T) {
 	t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
 	b.addEnv(provider.EnvVar("CLIENT_ID"), fakeProjectCredential.clientID)
 	b.addEnv(provider.EnvVar("CLIENT_SECRET"), fakeProjectCredential.clientSecret)
-	for _, c := range []*cliRun{a, b} {
-		c.addEnv(provider.EnvVar("API_VERSION"), "1.4.0")
-	}
 	base := strings.NewReplacer(clusterTypeRef, "/v1/regions/"+accRegion+"/compute/cluster-types/mixed-cpu-gpu",
 		`"`+accWorkerPool+`" =`, `"cpu-workers" =`).Replace(savedPlanConfig(name, "acceptance", "base", 2))
 	withGPU := func(count int) string {

@@ -66,10 +66,6 @@ const (
 	PipelineScaleFromZeroTest = PipelineTestPrefix + "ScalesAnEmptyPoolUpAndBackToZero"
 )
 
-// EmptyPoolGuardOnly starts the line that PipelineScaleFromZeroTest logs when
-// the API can't grow an empty pool, so it only checked the refusal.
-const EmptyPoolGuardOnly = "empty-pool guard on "
-
 // PipelineDroppedDeleteTest needs a separate cluster on hardware. The shared
 // cluster can be destroyed only once, and its DELETE already tests a 504
 // response.

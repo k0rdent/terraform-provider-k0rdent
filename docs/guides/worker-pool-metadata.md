@@ -55,8 +55,10 @@ This requires that `cluster_type` names a version and no `create_token` or `adop
 Otherwise the create could bind to a later version or keep the existing cluster's sets.
 In those cases, `labels` and `effective_taints` stay unknown until apply. If the create stops at its timeout,
 state records the sets from the last read that proved the cluster reported them.
-With `api_version` set to v1.3.2-rc.2 or later, such a create also knows a pool has no taints when its ClusterType lists none.
-That API version also lets the plan know each existing pool keeps its set through a ClusterType upgrade.
+When a create plan uses the pinned defaults and neither the configuration nor
+the ClusterType lists taints for a pool, its `effective_taints` is null.
+During a ClusterType upgrade, the plan carries forward the recorded pool labels
+and `effective_taints` for fields the configuration leaves unset.
 The set stays unknown until apply if a taint resolves during apply or the plan has no set to use.
 
 Import reads the pool's set into `effective_taints` and leaves `taints` null.
@@ -144,7 +146,7 @@ A saved plan that only scales sends no labels or taints.
 The plan refuses null label values and keys or values that Kubernetes refuses.
 It also refuses keys reserved for Kubernetes or the platform's machines.
 A pool can have up to 64 labels and 32 taints. Two taints can't share a key and effect.
-The plan also refuses an `api_version` older than v1.3.2-rc.2.
+If the platform refuses a set, the apply shows the platform's reason.
 
 When the plan can read the ClusterType, it refuses labels or taints on pools other than worker pools
 and on a ClusterType without Kubernetes. For a pool an upgrade adds, it allows only the defaults

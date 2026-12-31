@@ -500,15 +500,6 @@ func scaleNeedsReservation(workers int, log string) bool {
 	return strings.Contains(detail, message)
 }
 
-func liveCreateWorkers(configured, apiVersion string) string {
-	workers := cmp.Or(configured, "0")
-	n, err := strconv.Atoi(workers)
-	if err == nil && n == 0 && provider.EmptyPoolScaleAffected(apiVersion) {
-		return "1"
-	}
-	return configured
-}
-
 func (l *live) toFile(ctx context.Context, name, workers string, action tfAction) (int, string) {
 	path, f, err := l.openCommandLog(name)
 	if err != nil {
@@ -872,8 +863,7 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin execpath.Terrafo
 	}
 
 	o.step("2/8  terraform apply, create the cluster")
-	createWorkers := liveCreateWorkers(os.Getenv("LIVE_WORKERS"), os.Getenv("K0RDENT_API_VERSION"))
-	if l.clusterTF(ctx, o.out, createWorkers, tfAction{operation: tfApply}) != 0 {
+	if l.clusterTF(ctx, o.out, os.Getenv("LIVE_WORKERS"), tfAction{operation: tfApply}) != 0 {
 		return l.failed("apply", "terraform apply failed", "terraform apply failed")
 	}
 	workers, err := l.outputCommand(ctx, "worker_nodes", tfRaw)

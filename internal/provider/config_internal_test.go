@@ -35,36 +35,6 @@ func saEnv(extra map[string]string) map[string]string {
 // Precedence
 // ---------------------------------------------------------------------------
 
-func TestAPIVersionPrecedencePerProvider(t *testing.T) {
-	t.Parallel()
-	environment := saEnv(map[string]string{EnvVar(envAPIVersion): "v1.3.1-rc.4"})
-	for _, tc := range []struct {
-		name, endpoint, configured, want string
-		affected                         bool
-	}{
-		{name: "affected alias overrides the shared environment", endpoint: "https://old.example.test",
-			configured: "v1.3.1-rc.4", want: "v1.3.1-rc.4", affected: true},
-		{name: "fixed alias overrides the shared environment", endpoint: "https://new.example.test",
-			configured: "v1.4.0", want: "v1.4.0"},
-		{name: "unset alias keeps the environment fallback", endpoint: "https://fallback.example.test",
-			want: "v1.3.1-rc.4", affected: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got, diags := resolveSettings(blockValues{Endpoint: tc.endpoint, APIVersion: tc.configured}, envMap(environment))
-			if diags.HasError() {
-				t.Fatalf("resolve provider alias: %v", diags.Errors())
-			}
-			if got.apiVersion != tc.want {
-				t.Errorf("%s resolved API version %q, want %q", tc.endpoint, got.apiVersion, tc.want)
-			}
-			if affected := EmptyPoolScaleAffected(got.apiVersion); affected != tc.affected {
-				t.Errorf("%s scale guard = %t, want %t for %q", tc.endpoint, affected, tc.affected, got.apiVersion)
-			}
-		})
-	}
-}
-
 func TestPrecedenceBlockBeatsEnvBeatsDefault(t *testing.T) {
 	t.Parallel()
 
@@ -334,6 +304,8 @@ func TestEndpointValidation(t *testing.T) {
 		{endpoint: "https://api.k0rdent.ai/v1/", summary: "API endpoint includes a version segment"},
 		{endpoint: "https://api.k0rdent.ai/v2", summary: "API endpoint includes a version segment"},
 		{endpoint: "https://gateway.example.com/k0rdent/v1", summary: "API endpoint includes a version segment"},
+		// It can as well be a secret that looks like a version.
+		{endpoint: "https://gateway.example.com/v1234567890123", summary: "API endpoint includes a version segment"},
 	}
 
 	for _, tc := range tests {
@@ -353,6 +325,9 @@ func TestEndpointValidation(t *testing.T) {
 			}
 			if !containsSummary(diags.Errors(), tc.summary) {
 				t.Fatalf("endpoint %q: expected %q, got %v", tc.endpoint, tc.summary, diags.Errors())
+			}
+			if strings.Contains(diagText(diags), "1234567890123") {
+				t.Errorf("the error shows a part of the endpoint: %v", diags.Errors())
 			}
 		})
 	}

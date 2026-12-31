@@ -34,7 +34,7 @@ type scalePoint struct {
 	Scenario struct {
 		Kind                       string
 		CPU, GPU, WantCPU, WantGPU int
-		Managed, Exists, Affected  bool
+		Managed, Exists            bool
 	}
 }
 
@@ -182,7 +182,7 @@ func TestGroupScaleModelReplay(t *testing.T) {
 }
 
 var replayedScaleFamilies = []string{"group-missing-pool", "group-add-and-grow", "group-drop-and-grow", "group-from-zero-refused",
-	"group-add-replacement", "group-mixed-replacement", "cluster-to-zero", "cluster-mixed-grow", "cluster-mixed-guard"}
+	"group-add-replacement", "group-mixed-replacement", "cluster-to-zero", "cluster-mixed-grow"}
 
 // scaleReplay drives one generated case against an instance group.
 type scaleReplay struct {
@@ -226,19 +226,12 @@ func newScaleReplay(t *testing.T, fake *fakeserver.Fake, c scaleCase) *scaleRepl
 }
 
 // groupRun configures the group, or the cluster, with the pools given. A
-// negative size leaves the pool out of node_pool. A scenario on an affected
-// API runs the provider against the release with the empty pool scale guard.
+// negative size leaves the pool out of node_pool.
 func (r *scaleReplay) groupRun(t *testing.T, cpu, gpu int) *protocolRun {
 	t.Helper()
 	env := map[string]string{
 		EnvVar(envClientID):     r.fake.Secrets["FAKE_CLIENT_ID"],
 		EnvVar(envClientSecret): r.fake.Secrets["FAKE_CLIENT_SECRET"],
-	}
-	if r.c.Trace[0].Scenario.Affected {
-		env[EnvVar("API_VERSION")] = "1.3.1-rc.4"
-	} else if r.collection == formalCollection {
-		// An unset version also guards growth. This scenario requires a known unaffected API.
-		env[EnvVar("API_VERSION")] = "1.4.0-dev.10"
 	}
 	p := &aiProvider{version: "test", lookupEnv: envMap(saEnv(env))}
 	values := map[string]tftypes.Value{

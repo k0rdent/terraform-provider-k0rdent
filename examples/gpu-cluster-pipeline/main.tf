@@ -10,10 +10,9 @@ terraform {
 }
 
 provider "k0rdent" {
-  endpoint    = var.endpoint
-  region      = var.region
-  project     = var.project
-  api_version = var.api_version
+  endpoint = var.endpoint
+  region   = var.region
+  project  = var.project
 }
 
 data "k0rdent_cluster_type_version" "pinned" {

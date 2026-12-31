@@ -465,21 +465,13 @@ func TestCasePeaksComeFromTheLiveClusterType(t *testing.T) {
 	}
 }
 
-// TestScalePeakDependsOnTheAPIVersion checks that an API that can't grow an
-// empty pool requires one extra server because the test starts with one worker.
-func TestScalePeakDependsOnTheAPIVersion(t *testing.T) {
+// The scale case starts without the worker it adds.
+func TestScalePeakIsOneServerMore(t *testing.T) {
 	t.Setenv("REAL_API_KUBE_CONTEXT", "")
 	d := hardwarePlatformDriver(t, 3, 0)
-	for version, want := range map[string]int64{"v1.3.2": 2, "v1.3.1": 3} {
-		t.Setenv("REAL_API_VERSION", version)
-		cases, err := d.cases(t.Context(), fixtureStep(stepPipelineShared))
-		if err != nil || len(cases) != 1 || cases[0].peak != want || cases[0].nodes != want-1 {
-			t.Errorf("on %s the scale step has %+v, %v, want one case with %d nodes", version, cases, err, want)
-		}
-	}
-	t.Setenv("REAL_API_VERSION", "")
-	if cases, err := d.cases(t.Context(), fixtureStep(stepPipelineShared)); err == nil {
-		t.Errorf("without an API version the scale step has %+v, want an error", cases)
+	cases, err := d.cases(t.Context(), fixtureStep(stepPipelineShared))
+	if err != nil || len(cases) != 1 || cases[0].peak != 2 || cases[0].nodes != 1 {
+		t.Errorf("the scale step has %+v, %v, want one case that grows from one node to two", cases, err)
 	}
 }
 

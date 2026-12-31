@@ -25,8 +25,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "plan",
           "managed": false,
@@ -53,8 +52,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "send",
           "managed": false,
@@ -81,8 +79,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "wire",
           "managed": false,
@@ -109,8 +106,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "stopped",
           "managed": false,
@@ -137,8 +133,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "plan",
           "managed": false,
@@ -165,8 +160,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "send",
           "managed": false,
@@ -193,8 +187,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "send",
           "managed": false,
@@ -221,8 +214,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "wire",
           "managed": false,
@@ -249,8 +241,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "wire",
           "managed": false,
@@ -277,8 +268,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "observe",
           "managed": false,
@@ -305,8 +295,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "plan",
           "managed": false,
@@ -333,8 +322,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "commit",
           "managed": false,
@@ -361,8 +349,7 @@
             "wantCPU": 1,
             "wantGPU": 2,
             "managed": false,
-            "exists": true,
-            "affected": false
+            "exists": true
           },
           "phase": "done",
           "managed": true,

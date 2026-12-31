@@ -123,7 +123,7 @@ func (r *rehearsal) run(ctx context.Context, step releaseStep, test string, c ha
 	cmd := exec.CommandContext(ctx, r.binary, "-test.v", "-test.count=1", "-test.timeout=20m", "-test.run=^"+test+"$")
 	cmd.Dir = "../../acceptance"
 	environment := map[string]string{"TF_ACC": "1", "TF_ACC_TERRAFORM_PATH": r.clis[0], "UPGRADE_TEST": "1", "PREVIOUS": "0.1.0",
-		"K0RDENT_API_VERSION": "v1.3.2-rc.2", hardwareturn.DirEnv: c.desk.Dir}
+		hardwareturn.DirEnv: c.desk.Dir}
 	maps.Copy(environment, extra)
 	cmd.Env = os.Environ()
 	for _, name := range slices.Sorted(maps.Keys(environment)) {

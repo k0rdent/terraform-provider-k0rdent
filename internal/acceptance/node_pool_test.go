@@ -55,44 +55,6 @@ resource %q "test" {
 	})
 }
 
-func TestAccCluster_EmptyPoolScaleWarnsAndRefusesBeforeWrite(t *testing.T) {
-	fakeOnly(t, countsServed)
-	t.Parallel()
-	for _, tc := range []struct{ name, version, reason string }{
-		{"affected", "v1.3.1", "platform can't scale"},
-		{"early", "v1.3.0", "platform can't scale"},
-		{"dev", "v1.4.0-dev.4", "platform can't scale"},
-		{"missing", "", "K0RDENT_API_VERSION"},
-		{"invalid", "invalid", "K0RDENT_API_VERSION"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := emptyPoolFixtureFor(t, "acc-scale-guard-"+tc.name)
-			f.cli.addEnv("K0RDENT_API_VERSION", tc.version)
-			checkEmptyPoolGuard(t, f, tc.reason)
-		})
-	}
-}
-
-func checkEmptyPoolGuard(t *testing.T, f emptyPoolCase, reason string) {
-	t.Helper()
-	f.write(0)
-	appliesSaved(t, f.cli, "create", []string{"create"})
-	uid := assertCreateOutcome(t, f.cli, f.name, "active", false)
-	f.display = "change while growing"
-	want := f.write(2)
-	want[f.grow] = 0
-	sentNothing := clusterWrites(t, f.path)
-	assertEmptyPoolRefusal(t, f.cli, f.path, f.grow, reason)
-	sentNothing("the plan and saved apply")
-	assertClusterInstance(t, f.cli, uid, "active", false)
-	platformPoolsAre(t, f.path, want)
-	f.others["cpu-workers"] = 2
-	want = f.write(0)
-	appliesSaved(t, f.cli, "grow the nonempty companion", []string{"update"})
-	platformPoolsAre(t, f.path, want)
-	destroyEmptyPoolFixture(t, f)
-}
-
 func TestAccCluster_AddsAnExistingPoolWithMetadata(t *testing.T) {
 	fakeOnly(t, "it checks the labels and taints the fake seeds")
 	t.Parallel()

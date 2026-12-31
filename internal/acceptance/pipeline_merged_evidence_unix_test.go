@@ -27,27 +27,6 @@ func TestMergedRenamePlan(t *testing.T) {
 	}
 }
 
-func TestMergedGuardPlan(t *testing.T) {
-	t.Parallel()
-	fakeOnly(t, "checks a saved plan on an affected version")
-	p := newPipelineRun(t, "guard-proof")
-	defer p.verifyBackend()
-	p.addEnv("K0RDENT_API_VERSION", "v1.3.1")
-	p.addEnv("TF_VAR_display_name", p.name+"-renamed")
-	pools := p.poolsBesideACompanion(0, 2)
-	uid := p.createInterruptedWriteFixture(0)
-	p.refuseToGrowEmptyPool(uid, pools)
-	change := pipelineManagedChanges(p.readSavedPlan("grow-empty-pool"))[0].Change
-	before, hadBefore := change.Before.(map[string]any)
-	after, hadAfter := change.After.(map[string]any)
-	if !hadBefore || !hadAfter {
-		t.Fatal("guard plan is missing its before or after state")
-	}
-	if before["display_name"] == after["display_name"] {
-		t.Fatal("guard plan has no rename")
-	}
-}
-
 func TestMergedRejectsDrift(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, "deliberately gives a check the wrong fixture")

@@ -5,7 +5,6 @@ import (
 	"os"
 	"reflect"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -269,38 +268,6 @@ func TestEveryPageLinksItsRelated(t *testing.T) {
 				t.Errorf("%s: links to %s, and nothing registers it", page, l.Page)
 			}
 		}
-	}
-}
-
-func TestClusterEmptyPoolAdviceMatchesScaleBehavior(t *testing.T) {
-	page := pageSections(t)["resources/"+clusterResourceSuffix]
-	r := withMeta(&clusterResource{}, &Meta{apiVersion: "v1.3.1"})
-	warning := r.emptyPoolScaleAdvice("worker")
-	for name, text := range map[string]string{"registry page": page, "plan warning": warning} {
-		for _, want := range []string{"last read reports zero", "replace the whole cluster", "positive", "destroys the cluster and its workloads"} {
-			if !strings.Contains(text, want) {
-				t.Errorf("%s doesn't state %q", name, want)
-			}
-		}
-		if strings.Contains(text, "recreate the pool") {
-			t.Errorf("%s advises pool recreation that Terraform can't perform", name)
-		}
-		if strings.Contains(text, "If an existing pool was omitted") {
-			t.Errorf("%s limits the replacement remedy to an omitted pool instead of the blocked pool: %s", name, text)
-		}
-	}
-	checkedIn, err := os.ReadFile("../../docs/resources/kubernetes_cluster.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(checkedIn), "replace the whole cluster") || strings.Contains(string(checkedIn), "recreate the pool") {
-		t.Error("checked-in cluster page does not give the whole-cluster replacement remedy")
-	}
-	if !strings.Contains(page, "Set a positive count when creating the cluster") {
-		t.Error("registry page dropped the positive-count creation advice")
-	}
-	if got := emptyPoolsGrowing(map[string]int{"worker": 1}, map[string]int{}); !slices.Equal(got, []string{"worker"}) {
-		t.Errorf("expected the guard to block growth without a confirmed count for worker, got %v", got)
 	}
 }
 

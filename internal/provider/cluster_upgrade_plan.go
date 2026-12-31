@@ -39,7 +39,7 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 	}
 	markClusterVersionUnknown(ctx, resp)
 	markClusterPoolMetadataUnknown(ctx, resp)
-	r.keepUpgradedPoolMetadata(ctx, req, resp)
+	keepUpgradedPoolMetadata(ctx, req, resp)
 	// Another attribute can require replacement even when the version
 	// change alone would be handled by the upgrade route.
 	update := poolBoundsUpdate{meta: r.meta, req: req, resp: resp, what: clusterTenantState, countAttr: nameNodeCount}
@@ -95,14 +95,10 @@ func keepManagedPoolMetadata(ctx context.Context, state tfsdk.State, resp *resou
 }
 
 // keepUpgradedPoolMetadata plans each pool the cluster has as keeping its
-// labels and taints through the upgrade, as the API says from v1.3.2-rc.2:
-// "A ClusterType upgrade does not change them." An earlier or unknown API
-// version can change them, and a pool state doesn't record has nothing to
-// keep, so those stay unknown.
-func (r *clusterResource) keepUpgradedPoolMetadata(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if r.meta == nil || !apiReportsPoolMetadata(r.meta.apiVersion) {
-		return
-	}
+// labels and taints through the upgrade, as the API says: "A ClusterType
+// upgrade does not change them." A pool state doesn't record has nothing to
+// keep, so its sets stay unknown.
+func keepUpgradedPoolMetadata(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	var prior clusterModel
 	if req.State.Get(ctx, &prior).HasError() || prior.UID.ValueString() == "" || !hasKnownValue(prior.NodePool) {
 		return

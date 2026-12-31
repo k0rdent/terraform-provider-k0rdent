@@ -64,8 +64,9 @@ func (u *clusterUpdate) upgradeOrScale(ctx context.Context) bool {
 	default:
 		want, have, d := u.poolCounts(ctx, u.state)
 		resp.Diagnostics.Append(d...)
-		if !resp.Diagnostics.HasError() && !u.r.blocksResize(want, have, &resp.Diagnostics) {
+		if !resp.Diagnostics.HasError() {
 			up, down := poolChanges(want, have)
+			u.scaledUp = up.NodePools
 			u.queued = u.queued || len(up.NodePools)+len(down.NodePools) > 0
 			recorded, partial, scaleDiags := u.r.applyScale(ctx, u.recording(), up, down)
 			resp.Diagnostics.Append(scaleDiags...)

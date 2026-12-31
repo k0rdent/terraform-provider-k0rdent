@@ -205,6 +205,9 @@ func (u *clusterUpdate) allowUpdateWrite(ctx context.Context, got cluster.Observ
 	if err := u.checkWriteBase(ctx, got); err != nil {
 		return err
 	}
+	if err := checkGrowthBeforeShrink(ctx, got); err != nil {
+		return err
+	}
 	if u.claim == nil {
 		return nil
 	}

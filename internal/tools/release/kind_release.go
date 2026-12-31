@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -19,7 +18,6 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
@@ -101,16 +99,10 @@ func kindReleasePreflight(e env) (string, error) {
 
 func runKindReleaseSteps(ctx context.Context, driver *hardwareReleaseDriver, host string, steps []releaseStep, receipt *releaseReceipt) error {
 	for _, step := range steps {
-		waits, err := runKindReleaseStep(ctx, driver, host, step)
-		if err != nil {
+		if err := runKindReleaseStep(ctx, driver, host, step); err != nil {
 			return fmt.Errorf("kind %s %s: %w", step.CLI, step.Step, err)
 		}
-		row := releaseProofRow{releaseStep: step, Status: proofPassed}
-		if waits {
-			row.WaitingForPlatform = mixedPoolPlatformAsk
-			row.Reason = "The guard refused before a cluster write. The separate kind probe reproduced the platform's INTERNAL failure."
-		}
-		receipt.Steps = append(receipt.Steps, row)
+		receipt.Steps = append(receipt.Steps, releaseProofRow{releaseStep: step, Status: proofPassed})
 		// A passed pipeline has checked every case in its logs.
 		if step.Step == stepPipeline {
 			for _, check := range provenSecondProjectChecks(driver.pipeline) {
@@ -143,20 +135,20 @@ func kindFixtureLocalHost(host string) bool {
 
 const terraformBinaryArgument = "TF_BIN="
 
-func runKindReleaseStep(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep) (bool, error) {
+func runKindReleaseStep(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep) error {
 	var args []string
 	binary := driver.binary(step.CLI)
 	switch step.Step {
 	case "verify":
-		return false, runKindVerify(ctx, driver, step, binary)
+		return runKindVerify(ctx, driver, step, binary)
 	case stepUpgrade:
 		args = []string{targetUpgradeKind, "UPGRADE_CLIS=" + binary, "UPGRADE_KEEP=1", releaseUpgradeRun, "DIRS=", "UPGRADE_EXCEPT=", releaseUpgradeTestFlags}
 	case stepPipeline:
 		return runKindPipeline(ctx, driver, host, step, binary)
 	default:
-		return false, fmt.Errorf("unexpected kind stage %q", step.Step)
+		return fmt.Errorf("unexpected kind stage %q", step.Step)
 	}
-	return false, driver.runMake(ctx, step, append(args, terraformBinaryArgument+binary), nil)
+	return driver.runMake(ctx, step, append(args, terraformBinaryArgument+binary), nil)
 }
 
 func runKindVerify(ctx context.Context, driver *hardwareReleaseDriver, step releaseStep, binary string) error {
@@ -166,7 +158,7 @@ func runKindVerify(ctx context.Context, driver *hardwareReleaseDriver, step rele
 		return err
 	}
 	started := time.Now().Truncate(time.Second)
-	if _, err = runKindReservations(ctx, driver, step, binary, kindFixtureWalkthrough, nil); err != nil {
+	if err = runKindReservations(ctx, driver, step, binary, kindFixtureWalkthrough, nil); err != nil {
 		return err
 	}
 	current, err := os.ReadFile(recordPath)
@@ -197,17 +189,17 @@ func runKindVerify(ctx context.Context, driver *hardwareReleaseDriver, step rele
 	return nil
 }
 
-func runKindPipeline(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep, binary string) (bool, error) {
+func runKindPipeline(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep, binary string) error {
 	cases := make(map[string][]string)
 	for _, name := range driver.pipeline {
 		mode := kindPipelineFixtureMode(name)
 		cases[mode] = append(cases[mode], name)
 	}
 	if err := runKindOrdinaryPipeline(ctx, driver, host, step, binary, cases[""]); err != nil {
-		return false, err
+		return err
 	}
-	if _, err := runKindReservations(ctx, driver, step, binary, kindFixtureKilledUpdate, cases[kindFixtureKilledUpdate]); err != nil {
-		return false, err
+	if err := runKindReservations(ctx, driver, step, binary, kindFixtureKilledUpdate, cases[kindFixtureKilledUpdate]); err != nil {
+		return err
 	}
 	return runKindReservations(ctx, driver, step, binary, kindFixtureRun, cases[kindFixtureRun])
 }
@@ -219,10 +211,10 @@ func runKindOrdinaryPipeline(ctx context.Context, driver *hardwareReleaseDriver,
 	})
 }
 
-func runKindReservations(ctx context.Context, driver *hardwareReleaseDriver, step releaseStep, binary, mode string, required []string) (_ bool, err error) {
+func runKindReservations(ctx context.Context, driver *hardwareReleaseDriver, step releaseStep, binary, mode string, required []string) (err error) {
 	directory, err := os.MkdirTemp(driver.directory, hardwareLogPrefix(step)+"-reservations-*")
 	if err != nil {
-		return false, err
+		return err
 	}
 	stage := step.Step
 	if mode != kindFixtureRun {
@@ -231,59 +223,23 @@ func runKindReservations(ctx context.Context, driver *hardwareReleaseDriver, ste
 	logName := stage + ".log"
 	logs, err := os.OpenRoot(directory)
 	if err != nil {
-		return false, releaseOpenError(directory, logName, err)
+		return releaseOpenError(directory, logName, err)
 	}
 	defer logs.Close()
 	file, err := logs.OpenFile(logName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
-		return false, releaseOpenError(directory, logName, err)
+		return releaseOpenError(directory, logName, err)
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
 	fmt.Fprintf(driver.report, "kind %s with reservations on %s. Log %s\n", stage, step.CLI, file.Name())
 	args := []string{mode, filepath.Join(directory, "manifest.json"), binary}
 	if err := runKindPipelineFixtureCommand(ctx, args, driver.do, file); err != nil {
-		return false, err
+		return err
 	}
 	if mode == kindFixtureWalkthrough {
-		return false, nil
+		return nil
 	}
-	if err := driver.verifyReleaseTestFile(step.Step, file, required); err != nil {
-		return false, err
-	}
-	if mode != kindFixtureRun {
-		return false, nil
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return false, err
-	}
-	return kindEmptyPoolEvidence(file)
-}
-
-func kindEmptyPoolEvidence(log io.Reader) (bool, error) {
-	const versionLine = "the stack runs API "
-	var version string
-	var guardPassed, probeFailed bool
-	scan := bufio.NewScanner(log)
-	scan.Buffer(make([]byte, 64<<10), 4<<20)
-	for scan.Scan() {
-		line := scan.Text()
-		if _, value, ok := strings.Cut(line, versionLine); ok {
-			version = strings.TrimSpace(value)
-		}
-		guardPassed = guardPassed || strings.Contains(line, "warned and refused before any cluster write")
-		probeFailed = probeFailed || strings.Contains(line, "expected platform failure waiting on item 22:")
-	}
-	if err := scan.Err(); err != nil {
-		return false, err
-	}
-	if version == "" {
-		return false, errors.New("reserved kind pipeline did not record the API version")
-	}
-	affected := provider.EmptyPoolScaleAffected(version)
-	if guardPassed != affected || probeFailed != affected {
-		return false, errors.New("reserved kind pipeline evidence does not match the deployed API's empty-pool behavior")
-	}
-	return affected, nil
+	return driver.verifyReleaseTestFile(step.Step, file, required)
 }
 
 func kindPipelineFixtureMode(name string) string {

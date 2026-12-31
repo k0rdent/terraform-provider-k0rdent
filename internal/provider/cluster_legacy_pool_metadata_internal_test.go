@@ -27,10 +27,8 @@ func TestLegacyPoolMetadataSurvivesRefusedApplyAndPublishesOnUpgrade(t *testing.
 	var writes []string
 	handler := api.handler(t)
 	p := &ownedVPCWaitProvider{
-		t: t,
-		aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(map[string]string{
-			EnvVar(envAPIVersion): "v1.3.1",
-		}))},
+		t:          t,
+		aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))},
 		handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			if req.Method != http.MethodGet {
 				writes = append(writes, req.Method+" "+req.URL.Path)
@@ -52,16 +50,20 @@ func TestLegacyPoolMetadataSurvivesRefusedApplyAndPublishesOnUpgrade(t *testing.
 	run.config = scaleConfig
 
 	plan := run.plan(refreshed, private)
-	if len(plan.replace) != 0 || !strings.Contains(strings.Join(plan.warnings, "\n"), emptyPoolScaleSummary) {
-		t.Fatalf("want a scale warning and an in-place plan, got warnings %v and replacements %v", plan.warnings, plan.replace)
+	if len(plan.replace) != 0 {
+		t.Fatalf("want an in-place plan, got replacements %v", plan.replace)
 	}
+	// The platform refuses the scale the plan allowed.
+	api.bounds[1] = [2]int{0, 0}
 	refused := run.apply(t.Context(), refreshed, plan)
-	if errors := diagnosticErrors(refused.diags); len(errors) != 1 || !strings.Contains(errors[0], emptyPoolScaleSummary) {
-		t.Fatalf("want the zero-pool scale refusal, got %s", protoDiagText(refused.diags))
+	if errors := diagnosticErrors(refused.diags); len(errors) != 1 || !strings.Contains(errors[0], "Could not scale the cluster") {
+		t.Fatalf("want the platform's scale refusal, got %s", protoDiagText(refused.diags))
 	}
-	if len(writes) != 0 {
-		t.Fatalf("the refused update sent %v, want zero writes", writes)
+	if !slices.Equal(writes, []string{scaleWrite}) {
+		t.Fatalf("the refused update sent %v, want one scale request", writes)
 	}
+	writes = nil
+	api.bounds[1] = [2]int{0, 2}
 	assertLegacyPoolState(t, refused.state, refused.private, verRef(1), 0, "version-1", false)
 	refreshed, private = run.read(refused.state, refused.private)
 	assertLegacyPoolState(t, refreshed, private, verRef(1), 0, "version-1", false)
@@ -81,7 +83,10 @@ func TestLegacyPoolMetadataSurvivesRefusedApplyAndPublishesOnUpgrade(t *testing.
 		t.Fatalf("upgrade sent %v, want one upgrade request", writes)
 	}
 	conforms(t, plan.state, upgraded.state)
-	assertLegacyPoolState(t, upgraded.state, upgraded.private, verRef(2), 0, "version-2", false)
+	// This API changes the pool's sets on an upgrade, as versions before
+	// v1.3.2-rc.2 did. The apply records the planned sets, and the next
+	// refresh the platform's.
+	assertLegacyPoolState(t, upgraded.state, upgraded.private, verRef(2), 0, "version-1", false)
 	refreshed, private = run.read(upgraded.state, upgraded.private)
 	assertLegacyPoolState(t, refreshed, private, verRef(2), 0, "version-2", false)
 	assertLegacyPoolNoChange(t, run, refreshed, private)

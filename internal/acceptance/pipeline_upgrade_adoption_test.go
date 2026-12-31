@@ -52,21 +52,7 @@ func adoptAfterUpgrade(t *testing.T, w walkthroughDir, cluster madeByPrevious) {
 // adoptMovedAfterUpgrade is adoptAfterUpgrade up to the destroy.
 func adoptMovedAfterUpgrade(t *testing.T, w walkthroughDir, cluster madeByPrevious) (walkthroughDir, *pipelineRecorder, string) {
 	t.Helper()
-	uid, path, pool, nodes := cluster.madeUID, cluster.path, cluster.pool, cluster.sizes[cluster.pool]
-	w, recorder, to := moveAfterUpgrade(t, w, cluster)
-	if nodes == 0 && provider.EmptyPoolScaleAffected(getenv(w.env, provider.EnvVar("API_VERSION"))) {
-		w.edit("main.tf", replaceOnce("adopt_only = true", "adopt_only = false"))
-		w.edit("main.tf", replaceOnce(walkthroughPoolCount, walkthroughPoolCount+" + 1"))
-		c := &cliRun{t: t, terraform: terraformForMigration(t), dir: w.dir,
-			env: slices.Clone(w.env), rc: getenv(w.env, "TF_CLI_CONFIG_FILE")}
-		checkUpgradeRefusal(t, c, path, pool, uid)
-		w.sameUID(to, uid)
-		if writes := recorder.writesSince(0); len(writes) != 0 {
-			t.Fatalf("adoption or refused resize sent cluster writes: %v", writes)
-		}
-		w.edit("main.tf", replaceOnce(walkthroughPoolCount+" + 1", walkthroughPoolCount))
-	}
-	return w, recorder, to
+	return moveAfterUpgrade(t, w, cluster)
 }
 
 // adoptWithoutState adopts the cluster from an empty directory and an empty

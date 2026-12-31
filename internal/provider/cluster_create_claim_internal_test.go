@@ -94,7 +94,7 @@ func TestClusterTakeoverIgnoresPoolsTheConfigLeavesOut(t *testing.T) {
 		{name: "not in the type", pools: []any{workers, pool("extra", 1)}},
 		{name: "one of two differs", pools: []any{workers, pool("control-plane", 1), pool("spare", 1)}},
 		{name: "named count differs", pools: []any{pool("workers", 2), pool("control-plane", 1)}, says: "Could not scale the cluster"},
-		{name: "named pool missing", pools: []any{pool("control-plane", 1)}, says: "Cannot confirm the live pool count"},
+		{name: "named pool missing", pools: []any{pool("control-plane", 1)}, says: "Could not scale the cluster"},
 		{name: "pinned to another version", pin: verRef(2), pools: []any{workers, pool("control-plane", 1)}, says: "Could not list the cluster type's versions"},
 		{name: "unreadable version", bound: verRef(9), pools: []any{workers, pool("control-plane", 1)}},
 		{name: "binding without a version", bound: upgradeTypeRef, pools: []any{workers, pool("control-plane", 3)}},

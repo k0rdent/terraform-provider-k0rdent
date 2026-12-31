@@ -88,7 +88,7 @@ func (r *clusterResource) refusesPools(ctx context.Context, p *plannedCreate, at
 	}
 	live, bound := got.SettledSizes().ByID, deref(got.ClusterType)
 	want, have := writtenPoolSizes(counts, ds), writtenPoolSizes(live, ds)
-	if r.guardsEmptyPoolScale() && r.refusePoolGrowth(want, have, ds, "Apply refuses before changing the cluster.") || ds.HasError() {
+	if ds.HasError() {
 		return
 	}
 	if !upgrades {
