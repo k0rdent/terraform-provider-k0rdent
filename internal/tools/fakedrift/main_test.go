@@ -336,6 +336,37 @@ func TestAStaleAcceptedLineFails(t *testing.T) {
 	}
 }
 
+func TestAnInFlightLineMayMatchNothingAndExcusesOnlyItsField(t *testing.T) {
+	settled := []exchange{get("/v1/clusters/a", "$ object", "$.id string")}
+	inFlight := []exchange{get("/v1/clusters/a", "$ object", "$.id string", "$.progress object", "$.progress.total number")}
+	accepted := []acceptedDiff{
+		{Operation: getCluster, Field: "response $.progress", Side: "real", InFlight: true, Reason: "only while an operation runs"},
+		{Operation: getCluster, Field: "response $.progress.*", Side: "real", InFlight: true, Reason: "only while an operation runs"},
+	}
+	for _, tc := range []struct {
+		name         string
+		fake, actual []exchange
+		want         bool
+	}{
+		{"the read missed it", settled, settled, true},
+		{"the read caught it", settled, inFlight, true},
+		{"only the fake answers it", inFlight, settled, false},
+		{"another field came with it", settled, append([]exchange{get("/v1/clusters/a", "$ object", "$.id string", "$.progressNote string")}, inFlight...), false},
+	} {
+		clean, out, err := compareFiles(t, tc.fake, tc.actual, accepted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if clean != tc.want {
+			t.Errorf("%s: clean = %t, want %t:\n%s", tc.name, clean, tc.want, out)
+		}
+	}
+	accepted[0].Side = "fake"
+	if _, _, err := compareFiles(t, settled, settled, accepted); err == nil || !strings.Contains(err.Error(), "is in_flight, which is for a field that the real API answers") {
+		t.Errorf("an in_flight line for the fake returned %v, want a refusal", err)
+	}
+}
+
 func TestAPartialRunWithNoSharedOperationsFails(t *testing.T) {
 	fake := get("/v1/clusters/a", "$ object")
 	actual := get("/v1/clusters/a", "$ object")

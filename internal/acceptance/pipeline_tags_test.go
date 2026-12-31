@@ -32,8 +32,13 @@ resource %q "test" {
 		{name: "clear-tags", tags: map[string]string{}},
 	} {
 		p.addEnv("TF_VAR_tags", string(mustJSON(t, step.tags)))
+		tokenLimit := func() {}
+		if step.name == "set-tags" {
+			tokenLimit = p.meetTokenLimit()
+		}
 		start := p.recorder.mark()
 		_, plan := p.plan(step.name, 0)
+		tokenLimit()
 		p.requireActions(step.name, plan, "update")
 		p.requireNoWrites(start, step.name+" plan")
 		p.apply(step.name)

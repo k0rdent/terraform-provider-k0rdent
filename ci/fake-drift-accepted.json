@@ -269,7 +269,7 @@
   "field": "response $.nodePools[].progress*",
   "side": "real",
   "landscape": "hardware",
-  "reason": "Not read: a node pool's server progress has no use in internal/provider; the cluster data source reads each pool's count only (datasource_kubernetes_cluster.go:398). The prod landscape's reservation pipeline reports it while a pool is in flight. It is the hardware landscape's line alone: a kind stack has no hosts to reserve, so its record doesn't judge it."
+  "reason": "Read nil-safe: poolHolds in cluster_scale_outcome.go compares the servers' total with the accepted size and takes a missing progress as settled; TestClusterScaleConfirmsARefusedSize covers it with a progress. The prod landscape's reservation pipeline reports it while a pool is in flight. The kind lines below cover the kind stack."
 },
 {
   "operation": "GET /v1/regions/{region}/projects/{project}/compute/clusters/{id} 200",
@@ -277,6 +277,38 @@
   "side": "real",
   "landscape": "hardware",
   "reason": "Not read: the cluster's own progress stamp has no use in internal/provider; the data source reads the operation's progress, not the cluster's. The prod landscape's reservation pipeline stamps it. It is the hardware landscape's line alone: a kind stack runs no reservation pipeline, so its record doesn't judge it."
+},
+{
+  "operation": "GET /v1/regions/{region}/projects/{project}/compute/clusters/{id} 200",
+  "field": "response $.nodePools[].progress",
+  "side": "real",
+  "landscape": "kind",
+  "in_flight": true,
+  "reason": "The API sends it only while a create, scale or upgrade runs and has reported progress (mapCluster in services/compute/internal/service/cluster.go, API v1.3.3). The walkthrough's reserved servers make the kind stack report it, and a read every second catches it in some runs (3 of 1,830 reads). Read nil-safe by poolHolds in cluster_scale_outcome.go."
+},
+{
+  "operation": "GET /v1/regions/{region}/projects/{project}/compute/clusters/{id} 200",
+  "field": "response $.nodePools[].progress.*",
+  "side": "real",
+  "landscape": "kind",
+  "in_flight": true,
+  "reason": "The API sends it only while a create, scale or upgrade runs and has reported progress (mapCluster in services/compute/internal/service/cluster.go, API v1.3.3). The walkthrough's reserved servers make the kind stack report it, and a read every second catches it in some runs (3 of 1,830 reads). Of its fields the provider reads only servers.total, nil-safe, by poolHolds in cluster_scale_outcome.go."
+},
+{
+  "operation": "GET /v1/regions/{region}/projects/{project}/compute/clusters/{id} 200",
+  "field": "response $.progressUpdatedAt",
+  "side": "real",
+  "landscape": "kind",
+  "in_flight": true,
+  "reason": "The API sends it only while a create, scale or upgrade runs and has reported progress (mapCluster in services/compute/internal/service/cluster.go, API v1.3.3). The walkthrough's reserved servers make the kind stack report it, and a read every second catches it in some runs (3 of 1,830 reads). Not read for a cluster."
+},
+{
+  "operation": "GET /v1/regions/{region}/projects/{project}/compute/clusters/{id} 200",
+  "field": "response $.operation.progress.current",
+  "side": "real",
+  "landscape": "kind",
+  "in_flight": true,
+  "reason": "The stage an operation is in, absent when none applies, so most of a kind stack's reads miss it: its mock finishes all stages at once (1 of 1,830 reads had it). The fake can answer it too. Read nil-safe by the cluster data source through stringOrNull."
 },
 {
   "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",

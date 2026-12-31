@@ -55,6 +55,7 @@ test-harness     internal/ownership/**
 test-harness     internal/testutil/**
 test-harness     internal/testmatrix/**
 test-harness     internal/testwait/**
+test-harness     internal/kindclients/**
 test-harness     internal/kindtarget/**
 test-harness     internal/walkthrough/**
 test-harness     internal/apiaudit/**

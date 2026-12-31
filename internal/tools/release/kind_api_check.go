@@ -10,11 +10,13 @@ import (
 	"path/filepath"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
 const kindFixtureWalkthrough = "walkthrough"
 
 func runKindAPICheck(ctx context.Context, e env, out io.Writer) error {
+	delete(e, realapi.StackShared)
 	if e["REAL_API_POOL_METADATA_CLUSTER_TYPE"] != "" {
 		cmd := exec.Command("go", "run", "./internal/tools/realapi", "run")
 		if pinErr := execpath.Pin(cmd); pinErr != nil {

@@ -142,3 +142,30 @@ func TestTheCommittedListStillFailsADifferenceBesideIt(t *testing.T) {
 		})
 	}
 }
+
+// TestTheCommittedListExcusesProgressOnKindAndNothingBesideIt holds the kind
+// lines to the fields that the API sends only while an operation runs.
+func TestTheCommittedListExcusesProgressOnKindAndNothingBesideIt(t *testing.T) {
+	const cluster = "GET /v1/regions/{region}/projects/{project}/compute/clusters/{id} 200"
+	accepted, err := readAccepted("../../../ci/fake-drift-accepted.json", "kind")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for field, excused := range map[string]bool{
+		"$.nodePools[].progress":                      true,
+		"$.nodePools[].progress.nodesReady":           true,
+		"$.nodePools[].progress.servers.provisioning": true,
+		"$.progressUpdatedAt":                         true,
+		"$.operation.progress.current":                true,
+		"$.nodePools[].progressNote":                  false,
+		"$.nodePools[].drained":                       false,
+		"$.operation.progress.currentAttempt":         false,
+		"$.progress":                                  false,
+	} {
+		difference := map[string]fields{cluster: {"response " + field: {"string": true}}}
+		clean, err := compareRecordings(cliout.New(io.Discard), map[string]fields{cluster: {}}, difference, accepted, "kind", true)
+		if err != nil || clean != excused {
+			t.Errorf("%s from the API alone: clean = %t, %v, want %t", field, clean, err, excused)
+		}
+	}
+}

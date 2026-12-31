@@ -484,7 +484,7 @@ func TestReleaseUpgradeRunsTheFullSuiteWithAReleaseDeadline(t *testing.T) {
 		{"hardware first step", hardware("upgrade"), []string{cluster, "DIRS=cluster", "UPGRADE_EXCEPT="}, "40h"},
 		{"hardware other directories", hardware("upgrade-walkthroughs"), []string{upgrade, "DIRS=", "UPGRADE_EXCEPT=cluster full network"}, "40h"},
 		{"kind", func(ctx context.Context, driver *hardwareReleaseDriver) error {
-			return runKindReleaseStep(ctx, driver, "localhost", releaseStep{CLI: hardwareTerraform, Step: stepUpgrade})
+			return runKindPart(ctx, driver, "localhost", releaseStep{CLI: hardwareTerraform, Step: stepUpgrade})
 		}, []string{"UPGRADE_RUN=", "DIRS=", "UPGRADE_EXCEPT="}, "24h"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -674,9 +674,10 @@ func TestKindPipelineDispatchUsesRequiredCatalogs(t *testing.T) {
 		{"TestAccPipeline_UnansweredWrite", ""},
 		{"TestAccPipeline_KilledUpdate", kindFixtureKilledUpdate},
 		{"TestAccPipeline_KilledScaleFromZero", kindFixtureKilledUpdate},
-		{scale, kindFixtureRun},
-		{pipelineFailedCreate + "/adopt-destroy", kindFixtureRun},
-		{variant, kindFixtureRun},
+		{scale, kindFixtureScale},
+		{pipelineFailedCreate, kindFixtureAdopt},
+		{pipelineFailedCreate + "/adopt-destroy", kindFixtureAdopt},
+		{variant, kindFixtureReplace},
 	} {
 		if got := kindPipelineFixtureMode(tc.name); got != tc.mode {
 			t.Errorf("%s fixture mode = %q, want %q", tc.name, got, tc.mode)

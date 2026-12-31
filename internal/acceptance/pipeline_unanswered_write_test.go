@@ -23,14 +23,10 @@ var (
 )
 
 func TestAccPipeline_UnansweredWrite(t *testing.T) { //nolint:paralleltest // real cases take turns holding capacity
-	if !realAPI {
-		t.Parallel()
-	}
+	parallelWithoutServers(t)
 	for _, write := range allUnansweredWrites {
 		t.Run(write.name, func(t *testing.T) {
-			if !realAPI {
-				t.Parallel()
-			}
+			parallelWithoutServers(t)
 			p := newPipelineRun(t, write.name)
 			defer p.verifyBackend()
 			workers := 2

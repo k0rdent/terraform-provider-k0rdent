@@ -395,7 +395,7 @@ func TestPreviousReleaseIsNotTriedAgainElsewhere(t *testing.T) {
 	})
 	t.Run("kind", func(t *testing.T) {
 		driver, calls := previousReleaseMake(t, never, upgradePassLog())
-		if err := runKindReleaseStep(t.Context(), driver, "localhost", upgradeStep); err == nil || calls() != 1 {
+		if err := runKindPart(t.Context(), driver, "localhost", upgradeStep); err == nil || calls() != 1 {
 			t.Fatalf("kind returned %v after %d runs, want one failure", err, calls())
 		}
 	})

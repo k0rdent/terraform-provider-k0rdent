@@ -223,7 +223,7 @@ func releaseLogStage(step releaseStep, target string) string {
 	switch target {
 	case targetUpgradeKind:
 		return stageKindUpgrade
-	case targetPipelineReal, targetPipelineKind:
+	case targetPipelineReal, targetPipelineKind, targetSharedKindPipeline:
 		return stepPipeline
 	case targetUpgradeReal, targetSmokeReal:
 		return step.Step

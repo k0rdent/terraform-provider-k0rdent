@@ -25,12 +25,13 @@ import (
 )
 
 const (
-	hardwareInterruptGrace  = 45 * time.Second
-	targetSmokeReal         = "testacc-real"
-	targetPipelineReal      = "testacc-pipeline-real"
-	targetPipelineKind      = "test-kind-pipeline"
-	targetKindRecord        = "real-api-record-kind-release-check"
-	releaseUpgradeTestFlags = "TESTACC_FLAGS=-count=1 -timeout 24h -parallel 8 -v"
+	hardwareInterruptGrace   = 45 * time.Second
+	targetSmokeReal          = "testacc-real"
+	targetPipelineReal       = "testacc-pipeline-real"
+	targetPipelineKind       = "test-kind-pipeline"
+	targetSharedKindPipeline = "testacc-kind"
+	targetKindRecord         = "real-api-record-kind-release-check"
+	releaseUpgradeTestFlags  = "TESTACC_FLAGS=-count=1 -timeout 24h -parallel 8 -v"
 )
 
 // cases lists what a step still has to run and the nodes each case holds at its
@@ -238,6 +239,7 @@ var releaseMakeVariables = map[string]string{
 	"sweep":                   "SWEEP_CONFIRM SWEEP_REGION SWEEP_SNAPSHOT TF_BIN",
 	targetUpgradeKind:         "UPGRADE_CLIS UPGRADE_KEEP UPGRADE_RUN DIRS UPGRADE_EXCEPT TESTACC_FLAGS TF_BIN",
 	targetPipelineKind:        "RUN ACC_REAL_CONFIRM TF_BIN",
+	targetSharedKindPipeline:  "RUN ACC_REAL_CONFIRM TF_BIN",
 	targetKindRecord:          terraformBinary,
 }
 
@@ -331,7 +333,7 @@ func (d *hardwareReleaseDriver) runMake(ctx context.Context, step releaseStep, a
 	for _, name := range []string{"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "SWEEP_SNAPSHOT"} {
 		delete(makeEnv, name)
 	}
-	if args[0] != targetUpgradeKind && args[0] != targetPipelineKind && args[0] != targetKindRecord {
+	if args[0] != targetUpgradeKind && args[0] != targetPipelineKind && args[0] != targetSharedKindPipeline && args[0] != targetKindRecord {
 		if err := applyHardwareTimeout(makeEnv); err != nil {
 			return err
 		}

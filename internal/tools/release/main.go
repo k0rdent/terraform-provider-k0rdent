@@ -9,6 +9,7 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/kindtarget"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
 func main() {
@@ -59,11 +60,22 @@ func releaseCheckSubcommand(args []string, e env, stdout, stderr *cliout.Writer)
 		return reviewHardwareSweep(args[1:], e, stdout, stderr)
 	case "kind":
 		return runReleaseCheck(args, e, stdout, stderr, startKindRelease)
+	case kindPartCommand:
+		if len(args) != 3 {
+			stderr.Printf("usage: release %s CLI/VERSION PART\n", kindPartCommand)
+			return 2
+		}
+		return runReleaseCheckCommand(args[0], e, stdout, stderr, func(ctx context.Context, e env, out io.Writer) error {
+			return runKindHere(ctx, e, out, &releaseStep{args[1], args[2]})
+		})
+	case kindTerraformCommand:
+		return kindTerraform(args[1:], e, stderr)
 	case "kind-api-check":
 		return runReleaseCheck(args, e, stdout, stderr, runKindAPICheck)
 	case "kind-pipeline-check":
 		return checkKindPipelineTarget(e, stderr)
 	case "kind-pipeline-fixture":
+		delete(e, realapi.StackShared)
 		return runReleaseCheckCommand(args[0], e, stdout, stderr, func(ctx context.Context, e env, out io.Writer) error {
 			return runKindPipelineFixtureCommand(ctx, args[1:], e, out)
 		})

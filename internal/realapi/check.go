@@ -2,6 +2,7 @@ package realapi
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/ed25519"
@@ -598,15 +599,11 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	if err != nil {
 		return err
 	}
-	fake, stopFake, err := runner.startFakeLeg(ctx, t)
+	fakeLeg, err := runner.startFakeLegAside(ctx, t)
 	if err != nil {
 		return err
 	}
-	defer stopFake()
-	fakePassed, err := runner.run(ctx, fake)
-	if err != nil {
-		return err
-	}
+	defer fakeLeg.stop()
 
 	o.step("Fake drift: the lifecycle against the real API")
 	recorder, err := startRecorder(ctx, t.drift, filepath.Join(runner.work, "real.ndjson.log"), s.endpoint, filepath.Join(runner.work, "real.ndjson"))
@@ -615,7 +612,8 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	}
 	defer recorder.stop()
 	realPassed, inventory, err := runner.runRealLeg(ctx, s, recorder.url, clusterType)
-	if err != nil {
+	fakePassed, fakeErr := fakeLeg.wait(o)
+	if err = errors.Join(fakeErr, err); err != nil {
 		return err
 	}
 	drift := fakePassed && realPassed
@@ -672,7 +670,7 @@ func prepareKindRunner(ctx context.Context, o *output, repo string, s stackEnv, 
 	if err != nil {
 		return kindRunner{}, tools{}, "", err
 	}
-	api, err := s.vet(ctx, o, repo, "the comparison would count it")
+	api, err := s.vet(ctx, o, repo, "the comparison would count it", stackFull)
 	if err != nil {
 		return kindRunner{}, tools{}, "", err
 	}
@@ -696,6 +694,46 @@ func prepareKindRunner(ctx context.Context, o *output, repo string, s stackEnv, 
 	common := map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", "TF_VAR_ssh_public_key": strings.TrimSpace(string(pub))}
 
 	return kindRunner{output: o, bin: bin, repo: repo, work: work, common: common, zeroHostPeering: zeroHostPeering}, t, api, nil
+}
+
+// asideLeg is a leg that runs beside another one. Its report waits in a buffer
+// so the two don't mix.
+type asideLeg struct {
+	report bytes.Buffer
+	done   chan struct{}
+	stop   func()
+	passed bool
+	err    error
+}
+
+// startFakeLegAside starts the checks against the fake API. Both sets of
+// checks use the same provider binary. Each has its own directory, endpoint,
+// and recording.
+func (r kindRunner) startFakeLegAside(ctx context.Context, t tools) (*asideLeg, error) {
+	aside := &asideLeg{done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(ctx)
+	r.output = newOutput(&aside.report, &aside.report)
+	leg, stopServers, err := r.startFakeLeg(ctx, t)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	go func() {
+		defer close(aside.done)
+		aside.passed, aside.err = r.run(ctx, leg)
+	}()
+	aside.stop = func() {
+		cancel()
+		<-aside.done
+		stopServers()
+	}
+	return aside, nil
+}
+
+func (a *asideLeg) wait(o *output) (bool, error) {
+	<-a.done
+	o.say("%s", strings.TrimRight(a.report.String(), "\n"))
+	return a.passed, a.err
 }
 
 func (r kindRunner) startFakeLeg(ctx context.Context, t tools) (kindLeg, func(), error) {

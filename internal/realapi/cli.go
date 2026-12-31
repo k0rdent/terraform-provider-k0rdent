@@ -73,7 +73,7 @@ func runSingleCommand(ctx context.Context, o *output, repo string, args []string
 	case string(verifyFake), string(verifyKindRelease), string(verifyRelease):
 		return verifyCLIRecord(repo, recordCheck(arg(0)), arg(1), o.out)
 	case "stack-check":
-		_, err := stackCheck(ctx, o, repo)
+		_, err := stackCheck(ctx, o, repo, stackFull)
 		return err
 	case "api-version":
 		return printAPIVersion(ctx, o.msg)

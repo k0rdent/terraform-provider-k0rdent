@@ -30,9 +30,7 @@ func TestAccPipeline_LeaveAReusedNameAlone(t *testing.T) {
 }
 
 func TestAccPipeline_SavedDestroyLeavesAReusedName(t *testing.T) { //nolint:paralleltest // Both fixtures need an exclusive turn holding capacity on a real API.
-	if !realAPI {
-		t.Parallel()
-	}
+	parallelWithoutServers(t)
 	p := newPipelineRun(t, "saved-destroy-reuse")
 	defer p.verifyBackend()
 	original := p.seed(p.token)
@@ -47,9 +45,7 @@ func TestAccPipeline_SavedDestroyLeavesAReusedName(t *testing.T) { //nolint:para
 // replacement. The first state created the original. A second state adopted it
 // and saved a destroy plan.
 func TestAccPipeline_ReusedName(t *testing.T) { //nolint:paralleltest // Its clusters need an exclusive turn holding capacity on a real API.
-	if !realAPI {
-		t.Parallel()
-	}
+	parallelWithoutServers(t)
 	p := newPipelineRun(t, "reused")
 	defer p.verifyBackend()
 	emptyTags := fmt.Sprintf("resource %q %q { tags = {} }\n", clusterType, "test")

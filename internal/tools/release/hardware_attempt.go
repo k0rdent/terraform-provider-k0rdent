@@ -19,6 +19,16 @@ func checkoutHead() (string, error) {
 	return hardwareGit(exec.Command("git", "rev-parse", "--verify", "HEAD"))
 }
 
+// changedSource lists what differs from HEAD, apart from the record that this
+// environment's run writes.
+func changedSource(environment string) (string, error) {
+	record := ":(exclude)" + recordDirectory + "/" + kindRecordName
+	if environment == proofHardware {
+		record = ":(exclude)" + recordDirectory + "/" + hardwareRecordName
+	}
+	return hardwareGit(exec.Command("git", "status", "--porcelain", "--untracked-files=normal", "--", ".", record))
+}
+
 func (d *hardwareReleaseDriver) checkSource() error {
 	if d.progress.Head == "" {
 		return nil
@@ -32,7 +42,7 @@ func (d *hardwareReleaseDriver) checkSource() error {
 		return err
 	}
 	if head != d.progress.Head || tree != d.progress.Receipt.Tree {
-		return errors.New("hardware checkout HEAD or tree changed")
+		return errors.New("release checkout HEAD or tree changed")
 	}
 	if set := d.progress.Receipt.Set; set != nil && set.Since != "" {
 		commit, tagErr := (tagValidation{}).tagCommit(set.Since)
@@ -40,12 +50,12 @@ func (d *hardwareReleaseDriver) checkSource() error {
 			return errors.New("previous release tag changed")
 		}
 	}
-	dirty, err := hardwareGit(exec.Command("git", "status", "--porcelain", "--untracked-files=normal", "--", ".", ":(exclude)ci/real-api/hardware-record.json"))
+	dirty, err := changedSource(d.progress.Receipt.Environment)
 	if err != nil {
 		return err
 	}
 	if dirty != "" {
-		return errors.New("hardware checkout no longer clean")
+		return errors.New("release checkout no longer clean")
 	}
 	return nil
 }

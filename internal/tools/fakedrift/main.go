@@ -254,8 +254,11 @@ type acceptedDiff struct {
 	Field     string `json:"field"`
 	Side      string `json:"side"`
 	Landscape string `json:"landscape,omitempty"`
-	Reason    string `json:"reason"`
-	used      bool
+	// InFlight marks a field that the API sends only while an operation runs. A
+	// run's reads can miss that moment, so the line isn't stale without a match.
+	InFlight bool   `json:"in_flight,omitempty"`
+	Reason   string `json:"reason"`
+	used     bool
 }
 
 func (a *acceptedDiff) appliesTo(landscape string) bool {
@@ -329,6 +332,8 @@ func readAccepted(file, landscape string) ([]acceptedDiff, error) {
 			return nil, fmt.Errorf("%s: %s %s has no reason", file, a.Operation, escapeField(a.Field))
 		case a.Landscape != "" && a.Landscape != "kind" && a.Landscape != "hardware":
 			return nil, fmt.Errorf("%s: %s %s names landscape %q, and the landscapes are kind and hardware", file, a.Operation, escapeField(a.Field), a.Landscape)
+		case a.InFlight && a.Side != "real":
+			return nil, fmt.Errorf("%s: %s %s is in_flight, which is for a field that the real API answers", file, a.Operation, escapeField(a.Field))
 		case a.Landscape != "" && landscape == "":
 			return nil, fmt.Errorf("%s: %s %s is for the %s landscape, so compare needs -landscape kind or hardware to judge it", file, a.Operation, escapeField(a.Field), a.Landscape)
 		}
@@ -399,6 +404,7 @@ func unusedAcceptances(w *cliout.Writer, accepted []acceptedDiff, landscape stri
 	for _, a := range accepted {
 		switch {
 		case a.used:
+		case a.InFlight:
 		case !a.appliesTo(landscape):
 		case partial:
 			unseen++

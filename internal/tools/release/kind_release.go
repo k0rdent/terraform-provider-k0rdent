@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
@@ -25,59 +27,145 @@ import (
 const (
 	loopbackHostname          = "localhost"
 	kindFixtureCleanupTimeout = 5 * time.Minute
-	kindFixtureRun            = "run"
-	kindFixtureKilledUpdate   = "killed-update"
-	pipelineKilledUpdate      = testmatrix.PipelineKilledUpdateTest
+	// kindFixtureRun runs the three modes after it with one fixture, for a run
+	// by hand.
+	kindFixtureRun          = "run"
+	kindFixtureAdopt        = "failed-create-adopt"
+	kindFixtureReplace      = "failed-create-replace"
+	kindFixtureScale        = "scale-from-zero"
+	kindFixtureKilledUpdate = "killed-update"
+	pipelineKilledUpdate    = testmatrix.PipelineKilledUpdateTest
 )
 
 func startKindRelease(ctx context.Context, e env, report io.Writer) error {
+	if strings.TrimSpace(e[kindReleaseStacks]) != "" {
+		return startKindParts(ctx, e, report)
+	}
+	return runKindHere(ctx, e, report, nil)
+}
+
+// kindRun is what a kind release run reads before it starts. Closing it frees
+// the proof directory.
+type kindRun struct {
+	directory, cliDir, tree string
+	clis                    []string
+	lock                    *hardwareLock
+}
+
+func openKindRun(e env) (run kindRun, err error) {
+	if run.directory, run.cliDir, run.tree, err = releaseRunInputs(e, "kind"); err != nil {
+		return run, err
+	}
+	if run.clis, err = requiredReleaseCLIs(".github/workflows/ci.yml"); err != nil {
+		return run, err
+	}
+	if run.lock, err = lockHardwareDirectory(run.directory); err != nil {
+		return run, err
+	}
+	if err = requireUnusedProof(run.directory, "kind.json"); err != nil {
+		return run, errors.Join(err, run.lock.Close())
+	}
+	return run, nil
+}
+
+// runKindHere runs the checks against the stack in e, one after another. With
+// only set, it runs that part alone and writes the part's receipt.
+func runKindHere(ctx context.Context, e env, report io.Writer, only *releaseStep) error {
+	delete(e, realapi.StackShared)
 	host, err := kindReleasePreflight(e)
 	if err != nil {
 		return err
 	}
-	directory, cliDir, tree, err := releaseRunInputs(e, "kind")
+	run, err := openKindRun(e)
 	if err != nil {
 		return err
 	}
-	clis, err := requiredReleaseCLIs(".github/workflows/ci.yml")
+	defer run.lock.Close()
+	clis, parts, err := selectKindParts(run.clis, only)
 	if err != nil {
 		return err
 	}
-	releaseLock, err := lockHardwareDirectory(directory)
-	if err != nil {
+	driver := hardwareReleaseDriver{do: e, directory: run.directory, cliDir: run.cliDir, report: report}
+	if err = driver.prepareKind(ctx, clis, parts); err != nil {
 		return err
 	}
-	defer releaseLock.Close()
-	if proofErr := requireUnusedProof(directory, "kind.json"); proofErr != nil {
-		return proofErr
-	}
-	driver := hardwareReleaseDriver{do: e, directory: directory, cliDir: cliDir, report: report}
-	if scopeErr := driver.prepareScopeProject(ctx, true); scopeErr != nil {
-		return scopeErr
-	}
-	driver.pipeline, err = releasePipelineCases()
+	receipt, err := driver.startKindReceipt(run.tree)
 	if err != nil {
 		return err
-	}
-	if cliErr := driver.confirmCLIs(ctx, clis); cliErr != nil {
-		return cliErr
 	}
 	if versionErr := driver.readAPIVersion(ctx); versionErr != nil {
 		return versionErr
 	}
-	steps := kindRunSteps(clis)
-	receipt, err := newReleaseReceipt(e, "kind", tree)
+	receipt.APIVersion = driver.progress.Receipt.APIVersion
+	passed, err := runKindPartsInOrder(ctx, &driver, host, parts, &receipt)
 	if err != nil {
-		return err
-	}
-	if err := runKindReleaseSteps(ctx, &driver, host, steps, &receipt); err != nil {
 		return err
 	}
 	if err := driver.checkAPIVersion(ctx); err != nil {
 		return err
 	}
-	receipt.APIVersion = driver.progress.Receipt.APIVersion
-	return writeReleaseReceipt(directory, receipt)
+	if only != nil {
+		return writeKindPart(run.directory, passed[0])
+	}
+	if err := receipt.addKindParts(clis, driver.pipeline, passed); err != nil {
+		return err
+	}
+	return writeReleaseReceipt(run.directory, receipt)
+}
+
+// selectKindParts returns every part, or only the one asked for.
+func selectKindParts(clis []string, only *releaseStep) ([]string, []releaseStep, error) {
+	parts := kindParts(clis)
+	if only == nil {
+		return clis, parts, nil
+	}
+	if !slices.Contains(parts, *only) {
+		return nil, nil, fmt.Errorf("the kind release has no part %s on %s", only.Step, only.CLI)
+	}
+	return []string{only.CLI}, []releaseStep{*only}, nil
+}
+
+// prepareKind checks what the parts need before the first one starts.
+func (d *hardwareReleaseDriver) prepareKind(ctx context.Context, clis []string, parts []releaseStep) (err error) {
+	if slices.ContainsFunc(parts, func(part releaseStep) bool { return part.Step == stepPipeline }) {
+		if err = d.prepareScopeProject(ctx, true); err != nil {
+			return err
+		}
+	}
+	if d.pipeline, err = releasePipelineCases(); err != nil {
+		return err
+	}
+	if err = d.shareKindClients(clis); err != nil {
+		return err
+	}
+	return d.confirmCLIs(ctx, clis)
+}
+
+// startKindReceipt begins the receipt of the tree that the run started on.
+// checkSource then holds every step to that tree.
+func (d *hardwareReleaseDriver) startKindReceipt(tree string) (releaseReceipt, error) {
+	receipt, err := newReleaseReceipt(d.do, "kind", tree)
+	if err != nil {
+		return receipt, err
+	}
+	d.progress.Head, err = checkoutHead()
+	d.progress.Receipt = receipt
+	return receipt, err
+}
+
+func runKindPartsInOrder(ctx context.Context, driver *hardwareReleaseDriver, host string, parts []releaseStep, receipt *releaseReceipt) ([]kindPartReceipt, error) {
+	var passed []kindPartReceipt
+	for _, part := range parts {
+		err := runKindPart(ctx, driver, host, part)
+		if err == nil {
+			err = driver.checkSource() // the reservation fixture doesn't run Make
+		}
+		if err != nil {
+			return nil, fmt.Errorf("kind %s %s: %w", part.CLI, part.Step, err)
+		}
+		passed = append(passed, receipt.kindPart(part))
+	}
+	return passed, nil
 }
 
 func kindReleasePreflight(e env) (string, error) {
@@ -97,25 +185,6 @@ func kindReleasePreflight(e env) (string, error) {
 	return endpoint.Host, nil
 }
 
-func runKindReleaseSteps(ctx context.Context, driver *hardwareReleaseDriver, host string, steps []releaseStep, receipt *releaseReceipt) error {
-	for _, step := range steps {
-		if err := runKindReleaseStep(ctx, driver, host, step); err != nil {
-			return fmt.Errorf("kind %s %s: %w", step.CLI, step.Step, err)
-		}
-		receipt.Steps = append(receipt.Steps, releaseProofRow{releaseStep: step, Status: proofPassed})
-		// A passed pipeline has checked every case in its logs.
-		if step.Step == stepPipeline {
-			for _, check := range provenSecondProjectChecks(driver.pipeline) {
-				receipt.SecondProject = append(receipt.SecondProject, releaseStep{step.CLI, check})
-			}
-			for _, failedCreate := range kindFailedCreateSteps(step.CLI) {
-				receipt.Steps = append(receipt.Steps, releaseProofRow{releaseStep: failedCreate, Status: proofPassed})
-			}
-		}
-	}
-	return nil
-}
-
 func kindGatewayEndpoint(endpoint *url.URL) bool {
 	if !kindFixtureLoopback(endpoint) || endpoint.User != nil || endpoint.Path != "" || endpoint.RawQuery != "" ||
 		endpoint.ForceQuery || endpoint.Fragment != "" {
@@ -133,22 +202,29 @@ func kindFixtureLocalHost(host string) bool {
 	return host == loopbackHostname || host == "127.0.0.1" || host == "::1"
 }
 
+const (
+	kindAdoptCase   = "adopt-destroy"
+	kindReplaceCase = "replace-destroy"
+	// kindFixtureSlot keeps the servers of fixtures that run at once apart.
+	kindFixtureSlot  = "KIND_FIXTURE_SLOT"
+	kindFixtureSlots = 5
+)
+
 const terraformBinaryArgument = "TF_BIN="
 
-func runKindReleaseStep(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep) error {
-	var args []string
-	binary := driver.binary(step.CLI)
-	switch step.Step {
-	case "verify":
-		return runKindVerify(ctx, driver, step, binary)
+func runKindPart(ctx context.Context, driver *hardwareReleaseDriver, host string, part releaseStep) error {
+	binary := driver.binary(part.CLI)
+	switch part.Step {
+	case kindPartVerify:
+		return runKindVerify(ctx, driver, part, binary)
 	case stepUpgrade:
-		args = []string{targetUpgradeKind, "UPGRADE_CLIS=" + binary, "UPGRADE_KEEP=1", releaseUpgradeRun, "DIRS=", "UPGRADE_EXCEPT=", releaseUpgradeTestFlags}
+		return driver.runMake(ctx, part, []string{targetUpgradeKind, "UPGRADE_CLIS=" + binary, "UPGRADE_KEEP=1", releaseUpgradeRun, "DIRS=", "UPGRADE_EXCEPT=",
+			releaseUpgradeTestFlags, terraformBinaryArgument + binary}, nil)
 	case stepPipeline:
-		return runKindPipeline(ctx, driver, host, step, binary)
+		return runKindPipeline(ctx, driver, host, part, binary)
 	default:
-		return fmt.Errorf("unexpected kind stage %q", step.Step)
+		return fmt.Errorf("unexpected kind stage %q", part.Step)
 	}
-	return driver.runMake(ctx, step, append(args, terraformBinaryArgument+binary), nil)
 }
 
 func runKindVerify(ctx context.Context, driver *hardwareReleaseDriver, step releaseStep, binary string) error {
@@ -189,24 +265,110 @@ func runKindVerify(ctx context.Context, driver *hardwareReleaseDriver, step rele
 	return nil
 }
 
+// runKindPipeline runs the two tests that pause the API worker first because
+// they stop work across the stack. The remaining groups can run concurrently
+// with separate project clients. Each fixture has its own servers and
+// ClusterType. The runner checks for leftover resources before and after the
+// remaining groups.
 func runKindPipeline(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep, binary string) error {
-	cases := make(map[string][]string)
-	for _, name := range driver.pipeline {
-		mode := kindPipelineFixtureMode(name)
-		cases[mode] = append(cases[mode], name)
-	}
-	if err := runKindOrdinaryPipeline(ctx, driver, host, step, binary, cases[""]); err != nil {
+	pausing, together := splitWorkerPauses(kindPipelineCases(driver.pipeline, ""))
+	if err := runKindOrdinaryPipeline(ctx, driver, host, step, binary, pausing); err != nil {
 		return err
 	}
-	if err := runKindReservations(ctx, driver, step, binary, kindFixtureKilledUpdate, cases[kindFixtureKilledUpdate]); err != nil {
+	if err := driver.checkKindStack(ctx, step); err != nil {
 		return err
 	}
-	return runKindReservations(ctx, driver, step, binary, kindFixtureRun, cases[kindFixtureRun])
+	shared := *driver
+	shared.do, shared.report = maps.Clone(driver.do), &lockedWriter{w: driver.report}
+	shared.do[realapi.StackShared] = "1"
+	groups := []func(context.Context) error{func(ctx context.Context) error {
+		return runKindOrdinaryPipeline(ctx, &shared, host, step, binary, together)
+	}}
+	for i, mode := range kindPipelineFixtures {
+		own := shared
+		own.do = maps.Clone(shared.do)
+		own.do[kindFixtureSlot] = strconv.Itoa(i)
+		groups = append(groups, func(ctx context.Context) error {
+			return runKindReservations(ctx, &own, step, binary, mode, kindPipelineCases(own.pipeline, mode))
+		})
+	}
+	// With one account, tests that run at once only queue for its tokens, and
+	// the queue can outlast their timeouts.
+	atOnce := len(groups)
+	if driver.do[kindProjectClients] == "" {
+		atOnce = 1
+	}
+	if err := runKindGroups(ctx, atOnce, groups); err != nil {
+		return err
+	}
+	return driver.checkKindStack(ctx, step)
+}
+
+// runKindGroups runs up to atOnce groups at a time. The first failure stops the
+// others, and those that haven't started don't.
+func runKindGroups(ctx context.Context, atOnce int, groups []func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	failures, slots := make([]error, len(groups)), make(chan struct{}, atOnce)
+	var running sync.WaitGroup
+	for i, group := range groups {
+		slots <- struct{}{}
+		running.Go(func() {
+			defer func() { <-slots }()
+			if failures[i] = ctx.Err(); failures[i] == nil {
+				failures[i] = group(ctx)
+			}
+			if failures[i] != nil {
+				cancel()
+			}
+		})
+	}
+	running.Wait()
+	return errors.Join(failures...)
+}
+
+var kindPipelineFixtures = []string{kindFixtureReplace, kindFixtureAdopt, kindFixtureScale, kindFixtureKilledUpdate}
+
+func splitWorkerPauses(cases []string) (pausing, others []string) {
+	for _, name := range cases {
+		test, _, _ := strings.Cut(name, "/")
+		if slices.Contains(testmatrix.WorkerPauseTests(), test) {
+			pausing = append(pausing, name)
+		} else {
+			others = append(others, name)
+		}
+	}
+	return pausing, others
+}
+
+// checkKindStack fails if the stack holds anything from an earlier test.
+func (d *hardwareReleaseDriver) checkKindStack(ctx context.Context, step releaseStep) error {
+	cmd := exec.Command("go", "run", "./internal/tools/realapi", "stack-check")
+	if err := execpath.Pin(cmd); err != nil {
+		return err
+	}
+	var out bytes.Buffer
+	cmd.Env, cmd.Stdout, cmd.Stderr = d.do.List(), &out, &out
+	if err := d.runChild(ctx, cmd, step, "stack-check"); err != nil {
+		return fmt.Errorf("the stack isn't empty after a pipeline test: %w\n%s", err, out.String())
+	}
+	return nil
+}
+
+// kindPipelineCases are the pipeline cases that run in one fixture mode. The
+// empty mode is the tests that need no reserved servers.
+func kindPipelineCases(pipeline []string, mode string) []string {
+	return slices.DeleteFunc(slices.Clone(pipeline), func(name string) bool { return kindPipelineFixtureMode(name) != mode })
 }
 
 func runKindOrdinaryPipeline(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep, binary string, cases []string) error {
 	args := []string{targetPipelineKind, pipelineAcceptanceSelector(cases), "ACC_REAL_CONFIRM=" + host, terraformBinaryArgument + binary}
 	return driver.withScopeProject(ctx, step, cases, true, func(d *hardwareReleaseDriver) error {
+		if d.do[realapi.StackShared] == "1" {
+			args[0] = targetSharedKindPipeline
+			d.do["ACC_REAL_TOKEN_SCOPE_USE_ORG"] = "1"
+			d.do["ACC_REAL_GAPS"] = d.do["REAL_API_WALKTHROUGH_GAPS"]
+		}
 		return d.runMake(ctx, step, args, cases)
 	})
 }
@@ -244,11 +406,15 @@ func runKindReservations(ctx context.Context, driver *hardwareReleaseDriver, ste
 
 func kindPipelineFixtureMode(name string) string {
 	test, _, _ := strings.Cut(name, "/")
-	switch test {
-	case pipelineKilledUpdate, testmatrix.PipelineKilledScaleTest:
+	switch {
+	case test == pipelineKilledUpdate || test == testmatrix.PipelineKilledScaleTest:
 		return kindFixtureKilledUpdate
-	case pipelineFailedCreate, testmatrix.PipelineScaleFromZeroTest:
-		return kindFixtureRun
+	case test == testmatrix.PipelineScaleFromZeroTest:
+		return kindFixtureScale
+	case name == pipelineFailedCreate+"/"+kindReplaceCase:
+		return kindFixtureReplace
+	case test == pipelineFailedCreate:
+		return kindFixtureAdopt
 	default:
 		return ""
 	}
@@ -286,11 +452,7 @@ func releaseRunInputs(e env, environment string) (dir, cliDir, tree string, err 
 	if err != nil {
 		return "", "", "", err
 	}
-	skip := ":(exclude)ci/real-api/record.json"
-	if environment == proofHardware {
-		skip = ":(exclude)ci/real-api/hardware-record.json"
-	}
-	dirty, err := hardwareGit(exec.Command("git", "status", "--porcelain", "--untracked-files=normal", "--", ".", skip))
+	dirty, err := changedSource(environment)
 	if err != nil {
 		return "", "", "", err
 	}

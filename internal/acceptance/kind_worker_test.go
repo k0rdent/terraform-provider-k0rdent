@@ -14,6 +14,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/kindtarget"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 const (
@@ -26,10 +29,28 @@ const (
 
 type kindKubeCommand func(context.Context, ...string) (string, error)
 
+// onLocalKind is whether the tests run against a kind stack on this machine.
+func onLocalKind() bool {
+	return realAPI && kindtarget.IsLocalPipeline(endpoint, os.Getenv("REAL_API_KUBE_CONTEXT"))
+}
+
+// parallelWithoutServers lets a test run beside others on the fake and on kind,
+// where its clusters hold no servers. On hardware they take turns.
+func parallelWithoutServers(t *testing.T) {
+	t.Helper()
+	if !realAPI || onLocalKind() {
+		t.Parallel()
+	}
+}
+
 // pauseKindWorkflowWorker holds the mock's one-second create path open. The
 // cleanup has its own context because testing cancels t.Context before cleanup.
 func pauseKindWorkflowWorker(t *testing.T) func() {
 	t.Helper()
+	// The release runner starts these tests before the ones it runs together.
+	if test, _, _ := strings.Cut(t.Name(), "/"); !slices.Contains(testmatrix.WorkerPauseTests(), test) {
+		t.Fatalf("%s pauses the kind workflow worker and isn't in testmatrix.WorkerPauseTests", test)
+	}
 	resume, pauseErr := pauseWorkflowWorker(t.Context(), os.Getenv("REAL_API_KUBE_CONTEXT"), endpoint, os.Getenv("KIND_NAMESPACE"), runKindKubectl)
 	if resume != nil {
 		t.Cleanup(func() {

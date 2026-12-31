@@ -17,7 +17,6 @@ import (
 
 	tfjson "github.com/hashicorp/terraform-json"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/kindtarget"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
@@ -250,7 +249,7 @@ func pipelineFinishRetry(t *testing.T, p *pipelineRun, uid string) {
 // reads to verify the wait. The test finishes that case and tries a fresh
 // cluster, up to three clusters in all.
 func TestAccPipeline_RetryWhileCreating(t *testing.T) { //nolint:paralleltest // the kind pause scales a shared worker, so this test must run alone
-	kind := realAPI && kindtarget.IsLocalPipeline(endpoint, os.Getenv("REAL_API_KUBE_CONTEXT"))
+	kind := onLocalKind()
 	if !kind {
 		t.Parallel()
 	}
@@ -272,6 +271,16 @@ func runPipelineCreatingRetries(t *testing.T, kind bool, hook retrySettleHook) {
 	t.Fatalf("none of the %d creates shows an apply that waited, because each settled between two applies or within one poll interval. The platform can do that, so this alone isn't a provider fault.", clusters)
 }
 
+// kindRetryTimeout is the create timeout that the first apply and a retry must
+// run into while the kind worker is paused. With one account, the wait for a
+// token can take a minute of it.
+func kindRetryTimeout() time.Duration {
+	if os.Getenv(kindProjectClients) != "" {
+		return 20 * time.Second
+	}
+	return 2 * time.Minute
+}
+
 func pipelineRetryCluster(t *testing.T, kind bool, hook retrySettleHook) bool {
 	t.Helper()
 	p := newPipelineRun(t, "retry-creating")
@@ -288,7 +297,7 @@ func pipelineRetryCluster(t *testing.T, kind bool, hook retrySettleHook) bool {
 	var resumeWorker func()
 	switch {
 	case kind:
-		limit, resumeWorker = 2*time.Minute, pauseKindWorkflowWorker(t)
+		limit, resumeWorker = kindRetryTimeout(), pauseKindWorkflowWorker(t)
 	case realAPI:
 		limit = 20 * time.Minute
 	}

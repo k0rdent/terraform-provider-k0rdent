@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 var kindFixtureSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -168,7 +170,20 @@ func (h kindFixtureHTTP) call(ctx context.Context, method, address string, value
 	return resp.StatusCode, resp.Header.Get("Location"), err
 }
 
+// signin tries again while the stack gives no HTTP answer. kubectl's
+// port-forward drops connections now and then and is restarted.
 func (h *kindFixtureHTTP) signin(ctx context.Context, target kindFixtureTarget) error {
+	err := h.signinOnce(ctx, target)
+	testwait.Retry(ctx, 30, 0, func(attempt int) (bool, time.Duration) {
+		if attempt > 1 {
+			err = h.signinOnce(ctx, target)
+		}
+		return !errors.Is(err, errKindFixtureNoAnswer), time.Second
+	})
+	return err
+}
+
+func (h *kindFixtureHTTP) signinOnce(ctx context.Context, target kindFixtureTarget) error {
 	address, err := h.startSignin(ctx, target)
 	if err != nil {
 		return err
@@ -194,6 +209,9 @@ func (h kindFixtureHTTP) startSignin(ctx context.Context, target kindFixtureTarg
 		"email": "admin@kind.test", "redirectUri": "http://localhost:8083/auth/complete",
 		"clientId": "operator-portal",
 	}, &auth)
+	if err != nil && code == 0 {
+		return "", fmt.Errorf("local kind admin login: %w: %w", errKindFixtureNoAnswer, err)
+	}
 	if err != nil || code != http.StatusOK {
 		return "", fmt.Errorf("local kind admin login returned HTTP %d: %v", code, err)
 	}
@@ -211,6 +229,9 @@ func (h kindFixtureHTTP) startSignin(ctx context.Context, target kindFixtureTarg
 
 func (h kindFixtureHTTP) signinStep(ctx context.Context, target kindFixtureTarget, address string) (nextAddress, token string, err error) {
 	code, location, err := h.call(ctx, http.MethodGet, address, nil, nil)
+	if err != nil && code == 0 {
+		return "", "", fmt.Errorf("local kind auth: %w: %w", errKindFixtureNoAnswer, err)
+	}
 	if err != nil || code/100 != 3 {
 		return "", "", fmt.Errorf("local kind auth did not redirect (HTTP %d): %v", code, err)
 	}
