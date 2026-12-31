@@ -69,6 +69,9 @@ func (r *vpcPeeringResource) planCreateConflict(ctx context.Context, req resourc
 // two VPCs. The platform allows one in each direction.
 func (r *vpcPeeringResource) sameDirection(ctx context.Context, next, own plannedID, remote string) (createRefusal, error) {
 	target := next.target()
+	if why := r.meta.otherAPIHost(remote); !why.none() {
+		return why, nil
+	}
 	listed, err := readVPCPeerings(ctx, r.meta, target, next.parent)
 	if page, answered := errors.AsType[pageResponse](err); answered && isNotFound(page.resp, page.body) {
 		return createRefusal{}, nil // A VPC that isn't there yet has no peerings.
@@ -203,7 +206,32 @@ func (r *vpcPeeringResource) checkRemoteVPC(ctx context.Context, target clusterT
 		return
 	}
 	r.meta.caches.missingRemoteVPCs.Store(remoteVPCURI(target, remote), struct{}{})
-	diags.AddAttributeWarning(path.Root(nameRemoteVPC), why.Summary, "Apply refuses this peering and sends nothing for it. "+why.Detail)
+	// A pending owner in this project can provide even a literal VPC ID.
+	// Keep the apply-time check, when an explicit dependency has already run.
+	if r.pendingVPCOwner(target) {
+		return
+	}
+	diags.AddAttributeWarning(path.Root(nameRemoteVPC), why.Summary,
+		"The VPC must exist before the platform can create this peering. "+why.Detail)
+}
+
+// A planned owner might create this VPC, so warn conditionally for a
+// replacement. The delete checks the exact VPC again at apply.
+func (r *vpcPeeringResource) planRemoteVPCCheck(diags *diag.Diagnostics) func(context.Context, plannedID, string) (createRefusal, error) {
+	return func(ctx context.Context, next plannedID, remote string) (createRefusal, error) {
+		why, err := r.missingRemoteVPC(ctx, next, remote)
+		if err != nil || why.none() || !r.pendingVPCOwner(next.target()) {
+			return why, err
+		}
+		diags.AddAttributeWarning(path.Root(nameRemoteVPC), why.Summary,
+			"If this VPC is still missing when the replacement is applied, the existing peering stays. "+why.Detail)
+		return createRefusal{}, nil
+	}
+}
+
+func (r *vpcPeeringResource) pendingVPCOwner(target clusterTarget) bool {
+	_, pending := r.meta.caches.pendingVPCOwners.Load(target)
+	return pending
 }
 
 // missingRemoteVPC refuses a remote VPC in the peering's own project that isn't
@@ -215,9 +243,6 @@ func (r *vpcPeeringResource) missingRemoteVPC(ctx context.Context, next plannedI
 	if !inScope || r.meta == nil || r.meta.Client == nil || vpcTeardownOf(r.meta).held(at, id) {
 		return createRefusal{}, nil
 	}
-	if _, pending := r.meta.caches.pendingVPCOwners.Load(at); pending {
-		return createRefusal{}, nil
-	}
 	return readMissingVPC(ctx, r.meta, at, id)
 }
 
@@ -227,8 +252,8 @@ func readMissingVPC(ctx context.Context, meta *Meta, at clusterTarget, id string
 		return createRefusal{}, err
 	}
 	return createRefusal{"Remote VPC not found", fmt.Sprintf("VPC %q does not exist in project %q of region %q. If its owner's teardown started, "+
-		"run `terraform destroy` to finish it. Otherwise check the ID or reference the owning cluster or "+
-		"instance group's vpc attribute.", id, at.project, at.region)}, nil
+		"run `terraform destroy` to finish it. Otherwise correct `remote_vpc` or reference the owning cluster or "+
+		"instance group's `vpc` attribute, then run `terraform apply`.", id, at.project, at.region)}, nil
 }
 
 // refuseMissingRemoteVPC reads the remote VPC again if this apply's own plan of

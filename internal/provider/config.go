@@ -547,6 +547,8 @@ type webhookListFlight struct {
 	diags diag.Diagnostics
 	// private marks an error from the lister's own cancellation or deadline.
 	private bool
+	// noToken says that the lister got no access token.
+	noToken bool
 }
 
 type defaultTags struct {

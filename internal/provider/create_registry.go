@@ -47,10 +47,6 @@ func (s *registeringServer) ApplyResourceChange(ctx context.Context, req *tfprot
 	return resp, err
 }
 
-func (s *registeringServer) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
-	return s.redactingProtocolServer.PlanResourceChange(s.creates.planning(ctx, req.TypeName), req)
-}
-
 // planning marks the plan of a resource type that this apply made an object of.
 // Terraform plans the delete of a deposed copy again after the create that
 // replaces it.

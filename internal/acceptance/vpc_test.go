@@ -1026,7 +1026,10 @@ resource %q "test" {
   depends_on = [%s.test]
 }
 `, peeringType, cluster, remote, instanceGroupType))
-			c.must("plan")
+			mustNotSay(t, "plan with a pending owner", c.must("plan"), "Remote VPC not found")
+			c.must("apply", "-auto-approve")
+			c.write(local)
+			c.must("apply", "-auto-approve")
 		})
 	}
 }

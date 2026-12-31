@@ -209,7 +209,7 @@ func (o options) authentication(endpoint string, origin *url.URL, client *http.C
 		return nil, fmt.Errorf("k0rdent: build token client: %w", err)
 	}
 	cache := newTokenCache(o.cred, o.skew, mintWith(minter))
-	return &authTransport{base: client.Transport, origin: origin, token: cache.get, reject: cache.reject}, nil
+	return &authTransport{base: client.Transport, origin: origin, token: cache.getOrReport, reject: cache.reject}, nil
 }
 
 func buildHTTPClient(o options) *http.Client {

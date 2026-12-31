@@ -73,20 +73,44 @@ func planGroupRepair(ctx context.Context, req resource.ModifyPlanRequest, resp *
 	}
 }
 
-func warnPlannedRules(ctx context.Context, resp *resource.ModifyPlanResponse) {
+func warnPlannedRules(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if resp.Plan.Raw.IsNull() {
 		return
 	}
+	empty := true
 	for _, direction := range []string{nameIngress, nameEgress} {
 		var list types.List
 		resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(direction), &list)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
+		empty = empty && !list.IsUnknown() && len(list.Elements()) == 0
 		if len(list.Elements()) > 0 && warnUnrestrictedRule(ctx, direction, list, &resp.Diagnostics) {
 			return
 		}
 	}
+	if !empty {
+		return
+	}
+	replacements, _ := plannedReplacements(ctx, req, resp)
+	if req.State.Raw.IsNull() || len(replacements) > 0 || hadSecurityGroupRules(ctx, req.State, &resp.Diagnostics) {
+		resp.Diagnostics.AddWarning("Security group has no rules",
+			"The platform can report a group with no rules as failed. Add at least one `ingress` or `egress` rule.")
+	}
+}
+
+func hadSecurityGroupRules(ctx context.Context, prior tfsdk.State, diags *diag.Diagnostics) bool {
+	for _, direction := range []string{nameIngress, nameEgress} {
+		var rules types.List
+		diags.Append(prior.GetAttribute(ctx, path.Root(direction), &rules)...)
+		if diags.HasError() {
+			return false
+		}
+		if len(rules.Elements()) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func warnCrossDirectionRuleNames(ctx context.Context, resp *resource.ModifyPlanResponse) {
@@ -180,7 +204,7 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	planTakeoverTagsAll(ctx, r.meta, req, resp, seen)
 	names.plan(ctx, req, resp, seen)
 	r.createPlace(target).planLeftovers(ctx, req, resp)
-	warnPlannedRules(ctx, resp)
+	warnPlannedRules(ctx, req, resp)
 	warnCrossDirectionRuleNames(ctx, resp)
 	if resp.Diagnostics.HasError() {
 		return

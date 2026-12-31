@@ -138,8 +138,17 @@ func checkRegionMatchesProject(ctx context.Context, meta *Meta, region, project 
 			"so set `region` to %q here, or in the provider block.\n\n"+refusedDestroyAdvice, project, home, region, home)))
 }
 
+// absoluteURL parses an http or https URL that has a host.
+func absoluteURL(raw string) (*url.URL, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Scheme != "https" && u.Scheme != "http" {
+		return nil, false
+	}
+	return u, true
+}
+
 func remoteVPCURI(target clusterTarget, remote string) string {
-	if u, err := url.Parse(remote); err == nil && u.Host != "" && (u.Scheme == "https" || u.Scheme == "http") {
+	if _, absolute := absoluteURL(remote); absolute {
 		if ref, ok := vpcref.ParseReference(remote); ok {
 			return ref.APIPath()
 		}

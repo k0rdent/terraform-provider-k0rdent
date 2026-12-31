@@ -48,6 +48,9 @@ func (m *webhookListMemo) list(ctx context.Context, meta *Meta) (webhook.Subscri
 		case <-f.done:
 			// Another lookup's cancellation or deadline doesn't answer this one.
 			if !f.private {
+				if f.noToken {
+					k0rdent.ReportTokenMiss(ctx)
+				}
 				return slices.Clone(f.rows), f.diags
 			}
 		case <-ctx.Done():
@@ -66,8 +69,12 @@ func (m *webhookListMemo) fetch(ctx context.Context, meta *Meta) (webhook.Subscr
 	m.mu.Unlock()
 
 	listCtx, stopped := k0rdent.WithDeadlineStop(ctx)
+	listCtx, noToken := k0rdent.WithTokenMiss(listCtx)
 	f.rows, f.diags = listWebhookSubscriptions(listCtx, meta)
 	f.private = f.diags.HasError() && (ctx.Err() != nil || stopped())
+	if f.noToken = f.diags.HasError() && noToken(); f.noToken {
+		k0rdent.ReportTokenMiss(ctx)
+	}
 
 	m.mu.Lock()
 	if m.flight == f {

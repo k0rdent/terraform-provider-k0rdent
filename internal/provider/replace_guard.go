@@ -26,8 +26,7 @@ var (
 			"A change deletes it and allocates another from the pool. The new subnet can have a different " +
 			"CIDR or gateway."}
 	networkTenantState = tenantState{noun: nameNetwork,
-		loses: "A network carries the subnets and interfaces tenant workloads attach to, and a " +
-			"replacement deletes it and allocates a new fabric segment."}
+		loses: "A replacement deletes the network and allocates a new fabric segment."}
 	projectTenantState = tenantState{noun: nameProject,
 		loses: "A project contains the tenant's clusters, networks, subnets and API keys. A replacement " +
 			"deletes it and creates another. Objects stay under the old project's ID and count against " +
