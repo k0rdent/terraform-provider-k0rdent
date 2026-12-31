@@ -32,6 +32,10 @@ var errDeleteRefused = errors.New("the delete was refused before it was sent")
 type deleteRequest struct {
 	path string
 	send func(context.Context) (*http.Response, []byte, error)
+
+	// blockersLeave reports whether everything that a refusal can be about is
+	// being deleted. It's nil for an object that nothing else holds up.
+	blockersLeave func(context.Context) bool
 }
 
 // deleteAttempt is one destroy starting a delete: the wait it runs under, the
@@ -51,13 +55,17 @@ func (k stateKind[T]) runDelete(cfg waitConfig, what apiCall, target deleteTarge
 
 // waitsOut waits before the next delete if the last refusal clears by itself. It
 // reports false if there's nothing to wait for or no time left.
-func (d deleteAttempt[T]) waitsOut(ctx context.Context, conflict deleteConflict, waits int) bool {
-	return conflict.response != nil && d.kind.waitsOutRefusals && refusalClears(conflict.response, conflict.body) &&
-		pauseRefusedDelete(ctx, d.cfg, waits, conflict.response) == nil
+func (d deleteAttempt[T]) waitsOut(ctx context.Context, request deleteRequest, conflict deleteConflict, waits int) bool {
+	if conflict.response == nil {
+		return false
+	}
+	clears := d.kind.waitsOutRefusals && refusalClears(conflict.response, conflict.body) ||
+		request.blockersLeave != nil && request.blockersLeave(ctx)
+	return clears && pauseRefusedDelete(ctx, d.cfg, waits, conflict.response) == nil
 }
 
 func (d deleteAttempt[T]) start(ctx context.Context, request deleteRequest) deleteStart {
-	ctx = watchDeleteAnswers(ctx, request.path)
+	ctx = watchDeleteAnswers(ctx, request.path, d.cfg.outage())
 	k, diags := d.kind, d.diags
 	waits := 0
 	d.started = time.Now()
@@ -77,7 +85,7 @@ func (d deleteAttempt[T]) start(ctx context.Context, request deleteRequest) dele
 				return awaited
 			}
 			waits++
-		case d.waitsOut(ctx, conflict, waits):
+		case d.waitsOut(ctx, request, conflict, waits):
 			waits++
 		case conflict.response != nil:
 			return k.reportConflict(ctx, diags, conflict.response, conflict.body, func() deleteStart {
@@ -106,7 +114,7 @@ func (d deleteAttempt[T]) reportFailedRead(ctx context.Context, readErr error, c
 	var another anotherObject
 	switch {
 	case errors.As(readErr, &another):
-		addDeleteError(diags, "Could not read the "+k.name+" before deleting it", readErr)
+		addDeleteError(ctx, diags, "Could not read the "+k.name+" before deleting it", readErr)
 	case conflict.response != nil:
 		return k.reportConflict(ctx, diags, conflict.response, conflict.body, func() deleteStart {
 			answer := deleteAnswerError(conflict.response, conflict.body, nil)
@@ -121,7 +129,7 @@ func (d deleteAttempt[T]) reportFailedRead(ctx context.Context, readErr error, c
 		d.reportStoppedBeforeWait(ctx, true)
 	default:
 		reportDeleteOutcome(ctx, diags, k.name, readErr, func() {
-			addDeleteError(diags, "Could not read the "+k.name+" before deleting it", readErr)
+			addDeleteError(ctx, diags, "Could not read the "+k.name+" before deleting it", readErr)
 		})
 	}
 	return deleteFailed
@@ -143,7 +151,7 @@ func (d deleteAttempt[T]) resolveDeleteAnswer(ctx context.Context, resp *http.Re
 		k.logExistingDelete(ctx, k.deleting, nil, nil)
 		return deleteAccepted, deleteConflict{}, true
 	case errors.As(err, &another):
-		another.report(diags)
+		another.report(ctx, diags)
 		return deleteFailed, deleteConflict{}, true
 	case gatewayOrDrop(resp, err), deleteLeftUnanswered(err):
 		reportDeleteAnswer(ctx, diags, k.name, plainDeleteAnswer(resp, raw, err), func() {
@@ -173,7 +181,7 @@ func (d deleteAttempt[T]) resolveDeleteAnswer(ctx context.Context, resp *http.Re
 }
 
 func (k stateKind[T]) readBeforeDelete(ctx context.Context, target deleteTarget[T]) (state string, known bool, next deleteStart, readErr error) {
-	body, gone, err := target.current(ctx)
+	body, gone, err := outlasting(target.current)(ctx)
 	switch {
 	case gone:
 		return "", false, deleteGone, nil
@@ -201,6 +209,7 @@ func (d deleteAttempt[T]) awaitDeletable(ctx context.Context, state string, wait
 	paused := waited == 0
 	last := state
 	gone, deleting := false, false
+	read := outlasting(d.target.current)
 	err := waitFor(ctx, cfg, "the "+k.name+" to finish its operation before it is deleted", func(ctx context.Context) (bool, error) {
 		if !paused {
 			paused = true
@@ -208,7 +217,7 @@ func (d deleteAttempt[T]) awaitDeletable(ctx context.Context, state string, wait
 				return false, err
 			}
 		}
-		body, absent, err := d.target.current(ctx)
+		body, absent, err := read(ctx)
 		if body == nil {
 			gone = absent
 			return absent, err
@@ -221,7 +230,7 @@ func (d deleteAttempt[T]) awaitDeletable(ctx context.Context, state string, wait
 	var another anotherObject
 	switch {
 	case errors.As(err, &another):
-		another.report(diags)
+		another.report(ctx, diags)
 		return deleteFailed, true
 	case err != nil && conflict.response != nil && !stillRunning(err):
 		return k.reportConflict(ctx, diags, conflict.response, conflict.body, func() deleteStart {
@@ -315,7 +324,7 @@ func pauseRefusedDelete(ctx context.Context, cfg waitConfig, waited int, resp *h
 }
 
 func (k stateKind[T]) destroyTarget(ctx context.Context, cfg waitConfig, request deleteRequest, target deleteTarget[T], diags *diag.Diagnostics) deleteStart {
-	ctx = watchDeleteAnswers(ctx, request.path)
+	ctx = watchDeleteAnswers(ctx, request.path, cfg.outage())
 	started := k.runDelete(cfg, apiCall("delete the "+k.name), target, diags).start(ctx, request)
 	if started != deleteAccepted {
 		return started
@@ -323,10 +332,10 @@ func (k stateKind[T]) destroyTarget(ctx context.Context, cfg waitConfig, request
 	err := k.awaitDeleteCurrent(ctx, cfg, "the "+k.name+" to finish deleting", target.current)
 	var another anotherObject
 	if err == nil || errors.As(err, &another) {
-		k.reportDeleteWait(diags, err)
+		k.reportDeleteWait(ctx, diags, err)
 		return started
 	}
-	reportDeleteOutcome(ctx, diags, k.name, err, func() { k.reportDeleteWait(diags, err) })
+	reportDeleteOutcome(ctx, diags, k.name, err, func() { k.reportDeleteWait(ctx, diags, err) })
 	return started
 }
 
@@ -349,7 +358,7 @@ func (k stateKind[T]) deleteTarget(identity deleteIdentity, read stateRead[T]) d
 		}}
 }
 
-func (k stateKind[T]) reportDeleteWait(diags *diag.Diagnostics, err error) {
+func (k stateKind[T]) reportDeleteWait(ctx context.Context, diags *diag.Diagnostics, err error) {
 	if err == nil {
 		return
 	}
@@ -357,7 +366,7 @@ func (k stateKind[T]) reportDeleteWait(diags *diag.Diagnostics, err error) {
 	var another anotherObject
 	if errors.As(err, &another) {
 		another.afterDelete = true
-		another.report(diags)
+		another.report(ctx, diags)
 		return
 	}
 	addDeleteWaitError(diags, k.name, ResourceName(k.resource), summary, err)

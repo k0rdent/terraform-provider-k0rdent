@@ -195,6 +195,74 @@ func TestAccReplacement_DestroyAfterAGroupStoppedIt(t *testing.T) {
 	}
 }
 
+// The new cluster needs a group that the same apply creates, and the platform
+// can't answer for the group. The old cluster stays until a later apply.
+func TestAccReplacement_AnOutageOfTheGroupKeepsTheCluster(t *testing.T) {
+	fakeOnly(t, "it answers for a group through a proxy")
+	t.Parallel()
+	const name = "acc-unserved"
+	scope := "/v1/regions/" + accRegion + "/projects/" + accProject
+	c := newCLIRun(t)
+	other := strings.Replace(replaceableCluster(name+"-other", ""), `"test"`, `"other"`, 1)
+	kept := typedGroup("kept", name+"-kept", "") + other
+	c.write(kept + replaceableCluster(name+"-old", ""))
+	c.destroyOnCleanup()
+	c.must("apply", "-auto-approve")
+	uids := map[string]string{}
+	for _, addr := range []string{clusterAddr, clusterType + ".other", securityGroupType + ".kept"} {
+		uids[addr] = c.heldUID(addr)
+	}
+
+	var down atomic.Bool
+	var refused, deletes atomic.Int64
+	proxyClusterRequests(t, c, nil, func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, scope) {
+			deletes.Add(1)
+		}
+		if !down.Load() || req.Method != http.MethodGet || req.URL.Path != scope+"/networking/security-groups/"+name+"-new" {
+			return false
+		}
+		refused.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+		return true
+	})
+	c.write(kept + typedGroup("new", name+"-new", "") + replaceableCluster(name+"-new", "  security_groups = [\""+name+"-new\"]\n"))
+	c.must("plan", "-out=tfplan")
+	down.Store(true)
+	out, code := c.runCode("apply", "tfplan")
+	down.Store(false)
+	if code != 1 || refused.Load() == 0 || deletes.Load() != 0 {
+		t.Fatalf("apply exited %d after %d refused reads and %d deletes:\n%s", code, refused.Load(), deletes.Load(), out)
+	}
+	mustSay(t, "apply", out, "Could not check whether the cluster can be replaced", "the row stays in state", "Once the platform answers, apply again.")
+	for addr, uid := range uids {
+		if got := c.heldUID(addr); got != uid {
+			t.Errorf("%s has UID %q after the refused apply, want %q", addr, got, uid)
+		}
+	}
+	if got := fakeUID(t, scope+"/compute/clusters/"+name+"-old"); got != uids[clusterAddr] {
+		t.Errorf("the platform has UID %q for the old cluster, want %q", got, uids[clusterAddr])
+	}
+
+	c.must("apply", "-auto-approve")
+	if got := c.heldUID(clusterAddr); got == uids[clusterAddr] || got == "" {
+		t.Errorf("the cluster has UID %q after the second apply, want a new one", got)
+	}
+	awaitFakeGone(t, scope+"/compute/clusters/"+name+"-old")
+	delete(uids, clusterAddr)
+	for addr, uid := range uids {
+		if got := c.heldUID(addr); got != uid {
+			t.Errorf("%s has UID %q after the replacement, want %q", addr, got, uid)
+		}
+	}
+	if c.heldUID(securityGroupType+".new") == "" {
+		t.Error("the new group isn't in state")
+	}
+	c.must("plan", "-detailed-exitcode")
+	c.must("destroy", "-auto-approve")
+	requireNoManagedState(t, c)
+}
+
 // The platform never answers for a group that the replacement needs. The steps
 // in the refusal and in the guide keep the cluster, without another request for
 // that group.

@@ -491,7 +491,11 @@ type waitConfig struct {
 	// and that the same apply can still create.
 	ReferenceWindow  time.Duration
 	OwnedVPCInterval time.Duration
-	Raise            string
+	// OutageLimit is how long a destroy keeps trying in an outage. Zero is longestOutage.
+	OutageLimit time.Duration
+	// Outages is shared by the run's destroys. Without it each has its own.
+	Outages *fullOutages
+	Raise   string
 }
 
 func (s Settings) wait() waitConfig {
@@ -505,6 +509,8 @@ func (s Settings) wait() waitConfig {
 		OwnedVPCWindow:           DefaultOwnedVPCWindow,
 		ReferenceWindow:          DefaultReferenceWindow,
 		OwnedVPCInterval:         DefaultOwnedVPCInterval,
+		OutageLimit:              destroyOutageLimit,
+		Outages:                  new(fullOutages),
 	}
 }
 

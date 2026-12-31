@@ -275,7 +275,7 @@ func TestRotationIdentityMismatchUsesWholeDiagnosticRedaction(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(mismatchWebhookIdentity(tc.requestID))
 			defer server.Close()
-			r := withMeta(&webhookSubscriptionResource{}, testClusterMeta(t, server.URL, time.Minute))
+			r := withMeta(&webhookSubscriptionResource{}, testDirectMeta(t, server.URL, time.Minute))
 			resp := rotateSubscriptionWithSecret(t, r, tc.secret)
 			if len(resp.Diagnostics) != 1 || !resp.Diagnostics.HasError() {
 				t.Fatalf("rotation diagnostics = %q, want one error", diagText(resp.Diagnostics))

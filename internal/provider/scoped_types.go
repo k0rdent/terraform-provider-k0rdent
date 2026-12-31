@@ -21,6 +21,7 @@ type scopedOps[M scopedModel, B any] struct {
 	afterCreateRead     func(ctx context.Context, t clusterTarget, got M) diag.Diagnostics
 	ownedBy, ownedValue string
 	refused             func(ctx context.Context, t clusterTarget, at M, diags *diag.Diagnostics)
+	blockersLeave       func(t clusterTarget, at M) func(context.Context) bool // See deleteRequest.
 	// stops reports whether a replacement must skip deletion. See nameView.
 	stops func(ctx context.Context, req resource.DeleteRequest, diags *diag.Diagnostics) bool
 

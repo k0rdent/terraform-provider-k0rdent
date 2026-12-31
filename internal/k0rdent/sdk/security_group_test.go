@@ -539,13 +539,13 @@ func TestSDKSecurityGroupAttachmentsRequireAnArray(t *testing.T) {
 			}
 			got, err := client.ListSecurityGroupAttachments(t.Context(), "us-texas-1", "demo", "sample", label)
 			if tc.valid {
-				if err != nil || !got.HeldOnlyByVPCs([]string{"vpc"}) {
+				if err != nil || got.Attachments == nil || len(got.Attachments) != 0 {
 					t.Fatalf("empty attachment list returned %+v, %v", got, err)
 				}
 				return
 			}
 			var apiErr *k0rdent.APIError
-			if !errors.As(err, &apiErr) || got.HeldOnlyByVPCs([]string{"vpc"}) {
+			if !errors.As(err, &apiErr) || got.Attachments != nil {
 				t.Fatalf("unreadable attachment list returned %+v, %v", got, err)
 			}
 		})

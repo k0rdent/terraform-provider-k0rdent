@@ -209,6 +209,10 @@ func (a clusterAnswer) readError() error {
 	return answeredWithout(a.response, nameCluster)
 }
 
+func (a clusterAnswer) deleting() bool {
+	return a.cluster != nil && stateString(a.cluster.State) == string(k0rdent.ClusterStateDeleting)
+}
+
 func (a clusterAnswer) snapshot() clusterNow {
 	if a.cluster == nil {
 		return clusterNow{}

@@ -202,20 +202,24 @@ func (d *clusterDelete) destroy(ctx context.Context) {
 		addAPIError(diags, opDeleteCluster, nil, nil, err)
 		return
 	}
-	ctx = watchDeleteAnswers(ctx, path)
+	ctx = watchDeleteAnswers(ctx, path, r.meta.Wait.outage())
 	if !d.start(ctx) {
+		// A delete whose answer was lost can have worked by the next read.
+		if deleteReachOf(ctx) != deleteUnsent && !diags.HasError() {
+			r.meta.freed.add(d.freed)
+		}
 		return
 	}
 	err = r.waitForDeleted(ctx, h)
-	if err == nil || errors.Is(err, errHeldClusterGone) {
+	var another anotherObject
+	gone := err == nil || errors.As(err, &another)
+	if gone {
 		r.meta.freed.add(d.freed)
 	}
-	var another anotherObject
 	switch {
-	case errors.Is(err, errHeldClusterGone):
-	case err == nil, errors.As(err, &another):
-		clusterStates.reportDeleteWait(diags, err)
+	case gone:
+		clusterStates.reportDeleteWait(ctx, diags, err)
 	default:
-		reportDeleteOutcome(ctx, diags, nameCluster, err, func() { clusterStates.reportDeleteWait(diags, err) })
+		reportDeleteOutcome(ctx, diags, nameCluster, err, func() { clusterStates.reportDeleteWait(ctx, diags, err) })
 	}
 }

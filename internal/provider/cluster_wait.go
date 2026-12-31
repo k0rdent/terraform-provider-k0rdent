@@ -103,7 +103,8 @@ func (r *clusterResource) waitForDeleted(ctx context.Context, h heldCluster) err
 		a := h.get(ctx)
 		switch a.kind {
 		case clusterAnother:
-			return nil, a.response, a.raw, errHeldClusterGone
+			return nil, a.response, a.raw, anotherObject{kind: nameCluster, id: h.id,
+				held: h.uid, now: a.uid, deleting: a.deleting()}
 		case clusterNoUID:
 			return nil, a.response, a.raw, errors.New("the cluster delete read returned no UID, so the recorded UID can't be confirmed")
 		case clusterSame, clusterUnbound:
@@ -131,5 +132,3 @@ func (f *eventFollower) explainWait(ctx context.Context, err error, failed bool,
 	}
 	return namesExecution(err, execution)
 }
-
-var errHeldClusterGone = errors.New("the held cluster is gone")

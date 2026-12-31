@@ -94,10 +94,10 @@ func (r *vpcSecurityGroupsResource) sendBinding(ctx context.Context, at bindingV
 	}
 }
 
-func reportBindingWriteError(diags *diag.Diagnostics, err error, vpc string) bool {
+func reportBindingWriteError(ctx context.Context, diags *diag.Diagnostics, err error, vpc string) bool {
 	var another anotherObject
 	if errors.As(err, &another) {
-		another.report(diags)
+		another.report(ctx, diags)
 		return true
 	}
 	var changed changedBindingError

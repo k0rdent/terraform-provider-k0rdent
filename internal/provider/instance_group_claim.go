@@ -79,7 +79,7 @@ func (c groupClaim) finish(ctx context.Context, made createdAs) diag.Diagnostics
 	resp := &resource.UpdateResponse{State: c.state, Diagnostics: ds}
 	update := scopedUpdate[instanceGroupModel]{ctx: ctx, plan: c.plan, prior: prior, observed: prior, target: c.target, metadata: md, changed: changed}
 	held := c.r.group(c.target, deleteIdentity{id: made.id, uid: made.uid})
-	groupUpdate{scopedUpdate: update, group: held, resp: resp}.updateGroupSizeAndMetadata()
+	groupUpdate{scopedUpdate: update, group: held, resp: resp, takeover: true}.updateGroupSizeAndMetadata()
 	if resp.Diagnostics.HasError() {
 		warnClaimRetry(&resp.Diagnostics)
 		return resp.Diagnostics

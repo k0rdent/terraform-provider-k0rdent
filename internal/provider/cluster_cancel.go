@@ -72,8 +72,17 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, record createRecord,
 			busyUntaintAdvice(record.recoversUnattended(onCreate)))))
 }
 
+func (d *clusterDelete) readThroughOutage(ctx context.Context) (now clusterNow, err error) {
+	err = outlastReads(ctx, func() error {
+		var readErr error
+		now, readErr = d.read(ctx)
+		return readErr
+	})
+	return now, err
+}
+
 func (d *clusterDelete) awaitOperation(ctx context.Context, now clusterNow) bool {
-	r, id, read, waited, keep, diags := d.r, d.h.id, d.read, d.waits, d.keep, d.diags
+	r, id, read, waited, keep, diags := d.r, d.h.id, d.readThroughOutage, d.waits, d.keep, d.diags
 	const summary = "The cluster's operation did not finish before the destroy timed out"
 	advice := awaitTimedOutAdvice(string(now.state), keep)
 	if waited > 0 {
@@ -117,7 +126,7 @@ func cancelAfterConflict(now, again clusterNow, readErr error) destroyCancelNext
 }
 
 func (d *clusterDelete) cancelOperation(ctx context.Context, now clusterNow) bool {
-	r, target, id, read, diags := d.r, d.h.target, d.h.id, d.read, d.diags
+	r, target, id, read, diags := d.r, d.h.target, d.h.id, d.readThroughOutage, d.diags
 	fields := map[string]any{nameCluster: id, nameState: string(now.state), nameExecution: now.execution}
 	tflog.Info(ctx, "cancelling the cluster's in-flight operation so that it can be deleted", fields)
 
@@ -292,7 +301,9 @@ type clusterDelete struct {
 	cancelled    bool
 	refused      behavior.Response
 	another      string
-	gone         bool
+	// anotherDeleting reports that the platform is deleting that other cluster.
+	anotherDeleting bool
+	gone            bool
 	// freed is what the cluster gives back once it's gone.
 	freed freedCapacity
 }

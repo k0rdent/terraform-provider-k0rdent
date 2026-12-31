@@ -3,6 +3,7 @@ package provider
 import (
 	"cmp"
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 
@@ -226,14 +227,48 @@ func (r *instanceGroupResource) Delete(ctx context.Context, req resource.DeleteR
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at instanceGroupModel) (string, error) {
 		return deleteRequestPath(k0rdent.NewDeleteInstanceGroupRequest(deleteRequestOrigin(r.meta.Endpoint), t.region, t.project, at.ID.ValueString()))
 	}, scopedDelete(func(ctx context.Context, t clusterTarget, at instanceGroupModel) (behavior.Response, error) {
-		sent = &freedCapacity{kind: nameInstanceGroup, region: t.region, project: t.project, amounts: at.freedAmounts(ctx)}
-		return managedWrite(ctx, func(ctx context.Context) (behavior.Response, error) {
+		ctx = r.recheckTakeoverRelease(ctx, req.Private, at)
+		answer, err := managedDelete(ctx, func(ctx context.Context) (behavior.Response, error) {
 			return r.meta.instanceGroupScope().Client.DeleteInstanceGroup(ctx, t.region, t.project, at.ID.ValueString())
 		})
+		// The check before the DELETE can stop it, and then this run freed nothing.
+		if deleteReachOf(ctx) != deleteUnsent || errors.Is(err, errDeleteUnderWay) {
+			sent = &freedCapacity{kind: nameInstanceGroup, region: t.region, project: t.project, amounts: at.freedAmounts(ctx)}
+		}
+		return answer, err
 	}))
 	if sent != nil && !resp.Diagnostics.HasError() {
 		r.meta.freed.add(*sent)
 	}
+}
+
+// Check after the delete's ownership read, as close to the wire as possible.
+// The platform has no delete condition that refers to a different group.
+func (r *instanceGroupResource) recheckTakeoverRelease(ctx context.Context, private privateState, at instanceGroupModel) context.Context {
+	mark, replacing := replacementKey.get(ctx, private)
+	if !replacing || len(mark.Releases) == 0 {
+		return ctx
+	}
+	permit := ctx.Value(permitKey{})
+	return withPermit(ctx, func(ctx context.Context) error {
+		own := context.WithValue(ctx, permitKey{}, permit)
+		if err := ownershipGate(own); err != nil {
+			return err
+		}
+		_, why, err := r.names().occupied(ctx, mark, cmp.Or(heldUID(ctx, private), at.UID.ValueString()))
+		if err != nil {
+			return err
+		}
+		if !why.none() {
+			advice := "The old instance group stays in state. After fixing the problem, run `terraform apply` again."
+			if deleteReachOf(ctx) == deleteMayHaveRun {
+				advice = "The old instance group may already be deleting. Run `terraform plan` to refresh its status before applying again."
+			}
+			return errors.New(why.Detail + "\n\n" + advice + " To delete it instead, run `terraform destroy`.")
+		}
+		// The destination reads must not replace the final ownership check.
+		return ownershipGate(own)
+	})
 }
 
 func (r *instanceGroupResource) ops() scopedOps[instanceGroupModel, instancegroup.Group] {

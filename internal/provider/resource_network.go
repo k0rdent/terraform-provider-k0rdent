@@ -167,7 +167,7 @@ func (r *networkResource) Delete(ctx context.Context, req resource.DeleteRequest
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at networkModel) (string, error) {
 		return deleteRequestPath(k0rdent.NewDeleteNetworkRequest(deleteRequestOrigin(r.meta.Endpoint), t.region, t.project, at.ID.ValueString()))
 	}, scopedDelete(func(ctx context.Context, t clusterTarget, at networkModel) (behavior.Response, error) {
-		return managedWrite(ctx, func(ctx context.Context) (behavior.Response, error) {
+		return managedDelete(ctx, func(ctx context.Context) (behavior.Response, error) {
 			return r.meta.networkScope().Client.DeleteNetwork(ctx, t.region, t.project, at.ID.ValueString())
 		})
 	}))
@@ -177,6 +177,9 @@ func (r *networkResource) ops() scopedOps[networkModel, networkView] {
 	return scopedOps[networkModel, networkView]{
 		meta: r.meta, states: networkStates, provisioning: networkProvisioning, ownedBy: nameClusterID, addressed: r.names().addressedKind, stops: r.names().stops,
 		reader: func(t clusterTarget, at networkModel) stateRead[networkView] { return r.reader(t, at.ID.ValueString()) },
+		blockersLeave: func(t clusterTarget, at networkModel) func(context.Context) bool {
+			return subnetsLeave(r.meta, t, at.ID.ValueString())
+		},
 		read: func(ctx context.Context, t clusterTarget, at, prior networkModel) (networkModel, bool, diag.Diagnostics) {
 			got, found, ds := r.read(ctx, t, at.ID.ValueString(), prior)
 			if found && !ds.HasError() {

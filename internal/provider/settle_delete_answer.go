@@ -70,7 +70,7 @@ func reportLostDelete(ctx context.Context, diags *diag.Diagnostics, kind string,
 		outcome = unansweredDelete{fmt.Errorf("%v; earlier attempts had unknown outcomes: %s%s",
 			withoutInlineRequestID(outcome), strings.Join(earlier, ", "), ids)}
 	}
-	addUnansweredDelete(diags, kind, outcome)
+	addLostDelete(diags, kind, outageSummary(ctx, kind), outcome)
 	return true
 }
 
@@ -93,6 +93,10 @@ func deleteAnswerError(resp *http.Response, raw []byte, err error) error {
 }
 
 func addUnansweredDelete(diags *diag.Diagnostics, kind string, answer error) {
+	addLostDelete(diags, kind, "", answer)
+}
+
+func addLostDelete(diags *diag.Diagnostics, kind, tries string, answer error) {
 	outcome := fmt.Sprintf("The platform didn't say whether it took the delete, so the %s may or may not be deleting", kind)
 	if stopped := (resendStopped{}); errors.As(answer, &stopped) {
 		attempt, id := k0rdent.RequestFailureIDs(answer)
@@ -108,6 +112,6 @@ func addUnansweredDelete(diags *diag.Diagnostics, kind string, answer error) {
 	} else if !errors.Is(answer, k0rdent.ErrTokenMint) && gatewayOrDrop(nil, answer) {
 		answer = requestIncompleteError{answer}
 	}
-	advice := fmt.Sprintf("%s, and the %s stays in state. %s", outcome, kind, deleteCommandAdvice)
+	advice := fmt.Sprintf("%s, and the %s stays in state. %s%s", outcome, kind, tries, deleteCommandAdvice)
 	addAdvisedError(diags, "Could not delete the "+kind, advice, answer)
 }

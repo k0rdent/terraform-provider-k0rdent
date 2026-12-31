@@ -420,7 +420,7 @@ func TestSecurityGroupDeleteConflictWithoutAttachments(t *testing.T) {
 	run := c.destroy(t, func(_, _ int) deleteView {
 		return deleteView{uid: heldDeleteUID, state: "active"}
 	}, always(http.StatusConflict))
-	run.checkKeptSaying(t, 1, "CONFLICT_IN_USE", "still attached", "creating or updating")
+	run.checkKeptSaying(t, 2, "CONFLICT_IN_USE", "still attached", "creating or updating")
 	var details []string
 	for _, d := range run.resp.Diagnostics {
 		details = append(details, d.Detail)

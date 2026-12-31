@@ -189,9 +189,18 @@ func testTransport(t *testing.T) *http.Transport {
 	return tr
 }
 
+// sendOnce is the provider's retry layer without retries. The check before a
+// DELETE runs there, so a client that destroys needs it.
+func sendOnce(base http.RoundTripper) rateLimitTransport {
+	once := newRateLimitTransport(base)
+	once.retries = 0
+	return once
+}
+
 func testHandlerClient(t *testing.T, handler http.Handler) *k0rdent.ClientWithResponses {
 	t.Helper()
-	client, err := k0rdent.NewClientWithResponses("http://127.0.0.1", k0rdent.WithHTTPClient(doerFunc(answerInProcess(handler))))
+	once := sendOnce(retryTransportFunc(answerInProcess(handler)))
+	client, err := k0rdent.NewClientWithResponses("http://127.0.0.1", k0rdent.WithHTTPClient(doerFunc(once.RoundTrip)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +238,7 @@ func answerInProcess(handler http.Handler) func(*http.Request) (*http.Response, 
 
 func testClusterMeta(t *testing.T, endpoint string, timeout time.Duration) *Meta {
 	t.Helper()
-	client, err := k0rdent.New(endpoint, k0rdent.WithTransport(testTransport(t)))
+	client, err := k0rdent.New(endpoint, k0rdent.WithTransport(sendOnce(testTransport(t))))
 	if err != nil {
 		t.Fatalf("new test client: %v", err)
 	}
@@ -237,6 +246,19 @@ func testClusterMeta(t *testing.T, endpoint string, timeout time.Duration) *Meta
 		Client: client, Endpoint: endpoint, Region: "test", Project: "test",
 		Wait: waitConfig{Timeout: timeout, Interval: time.Microsecond},
 	}
+}
+
+// testDirectMeta sends without the retry layer, which adds an operation id to
+// every error. Its messages hold only what the platform answered.
+func testDirectMeta(t *testing.T, endpoint string, timeout time.Duration) *Meta {
+	t.Helper()
+	client, err := k0rdent.New(endpoint, k0rdent.WithTransport(testTransport(t)))
+	if err != nil {
+		t.Fatalf("new test client: %v", err)
+	}
+	meta := testClusterMeta(t, endpoint, timeout)
+	meta.Client = client
+	return meta
 }
 
 // testClusterState builds a cluster object with every attribute null but id and

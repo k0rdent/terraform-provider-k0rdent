@@ -171,6 +171,7 @@ requests:
   (repeated)
   DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> held
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend -> 200
+  (repeated)
 output:
   planned_change k0rdent_kubernetes_cluster.test replace cannot_update
   error [] Could not delete the cluster

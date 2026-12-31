@@ -224,7 +224,25 @@ func warnKeptHosts(kept releasedHosts, diags *diag.Diagnostics) {
 // scale records whether a send got no answer.
 func (g heldGroup) releaseHosts(ctx context.Context, release releasedHosts, want map[string]int64, scale *groupScaleAttempt) error {
 	ids := sortedKeys(release)
-	scale.fits = func(group *instancegroup.Group) error { return release.fits(group, want) }
+	scale.fits = func(ctx context.Context, group *instancegroup.Group) error {
+		if err := release.fits(group, want); err != nil {
+			return err
+		}
+		present, err := g.presentHosts(ctx, group, release.pools())
+		if err != nil {
+			return err
+		}
+		if err = present.checkIdle(); err != nil {
+			return err
+		}
+		// A release can land while listing hosts. Check the pool counts again
+		// so this request can't take the pool below its planned size.
+		group, err = g.scaleTarget(ctx)
+		if err != nil {
+			return err
+		}
+		return release.fits(group, want)
+	}
 	if err := g.sendScale(ctx, k0rdent.InstanceGroupScaleRequest{InstancesToDelete: &ids}, scale); err != nil && !errors.Is(err, errReleaseReached) {
 		return err
 	}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -19,7 +18,7 @@ import (
 func (d *clusterDelete) start(ctx context.Context) bool {
 	h := d.h
 	d.read = h.nowReader(d.observe)
-	defer d.reportAnother()
+	defer d.reportAnother(ctx)
 	ctx = h.withResendConfirm(ctx, d.read, "the cluster under the id isn't the one this state holds")
 	if next := d.preread(ctx); next != deleteNextAsk {
 		return next == deleteNextWait
@@ -49,7 +48,7 @@ func (d *clusterDelete) observe(_ context.Context, a clusterAnswer) (clusterNow,
 	}
 	switch a.kind {
 	case clusterAnother:
-		d.another = a.uid
+		d.another, d.anotherDeleting = a.uid, a.deleting()
 		return clusterNow{another: d.another}, nil
 	case clusterNoUID:
 		return clusterNow{}, errors.New("the cluster read returned no UID, so the recorded UID can't be confirmed. Plan again before deleting it")
@@ -57,14 +56,14 @@ func (d *clusterDelete) observe(_ context.Context, a clusterAnswer) (clusterNow,
 	return now, nil
 }
 
-func (d *clusterDelete) reportAnother() {
+func (d *clusterDelete) reportAnother(ctx context.Context) {
 	if d.another != "" {
-		addAnotherObjectAtDestroy(d.diags, nameCluster, d.h.id, d.h.uid, d.another)
+		anotherObject{kind: nameCluster, id: d.h.id, held: d.h.uid, now: d.another, deleting: d.anotherDeleting}.report(ctx, d.diags)
 	}
 }
 
 func (d *clusterDelete) preread(ctx context.Context) deleteNext {
-	now, err := d.read(ctx)
+	now, err := d.readThroughOutage(ctx)
 	switch {
 	case err != nil && d.h.uid != "":
 		addWaitError(d.diags, "Could not read the cluster before deleting it", err)
@@ -134,7 +133,7 @@ func (d *clusterDelete) earlierRefusal() string {
 }
 
 func (d *clusterDelete) send(ctx context.Context) deleteNext {
-	answer, sendErr := managedWrite(ctx, func(ctx context.Context) (behavior.Response, error) {
+	answer, sendErr := managedDelete(ctx, func(ctx context.Context) (behavior.Response, error) {
 		return d.r.meta.clusterScope().Client.DeleteCluster(ctx, d.h.target.region, d.h.target.project, d.h.id)
 	})
 	if errors.Is(sendErr, errDeleteUnderWay) {
@@ -190,16 +189,10 @@ func (d *clusterDelete) confirmUnanswered(ctx context.Context, answer *http.Resp
 		return deleteNextStop, true
 	case current.state == k0rdent.ClusterStateDeleting:
 		return deleteNextWait, true
-	case settled && d.asked+1 < maxDeleteAsks:
-		if d.pauseUnanswered(ctx, answer) != nil {
-			return deleteNextStop, false
-		}
-		d.asked++
-		return deleteNextAsk, true
 	case settled:
 		detail := fmt.Sprintf("The platform didn't say whether it "+
-			"took the delete, %d times, and the cluster still reads `%s` under the UID this state holds. "+
-			"Nothing more was sent. %s", maxDeleteAsks, current.state, deleteCommandAdvice)
+			"took the delete, and the cluster still reads `%s` under the UID this state holds. %s%s",
+			current.state, outageSummary(ctx, nameCluster), deleteCommandAdvice)
 		if err == nil {
 			err = k0rdent.CheckResponse(answer, raw)
 		}
@@ -209,28 +202,8 @@ func (d *clusterDelete) confirmUnanswered(ctx context.Context, answer *http.Resp
 	return deleteNextStop, false
 }
 
-// pauseUnanswered gives the gateway time to recover, so a short outage doesn't
-// use up every ask. The next send reads the cluster again first. Half of the
-// time left stays for that send and its answer, so a Retry-After beyond it isn't
-// waited out.
-func (d *clusterDelete) pauseUnanswered(ctx context.Context, answer *http.Response) error {
-	pause, after := backoffCeiling(d.r.meta.Wait, d.asked, time.Minute), time.Duration(0)
-	if answer != nil {
-		after, _ = retryAfter(answer.Header, time.Now())
-	}
-	if deadline, bounded := ctx.Deadline(); bounded {
-		half := time.Until(deadline) / 2
-		if after > half {
-			after = 0
-		}
-		pause = min(pause, half)
-	}
-	pause = max(pause, after)
-	return sleepOrCancel(ctx, pause)
-}
-
 func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
-	current, err := d.read(ctx)
+	current, err := d.readThroughOutage(ctx)
 	if err != nil {
 		reportDeleteOutcome(ctx, d.diags, nameCluster, err, func() {
 			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
@@ -250,15 +223,10 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	case deleteWaits:
 		return deleteNextWait
 	case deleteAsksAgain:
-		if !refusalClears(d.refused.HTTP, d.refused.Body) {
-			d.asked++
-			break
-		}
-		if pauseRefusedDelete(ctx, d.r.meta.Wait, d.waits, d.refused.HTTP) != nil {
+		if !d.mayAskAgain(ctx) {
 			d.reportRefused(ctx)
 			return deleteNextStop
 		}
-		d.waits++
 	case deleteGivesUp:
 		d.reportRefused(ctx)
 		return deleteNextStop
@@ -283,7 +251,29 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	return deleteNextAsk
 }
 
-const maxDeleteAsks = 3
+// mayAskAgain counts a refused delete. A refusal that clears by itself is waited
+// out, and any other one gets a limited number of tries.
+func (d *clusterDelete) mayAskAgain(ctx context.Context) bool {
+	if !refusalClears(d.refused.HTTP, d.refused.Body) {
+		d.asked++
+		return d.asked+d.unanswered(ctx) < maxDeleteAsks
+	}
+	if pauseRefusedDelete(ctx, d.r.meta.Wait, d.waits, d.refused.HTTP) != nil {
+		return false
+	}
+	d.waits++
+	return true
+}
+
+// unanswered counts the deletes that went out under a held UID without an answer.
+// The platform may have counted them, so a refusal after them gets fewer tries.
+func (d *clusterDelete) unanswered(ctx context.Context) int {
+	seen, ok := ctx.Value(deleteAnswersKey{}).(*deleteAnswers)
+	if !ok || d.h.uid == "" {
+		return 0
+	}
+	return seen.unanswered()
+}
 
 const summaryClusterNotDeleted = "Could not delete the cluster"
 

@@ -142,15 +142,11 @@ func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteR
 		return deleteRequestPath(k0rdent.NewDeleteSecurityGroupRequest(deleteRequestOrigin(r.meta.Endpoint), t.region, t.project, at.ID.ValueString()))
 	}, func(t clusterTarget, at securityGroupModel) func(context.Context) (*http.Response, []byte, error) {
 		id := at.ID.ValueString()
-		send := func(ctx context.Context) (*http.Response, []byte, error) {
-			return rawWriteResult(managedWrite(ctx, func(ctx context.Context) (network.Response[struct{}], error) {
+		return releasedByHolders(r.meta, t, id, func(ctx context.Context) (*http.Response, []byte, error) {
+			return rawWriteResult(managedDelete(ctx, func(ctx context.Context) (network.Response[struct{}], error) {
 				return r.meta.networkScope().Client.DeleteSecurityGroup(ctx, t.region, t.project, id)
 			}))
-		}
-		if len(vpcBindingsOf(r.meta).leftHolding(t, id)) > 0 {
-			send = releasedByLeftVPCs(r.meta, t, id, send)
-		}
-		return send
+		})
 	})
 }
 

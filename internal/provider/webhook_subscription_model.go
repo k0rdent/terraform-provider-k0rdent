@@ -53,14 +53,6 @@ func (r *webhookSubscriptionResource) read(ctx context.Context, held webhookSubs
 	return out, true
 }
 
-// Carry the original list diagnostics through the write permit's error return.
-type webhookListError struct{ diags diag.Diagnostics }
-
-func (e webhookListError) Error() string {
-	d := e.diags.Errors()[0]
-	return d.Summary() + ": " + d.Detail()
-}
-
 func observedWebhookSubscriptionState(ctx context.Context, row webhook.Subscription, prior webhookSubscriptionModel) (webhookSubscriptionModel, diag.Diagnostics) {
 	fields, diags := webhookSubscriptionFieldsFrom(ctx, row)
 	out := webhookSubscriptionModel{

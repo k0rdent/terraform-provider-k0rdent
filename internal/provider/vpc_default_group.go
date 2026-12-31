@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -83,46 +82,4 @@ func warnLeftBound(diags *diag.Diagnostics, vpc string, groups []string) {
 			"those groups in this run waits for the VPC to go.",
 			vpc, noDefaultGroupWhy, groupList(groups), vpc)),
 	)
-}
-
-func releasedByLeftVPCs(meta *Meta, target clusterTarget, group string, send func(context.Context) (*http.Response, []byte, error)) func(context.Context) (*http.Response, []byte, error) {
-	return func(ctx context.Context) (*http.Response, []byte, error) {
-		var resp *http.Response
-		var body []byte
-		var sendErr error
-		left := vpcBindingsOf(meta).leftHolding(target, group)
-		what := fmt.Sprintf("the teardown of the cluster or instance group that owns the VPC %s, "+
-			"which holds the group until it's deleted because it has no default group to fall back to",
-			strings.Join(left, ", "))
-		waited := false
-		waitErr := waitFor(ctx, meta.Wait, what, func(ctx context.Context) (bool, error) {
-			if err := confirmHeldWrite(ctx); err != nil {
-				return false, err
-			}
-			resp, body, sendErr = send(ctx)
-			refusedByLeft := sendErr == nil && resp != nil && resp.StatusCode == http.StatusConflict &&
-				heldOnlyBy(ctx, meta, target, group, left)
-			if !refusedByLeft {
-				return true, nil
-			}
-			if !waited {
-				waited = true
-				tflog.Info(ctx, "the security group is held by a VPC this destroy left it on, so the "+
-					"delete is sent again once that VPC goes", map[string]any{"group": group, "vpcs": left})
-			}
-			return false, nil
-		})
-		if waitErr != nil {
-			return nil, nil, waitErr
-		}
-		return resp, body, sendErr
-	}
-}
-
-func heldOnlyBy(ctx context.Context, meta *Meta, target clusterTarget, group string, vpcs []string) bool {
-	if len(vpcs) == 0 {
-		return false
-	}
-	got, err := meta.networkScope().Client.ListSecurityGroupAttachments(ctx, target.region, target.project, group)
-	return err == nil && got.HeldOnlyByVPCs(vpcs)
 }

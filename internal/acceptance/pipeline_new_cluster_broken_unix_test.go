@@ -155,12 +155,14 @@ func TestAccNewCluster_AFailedCheckHidesNoOther(t *testing.T) {
 	}
 }
 
-// The first two answers are lost. If the platform refuses the requests that
-// follow, the destroy gets another run.
+// The first two answers are lost. If the platform refuses the request that
+// follows, the destroy gets another run. A 503 refuses nothing, so the destroy
+// goes on after it.
 func TestAccNewCluster_ARealRefusalGetsOneMoreDestroy(t *testing.T) {
 	fakeOnly(t, "it answers for the platform")
 	t.Parallel()
-	// The transport sends once and retries a 503 six times.
+	// The transport sends once and retries a 503 six times. The platform is back
+	// for the send after that, which the same destroy still makes.
 	const unavailableAsks = 7
 	for _, tc := range []struct {
 		name    string
@@ -214,8 +216,8 @@ func TestAccNewCluster_ARealRefusalGetsOneMoreDestroy(t *testing.T) {
 			if got := asked.Load(); got == 0 || tc.busy != 0 && got != 2 {
 				t.Errorf("the platform saw %d deletes, want at least one, and only two if it named a time", got)
 			}
-			if got := asked.Load(); tc.status == http.StatusServiceUnavailable && (firstCode != 1 || got != unavailableAsks+1) {
-				t.Errorf("the first destroy exited %d and the platform saw %d deletes, want exit 1 and %d deletes", firstCode, got, unavailableAsks+1)
+			if got := asked.Load(); tc.status == http.StatusServiceUnavailable && (firstCode != 0 || got != unavailableAsks+1) {
+				t.Errorf("the first destroy exited %d and the platform saw %d deletes, want exit 0 and %d deletes", firstCode, got, unavailableAsks+1)
 			}
 		})
 	}

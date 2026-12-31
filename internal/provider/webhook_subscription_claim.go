@@ -310,11 +310,11 @@ func (r *webhookSubscriptionResource) rotateSecret(ctx context.Context, state we
 // This endpoint only lists subscriptions. Never use the shared memo here.
 func (r *webhookSubscriptionResource) webhookPermit(ctx context.Context, state webhookSubscriptionModel) context.Context {
 	return withPermit(ctx, func(ctx context.Context) error {
-		rows, d := listWebhookSubscriptions(ctx, r.meta)
-		if d.HasError() {
-			return webhookListError{d}
+		rows, failed := askWebhookSubscriptions(ctx, r.meta)
+		if failed.diags.HasError() {
+			return failed
 		}
-		if _, ok := rows.ByID(state.ID.ValueString()); !ok {
+		if _, ok := rows.Identified().ByID(state.ID.ValueString()); !ok {
 			return errDeleteTargetGone
 		}
 		return nil

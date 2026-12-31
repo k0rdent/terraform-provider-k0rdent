@@ -124,6 +124,9 @@ func reads(bodies ...*widget) stateRead[widget] {
 
 var quickWait = waitConfig{Timeout: time.Second, Interval: time.Microsecond}
 
+// noOutageWait is quickWait for a destroy that reports an outage at once.
+var noOutageWait = waitConfig{Timeout: time.Second, Interval: time.Microsecond, OutageLimit: time.Nanosecond}
+
 func TestAwaitSettledPollsUntilTheTableSaysDone(t *testing.T) {
 	t.Parallel()
 	creating, active := widgetIn("creating"), widget{state: widgetIn("active").state, ready: true}
@@ -327,7 +330,7 @@ func TestStartDeleteRecordsItsTargetPath(t *testing.T) {
 }
 
 func TestUnansweredDeleteKeepsTransportErrorLead(t *testing.T) {
-	ctx := watchDeleteAnswers(context.Background(), "/widgets/w")
+	ctx := watchDeleteAnswers(context.Background(), "/widgets/w", outageWait{})
 	req := httptest.NewRequest(http.MethodDelete, "http://x/widgets/w", nil)
 	drop := fmt.Errorf(`Delete "http://x/widgets/w": %w`, io.EOF)
 	noteDeleteAnswer(ctx, req, nil, drop)
@@ -614,8 +617,10 @@ type lostDeleteCase struct {
 	firstLine         string
 	exactText         string
 	correlationMethod string
-	want              lostDeleteWant
-	heldWant          *lostDeleteWant
+	// outage marks answers that stay lost. The destroy reports them at once.
+	outage   bool
+	want     lostDeleteWant
+	heldWant *lostDeleteWant
 }
 
 func (c lostDeleteCase) wanted(held bool) lostDeleteWant {
@@ -749,9 +754,9 @@ func lostDeleteAdvice(kind string) string {
 		"and the %s stays in state. %s", kind, kind, retryDeleteCommandAdvice)
 }
 
-func repeatedClusterDeleteAdvice(state string) string {
-	return fmt.Sprintf("The platform didn't say whether it took the delete, %d times, and the cluster still reads `%s` "+
-		"under the UID this state holds. Nothing more was sent. %s", maxDeleteAsks, state, retryDeleteCommandAdvice)
+func lostClusterDeleteAdvice(state string) string {
+	return fmt.Sprintf("The platform didn't say whether it took the delete, and the cluster still reads `%s` "+
+		"under the UID this state holds. %s", state, retryDeleteCommandAdvice)
 }
 
 func checkLostDeleteText(t *testing.T, c lostDeleteCase, text string) {
@@ -824,7 +829,7 @@ func TestOnlyTheTargetDeleteCounts(t *testing.T) {
 		{name: "same-prefix sibling DELETE", method: http.MethodDelete, path: "/widgets/w2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := watchDeleteAnswers(context.Background(), "/widgets/w")
+			ctx := watchDeleteAnswers(context.Background(), "/widgets/w", outageWait{})
 			req := httptest.NewRequest(tc.method, "http://x"+tc.path, nil)
 			noteDeleteAnswer(ctx, req, &http.Response{StatusCode: http.StatusBadGateway, Status: "502 Bad Gateway"}, nil)
 			_, lost := lostDeleteAnswers(ctx, false)
@@ -873,7 +878,7 @@ func TestLostDeleteAdvice(t *testing.T) {
 			heldWant: &lostDeleteWant{deleteErred, 0, "Could not read the widget before deleting it\nGet \"http://x/w\": unexpected EOF\n"}},
 		{name: "502,409 then another object", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readsAnother},
 			want:     lostDeleteWant{deleteMayHaveLanded, 2, ""},
-			heldWant: &lostDeleteWant{deleteFoundAnother, 2, "The widget \"w\" is another widget now\nThis state's widget \"w\" has uid 11111111-1111-4111-8111-111111111111. The platform's widget under that id has uid 22222222-2222-4222-8222-222222222222, so the one this state was for was deleted, and another was created under the same id. The destroy sent nothing to it and dropped this state's widget, so the other one is still there.\n"}},
+			heldWant: &lostDeleteWant{deleteFoundAnother, 2, "The widget \"w\" is another widget now\nThis state's widget \"w\" has uid 11111111-1111-4111-8111-111111111111. The platform's widget under that id has uid 22222222-2222-4222-8222-222222222222, so the one this state was for was deleted, and another was created under the same id. The destroy had already sent a delete when it found the other one. The last read didn't show the other one being deleted. The destroy dropped this state's widget and sent nothing more.\n"}},
 		{name: "502,409inuse then busy forever", deletes: []scriptedDelete{answered(502), inUse}, final: []scriptedRead{readsIn("updating")},
 			want: lostDeleteWant{deleteMayHaveLanded, 2, ""}},
 		{name: "502,409inuse then busy then failed read", deletes: []scriptedDelete{answered(502), inUse}, final: []scriptedRead{readsIn("updating"), readFails},
@@ -895,7 +900,7 @@ func TestLostDeleteAdvice(t *testing.T) {
 			want: lostDeleteWant{deleteMayHaveLanded, 2, ""}},
 		{name: "502,409inuse then busy then another", deletes: []scriptedDelete{answered(502), inUse}, final: []scriptedRead{readsIn("updating"), readsAnother},
 			want:     lostDeleteWant{deleteMayHaveLanded, 3, ""},
-			heldWant: &lostDeleteWant{deleteFoundAnother, 2, "The widget \"w\" is another widget now\nThis state's widget \"w\" has uid 11111111-1111-4111-8111-111111111111. The platform's widget under that id has uid 22222222-2222-4222-8222-222222222222, so the one this state was for was deleted, and another was created under the same id. The destroy sent nothing to it and dropped this state's widget, so the other one is still there.\n"}},
+			heldWant: &lostDeleteWant{deleteFoundAnother, 2, "The widget \"w\" is another widget now\nThis state's widget \"w\" has uid 11111111-1111-4111-8111-111111111111. The platform's widget under that id has uid 22222222-2222-4222-8222-222222222222, so the one this state was for was deleted, and another was created under the same id. The destroy had already sent a delete when it found the other one. The last read didn't show the other one being deleted. The destroy dropped this state's widget and sent nothing more.\n"}},
 		{name: "409inuse alone then busy forever", deletes: []scriptedDelete{inUse}, final: []scriptedRead{readsIn("updating")},
 			want: lostDeleteWant{deleteErred, 1, "The widget's operation did not finish before the destroy stopped waiting\ntimed out waiting for the operation to settle: waited 1s for the widget to finish its operation before it is deleted, which is as long as the timeout allows. It was still `updating` at the last read. The operation may still be running on the platform: the provider never cancels one because it stopped waiting, so read the resource again before assuming it failed. Raise the resource's `timeouts` block, or `operation_timeout` in the provider block, or set K0RDENT_OPERATION_TIMEOUT, if this is normal for your landscape\n\nThe platform doesn't delete the widget while it's `updating`, so the destroy waited for the operation running on it to finish, and the wait ended first. Nothing was deleted, and the widget stays in state. Next: run `terraform destroy` again, which waits for the same operation and then deletes the widget. If the operation routinely takes this long, raise `delete` in the resource's `timeouts` block and apply before destroying, since a destroy reads its timeout from state. That doesn't work for a tainted widget: apply replaces it, and the destroy half of that replacement still reads the old timeout. Nor does it work while the platform deletes a widget that never finished creating: that apply is refused, so run `terraform destroy` again instead. For a tainted widget, run the same command again, using a fresh plan if you applied a saved plan.\n"}},
 		{name: "502,202 then deleting then gone", deletes: []scriptedDelete{answered(502), answered(202)}, final: []scriptedRead{readsIn("deleting"), readGone},
@@ -934,7 +939,7 @@ func runScriptedWidgetDestroy(t *testing.T, s *deleteScript, held bool) (deleteO
 		identity.uid = heldDeleteUID
 	}
 	var diags diag.Diagnostics
-	result := k.destroyTarget(context.Background(), quickWait, deleteRequest{send: scriptedWidgetSend(t, srv.URL)},
+	result := k.destroyTarget(context.Background(), noOutageWait, deleteRequest{send: scriptedWidgetSend(t, srv.URL)},
 		k.deleteTarget(identity, s.readWidget), &diags)
 	text := strings.ReplaceAll(diagText(diags), srv.URL, "http://x")
 	return outcomeOf(diags, result), text

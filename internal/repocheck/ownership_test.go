@@ -66,14 +66,20 @@ func TestManagedWritesRequireOwnershipGate(t *testing.T) {
 }
 
 func checkManagedWrites(t *testing.T, fs *token.FileSet, f *ast.File) int {
-	allowed := map[*ast.SelectorExpr]bool{}
+	// Only managedDelete checks after the token wait, and only for a DELETE.
+	allowed, deletes := map[*ast.SelectorExpr]bool{}, map[*ast.SelectorExpr]bool{}
 	count := 0
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.CallExpr:
 			name, ok := x.Fun.(*ast.Ident)
-			if ok && (name.Name == "managedWrite" || name.Name == "managedExchange") && len(x.Args) == 2 {
-				markManagedReturn(x.Args[1], allowed)
+			if ok && len(x.Args) == 2 {
+				switch name.Name {
+				case "managedWrite", "managedExchange":
+					markManagedReturn(x.Args[1], allowed)
+				case "managedDelete":
+					markManagedReturn(x.Args[1], deletes)
+				}
 			}
 		case *ast.SelectorExpr:
 			if id, ok := x.X.(*ast.Ident); ok && id.Name == "k0rdent" {
@@ -81,7 +87,11 @@ func checkManagedWrites(t *testing.T, fs *token.FileSet, f *ast.File) int {
 			}
 			if managedMethod.MatchString(x.Sel.Name) {
 				count++
-				if !allowed[x] {
+				gate := allowed
+				if strings.HasPrefix(x.Sel.Name, "Delete") {
+					gate = deletes
+				}
+				if !gate[x] {
 					t.Errorf("%s calls %s outside the ownership gate", fs.Position(x.Pos()), x.Sel.Name)
 				}
 			}

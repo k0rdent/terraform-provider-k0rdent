@@ -69,6 +69,8 @@ type anotherObject struct {
 	kind, id, held, now string
 	binding             bool
 	afterDelete         bool
+	// deleting reports that the platform is deleting the other object.
+	deleting bool
 }
 
 func (e anotherObject) Error() string {
@@ -79,7 +81,7 @@ func (e anotherObject) Error() string {
 	return fmt.Sprintf("the platform's %s %q has uid %s, not the uid %s this state holds", e.kind, e.id, e.now, e.held)
 }
 
-func (e anotherObject) report(diags *diag.Diagnostics) {
+func (e anotherObject) report(ctx context.Context, diags *diag.Diagnostics) {
 	switch {
 	case e.now == "":
 		e.reportNoUID(diags)
@@ -89,7 +91,7 @@ func (e anotherObject) report(diags *diag.Diagnostics) {
 				"the other %s's security groups as they are and dropped this binding from state.",
 				e.kind, e.id, e.held, e.kind, e.now, e.kind))
 	default:
-		addAnotherObjectAtDestroy(diags, e.kind, e.id, e.held, e.now)
+		e.reportAtDestroy(diags, deleteReachOf(ctx))
 	}
 }
 
@@ -116,10 +118,10 @@ func (e anotherObject) reportNoUID(diags *diag.Diagnostics) {
 			"which removes it from state and sends nothing.", e.kind, e.id, e.held, e.kind, e.id, undo))
 }
 
-func addDeleteError(diags *diag.Diagnostics, summary string, err error) (dropped bool) {
+func addDeleteError(ctx context.Context, diags *diag.Diagnostics, summary string, err error) (dropped bool) {
 	var another anotherObject
 	if errors.As(err, &another) {
-		another.report(diags)
+		another.report(ctx, diags)
 		return another.now != ""
 	}
 	addWaitError(diags, summary, err)
@@ -135,13 +137,32 @@ func addAnotherObject(diags *diag.Diagnostics, kind, id, was, now string) {
 			kind, id, was, kind, now, kind))
 }
 
-func addAnotherObjectAtDestroy(diags *diag.Diagnostics, kind, id, was, now string) {
-	diags.AddWarning(
-		fmt.Sprintf("The %s %q is another %s now", kind, id, kind),
-		fmt.Sprintf(replacedObjectDetail+"The destroy sent "+
-			"nothing to it and dropped this state's %s, so the other one is still there.",
-			kind, id, was, kind, now, kind),
-	)
+// reportAtDestroy says what this destroy did to the other object. The platform
+// deletes by ID, so a delete sent while the object was being replaced can reach
+// the other one.
+func (e anotherObject) reportAtDestroy(diags *diag.Diagnostics, reach deleteReach) {
+	found := fmt.Sprintf(replacedObjectDetail, e.kind, e.id, e.held, e.kind, e.now)
+	if reach == deleteMayHaveRun && e.deleting {
+		diags.AddError(fmt.Sprintf("The destroy may have deleted another %s under %q", e.kind, e.id),
+			found+fmt.Sprintf("The other one is being deleted now. This destroy sent a delete, and the platform deletes by ID, "+
+				"so that delete probably reached the other one. The resource stays in state.\n\n"+
+				"Check in the console or the CLI what the %s with uid %s was for, and whether it has to be created again. "+
+				deleteCommandAdvice+" It finds that this state's %s is gone and sends no delete to the other one.",
+				e.kind, e.now, e.kind))
+		return
+	}
+	var did string
+	switch {
+	case reach == deleteUnsent:
+		did = "The destroy sent nothing to it and dropped this state's %s, so the other one is still there."
+	case e.deleting:
+		did = "The platform refused the delete this destroy sent, so something else is deleting the other one. " +
+			"The destroy dropped this state's %s."
+	default:
+		did = "The destroy had already sent a delete when it found the other one. The last read didn't show the other one " +
+			"being deleted. The destroy dropped this state's %s and sent nothing more."
+	}
+	diags.AddWarning(fmt.Sprintf("The %s %q is another %s now", e.kind, e.id, e.kind), found+fmt.Sprintf(did, e.kind))
 }
 
 type privateReadWriter interface {

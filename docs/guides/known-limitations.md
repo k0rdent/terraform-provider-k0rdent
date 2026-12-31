@@ -167,10 +167,17 @@ If runs from that address are getting credential refusals, fix the credentials
 before retrying. A token 429 without that header is the gateway's own
 per-address limit.
 
-For ordinary GET, HEAD, PUT and DELETE requests the provider can retry a
-502, 503, 504 or dropped connection. It reports a refused connection at
-once. It retries a token request the same way, since a second one changes
-nothing on the platform. It also retries a token request that gets no answer
+For ordinary GET, HEAD, PUT, and DELETE requests, the provider can retry a
+502, 503, 504, or a dropped connection. A destroy keeps trying through such an
+outage for about ten minutes, or until its `delete` timeout if that's sooner.
+A webhook subscription gets five minutes. Slow answers, and waits that the
+platform asks for with `Retry-After`, can make both longer. Once one object has waited that long and no
+delete of the same kind of object was answered since, the run's other objects of that kind only
+try for one to two minutes each, longer with a `Retry-After`. In that time a cluster's
+delete that got a 502, a 504, or no answer goes out seven times. Before that it goes out three
+times in any case. Both need a `delete` timeout that allows it.
+The provider reports a refused connection at once. It retries a token request
+the same way, since a second one changes nothing on the platform. It also retries a token request that gets no answer
 within 30 seconds or a success answer that isn't complete JSON. It reports a
 refused credential at once. It retries a 503 on other writes only when the API guarantees that
 nothing changed, as for a VPC peering create while its VPC is busy. It
@@ -224,6 +231,16 @@ During a ClusterType upgrade, the provider defers a shrink until after growth
 where the version bounds allow it. A step can still require the shrink first.
 For example, the next version may lower the maximum for one pool before a
 later version raises the maximum for the other.
+
+## Removing a security group and its last attachment
+
+If a cluster or VPC binding used a reference to a security group, the apply
+can attempt the group's delete before updating the attachment. The platform
+then refuses the delete with `409 CONFLICT_IN_USE`.
+
+Keep the security group in the configuration, remove its attachments and apply.
+For example, remove it from the cluster's `security_groups` list. Then
+remove the security group and apply again.
 
 ## A list read while objects are deleted
 

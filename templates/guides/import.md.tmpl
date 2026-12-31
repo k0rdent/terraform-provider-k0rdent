@@ -89,6 +89,19 @@ terraform import 'k0rdent_kubernetes_cluster.training' us-texas-1/cp-production/
 Prefer the `import` block: the adoption shows up in the plan for review. All
 three give the same state.
 
+### After importing a failed object
+
+An import loses the provider's record of a failed create. The platform may
+report the same failure for an interrupted creation and a later edit. The
+next plan can update the imported object in place or replace it, depending on
+the resource and what the platform reports. For example, a security group's
+next apply can resend its rules in place.
+
+Run `terraform plan -out=import-review.tfplan`, then inspect it with
+`terraform show import-review.tfplan`. Verify the object's ID, UID, and status
+in the console or API. Review the planned changes and any replacement before
+applying.
+
 ## Import ids
 
 The short form uses the provider's region and project:

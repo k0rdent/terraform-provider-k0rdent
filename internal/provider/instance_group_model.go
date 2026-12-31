@@ -181,8 +181,9 @@ func instanceGroupPoolsFrom(ctx context.Context, m types.Map, diags *diag.Diagno
 
 type groupUpdate struct {
 	scopedUpdate[instanceGroupModel]
-	group heldGroup
-	resp  *resource.UpdateResponse
+	group    heldGroup
+	resp     *resource.UpdateResponse
+	takeover bool
 }
 
 // freedAmounts is the quota the group gives back once it's gone.
