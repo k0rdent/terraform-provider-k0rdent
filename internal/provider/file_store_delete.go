@@ -35,7 +35,7 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 		addAPIError(&resp.Diagnostics, "delete the file store", nil, nil, err)
 		return
 	}
-	ctx = watchDeleteAnswers(ctx, path)
+	ctx = watchDeleteAnswers(ctx, path, r.meta.Wait.outage())
 	identity := deleteIdentity{id: id, uid: heldUID(ctx, req.Private), at: placeOf(fileStoreStates.name, target, "", id)}
 	if decrease, planned := fileStoreDecreaseKey.get(ctx, req.Private); planned {
 		r.meta.plannedShrinks.keep(identity.at, decrease)
@@ -57,7 +57,7 @@ func (r *fileStoreResource) deleteOwned(ctx context.Context, target clusterTarge
 	owned := fileStoreStates.deleteTarget(identity, r.reader(target, identity.id))
 	live, err := r.awaitDeletable(ctx, owned)
 	if err != nil {
-		addDeleteError(&resp.Diagnostics, "The file store could not be deleted", err)
+		addDeleteError(ctx, &resp.Diagnostics, "The file store could not be deleted", err)
 		return
 	}
 	if live == nil {
@@ -66,7 +66,7 @@ func (r *fileStoreResource) deleteOwned(ctx context.Context, target clusterTarge
 	if stateString(live.State) == fileStoreStates.deleting {
 		tflog.Info(ctx, "the file store is already being deleted, so that delete is waited out rather than sent again",
 			map[string]any{"file_store": id})
-		fileStoreStates.reportDeleteWait(&resp.Diagnostics,
+		fileStoreStates.reportDeleteWait(ctx, &resp.Diagnostics,
 			fileStoreStates.awaitDeleteCurrent(ctx, r.meta.Wait, "the file store to finish deleting", owned.current))
 		return
 	}
@@ -100,11 +100,11 @@ func (r *fileStoreResource) deleteOwned(ctx context.Context, target clusterTarge
 	err = fileStoreStates.awaitDeleteCurrent(ctx, r.meta.Wait, "the file store to finish deleting", owned.current)
 	var another anotherObject
 	if err == nil || errors.As(err, &another) {
-		fileStoreStates.reportDeleteWait(&resp.Diagnostics, err)
+		fileStoreStates.reportDeleteWait(ctx, &resp.Diagnostics, err)
 		return
 	}
 	reportDeleteOutcome(ctx, &resp.Diagnostics, fileStoreStates.name, err, func() {
-		fileStoreStates.reportDeleteWait(&resp.Diagnostics, err)
+		fileStoreStates.reportDeleteWait(ctx, &resp.Diagnostics, err)
 	})
 }
 
@@ -114,16 +114,19 @@ func consumersBlockDelete(fs filestore.FileStore) bool {
 }
 
 func reportFileStoreDelete(ctx context.Context, diags *diag.Diagnostics, err error) (dropped bool) {
+	if replaced, found := replacedObject(err, fileStoreStates.name); found {
+		err = replaced
+	}
 	var another anotherObject
 	if errors.As(err, &another) {
-		return addDeleteError(diags, "Could not delete the file store", err)
+		return addDeleteError(ctx, diags, "Could not delete the file store", err)
 	}
 	reportDeleteAnswer(ctx, diags, fileStoreStates.name, err, func() {
 		if deleteLeftUnanswered(err) {
 			addUnansweredDelete(diags, fileStoreStates.name, err)
 			return
 		}
-		dropped = addDeleteError(diags, "Could not delete the file store", err)
+		dropped = addDeleteError(ctx, diags, "Could not delete the file store", err)
 	})
 	return dropped
 }
@@ -134,7 +137,7 @@ func (r *fileStoreResource) deleteOnceIdle(ctx context.Context, target clusterTa
 	err := awaitAdmitted(ctx, r.meta.Wait, "the file store to accept the delete",
 		func(ctx context.Context) (*http.Response, []byte, error) {
 			return owned.checkThenDelete(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
-				return sdkHTTPResult(managedWrite(ctx, func(ctx context.Context) (behavior.Response, error) {
+				return sdkHTTPResult(managedDelete(ctx, func(ctx context.Context) (behavior.Response, error) {
 					return r.meta.fileStoreScope().Client.DeleteFileStore(ctx, target.region, target.project, owned.identity.id,
 						&k0rdent.DeleteFileStoreParams{})
 				}))
@@ -191,7 +194,7 @@ func (r *fileStoreResource) awaitDeletable(ctx context.Context, owned deleteTarg
 	err := waitFor(ctx, r.meta.Wait, "the file store to settle before it is deleted", func(ctx context.Context) (bool, error) {
 		var gone bool
 		var err error
-		live, gone, err = owned.current(ctx)
+		live, gone, err = outlasting(owned.current)(ctx)
 		if live == nil {
 			return gone, err
 		}

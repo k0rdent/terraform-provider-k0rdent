@@ -86,7 +86,7 @@ func readBindingForDelete(ctx context.Context, watch *vpcapi.BindingWatch, ident
 		return nil
 	}
 	if moved := identity.check(vpcStates.name, uidOf(got.UID)); moved != nil {
-		addDeleteError(diags, "Could not read the VPC before returning it to its default security group", moved)
+		addDeleteError(ctx, diags, "Could not read the VPC before returning it to its default security group", moved)
 		return nil
 	}
 	if phase, _ := got.LifecycleState(); goingAway(phase) {
@@ -142,7 +142,7 @@ func (r *vpcSecurityGroupsResource) restoreDefaultBinding(ctx context.Context, a
 	switch {
 	case errors.Is(sent.answer.err, errDeleteTargetGone):
 		return false, diags
-	case reportBindingWriteError(&diags, sent.answer.err, vpc):
+	case reportBindingWriteError(ctx, &diags, sent.answer.err, vpc):
 		return false, diags
 	case refusedForNoDefault(sent.answer.response, sent.answer.body):
 		r.leaveBound(target, vpc, live, &diags)

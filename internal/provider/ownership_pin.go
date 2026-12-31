@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 var importingKey = privateKey[bool]{"importing", "the explicit import request"}
@@ -124,6 +126,9 @@ func verifyLive[T any](ctx context.Context, p *objectPin, read stateRead[T], all
 		return err
 	}
 	if got == nil {
+		if answer := k0rdent.CheckResponse(response, raw); outageError(answer) {
+			return answer
+		}
 		return errors.New("could not confirm the object before writing. Verify ownership and plan again")
 	}
 	var w wireOwner

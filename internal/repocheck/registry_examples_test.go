@@ -135,3 +135,15 @@ func TestGPUPipelineGuideDistinguishesPoolPlanFromApply(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoveryGuidesDescribeSecurityGroupDetachAndImport(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	requirePageText(t, root, "docs/guides/known-limitations.md",
+		"Keep the security group in the configuration", "remove its attachments and apply",
+		"remove the security group and apply again")
+	requirePageText(t, root, "docs/guides/import.md",
+		"An import loses the provider's record of a failed create",
+		"update the imported object in place or replace it",
+		"terraform plan -out=import-review.tfplan", "terraform show import-review.tfplan")
+}

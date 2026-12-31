@@ -1259,6 +1259,7 @@ type protocolHandlerProvider struct {
 	handler http.Handler
 	t       *testing.T
 	resends bool // Send through the provider's retry layer, with its real backoffs.
+	signsIn bool // Also take a token for each request, as the configured provider does.
 	meta    *Meta
 }
 
@@ -1272,6 +1273,9 @@ func (p *protocolHandlerProvider) Configure(ctx context.Context, req provider.Co
 		meta.Client = testHandlerClient(p.t, p.handler)
 		if p.resends {
 			meta.Client = resendingHandlerClient(p.t, p.handler)
+		}
+		if p.signsIn {
+			meta.Client = signedInClient(p.t, p.handler)
 		}
 		meta.Wait.OwnedVPCWindow = 0
 		p.meta = meta

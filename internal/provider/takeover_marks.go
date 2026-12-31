@@ -254,6 +254,16 @@ func (t *takeovers) pending(held deletedObject) <-chan struct{} {
 	return nil
 }
 
+// deletes reports whether this process is deleting the object.
+func (t *takeovers) deletes(uid string) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.deleting[uid] > 0
+}
+
 func (t *takeovers) underWay(held deletedObject) <-chan struct{} {
 	t.mu.Lock()
 	defer t.mu.Unlock()

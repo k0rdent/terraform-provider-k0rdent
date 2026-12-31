@@ -402,7 +402,7 @@ func (r *subnetResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at subnetModel) (string, error) {
 		return deleteRequestPath(k0rdent.NewDeleteSubnetRequest(deleteRequestOrigin(r.meta.Endpoint), t.region, t.project, at.Network.ValueString(), at.ID.ValueString()))
 	}, scopedDelete(func(ctx context.Context, t clusterTarget, at subnetModel) (behavior.Response, error) {
-		return managedWrite(ctx, func(ctx context.Context) (behavior.Response, error) {
+		return managedDelete(ctx, func(ctx context.Context) (behavior.Response, error) {
 			return r.meta.networkScope().Client.DeleteSubnet(ctx, t.region, t.project, at.Network.ValueString(), at.ID.ValueString())
 		})
 	}))

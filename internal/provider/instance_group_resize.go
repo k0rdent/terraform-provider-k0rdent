@@ -295,13 +295,27 @@ func (u groupUpdate) updateGroupSizeAndMetadata() (synchronous, leftFailed bool)
 	if !u.admitPools(group, want, prior, u.changed || len(names) != 0) {
 		return false, false
 	}
-	// Metadata updates can proceed even if a pool can't reach
-	// its configured size.
+	return u.resizeAndPatchMetadata(group, want, prior, names)
+}
+
+func (u groupUpdate) resizeAndPatchMetadata(group *instancegroup.Group, want, prior map[string]int64, names map[string]string) (synchronous, leftFailed bool) {
+	diags := &u.resp.Diagnostics
+	var resize groupResize
+	// A named release has to be possible before a takeover changes the group.
+	checkBeforePatch := u.takeover && u.changed && len(names) != 0
+	if checkBeforePatch {
+		resize = u.planResizeAfterLateReleases(group, want, prior, names)
+		if diags.HasError() {
+			return false, false
+		}
+	}
 	synchronous, leftFailed = u.patchGroupMetadata(diags)
 	if diags.HasError() {
 		return synchronous, leftFailed
 	}
-	resize := u.planResizeAfterLateReleases(group, want, prior, names)
+	if !checkBeforePatch {
+		resize = u.planResizeAfterLateReleases(group, want, prior, names)
+	}
 	if diags.HasError() {
 		return synchronous, leftFailed
 	}

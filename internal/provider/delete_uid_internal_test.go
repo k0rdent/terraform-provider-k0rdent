@@ -737,7 +737,7 @@ func TestADestroyOfAnObjectWithoutAUIDSaysHowToGoOn(t *testing.T) {
 
 func TestLostUIDNamesRetryCommand(t *testing.T) {
 	var diags diag.Diagnostics
-	anotherObject{kind: "widget", id: "w", held: heldDeleteUID, afterDelete: true}.report(&diags)
+	anotherObject{kind: "widget", id: "w", held: heldDeleteUID, afterDelete: true}.report(t.Context(), &diags)
 	if text := diagText(diags); !strings.Contains(text, "apply` if it came from removing or replacing") ||
 		!strings.Contains(text, "make a new plan and apply it") {
 		t.Fatalf("missing command guidance for a delete requested by apply:\n%s", text)

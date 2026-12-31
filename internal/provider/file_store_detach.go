@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -78,18 +79,17 @@ func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterT
 	busy := newBusyRetry(operationUpdateFileStore, r.meta.Wait, dependsOn(fmt.Sprintf("the file store %q", id),
 		owned.read, fileStoreStates.state, string(k0rdent.FileStoreStateCreating)))
 	detached, answer, waitErr := sendSDKUntilSettled(ctx, busy, func(ctx context.Context) (filestore.FileStore, behavior.Response, error) {
-		if err := owned.verify(ctx); err != nil {
-			return filestore.FileStore{}, behavior.Response{}, err
-		}
-		if sending != nil {
-			sending()
-			sending = nil
-		}
-		return managedExchange(ctx, func(ctx context.Context) (filestore.FileStore, behavior.Response, error) {
-			return r.meta.fileStoreScope().Client.UpdateFileStore(owned.withConfirmation(ctx), target.region, target.project, id,
-				k0rdent.FileStoreUpdateRequest{
-					Consumers: &[]k0rdent.Consumer{},
-				})
+		return r.sendDetach(ctx, owned, func(ctx context.Context) (filestore.FileStore, behavior.Response, error) {
+			return managedExchange(ctx, func(ctx context.Context) (filestore.FileStore, behavior.Response, error) {
+				if sending != nil {
+					sending()
+					sending = nil
+				}
+				return r.meta.fileStoreScope().Client.UpdateFileStore(owned.withConfirmation(ctx), target.region, target.project, id,
+					k0rdent.FileStoreUpdateRequest{
+						Consumers: &[]k0rdent.Consumer{},
+					})
+			})
 		})
 	})
 	httpResp, raw, err := answer.result()
@@ -97,8 +97,10 @@ func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterT
 	switch {
 	case errors.Is(err, errDeleteTargetGone):
 		return nil, true, diags
+	case errors.Is(err, errAlreadyDetached):
+		return &detached, true, diags
 	case errors.As(err, &another):
-		another.report(&diags)
+		another.report(ctx, &diags)
 	case waitErr != nil:
 		busy.report(&diags, action, httpResp, raw, waitErr)
 	case err != nil:
@@ -114,13 +116,41 @@ func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterT
 	return nil, false, diags
 }
 
+// errAlreadyDetached says that an earlier patch took effect without an answer.
+var errAlreadyDetached = errors.New("the file store has no consumers any more")
+
+// sendDetach checks the store and sends patch, and does both again through an
+// outage. The platform refuses a second patch while it works on the first, so one
+// that landed without an answer isn't sent again. store is then the live one.
+func (r *fileStoreResource) sendDetach(ctx context.Context, owned deleteTarget[filestore.FileStore], patch func(context.Context) (filestore.FileStore, behavior.Response, error)) (store filestore.FileStore, answer behavior.Response, err error) {
+	down := outage{began: time.Now()}
+	for sent := false; ; {
+		live, gone, failed := owned.current(ctx)
+		switch store, answer, err = (filestore.FileStore{}), (behavior.Response{}), failed; {
+		case gone:
+			return store, answer, errDeleteTargetGone
+		case err == nil && sent && live != nil && !live.HasConsumerGrants():
+			return *live, answer, errAlreadyDetached
+		case err == nil:
+			sent = true
+			store, answer, err = patch(ctx)
+			if failed = err; failed == nil {
+				failed = k0rdent.CheckResponse(answer.HTTPResult())
+			}
+		}
+		if !outageError(failed) || !down.pause(ctx, failed) {
+			return store, answer, err
+		}
+	}
+}
+
 func (r *fileStoreResource) waitForConsumerDetach(ctx context.Context, owned deleteTarget[filestore.FileStore], patched *filestore.FileStore, record func(filestore.FileStore), diags *diag.Diagnostics) bool {
 	if patched == nil {
 		return true
 	}
 	record(*patched)
 	err := waitFor(ctx, r.meta.Wait, "the file store's consumers to be detached", func(ctx context.Context) (bool, error) {
-		got, gone, readErr := owned.current(ctx)
+		got, gone, readErr := outlasting(owned.current)(ctx)
 		if got == nil {
 			return gone, readErr
 		}
@@ -131,7 +161,7 @@ func (r *fileStoreResource) waitForConsumerDetach(ctx context.Context, owned del
 		return got.ConsumersDetached(), nil
 	})
 	if err != nil {
-		if !addDeleteError(diags, "The file store's consumers did not finish detaching before the delete", err) {
+		if !addDeleteError(ctx, diags, "The file store's consumers did not finish detaching before the delete", err) {
 			addDetachedNote(owned.identity.id, diags)
 		}
 		return false

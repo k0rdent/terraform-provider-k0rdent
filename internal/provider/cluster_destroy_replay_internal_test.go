@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
@@ -147,6 +148,12 @@ func TestClusterDestroyModelReplay(t *testing.T) {
 	if err = json.Unmarshal(data, &input); err != nil {
 		t.Fatalf("read lifecycle replay: %v", err)
 	}
+	// A delete whose answer is lost goes out again while the lost ones stay under
+	// maxDeleteAsks, as ClusterDestroy has it, and after that for as long as the
+	// outage limit lasts. The model has no clock, so the limit is as short as it goes.
+	limit := destroyOutageLimit
+	destroyOutageLimit = time.Nanosecond
+	t.Cleanup(func() { destroyOutageLimit = limit })
 	fake := startLifecycleFake(t)
 	ran := 0
 	for _, c := range input.Cases {

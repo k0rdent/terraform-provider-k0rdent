@@ -37,19 +37,16 @@ func (a *Attachments) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// HeldOnlyByVPCs reports whether all observed holders are among the given
-// VPCs. An explicit empty list qualifies because a VPC in teardown can be
-// absent from the list. A missing list provides no observation.
-func (a Attachments) HeldOnlyByVPCs(ids []string) bool {
-	if a.Attachments == nil || len(ids) == 0 {
-		return false
-	}
+// Leaving reports whether the list contains at least one holder and every holder
+// is either `deleting` or a VPC the caller expects to disappear with its owner.
+func (a Attachments) Leaving(vpcs []string) bool {
 	for _, holder := range a.Attachments {
-		if holder.Kind != k0rdent.SecurityGroupAttachmentKindVpc || !slices.Contains(ids, holder.Id) {
+		known := holder.Kind == k0rdent.SecurityGroupAttachmentKindVpc && slices.Contains(vpcs, holder.Id)
+		if !known && holder.State != "deleting" {
 			return false
 		}
 	}
-	return true
+	return len(a.Attachments) > 0
 }
 
 // HasFailedHolder reports whether any holder of the group is in the failed

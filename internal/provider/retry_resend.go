@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 func (t rateLimitTransport) confirmUnansweredDelete(ctx context.Context, resp *http.Response, unanswered bool) (bool, error) {
@@ -141,20 +142,43 @@ func unanswered(resp *http.Response, err error) bool {
 	return false
 }
 
+// slowDeleteCheck is how long the check before a DELETE may take before the
+// DELETE gets its token again. A read can wait out a Retry-After for longer
+// than the token has left.
+const slowDeleteCheck = 20 * time.Second
+
 type securityGroupTakeoverRulesKey struct{}
 
-// verifyResend checks the write right before sending. The caller has already
-// checked ownership for the first attempt.
-func verifyResend(ctx context.Context, attempt int, method, operation string) error {
-	if attempt > 0 && needsWriteCheck(ctx, method, operation) {
+// verifyAttempt checks the write right before sending. Except for DELETE,
+// the caller has already checked ownership for the first attempt.
+func (t rateLimitTransport) verifyAttempt(ctx context.Context, attempt int, req *http.Request, operation string) (*http.Request, error) {
+	if attempt > 0 && needsWriteCheck(ctx, req.Method, operation) {
 		if err := ownershipGate(ctx); err != nil {
-			return err
+			return req, err
 		}
 	}
-	if check, held := ctx.Value(securityGroupTakeoverRulesKey{}).(writePermit); held && method == http.MethodPatch {
-		return check(ctx)
+	if check, held := ctx.Value(securityGroupTakeoverRulesKey{}).(writePermit); held && req.Method == http.MethodPatch {
+		return req, check(ctx)
 	}
-	return nil
+	if attempt > 0 {
+		return req, nil
+	}
+	check, held := ctx.Value(firstDeleteKey{}).(writePermit)
+	if !held || req.Method != http.MethodDelete {
+		return req, nil
+	}
+	began := t.now()
+	if err := check(ctx); err != nil {
+		return nil, err
+	}
+	if t.stamp == nil || t.now().Sub(began) < slowDeleteCheck {
+		return req, nil
+	}
+	stamped, err := t.stamp(req)
+	if err != nil {
+		return nil, err
+	}
+	return stamped, check(ctx)
 }
 
 func needsWriteCheck(ctx context.Context, method, op string) bool {

@@ -198,7 +198,7 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 		if err := checkOwnProjectDelete(ctx, r.meta, region, owned, &resp.Diagnostics); err != nil {
 			return nil, nil, err
 		}
-		return sdkHTTPResult(managedWrite(ctx, func(ctx context.Context) (behavior.Response, error) {
+		return sdkHTTPResult(managedDelete(ctx, func(ctx context.Context) (behavior.Response, error) {
 			return r.meta.projectScope().Client.DeleteProjectInOrg(ctx, org, id)
 		}))
 	}
@@ -207,8 +207,8 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 
 func checkOwnProjectDelete(ctx context.Context, meta *Meta, region string, owned deleteTarget[k0rdent.Project], diags *diag.Diagnostics) error {
 	var checked diag.Diagnostics
+	moved := outlastReads(ctx, func() error { return owned.verify(ctx) })
 	refused := checkProjectDelete(ctx, meta, region, owned.identity.id, &checked)
-	moved := owned.verify(ctx)
 	var another anotherObject
 	if errors.Is(moved, errDeleteTargetGone) || errors.As(moved, &another) {
 		return moved

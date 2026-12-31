@@ -232,7 +232,11 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	ctx = withPermit(ctx, func(ctx context.Context) error {
 		return verifyLive(ctx, p, o.reader(target, state), o.deletable(ctx, req.Private))
 	})
-	started := o.states.destroyTarget(ctx, o.meta.Wait, deleteRequest{path: path, send: send(target, state)}, owned, &resp.Diagnostics)
+	request := deleteRequest{path: path, send: send(target, state)}
+	if o.blockersLeave != nil {
+		request.blockersLeave = o.blockersLeave(target, state)
+	}
+	started := o.states.destroyTarget(ctx, o.meta.Wait, request, owned, &resp.Diagnostics)
 	if started == deleteRefused && o.refused != nil {
 		o.refused(ctx, target, state, &resp.Diagnostics)
 	}

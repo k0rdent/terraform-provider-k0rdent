@@ -52,6 +52,28 @@ func managedWrite[T any](ctx context.Context, send func(context.Context) (T, err
 	}
 	return send(ctx)
 }
+
+type firstDeleteKey struct{}
+
+// checkedDelete is managedWrite for a DELETE. The transport runs the check
+// after the wait for a token, right before it sends, so an object replaced
+// during that wait is left alone. A check that stops the DELETE is returned as
+// it is, because nothing was sent.
+func checkedDelete[T any](ctx context.Context, send func(context.Context) (T, error)) (T, error) {
+	var stopped error
+	check := func(context.Context) error {
+		// The caller's context keeps the check's reads out of the DELETE's budget.
+		stopped = ownershipGate(ctx)
+		return stopped
+	}
+	got, err := send(context.WithValue(ctx, firstDeleteKey{}, writePermit(check)))
+	if stopped != nil {
+		var zero T
+		return zero, stopped
+	}
+	return got, err
+}
+
 func managedExchange[T any](ctx context.Context, send func(context.Context) (T, behavior.Response, error)) (T, behavior.Response, error) {
 	if err := ownershipGate(ctx); err != nil {
 		var zero T

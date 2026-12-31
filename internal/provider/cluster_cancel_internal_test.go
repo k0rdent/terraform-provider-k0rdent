@@ -1129,11 +1129,16 @@ func TestDestroySendsNothingToAnotherClusterUnderTheID(t *testing.T) {
 			if api.state != "creating" || api.uid != newcomer {
 				t.Errorf("the other tool's cluster is %q with uid %q, want it untouched", api.state, api.uid)
 			}
+			// Once a delete was sent, the platform may have run it on either cluster.
+			said := "sent nothing to it"
+			if tc.calls != "" {
+				said = "had already sent a delete when it found the other one"
+			}
 			var warned bool
 			for _, w := range resp.Diagnostics.Warnings() {
 				if strings.Contains(w.Summary(), `"c1" is another cluster now`) {
 					warned = strings.Contains(w.Detail(), ours) && strings.Contains(w.Detail(), newcomer) &&
-						strings.Contains(w.Detail(), "sent nothing to it")
+						strings.Contains(w.Detail(), said)
 				}
 				if strings.Contains(w.Summary(), "cancel") {
 					t.Errorf("warned about a cancel ending: %s", w.Summary())
@@ -1379,17 +1384,18 @@ func TestAClusterDestroyThatLostADeleteAnswerSaysSo(t *testing.T) {
 			want: lostDeleteWant{deleteMayHaveLanded, 2, ""}},
 		{name: "502,500", deletes: []scriptedDelete{answered(502), answered(500)},
 			want: lostDeleteWant{deleteMayHaveLanded, 2, ""}},
-		{name: "502 forever", deletes: []scriptedDelete{answered(502)},
+		{name: "502 forever", outage: true, deletes: []scriptedDelete{answered(502)},
 			want:       lostDeleteWant{deleteMayHaveLanded, 7, ""},
-			heldAdvice: repeatedClusterDeleteAdvice("active"),
-			heldWant:   &lostDeleteWant{deleteMayHaveLanded, 3, ""}},
-		{name: "drop forever", deletes: []scriptedDelete{dropped},
+			heldAdvice: lostClusterDeleteAdvice("active"),
+			heldWant:   &lostDeleteWant{deleteMayHaveLanded, 1, ""}},
+		{name: "drop forever", outage: true, deletes: []scriptedDelete{dropped},
 			firstLine:  `Delete "HOST/v1/regions/test/projects/test/compute/clusters/c1": EOF`,
-			heldAdvice: repeatedClusterDeleteAdvice("active"),
-			heldWant:   &lostDeleteWant{deleteMayHaveLanded, 3, ""}},
+			heldAdvice: lostClusterDeleteAdvice("active"),
+			heldWant:   &lostDeleteWant{deleteMayHaveLanded, 1, ""}},
 		{name: "502,409 then active (asks again until gives up)", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readsIn("active")},
-			want:     lostDeleteWant{deleteMayHaveLanded, 4, ""},
-			heldWant: &lostDeleteWant{deleteMayHaveLanded, 3, ""}},
+			// With a held UID, the lost 502 is one of the three tries.
+			want:     lostDeleteWant{deleteMayHaveLanded, 1 + maxDeleteAsks, ""},
+			heldWant: &lostDeleteWant{deleteMayHaveLanded, maxDeleteAsks, ""}},
 		{name: "502,409 then deleting then gone", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readsIn("deleting"), readGone},
 			want: lostDeleteWant{deleteSucceeded, 2, ""}},
 		{name: "502,409 then gone", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readGone},
@@ -1403,10 +1409,10 @@ func TestAClusterDestroyThatLostADeleteAnswerSaysSo(t *testing.T) {
 			want: lostDeleteWant{deleteMayHaveLanded, 2, ""}},
 		{name: "202 then deleting forever (timeout)", deletes: []scriptedDelete{answered(202)}, final: []scriptedRead{readsIn("deleting")},
 			want: lostDeleteWant{deleteErred, 1, "The cluster did not finish deleting\ntimed out waiting for the operation to settle: waited 1s for the cluster to finish deleting, which is as long as the timeout allows. It was still `deleting` at the last read. The operation may still be running on the platform: the provider never cancels one because it stopped waiting, so read the resource again before assuming it failed. Raise the resource's `timeouts` block, or `operation_timeout` in the provider block, or set K0RDENT_OPERATION_TIMEOUT, if this is normal for your landscape\n\nThe cluster stays in state while the platform carries on deleting it. Next: run `terraform destroy` again. It reads the cluster first and waits for this same delete rather than sending another. If a delete routinely takes this long, raise `delete` in the resource's `timeouts` block and apply before destroying, since a destroy reads its timeout from state. That doesn't work for a tainted cluster: apply replaces it, and the destroy half of that replacement still reads the old timeout. Nor does it work while the platform deletes a cluster that never finished creating: that apply is refused, so run `terraform destroy` again instead. For a tainted cluster, run the same command again, using a fresh plan if you applied a saved plan.\n"}},
-		{name: "202 then wait read drops", deletes: []scriptedDelete{answered(202)}, final: []scriptedRead{readsIn("deleting"), readDrops},
+		{name: "202 then wait read drops", outage: true, deletes: []scriptedDelete{answered(202)}, final: []scriptedRead{readsIn("deleting"), readDrops},
 			correlationMethod: http.MethodGet,
 			want:              lostDeleteWant{deleteErred, 1, "The cluster did not finish deleting\nGet \"HOST/v1/regions/test/projects/test/compute/clusters/c1\": EOF\n\nOperation id: <operation-id> (attempt 7)\n\nRequest id: unavailable\n"}},
-		{name: "preread drops", deletes: []scriptedDelete{answered(202)}, pre: []scriptedRead{readDrops},
+		{name: "preread drops", outage: true, deletes: []scriptedDelete{answered(202)}, pre: []scriptedRead{readDrops},
 			correlationMethod: http.MethodGet,
 			want:              lostDeleteWant{deleteErred, 1, "The cluster did not finish deleting\nthe platform reports the cluster as \"active\" after the delete was accepted\n\nThe platform ended this delete without deleting it, and the cluster stays in state. Next: run `terraform destroy` again, which asks the platform to delete it again.\n\nIf that fails the same way, the platform can't finish deleting it. Pass the details above to whoever runs the landscape. To stop managing the cluster until then, without editing state by hand, delete its block from the configuration and add this one, replacing <address> with this resource's address, such as k0rdent_kubernetes_cluster.example:\n\n    removed {\n      from = <address>\n      lifecycle {\n        destroy = false\n      }\n    }\n\nThen `terraform apply`. Terraform forgets the cluster and leaves it on the platform, and the plan shows that before anything happens. This needs Terraform 1.7 or later.\n"},
 			heldWant:          &lostDeleteWant{deleteErred, 0, "Could not read the cluster before deleting it\nGet \"HOST/v1/regions/test/projects/test/compute/clusters/c1\": EOF\n\nOperation id: <operation-id> (attempt 7)\n\nRequest id: unavailable\n"}},
@@ -1429,7 +1435,7 @@ func TestAClusterDestroyThatLostADeleteAnswerSaysSo(t *testing.T) {
 			want:              lostDeleteWant{deleteErred, 1, "Could not delete the cluster\nThe platform answered 500 Internal Server Error.\n\ndelete answer\n\nThe platform returned a server error. Run the same command again later. If it keeps failing, report it to the platform team with the time of the failure and any operation or request IDs shown below.\n\nOperation id: <operation-id> (attempt 1)\n\nRequest id: req-123\n"}},
 		{name: "502,409 then another", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readsAnother},
 			want:     lostDeleteWant{deleteMayHaveLanded, 4, ""},
-			heldWant: &lostDeleteWant{deleteFoundAnother, 2, "The cluster \"c1\" is another cluster now\nThis state's cluster \"c1\" has uid 00000000-0000-4000-8000-000000000009. The platform's cluster under that id has uid 00000000-0000-4000-8000-000000000123, so the one this state was for was deleted, and another was created under the same id. The destroy sent nothing to it and dropped this state's cluster, so the other one is still there.\n"}},
+			heldWant: &lostDeleteWant{deleteFoundAnother, 2, "The cluster \"c1\" is another cluster now\nThis state's cluster \"c1\" has uid 00000000-0000-4000-8000-000000000009. The platform's cluster under that id has uid 00000000-0000-4000-8000-000000000123, so the one this state was for was deleted, and another was created under the same id. The destroy had already sent a delete when it found the other one. The last read didn't show the other one being deleted. The destroy dropped this state's cluster and sent nothing more.\n"}},
 		{name: "409 alone then updating no exec", deletes: []scriptedDelete{answered(409)}, final: []scriptedRead{readsIn("updating")},
 			want: lostDeleteWant{deleteErred, 1, "Could not cancel the cluster's in-flight operation\nthe cluster is updating and reports no operation.executionId\n\nThe cluster is `updating`, and the platform deletes a cluster only once it is `active` or `failed`, so the destroy cancels the running operation first. The platform cancels an operation only by the id in the cluster's `operation.executionId`, and the cluster names none, so there was nothing to cancel. Nothing was deleted and the cluster stays in state. Once the cluster names its operation, or settles, the destroy can be run again.\n"}},
 		{name: "409 alone then updating wait timeout", deletes: []scriptedDelete{answered(409)}, final: []scriptedRead{readsIn("updating")}, onBusy: destroyWaits,
@@ -1505,7 +1511,11 @@ func runScriptedClusterDestroy(t *testing.T, c lostDeleteCase, s *deleteScript, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := withMeta(&clusterResource{}, &Meta{Client: client, Region: "test", Project: "test", Wait: quickWait})
+	wait := quickWait
+	if c.outage {
+		wait = noOutageWait
+	}
+	r := withMeta(&clusterResource{}, &Meta{Client: client, Region: "test", Project: "test", Wait: wait})
 	uid := ""
 	if held {
 		uid = identityHeld

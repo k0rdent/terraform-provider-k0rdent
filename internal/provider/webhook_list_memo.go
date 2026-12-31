@@ -118,18 +118,41 @@ func listWebhookSubscriptions(ctx context.Context, meta *Meta) (webhook.Subscrip
 	return rows.Identified(), diags
 }
 
-// An omitted list could make refresh drop every subscription.
 func readWebhookSubscriptions(ctx context.Context, meta *Meta) (webhook.Subscriptions, diag.Diagnostics) {
-	var diags diag.Diagnostics
+	rows, failed := askWebhookSubscriptions(ctx, meta)
+	return rows, failed.diags
+}
+
+// Carry the original list diagnostics through the write permit's error return.
+type webhookListError struct {
+	diags diag.Diagnostics
+	// answer is what the list request got, so a destroy can see an outage in it.
+	answer error
+}
+
+func (e webhookListError) Unwrap() error { return e.answer }
+
+func (e webhookListError) Error() string {
+	d := e.diags.Errors()[0]
+	return d.Summary() + ": " + d.Detail()
+}
+
+// An omitted list could make refresh drop every subscription.
+func askWebhookSubscriptions(ctx context.Context, meta *Meta) (webhook.Subscriptions, webhookListError) {
+	var failed webhookListError
 	got, resp, body, err := sdkResult(meta.webhookScope().Client.ListWebhookSubscriptions(ctx))
 	if err != nil || got == nil {
-		addAPIError(&diags, "list the webhook subscriptions", resp, body, err)
-		return nil, diags
+		addAPIError(&failed.diags, "list the webhook subscriptions", resp, body, err)
+		failed.answer = err
+		if err == nil {
+			failed.answer = k0rdent.CheckResponse(resp, body)
+		}
+		return nil, failed
 	}
 	if got.Subscriptions == nil {
-		diags.AddError("Could not list the webhook subscriptions",
+		failed.diags.AddError("Could not list the webhook subscriptions",
 			fmt.Sprintf("listWebhookSubscriptions answered %d without `subscriptions`.", resp.StatusCode))
-		return nil, diags
+		return nil, failed
 	}
-	return got.Subscriptions, diags
+	return got.Subscriptions, failed
 }

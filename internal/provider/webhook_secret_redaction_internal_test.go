@@ -372,7 +372,7 @@ func runWebhookRedactionCase(t *testing.T, c webhookRedactionCase, secret string
 		c.serve(w, r)
 	}))
 	defer server.Close()
-	r := withMeta(&webhookSubscriptionResource{}, testClusterMeta(t, server.URL, time.Minute))
+	r := withMeta(&webhookSubscriptionResource{}, testDirectMeta(t, server.URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{
 		"url": str("https://hooks.example.test/x"), "secret_wo_version": num(2), "secret_wo": str(secret),
 	})

@@ -16,15 +16,22 @@ Deletable == {"active", "failed"}
 
 \* remote.fails counts teardowns that settled failed. The fake fails a cluster's
 \* first teardown once when its name asks for it (fakeapi/main.go#clusterFailsTeardown).
-\* asks counts this run's DELETEs that didn't follow a wait for a busy operation
-\* under on_destroy_busy = "wait", and waited marks the next DELETE as one that
-\* does. A cancel counts as an ask. The provider stops asking
-\* after MaxAsks (cluster_cancel.go#maxDeleteAsks, clusterDelete.ask and
-\* clusterDelete.confirmUnanswered): waiting out an operation doesn't count.
+\* asks.refused counts this run's refused DELETEs that didn't follow a wait for a
+\* busy operation under on_destroy_busy = "wait", and waited marks the next DELETE
+\* as one that does. A cancel counts as an ask. asks.lost counts the DELETEs whose
+\* answer was lost (retry_delete_answers.go#deleteAnswers.unanswered). A refusal
+\* gets another DELETE while both together stay under MaxAsks, and a cancel while
+\* the refusals do (outage_wait.go#maxDeleteAsks, clusterDelete.ask and
+\* clusterDelete.mayAskAgain): waiting out an operation doesn't count.
+\* A lost answer gets another DELETE, behind a read that shows the same cluster
+\* not deleting, while the lost ones stay under MaxAsks (delete_outage.go#outage.owes,
+\* managedDelete). Later tries wait for an outage to end, which takes time the
+\* model leaves out, so the run stops there (clusterDelete.confirmUnanswered).
 VARIABLES phase, remote, tracked, recovery, late, policy, interrupted, asks, waited
 vars == <<phase, remote, tracked, recovery, late, policy, interrupted, asks, waited>>
 
 MaxAsks == 3
+NoAsks == [refused |-> 0, lost |-> 0]
 
 \* The provider's UID check (cluster_cancel.go#clusterDelete.observe, clusterAnother).
 \* Plant "skip-uid-check" removes it.
@@ -41,7 +48,7 @@ Init ==
     /\ late = FALSE
     /\ policy \in {"wait", "cancel"}
     /\ interrupted = FALSE
-    /\ asks = 0 /\ waited = FALSE
+    /\ asks = NoAsks /\ waited = FALSE
 
 \* This edge includes destroy-time refresh. A foreign observation leaves the
 \* old row and UID in state so the delete preread can diagnose that mismatch.
@@ -55,9 +62,7 @@ ReadBeforeDelete ==
 DispatchDelete ==
     /\ phase = "send"
     /\ phase' = "wire"
-    /\ asks' = IF waited THEN asks ELSE asks + 1
-    /\ waited' = FALSE
-    /\ UNCHANGED <<remote, tracked, recovery, late, policy, interrupted>>
+    /\ UNCHANGED <<remote, tracked, recovery, late, policy, interrupted, asks, waited>>
 
 \* DELETE names the ID only, and the fake admits it for whatever cluster holds the
 \* ID (fakeapi/main.go#state.deleteCluster). There is no UID check at the server.
@@ -73,26 +78,32 @@ AnswerDelete ==
     /\ phase' = CASE CanAdmit -> "wait-delete"
                      [] remote.state = "absent" -> "commit"
                      [] OTHER -> "confirm"
-    /\ UNCHANGED <<tracked, recovery, late, policy, interrupted, asks, waited>>
+    /\ asks' = IF phase' = "confirm" /\ ~waited THEN [asks EXCEPT !.refused = @ + 1] ELSE asks
+    /\ waited' = FALSE
+    /\ UNCHANGED <<tracked, recovery, late, policy, interrupted>>
 
 LoseDeleteAnswer ==
     /\ phase = "wire" /\ ~recovery
     /\ remote' \in IF CanAdmit THEN {remote, Admitted} ELSE {remote}
     /\ phase' = "confirm-lost"
-    /\ UNCHANGED <<tracked, recovery, late, policy, interrupted, asks, waited>>
+    /\ asks' = [asks EXCEPT !.lost = @ + 1]
+    /\ waited' = FALSE
+    /\ UNCHANGED <<tracked, recovery, late, policy, interrupted>>
 
-\* After a lost answer the provider resends only to a cluster that reads active
-\* or failed. One still busy ends the run with the lost answer's error
-\* (cluster_cancel.go#clusterDelete.confirmUnanswered, then clusterDelete.send).
+\* After a lost answer the read before the next DELETE lets it go to the same
+\* cluster, busy or not, unless it's being deleted (ownership_pin.go#verifyLive).
+\* Once the lost ones reach MaxAsks, the run stops with the lost answer's error
+\* (cluster_delete.go#clusterDelete.confirmUnanswered, then clusterDelete.send).
 ConfirmDelete ==
     /\ phase \in {"confirm", "confirm-lost"}
     /\ LET next == CASE remote.state = "absent" \/ Another -> "commit"
                        [] remote.state = "deleting" -> "wait-delete"
-                       [] remote.state \in BusyStates /\ phase = "confirm-lost" -> "stopped"
+                       [] phase = "confirm-lost" -> IF asks.lost < MaxAsks THEN "send" ELSE "stopped"
                        [] remote.state = "busy" /\ policy = "cancel" -> "cancel"
                        [] remote.state \in BusyStates -> "wait-busy"
+                       [] asks.refused + asks.lost >= MaxAsks -> "stopped"
                        [] OTHER -> "send"
-       IN phase' = IF next = "send" /\ asks >= MaxAsks THEN "stopped" ELSE next
+       IN phase' = next
     /\ UNCHANGED <<remote, tracked, recovery, late, policy, interrupted, asks, waited>>
 
 \* The cancel goes out whatever the budget, and counts as an ask. Once that
@@ -102,7 +113,7 @@ ConfirmDelete ==
 RequestCancel ==
     /\ phase = "cancel"
     /\ remote' = IF remote.state = "busy" THEN [remote EXCEPT !.state = "cancelling"] ELSE remote
-    /\ phase' = IF asks >= MaxAsks THEN "stopped" ELSE "wait-busy"
+    /\ phase' = IF asks.refused >= MaxAsks THEN "stopped" ELSE "wait-busy"
     /\ UNCHANGED <<tracked, recovery, late, policy, interrupted, asks, waited>>
 
 WaitBusy ==
@@ -146,7 +157,7 @@ Reapply ==
     /\ phase = "stopped"
     /\ phase' = "preread"
     /\ recovery' = TRUE
-    /\ asks' = 0 /\ waited' = FALSE
+    /\ asks' = NoAsks /\ waited' = FALSE
     /\ UNCHANGED <<remote, tracked, late, policy, interrupted>>
 
 DeliverLate ==
@@ -199,7 +210,7 @@ TypeOK ==
     /\ remote \in [state : {"active", "busy", "cancelling", "failed", "deleting", "absent"},
                    uid : 0..2, pools : SUBSET Pools, admissions : 0..3, fails : 0..1]
     /\ tracked \in BOOLEAN /\ recovery \in BOOLEAN /\ late \in BOOLEAN
-    /\ interrupted \in BOOLEAN /\ asks \in 0..MaxAsks /\ waited \in BOOLEAN
+    /\ interrupted \in BOOLEAN /\ asks \in [refused : 0..MaxAsks, lost : 0..MaxAsks] /\ waited \in BOOLEAN
     /\ policy \in {"wait", "cancel"}
 
 NoOrphan == /\ remote.state = "absent" => remote.pools = {}

@@ -153,9 +153,9 @@ func (r *webhookSubscriptionResource) Delete(ctx context.Context, req resource.D
 		return
 	}
 	defer done()
-	ctx = watchDeleteAnswers(ctx, path)
+	ctx = watchDeleteAnswers(ctx, path, r.meta.Wait.outage())
 	ctx = r.webhookDeletePermit(ctx, state)
-	answer, err := managedWrite(ctx, func(ctx context.Context) (behavior.Response, error) {
+	answer, err := managedDelete(ctx, func(ctx context.Context) (behavior.Response, error) {
 		return r.meta.webhookScope().Client.DeleteWebhookSubscription(ctx, subscription)
 	})
 	webhookListOf(r.meta).forget()

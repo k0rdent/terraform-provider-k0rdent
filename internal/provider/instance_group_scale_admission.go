@@ -16,7 +16,7 @@ import (
 
 type groupScaleAttempt struct {
 	targets        instancegroup.PoolTargets
-	fits           func(*instancegroup.Group) error // checks the live group before each send
+	fits           func(context.Context, *instancegroup.Group) error // checks the live group before each send
 	previousReason *string
 	blocked        string // the state that refused the scale
 	unanswered     bool   // a send got no answer, so the platform can still carry it out
@@ -74,32 +74,40 @@ func scaleUnanswered(resp *http.Response, err error) bool {
 // permitScale runs before every send. Another group can take over the ID, and
 // another operation can change the pools, while the provider waits to send.
 func (g heldGroup) permitScale(ctx context.Context, scale *groupScaleAttempt) error {
-	if g.held.uid == "" {
-		return sendRefused{errMissingHeldUID(scopedImportID(g.target)("<id>"), "id")}
-	}
-	group, err := g.r.readGroupForScale(ctx, g.target, g.held.id)
-	switch {
-	case err != nil:
+	group, err := g.scaleTarget(ctx)
+	if err != nil {
 		return sendRefused{err}
-	case group == nil:
-		return sendRefused{fmt.Errorf("the instance group %q disappeared before the scale", g.held.id)}
-	case group.Id != g.held.id:
-		return sendRefused{fmt.Errorf("the platform answered with instance group %q", group.Id)}
-	}
-	if moved := g.held.check(instanceGroupKind, uidOf(group.Uid)); moved != nil {
-		return sendRefused{fmt.Errorf("the instance group changed identity before the scale: %w", moved)}
-	}
-	if groupIs(group, k0rdent.InstanceGroupStateUpdating) {
-		return sendRefused{errAdmissionBusy}
 	}
 	// A competing operation may have settled between a refusal and this send.
 	scale.previousReason = new(reasonString(group.StateReason))
 	if scale.fits != nil {
-		if err := scale.fits(group); err != nil {
+		if err := scale.fits(ctx, group); err != nil {
 			return sendRefused{err}
 		}
 	}
 	return nil
+}
+
+func (g heldGroup) scaleTarget(ctx context.Context) (*instancegroup.Group, error) {
+	if g.held.uid == "" {
+		return nil, errMissingHeldUID(scopedImportID(g.target)("<id>"), "id")
+	}
+	group, err := g.r.readGroupForScale(ctx, g.target, g.held.id)
+	switch {
+	case err != nil:
+		return nil, err
+	case group == nil:
+		return nil, fmt.Errorf("the instance group %q disappeared before the scale", g.held.id)
+	case group.Id != g.held.id:
+		return nil, fmt.Errorf("the platform answered with instance group %q", group.Id)
+	}
+	if moved := g.held.check(instanceGroupKind, uidOf(group.Uid)); moved != nil {
+		return nil, fmt.Errorf("the instance group changed identity before the scale: %w", moved)
+	}
+	if groupIs(group, k0rdent.InstanceGroupStateUpdating) {
+		return nil, errAdmissionBusy
+	}
+	return group, nil
 }
 
 type groupScaleReply struct {

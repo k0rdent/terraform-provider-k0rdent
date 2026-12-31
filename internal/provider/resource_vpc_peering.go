@@ -346,7 +346,7 @@ func (r *vpcPeeringResource) Delete(ctx context.Context, req resource.DeleteRequ
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at vpcPeeringModel) (string, error) {
 		return deleteRequestPath(k0rdent.NewDeleteVPCPeeringRequest(deleteRequestOrigin(r.meta.Endpoint), t.region, t.project, at.VPC.ValueString(), at.ID.ValueString()))
 	}, scopedDelete(func(ctx context.Context, t clusterTarget, at vpcPeeringModel) (behavior.Response, error) {
-		return managedWrite(ctx, func(ctx context.Context) (behavior.Response, error) {
+		return managedDelete(ctx, func(ctx context.Context) (behavior.Response, error) {
 			return r.meta.peeringScope().Client.DeleteVPCPeering(ctx, t.region, t.project, at.VPC.ValueString(), at.ID.ValueString())
 		})
 	}))

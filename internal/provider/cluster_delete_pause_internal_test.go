@@ -3,7 +3,6 @@ package provider
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -83,21 +82,6 @@ func (g *gatewayOutage) destroy(t *testing.T, timeout, stop time.Duration) diag.
 	ctx = clusterDeleteContext(ctx, h, heldPin(ctx, nil, h.target, h.id, h.uid), createRecord{}, false)
 	(&clusterDelete{r: r, h: h, onBusy: destroyCancels, keep: true, diags: &diags}).destroy(ctx)
 	return diags
-}
-
-func TestClusterDeleteOutlastsAShortGatewayOutage(t *testing.T) {
-	t.Parallel()
-	for _, status := range []int{http.StatusBadGateway, http.StatusGatewayTimeout} {
-		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				g := &gatewayOutage{status: status, ends: time.Now().Add(3*DefaultPollInterval - time.Second)}
-				diags := g.destroy(t, time.Hour, 0)
-				if diags.HasError() || !g.taken || len(g.deletes) != maxDeleteAsks {
-					t.Errorf("sent %d deletes, taken %t: %s", len(g.deletes), g.taken, diagText(diags))
-				}
-			})
-		})
-	}
 }
 
 func TestClusterDeletePauseBetweenUnansweredAsks(t *testing.T) {

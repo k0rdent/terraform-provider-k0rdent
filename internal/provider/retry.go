@@ -75,9 +75,11 @@ func (t rateLimitTransport) roundTrip(req *http.Request) (*http.Response, error)
 	var earlier []string
 	var last requestAttemptResult
 	for attempt := 0; ; attempt++ {
-		if err := verifyResend(ctx, attempt, req.Method, operation); err != nil {
+		checked, err := t.verifyAttempt(ctx, attempt, req, operation)
+		if err != nil {
 			return nil, last.failure(withEarlierAttempts(err, earlier))
 		}
+		req = checked
 		sent := k0rdent.NextRequestAttempt(req)
 		resp, err := t.sendAttempt(sent, operation)
 		last = recordRequestAttempt(sent, resp)

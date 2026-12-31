@@ -17,6 +17,7 @@ func (k stateKind[T]) awaitDeleted(ctx context.Context, cfg waitConfig, what str
 func (k stateKind[T]) awaitDeleteCurrent(ctx context.Context, cfg waitConfig, what string,
 	read func(context.Context) (*T, bool, error)) error {
 	var last string
+	read = outlasting(read)
 	err := waitFor(ctx, cfg, what, func(ctx context.Context) (bool, error) {
 		body, gone, err := read(ctx)
 		if body == nil {
@@ -75,7 +76,13 @@ func (d deleteTarget[T]) checkUID(body *T) error {
 	if d.uid == nil {
 		return nil
 	}
-	return d.identity.check(d.kind, d.uid(*body))
+	err := d.identity.check(d.kind, d.uid(*body))
+	var another anotherObject
+	if errors.As(err, &another) {
+		another.deleting = d.deleting != nil && d.deleting(*body)
+		return another
+	}
+	return err
 }
 
 func (d deleteTarget[T]) checkSame(body *T) (bool, error) {
@@ -131,7 +138,7 @@ func (d deleteTarget[T]) withDeleteConfirmation(ctx context.Context) context.Con
 }
 
 func (d deleteTarget[T]) checkThenDelete(ctx context.Context, send func(context.Context) (*http.Response, []byte, error)) (*http.Response, []byte, error) {
-	if err := d.verify(ctx); err != nil {
+	if err := outlastReads(ctx, func() error { return d.verify(ctx) }); err != nil {
 		return nil, nil, err
 	}
 	return send(d.withDeleteConfirmation(ctx))

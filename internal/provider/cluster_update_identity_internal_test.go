@@ -146,7 +146,8 @@ func TestHeldClusterPolicies(t *testing.T) {
 				t.Errorf("settled counts: accepted %t, diagnostics %v", ok, countsDiag)
 			}
 			if rejected {
-				if err := r.waitForDeleted(ctx, h); err == nil || errors.Is(err, errHeldClusterGone) != (tc.kind == clusterAnother) {
+				var another anotherObject
+				if err := r.waitForDeleted(ctx, h); err == nil || errors.As(err, &another) != (tc.kind == clusterAnother) {
 					t.Errorf("delete poll: %v", err)
 				}
 				refused := &k0rdent.UpgradeClusterResponse{HTTPResponse: &http.Response{StatusCode: http.StatusConflict}}
@@ -570,21 +571,20 @@ func TestHeldDeleteResend(t *testing.T) {
 	for _, tc := range []struct {
 		status, deletes int
 		after           string
-		always, waits   bool
+		waits           bool
 		diagnostic      string
 	}{
-		{504, 1, "another UID", false, false, "is another cluster now"},
-		{504, 1, "gone", false, false, ""},
-		{504, 1, "deleting", false, true, ""},
-		{429, 2, "active", false, true, ""},
-		{429, 1, "another UID", false, false, "is another cluster now"},
-		{502, 2, "active", false, true, ""},
-		{504, 2, "failed", false, true, ""},
-		{0, 2, "active", false, true, ""},
-		{504, maxDeleteAsks, "active", true, false, wantDeleteRetryAdvice},
-		{503, 0, "active", true, false, "503"},
+		{504, 1, "another UID", false, "is another cluster now"},
+		{504, 1, "gone", false, ""},
+		{504, 1, "deleting", true, ""},
+		{429, 2, "active", true, ""},
+		{429, 1, "another UID", false, "is another cluster now"},
+		{502, 2, "active", true, ""},
+		{504, 2, "failed", true, ""},
+		{0, 2, "active", true, ""},
+		{503, 2, "active", true, ""},
 	} {
-		t.Run(fmt.Sprintf("%d then %s, repeated %t", tc.status, tc.after, tc.always), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%d then %s", tc.status, tc.after), func(t *testing.T) {
 			t.Parallel()
 			var mu sync.Mutex
 			reads, deletes, lastConfirmation := 0, 0, 0
@@ -597,7 +597,7 @@ func TestHeldDeleteResend(t *testing.T) {
 					}
 					lastConfirmation = reads
 					deletes++
-					if deletes > 1 && !tc.always {
+					if deletes > 1 {
 						w.WriteHeader(http.StatusNoContent)
 					} else if tc.status == 0 {
 						loseAnswer(t, w)
@@ -631,24 +631,15 @@ func TestHeldDeleteResend(t *testing.T) {
 				Wait: waitConfig{Timeout: 5 * time.Second, Interval: time.Millisecond}})
 			var diags diag.Diagnostics
 			h := heldTestCluster(r, identityHeld)
-			ctx := clusterDeleteContext(t.Context(), h, heldPin(t.Context(), nil, h.target, h.id, h.uid), createRecord{}, false)
+			ctx := watchDeleteAnswers(t.Context(), "/v1/regions/test/projects/test/compute/clusters/c1", r.meta.Wait.outage())
+			ctx = clusterDeleteContext(ctx, h, heldPin(t.Context(), nil, h.target, h.id, h.uid), createRecord{}, false)
 			waits := (&clusterDelete{r: r, h: h, onBusy: destroyCancels, keep: true, diags: &diags}).start(ctx)
 			mu.Lock()
 			defer mu.Unlock()
-			want := tc.deletes
-			if tc.status == 503 {
-				want = rt.retries + 1
-			}
 			text := diagText(diags)
-			if deletes != want || waits != tc.waits || diags.HasError() != tc.always ||
+			if deletes != tc.deletes || waits != tc.waits || diags.HasError() ||
 				(len(diags.Warnings()) > 0) != (tc.after == "another UID") || !strings.Contains(text, tc.diagnostic) {
-				t.Errorf("sent %d deletes, want %d, waits %t, diagnostics:\n%s", deletes, want, waits, text)
-			}
-			if tc.status == http.StatusGatewayTimeout && tc.always {
-				wantAdvice := repeatedClusterDeleteAdvice(tc.after)
-				if got := lastDiagnosticParagraph(text); got != wantAdvice {
-					t.Errorf("lost-delete advice = %q, want %q", got, wantAdvice)
-				}
+				t.Errorf("sent %d deletes, want %d, waits %t, diagnostics:\n%s", deletes, tc.deletes, waits, text)
 			}
 		})
 	}
