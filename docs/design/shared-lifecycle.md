@@ -20,7 +20,7 @@ This covers the platform behaviors and contract rules behind the shared resource
 
 ### Provisional failures
 
-The contract's ClusterState says `failed` "is not a stop condition for a poller: a watchdog-force-failed cluster may still return to `active` with no user action". So clusters, and a network just after its delete is accepted, return `provisionalFailure`, and `waitFor` reports it only after `ProvisionalFailureWindow`. The window counts from the platform's failure time when it gives one, so a later run past the window reports at once. `failedAtLocally` takes the failure's age from the same answer's `Date` header, so clock skew can't shorten the window. KubeconfigStatus `failed` is terminal.
+The contract's ClusterState says `failed` "is not a stop condition for a poller: a watchdog-force-failed cluster may still return to `active` with no user action". So clusters, and a network just after its delete is accepted, return `provisionalFailure`, and `waitFor` reports it only after `ProvisionalFailureWindow`. The window counts from the platform's failure time when it gives one, so a later run past the window reports at once. `failedAtLocally` takes the failure's age from the same answer's `Date` header, so clock skew can't shorten the window. Without a `Date` or a completion time, the window counts from the run's first read. If the takeover of a failed cluster then reaches `timeouts.create`, or no read answered before that, it waits once more for one whole window plus 30 seconds for reads, because no row carries the time to the next apply. That wait polls at least every 15 seconds, so a long `poll_interval` can't skip the end of the window. KubeconfigStatus `failed` is terminal.
 
 ## State tables and deletes
 

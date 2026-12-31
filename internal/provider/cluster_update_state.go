@@ -27,12 +27,15 @@ type clusterUpdate struct {
 	unmanagedPoolCountsKnown bool
 	upgradePools             *upgradePoolBase
 	sawBinding               bool
-	createSucceeded          bool
-	successExecution         string
-	unconfirmed, retag       bool
-	mixed                    bool // The original plan includes an edit in addition to the wait.
-	token, remoteToken       string
-	claimToken               string
+	// built is set for a cluster marked as once active, sawActive when this
+	// update saw it active.
+	built, sawActive   bool
+	createSucceeded    bool
+	successExecution   string
+	unconfirmed, retag bool
+	mixed              bool // The original plan includes an edit in addition to the wait.
+	token, remoteToken string
+	claimToken         string
 
 	metadataChanged, queued, leftFailed bool
 	scaledUp                            []k0rdent.ClusterNodePoolScaleRequest // The growth this update sent outside an upgrade.
@@ -75,6 +78,30 @@ func (u *clusterUpdate) recoveryWrites() bool {
 
 func (u *clusterUpdate) resumesCreate() bool {
 	return u.unconfirmed || u.state.State.ValueString() == creatingState || u.record.pending() && u.state.State.ValueString() == failedState
+}
+
+// wasBuilt reports whether the row's cluster was ever seen active.
+func (u *clusterUpdate) wasBuilt() bool {
+	return u.built || u.sawActive || u.prior.State.ValueString() == settledState
+}
+
+// saveRecord saves what this update learned about the cluster's create. A row
+// saved in another state than `active` no longer shows that the cluster was
+// built, so private data does.
+func (u *clusterUpdate) saveRecord(ctx context.Context) {
+	var saved types.String
+	diags := &u.resp.Diagnostics
+	if !u.resp.State.Raw.IsNull() {
+		diags.Append(u.resp.State.GetAttribute(ctx, path.Root(nameState), &saved)...)
+	}
+	if u.h.uid != "" && !u.built && u.wasBuilt() && saved.ValueString() != settledState {
+		diags.Append(builtClusterKey.set(ctx, u.resp.Private, u.h.uid)...)
+	}
+	if u.createSucceeded {
+		diags.Append(u.record.saveSuccess(ctx, u.resp.Private)...)
+	} else if u.record != u.loaded {
+		diags.Append(u.record.save(ctx, u.resp.Private)...)
+	}
 }
 
 // settleRetag skips a redundant write when the cluster already has the
@@ -252,6 +279,9 @@ func (u *clusterUpdate) observeRecoveryAnswer(a clusterAnswer) {
 	}
 	u.createSucceeded = u.createSucceeded || a.snapshot().confirmsCreate(u.record.UID, u.successExecution)
 	u.sawBinding = u.sawBinding || deref(a.cluster.ClusterType) != ""
+	// While the create is pending, only its wait can tell that it got the
+	// cluster to `active`.
+	u.sawActive = u.sawActive || !u.record.pending() && a.snapshot().state == k0rdent.ClusterStateActive
 	u.confirmedPoolCounts = a.cluster.SettledSizes().ByID
 }
 

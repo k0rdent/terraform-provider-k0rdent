@@ -32,6 +32,7 @@ type createVerdictFixture struct {
 	latest                            clusterNow
 	onFailed, onCreateTimeout         types.String
 	window                            time.Duration
+	groupReads                        int // How often the plan asked for the group advice, which reads the cluster.
 }
 
 func initialCreateReport(f *createVerdictFixture) createVerdict {
@@ -60,7 +61,8 @@ func resumedCreateReport(f *createVerdictFixture) createVerdict {
 
 func plannedCreateReport(f *createVerdictFixture) createVerdict {
 	event := heldCreatePoll{now: f.latest, tokenMatched: true}
-	policy := failedCreatePlanPolicy{onFailed: f.onFailed, onCreateTimeout: f.onCreateTimeout, window: f.window, wait: f.window}
+	policy := failedCreatePlanPolicy{onFailed: f.onFailed, onCreateTimeout: f.onCreateTimeout, window: f.window, wait: f.window,
+		groupsAdvice: func() string { f.groupReads++; return "" }}
 	return policy.planCreateVerdict(f.id, f.remoteDetail, f.failure, event, f.record)
 }
 
@@ -145,6 +147,8 @@ func TestCreateVerdict(t *testing.T) {
 			}
 			if text := diagText(v.diagnostics); len(v.diagnostics) != 0 && tc.message == "" || !strings.Contains(text, tc.message) {
 				t.Errorf("diagnostics %q, want %q", text, tc.message)
+			} else if unknown := strings.Contains(text, "couldn't confirm that the original create"); (f.groupReads != 0) != unknown {
+				t.Errorf("%d reads for the group advice, although the text is %q", f.groupReads, text)
 			}
 		})
 	}

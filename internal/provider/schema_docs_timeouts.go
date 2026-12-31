@@ -18,6 +18,7 @@ func timeoutProse(hardware bool) schemaprose.Timeouts {
 		Default:              schemaprose.ShortDuration(DefaultOperationTimeout),
 		LongDefault:          schemaprose.ShortDuration(DefaultLongOperationTimeout),
 		ClusterUpdateDefault: schemaprose.ShortDuration(DefaultClusterUpdateTimeout),
+		CreateOverrun:        schemaprose.ShortDuration(wholeWindowLimit(DefaultProvisionalFailureWindow)),
 		Env:                  EnvVar(envOperationTimeout),
 		Hardware:             hardware,
 	}
@@ -44,6 +45,8 @@ func describeTimeouts(blocks reflect.Value, render func(string, any) string) {
 		name := it.Key().String()
 		defaultTemplate := "timeout-default"
 		switch {
+		case hardware.cluster && name == nameCreate:
+			defaultTemplate = "timeout-cluster-create-default"
 		case hasHardwareTimeouts && (name == nameCreate || name == nameDelete):
 			defaultTemplate = "timeout-long-default"
 		case hardware.cluster && name == "update":

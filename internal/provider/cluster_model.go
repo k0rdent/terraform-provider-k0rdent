@@ -69,6 +69,7 @@ type clusterNow struct {
 	state       k0rdent.ClusterState
 	execution   string
 	status      k0rdent.OperationStatus
+	started     time.Time
 	completed   time.Time
 	uid, reason string
 	// another is the uid of a different cluster now under this id.
@@ -95,6 +96,9 @@ func snapshotOfCluster(c cluster.Observation) clusterNow {
 		}
 		if op.Status != nil {
 			out.status = *op.Status
+		}
+		if op.StartedAt != nil {
+			out.started = *op.StartedAt
 		}
 		if op.CompletedAt != nil {
 			out.completed = *op.CompletedAt

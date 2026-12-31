@@ -59,9 +59,11 @@ func priorState(ctx context.Context, state tfsdk.State) string {
 }
 
 func (p resumable[M]) reportStopped(ctx context.Context, err error, failed bool, diags *diag.Diagnostics) {
-	advice := p.replace
-	if advice == "" {
-		advice = fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
+	advice := func() string {
+		if p.replace != nil {
+			return p.replace(ctx)
+		}
+		return fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
 			"resource's address, such as %s.example. If the ID is derived, use a fresh `create_token` for replacement.", p.resourceName)
 	}
 	switch {
@@ -70,7 +72,7 @@ func (p resumable[M]) reportStopped(ctx context.Context, err error, failed bool,
 	case failed:
 		addAdvisedError(diags, fmt.Sprintf("The %s is still failed", p.kind),
 			fmt.Sprintf("The platform reported this %s `failed`, and it didn't return to `active` while "+
-				"the apply waited. Nothing was deleted. %s", p.kind, advice), err)
+				"the apply waited. Nothing was deleted. %s", p.kind, advice()), err)
 	case !refusedByPlatform(err) && !failedWhenStopped(err):
 		addAdvisedError(diags, fmt.Sprintf("Could not finish waiting for the %s's create", p.kind),
 			fmt.Sprintf("%s The %s stays in state as it was. Plan again with the same configuration to "+
@@ -78,7 +80,7 @@ func (p resumable[M]) reportStopped(ctx context.Context, err error, failed bool,
 	default:
 		addAdvisedError(diags, fmt.Sprintf("The %s's create failed", p.kind),
 			fmt.Sprintf("An earlier apply stopped waiting for this %s's create, and the platform has since "+
-				"reported it failed. Nothing was deleted. %s", p.kind, advice), err)
+				"reported it failed. Nothing was deleted. %s", p.kind, advice()), err)
 	}
 }
 
@@ -182,5 +184,5 @@ type resumable[M any] struct {
 	afterRead       func(ctx context.Context, got *M) diag.Diagnostics
 	resumeUnknown   bool
 	observationOnly bool
-	replace         string
+	replace         func(context.Context) string
 }

@@ -62,7 +62,7 @@ func (c clusterRefresh) record(ctx context.Context, a clusterAnswer) {
 	}
 	c.refreshSSHAccess(ctx, &state)
 	resp.Diagnostics.Append(recordFailed(ctx, resp.Private, state.State.ValueString(), state.failed)...)
-	refreshGroupsExecution(ctx, req, resp, a.snapshot())
+	refreshGroupsExecution(ctx, req, resp, a.snapshot(), a.cluster.SecurityGroups)
 	recordClusterRefreshMarker(ctx, req.Private, resp, state.State.ValueString())
 	if resp.Private != nil {
 		resp.Diagnostics.Append(record.saveRead(ctx, req.Private, resp.Private, a.snapshot(), state.createToken)...)

@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
@@ -38,11 +39,14 @@ func (r *clusterResource) observeClusterSettlement(ctx context.Context, h heldCl
 // answered is the verified create response or read whose failure a wait
 // stopped before its first read still reports. budget bounds the failure's
 // event lookup by the operation's timeout and cancellation. reserved marks
-// a create wait that ends at the reserve keptFillReserve holds back.
+// a create wait that ends at the reserve keptFillReserve holds back. wholeWindow
+// marks the extra wait for an undated failure's recovery window.
 type clusterWaitStart struct {
 	answered *cluster.Observation
 	budget   context.Context
 	reserved bool
+
+	wholeWindow bool
 }
 
 func (o *clusterCreateObservation) waitStart(budget context.Context, keep bool) clusterWaitStart {
@@ -58,12 +62,17 @@ type clusterSettlement struct {
 
 func (r *clusterResource) settleCluster(ctx context.Context, h heldCluster, wait clusterSettlement, start clusterWaitStart) (*cluster.Observation, error) {
 	events := &eventFollower{r: r, target: h.target, id: h.id, budget: start.budget}
-	var failed bool
+	var failed, undated bool
 	var execution, reason string
-	observation, err := wait.states.awaitObservation(ctx, r.meta.Wait, wait.what, func(ctx context.Context) (*cluster.Observation, *http.Response, []byte, error) {
+	cfg := r.meta.Wait
+	if start.wholeWindow {
+		cfg.Interval = min(cfg.pollInterval(), undatedFailurePoll)
+	}
+	observation, err := wait.states.awaitObservation(ctx, cfg, wait.what, func(ctx context.Context) (*cluster.Observation, *http.Response, []byte, error) {
 		body, resp, raw, err := wait.read(ctx)
 		if body != nil {
 			failed = body.State != nil && *body.State == k0rdent.ClusterStateFailed
+			undated = failed && behavior.LocalFailureTime(body.FailedAt(), resp).IsZero()
 			execution, reason = executionOf(body), reasonString(body.StateReason)
 		}
 		events.poll(ctx)
@@ -76,11 +85,12 @@ func (r *clusterResource) settleCluster(ctx context.Context, h heldCluster, wait
 		if shown := wait.states.failureIn(*a); shown.appliesTo(err) {
 			err, failed = shown.carriedInto(err), a.State != nil && *a.State == k0rdent.ClusterStateFailed
 			execution, reason = executionOf(a), reasonString(a.StateReason)
+			undated = failed // No read of this wait answered, so none showed the failure's age.
 		}
 	}
 	err = events.explainWait(ctx, err, failed, execution)
 	if failed && (refusedByPlatform(err) || failedWhenStopped(err)) {
-		return observation, failedClusterWait{error: err, reason: reason}
+		return observation, failedClusterWait{error: err, reason: reason, undated: undated}
 	}
 	return observation, err
 }

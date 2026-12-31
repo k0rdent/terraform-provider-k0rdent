@@ -22,8 +22,8 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 		return
 	}
 	h := heldCluster{r.meta.Client, target, made.id, cmp.Or(observed.uid, made.uid)}
-	takeover := observed.isClaim()
-	if takeover && h.uid != "" && (!c.take(ctx, h) || !c.checkClaimInputs(ctx, h)) {
+	takeover, ok := c.prepareClusterClaim(ctx, h)
+	if !ok {
 		return
 	}
 	keep := model.OnCreateTimeout.ValueString() == createTimeoutKeeps
@@ -48,6 +48,17 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 		return
 	}
 
+	if takeover && c.needsWholeWindow(err) {
+		c.warnWholeWindow(h.id)
+		var done context.CancelFunc
+		ctx, done = outliveOperation(ctx, wholeWindowLimit(r.meta.Wait.ProvisionalFailureWindow))
+		defer done()
+		budget = ctx
+		start := observed.waitStart(budget, false)
+		start.wholeWindow = true
+		err = r.waitForCreatedCluster(ctx, start, h, observed)
+	}
+
 	recovery := clusterCreateRecovery{keep: keep && !takeover, waitErr: err}
 	v := c.verdict(ctx, h, &record, recovery)
 	c.recordStop(ctx, err, v, recovery.keep)
@@ -61,6 +72,15 @@ func (c clusterCreate) finish(ctx context.Context, create convergingCreate, targ
 	}
 
 	c.applyCreateVerdict(ctx, budget, target, recovery, v, &record)
+}
+
+// prepareClusterClaim confirms ownership before the create is recorded in state.
+func (c clusterCreate) prepareClusterClaim(ctx context.Context, h heldCluster) (takeover, ok bool) {
+	takeover = c.observed.isClaim()
+	if takeover && h.uid != "" && (!c.take(ctx, h) || !c.checkClaimInputs(ctx, h)) {
+		return takeover, false
+	}
+	return takeover, true
 }
 
 func (c clusterCreate) applyCreateVerdict(ctx, budget context.Context, target clusterTarget, recovery clusterCreateRecovery, v createVerdict, record *createRecord) {
@@ -205,6 +225,12 @@ func (r *createRecord) saveClusterCreate(ctx context.Context, observed *clusterC
 	}
 	if !r.CompletedAt.IsZero() || keep && observed.createdHere && !observed.createSucceeded {
 		r.Execution = observed.firstExecution
+	}
+	var saved types.String
+	resp.Diagnostics.Append(resp.State.GetAttribute(ctx, path.Root(nameState), &saved)...)
+	if observed.sawActive && saved.ValueString() != settledState {
+		r.forget() // The failure came after the create.
+		resp.Diagnostics.Append(builtClusterKey.set(ctx, resp.Private, observed.uid)...)
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uid"), types.StringValue(observed.uid))...)
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, observed.uid)...)

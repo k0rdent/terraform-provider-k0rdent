@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,35 @@ import (
 // reports it as active, which can mask an unrelated failure.
 var clusterGroupsExecutionKey = privateKey[string]{"groups_execution", "the cluster's unfinished security group change"}
 
+// clusterGroupsUnansweredKey records a `security_groups` change that a stopped
+// run sent without learning what became of it. The next refresh settles it.
+var clusterGroupsUnansweredKey = privateKey[unansweredGroups]{"groups_unanswered", "the cluster's unanswered security group change"}
+
+// unansweredGroups is what a later read needs to tell the lost change from
+// another operation: the operation before it, the list sent, when it was sent,
+// and when the run gave up on the answer. A silent platform can hold the
+// request for many minutes before that.
+type unansweredGroups struct {
+	UID    string    `json:"uid"`
+	Before string    `json:"before"`
+	Groups []string  `json:"groups"`
+	Asked  time.Time `json:"asked"`
+	Lost   time.Time `json:"lost"`
+}
+
+// unansweredStartWindow is how far outside the request the operation it started
+// may be. It leaves room for clocks that differ. An operation outside it isn't
+// taken for the change.
+const unansweredStartWindow = 5 * time.Minute
+
+// startedBy checks whether the cluster's UID, execution ID, start time, and
+// security groups are consistent with the unanswered change.
+func (g unansweredGroups) startedBy(now clusterNow, live []string) bool {
+	return now.found && now.uid == g.UID && now.execution != "" && now.execution != g.Before &&
+		!now.started.Before(g.Asked.Add(-unansweredStartWindow)) && !now.started.After(g.Lost.Add(unansweredStartWindow)) &&
+		slices.Equal(live, g.Groups)
+}
+
 type clusterGroupsPatchKey struct{}
 
 func (now clusterNow) failedIn(execution string) bool {
@@ -31,10 +61,18 @@ func (now clusterNow) updatingIn(execution string) bool {
 }
 
 // refreshGroupsExecution keeps the record while the group change is running or
-// failed. It doesn't record changes made outside Terraform. The platform omits
-// the operation type, so guessing could mask a different failure.
-func refreshGroupsExecution(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse, now clusterNow) {
+// failed, and settles a change whose outcome a stopped run couldn't read. It
+// doesn't record changes made outside Terraform. The platform omits the
+// operation type, so guessing could mask a different failure.
+func refreshGroupsExecution(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse, now clusterNow, live []string) {
 	recorded, known := clusterGroupsExecutionKey.get(ctx, req.Private)
+	if lost, asked := clusterGroupsUnansweredKey.get(ctx, req.Private); asked && now.execution != lost.Before {
+		if lost.startedBy(now, live) {
+			recorded, known = now.execution, true
+			resp.Diagnostics.Append(clusterGroupsExecutionKey.set(ctx, resp.Private, recorded)...)
+		}
+		resp.Diagnostics.Append(clusterGroupsUnansweredKey.clear(ctx, resp.Private)...)
+	}
 	if known && !now.failedIn(recorded) && !now.updatingIn(recorded) {
 		resp.Diagnostics.Append(clusterGroupsExecutionKey.clear(ctx, resp.Private)...)
 	}
@@ -53,23 +91,44 @@ func (u *clusterUpdate) groupsToSend() types.List {
 // group change after the response was lost. It looks for an operation started
 // since the last read and a cluster group list matching the request. Failed
 // clusters accept only group changes. For other clusters, the list must also
-// have changed. The read has its own timeout in case the update timed out.
-func (u *clusterUpdate) recordUnansweredGroups(ctx context.Context, before clusterNow, held types.List) {
+// have changed. The read has its own timeout in case the update timed out. If
+// a stopped run can't settle it, the next refresh does.
+func (u *clusterUpdate) recordUnansweredGroups(ctx context.Context, before clusterNow, held types.List, asked time.Time) {
 	readCtx, cancel := outliveOperation(ctx, 30*time.Second)
 	defer cancel()
 	reader := cluster.Client{Wire: u.h.client.ClientInterface}
-	got, _, _, err := sdkResult(reader.GetCluster(readCtx, u.h.target.region, u.h.target.project, u.h.id, nil))
-	if err != nil || got == nil {
+	sent := u.groupsToSend()
+	if before.state != k0rdent.ClusterStateFailed && held.Equal(sent) {
 		return
 	}
-	now, sent := snapshotOfCluster(*got), u.groupsToSend()
+	got, _, _, err := sdkResult(reader.GetCluster(readCtx, u.h.target.region, u.h.target.project, u.h.id, nil))
+	if err != nil || got == nil {
+		u.recordUnsettledGroups(ctx, before, sent, asked)
+		return
+	}
+	now := snapshotOfCluster(*got)
+	if ctx.Err() != nil && now.uid == before.uid && now.execution == before.execution {
+		// The platform may still be working on the request.
+		u.recordUnsettledGroups(ctx, before, sent, asked)
+		return
+	}
 	live, diags := types.ListValueFrom(readCtx, types.StringType, got.SecurityGroups)
 	if diags.HasError() || now.uid != before.uid || now.execution == "" || now.execution == before.execution ||
-		!live.Equal(sent) || before.state != k0rdent.ClusterStateFailed && held.Equal(sent) {
+		!live.Equal(sent) {
 		return
 	}
 	u.groupsExecution = now.execution
 	u.resp.Diagnostics.Append(clusterGroupsExecutionKey.set(readCtx, u.resp.Private, now.execution)...)
+}
+
+func (u *clusterUpdate) recordUnsettledGroups(ctx context.Context, before clusterNow, sent types.List, asked time.Time) {
+	recordCtx := context.WithoutCancel(ctx)
+	groups, diags := optionalStringList(recordCtx, sent)
+	if u.resp.Diagnostics.Append(diags...); diags.HasError() || groups == nil {
+		return
+	}
+	u.resp.Diagnostics.Append(clusterGroupsUnansweredKey.set(recordCtx, u.resp.Private,
+		unansweredGroups{UID: before.uid, Before: before.execution, Groups: *groups, Asked: asked.UTC(), Lost: time.Now().UTC()})...)
 }
 
 // addUnknownFailure refuses groups for a cluster whose failure this state
@@ -104,13 +163,6 @@ func unknownFailureAdvice(target clusterTarget, id string, configured bool, held
 	return fmt.Sprintf("If a `security_groups` change is what failed, the cluster doesn't need to be replaced. Send the list again "+
 		"through the API: %s. Plan again once the cluster is `active`. Don't send it if something else failed, because the "+
 		"platform reports a failed cluster `active` after any group change. ", groupsRequest(target, id, held))
-}
-
-func (u *clusterUpdate) unknownFailureAdvice() string {
-	if ownCreateFailure(u.record, u.confirmation, false) {
-		return ""
-	}
-	return unknownFailureAdvice(u.h.target, u.h.id, !u.plan.SecurityGroups.IsUnknown(), u.observed.SecurityGroups)
 }
 
 func quotedList(list types.List) string {

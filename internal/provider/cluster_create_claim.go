@@ -197,7 +197,7 @@ func (u *clusterUpdate) allowUpdateWrite(ctx context.Context, got cluster.Observ
 	}
 	if !concurrent && !repairs && string(now.state) != settledState && !u.keptFailure(now) {
 		if now.state == k0rdent.ClusterStateFailed {
-			return u.failedWriteRefusal(got)
+			return u.failedWriteRefusal(ctx, got)
 		}
 		return fmt.Errorf("the cluster has not settled. It's `%s`. No further change was sent. "+
 			"Apply again once the cluster is `active`", now.state)

@@ -20,6 +20,9 @@ import (
 type failedClusterWait struct {
 	error
 	reason string
+	// undated reports that the last read doesn't show how long ago the
+	// platform failed the cluster.
+	undated bool
 }
 
 func (e failedClusterWait) Unwrap() error { return e.error }
@@ -488,6 +491,9 @@ type resumedFailure struct {
 	window time.Duration
 	// kept is `on_failed = "keep"`, which records a failed cluster as it is.
 	kept bool
+	// timeout is this run's `timeouts.create`, and needed is one that lasts for
+	// the whole window from the first read.
+	timeout, needed time.Duration
 }
 
 func resumedFailureVerdict(event stoppedCreateWait, advanced evidenceResult, newlyProven bool, how resumedFailure) (v createVerdict) {
@@ -502,6 +508,14 @@ func resumedFailureVerdict(event stoppedCreateWait, advanced evidenceResult, new
 		stopped := "this run's create timeout ended first"
 		if waitInterrupted(event.err) {
 			stopped = "this run was interrupted first"
+		}
+		if failed.undated && !waitInterrupted(event.err) && how.timeout < how.needed {
+			v.diagnostics.AddError(failedCreateSummary, waitErrorDetail(failed)+"\n\n"+
+				fmt.Sprintf("The provider hasn't recorded a failed create: %s, and the platform's answer doesn't show how long ago the create failed. "+
+					"The cluster must stay `failed` for %s while one apply watches it. Nothing was deleted. Another apply with the same `timeouts.create` ends the same way. "+
+					"To replace the cluster, set `timeouts.create` to `%s` or more and apply. If the cluster stays `failed`, that apply records the failure and ends with an error, and the next plan replaces the cluster. "+
+					"To delete the cluster instead, run `terraform destroy`.", stopped, shortDuration(how.window), shortDuration(how.needed)))
+			return v
 		}
 		v.diagnostics.AddError(failedCreateSummary, waitErrorDetail(failed)+"\n\n"+
 			fmt.Sprintf("The provider hasn't recorded a failed create: %s. The cluster must stay `failed` for %s after the operation completed. Nothing was deleted. "+

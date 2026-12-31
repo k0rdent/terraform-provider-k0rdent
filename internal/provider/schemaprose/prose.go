@@ -40,6 +40,6 @@ func ShortDuration(d time.Duration) string {
 
 // Timeouts supplies the defaults advertised in schema descriptions and on Registry pages.
 type Timeouts struct {
-	Default, LongDefault, ClusterUpdateDefault, Env string
-	Hardware, Cluster                               bool
+	Default, LongDefault, ClusterUpdateDefault, CreateOverrun, Env string
+	Hardware, Cluster                                              bool
 }

@@ -35,6 +35,7 @@ type fakeSecurityGroup struct {
 	state       string
 	reads       int
 	render      fabricRender
+	repaired    bool // a PATCH was accepted while the group was `failed`
 }
 
 func (s *state) listSecurityGroups(w http.ResponseWriter, r *http.Request) {
@@ -136,6 +137,7 @@ func (s *state) updateSecurityGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	g.repaired = g.repaired || g.state == "failed"
 	g.state, g.reads = "updating", 0
 	g.render.begin(g.id)
 	writeJSON(w, http.StatusOK, securityGroupJSON(o, g))

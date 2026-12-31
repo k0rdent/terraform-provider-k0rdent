@@ -39,6 +39,7 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 		plan: plan, prior: state, state: state, observed: state,
 		// Preflight replaces req.State with a live observation. Capture the planned edit first.
 		mixed:  !onlyResume(req.Plan.Raw, req.State.Raw),
+		built:  markedBuilt(ctx, req.Private, h.uid),
 		record: record, loaded: record, successExecution: record.executionForSuccess(ctx, req.Private),
 		unconfirmed: unconfirmedClusterCreate(state, held) || createUnsettled(ctx, req.Private) && state.State.ValueString() != failedState,
 	}
@@ -122,13 +123,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	if u == nil {
 		return
 	}
-	defer func() {
-		if u.createSucceeded {
-			resp.Diagnostics.Append(u.record.saveSuccess(confirmCtx, resp.Private)...)
-		} else if u.record != u.loaded {
-			resp.Diagnostics.Append(u.record.save(confirmCtx, resp.Private)...)
-		}
-	}()
+	defer u.saveRecord(confirmCtx)
 	deferred, _ := deferredPoolMetadataKey.get(confirmCtx, req.Private)
 	// A saved plan can skip the refresh that marks a v0.1.0 row.
 	if deferred || (u.prior.UID.ValueString() == "" && heldUID(confirmCtx, req.Private) != "" && !explicitImport(confirmCtx, req.Private)) {
