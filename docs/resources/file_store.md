@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   An account-level file store: a shared filesystem provisioned from a capability class, exported to the addresses and instance groups named in consumers.
   This is storage the platform allocates and the tenant mounts. Storage inside a cluster is a CSI concern and is driven through the cluster's kubeconfig, not here.
-  capacity_gib is expand-only and share_type is fixed for the life of the store. The API won't delete a store while it lists consumers. The provider detaches all consumers first. It warns when it detaches consumers that aren't in the configuration. If destroy fails after detaching consumers, state records the detach because the consumers lost access. Another destroy continues the teardown. An apply grants access again. See the note on consumers.
+  capacity_gib changes in place, up or down. share_type is fixed for the life of the store. The API won't delete a store while it lists consumers. The provider detaches all consumers first. It warns when it detaches consumers that aren't in the configuration. If destroy fails after detaching consumers, state records the detach because the consumers lost access. Another destroy continues the teardown. An apply grants access again. See the note on consumers.
   Requires region and project on the provider.
   What replaces it. Changing id, project or share_type cannot be done in place and replaces the file store. Some changes to region replace it too. To change region, set project to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. allow_replace = true doesn't change that. A file store holds tenant data, and a replacement deletes the store and the data on it before an empty one is created. So a plan that would replace it fails and names the attribute, unless allow_replace = true is set on the resource. Everything else changes in place.
 ---
@@ -16,7 +16,7 @@ An account-level file store: a shared filesystem provisioned from a capability c
 
 This is storage the platform allocates and the tenant mounts. Storage *inside* a cluster is a CSI concern and is driven through the cluster's kubeconfig, not here.
 
-`capacity_gib` is expand-only and `share_type` is fixed for the life of the store. The API won't delete a store while it lists consumers. The provider detaches all consumers first. It warns when it detaches consumers that aren't in the configuration. If destroy fails after detaching consumers, state records the detach because the consumers lost access. Another destroy continues the teardown. An apply grants access again. See the note on `consumers`.
+`capacity_gib` changes in place, up or down. `share_type` is fixed for the life of the store. The API won't delete a store while it lists consumers. The provider detaches all consumers first. It warns when it detaches consumers that aren't in the configuration. If destroy fails after detaching consumers, state records the detach because the consumers lost access. Another destroy continues the teardown. An apply grants access again. See the note on `consumers`.
 
 Requires `region` and `project` on the provider.
 
@@ -44,7 +44,8 @@ resource "k0rdent_file_store" "datasets" {
   display_name = "Training datasets"
   share_type   = try(one(local.performance_share_types), null)
 
-  # Can only grow. The plan refuses a lower value.
+  # Changes in place, up or down. A lower value plans with a warning. The
+  # platform may accept a size below what the store holds, so check that first.
   capacity_gib = 4096
 
   consumers = {
@@ -103,7 +104,7 @@ output "checkpoint_grants" {
 
 ### Required
 
-- `capacity_gib` (Number) Declared capacity in binary gibibytes. **Expand-only**: Raise the capacity to grow the store. The plan refuses a decrease, unless the store's last change failed. Then the plan warns and allows a smaller size, so you can go back from an expansion that can't land. API v1.3.2 may accept any smaller size, because it doesn't record how much a store holds. Check what the store holds before you apply. To release capacity, create a smaller store and migrate the data.
+- `capacity_gib` (Number) Declared capacity in binary gibibytes. Changes in place, up or down. A decrease plans with a warning. Apply refuses a decrease that the plan didn't show. The platform may accept any smaller size if it hasn't measured how much the store holds. Check what the store holds before you apply.
 
 **Not enforced as a quota.** The storage behind this API does not currently cap consumption at this figure, so it is a declaration for planning and accounting. **Constraints:** Value must be between 1 and 1048576.
 - `share_type` (String) Capability class to provision from, as listed by `k0rdent_share_types`. Named by capability, for example `general` or `high-speed`, never after a vendor or an array. Immutable: moving a store between classes is a data migration, so changing this replaces the store. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
@@ -147,6 +148,7 @@ With `keep`, a timed-out apply exits 0. Use a `self.state == "active"` postcondi
 **A `failed` entry is not necessarily an outage.** `GROUP_MEMBERSHIP_DRIFTED` appears as `failed` while the grant still covers its original machines. The group membership has changed, and the platform's repair hasn't run or didn't take effect. An entry being repaired reads `creating` with no reason. Alert on `state == "failed" && state_reason != "GROUP_MEMBERSHIP_DRIFTED"`. (see [below for nested schema](#nestedatt--consumer_status))
 - `etag` (String) The store's current revision. Sent back on every update so that a concurrent edit is refused rather than clobbered. A destroy does not send it.
 - `export_locations` (Attributes List) Where the store can be mounted from, sorted by `server` and then `path`. To mount, use `preferred_export_location`. (see [below for nested schema](#nestedatt--export_locations))
+- `planned_capacity_decrease` (String) The old and new capacities when the plan lowers the store's size. For a takeover, it also names the store's UID. If apply finds a decrease the plan didn't show, Terraform or OpenTofu can report `Provider produced inconsistent final plan`. The error may call this a provider bug. This can happen if the new size was unknown in the plan. The CLI stops the decrease before it reaches the file store. Plan again when the new size is known and check both sizes before you apply. This value is null when no decrease is planned and after the next refresh.
 - `preferred_export_location` (Attributes) The location a tenant host should mount: the one the platform marks preferred and not operator-only. Null until the store is active. The mount source is `<server>:<path>`. (see [below for nested schema](#nestedatt--preferred_export_location))
 - `self_link` (String) Platform-defined reference to this store.
 - `state` (String) Lifecycle state as last read from the platform.

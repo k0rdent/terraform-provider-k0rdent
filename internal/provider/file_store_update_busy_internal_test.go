@@ -339,7 +339,7 @@ func TestFileStoreUpdateIsNotSentAgainOverAGrownStore(t *testing.T) {
 	b := newBusyStore(t, 3)
 	b.settlesAs["capacityGiB"] = 200
 	_, errs := updateBusyStore(t, b, time.Minute)
-	if len(errs) != 1 || !strings.Contains(errs[0], "has settled at 200 GiB") || !strings.Contains(errs[0], "Nothing was changed") {
+	if len(errs) != 1 || !strings.Contains(errs[0], "has 200 GiB of capacity and the plan asks for 100 GiB") || !strings.Contains(errs[0], "Nothing was changed") {
 		t.Errorf("the update over a grown store reported %v", errs)
 	}
 	if got := b.api.etags(); len(got) != 1 {

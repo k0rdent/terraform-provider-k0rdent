@@ -137,8 +137,8 @@ func (r *fileStoreResource) finishFileStoreClaim(ctx context.Context, target clu
 		return ds
 	}
 	want, from := plan.keepingConsumers(ctx, prior)
-	update := scopedUpdate[fileStoreModel]{ctx: ctx, plan: want, prior: from, observed: from, target: target, metadata: md, changed: changed, takeover: true}
-	sent, needsWait := r.writeFileStoreUpdate(update, rawPrivate(held), private, &ds)
+	update := scopedUpdate[fileStoreModel]{ctx: ctx, plan: want, prior: from, observed: from, target: target, metadata: md, changed: changed}
+	sent, needsWait := r.writeFileStoreUpdate(update, rawPrivate(held), private, made.uid, &ds)
 	if ds.HasError() || !sent {
 		return ds
 	}

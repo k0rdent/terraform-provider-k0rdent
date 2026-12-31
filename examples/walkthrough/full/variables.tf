@@ -351,7 +351,7 @@ variable "file_store" {
 
   validation {
     condition     = var.file_store.capacity_gib >= 1 && floor(var.file_store.capacity_gib) == var.file_store.capacity_gib
-    error_message = "file_store.capacity_gib is a whole number of GiB, 1 or more. It can grow later, never shrink."
+    error_message = "Set file_store.capacity_gib to a whole number. The minimum is 1GiB."
   }
 
   validation {

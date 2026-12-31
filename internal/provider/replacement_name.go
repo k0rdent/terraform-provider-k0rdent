@@ -92,7 +92,7 @@ type nameView struct {
 	// configuration establishes ownership. It returns false if the
 	// comparison is incomplete.
 	takeover     func(ctx context.Context, p *plannedCreate, at plannedID, live createLookup) (why diag.Diagnostics, compared bool)
-	warnRemovals func(context.Context, *plannedCreate, createLookup, *diag.Diagnostics)
+	planTakeover func(context.Context, *plannedCreate, createLookup, *resource.ModifyPlanResponse)
 	// settings is the digest of what takeover compared, as the object has it now.
 	settings func(ctx context.Context, at plannedID, live createLookup, users bool) (string, error)
 	// settling reports an object that's still changing.
@@ -188,8 +188,8 @@ func (v nameView) judge(ctx context.Context, mark *replacementMark, req resource
 		// Without a UID the mark describes nothing, so the delete half refuses.
 		p := &plannedCreate{plan: resp.Plan, config: req.Config}
 		why, compared := v.differs(ctx, p, mark.at(v.resourceType), live)
-		if why.none() && v.warnRemovals != nil {
-			v.warnRemovals(ctx, p, live, &resp.Diagnostics)
+		if why.none() && v.planTakeover != nil {
+			v.planTakeover(ctx, p, live, resp)
 		}
 		if !compared {
 			return
@@ -328,8 +328,8 @@ func (v nameView) warnReplacement(ctx context.Context, req resource.ModifyPlanRe
 			"If this plan also deletes or replaces %q at another address, don't apply it. That object can then be deleted with its data and created again. "+
 			"Add a `moved` block, or give each object back its earlier address, and plan again.",
 			v.kind, own.id, next.id, key.proves(next.id, live), next.id)))
-	if v.warnRemovals != nil {
-		v.warnRemovals(ctx, p, live, &resp.Diagnostics)
+	if v.planTakeover != nil {
+		v.planTakeover(ctx, p, live, resp)
 	}
 }
 

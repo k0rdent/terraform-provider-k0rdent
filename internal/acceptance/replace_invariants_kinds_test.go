@@ -16,7 +16,6 @@ var (
 	// project is locked to one region (the "What replaces it" paragraph, and
 	// known-limitations: "A refused plan stops `terraform destroy` too").
 	regionNotProjects = regexp.MustCompile(`This resource's region isn't its project's`)
-	shrink            = regexp.MustCompile(`A file store cannot be shrunk`)
 	cantHoldProject   = regexp.MustCompile(`This region can't hold a project`)
 )
 
@@ -141,9 +140,8 @@ func invKinds() []invKind {
 				invChange{label: "display_name", rule: changesInPlace, edit: set("display_name", q("display_name", "inv-renamed"))},
 				// capacity_gib doc: raising it grows the store.
 				invChange{label: "capacity_gib raised", rule: changesInPlace, edit: set("capacity_gib", "capacity_gib = 200")},
-				// capacity_gib doc: lowering it is refused at plan time.
-				invChange{label: "capacity_gib lowered", attr: "capacity_gib", rule: refused, refusal: shrink,
-					edit: set("capacity_gib", "capacity_gib = 50")},
+				// capacity_gib doc: lowering it warns and shrinks the store.
+				invChange{label: "capacity_gib lowered", rule: changesInPlace, edit: set("capacity_gib", "capacity_gib = 50")},
 				invChange{label: "share_type", attr: "share_type", rule: replaces, edit: set("share_type", q("share_type", "high-speed"))},
 			),
 			starts: []invStart{madeByApply, imported},

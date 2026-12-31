@@ -71,22 +71,19 @@ func TestATakeoverRecordsNoStoreWhoseRepairFails(t *testing.T) {
 	}
 }
 
-// A lost state must not let a smaller configured size reach a store whose last
-// change failed. Nobody knows how much the store holds.
-func TestATakeoverNeverShrinksAStoreWithAFailedExpansion(t *testing.T) {
+// A takeover sends a smaller configured size like an update does. The plan
+// names both sizes, because state has none to compare with.
+func TestATakeoverSendsTheSmallerSize(t *testing.T) {
 	t.Parallel()
 	w := failedExpansion(t, "expansion-fails-once")
-	uid, size := w.uid, w.live()["capacityGiB"]
+	uid := w.uid
 	w.set(map[string]any{nameCapacityGiB: 512})
 	w.p.forget()
 	done := w.apply()
-	if len(done.planErrs) > 0 || done.row != nil || w.sent() != "" || w.live()["capacityGiB"] != size {
-		t.Fatalf("want no row and no write, sent %q, the store has %v GiB: %+v", w.sent(), w.live()["capacityGiB"], done)
+	if len(done.planErrs)+len(done.applyErrs) > 0 || done.row == nil || w.sent() != "update" || w.live()["capacityGiB"] != 512.0 {
+		t.Fatalf("want a row and one update, sent %q, the store has %v GiB: %+v", w.sent(), w.live()["capacityGiB"], done)
 	}
-	if said := fmt.Sprint(done.applyErrs); !strings.Contains(said, "never lowers its size") {
-		t.Errorf("the apply said %s", said)
-	}
-	if said := fmt.Sprintf("%+v", done); !strings.Contains(said, "If this plan lists a create for it, apply refuses it") {
+	if said := fmt.Sprintf("%+v", done); !strings.Contains(said, "`capacity_gib` goes from 2048 to 512") {
 		t.Errorf("the plan gave no warning: %s", said)
 	}
 	w.keeps(uid)

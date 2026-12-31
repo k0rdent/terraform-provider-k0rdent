@@ -57,6 +57,7 @@ const (
 	nameAdminOnly             = "admin_only"
 	nameAPIEndpoint           = "api_endpoint"
 	nameAttempt               = "attempt"
+	nameCapacityDecrease      = "planned_capacity_decrease"
 	nameCapacityGiB           = "capacity_gib"
 	nameCluster               = "cluster"
 	nameClusterCACertificate  = "cluster_ca_certificate"

@@ -46,7 +46,7 @@ const (
 	// paragraph lists.
 	replaces
 	// refused is a refusal of its own, not the guard's, which allow_replace
-	// doesn't lift: a file store's shrink, a region its project isn't in.
+	// doesn't lift: a region its project isn't in.
 	refused
 )
 

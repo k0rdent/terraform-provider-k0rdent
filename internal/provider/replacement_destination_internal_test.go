@@ -57,7 +57,8 @@ func refusedDestinations() []destination {
 			shows:  showing(map[string]any{"clusterType": nil})},
 		{kind: ownership.InstanceGroup, name: "more hosts", shows: showing(groupPool("gpu-workers", 3))},
 		{kind: ownership.InstanceGroup, name: "another pool", shows: showing(groupPool("other", 1))},
-		{kind: ownership.FileStore, name: "more capacity", shows: showing(map[string]any{"capacityGiB": 2048})},
+		// Apply lowers the size of a store it takes over only if the plan showed that.
+		{kind: ownership.FileStore, name: "more capacity", only: sinceThePlan, shows: showing(map[string]any{"capacityGiB": 2048})},
 		{kind: ownership.Network, name: "another MTU", config: map[string]any{"evpn": map[string]any{"service_type": "l3vpn", "mtu": 9000}},
 			shows: showing(map[string]any{"mtu": 1500})},
 		{kind: ownership.Network, name: "another fabric", shows: func(o map[string]any) {

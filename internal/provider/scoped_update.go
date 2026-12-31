@@ -18,7 +18,6 @@ type scopedUpdate[M scopedModel] struct {
 	target                clusterTarget
 	metadata              metadataFields
 	changed               bool
-	takeover              bool // recovers an object that state doesn't hold
 }
 
 // beginScopedUpdate finishes interrupted creation for resume-only plans before starting the update timeout.

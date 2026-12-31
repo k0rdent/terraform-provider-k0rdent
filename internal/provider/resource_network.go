@@ -294,7 +294,7 @@ func (r *networkResource) names() nameView {
 			owner: stateString(n.ClusterID), ownedBy: nameClusterID}
 	})
 	v.tagged, v.ownedBy = true, nameClusterID
-	v.warnRemovals = takeoverWarnings(r.warnTakeoverTagRemovals)
+	v.planTakeover = takeoverWarnings(r.warnTakeoverTagRemovals)
 	return comparing(v, networkStates, comparison[networkView]{r.refusesTakeover, r.takeoverSettings})
 }
 

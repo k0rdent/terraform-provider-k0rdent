@@ -16,6 +16,8 @@ k0rdent_file_store consumers.network.type import
 k0rdent_file_store create_token import
 k0rdent_file_store create_token update
 k0rdent_file_store on_create_timeout import
+# Only a plan that lowers the store's size sets it.
+k0rdent_file_store planned_capacity_decrease import
 k0rdent_file_store timeouts.create import
 k0rdent_file_store timeouts.delete import
 k0rdent_file_store timeouts.delete update

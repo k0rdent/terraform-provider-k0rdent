@@ -289,7 +289,7 @@ func (r *securityGroupResource) names() nameView {
 		return l
 	})
 	v.tagged, v.ownedBy, v.ownedValue = true, nameOwnerKind, owned
-	v.warnRemovals = takeoverWarnings(r.warnTakeoverRemovals)
+	v.planTakeover = takeoverWarnings(r.warnTakeoverRemovals)
 	// The takeover can change every setting of a group, once it has settled.
 	return comparing(v, securityGroupStates, comparison[securitygroup.Group]{
 		func(context.Context, *plannedCreate, plannedID, *securitygroup.Group) diag.Diagnostics { return nil },

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 
@@ -24,7 +25,7 @@ func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateReque
 	}
 	defer update.cancel()
 	ctx, plan, state, target := update.ctx, update.plan, update.prior, update.target
-	sent, needsWait := r.writeFileStoreUpdate(update, req.Private, resp.Private, &resp.Diagnostics)
+	sent, needsWait := r.writeFileStoreUpdate(update, req.Private, resp.Private, "", &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -54,20 +55,23 @@ func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateReque
 }
 
 func (r *fileStoreResource) writeFileStoreUpdate(update scopedUpdate[fileStoreModel], priorPrivate privateState,
-	nextPrivate privateWriter, ds *diag.Diagnostics) (sent, needsWait bool) {
+	nextPrivate privateWriter, takeoverUID string, ds *diag.Diagnostics) (sent, needsWait bool) {
 	ctx, plan, state, target := update.ctx, update.plan, update.prior, update.target
 	grants, ok := planGrantChange(ctx, plan, state, priorPrivate, ds)
 	if !ok {
 		return false, false
 	}
 	repairing := stoppedChange(ctx, priorPrivate)
-	to := plan.CapacityGiB.ValueInt64()
 	id := state.ID.ValueString()
-	if refusesSmallerStore(update, to, id, ds) {
+	resize := fileStoreResize{to: plan.CapacityGiB.ValueInt64(), takeoverUID: takeoverUID}
+	if lowered(state.CapacityGiB, plan.CapacityGiB) {
+		resize.planned = plan.CapacityDecrease.ValueString()
+	}
+	if resize.refuses(update.observed.CapacityGiB.ValueInt64(), id, ds) {
 		return false, false
 	}
 	patch := fileStorePatch{
-		target: target, id: id, grants: grants, prior: state, private: nextPrivate, takeover: update.takeover,
+		target: target, id: id, grants: grants, prior: state, private: nextPrivate, resize: resize,
 		watch: r.meta.fileStoreScope().Client.WatchFileStore(target.region, target.project, id, heldUID(ctx, priorPrivate)),
 	}
 	if grants.sends() && !patch.grantsStillAllowed(ctx, ds) {
@@ -84,18 +88,11 @@ func (r *fileStoreResource) writeFileStoreUpdate(update scopedUpdate[fileStoreMo
 	}
 	// The platform updates the etag when it completes an operation such as a
 	// create or an automatic grant repair.
-	patch.body.Etag = etagOver(ctx, update.observed, state, patch.body.Etag)
+	patch.body.Etag = cmp.Or(etagOver(ctx, update.observed, state, patch.body.Etag), optionalString(update.observed.Etag))
 	applied := r.patch(ctx, &patch, ds)
 	// Grants and capacity changes still need a readiness check, even if
 	// the reply looks active. A metadata-only PATCH can finish synchronously.
 	return true, applied && (patch.body.Consumers != nil || capacityChanged || repairing || !patch.settled)
-}
-
-// refusesSmallerStore refuses a size below the one the store has now.
-func refusesSmallerStore(update scopedUpdate[fileStoreModel], to int64, id string, diags *diag.Diagnostics) bool {
-	have := update.observed.CapacityGiB.ValueInt64()
-	return update.takeover && refuseShrinkingTakeover(have, to, id, diags) ||
-		refuseGrownStore(update.observed.settlement, have, to, id, diags)
 }
 
 func updateRequest(ctx context.Context, plan, state fileStoreModel, md metadataFields, sendConsumers bool, diags *diag.Diagnostics) k0rdent.FileStoreUpdateRequest {

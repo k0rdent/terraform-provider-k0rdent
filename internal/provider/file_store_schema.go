@@ -23,7 +23,7 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 		MarkdownDescription: "An account-level file store: a shared filesystem provisioned from a capability class, exported " +
 			"to the addresses and instance groups named in `consumers`.\n\nThis is storage the platform " +
 			"allocates and the tenant mounts. Storage *inside* a cluster is a CSI concern and is driven " +
-			"through the cluster's kubeconfig, not here.\n\n`capacity_gib` is expand-only and `share_type` is " +
+			"through the cluster's kubeconfig, not here.\n\n`capacity_gib` changes in place, up or down. `share_type` is " +
 			"fixed for the life of the store. The API won't delete a store while it lists consumers. The " +
 			"provider detaches all consumers first. It warns when it detaches consumers that aren't in the " +
 			"configuration. If destroy fails after detaching consumers, state records the detach because " +
@@ -51,19 +51,20 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:    idValidators(),
 			},
-			// ModifyPlan rejects attempts to shrink a settled store.
 			// RequiresReplace would destroy the store and its data.
 			nameCapacityGiB: schema.Int64Attribute{
 				Required: true,
-				MarkdownDescription: "Declared capacity in binary gibibytes. **Expand-only**: Raise the capacity to grow the store. " +
-					"The plan refuses a decrease, unless the store's last change failed. Then the plan warns and allows a smaller size, so you can go back from an expansion that can't land. API v1.3.2 may accept any smaller size, because it doesn't record how much a store holds. Check what the store holds before you apply. To release capacity, create a smaller store and migrate the data.\n" +
+				MarkdownDescription: "Declared capacity in binary gibibytes. Changes in place, up or down. " +
+					"A decrease plans with a warning. Apply refuses a decrease that the plan didn't show. " +
+					unmeasuredStoreWarning + " Check what the store holds before you apply.\n" +
 					"\n**Not enforced as a quota.** The storage behind this API does not currently cap consumption " +
 					"at this figure, so it is a declaration for planning and accounting.",
 				Validators: []validator.Int64{int64validator.Between(
 					k0rdent.FileStoreCreateRequestCapacityGiBMinimum, k0rdent.FileStoreCreateRequestCapacityGiBMaximum)},
 			},
-			nameDisplayName: metadataStringAttribute("Human-friendly name. Free text, not unique, not used for lookup."),
-			nameDescription: metadataStringAttribute(descFreeForm),
+			nameCapacityDecrease: fileStoreDecreaseSchema(),
+			nameDisplayName:      metadataStringAttribute("Human-friendly name. Free text, not unique, not used for lookup."),
+			nameDescription:      metadataStringAttribute(descFreeForm),
 
 			nameConsumers: schema.MapNestedAttribute{
 				Optional: true,

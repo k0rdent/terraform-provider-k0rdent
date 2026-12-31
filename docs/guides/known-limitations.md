@@ -72,24 +72,17 @@ during destroy planning.
 
 ### 6. A file store's capacity isn't a hard limit
 
-`capacity_gib` can only grow, and the plan refuses a shrink. But storage
-can use more than the capacity, and the API doesn't report how much a store
-holds.
+Storage can use more than `capacity_gib`, and the API doesn't report how much
+a store holds.
 
-The exception is a store whose last change failed. Its plan accepts a smaller
-size with a warning, so you can go back from an expansion that can't land.
-API v1.3.2 may accept any smaller size, because it doesn't record how much a
-store holds. Check what the store holds before you apply.
+You can lower `capacity_gib`. The plan warns, and the apply sends the smaller
+size in place. The platform refuses a size below what it measured. If it
+hasn't measured how much the store holds, it may accept any smaller size.
+Check what the store holds before you apply.
 
-Recovering a store that state doesn't hold never lowers its size, even if its
-last change failed. The plan warns, and the apply refuses and sends nothing.
-Set `capacity_gib` to the store's current size or more. To go back to a smaller
-size, import the store first.
-
-An expansion can also finish after its apply was interrupted. If the
-configuration then has the old size, the plan refuses it, and that stops
-`terraform destroy` too. Set `capacity_gib` to the store's current size, which
-the error names. After that, apply and destroy both work.
+Apply refuses any decrease whose old and new sizes the plan didn't show. This
+also applies when taking over a store. Plan again with a refresh and check both
+sizes before you apply.
 
 ### 7. Default timeouts are estimates
 
@@ -574,7 +567,6 @@ so a refusal at apply would come after the delete.
 - A replacement of a cluster or instance group with `allow_replace = true`, if
   the new ClusterType doesn't allow the pool counts, labels, or taints, or a new
   SSH user has no keys
-- A smaller `capacity_gib` on a file store, unless its last change failed
 - A new `url` or `event_types` on a webhook subscription whose configuration
   has no `secret_wo`
 - A `region` that isn't the project's

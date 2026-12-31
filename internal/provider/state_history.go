@@ -165,7 +165,16 @@ var stateHistories = map[string]stateHistory{
 	securityGroupResourceSuffix:     {steps: []stateStep{versionDeclared, withOwnership(withOnCreateTimeout(withCreateToken(tagsAllAdded)))}},
 	vpcPeeringResourceSuffix:        {steps: []stateStep{versionDeclared, withOwnership(withOnCreateTimeout(withCreateToken(tagsAllAdded)))}},
 	vpcSecurityGroupsResourceSuffix: {steps: []stateStep{withOwnership(versionDeclared)}},
-	fileStoreResourceSuffix:         {steps: []stateStep{withOwnership(withOnCreateTimeout(withCreateToken(versionDeclared)))}},
+	fileStoreResourceSuffix: {steps: []stateStep{{
+		why: versionDeclared.why,
+		addedLater: map[string]string{
+			createTokenAttribute:     stateTypeString,
+			adoptUIDAttribute:        stateTypeString,
+			onCreateTimeoutAttribute: stateTypeString,
+			"uid":                    stateTypeString,
+			nameCapacityDecrease:     stateTypeString,
+		},
+	}}},
 	projectResourceSuffix: {steps: []stateStep{versionDeclared, {
 		why: "Adds `region`, the region the API locks a project to. A state " +
 			"from before it reads null there, and the refresh that follows the upgrade fills it from the " +

@@ -662,7 +662,7 @@ func TestDetachConsumersProceedsWhenThePatchIs404(t *testing.T) {
 
 	r := withMeta(&fileStoreResource{}, testClusterMeta(t, api.URL, 2*time.Second))
 	target := clusterTarget{region: "test", project: "elsewhere"}
-	_, proceed, diags := r.detachConsumers(context.Background(), target, fileStoreStates.deleteTarget(deleteIdentity{id: "fs1", uid: heldUpdateUID}, r.reader(target, "fs1")), 100, nil)
+	_, proceed, diags := r.detachConsumers(context.Background(), target, fileStoreStates.deleteTarget(deleteIdentity{id: "fs1", uid: heldUpdateUID}, r.reader(target, "fs1")), nil)
 	if !patched {
 		t.Fatal("detachConsumers never sent the PATCH")
 	}
@@ -995,9 +995,13 @@ func updateDrifted(t *testing.T, url string, prior map[string]string, capacity i
 	stateRaw, s := testValue(t, r, fileStorePlan(map[string]tftypes.Value{
 		"etag": str("e1"), "consumers": consumers, "consumer_status": status,
 	}))
-	planRaw, _ := testValue(t, r, fileStorePlan(map[string]tftypes.Value{
+	planned := fileStorePlan(map[string]tftypes.Value{
 		"etag": str("e1"), "consumers": consumers, "capacity_gib": tftypes.NewValue(tftypes.Number, capacity),
-	}))
+	})
+	if capacity < 100 {
+		planned[nameCapacityDecrease] = str(fileStoreDecrease(100, int64(capacity), ""))
+	}
+	planRaw, _ := testValue(t, r, planned)
 	req := resource.UpdateRequest{
 		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
 		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
@@ -1157,14 +1161,14 @@ func TestFileStoreUpdateReportsTheRetrysOwnRefusal(t *testing.T) {
 	}
 }
 
-// A lower capacity is refused as a shrink only when the plan keeps the store.
+// A lower capacity warns about a shrink only when the plan keeps the store.
 // A plan that replaces it makes a new store, at any size, whether the
 // replacement comes from an attribute's own rule or from the scope.
 func TestALowerCapacityOnAReplacementIsNoShrink(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		also    map[string]tftypes.Value
-		refused bool
+		name  string
+		also  map[string]tftypes.Value
+		warns bool
 	}{
 		{"alone", nil, true},
 		{"with a new share_type", map[string]tftypes.Value{"share_type": str("high-speed")}, false},
@@ -1189,12 +1193,12 @@ func TestALowerCapacityOnAReplacementIsNoShrink(t *testing.T) {
 			}
 			run.config = withValues(t, run.config, change)
 			planned, errs := run.tryPlan(created.state, created.private)
-			shrink := strings.Contains(strings.Join(errs, "\n"), "A file store cannot be shrunk")
-			if shrink != tc.refused {
-				t.Errorf("refused as a shrink: %v, want %v. Errors: %v", shrink, tc.refused, errs)
+			shrink := strings.Contains(strings.Join(planned.warnings, "\n"), "`capacity_gib` goes from 100 to 50")
+			if len(errs) != 0 || shrink != tc.warns {
+				t.Errorf("warned about a shrink: %v, want %v. Errors: %v", shrink, tc.warns, errs)
 			}
-			if !tc.refused && (len(errs) != 0 || len(planned.replace) == 0) {
-				t.Errorf("replacement plan errors %v, RequiresReplace %v", errs, planned.replace)
+			if replaces := len(planned.replace) > 0; replaces == tc.warns {
+				t.Errorf("RequiresReplace %v, want a replacement: %v", planned.replace, !tc.warns)
 			}
 		})
 	}
@@ -1307,12 +1311,15 @@ func TestDetachConsumersSendsAnEmptyList(t *testing.T) {
 	}}
 	r := withMeta(&fileStoreResource{}, testClusterMeta(t, api.serve(t).URL, 2*time.Second))
 	target := clusterTarget{region: "test", project: "elsewhere"}
-	r.detachConsumers(context.Background(), target, fileStoreStates.deleteTarget(deleteIdentity{id: "fs1", uid: heldUpdateUID}, r.reader(target, "fs1")), 100, nil)
+	r.detachConsumers(context.Background(), target, fileStoreStates.deleteTarget(deleteIdentity{id: "fs1", uid: heldUpdateUID}, r.reader(target, "fs1")), nil)
 	if len(api.patches) != 1 {
 		t.Fatalf("%d PATCHes, want the detach", len(api.patches))
 	}
 	if sent, ok := api.patches[0]["consumers"].([]any); !ok || len(sent) != 0 {
 		t.Errorf("the detach sent consumers = %v, want an empty list", api.patches[0]["consumers"])
+	}
+	if size, sent := api.patches[0]["capacityGiB"]; sent {
+		t.Errorf("the detach sent a capacity of %v GiB", size)
 	}
 }
 

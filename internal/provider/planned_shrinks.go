@@ -2,15 +2,14 @@ package provider
 
 import "sync"
 
-// plannedShrinks stores planned node removals by region, project, and cluster
-// ID. When a replacement deletes the old cluster first, the provider needs
-// those counts to plan the create during apply.
-type plannedShrinks struct{ byCluster sync.Map }
+// plannedShrinks holds a planned decrease when replacement deletes the object
+// first. The provider needs that value to plan the create during apply.
+type plannedShrinks struct{ byPlace sync.Map }
 
-func (p *plannedShrinks) keep(cluster, shrink string) { p.byCluster.Store(cluster, shrink) }
+func (p *plannedShrinks) keep(place, shrink string) { p.byPlace.Store(place, shrink) }
 
-func (p *plannedShrinks) of(cluster string) string {
-	kept, found := p.byCluster.Load(cluster)
+func (p *plannedShrinks) of(place string) string {
+	kept, found := p.byPlace.Load(place)
 	if shrink, ok := kept.(string); found && ok {
 		return shrink
 	}

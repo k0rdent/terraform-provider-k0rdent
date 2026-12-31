@@ -350,7 +350,7 @@ or `adopt_uid` shows that the other object is yours too.
 
 If the object with the new ID is yours, it must match the configuration before
 the old object is deleted. If it can't be taken over as it is, for example a
-file store that would have to shrink, the apply names the reason and keeps the
+file store with another `share_type`, the apply names the reason and keeps the
 old object. The same goes for an object that's still changing, that can't be
 read, or that changed after the plan. Plan again once it's ready.
 
@@ -438,7 +438,7 @@ If the current version of an unpinned `cluster_type` has changed, a `-replace`
 plan for a cluster or instance group can succeed with pool counts that fail
 the bounds check at apply.
 
-The platform can increase a file store's capacity in place. A store's share
+The platform can change a file store's capacity in place. A store's share
 type determines which class of storage the platform provisions at creation.
 Changing the share type therefore requires replacement.
 By default, replacement deletes the old store and its data before creating an empty one.
