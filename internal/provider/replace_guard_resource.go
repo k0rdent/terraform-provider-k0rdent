@@ -67,31 +67,3 @@ func sameButOptIn(a, b tftypes.Value) bool {
 type attributeGetter interface {
 	GetAttribute(ctx context.Context, p path.Path, target interface{}) diag.Diagnostics
 }
-
-// A delete has no resource config, even when a different instance is being
-// imported in the same plan. Use the current provider configuration, never
-// the previous row or the order in which Core visits the resources.
-func (m *Meta) guardAdoptionPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if m == nil || !m.adoptOnly || resp.Diagnostics.HasError() {
-		return
-	}
-	if resp.Plan.Raw.IsNull() {
-		if mark, _ := takenOverKey.get(ctx, req.Private); m.takeovers.heldElsewhere(rowUID(ctx, req, &resp.Diagnostics), mark) {
-			return // Its delete sends nothing.
-		}
-		resp.Diagnostics.AddError("Adopt-only cannot delete a resource",
-			"The provider has `adopt_only = true`. This also protects instances missing from configuration. For intentional teardown, set it to false on the separate destroy run.")
-		return
-	}
-	if req.State.Raw.IsNull() && isAdoptOnly(ctx, req.Config) {
-		return // A create with the resource's own `adopt_only` sends no writes.
-	}
-	// The framework adds attribute replacement paths after ModifyPlan.
-	// Check the same modifiers as the ordinary replacement guard, even
-	// with allow_replace. Core also plans forced replacements as creates.
-	replacing, known := plannedReplacements(ctx, req, resp)
-	if req.State.Raw.IsNull() || !known || len(replacing) != 0 {
-		resp.Diagnostics.AddError("Adopt-only cannot create or replace a resource",
-			"The provider has `adopt_only = true`. Adoption requires an existing state row or an import block.")
-	}
-}

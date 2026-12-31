@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -20,7 +19,6 @@ const receiptTag = "terraform-provider-k0rdent/create-receipt"
 func TestAccPipeline_RecoverFailedClusterFromEmptyState(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, "the fixture seeds a failed or still-creating cluster on demand")
-	t.Run("destructive-plans", testDestructiveAdoptionPlans)
 	t.Run("kept-cluster", testAdoptionKeepsTheCluster)
 	t.Run("tainted", func(t *testing.T) {
 		p := preparePipelineRun(t, "tainted", &pipelineFastMirror)
@@ -102,63 +100,6 @@ func TestAccPipeline_RecoverFailedClusterFromEmptyState(t *testing.T) {
 			p.applyRecoveryDestroy(uid, tc.state)
 		})
 	}
-}
-
-// testDestructiveAdoptionPlans checks that the provider's `adopt_only` setting
-// blocks plans that would create, replace, or delete a cluster outside the
-// permitted adoption flow.
-func testDestructiveAdoptionPlans(t *testing.T) {
-	p := newGuidePipeline(t, "protected")
-	defer p.verifyBackend()
-	write := func(config string) { writeFile(t, filepath.Join(p.dir, "main.tf"), config) }
-	guarded := testutil.AdoptOnlyModule() + "\nprovider \"k0rdent\" {\n  adopt_only = var.adopt_only\n}\n"
-	module := keyedModule(guarded)
-	p.keyed = true
-	write(module)
-	uid := p.create()
-	p.addEnv("TF_VAR_adopt_only", "true")
-	refuse := func(label, summary string, args ...string) {
-		t.Helper()
-		start := p.recorder.mark()
-		out := p.expect(1, args...)
-		mustSay(t, label, out, summary)
-		p.requireNoManualRecovery(label, out)
-		p.checkState(uid, "active")
-		p.requireNoWrites(start, label)
-	}
-
-	const deletion = "Adopt-only cannot delete a resource"
-	// Removing the original key from `for_each` leaves no configuration for that
-	// row.
-	p.addEnv("TF_VAR_cluster_id", "absent-"+pipelineRandomHex(t, 6))
-	refuse("missing key", deletion, "plan")
-	p.addEnv("TF_VAR_cluster_id", p.name)
-
-	noCluster, _, found := strings.Cut(guarded, "resource "+strconv.Quote(clusterType))
-	if !found {
-		t.Fatal("the module has no cluster")
-	}
-	write(noCluster + "provider \"k0rdent\" {\n  adopt_only = var.adopt_only\n}\n")
-	refuse("removed resource", deletion, "plan")
-	refuse("implicit apply plan", deletion, "apply", "-auto-approve")
-	// Without a moved block, the old address is a delete of its own.
-	write(strings.Replace(module, `"test" {`, `"renamed" {`, 1))
-	refuse("new address", deletion, "plan")
-
-	const replacement = "Adopt-only cannot create or replace a resource"
-	providersOnly := strings.Replace(module, "  adopt_only        = var.adopt_only\n", "", 1)
-	write(providersOnly)
-	refuse("delete first", replacement, "plan", "-replace="+p.address())
-	write(strings.Replace(providersOnly, "  lifecycle {", "  lifecycle {\n    create_before_destroy = true", 1))
-	refuse("create first", replacement, "plan", "-replace="+p.address())
-
-	write(module)
-	p.adopt()
-	refuse("destroy during adoption", deletion, "plan", "-destroy")
-	// This module passes the variable to the provider too.
-	p.addEnv("TF_VAR_adopt_only", "false")
-	p.destroy(uid)
-	p.requireCreates(1)
 }
 
 // testAdoptionKeepsTheCluster checks that both forced replacement orders and a

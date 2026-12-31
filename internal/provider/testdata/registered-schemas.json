@@ -10533,17 +10533,6 @@
   },
   "provider": {
     "Attributes": {
-      "adopt_only": {
-        "DeprecationMessage": "",
-        "Description": "",
-        "Kind": "BoolAttribute",
-        "MarkdownDescription": "Refuse a plan that creates, replaces or deletes a resource of this provider configuration, including instances missing from configuration. Defaults to `false`. A cluster with its own `adopt_only = true` passes, because that sends nothing. It doesn't stop an update in place. Apply only a plan that lists no update you didn't ask for. Set it to `false` for intentional destroy.",
-        "Optional": true,
-        "Required": false,
-        "Sensitive": false,
-        "Type": "basetypes.BoolType",
-        "Validators": []
-      },
       "default_tags": {
         "DeprecationMessage": "",
         "Description": "",
@@ -10636,7 +10625,7 @@
     "Description": "",
     "Kind": "Schema",
     "MarkdownDescription": "Manages k0rdent AI infrastructure through the k0rdent AI API.\n\n[Install the provider](guides/install.md) and set up [credentials in the environment](guides/authentication.md). Then follow [getting started](guides/getting-started.md). Terraform and OpenTofu versions are in the [support matrix](guides/support-matrix.md).\n\nUse the [local walkthrough](guides/walkthrough.md) to try the provider without an account. Use the [GPU cluster pipeline](guides/gpu-cluster-pipeline.md) to pin a ClusterType version and configure worker pools.\n\nBefore deploying, review [known limitations](guides/known-limitations.md) and [performance and scale](guides/performance.md). For an upgrade, check [provider and platform migrations](guides/compatibility.md) or [ClusterType upgrades](guides/cluster-type-upgrades.md).\n\nA few values still have to be written as literals, because no read a tenant credential can make supplies them. The [hardcoded values](guides/hardcoded-values.md) guide names each known gap and the side that has to change.",
-    "Type": "types.ObjectType[\"adopt_only\":basetypes.BoolType, \"default_tags\":types.MapType[basetypes.StringType], \"delete_nonempty_projects\":basetypes.BoolType, \"endpoint\":basetypes.StringType, \"operation_timeout\":basetypes.StringType, \"poll_interval\":basetypes.StringType, \"project\":basetypes.StringType, \"region\":basetypes.StringType]"
+    "Type": "types.ObjectType[\"default_tags\":types.MapType[basetypes.StringType], \"delete_nonempty_projects\":basetypes.BoolType, \"endpoint\":basetypes.StringType, \"operation_timeout\":basetypes.StringType, \"poll_interval\":basetypes.StringType, \"project\":basetypes.StringType, \"region\":basetypes.StringType]"
   },
   "resource_identities": {
     "k0rdent_file_store": {

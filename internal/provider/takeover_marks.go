@@ -84,17 +84,6 @@ func (t *takeovers) end(mark string, saved bool, failed failedCreates) {
 	t.marks[taken.uid] = mark
 }
 
-// heldElsewhere reports whether this process took uid over for a row other than
-// the one with this mark.
-func (t *takeovers) heldElsewhere(uid, mark string) bool {
-	if t == nil || uid == "" {
-		return false
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.saved(uid, mark)
-}
-
 func (t *takeovers) saved(uid, mark string) bool {
 	taken, found := t.marks[uid]
 	return found && taken != mark

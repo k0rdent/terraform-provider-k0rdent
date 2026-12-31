@@ -159,7 +159,6 @@ func warnKeptPlannedRules(ctx context.Context, plan tfsdk.Plan, live securitygro
 }
 
 func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	target, derived := planScopedID(ctx, req, resp, r.meta, projectScoped(securityGroupResourceSuffix))
 	owned := string(k0rdent.SecurityGroupOwnerKindVpc)

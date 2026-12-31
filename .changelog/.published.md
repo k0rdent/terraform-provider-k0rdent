@@ -39,7 +39,6 @@ FEATURES:
 * **New Action:** `k0rdent_instance_power`
 * **New Data Source:** `k0rdent_kubernetes_clusters`
 * **New Data Source:** `k0rdent_webhook_deliveries`
-* provider: Add `adopt_only` to the provider block. It refuses a plan that creates, replaces, or deletes a resource of that provider configuration, except a cluster with its own `adopt_only`. It doesn't stop an update in place.
 * resource/k0rdent_kubernetes_cluster: Add `adopt_only` to recover a cluster for destroy without an import. If there's no state entry and the provider can verify ownership, apply records the cluster without changing it. The cluster can be active, failed, or still creating. The [recovery module](docs/guides/import.md#recover-a-cluster-after-a-lost-runner) supports unattended teardown.
 
 ENHANCEMENTS:

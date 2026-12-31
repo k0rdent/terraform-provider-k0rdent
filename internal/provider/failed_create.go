@@ -18,12 +18,12 @@ import (
 
 // planFailedCreate schedules replacement after a confirmed create failure. It
 // runs before other checks that inspect planned replacements.
-func planFailedCreate(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, kind string, proven bool) {
+func planFailedCreate(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, kind string, proven bool) {
 	if req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() {
 		return // The second plan of a replacement keeps the mark of the first.
 	}
 	resp.Diagnostics.Append(replacesFailedKey.clear(ctx, resp.Private)...)
-	if !proven || resp.Plan.Raw.IsNull() || resp.Diagnostics.HasError() || meta != nil && meta.adoptOnly {
+	if !proven || resp.Plan.Raw.IsNull() || resp.Diagnostics.HasError() {
 		return
 	}
 	uid := rowUID(ctx, req, &resp.Diagnostics)

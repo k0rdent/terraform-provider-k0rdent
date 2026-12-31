@@ -13,14 +13,13 @@ import (
 
 func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	rememberChangedPoolCounts(ctx, req, resp, "size", nil)
-	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	defer func() { r.names().plan(ctx, req, resp, guardPlan(ctx, r, instanceGroupTenantState, req, resp)) }()
 	modifyScopePlan(ctx, r.meta, req, resp)
 	warnLateReplacementPoolCounts(ctx, req, resp, "size")
 	refuseForcedPoolCounts(ctx, r.meta, req, resp, "size")
 	notePendingVPCOwner(ctx, r.meta, req, resp)
 	made, _ := groupCreateKey.get(ctx, req.Private)
-	planFailedCreate(ctx, req, resp, r.meta, instanceGroupKind, made.Failed)
+	planFailedCreate(ctx, req, resp, instanceGroupKind, made.Failed)
 	planOneAddress(ctx, req, resp, r.meta, projectScoped(instanceGroupResourceSuffix))
 	if resp.Diagnostics.HasError() {
 		return

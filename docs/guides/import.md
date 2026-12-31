@@ -444,12 +444,9 @@ sends none of them. For example, an earlier `cluster_type` version doesn't stop
 a teardown. The next plan without `adopt_only` shows the changes.
 
 `adopt_only` on the cluster covers only the cluster. If the configuration has
-other resources, the apply can still create or change those. Set
-`adopt_only = var.adopt_only` in the provider block too, and the provider
-refuses a plan that creates, replaces or deletes anything else. It doesn't refuse
-an update in place, such as a new `display_name` on a network. Check that the
-plan lists no such update before you apply it. The provider's `adopt_only` also
-refuses the destroy, so set the variable to `false` for that step.
+other resources, the apply can still create, change, or delete those resources.
+Check that the plan lists only the cluster before you apply it, or keep the cluster in a
+configuration of its own.
 
 If you rename the resource or add `for_each`, add a `moved` block. Without one,
 Terraform plans a delete at the old address, and the cluster's own `adopt_only`

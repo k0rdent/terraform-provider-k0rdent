@@ -80,7 +80,6 @@ func (r *clusterResource) planAdoptOnly(ctx context.Context, req resource.Modify
 	}
 	modifyScopePlan(ctx, r.meta, req, resp)
 	planOneAddress(ctx, req, resp, r.meta, projectScoped(clusterResourceSuffix))
-	notePendingVPCOwner(ctx, r.meta, req, resp)
 	if resp.Diagnostics.HasError() {
 		return true
 	}

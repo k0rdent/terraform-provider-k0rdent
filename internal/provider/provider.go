@@ -78,13 +78,6 @@ func (p *aiProvider) Schema(ctx context.Context, _ provider.SchemaRequest, resp 
 	resp.Schema = schema.Schema{
 		MarkdownDescription: strings.ReplaceAll(strings.TrimSuffix(providerIntro, "\n"), "{{hardcoded_values_link}}", HardcodedValuesIndexLink),
 		Attributes: map[string]schema.Attribute{
-			adoptOnlyAttribute: schema.BoolAttribute{
-				Optional: true,
-				MarkdownDescription: "Refuse a plan that creates, replaces or deletes a resource of this provider configuration, " +
-					"including instances missing from configuration. Defaults to `false`. A cluster with its own `adopt_only = true` " +
-					"passes, because that sends nothing. It doesn't stop an update in place. Apply only a plan that lists no update you didn't ask for. " +
-					"Set it to `false` for intentional destroy.",
-			},
 			"endpoint": schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Base URL of the k0rdent AI API, for example `" + DefaultEndpoint + "`. " +
@@ -201,7 +194,6 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 		return
 	}
 	p.sharedDefaults().store(meta.DefaultTags)
-	meta.adoptOnly = block.AdoptOnly.ValueBool()
 	meta.takeovers, meta.failedCreates = &p.takeovers, failedCreates{}
 	registerCreatesOf(ctx, meta)
 
@@ -213,7 +205,6 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 }
 
 type providerBlock struct {
-	AdoptOnly        types.Bool   `tfsdk:"adopt_only"`
 	Endpoint         types.String `tfsdk:"endpoint"`
 	Region           types.String `tfsdk:"region"`
 	Project          types.String `tfsdk:"project"`
@@ -248,11 +239,6 @@ func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
 	bad = unknown("operation_timeout", envOperationTimeout, b.OperationTimeout) || bad
 	bad = unknown("poll_interval", envPollInterval, b.PollInterval) || bad
 	bad = unknown(deleteNonemptyAttribute, envDeleteNonempty, b.DeleteNonemptyProjects) || bad
-	if b.AdoptOnly.IsUnknown() {
-		diags.AddAttributeError(path.Root(adoptOnlyAttribute), "Unknown provider configuration value",
-			"Set `adopt_only` to a value known at plan time so the provider can check every planned create and delete.")
-		bad = true
-	}
 	if bad {
 		return blockValues{}, false
 	}

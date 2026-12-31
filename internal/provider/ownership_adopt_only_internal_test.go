@@ -221,18 +221,6 @@ func TestOwnershipAdoptOnly_RefusesAnotherID(t *testing.T) {
 	}
 }
 
-// TestOwnershipAdoptOnly_RefusesAnotherIDUnderTheProvidersOwn checks that
-// enabling `adopt_only` on the provider still lets the cluster reject a
-// change to another ID.
-func TestOwnershipAdoptOnly_RefusesAnotherIDUnderTheProvidersOwn(t *testing.T) {
-	t.Parallel()
-	w := start(t, ownership.Cluster, ownership.ReadyRow, ownership.Ready, ownership.TokenProof)
-	w.adoptOnly = true
-	before := w.row
-	w.namesAnother()
-	w.refusesAnother(w.apply(), before)
-}
-
 // TestOwnershipAdoptOnly_EmptyRowWithoutARefresh checks that commands using
 // `-refresh=false` don't treat an empty row as a cluster. A normal refresh
 // removes the row.
@@ -425,27 +413,6 @@ func TestOwnershipAdoptOnly_UnknownAtPlan(t *testing.T) {
 	w.keeps(uid)
 }
 
-// TestOwnershipAdoptOnly_UnderTheProvidersOwn checks that cluster adoption
-// still works when provider-level `adopt_only` blocks creates,
-// replacements, and deletes.
-func TestOwnershipAdoptOnly_UnderTheProvidersOwn(t *testing.T) {
-	t.Parallel()
-	for _, row := range []ownership.Row{ownership.NoRow, ownership.TaintedRow} {
-		t.Run(string(row), func(t *testing.T) {
-			t.Parallel()
-			w := start(t, ownership.Cluster, row, ownership.Ready, ownership.TokenProof)
-			w.adoptOnly = true
-			w.adopts()
-			w.holds(w.uid)
-			w.set(map[string]any{adoptOnlyAttribute: false, "id": w.id + "-new"})
-			w.row = nil
-			if done := w.apply(); len(done.planErrs) == 0 || w.sent() != "" {
-				t.Errorf("a create without the cluster's own `adopt_only` got %+v and sent %q", done, w.sent())
-			}
-		})
-	}
-}
-
 // TestAccOwnership_AdoptOnlyOverATaintedRow runs both replacement orders on the
 // CLI. With create_before_destroy, the create can't know that the row Terraform
 // deletes afterwards has the same cluster.
@@ -465,18 +432,16 @@ func TestAccOwnership_AdoptOnlyOverATaintedRow(t *testing.T) {
 	for order, createFirst := range map[string]bool{"destroy first": false, "create first": true} {
 		for name, skip := range skippingRefresh {
 			for _, proof := range []ownership.Proof{ownership.TokenProof, ownership.NoProof} {
-				for guard, guarded := range map[string]bool{"": false, ", under the provider's own": true} {
-					n++
-					cell := ownership.Cell{Kind: ownership.Kinds()[0], Row: ownership.TaintedRow, Live: ownership.Ready, Proof: proof, Command: ownership.AdoptOnly}
-					project := n
-					t.Run(fmt.Sprintf("%s, %s, %s%s", order, name, proof, guard), func(t *testing.T) {
-						t.Parallel()
-						w := newOwnedWorld(t, cell, project, api)
-						w.seed()
-						w.cli, w.createFirst, w.skipRefresh, w.adoptOnly = cli, createFirst, skip, guarded
-						adoptsATaintedRowOnTheCLI(t, w)
-					})
-				}
+				n++
+				cell := ownership.Cell{Kind: ownership.Kinds()[0], Row: ownership.TaintedRow, Live: ownership.Ready, Proof: proof, Command: ownership.AdoptOnly}
+				project := n
+				t.Run(fmt.Sprintf("%s, %s, %s", order, name, proof), func(t *testing.T) {
+					t.Parallel()
+					w := newOwnedWorld(t, cell, project, api)
+					w.seed()
+					w.cli, w.createFirst, w.skipRefresh = cli, createFirst, skip
+					adoptsATaintedRowOnTheCLI(t, w)
+				})
 			}
 		}
 	}
@@ -491,11 +456,7 @@ func adoptsATaintedRowOnTheCLI(t *testing.T, w *ownedWorld) {
 	}
 	w.keeps(uid)
 	if w.createFirst && w.cell.Proof == ownership.NoProof {
-		want := fmt.Sprintf("adopt_uid = %q", uid)
-		if w.adoptOnly {
-			want = "Adopt-only cannot delete a resource" // The provider rejects the delete first.
-		}
-		containsAll(t, "the refusal", strings.Join(done.applyErrs, "\n"), want)
+		containsAll(t, "the refusal", strings.Join(done.applyErrs, "\n"), fmt.Sprintf("adopt_uid = %q", uid))
 		return
 	}
 	if done.failed() {
