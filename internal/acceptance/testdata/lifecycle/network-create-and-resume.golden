@@ -87,7 +87,12 @@ output:
     |
     | To keep this same network and wait if its create is unfinished, run these commands, replacing <address> with this resource's address, such as k0rdent_network.example:
     |
-    |     terraform untaint <address>
+    |     terraform untaint '<address>'
+    |     terraform apply
+    |
+    | In Windows cmd.exe, use the commands below. Keep the outer double quotes. Double any backslashes immediately before a quote or at the end of the address. Add one backslash before each quote inside the address.
+    |
+    |     terraform untaint "<address>"
     |     terraform apply
     |
     | Don't run `terraform apply` first. Terraform plans to replace a tainted resource. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy network delete waits and can time out. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
