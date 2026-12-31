@@ -328,7 +328,7 @@ under `RELEASE_PROOF_DIR`.
     ```json
     [
       {
-        "cli": "tofu/1.13.11",
+        "cli": "tofu/1.13.13",
         "step": "TestAccPipeline_RetryWhileCreating",
         "reason": "The region had no free server. The test passed the next day."
       }
@@ -373,7 +373,7 @@ interrupt a cluster claim. The next apply must keep the object and its UID,
 send it no DELETE, and warn that the replacement adopted it.
 
 Jobs `cbd-cases-terraform` and `cbd-cases-tofu` each install one CLI with
-`main`'s pinned installer: Terraform 1.15.5 or OpenTofu 1.13.11. Each then
+`main`'s pinned installer: Terraform 1.15.5 or OpenTofu 1.13.13. Each then
 checks out the validated tag commit by SHA, runs the whole test with
 `go test`, and uploads only the log. `verify-cbd-recovery` never checks out
 the tag. It builds a checker from `main` and fetches each log by artifact ID.
@@ -524,7 +524,7 @@ build the provider also select its checks and both unsigned release builds.
 
 Changes to workflows, shared test inputs or Go module files select every
 pull request job. Unclassified paths take the same route. Pull request jobs
-use Terraform 1.17.3, OpenTofu 1.13.11 and formal seed 55.
+use Terraform 1.17.3, OpenTofu 1.13.13 and formal seed 55.
 
 Pushes to `main` and `release-v*`, the nightly schedule, manual CI dispatch
 and release dispatch run every job. Full CI runs the supported CLI matrices,
@@ -774,11 +774,11 @@ holds every HashiCorp update. This policy can, so it tests no Terraform
 release from 2026-12-05 on, and still moves to an older one, such as
 1.17.3. Lifting the hold lets both this policy and `make cli-pin` take
 later releases. Full CI runs Terraform 1.16.7, 1.17.3 and 1.15.5 in
-`testacc`, and OpenTofu 1.12.13 and 1.13.11 in `testacc-opentofu`. Pull
+`testacc`, and OpenTofu 1.12.15 and 1.13.13 in `testacc-opentofu`. Pull
 requests run only the newest of each. Terraform upgrade tests use the same
 matrix as Terraform acceptance. Full CI runs recovery on Terraform 1.15.5
 and 1.17.3. Pull requests run recovery on 1.17.3. OpenTofu upgrade and
-recovery use 1.13.11 in both modes.
+recovery use 1.13.13 in both modes.
 
 The newest Terraform acceptance leg reports changes to the documented
 managed fields exercised by passing SDK attribute assertions. Full CI also

@@ -13,7 +13,7 @@ The matrix lists CI checks and the platform API each provider version targets.
 
 | CI acceptance suite | Terraform | OpenTofu |
 | --- | --- | --- |
-| Acceptance suite | 1.15.5, 1.16.7, 1.17.3 | 1.12.13, 1.13.11 |
+| Acceptance suite | 1.15.5, 1.16.7, 1.17.3 | 1.12.15, 1.13.13 |
 
 - CI targets the newest eligible patch of each of the two newest minor
   versions. Terraform 1.15.5 is also tested as a pinned compatibility line.

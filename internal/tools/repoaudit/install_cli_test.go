@@ -117,9 +117,9 @@ func readWorkflowFiles(t *testing.T) map[string]string {
 
 func TestWorkflowCLIScalarIsComplete(t *testing.T) {
 	t.Parallel()
-	workflows := map[string]string{"ci.yml": "TERRAFORM_VERSION: \"1.15.5.1\"\nTOFU_VERSION: \"1.12.13 \"\n"}
+	workflows := map[string]string{"ci.yml": "TERRAFORM_VERSION: \"1.15.5.1\"\nTOFU_VERSION: \"1.12.15 \"\n"}
 	problems := unpinnedCLIs(workflows, readPins(t))
-	for _, want := range []string{"terraform 1.15.5.1", "tofu 1.12.13 "} {
+	for _, want := range []string{"terraform 1.15.5.1", "tofu 1.12.15 "} {
 		if !slices.ContainsFunc(problems, func(p string) bool { return strings.HasPrefix(p, want+" has no lines") }) {
 			t.Errorf("unpinned install input %q accepted with problems=%q", want, problems)
 		}
@@ -150,10 +150,10 @@ func TestUnpinnedCLIsRefuse(t *testing.T) {
 	workflows, pins := readWorkflowFiles(t), readPins(t)
 	for name, edit := range map[string]struct{ pattern, replace, want string }{
 		"a matrix entry":       {`terraform: \["1\.16\.7"`, `terraform: ["1.16.6"`, "terraform 1.16.6 has no lines"},
-		"an install input":     {`TOFU_VERSION: "1\.13\.11"`, `TOFU_VERSION: "1.13.10"`, "tofu 1.13.10 has no lines"},
+		"an install input":     {`TOFU_VERSION: "1\.13\.13"`, `TOFU_VERSION: "1.13.12"`, "tofu 1.13.12 has no lines"},
 		"a single-job version": {`TERRAFORM_VERSION: "1\.17\.3"`, `TERRAFORM_VERSION: "1.17.4"`, "terraform 1.17.4 has no lines"},
 		"a prerelease input":   {`TERRAFORM_VERSION: "1\.17\.3"`, `TERRAFORM_VERSION: "1.17.3-rc.1"`, "terraform 1.17.3-rc.1 has no lines"},
-		"an OpenTofu matrix":   {`tofu: \["1\.12\.13"`, `tofu: ["1.12.12"`, "tofu 1.12.12 has no lines"},
+		"an OpenTofu matrix":   {`tofu: \["1\.12\.15"`, `tofu: ["1.12.12"`, "tofu 1.12.12 has no lines"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

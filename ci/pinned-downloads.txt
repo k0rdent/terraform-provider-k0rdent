@@ -38,26 +38,6 @@ terraform 1.16.7 linux_amd64 5454efcf7fc87f0c2113111b9a5c7182f0ca1c6f0f23a1e110a
 terraform 1.16.7 linux_arm64 2d6a3f1098de94f1672aaa4e6873ef91ade9eac38851d3a403e2009193208de4
 terraform 1.16.7 released 2026-10-22T09:31:21.176Z
 
-# tofu_1.12.13_SHA256SUMS on the GitHub release, read 2026-12-07, whose
-# .gpgsig verifies against OpenTofu's key
-# E3E6E43D84CB852EADB0051D0C0AF313E5FD9F80, matches the SHA-256 GitHub
-# computed for each asset at upload.
-tofu 1.12.13 darwin_amd64 e29e189e0a6665c6ee6557de821706b9d726478b20ea836378816dbfde1be850
-tofu 1.12.13 darwin_arm64 3a939a802f4fab7be5daae2f58f258781df03fbce550a1484b83139aeb87e5f9
-tofu 1.12.13 linux_amd64 4414965d848085690a5fde0a22a5d5d66eb02023054ac70f8d4bbf4c65f1ef69
-tofu 1.12.13 linux_arm64 ac8c3ebbd13d9ccdeaa76b10a1116d709b7e393c54d90f06b3e753b5fb7098c4
-tofu 1.12.13 released 2026-11-30T14:57:26Z
-
-# tofu_1.13.11_SHA256SUMS on the GitHub release, read 2026-12-07, whose
-# .gpgsig verifies against OpenTofu's key
-# E3E6E43D84CB852EADB0051D0C0AF313E5FD9F80, matches the SHA-256 GitHub
-# computed for each asset at upload.
-tofu 1.13.11 darwin_amd64 52cb9745f7d2c0c60429afa2f775c5462345baed6888168c1df42b8ac32d873e
-tofu 1.13.11 darwin_arm64 4566b9368d342ea4761705f2b617a05af78fac37970aa9e7b572bd5027c50449
-tofu 1.13.11 linux_amd64 3bbd03884e96daa05e11c94ae3d785ba4506d945993c636868eb9b847e3298ba
-tofu 1.13.11 linux_arm64 9ac9aba534832edfa9d667a818841374ec04c3355dd22d746fc3ca66a50f4c6a
-tofu 1.13.11 released 2026-11-30T15:11:05Z
-
 # syft_1.42.3_checksums.txt on the GitHub release. The release's date is its
 # GitHub publish time. scripts/install-syft.sh holds the same checksums.
 syft 1.42.3 darwin_amd64 c00d01b7c43504708c8922d643d1cbaefa62ca8876baa4d2c2cf4c3be43707a9
@@ -118,3 +98,23 @@ terraform 1.17.3 released 2026-12-02T13:43:53.934Z
 # scorecard_checksums.txt on the GitHub release.
 scorecard 5.7.0 linux_amd64 3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3
 scorecard 5.7.0 released 2026-11-19T03:18:48Z
+
+# tofu_1.12.15_SHA256SUMS on the GitHub release, read 2026-12-30, whose
+# .gpgsig verifies against OpenTofu's key
+# E3E6E43D84CB852EADB0051D0C0AF313E5FD9F80, matches the SHA-256 GitHub
+# computed for each asset at upload.
+tofu 1.12.15 darwin_amd64 7525d331cb35b06990d081bd4f4de9b9a2a271e693eb0a7312cd436ee096f8c3
+tofu 1.12.15 darwin_arm64 9756fab36b61e7ff60ead6abaae42ccd50858a28f64e9043db5b821fc147415e
+tofu 1.12.15 linux_amd64 025dac4263621ddddab83453b146c6830b806dc0c2a6910f446edb6ce54030a9
+tofu 1.12.15 linux_arm64 a41811dc1ee9447ad87b5f6fb3615c22e59bd1bde25ca25ce6bfc0653dbad4d5
+tofu 1.12.15 released 2026-12-22T14:56:10Z
+
+# tofu_1.13.13_SHA256SUMS on the GitHub release, read 2026-12-30, whose
+# .gpgsig verifies against OpenTofu's key
+# E3E6E43D84CB852EADB0051D0C0AF313E5FD9F80, matches the SHA-256 GitHub
+# computed for each asset at upload.
+tofu 1.13.13 darwin_amd64 29af1ac8edae4e0a2ec9d04a115de371bde4fa03f104d31992547c0507c13e49
+tofu 1.13.13 darwin_arm64 d39cfabd01ff768439b70e4fe8b69f10ae4dd79f8ef97d4c05f0023a43e93588
+tofu 1.13.13 linux_amd64 fd5382d25a14f19fd03c6190407bd1e940492b81cbf72c00a6d0743a0eba7068
+tofu 1.13.13 linux_arm64 166c14e6ac6f13425a17f6167a2871f319ce6064c010d80b20138cc9047da235
+tofu 1.13.13 released 2026-12-22T15:08:45Z

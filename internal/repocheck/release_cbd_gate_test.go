@@ -635,7 +635,7 @@ const (
 	gateRunsOn       = "    runs-on: ubuntu-latest\n"
 	gateTimeout      = "    timeout-minutes: 30\n"
 	gateVerifyTime   = "    timeout-minutes: 10\n"
-	gateTofuInstall  = "      - name: Install the pinned OpenTofu\n        env:\n          TOFU_VERSION: \"1.13.11\"\n        run: make install-cli\n"
+	gateTofuInstall  = "      - name: Install the pinned OpenTofu\n        env:\n          TOFU_VERSION: \"1.13.13\"\n        run: make install-cli\n"
 	gateTFInstall    = "      - name: Install the pinned Terraform\n        env:\n          TERRAFORM_VERSION: ${{ matrix.terraform }}\n        run: make install-cli\n"
 	gateTagCheckout  = "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1\n        with:\n          ref: " +
 		cbdGateTagCommit + "\n          path: tagged\n          fetch-depth: 1\n          persist-credentials: false\n"
@@ -693,7 +693,7 @@ var cbdGateCases = []cbdGateCase{
 	{"P2: the decision checks out the tag", ruleSteps, "verify-cbd-recovery has a step the gate doesn't know there",
 		inJob(cbdGateJob, gateBuild, gateTagCheckout+gateBuild)},
 	{"P5: the OpenTofu cases after the Terraform cases", ruleSteps, "cbd-cases-terraform has a step the gate doesn't know there",
-		inJob(tfJob, gateUpload, "      - name: Run the CBD recovery cases under OpenTofu too\n        shell: bash\n        working-directory: tagged\n        run: |\n          set -euo pipefail\n          cli=\"$GITHUB_WORKSPACE/.tools/cli/tofu-1.13.11/tofu\"\n"+gateUpload)},
+		inJob(tfJob, gateUpload, "      - name: Run the CBD recovery cases under OpenTofu too\n        shell: bash\n        working-directory: tagged\n        run: |\n          set -euo pipefail\n          cli=\"$GITHUB_WORKSPACE/.tools/cli/tofu-1.13.13/tofu\"\n"+gateUpload)},
 
 	{"an install after the tag's checkout", ruleOrder, "cbd-cases-tofu must run main's steps before anything from the tag",
 		edits(inJob(tofuJob, gateTofuInstall, ""), inJob(tofuJob, gateTofuRun, gateTofuInstall+gateTofuRun))},
@@ -721,14 +721,14 @@ var cbdGateCases = []cbdGateCase{
 		inJob(cbdGateJob, gateBuild+"        shell: bash\n", gateBuild+`        shell: bash -c 'printf "#!/bin/sh\nexit 0\n" > "$RUNNER_TEMP/cbdgate"; chmod +x "$RUNNER_TEMP/cbdgate"' {0}`+"\n")},
 
 	{"another Terraform", rulePins, "must pin Terraform 1.15.5", inJob(tfJob, `terraform: ["1.15.5"]`, `terraform: ["1.17.2"]`)},
-	{"another OpenTofu", rulePins, "must pin OpenTofu 1.13.11", inJob(tofuJob, `TOFU_VERSION: "1.13.11"`, `TOFU_VERSION: "1.12.13"`)},
-	{"an OpenTofu install in another directory", rulePins, "must pin OpenTofu 1.13.11",
+	{"another OpenTofu", rulePins, "must pin OpenTofu 1.13.13", inJob(tofuJob, `TOFU_VERSION: "1.13.13"`, `TOFU_VERSION: "1.12.15"`)},
+	{"an OpenTofu install in another directory", rulePins, "must pin OpenTofu 1.13.13",
 		inJob(tofuJob, gateTofuInstall, gateTofuInstall+"        working-directory: tagged\n")},
-	{"an extra installer environment variable", rulePins, "must pin OpenTofu 1.13.11",
-		inJob(tofuJob, `TOFU_VERSION: "1.13.11"`, "TOFU_VERSION: \"1.13.11\"\n          MAKEFLAGS: -n")},
+	{"an extra installer environment variable", rulePins, "must pin OpenTofu 1.13.13",
+		inJob(tofuJob, `TOFU_VERSION: "1.13.13"`, "TOFU_VERSION: \"1.13.13\"\n          MAKEFLAGS: -n")},
 	{"Terraform outside the matrix", rulePins, "must pin Terraform 1.15.5", inJob(tfJob, "TERRAFORM_VERSION: ${{ matrix.terraform }}", `TERRAFORM_VERSION: "1.17.2"`)},
 	{"a second matrix leg", rulePins, "must pin Terraform 1.15.5", inJob(tfJob, `terraform: ["1.15.5"]`, `terraform: ["1.15.5", "1.17.2"]`)},
-	{"an OpenTofu matrix", rulePins, "must pin OpenTofu 1.13.11", inJob(tofuJob, gateTimeout, gateTimeout+"    strategy:\n      matrix:\n        tofu: [\"1.13.11\", \"1.12.13\"]\n")},
+	{"an OpenTofu matrix", rulePins, "must pin OpenTofu 1.13.13", inJob(tofuJob, gateTimeout, gateTimeout+"    strategy:\n      matrix:\n        tofu: [\"1.13.13\", \"1.12.15\"]\n")},
 
 	{"a custom shell for the cases", ruleShell, "cbd-cases-terraform must run its terraform step in bash, not a custom shell",
 		inJob(tfJob, gateTerraformRun+"        shell: bash\n", gateTerraformRun+"        shell: true {0}\n")},

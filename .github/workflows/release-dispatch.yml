@@ -408,7 +408,7 @@ jobs:
           cache: false
       - name: Install the pinned OpenTofu
         env:
-          TOFU_VERSION: "1.13.11"
+          TOFU_VERSION: "1.13.13"
         run: make install-cli
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -421,7 +421,7 @@ jobs:
         working-directory: tagged
         run: |
           set -euo pipefail
-          cli="$GITHUB_WORKSPACE/.tools/cli/tofu-1.13.11/tofu"
+          cli="$GITHUB_WORKSPACE/.tools/cli/tofu-1.13.13/tofu"
           TF_ACC=1 TF_ACC_TERRAFORM_PATH="$cli" go test -tags=testmatrix ./internal/acceptance/ -run '^TestAccCreateBeforeDestroy_UnchangedReplacementKeepsTheObject$' -v -count=1 2>&1 | tee "$RUNNER_TEMP/cbd-recovery-tofu.log"
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

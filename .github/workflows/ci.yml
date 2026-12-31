@@ -698,7 +698,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tofu: ["1.12.13", "1.13.11"]
+        tofu: ["1.12.15", "1.13.13"]
         exclude: ${{ fromJSON(needs.changes.outputs.exclude)['testacc-opentofu'] }}
     env:
       VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/tofu-${{ matrix.tofu }}
@@ -784,7 +784,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tofu: ["1.13.11"]
+        tofu: ["1.13.13"]
     env:
       VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/tofu-${{ matrix.tofu }}
     steps:
@@ -1290,7 +1290,7 @@ jobs:
       matrix:
         command: [terraform, tofu]
     env:
-      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/${{ matrix.command == 'terraform' && 'terraform-1.17.3' || 'tofu-1.13.11' }}
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/${{ matrix.command == 'terraform' && 'terraform-1.17.3' || 'tofu-1.13.13' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -1315,7 +1315,7 @@ jobs:
       - name: Install the pinned OpenTofu
         if: matrix.command == 'tofu'
         env:
-          TOFU_VERSION: "1.13.11"
+          TOFU_VERSION: "1.13.13"
         run: make install-cli
       - name: replans find no drift and metadata edits update in place
         env:
@@ -1381,7 +1381,7 @@ jobs:
     if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['upgrade-tofu']
     timeout-minutes: 20
     env:
-      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/tofu-1.13.11
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/tofu-1.13.13
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -1401,7 +1401,7 @@ jobs:
           restore-keys: *go-cache-prefix
       - name: Install the pinned OpenTofu
         env:
-          TOFU_VERSION: "1.13.11"
+          TOFU_VERSION: "1.13.13"
         run: make install-cli
       - name: state from the previous release plans empty under this build
         run: make test-fake-upgrade UPGRADE_CLIS=tofu
