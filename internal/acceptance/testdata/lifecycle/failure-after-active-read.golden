@@ -75,6 +75,7 @@ state:
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-failure-after-active-read"
+    private cluster_built = "<uid-2>"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
@@ -145,6 +146,7 @@ state:
     timeouts = null
     uid = "<uid-2>"
     vpc = "vpc-lc-failure-after-active-read"
+    private cluster_built = "<uid-2>"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
@@ -158,12 +160,8 @@ state:
 exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 200
-  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read?includeStages=true -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read/ssh-access -> 200
-  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
-  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 200
   (repeated)
   DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-after-active-read -> 204

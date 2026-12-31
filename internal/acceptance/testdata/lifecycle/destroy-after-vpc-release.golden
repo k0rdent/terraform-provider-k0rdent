@@ -308,6 +308,7 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     vpc = "vpc-lc-destroy-after-vpc-release"
+    private cluster_built = "<uid-2>"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private delete_planned = "<uid-3>"
@@ -378,6 +379,7 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     vpc = "vpc-lc-destroy-after-vpc-release"
+    private cluster_built = "<uid-2>"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private delete_planned = "<uid-3>"
@@ -444,6 +446,7 @@ state:
     timeouts.update = null
     uid = "<uid-2>"
     vpc = "vpc-lc-destroy-after-vpc-release"
+    private cluster_built = "<uid-2>"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
     private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private delete_planned = "<uid-3>"
