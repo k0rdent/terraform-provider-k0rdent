@@ -68,7 +68,7 @@ state:
     tags = null
     tags_all = {}
     takeover_shrink = null
-    timeouts.create = "1s"
+    timeouts.create = "5s"
     timeouts.delete = null
     timeouts.update = null
     uid = "<uid-2>"
