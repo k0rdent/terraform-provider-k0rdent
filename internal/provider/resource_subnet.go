@@ -41,8 +41,6 @@ func newSubnetResource() resource.Resource {
 	return r
 }
 
-const subnetGatewayInput = "allocate_gateway"
-
 func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	replaceString := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	const poolChange = "When the pool changes, except when first recording an omitted pool on a cluster-owned subnet"
@@ -324,6 +322,9 @@ func (r *subnetResource) createScoped(ctx context.Context, target clusterTarget,
 		return subnetStates.awaitNameFree(ctx, r.meta.Wait, r.reader(target, networkID, id))
 	}
 	create.send = func(ctx context.Context) createAnswer {
+		if err := r.checkHeldSubnetSize(ctx, target, plan); err != nil {
+			return createAnswer{rejected: err}
+		}
 		response, err := managedWrite(ctx, func(ctx context.Context) (network.Response[network.Subnet], error) {
 			return r.meta.networkScope().Client.CreateSubnet(ctx, target.region, target.project, networkID, body)
 		})
@@ -453,8 +454,8 @@ func (r *subnetResource) poolIsRoutable(ctx context.Context, region string, ref 
 	if !ok {
 		return false
 	}
-	pool, ok := addressPool(ctx, r.meta, poolRegion, id)
-	return ok && pool.Routable
+	pool, err := addressPool(ctx, r.meta, poolRegion, id)
+	return err == nil && pool.Routable
 }
 
 func (r *subnetResource) waitForSettled(ctx context.Context, target clusterTarget, networkID, id string, held *heldAnswer[network.Subnet]) error {

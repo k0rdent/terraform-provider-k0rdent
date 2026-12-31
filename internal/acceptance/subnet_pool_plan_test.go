@@ -35,6 +35,37 @@ func TestAccSubnetPool_PlanRejectsBareID(t *testing.T) {
 	requireNoChanges(t, c, "refusing the pool change")
 }
 
+func TestAccSubnetPool_PlanWarnsAboutAMissingPool(t *testing.T) {
+	fakeOnly(t, "it names a pool the fake doesn't have")
+	t.Parallel()
+	const summary = "The subnet's address pool doesn't exist"
+	const network, subnet = "acc-no-pool-net", "acc-no-pool-sub"
+	c := newCLIRun(t)
+	config := strings.Replace(subnetConfig(network, subnet), "  address_pool", "  allow_replace = true\n  address_pool", 1)
+	missing := strings.Replace(config, testSubnetPoolURI(), "/v1/regions/"+accRegion+"/networking/address-pools/zz-none", 1)
+	c.write(missing)
+	mustSay(t, "the first plan", c.must("plan"), summary, "zz-none")
+
+	c.write(config)
+	c.destroyOnCleanup()
+	if out := c.must("apply", "-auto-approve"); strings.Contains(out, summary) {
+		t.Errorf("a pool that exists gets the warning:\n%s", out)
+	}
+	path := "/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/networks/" + network + "/subnets/" + subnet
+	uid := fakeUID(t, path)
+
+	c.write(missing)
+	mustSay(t, "the plan of a replacement", c.must("plan"), summary)
+	out, code := c.runCode("apply", "-auto-approve")
+	if code != 1 || fakeUID(t, path) != uid {
+		t.Errorf("the apply exited %d and the subnet's UID was %s:\n%s", code, uid, out)
+	}
+
+	c.must("taint", subnetType+".test")
+	c.must("destroy", "-auto-approve")
+	requireNoManagedState(t, c)
+}
+
 func TestAccSubnetPool_PlanAndDestroyKeepLegacyID(t *testing.T) {
 	fakeOnly(t, "it installs legacy subnet state against the fake")
 	t.Parallel()

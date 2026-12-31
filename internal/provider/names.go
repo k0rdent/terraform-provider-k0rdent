@@ -79,6 +79,7 @@ const (
 	nameExecution             = "execution"
 	nameExecutionID           = "execution_id"
 	nameGateway               = "gateway"
+	subnetGatewayInput        = "allocate_gateway"
 	nameHeadroom              = "headroom"
 	nameIncludePlatformOwned  = "include_platform_owned"
 	nameInfiniBandFabric      = "infiniband"

@@ -85,7 +85,7 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 					"` data source does not: If the VPC owner has a pending change, Terraform reads the data source " +
 					"at apply. An unknown VPC ID at plan time forces replacement of the peering. The provider sends " +
 					"an id as the URI the API takes, built from the contract's path for a VPC. An ID, `self_link`, " +
-					"path or absolute URL can identify the same VPC. Switching between them plans an update in " +
+					"path or absolute URL can identify the same VPC. A create refuses an absolute URL on another host than the provider's `endpoint`. Switching between them plans an update in " +
 					"place. Apply only reads the peering back.\n\nIt must be an `active` VPC in the same region, and " +
 					"not the local one. It may be in a project you have no permission on, because declaring this " +
 					"side is not by itself enough to establish the peering.",
@@ -125,7 +125,10 @@ func (r *vpcPeeringResource) ModifyPlan(ctx context.Context, req resource.Modify
 	_, derived := planScopedID(ctx, req, resp, r.meta, nestedUnder("vpc", vpcPeeringResourceSuffix))
 	warnHeldVPCWrite(ctx, r.meta, req, resp, localVPC, remoteVPC)
 	planTagsAllAtCreation(ctx, r.meta, vpcPeeringKind, req, resp)
-	r.names().plan(ctx, req, resp, r.planCreateConflict(ctx, req, resp, derived))
+	r.planRemoteVPCHost(ctx, req, resp)
+	names := r.names()
+	names.unmet = r.planRemoteVPCCheck(&resp.Diagnostics)
+	names.plan(ctx, req, resp, r.planCreateConflict(ctx, req, resp, derived))
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -175,6 +178,9 @@ func (r *vpcPeeringResource) createScoped(ctx context.Context, target clusterTar
 		return
 	}
 
+	if r.refuseRemoteVPCHost(plan.RemoteVPC.ValueString(), &resp.Diagnostics) {
+		return
+	}
 	place := r.createPlace(target, plan)
 	key, ok := scopedCreateKey(ctx, req.Config, plan.ID, place, &resp.Diagnostics)
 	if !ok {
@@ -492,10 +498,7 @@ func (r *vpcPeeringResource) names() nameView {
 				return createLookup{state: stateString(got.State)}
 			})
 		},
-		pendingOwner: func(target clusterTarget) bool {
-			_, pending := r.meta.caches.pendingVPCOwners.Load(target)
-			return pending
-		},
+		pendingOwner: r.pendingVPCOwner,
 	}
 	return comparing(v, vpcPeeringStates, comparison[k0rdent.VPCPeering]{r.refusesTakeover, peeringTakeoverSettings})
 }

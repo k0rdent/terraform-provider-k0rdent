@@ -128,7 +128,11 @@ requests wait concurrently and a benchmark charges for extra requests.
   read `{}` on all four. A network's `infiniband` object leaves unset fields
   out and can be `{}`.
 - A subnet's `prefixLength` is checked against its pool's own bounds, not 1
-  to 32. `addressPool` resolves as a selfLink or a bare id. `gateway` is
+  to 32. On create, `addressPool` requires a relative URI. A pool's is
+  `/v1/regions/{region}/networking/address-pools/{id}` or
+  `/v1/regions/{region}/compute/address-pools/{id}`. For example, set
+  `addressPool` to `/v1/regions/r/compute/address-pools/tenant` or
+  `/v1/regions/r/networking/address-pools/tenant`. `gateway` is
   "Server-populated when the parent AddressPool is routable and the create
   request set `allocateGateway: true`". `excludeRanges` is always present,
   `[]` when empty, on a subnet and an address pool.

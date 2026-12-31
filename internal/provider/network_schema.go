@@ -24,8 +24,9 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 	const infinibandChange = "Replaces the network, except for a `pkey` an import could not record."
 	resp.Schema = schema.Schema{
 		Version: stateHistories[networkResourceSuffix].version(),
-		MarkdownDescription: "A tenant fabric network: an Ethernet (EVPN), InfiniBand or NVLink segment that subnets are " +
-			"allocated inside.\n\nExactly one of `evpn`, `infiniband` or `nvlink` must be set, and it is the " +
+		MarkdownDescription: "A tenant fabric network for subnets: Ethernet (EVPN), InfiniBand, or NVLink. " +
+			"Node pools can't attach to networks created by this resource.\n\n" +
+			"Exactly one of `evpn`, `infiniband` or `nvlink` must be set, and it is the " +
 			"one that decides the network's `type`. You can change `display_name`, `description` and `tags` " +
 			"in place. Other changes replace the network because the API can't update a fabric.\n\nNetworks " +
 			"created by a cluster are not managed here. They carry a `cluster_id`, and the tenant API " +

@@ -693,7 +693,11 @@ so a refusal at apply would come after the delete.
   cluster
 - A new or replaced subnet whose `address_pool` isn't one of the
   [accepted paths](../resources/subnet.md#required), or whose pool can't give
-  `prefix_length`
+  `prefix_length`. If a subnet in state already holds that pool and size, a
+  create plan can warn so that `terraform destroy` can still run. Apply checks
+  the size before sending the subnet create request or deleting a subnet it
+  must replace. Choose a size the pool gives, or a different pool, then run
+  `terraform apply` again.
 
 If the name is in use, the provider issues a warning during planning and still
 allows a destroy. With `adopt_only = true` on a cluster, a change that needs

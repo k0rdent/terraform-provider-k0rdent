@@ -3,6 +3,7 @@ package provider
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -28,10 +29,12 @@ func addressPoolReader(meta *Meta, region, id string) stateRead[k0rdent.AddressP
 	}
 }
 
-func addressPool(ctx context.Context, m *Meta, region, id string) (k0rdent.AddressPool, bool) {
-	return m.addressPools.get(region+"/"+id, func() (k0rdent.AddressPool, bool) {
+func addressPool(ctx context.Context, m *Meta, region, id string) (k0rdent.AddressPool, error) {
+	var failed error
+	pool, _ := m.addressPools.get(region+"/"+id, func() (k0rdent.AddressPool, bool) {
 		got, _, err := m.addressPoolScope().Client.GetAddressPool(ctx, region, id)
 		if err != nil {
+			failed = err
 			tflog.Debug(ctx, "could not read the subnet's address pool", map[string]any{
 				nameRegion: region, "pool": id, nameError: redactDiagnosticText(err.Error()),
 			})
@@ -39,6 +42,7 @@ func addressPool(ctx context.Context, m *Meta, region, id string) (k0rdent.Addre
 		}
 		return *got, true
 	})
+	return pool, failed
 }
 
 // platformsSubnetKey tells the second plan of a replacement whose subnet the
@@ -72,10 +76,12 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	}
 	pool, region, length, ok := plannedSubnetAllocation(ctx, resp.Plan)
 	if !ok {
+		warnIfAddingSubnetGateway(ctx, meta, req.State, resp, pool, region)
 		return
 	}
 	if !subnetAllocationChanged(ctx, req.State, pool, length) {
 		noteHeldSize(ctx, meta, resp.Plan)
+		warnIfAddingSubnetGateway(ctx, meta, req.State, resp, pool, region)
 		return
 	}
 	poolRegion, id, ok := addressPoolRef(pool.ValueString(), region)
@@ -88,19 +94,59 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 				poolRegion, subnetRegion))
 		return
 	}
-	got, ok := addressPool(ctx, meta, poolRegion, id)
-	if !ok {
+	got, err := addressPool(ctx, meta, poolRegion, id)
+	if errors.Is(err, k0rdent.ErrNotFound) {
+		// Only warn. `terraform destroy` plans the create of a tainted subnet too,
+		// and the delete of a replacement refuses by itself (poolWithoutTheSize).
+		resp.Diagnostics.AddAttributeWarning(path.Root(nameAddressPool), missingPoolSummary,
+			missingPoolDetail(id, poolRegion)+" The platform refuses to create a subnet from a pool it doesn't have, and an apply can make "+
+				"other objects, such as the network, before it gets there.")
+	}
+	if err != nil {
 		return
 	}
+	warnIfSubnetGatewayUnavailable(ctx, resp, id, got)
 	problems := subnetPoolProblems(id, got, length.ValueInt64())
 	if _, held := meta.caches.heldSizes.Load(subnetNeeds(ctx, resp.Plan)); held && req.State.Raw.IsNull() {
 		// The pool supplied this size before, but its limits may have changed.
 		// Warn here because `terraform destroy` also runs this plan. The
 		// delete phase can still reject the replacement.
-		appendAsWarnings(&resp.Diagnostics, problems)
+		appendAsWarnings(&resp.Diagnostics, explained(problems, "If the pool still can't allocate a subnet of this size at apply, the provider refuses the create or replacement. You can still run `terraform destroy`."))
 		return
 	}
 	resp.Diagnostics.Append(explained(problems, refusedDestroyAdvice)...)
+}
+
+func warnIfAddingSubnetGateway(ctx context.Context, meta *Meta, state tfsdk.State, resp *resource.ModifyPlanResponse, pool, region types.String) {
+	if !requestsSubnetGateway(ctx, resp.Plan) {
+		return
+	}
+	if !state.Raw.IsNull() {
+		var prior types.Bool
+		if state.GetAttribute(ctx, path.Root(subnetGatewayInput), &prior).HasError() || prior.ValueBool() {
+			return
+		}
+	}
+	poolRegion, id, ok := addressPoolRef(pool.ValueString(), region)
+	if !ok {
+		return
+	}
+	if got, err := addressPool(ctx, meta, poolRegion, id); err == nil {
+		warnIfSubnetGatewayUnavailable(ctx, resp, id, got)
+	}
+}
+
+func requestsSubnetGateway(ctx context.Context, plan tfsdk.Plan) bool {
+	var allocate types.Bool
+	return !plan.GetAttribute(ctx, path.Root(subnetGatewayInput), &allocate).HasError() && allocate.ValueBool()
+}
+
+func warnIfSubnetGatewayUnavailable(ctx context.Context, resp *resource.ModifyPlanResponse, id string, pool k0rdent.AddressPool) {
+	if !pool.Routable && requestsSubnetGateway(ctx, resp.Plan) {
+		resp.Diagnostics.AddAttributeWarning(path.Root(subnetGatewayInput), "The subnet's address pool doesn't allocate gateways",
+			redactDiagnosticText(fmt.Sprintf("Address pool %q isn't routable, so the subnet will have no gateway. "+
+				"Choose a routable `address_pool` if you need a gateway, or set `allocate_gateway` to `false`.", id)))
+	}
 }
 
 // subnetNeeds is the pool that a subnet comes from and its size, or "" while
@@ -114,7 +160,11 @@ func subnetNeeds(ctx context.Context, plan tfsdk.Plan) string {
 	if !ok {
 		return ""
 	}
-	return fmt.Sprintf("%s/%s/%d", poolRegion, id, length.ValueInt64())
+	return subnetSizeKey(poolRegion, id, length.ValueInt64())
+}
+
+func subnetSizeKey(region, id string, length int64) string {
+	return fmt.Sprintf("%s/%s/%d", region, id, length)
 }
 
 // unsendablePool starts the needs of a subnet whose pool reference the API
@@ -141,6 +191,26 @@ func noteHeldSize(ctx context.Context, meta *Meta, row tfsdk.Plan) {
 	}
 }
 
+// checkHeldSubnetSize rechecks the size that plan may have only warned about.
+// Run it before sending a create, after checking for an existing subnet to claim.
+func (r *subnetResource) checkHeldSubnetSize(ctx context.Context, target clusterTarget, plan subnetModel) error {
+	region, id, ok := addressPoolRef(plan.AddressPool.ValueString(), types.StringValue(target.region))
+	if !ok {
+		return nil
+	}
+	length := plan.PrefixLength.ValueInt64()
+	if _, held := r.meta.caches.heldSizes.Load(subnetSizeKey(region, id, length)); !held {
+		return nil
+	}
+	if got, _, _, err := addressPoolReader(r.meta, region, id)(ctx); err == nil && got != nil {
+		if refusal := refusalOf(subnetPoolProblems(id, *got, length)); !refusal.none() {
+			return errors.New(refusal.Detail +
+				"\n\nNo subnet create request was sent for this attempt. After changing the size or pool, run `terraform apply` again.")
+		}
+	}
+	return nil
+}
+
 // poolWithoutTheSize reads the pool again and refuses a size that it doesn't
 // give any more, before a replacement deletes the subnet that has it.
 func (r *subnetResource) poolWithoutTheSize(ctx context.Context, _ plannedID, needs string) (createRefusal, error) {
@@ -159,12 +229,17 @@ func (r *subnetResource) poolWithoutTheSize(ctx context.Context, _ plannedID, ne
 	case err == nil && got != nil:
 		return refusalOf(subnetPoolProblems(id, *got, length)), nil
 	case isNotFound(resp, raw):
-		return createRefusal{"The subnet's address pool doesn't exist", fmt.Sprintf(
-			"The platform has no address pool %q in region %q. Choose another `address_pool`.", id, region)}, nil
+		return createRefusal{missingPoolSummary, missingPoolDetail(id, region)}, nil
 	case statusOf(resp) == http.StatusForbidden:
 		return createRefusal{}, nil // The caller may use the pool without reading it.
 	}
 	return createRefusal{}, cmp.Or(err, answeredWithout(resp, "address pool"))
+}
+
+const missingPoolSummary = "The subnet's address pool doesn't exist"
+
+func missingPoolDetail(id, region string) string {
+	return fmt.Sprintf("The platform has no address pool %q in region %q. Choose another `address_pool`.", id, region)
 }
 
 // checkSubnetPoolURI rejects new references the API won't accept, even if the
