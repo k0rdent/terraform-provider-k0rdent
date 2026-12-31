@@ -349,11 +349,15 @@ output:
   planned_change k0rdent_kubernetes_cluster.test replace tainted
   Plan: 1 to add, 0 to change, 1 to destroy.
   warning [k0rdent_kubernetes_cluster.test] A cluster named "lc-guard-import-unknown-and-taint" already exists
-    | The platform reports cluster "lc-guard-import-unknown-and-taint" as `active`, and it carries no create token from this provider. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy cluster delete can request cancellation or wait under `on_destroy_busy`. Either can time out. To keep a tainted row, verify its UID and run `terraform untaint <address>` before applying again. If this state doesn't hold it, applying refuses the create with "already exists" and deletes nothing.
+    | It's `active`, and nothing shows that this configuration created it: this configuration sets no `create_token`.
     |
-    | If another configuration or workspace manages it, choose another `id` for this one. If none does, take it over with this line in the resource, and apply again:
+    | If nothing else manages it, put this line in the resource, and apply again. Otherwise choose another `id`.
     |
     |     adopt_uid = "<uid-2>"
+    |
+    | If this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section "Two addresses for one object" of the guide "Known limitations" has the steps that keep the cluster if the next plan still destroys or replaces it.
+    |
+    | If this plan replaces it because it's tainted, the apply can delete it. To keep it, run `terraform untaint '<address>'` and plan again. In Windows cmd.exe, use `terraform untaint "<address>"`. Keep the outer double quotes. Double any backslashes immediately before a quote or at the end of the address. Add one backslash before each quote inside the address.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_tainted replace=null
     unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels self_link state uid vpc

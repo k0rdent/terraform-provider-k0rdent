@@ -160,7 +160,7 @@ Every resource imports by its id, or by parent and id for a subnet or a
 peering:
 
 ```sh
-terraform import k0rdent_kubernetes_cluster.example cluster-id
+terraform import 'k0rdent_kubernetes_cluster.example' cluster-id
 ```
 
 - On Terraform 1.12 and later, an `import` block can name the parts with

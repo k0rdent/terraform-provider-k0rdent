@@ -103,8 +103,7 @@ resource %q "taken" {
 	if ok {
 		t.Fatalf("the create over the earlier project's group passed:\n%s", out)
 	}
-	mustSay(t, "the create over the group", out, "already exists", "A killed process or lost CI runner may have stopped an apply before it saved state.",
-		"A recreated project may also list objects from the previous project.")
+	mustSay(t, "the create over the group", out, "already exists", "Nothing shows that this configuration created", "If nothing else manages it")
 }
 
 // A project and what its configuration puts in it come and go without a

@@ -41,8 +41,9 @@ func (f createFinish[M]) unsettledTakeover(ctx context.Context, create convergin
 	failure := waitErrorDetail(waitErr)
 	if f.createFailed == nil || !f.createFailed(live) {
 		addUnknownFailedError(diags, create.kind, made.id, failure, fmt.Sprintf(
-			"To replace or delete it, import it first, %s:\n\n    terraform import <address> %s\n\n%s",
-			addressHint(create.resourceName), create.importID(made.id), replaceAdvice(create.kind, create.resourceName)))
+			"To replace or delete it, import it first, %s:\n\n%s\n\n%s",
+			addressHint(create.resourceName), shellCommands("    terraform import '<address>' "+create.importID(made.id)),
+			replaceAdvice(create.kind, create.resourceName)))
 		return
 	}
 	diags.Append(recordUID(ctx, recording.private, made.uid)...)

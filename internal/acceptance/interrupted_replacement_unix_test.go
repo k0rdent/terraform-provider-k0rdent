@@ -4,6 +4,7 @@ package acceptance
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -276,10 +277,9 @@ resource %q "test" {
 			}) {
 				t.Errorf("tainted held object plan is missing the line %q:\n%s", taintLine, plan)
 			}
-			advice := []string{"If this state holds it tainted, Terraform plans to replace it.",
-				"If this state doesn't hold it, applying fails with \"already exists\" and deletes nothing.", adoptLine(uid)}
+			advice := []string{"tainted, the apply can delete it. To keep it, run `terraform untaint '<address>'` and plan again.", adoptLine(uid)}
 			if tc.derived {
-				advice = []string{"An object already exists at the derived ID", "This includes a tainted resource"}
+				advice = []string{"An object already exists at the derived ID", "To replace the object with refresh skipped, change `create_token` instead"}
 			}
 			mustSay(t, "tainted held object plan", plan, advice...)
 			mustNotSay(t, "tainted held object plan", plan, "A create from empty state fails when this id is in use.")
@@ -300,6 +300,7 @@ func TestAccInterruptedReplacement_VPCPeeringRefusesWithoutToken(t *testing.T) {
 		importID:        scopedImport("vpc-"+owner) + "/" + id,
 		explicitReplace: true,
 		planAdopts:      true,
+		planAdvice:      "take it over with this line",
 		config: func(_, _ bool) string {
 			return peeringConfig(owner, id, "/v1/regions/"+accRegion+"/projects/other/networking/vpcs/vpc-inference")
 		},
@@ -348,9 +349,11 @@ type interruptedReplacement struct {
 	guarded                 bool
 	explicitReplace         bool
 	planAdopts              bool
-	recovers                bool
-	mismatchedConfig        func(string) string
-	config                  func(replacement, allow bool) string
+	// planAdvice is what the plan says before the takeover line, if it differs from the other kinds.
+	planAdvice       string
+	recovers         bool
+	mismatchedConfig func(string) string
+	config           func(replacement, allow bool) string
 }
 
 func verifyInterruptedReplacement(t *testing.T, test interruptedReplacement) {
@@ -375,7 +378,7 @@ func verifyInterruptedReplacement(t *testing.T, test interruptedReplacement) {
 	plan := c.must(args...)
 	mustSay(t, "replacement plan", plan, "1 to add, 0 to change, 1 to destroy")
 	if test.address == peeringAddr {
-		mustNotSay(t, "peering replacement plan", plan, "terraform import <address>")
+		mustNotSay(t, "peering replacement plan", plan, "terraform import '<address>'")
 		if got := gate.lists.Load() - lists; got != 1 {
 			t.Fatalf("peering replacement plan sent %d peering list requests, want one", got)
 		}
@@ -446,7 +449,7 @@ func verifyInterruptedReplacement(t *testing.T, test interruptedReplacement) {
 		t.Logf("retry plan with allow_replace=%t create addresses=%v", allow, plannedCreateAddresses(plan))
 		mustSay(t, fmt.Sprintf("retry plan with allow_replace=%t", allow), plan, "1 to add, 0 to change, 0 to destroy")
 		if !test.recovers && test.planAdopts {
-			mustSay(t, "retry plan advice", plan, "take it over with", adoptLine(uid))
+			mustSay(t, "retry plan advice", plan, cmp.Or(test.planAdvice, "put this line in the resource, and apply again."), adoptLine(uid))
 		}
 	}
 	if test.recovers {
@@ -478,7 +481,7 @@ func verifyInterruptedReplacement(t *testing.T, test interruptedReplacement) {
 	if code != 1 {
 		t.Fatalf("retry apply exited %d, want 1:\n%s", code, out)
 	}
-	mustSay(t, "retry apply", out, "already exists", "take it over with", adoptLine(uid))
+	mustSay(t, "retry apply", out, "already exists", "put this line in the resource, and apply again.", adoptLine(uid))
 	requireUnboundReplacement(t, c, test.address)
 
 	// Following the advice recovers the object. An import still does too.

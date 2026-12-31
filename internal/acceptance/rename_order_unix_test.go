@@ -455,7 +455,7 @@ func (r rename) claimWasFinished(claims []string) wantedEnd {
 // DELETE request. Both rows remain in state.
 func (r rename) claimWasUnderWay(claims []string) wantedEnd {
 	return wantedEnd{code: 1, a: []heldRow{{uid: r.uid}}, b: []heldRow{{uid: r.uid}}, live: r.uid, sent: claims, says: []string{
-		"is moving to another address", "Nothing was deleted, and the row stays in state", "add a `moved` block", "terraform state rm <old address>",
+		"is moving to another address", "Nothing was deleted, and the row stays in state", "add a `moved` block", "terraform state rm '<old address>'",
 	}}
 }
 
@@ -638,7 +638,7 @@ func (r rename) appliesAgain(t *testing.T, args ...string) (refused bool) {
 		t.Fatalf("the same apply again left uid %q, want %s:\n%s", live, r.uid, out)
 	}
 	if code != 0 {
-		mustSay(t, "the same apply again", out, repeatedMove, fmt.Sprintf("%q", r.id), "terraform state rm <old address>")
+		mustSay(t, "the same apply again", out, repeatedMove, fmt.Sprintf("%q", r.id), "terraform state rm '<old address>'")
 	}
 	return code != 0
 }
@@ -675,7 +675,7 @@ func TestAccExplicitCreate_AFailedCreateKeepsTheObject(t *testing.T) {
 				r.c.must("plan", "-out=rename.tfplan")
 				end := r.apply(t, orderGates{claimFails: true, claims: readsTwice(r.object())}, "rename.tfplan")
 				end.ended(t, wantedEnd{code: 1, a: []heldRow{{uid: r.uid}}, live: r.uid, says: []string{
-					"is moving to another address", "that create failed or ended without taking it over", "Nothing was deleted", "add a `moved` block", "terraform state rm <old address>",
+					"is moving to another address", "that create failed or ended without taking it over", "Nothing was deleted", "add a `moved` block", "terraform state rm '<old address>'",
 				}})
 				for _, args := range [][]string{nil, {"-parallelism=1"}} {
 					if !r.appliesAgain(t, args...) {

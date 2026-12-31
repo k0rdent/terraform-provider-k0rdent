@@ -30,7 +30,7 @@ func TestAccNetwork_FailedClaimGivesImportAdvice(t *testing.T) {
 	}
 	name := api[strings.LastIndexByte(api, '/')+1:]
 	mustSay(t, "claiming a failed network", out, "The network this apply found has failed", "No state was recorded",
-		"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
+		"terraform import '<address>' "+accRegion+"/"+accProject+"/"+name)
 	mustNotSay(t, "claiming a failed network", out, "Apply again with the same create token")
 	requireNoManagedState(t, c)
 	if got := fakeUID(t, api); got != uid {

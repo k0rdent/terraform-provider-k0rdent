@@ -117,7 +117,7 @@ resource %q "test" {
 		write(2, 0, allowReplace)
 		plan := c.must("plan")
 		mustSay(t, fmt.Sprintf("retry plan with allow_replace=%t", allowReplace), plan,
-			"1 to add, 0 to change, 0 to destroy", "take it over with", adoptLine(uid))
+			"1 to add, 0 to change, 0 to destroy", "put this line in the resource, and apply again.", adoptLine(uid))
 	}
 	write(2, 0, true)
 	if got := gate.posts.Load(); got != posts {
@@ -127,7 +127,7 @@ resource %q "test" {
 	if code != 1 {
 		t.Fatalf("retry apply exited %d, want 1:\n%s", code, out)
 	}
-	mustSay(t, "retry apply", out, "already exists", "take it over with", adoptLine(uid))
+	mustSay(t, "retry apply", out, "already exists", "put this line in the resource, and apply again.", adoptLine(uid))
 	if got := gate.posts.Load(); got != posts {
 		t.Fatalf("retry sent %d create requests, want none", got-posts)
 	}

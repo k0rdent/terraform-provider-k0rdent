@@ -368,7 +368,7 @@ func TestACreateThatLosesItsTokenSaysHowToKeepTheObject(t *testing.T) {
 						t.Fatalf("state null %v, errors %q, want the row and one error", got.state.IsNull(), errs)
 					}
 					containsAll(t, "the create's error", errs[0], "fixture: no token", "marks it tainted",
-						"Nothing was cancelled or deleted", "terraform untaint <address>\n    terraform apply")
+						"Nothing was cancelled or deleted", "terraform untaint '<address>'\n    terraform apply")
 					assertNoMintCredential(t, "error", errs[0])
 				})
 			})

@@ -65,9 +65,9 @@ func checkMissingUIDAdvice(t *testing.T, importID string, writes int, diagnostic
 }
 
 func hasReimportSteps(diagnostic, importID string) bool {
-	show := strings.Index(diagnostic, "terraform state show <address>")
-	remove := strings.Index(diagnostic, "terraform state rm <address>")
-	load := strings.Index(diagnostic, "terraform import <address> "+importID)
+	show := strings.Index(diagnostic, "terraform state show '<address>'")
+	remove := strings.Index(diagnostic, "terraform state rm '<address>'")
+	load := strings.Index(diagnostic, "terraform import '<address>' "+importID)
 	destroy := strings.Index(diagnostic, "terraform destroy")
 	return show >= 0 && show < remove && remove < load && load < destroy
 }

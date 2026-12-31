@@ -124,7 +124,8 @@ func (r *clusterResource) planAdoption(ctx context.Context, req resource.ModifyP
 func (r *clusterResource) planFoundCluster(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, a clusterAnswer) {
 	id, _ := knownPlanString(ctx, resp.Plan, "id")
 	at := path.Root("id")
-	key, known := plannedKey(ctx, req.Config, id, false, true, &resp.Diagnostics)
+	key, known := plannedKey(createsFrom(ctx, r.meta, req), req.Config, id, false, true, &resp.Diagnostics)
+	key.adoptOnly = true
 	if !known {
 		resp.Diagnostics.AddAttributeWarning(at, fmt.Sprintf("Cluster %q exists", id),
 			"The plan doesn't know `create_token` or `adopt_uid` yet. The apply records the cluster if one of them shows that it's this configuration's, and an empty row otherwise. It sends nothing.")
@@ -143,8 +144,7 @@ func (r *clusterResource) planFoundCluster(ctx context.Context, req resource.Mod
 		order = "With `create_before_destroy`, that also needs `create_token` or `adopt_uid`, or it records an empty row. "
 	}
 	resp.Diagnostics.AddAttributeWarning(at, fmt.Sprintf("The apply only records cluster %q", id), redactDiagnosticText(fmt.Sprintf(
-		"With `adopt_only`, it sends nothing. The platform reports the cluster as `%s`, with the UID %s. "+order+
-			"If this plan also destroys the cluster at another address, add a `moved` block first. Otherwise the apply deletes it there.", live.state, a.uid)))
+		"With `adopt_only`, it sends nothing. The platform reports the cluster as `%s`, with the UID %s. "+order, live.state, a.uid)+movedAdviceOr(nameCluster, key.from.needsStateRM(a.uid), ownClusterAdvice)))
 	r.warnOpenChanges(ctx, req, resp, a)
 }
 

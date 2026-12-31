@@ -63,7 +63,7 @@ func (p resumable[M]) reportStopped(ctx context.Context, err error, failed bool,
 		if p.replace != nil {
 			return p.replace(ctx)
 		}
-		return fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
+		return fmt.Sprintf("To create it again, run "+shellCommands("terraform apply -replace='<address>'")+", with this "+
 			"resource's address, such as %s.example. If the ID is derived, use a fresh `create_token` for replacement.", p.resourceName)
 	}
 	switch {
@@ -86,8 +86,8 @@ func (p resumable[M]) reportStopped(ctx context.Context, err error, failed bool,
 
 func untaintAdvice(kind, resourceName string) string {
 	return fmt.Sprintf("To keep this same %s and wait if its create is unfinished, run these commands, %s:\n\n"+
-		"    terraform untaint <address>\n"+
-		"    terraform apply\n\n"+
+		shellCommands("    terraform untaint '<address>'\n"+
+			"    terraform apply")+"\n\n"+
 		"Don't run `terraform apply` first. Terraform plans to replace a tainted resource. "+
 		"%s", kind, addressHint(resourceName), replacementRisk(kind))
 }

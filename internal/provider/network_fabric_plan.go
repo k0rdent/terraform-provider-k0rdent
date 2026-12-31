@@ -56,7 +56,7 @@ func infinibandRequiresReplace(ctx context.Context, req planmodifier.ObjectReque
 				fmt.Sprintf("The configuration says %s and the platform reports %s. The `nico` backend "+
 					"ignores a requested PKey, so the provider cannot tell that from a network created with a "+
 					"different one. If it really differs, replace the network with "+
-					"`terraform apply -replace=<address>`. For a derived ID, choose a fresh `create_token` first.", plan.Pkey, state.PkeyAllocated))
+					shellCommands("terraform apply -replace='<address>'")+". For a derived ID, choose a fresh `create_token` first.", plan.Pkey, state.PkeyAllocated))
 		}
 		plan.Pkey = state.Pkey
 	}

@@ -277,7 +277,7 @@ func TestAccRowWithoutUID_EditedRowIsRefused(t *testing.T) {
 				})
 				editStateInstance(t, c, k.address(), func(instance map[string]json.RawMessage) { delete(instance, "private") })
 				c.write(k.config(name, "after"))
-				says := "terraform import <address> "
+				says := "terraform import '<address>' "
 				if how != "blank" && k.address() != clusterAddr {
 					says = "its create token isn't one that v0.1.0 writes"
 				}

@@ -10,9 +10,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 )
 
-func TestReplacementWarningsExplainBothOrders(t *testing.T) {
+func TestReplacementWarningsNameTheDelete(t *testing.T) {
 	for _, kind := range []string{"cluster", "network"} {
-		e := existing{kind: kind, id: "one", state: creatingState, tagged: true}
+		e := existing{kind: kind, id: "one", state: creatingState}
 		warnings := []func(*diag.Diagnostics){e.warnReplacing, e.warnUnownedReplacement}
 		if kind == nameCluster {
 			warnings = append(warnings, e.warnTokenMatch)
@@ -21,7 +21,7 @@ func TestReplacementWarningsExplainBothOrders(t *testing.T) {
 			var ds diag.Diagnostics
 			warn(&ds)
 			text := strings.ToLower(diagText(ds))
-			containsAll(t, kind, text, "destroy-first", "create-before-destroy", "untaint", "can destroy")
+			containsAll(t, kind, text, "tainted, the apply can delete it", "untaint")
 			if kind != "cluster" && strings.Contains(text, onDestroyBusyAttribute) {
 				t.Error(text)
 			}

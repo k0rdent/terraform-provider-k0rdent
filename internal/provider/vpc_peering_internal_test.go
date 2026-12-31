@@ -145,8 +145,8 @@ func createPeeringAfterA504(t *testing.T, own bool) resource.CreateResponse {
 func TestPeeringPlanChecksADerivedIDOnce(t *testing.T) {
 	const token = "peering retry"
 	for name, tc := range map[string]struct{ carried, says, silence string }{
-		"its token": {token, "will try to adopt", "    adopt_uid = "},
-		"no token":  {"", "    adopt_uid = ", "will try to adopt"},
+		"its token": {token, "This apply takes over", "    adopt_uid = "},
+		"no token":  {"", "    adopt_uid = ", "This apply takes over"},
 	} {
 		t.Run(name, func(t *testing.T) { checkDerivedPeeringPlan(t, token, tc.carried, tc.says, tc.silence) })
 	}

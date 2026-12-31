@@ -34,7 +34,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"`, unless the provider's `operation_timeout` is set.\n\n" +
 			"A timeout or interruption stops the wait. The operation can keep running. " +
 			"An interrupted wait for an accepted create with a verified UID keeps the row untainted by default. The next apply waits for the same cluster. " +
-			"A timeout taints a retained create row by default. Verify its UID before running `terraform untaint <address>` to keep it. If the cluster has failed, set `on_failed = \"keep\"` first. " +
+			"A timeout taints a retained create row by default. Verify its UID before running " + shellCommands("terraform untaint '<address>'", " to keep it.") + " If the cluster has failed, set `on_failed = \"keep\"` first. " +
 			"For an accepted create with a verified UID, `on_create_timeout = \"keep\"` preserves the row without taint after a timeout too. An apply that finds the cluster of an earlier run and can't finish it saves no row, unless the platform shows that its create failed. Apply again with the same `create_token` or `adopt_uid`. " +
 			"Apply waits for an unfinished create when the plan schedules recovery. A refresh reporting `failed` follows `on_failed`. An unsuccessful GET cannot confirm failure. " +
 			"Use an active-state postcondition to require readiness.\n\n" +
@@ -212,8 +212,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"with the same configuration plans clean too. The platform may omit users for an imported " +
 					"cluster or one created by an earlier provider version. A change records the new configuration " +
 					"without replacing the cluster. The existing users stay on the nodes, and the plan warns. To put new " +
-					"users on such a cluster's nodes, set `allow_replace = true`, run `terraform apply -replace=<address>`, " +
-					"then remove `allow_replace`.",
+					"users on such a cluster's nodes, set `allow_replace = true`, run " + shellCommands("terraform apply -replace='<address>'", ", then remove `allow_replace`."),
 				Validators: []validator.Set{setvalidator.SizeAtMost(k0rdent.ClusterCreateRequestSshAccessMaxItems)},
 				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown(), keepRefsByUsername, setplanmodifier.RequiresReplaceIf(clusterSSHAccessRequiresReplace,
 					"replaced when it changes, unless state has no record of the nodes' users",

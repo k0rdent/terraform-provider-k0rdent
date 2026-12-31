@@ -215,7 +215,7 @@ func TestADeleteDuringATakeover(t *testing.T) {
 		if refused == "" {
 			return false
 		}
-		containsAll(t, "the refusal", refused, "taking it over", "another address", "Nothing was deleted", "stays in state", "`moved`", "terraform state rm <old address>")
+		containsAll(t, "the refusal", refused, "taking it over", "another address", "Nothing was deleted", "stays in state", "`moved`", "terraform state rm '<old address>'")
 		if errs := diagnosticErrors(created.diags); len(errs) > 0 {
 			t.Fatalf("the takeover failed: %q", errs)
 		}

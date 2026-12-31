@@ -42,8 +42,7 @@ func TestAccCluster_SecondStateOverATakenIDIsWarnedAndFailsAtApply(t *testing.T)
 				t.Fatalf("the second state's plan was refused:\n%s", out)
 			}
 			mustSay(t, "the second state's plan", out, "1 to add, 0 to change, 0 to destroy",
-				"Replacement can destroy the held object",
-				"If this state doesn't hold it", `the create fails with "already exists" and nothing is deleted`)
+				"nothing shows that this configuration created it", "tainted, the apply can delete it")
 
 			out, ok = other.run("apply", "-auto-approve")
 			if ok {

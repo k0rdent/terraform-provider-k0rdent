@@ -66,6 +66,7 @@ type ReplacementEnd struct {
 
 const (
 	sayTaken   = "already exists"
+	sayPeered  = "already declares"
 	sayDiffers = "create-only setting"
 )
 
@@ -139,37 +140,45 @@ func (r Replacement) proofs() []Proof {
 
 // End is where the case has to end, and the rule that decides it.
 func (r Replacement) End() (ReplacementEnd, int) {
-	refused := func(says Words) ReplacementEnd {
-		if r.Late {
-			says.Plan = ""
-		}
-		return ReplacementEnd{ApplyFails, "", Kept, Untouched, says}
-	}
-	adopted := ReplacementEnd{Succeeds, deletes, Bound, Gone, quiet}
 	switch {
 	case r.Command == Destroy:
 		return ReplacementEnd{Succeeds, deletes, Dropped, Gone, quiet}, planRule
 	case r.There == Unreadable:
-		return refused(quiet), proofRule
+		return r.refused(quiet), proofRule
 	case r.Command == KeepFailed:
-		return adopted, takeoverRule
+		return ReplacementEnd{Succeeds, deletes, Bound, Gone, quiet}, takeoverRule
 	case r.There == FailedUnknown:
-		return refused(both(sayFailed)), failedRule
+		return r.refused(both(sayFailed)), failedRule
 	case r.Differs:
-		return refused(both(sayDiffers)), takeoverRule
+		return r.refused(both(sayDiffers)), takeoverRule
 	case r.There != Ready && r.Order == CreateFirst:
 		return ReplacementEnd{Succeeds, "create, delete", Bound, Gone, quiet}, nameRule
 	case r.There != Ready:
 		return ReplacementEnd{Succeeds, replaces, Bound, Gone, quiet}, nameRule
+	}
+	return r.endWithReadyDestination()
+}
+
+func (r Replacement) endWithReadyDestination() (ReplacementEnd, int) {
+	switch {
 	case r.Late && r.Order == DeleteFirst:
 		// The delete can't compare the settings of an object the plan didn't see.
-		return refused(both(sayTaken)), proofRule
+		return r.refused(both(sayTaken)), proofRule
 	case r.Proof == OwnedByPlatform:
-		return refused(both(sayPlatform)), proofRule
+		return r.refused(both(sayPlatform)), proofRule
 	case slices.Contains(proven, r.Proof):
-		return adopted, takeoverRule
+		return ReplacementEnd{Succeeds, deletes, Bound, Gone, quiet}, takeoverRule
 	case r.Proof == OtherToken:
-		return refused(Words{Plan: sayToken, Apply: sayTaken}), proofRule
+		return r.refused(Words{Plan: sayToken, Apply: sayTaken}), proofRule
+	case r.Kind.Name == VPCPeering && r.Row == TaintedRow:
+		return r.refused(Words{Plan: sayPeered, Apply: sayTaken}), proofRule
 	}
-	return refused(both(sayTaken)), proofRule
+	return r.refused(both(sayTaken)), proofRule
+}
+
+func (r Replacement) refused(says Words) ReplacementEnd {
+	if r.Late {
+		says.Plan = ""
+	}
+	return ReplacementEnd{ApplyFails, "", Kept, Untouched, says}
 }

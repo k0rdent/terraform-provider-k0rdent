@@ -154,7 +154,7 @@ egress {
 			}
 			mustSay(t, "terraform apply -replace", replaced,
 				fmt.Sprintf("Error: The %s %q is owned by the platform", tc.kind, id),
-				"terraform import <address> "+tc.importUnder+id)
+				"terraform import '<address>' "+tc.importUnder+id)
 			if listed, ok := c.run("state", "list", addr); !ok || strings.TrimSpace(listed) != addr {
 				t.Errorf("state doesn't hold %s after the refused -replace:\n%s", addr, listed)
 			}
@@ -331,7 +331,7 @@ resource %q "adopted" {
 }
 `, networkType, id)
 	owned := fmt.Sprintf("The network %q is owned by the platform", id)
-	advice := "terraform import <address> " + accRegion + "/" + accProject + "/" + id
+	advice := "terraform import '<address>' " + accRegion + "/" + accProject + "/" + id
 	for _, refresh := range []string{"-refresh=true", "-refresh=false"} {
 		c.write(clusterConfig(cluster, 1))
 		c.must("apply", "-auto-approve")

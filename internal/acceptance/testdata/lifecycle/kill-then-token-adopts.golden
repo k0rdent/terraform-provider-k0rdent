@@ -33,17 +33,25 @@ output:
   planned_change k0rdent_kubernetes_cluster.test create
   Plan: 1 to add, 0 to change, 0 to destroy.
   warning [k0rdent_kubernetes_cluster.test] Cluster "lc-kill-token" has a different create token
-    | If this plan lists a create for it, applying refuses to adopt it. Anyone with tag access can copy a create token. A killed process or lost CI runner may have stopped an apply before it saved state. Another configuration may use the same ID. A recreated project may also list objects from the previous project. If it lists a replace, check the order. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy cluster delete can request cancellation or wait under `on_destroy_busy`. Either can time out. If this state holds a tainted row you want to keep, verify its UID and untaint it before applying. Changing the timeout policy does not clear an earlier taint.
+    | It's `active`, and the apply doesn't take it over, because its token isn't the configured one.
     |
     | Set `create_token` back to the token this object was made with, if this configuration made it. `adopt_uid` doesn't help while the tokens differ. If another configuration or workspace manages it, choose another `id` for this one.
+    |
+    | If this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section "Two addresses for one object" of the guide "Known limitations" has the steps that keep the cluster if the next plan still destroys or replaces it.
+    |
+    | If this plan replaces it because it's tainted, the apply can delete it. To keep it, untaint it and plan again.
   warning [k0rdent_kubernetes_cluster.test] Cluster "lc-kill-token" has a different create token
-    | If this plan lists a create for it, applying refuses to adopt it. Anyone with tag access can copy a create token. A killed process or lost CI runner may have stopped an apply before it saved state. Another configuration may use the same ID. A recreated project may also list objects from the previous project. If it lists a replace, check the order. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy cluster delete can request cancellation or wait under `on_destroy_busy`. Either can time out. If this state holds a tainted row you want to keep, verify its UID and untaint it before applying. Changing the timeout policy does not clear an earlier taint.
+    | It's `active`, and the apply doesn't take it over, because its token isn't the configured one.
     |
     | Set `create_token` back to the token this object was made with, if this configuration made it. `adopt_uid` doesn't help while the tokens differ. If another configuration or workspace manages it, choose another `id` for this one.
-  error [k0rdent_kubernetes_cluster.test] A cluster named "lc-kill-token" already exists
-    | The create for cluster "lc-kill-token" was stopped before sending it. Reading it back found one this apply cannot show it created, since its create token does not exactly match the `create_token` this configuration supplied, so it is not taken over. Anyone with tag access can copy a create token. A killed process or lost CI runner may have stopped an apply before it saved state. Another configuration may use the same ID. A recreated project may also list objects from the previous project.
     |
-    | This is about cluster "us-texas-1/demo/lc-kill-token". Set `create_token` back to the token this object was made with, if this configuration made it. `adopt_uid` doesn't help while the tokens differ. If another configuration or workspace manages it, choose another `id` for this one.
+    | If this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section "Two addresses for one object" of the guide "Known limitations" has the steps that keep the cluster if the next plan still destroys or replaces it.
+    |
+    | If this plan replaces it because it's tainted, the apply can delete it. To keep it, untaint it and plan again.
+  error [k0rdent_kubernetes_cluster.test] A cluster named "lc-kill-token" already exists
+    | Nothing shows that this configuration created cluster "us-texas-1/demo/lc-kill-token": its create token does not exactly match the `create_token` this configuration supplied.
+    |
+    | Set `create_token` back to the token this object was made with, if this configuration made it. `adopt_uid` doesn't help while the tokens differ. If another configuration or workspace manages it, choose another `id` for this one.
 state:
   (no managed rows)
 
@@ -120,8 +128,14 @@ output:
   resource_drift k0rdent_kubernetes_cluster.test delete
   planned_change k0rdent_kubernetes_cluster.test create
   Plan: 1 to add, 0 to change, 0 to destroy.
-  warning [k0rdent_kubernetes_cluster.test] The cluster "lc-kill-token" matches the configured create token
-    | The platform reports cluster "lc-kill-token" as `active`. Its create token equals the `create_token` this configuration supplied. If this plan lists a create for it and the token still matches, the provider adopts the cluster without sending a create request. It waits for the cluster, applies planned changes in place and only then records its UID. A takeover that doesn't finish fails, saves no state and can be retried. Applying refuses a different ClusterType or changed `ssh_access` before any update. Security groups, storage and node pools that the configuration leaves out stay as they are. A display name, a description and tags it leaves out stay too, and the plan after that shows their removal. The usual update refusals still apply. If the cluster has already failed, the apply fails and changes nothing. A failed create is recorded, so that the next plan replaces it. `on_failed = "keep"` records any failed cluster as it is. If it lists a replace, check the order. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy cluster delete can request cancellation or wait under `on_destroy_busy`. Either can time out. If this state holds a tainted row you want to keep, verify its UID and untaint it before applying. Changing the timeout policy does not clear an earlier taint. If this plan also destroys the cluster at another address, don't apply it. Add a `moved` block and plan again. Otherwise the apply can delete the cluster. Between two provider aliases, it can do so even after the takeover.
+  warning [k0rdent_kubernetes_cluster.test] The cluster "lc-kill-token" exists from an earlier apply
+    | It's `active`. This apply takes it over, because its create token matches. You don't need to do anything, unless another address or configuration has it.
+    |
+    | If this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section "Two addresses for one object" of the guide "Known limitations" has the steps that keep the cluster if the next plan still destroys or replaces it.
+    |
+    | If another address keeps the cluster, don't apply this plan either. Removing one of them later can delete it without another warning. Give this resource its own `id`, its own `create_token` if it sets one, and no `adopt_uid`.
+    |
+    | If this plan replaces it because it's tainted, the apply can delete it. To keep it, untaint it and plan again.
 plan:
   k0rdent_kubernetes_cluster.test [create]  replace=null
     unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.control-plane.effective_taints node_pool.control-plane.labels node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link state storage_ceiling_gib uid vpc
@@ -183,10 +197,16 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token/ssh-access -> 200
 output:
   planned_change k0rdent_kubernetes_cluster.test create
-  warning [k0rdent_kubernetes_cluster.test] The cluster "lc-kill-token" matches the configured create token
-    | The platform reports cluster "lc-kill-token" as `active`. Its create token equals the `create_token` this configuration supplied. If this plan lists a create for it and the token still matches, the provider adopts the cluster without sending a create request. It waits for the cluster, applies planned changes in place and only then records its UID. A takeover that doesn't finish fails, saves no state and can be retried. Applying refuses a different ClusterType or changed `ssh_access` before any update. Security groups, storage and node pools that the configuration leaves out stay as they are. A display name, a description and tags it leaves out stay too, and the plan after that shows their removal. The usual update refusals still apply. If the cluster has already failed, the apply fails and changes nothing. A failed create is recorded, so that the next plan replaces it. `on_failed = "keep"` records any failed cluster as it is. If it lists a replace, check the order. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy cluster delete can request cancellation or wait under `on_destroy_busy`. Either can time out. If this state holds a tainted row you want to keep, verify its UID and untaint it before applying. Changing the timeout policy does not clear an earlier taint. If this plan also destroys the cluster at another address, don't apply it. Add a `moved` block and plan again. Otherwise the apply can delete the cluster. Between two provider aliases, it can do so even after the takeover.
-  warning [k0rdent_kubernetes_cluster.test] The cluster matches the original create token
-    | Reading a cluster "lc-kill-token" before create confirmed that its create token matches the one this apply sent. No create was sent. This apply continues with that object.
+  warning [k0rdent_kubernetes_cluster.test] The cluster "lc-kill-token" exists from an earlier apply
+    | It's `active`. This apply takes it over, because its create token matches. You don't need to do anything, unless another address or configuration has it.
+    |
+    | If this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section "Two addresses for one object" of the guide "Known limitations" has the steps that keep the cluster if the next plan still destroys or replaces it.
+    |
+    | If another address keeps the cluster, don't apply this plan either. Removing one of them later can delete it without another warning. Give this resource its own `id`, its own `create_token` if it sets one, and no `adopt_uid`.
+    |
+    | If this plan replaces it because it's tainted, the apply can delete it. To keep it, untaint it and plan again.
+  warning [k0rdent_kubernetes_cluster.test] The cluster exists from an earlier apply
+    | This apply takes over "lc-kill-token", because its create token matches the one this apply sent.
   Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
 state:
   k0rdent_kubernetes_cluster.test status=""

@@ -203,10 +203,10 @@ func (p *pipelineRun) refuseCreateOverAnother(uid, why string) {
 	start := p.recorder.mark()
 	// The plan helper rejects the advice for somebody else's cluster.
 	planned := p.expect(0, "plan", "-input=false", "-out=over-another.tfplan")
-	mustSay(p.t, "plan over another cluster", planned, "applying refuses to adopt it")
+	mustSay(p.t, "plan over another cluster", planned, "the apply doesn't take it over")
 	p.requireActions("create over another cluster", p.readSavedPlan("over-another"), "create")
 	out := p.expect(1, "apply", "-input=false", "over-another.tfplan")
-	mustSay(p.t, "create over another cluster", out, "already exists", why, "it is not taken over")
+	mustSay(p.t, "create over another cluster", out, "already exists", why, "Nothing shows that this configuration created")
 	p.requireNoManagedState()
 	p.requireNoWrites(start, "create over another cluster")
 	if after := p.observe(); after.UID != uid || after.State != before.State || !maps.Equal(after.Tags, before.Tags) {

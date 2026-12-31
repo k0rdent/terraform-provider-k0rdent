@@ -144,7 +144,7 @@ func checkGeneratedCreateRetry(t *testing.T, tc generatedCreateCase) {
 		c.write(tc.parent + generatedCreateConfig(tc.resource, display, tc.fields, true))
 	}
 	mustSay(t, "plan to recover the interrupted create", c.must("plan", "-no-color"),
-		"An object already exists at the derived ID", "interrupted create")
+		"An object already exists at the derived ID", `This apply takes over "`+id+`"`, "You don't need to do anything")
 	c.must("apply", "-auto-approve")
 	requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
 	assertGeneratedObjects(t, tc.collection, marker, []string{id})

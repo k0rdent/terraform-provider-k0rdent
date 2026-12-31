@@ -215,6 +215,7 @@ const (
 	vpcDataSourceSuffix                  = "vpc"
 	vpcPeeringResourceSuffix             = sdk.KindVPCPeering
 	vpcSecurityGroupsResourceSuffix      = "vpc_security_groups"
+	webhookSubscriptionKind              = "webhook subscription"
 	vpcsDataSourceSuffix                 = "vpcs"
 	webhookDeliveriesDataSourceSuffix    = "webhook_deliveries"
 	webhookSubscriptionResourceSuffix    = "webhook_subscription"

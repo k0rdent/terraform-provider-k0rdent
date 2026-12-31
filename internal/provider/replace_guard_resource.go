@@ -15,13 +15,14 @@ import (
 func guardPlan(ctx context.Context, r any, what tenantState, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) (seen seenCreate) {
 	guardReplacement(ctx, what, req, resp)
 	if c, ok := r.(createGuard); ok && isCreatePlan(req, resp) && !resp.Diagnostics.HasError() {
-		seen = c.refuseExisting(ctx, resp.Plan, req.Config, &resp.Diagnostics)
+		seen = c.refuseExisting(createsFrom(ctx, c.providerMeta(), req), resp.Plan, req.Config, &resp.Diagnostics)
 	}
 	return seen
 }
 
 // A destroy's refresh plans like a tainted replacement, so refuseExisting can't simply refuse.
 type createGuard interface {
+	providerMeta() *Meta
 	refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) seenCreate
 }
 

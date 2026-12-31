@@ -113,9 +113,10 @@ func TestReasonGuidanceExactWording(t *testing.T) {
 		"INSUFFICIENT_CAPACITY":              "The platform has no room for what was asked. For a subnet, the pool has no free block that size: ask for a smaller one with a larger `prefix_length`, or choose another `address_pool`. A routable pool also holds cluster VIPs, so a non-routable pool is the usual fix. For compute, choose another size or region, or apply again later.",
 		"CONFLICT_BACKEND_CAPACITY_EXCEEDED": "The storage behind this share type has no capacity left. Choose another `share_type` or a smaller `capacity_gib`, or report it with the time of the failure and any operation or request IDs shown below.",
 		"CONFLICT_CAPACITY_BELOW_USAGE":      "The new `capacity_gib` is below what the store already holds. Set it at or above the store's usage, or free space first.",
-		"CONFLICT_IMMUTABLE":                 "The platform won't change this field in place. Put it back to the value in state, or replace the resource with `terraform apply -replace=ADDRESS`.",
-		"QUOTA_EXCEEDED":                     "Quota from a delete or a shrink can take a short while to come back, so if something was just deleted or shrunk, apply again. Otherwise ask for less, free usage elsewhere, or have the binding limit raised.",
-		"QUOTA_UNASSIGNED":                   "The organization has no quota profile, and the platform requires one. An operator has to assign it. Applying again won't help until then.",
+		"CONFLICT_IMMUTABLE": "The platform won't change this field in place. Put it back to the value in state, or replace the resource with `terraform apply -replace='ADDRESS'` " +
+			"(in Windows cmd.exe, use `terraform apply -replace=\"ADDRESS\"`, keep the outer double quotes, double any backslashes immediately before a quote or at the end of the address, and add one backslash before each quote inside the address).",
+		"QUOTA_EXCEEDED":   "Quota from a delete or a shrink can take a short while to come back, so if something was just deleted or shrunk, apply again. Otherwise ask for less, free usage elsewhere, or have the binding limit raised.",
+		"QUOTA_UNASSIGNED": "The organization has no quota profile, and the platform requires one. An operator has to assign it. Applying again won't help until then.",
 	}
 	for reason, expected := range want {
 		t.Run(reason, func(t *testing.T) {

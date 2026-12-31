@@ -15,9 +15,9 @@ func TestAPlanWithoutATokenGivesTheRightReason(t *testing.T) {
 	const unset, untagged = "this configuration sets no `create_token`", "no tags to carry a create token"
 	for kind, says := range map[string]string{
 		ownership.Network: unset, ownership.SecurityGroup: unset, ownership.Subnet: unset,
-		ownership.FileStore: untagged, ownership.Project: untagged, ownership.InstanceGroup: untagged,
-		// These two resource types have separate diagnostics.
-		ownership.Cluster: "it carries no create token from this provider", ownership.VPCPeering: "already has peering",
+		ownership.FileStore: untagged, ownership.Project: untagged, ownership.InstanceGroup: untagged, ownership.Cluster: unset,
+		// This one has a diagnostic of its own.
+		ownership.VPCPeering: "already has peering",
 	} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()

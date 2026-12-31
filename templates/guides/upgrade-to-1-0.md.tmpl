@@ -68,7 +68,7 @@ to somebody else. So clean up the state with v0.2.0 first:
    and records the UID or warns.
 2. Read the warnings. "Took the object under this ID for the one in state" is fine
    if the object is yours. If it isn't, or if the warning is "Could not recover a
-   row from v0.1.0", run `terraform state rm <address>`. Import the object with
+   row from v0.1.0", run `terraform state rm '<address>'`. Import the object with
    v0.1.0 later if it's yours.
 3. Run `terraform state list`. Go on when it lists only objects that you want
    v0.1.0 to manage.

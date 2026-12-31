@@ -48,7 +48,7 @@ func addLoweredCeilingError(diags *diag.Diagnostics, from, to int64) {
 	diags.AddAttributeError(path.Root("storage_ceiling_gib"), "The storage ceiling can't be lowered",
 		fmt.Sprintf("The cluster's storage ceiling is %d GiB and the configuration asks for %d. The platform "+
 			"raises a ceiling and never lowers one, and refuses a lower value. Keep %d or more, or replace "+
-			"the cluster, with `terraform apply -replace=<address>`, to start it at %d.", from, to, from, to))
+			"the cluster, with "+shellCommands("terraform apply -replace='<address>'")+", to start it at %d.", from, to, from, to))
 }
 
 func storageLowered(plan, state clusterModel) (from, to int64, down bool) {

@@ -103,6 +103,6 @@ func refuseUnprovenFailure(diags *diag.Diagnostics, kind, id, detail, resourceNa
 
 // recreateAdvice is replaceAdvice for a kind without `allow_replace`.
 func recreateAdvice(kind, resourceName string) string {
-	return fmt.Sprintf("To create the %s again, run `terraform apply -replace=<address>` with this resource's address, such as %s.example. "+
+	return fmt.Sprintf("To create the %s again, run "+shellCommands("terraform apply -replace='<address>'")+" with this resource's address, such as %s.example. "+
 		"To delete it, run `terraform destroy`.", kind, resourceName)
 }

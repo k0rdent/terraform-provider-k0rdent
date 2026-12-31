@@ -7,8 +7,8 @@
 
 [every seed]
 # A replacement whose create answer was lost needs import, at any timing:
-TestInstanceGroupReplacementTimingReplay/late-admission: already exists: The create for instance group
-TestInstanceGroupReplacementTimingReplay/admitted-reply-dropped: already exists: The create for instance group
+TestInstanceGroupReplacementTimingReplay/late-admission: already exists: Nothing shows that this configuration created instance group
+TestInstanceGroupReplacementTimingReplay/admitted-reply-dropped: already exists: Nothing shows that this configuration created instance group
 
 [seed 55]
 # An instance-group replacement admitted after interruption needs import. The model

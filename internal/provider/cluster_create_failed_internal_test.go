@@ -90,7 +90,7 @@ func TestCreateVerdict(t *testing.T) {
 		{name: "cancelled failure", report: initialCreateReport, change: func(f *createVerdictFixture) { e := failed; e.reason = "CANCELLED"; f.err = e }, wantState: failedState, mark: true, message: "The next plan replaces the cluster while it's still `failed`"},
 		{name: "identity unbound", report: initialCreateReport, change: func(f *createVerdictFixture) { f.uid = ""; f.err = &clusterIdentityError{} }, clear: true, wantError: true, message: "State records no cluster"},
 		{name: "timeout kept", report: initialCreateReport, change: func(f *createVerdictFixture) { f.err = stopped }, wantState: creatingState, message: "records it untainted"},
-		{name: "timeout under token", report: initialCreateReport, change: func(f *createVerdictFixture) { f.err, f.token, f.keep = stopped, true, false }, wantError: true, message: "To keep this current row, run `terraform untaint <address>` before applying."},
+		{name: "timeout under token", report: initialCreateReport, change: func(f *createVerdictFixture) { f.err, f.token, f.keep = stopped, true, false }, wantError: true, message: "To keep this current row, run `terraform untaint '<address>'` before applying."},
 		{name: "interrupt under token", report: initialCreateReport, change: func(f *createVerdictFixture) {
 			e := stopped
 			e.interrupted = true

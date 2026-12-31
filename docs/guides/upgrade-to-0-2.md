@@ -44,7 +44,7 @@ entry lost its UID.
 For each object that the stopped run was changing, look at when the platform's
 object was created. If that was after the stopped run, or if you can't tell whose
 object it is, don't refresh with v0.1.0. If it isn't yours, run
-`terraform state rm <address>`. Otherwise upgrade without steps 2 and 3 for that
+`terraform state rm '<address>'`. Otherwise upgrade without steps 2 and 3 for that
 workspace. v0.2.0 compares the object with state and
 [warns before it takes
 it](#recover-a-missing-uid-after-an-interrupted-v010-change).
@@ -91,14 +91,14 @@ Do this in each workspace before you change the version:
 
 3. For a cluster that has to stay, set `on_failed = "keep"` as shown below and
    apply it with v0.1.0, which knows the setting too. If the cluster is tainted,
-   run `terraform untaint <address>` before that apply.
+   run `terraform untaint '<address>'` before that apply.
 4. No setting keeps a failed file store, or a failed subnet without a `cidr`. If
    one has to stay, take its resource out of the configuration and run
-   `terraform state rm <address>`. The object then stays on the platform, and
+   `terraform state rm '<address>'`. The object then stays on the platform, and
    Terraform no longer manages it.
 5. A failed network, VPC peering, instance group or subnet with a `cidr` from
    v0.1.0 isn't replaced. Its applies fail until the platform repairs it or you
-   replace it with `terraform apply -replace=<address>`.
+   replace it with `terraform apply -replace='<address>'`.
 
 Keep unattended applies paused until you've read the first plan with v0.2.0.
 [Failed objects in state](#failed-objects-in-state) lists what the plan does with
@@ -171,8 +171,8 @@ provider can't tell the two apart.
 
 If something differs, or the object has a create token that v0.1.0 doesn't
 write, the provider doesn't change or delete it and gives the reason. If the
-object is yours, run `terraform state rm <address>` and [import](import.md) it.
-If it isn't, only run `terraform state rm <address>`.
+object is yours, run `terraform state rm '<address>'` and [import](import.md) it.
+If it isn't, only run `terraform state rm '<address>'`.
 
 A few cases need more. See
 [state that v0.1.0 left without a UID](known-limitations.md#state-that-v010-left-without-a-uid).
@@ -223,7 +223,7 @@ doesn't, and it can replace the object. Before the upgrade, follow the
   The plan lists an update of `state`, and the apply fails while the object is
   `failed`. An edit such as a new `display_name` on a network is still sent and
   recorded, but that apply fails too. To delete the object and create it again,
-  run `terraform apply -replace=<address>`.
+  run `terraform apply -replace='<address>'`.
 
 These replacements don't need `allow_replace`. The plan warns about each one and
 names the UID it deletes.
@@ -282,8 +282,9 @@ existing resources for this, but these steps help later:
   the `adopt_uid` line from the message instead of importing. See
   [Recover a create after a lost runner](import.md#recover-a-create-after-a-lost-runner).
   An object that the platform made for itself still needs an import.
-- Add a `moved` block when you rename a resource. Without one, the object can be
-  deleted, also when it has a `create_token`. See
+- Add a `moved` block from the old address to the new one when you rename a
+  resource. Without one, the object can be deleted, also when it has a
+  `create_token`. Don't apply a plan that still destroys or replaces it. See
   [Two addresses for one object](known-limitations.md#two-addresses-for-one-object).
 
 If another object has reused the ID, a refresh drops

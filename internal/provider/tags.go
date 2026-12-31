@@ -53,7 +53,7 @@ func planTagsAllAtCreation(ctx context.Context, meta *Meta, noun string, req res
 	resp.Diagnostics.AddAttributeWarning(path.Root(tagsAllAttribute), tagsKeptSummary(noun),
 		fmt.Sprintf("The provider's %s would give it %s, and it has %s. The API sets a %s's tags only "+
 			"when it's created, so a change to the defaults isn't applied to one that exists. "+
-			"`terraform apply -replace=<address>` recreates it with the new tags.",
+			shellCommands("terraform apply -replace='<address>'")+" recreates it with the new tags.",
 			defaultTagsAttribute, describeTags(want), describeTags(held), noun))
 }
 

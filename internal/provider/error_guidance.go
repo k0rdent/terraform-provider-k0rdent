@@ -35,7 +35,7 @@ var reasonGuidance = map[string]string{
 	"CONFLICT_CAPACITY_BELOW_USAGE": "The new `capacity_gib` is below what the store already holds. " +
 		"Set it at or above the store's usage, or free space first.",
 	"CONFLICT_IMMUTABLE": "The platform won't change this field in place. Put it back to the value in " +
-		"state, or replace the resource with `terraform apply -replace=ADDRESS`.",
+		"state, or replace the resource with " + shellCommands("terraform apply -replace='ADDRESS'") + ".",
 	"QUOTA_EXCEEDED": quotaReturnsLate + " Otherwise ask for less, free usage elsewhere, or have the binding limit raised.",
 	"QUOTA_UNASSIGNED": "The organization has no quota profile, and the platform requires one. An " +
 		"operator has to assign it. Applying again won't help until then.",

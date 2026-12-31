@@ -130,7 +130,7 @@ Rules are stateless by default. On the `nico` fabric, an egress `tcp` or `udp` r
 
 A group keeps its name while deletion is in progress. The platform returns HTTP 409 if you try to create another group with the same `id` before deletion finishes. With neither, the provider makes one up, `tf-` and 20 hex digits, which is known after apply. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 - `ingress` (Block List) Rules filtering traffic arriving at the instance, in evaluation order. (see [below for nested schema](#nestedblock--ingress))
-- `on_create_timeout` (String) What a create does when its wait reaches `timeouts.create`. `taint`, the default when unset, returns an error, so Terraform taints the security group and plans its replacement. To keep it instead, run `terraform untaint <address>` before the next apply. With `keep`, an accepted create with a verified UID returns a warning instead. State records the security group untainted with its last observed `state`, normally `creating`. Nothing is cancelled or deleted. While the create is unfinished, the next plan proposes an in-place update whose apply waits for this same security group. Once it settles, that plan can be empty. A create the platform refuses or reports `failed`, or one without a verified UID, still returns an error.
+- `on_create_timeout` (String) What a create does when its wait reaches `timeouts.create`. `taint`, the default when unset, returns an error, so Terraform taints the security group and plans its replacement. To keep it instead, run `terraform untaint '<address>'` before the next apply. In Windows cmd.exe, use `terraform untaint "<address>"`. Keep the outer double quotes. Double any backslashes immediately before a quote or at the end of the address. Add one backslash before each quote inside the address. With `keep`, an accepted create with a verified UID returns a warning instead. State records the security group untainted with its last observed `state`, normally `creating`. Nothing is cancelled or deleted. While the create is unfinished, the next plan proposes an in-place update whose apply waits for this same security group. Once it settles, that plan can be empty. A create the platform refuses or reports `failed`, or one without a verified UID, still returns an error.
 
 A verified UID comes from the create's answer or from a read back proving this create made the security group. A `create_token` claim proves it too, where the resource takes one. These are the proofs a finished create already needs.
 
@@ -269,7 +269,7 @@ import {
 The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
 
 ```shell
-terraform import k0rdent_security_group.example office-access
+terraform import 'k0rdent_security_group.example' office-access
 
-terraform import k0rdent_security_group.example us-texas-1/cp-production/office-access
+terraform import 'k0rdent_security_group.example' us-texas-1/cp-production/office-access
 ```

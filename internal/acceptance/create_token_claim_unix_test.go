@@ -90,7 +90,7 @@ func TestAccCreateToken_ClusterClaimAfterRunnerLossAppliesEdits(t *testing.T) {
 					t.Fatalf("apply without a create token exited %d, want 1:\n%s", code, out)
 				}
 				mustSay(t, "apply without a create token", out, "already exists",
-					"take it over with this line in the resource", adoptLine(uid))
+					"put this line in the resource, and apply again", adoptLine(uid))
 				requireNoManagedState(t, c)
 				requireClaimPlatform(t, name, uid, 2, "")
 				requireClaimPosts(t, recorder, http.StatusCreated)
@@ -306,7 +306,7 @@ func checkClusterClaimPoolMismatch(t *testing.T, mismatch string, workers int) {
 	uid := fakeUID(t, api)
 	mark := recorder.mark()
 	c.write(config(workers))
-	mustSay(t, "claim plan", c.must("plan"), "applies planned changes in place", "node pools that the configuration leaves out stay as they are")
+	mustSay(t, "claim plan", c.must("plan"), "This apply takes it over, because its create token matches.")
 	requireEditedClaim(t, c, name, uid, workers, false)
 	requireStatePools(t, c, []string{accControlPlanePool, accWorkerPool})
 	var want []pipelineRequest
@@ -482,7 +482,7 @@ func TestAccCreateToken_ClusterClaimAfterRunnerLossRefusesLowerStorage(t *testin
 	}
 	mustSay(t, "storage refusal", out, "The storage ceiling can't be lowered")
 	mustNotSay(t, "storage refusal", out, "Apply again with the same create token")
-	mustSay(t, "recovery plan", plan, "The usual update refusals still apply")
+	mustSay(t, "recovery plan", plan, "This apply takes it over, because its create token matches.")
 	requireNoManagedState(t, c)
 	if got := fakeUID(t, clusterAPIPath(name)); got != uid {
 		t.Fatalf("refused storage change changed UID from %q to %q", uid, got)
@@ -524,7 +524,7 @@ func TestAccCreateToken_NetworkClaimAfterRunnerLossRefusesFabricEdits(t *testing
 	edit := strings.Replace(config, `team = "ml"`, `team = "ops"`, 1)
 	c.write(strings.Replace(edit, `9000`, `8000`, 1))
 	plan := c.must("plan")
-	mustSay(t, "plan with a matching network token", plan, "matches the configured create token", "`evpn`, `infiniband` or `nvlink`")
+	mustSay(t, "plan with a matching network token", plan, "exists from an earlier apply", "This apply takes it over", "`evpn`, `infiniband` or `nvlink`")
 	mark := recorder.mark()
 	out, code := c.runCode("apply", "-auto-approve")
 	if code != 1 {

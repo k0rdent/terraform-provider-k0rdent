@@ -186,17 +186,16 @@ func TestAccLifecycle_KilledCreateWithoutTokenCanBeImported(t *testing.T) {
 	}
 	// The other configuration's case comes first: importing an object
 	// another state manages leaves two states managing it.
-	mustSay(t, "the plan", out, "1 to add, 0 to change, 0 to destroy", "If this state doesn't hold it",
-		`the create fails with "already exists" and nothing is deleted. If another configuration or `+
-			"workspace manages it, choose another `id` for this one. If none does, take it over with this line in the resource",
+	mustSay(t, "the plan", out, "1 to add, 0 to change, 0 to destroy", "nothing shows that this configuration created it",
+		"If nothing else manages it, put this line in the resource, and apply again. Otherwise choose another `id`.",
 		adoptLine(uid))
 
 	out, ok = c.run("apply", "-auto-approve")
 	if ok {
 		t.Fatalf("the apply over the killed run's cluster passed:\n%s", out)
 	}
-	mustSay(t, "the apply", out, "already exists", "A killed process or lost CI runner may have stopped an apply before it saved state.",
-		"take it over with this line in the resource", adoptLine(uid))
+	mustSay(t, "the apply", out, "already exists", "Nothing shows that this configuration created",
+		"put this line in the resource, and apply again", adoptLine(uid))
 	requireNoManagedState(t, c)
 
 	c.step("import the cluster", 0, "", "import", clusterType+".test", accRegion+"/"+accProject+"/"+name)
@@ -256,7 +255,9 @@ func TestAccLifecycle_TaintedImportIsDestroyedByItsUID(t *testing.T) {
 	}
 	mustSay(t, "the plan", out, taintedReplaced(t), "1 to add, 0 to change, 1 to destroy",
 		"already exists",
-		"carries no create token", "To keep a tainted row, verify its UID and run `terraform untaint <address>` before applying again.")
+		"nothing shows that this configuration created it",
+		"tainted, the apply can delete it. To keep it, run `terraform untaint '<address>'` and plan again.",
+		"Windows cmd.exe", `terraform untaint "<address>"`)
 	c.leavesRemade(clusterType, object, nil)
 
 	importTainted()

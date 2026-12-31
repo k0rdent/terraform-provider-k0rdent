@@ -129,6 +129,11 @@ func (c madeWithToken) checkFirstReleaseToken(w *ownedWorld) {
 		}
 	}
 	w.keeps(w.uid)
+	w.set(map[string]any{createTokenAttribute: "set-again"})
+	if done := w.runs(); done.failed() || w.boundTo(w.row) != w.uid {
+		w.t.Errorf("setting `create_token` again: %q %q", done.planErrs, done.applyErrs)
+	}
+	w.keeps(w.uid)
 }
 
 func TestATokenOfTheFirstReleaseIsNotAskedFor(t *testing.T) {
@@ -137,6 +142,29 @@ func TestATokenOfTheFirstReleaseIsNotAskedFor(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			c.checkFirstReleaseToken(c.lost(t, firstReleaseToken))
+		})
+	}
+}
+
+// The same goes for a token that this version makes up. Nobody has seen it.
+func TestAMadeUpTokenIsNotAskedFor(t *testing.T) {
+	t.Parallel()
+	for _, c := range tokenChanges() {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			c.checkFirstReleaseToken(c.lost(t, randomTokenPrefix+firstReleaseToken))
+		})
+	}
+}
+
+func TestAccOwnership_AMadeUpTokenIsNotAskedFor(t *testing.T) {
+	cli := cliUnderTest(t)
+	for _, c := range tokenChanges() {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			w := c.lost(t, randomTokenPrefix+firstReleaseToken)
+			w.cli = cli
+			c.checkFirstReleaseToken(w)
 		})
 	}
 }
@@ -176,7 +204,9 @@ func TestATokenThatSomebodySetIsAskedFor(t *testing.T) {
 // Without a UID there's no `adopt_uid` line to give.
 func TestTheAdviceNeedsAUID(t *testing.T) {
 	t.Parallel()
-	if text := otherTokenAdvice("thing-1", "", firstReleaseToken); strings.Contains(text, "adopt_uid =") {
-		t.Errorf("the advice has a line without a UID:\n%s", text)
+	for _, token := range []string{firstReleaseToken, randomTokenPrefix + firstReleaseToken} {
+		if text := otherTokenAdvice("thing-1", "", token); strings.Contains(text, "adopt_uid =") {
+			t.Errorf("the advice has a line without a UID:\n%s", text)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"regexp"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
@@ -25,6 +27,42 @@ type createKey struct {
 	hasTags bool
 	// adoptUID is `adopt_uid`, the one existing object this create may take over.
 	adoptUID string
+	// adoptOnly is `adopt_only`, which records an object and never creates one.
+	adoptOnly bool
+	// from is the row that this create replaces, if a plan knows it.
+	from createdFrom
+}
+
+// createdFrom is the row that a planned create replaces.
+type createdFrom struct {
+	uid string
+}
+
+type createdFromKey struct{}
+
+// createsFrom adds what the plan request says about the row. If a refresh dropped
+// the row, Terraform still sends its private data, so the UID in there counts
+// only with a prior state or after a plan of that row in this walk.
+func createsFrom(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest) context.Context {
+	uid := heldUID(ctx, req.Private)
+	from := meta.createdFrom(uid)
+	if !req.State.Raw.IsNull() {
+		from.uid = uid
+	}
+	return context.WithValue(ctx, createdFromKey{}, from)
+}
+
+func (m *Meta) createdFrom(held string) createdFrom {
+	if m == nil || !m.plannedIDs.stays(held) {
+		return createdFrom{}
+	}
+	return createdFrom{uid: held}
+}
+
+// needsStateRM reports whether this address already has a row for another
+// object. A `moved` block can't bring the row of the object with this UID here.
+func (f createdFrom) needsStateRM(uid string) bool {
+	return f.uid != "" && f.uid != uid
 }
 
 func (k createKey) sdkKey() sdk.CreateKey {

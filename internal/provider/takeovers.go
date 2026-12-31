@@ -142,12 +142,11 @@ func (m *Meta) takeoverWait(ctx context.Context) (context.Context, context.Cance
 // keepObjectAdvice keeps the object of a row that stays in state after its move
 // to another address stopped. Both steps work whether or not the new address
 // has a row, except where they say so.
-const keepObjectAdvice = "To keep the object, don't apply this configuration as it is. " +
+var keepObjectAdvice = "To keep the object, don't apply this configuration as it is. " +
 	"If you renamed the resource and only its old address is in the state, add a `moved` block from the old address to the new one, then apply. " +
 	"In every other case, take the old address out of the state, then apply. " +
 	"The new address has the object by then, or takes it over with its `create_token` or `adopt_uid`:\n\n" +
-	"    terraform state rm <old address>\n" +
-	"    terraform apply\n\n" +
+	shellCommands("    terraform state rm '<old address>'\n    terraform apply") + "\n\n" +
 	"In a counted list, first do that for every address whose ID the configuration now gives to another address."
 
 func addBeingTakenError(kind, id, advice string, failed bool, diags *diag.Diagnostics) {
@@ -161,8 +160,8 @@ func addBeingTakenError(kind, id, advice string, failed bool, diags *diag.Diagno
 			"\n\n%s", kind, id, why, advice)))
 }
 
-const deleteMovingAdvice = "To delete the object, even if the new address has it by now, run this and check its plan before you confirm it:\n\n" +
-	"    terraform destroy -target=<old address>"
+var deleteMovingAdvice = "To delete the object, even if the new address has it by now, run this and check its plan before you confirm it:\n\n" +
+	shellCommands("    terraform destroy -target='<old address>'")
 
 // addMovingRemovedError stops a delete that repeats the one an earlier apply
 // stopped. The create that takes the object over may not have started yet.

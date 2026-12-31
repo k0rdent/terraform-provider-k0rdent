@@ -143,8 +143,8 @@ func refusesAnotherToken(c *cliRun, k adoptingKind, id string, order *claimDelet
 	if code != 1 {
 		c.t.Errorf("the second address with another token exited %d, want a refusal:\n%s", code, out)
 	}
-	mustSay(c.t, "the refusal", out, "already exists", "was stopped before sending it",
-		"its create token does not exactly match the `create_token` this configuration supplied, so it is not taken over", setBackToken)
+	mustSay(c.t, "the refusal", out, "already exists", "Nothing shows that this configuration created",
+		"its create token does not exactly match the `create_token` this configuration supplied.", setBackToken)
 	if after := platformRow(c.t, object); !reflect.DeepEqual(after, before) {
 		c.t.Errorf("the refused address changed the object from %v to %v", before, after)
 	}
@@ -228,9 +228,17 @@ func checkHeldAtAnotherAddress(t *testing.T, k adoptingKind, mode string) {
 		if code != 1 {
 			t.Errorf("the second address exited %d, want a refusal:\n%s", code, out)
 		}
-		mustSay(t, "the refusal", out, "Two addresses use the same ID", fmt.Sprintf("%q", id), "another address in this state", "Give each address its own `id`")
+		mustSay(t, "the refusal", out, "Two addresses use the same ID", fmt.Sprintf("%q", id), "another address in this state",
+			"leave that one as it is. Changing or removing it would delete the object", "Give the other address its own `id` and `create_token`")
 		if list := k.addresses(c); len(list) != 1 {
 			t.Errorf("state holds %v, want address a alone", list)
+		}
+		// Following it makes a second object, and a keeps its own.
+		own := id + "-own"
+		writeAliased(c, first, k.block("b", own, ""))
+		c.must("apply", "-auto-approve")
+		if k.object(t, own) == "" {
+			t.Errorf("the second address with its own ID has no object")
 		}
 	}
 	if after := k.object(t, id); after != before {
@@ -404,7 +412,7 @@ func TestAccExplicitCreate_RefusesExchangedIDs(t *testing.T) {
 					if code != 1 {
 						t.Errorf("%s exited %d, want a refusal:\n%s", command, code, out)
 					}
-					mustSay(t, command, out, summary, fmt.Sprintf("%q", ids[0]), fmt.Sprintf("%q", ids[1]), "terraform state mv <address 1> <unused address>",
+					mustSay(t, command, out, summary, fmt.Sprintf("%q", ids[0]), fmt.Sprintf("%q", ids[1]), "terraform state mv '<address 1>' '<unused address>'",
 						"terraform destroy -refresh=false")
 					kept(command)
 				}

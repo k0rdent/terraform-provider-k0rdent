@@ -51,19 +51,19 @@ func TestAccCluster_DestroyRunsPastATaintedCreateInEveryState(t *testing.T) {
 		warns []string
 	}{
 		{clusterType, "acc-tainted-creating", neverSettles, "creating",
-			[]string{"is still being created", "destroy-first", "create-before-destroy", "terraform untaint <address>"}},
+			[]string{"is still being created", "tainted, the apply can delete it", "terraform untaint '<address>'"}},
 		{clusterType, "acc-tainted-updating", createsSlowly + " " + holdsUpgrade, "updating",
-			[]string{"is still being updated", "destroy-first", "create-before-destroy", "terraform untaint <address>"}},
+			[]string{"is still being updated", "tainted, the apply can delete it", "terraform untaint '<address>'"}},
 		{clusterType, "acc-tainted-active", createsSlowly, "active",
-			[]string{"already exists", "Replacement can destroy the held object", "terraform untaint <address>"}},
+			[]string{"already exists", "tainted, the apply can delete it", "terraform untaint '<address>'"}},
 		{clusterType, "acc-tainted-failed", createsSlowly + " " + createFails, "failed",
-			[]string{"as `failed`.", "Replacement can destroy the held object"}},
+			[]string{"It's `failed`", "tainted, the apply can delete it"}},
 		{instanceGroupType, "acc-tainted-group-creating", createsForever, "creating",
-			[]string{"is still being created", "destroy-first", "create-before-destroy", "terraform untaint <address>"}},
+			[]string{"is still being created", "tainted, the apply can delete it", "terraform untaint '<address>'"}},
 		{instanceGroupType, "acc-tainted-group-active", createsSlowly, "active",
-			[]string{"already exists", "Replacement can destroy the held object", "terraform untaint <address>"}},
+			[]string{"already exists", "tainted, the apply can delete it", "terraform untaint '<address>'"}},
 		{instanceGroupType, "acc-tainted-group-failed", createsSlowly + " " + createFails, "failed",
-			[]string{"as `failed`.", "Replacement can destroy the held object"}},
+			[]string{"It's `failed`", "tainted, the apply can delete it"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -168,14 +168,13 @@ func TestAccCluster_PlanToCreateOverAClusterMadeElsewhereIsRefused(t *testing.T)
 		t.Fatalf("the plan to create over a cluster made elsewhere exited %d:\n%s", code, plan)
 	}
 	mustSay(t, "the plan", plan, "1 to add, 0 to change, 0 to destroy", "Warning: The cluster",
-		"is still being created", "carries no create token", "terraform untaint <address>",
-		`If this state doesn't hold it, applying refuses the create with "already exists" and deletes nothing.`)
+		"is still being created", "nothing shows that this configuration created it", "terraform untaint '<address>'")
 	refused, code := c.runCode("apply", "create.tfplan")
 	if code != 1 {
 		t.Fatalf("the apply over a cluster made elsewhere exited %d:\n%s", code, refused)
 	}
-	mustSay(t, "the refused apply", refused, "already exists", "was stopped before sending it",
-		"it is not taken over", "take it over with this line in the resource", adoptLine(fakeUID(t, object)))
+	mustSay(t, "the refused apply", refused, "already exists", "Nothing shows that this configuration created",
+		"put this line in the resource, and apply again", adoptLine(fakeUID(t, object)))
 	// No token doesn't mean no apply made it: an imported cluster has none.
 	mustNotSay(t, "the plan and the refusal", plan+refused, "wasn't made by a")
 	requireNoManagedState(t, c)

@@ -92,8 +92,8 @@ func (o *clusterCreateObservation) submit(ctx context.Context, create converging
 	if o.createdHere {
 		noteSent(ctx, "create request")
 	} else if o.lookupMatched && o.durableToken && outcome == createDone && len(ds) == 0 {
-		ds.AddWarning("The cluster matches the original create token",
-			redactDiagnosticText(fmt.Sprintf("Reading cluster %q before sending a create found it, and its create token matches the configured token. This apply continues with that cluster.", made.id)))
+		ds.AddWarning("The cluster exists from an earlier apply",
+			redactDiagnosticText(fmt.Sprintf("This apply takes over %q, because its create token matches the one in the configuration.", made.id)))
 	}
 	return outcome, made, ds
 }

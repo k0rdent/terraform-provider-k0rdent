@@ -40,7 +40,7 @@ func TestAnUnreadableSparseAnswerNamesTheSameToken(t *testing.T) {
 			}
 			g := r.apply(t.Context(), null, pl)
 			containsAll(t, "recovery", protoDiagText(g.diags), fmt.Sprintf("The create for %s %q", kind, name),
-				"pass the same `create_token`", "Nothing is recorded in state")
+				"pass the `create_token` that it used", "Nothing is recorded in state")
 		})
 	}
 }
@@ -62,7 +62,7 @@ func TestRecoveryKeepWarning(t *testing.T) {
 func TestTimeoutStatesRiskOnce(t *testing.T) {
 	for _, kind := range []string{nameCluster, nameNetwork, "instance group", "file store"} {
 		text := untaintAdvice(kind, strings.ReplaceAll(kind, " ", "_"))
-		containsAll(t, kind, text, "terraform untaint <address>\n    terraform apply", "Don't run `terraform apply` first", "Terraform plans to replace a tainted resource.", "destroy-first", "create-before-destroy")
+		containsAll(t, kind, text, "terraform untaint '<address>'\n    terraform apply", "Don't run `terraform apply` first", "Terraform plans to replace a tainted resource.", "destroy-first", "create-before-destroy")
 		if strings.Count(text, "can destroy") != 1 {
 			t.Errorf("%s: %s", kind, text)
 		}
@@ -73,7 +73,7 @@ func TestMatchedTokenRecoveryDoesNotRequireManualSteps(t *testing.T) {
 	var ds diag.Diagnostics
 	(existing{kind: nameCluster, id: "c1", state: creatingState}).warnTokenMatch(&ds)
 	text := diagText(ds)
-	if strings.Contains(text, "terraform untaint") || !strings.Contains(text, "tainted row") || !strings.Contains(text, "untaint") {
+	if strings.Contains(text, "terraform untaint") || !strings.Contains(text, "tainted, the apply can delete it") || !strings.Contains(text, nothingToDo) || !strings.Contains(text, "untaint") {
 		t.Error(text)
 	}
 }
@@ -110,5 +110,5 @@ func TestClaimReplacementCommand(t *testing.T) {
 	if ok || !ds.HasError() || !state.Raw.IsNull() {
 		t.Fatalf("ok=%t, state=%v, diagnostics=%v, want an error and no row", ok, state.Raw, ds)
 	}
-	containsAll(t, "replacement", diagText(ds), "platform reports it as failed", "terraform import <address> "+id, "terraform apply -replace=<address>")
+	containsAll(t, "replacement", diagText(ds), "platform reports it as failed", "terraform import '<address>' "+id, "terraform apply -replace='<address>'")
 }

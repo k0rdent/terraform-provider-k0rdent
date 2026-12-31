@@ -943,7 +943,7 @@ func TestInstanceGroupPoolRefusalsSayWhatToDo(t *testing.T) {
 		"POOL_EMPTY":                 "cannot grow an empty pool",
 		"POOL_HOSTS_NOT_PROVISIONED": "has not finished provisioning",
 		"RESERVATION_RELEASED": "This instance group counts against organization limits, so the released pool cannot grow. " +
-			"Run `terraform apply -replace=<address>`",
+			"Run `terraform apply -replace='<address>'`",
 		"RESERVATION_DRIFTED": "administrator",
 	} {
 		t.Run(reason, func(t *testing.T) {

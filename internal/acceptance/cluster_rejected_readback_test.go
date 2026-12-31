@@ -123,7 +123,7 @@ func TestAccCluster_RejectedReadbackFollowUp(t *testing.T) {
 				if planCode != 2 || !strings.Contains(out, "1 to add, 0 to change") {
 					t.Fatalf("unexpected plan:\n%s", out)
 				}
-				mustSay(t, "the plan without a token", out, "has no create token", "applying refuses to adopt it")
+				mustSay(t, "the plan without a token", out, "has no create token", "the apply doesn't take it over")
 			default:
 				if planCode != 2 || !strings.Contains(out, "1 to add, 0 to change") {
 					t.Fatalf("unexpected plan:\n%s", out)
@@ -154,7 +154,7 @@ func TestAccCluster_RejectedReadbackFollowUp(t *testing.T) {
 				requireNoManagedState(t, c)
 			case tc.next == "no-token" || tc.next == "wrong-token":
 				assertOutcome(1, 0, 0, 0, tc.next == "no-token")
-				mustSay(t, "the refused apply", out, "already exists", "it is not taken over")
+				mustSay(t, "the refused apply", out, "already exists", "Nothing shows that this configuration created")
 				requireNoManagedState(t, c)
 			case tc.next == "same-token-new-uid":
 				assertOutcome(0, 0, 0, 0, false)
@@ -171,7 +171,7 @@ func TestAccCluster_RejectedReadbackFollowUp(t *testing.T) {
 				assertClusterInstance(t, c, after, "active", false)
 			case tc.next == "foreign":
 				assertOutcome(1, 0, 0, 0, true)
-				mustSay(t, "the refused apply", out, "is another cluster now", "already exists", "it is not taken over")
+				mustSay(t, "the refused apply", out, "is another cluster now", "already exists", "Nothing shows that this configuration created")
 				requireNoManagedState(t, c)
 			}
 		})
@@ -184,7 +184,7 @@ func rejectedReadbackVerdictLines(out string) string {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "Plan:") || strings.HasPrefix(line, "Error:") ||
 			strings.Contains(line, "tainted, so must be replaced") ||
-			strings.Contains(line, "matches the original create token") ||
+			strings.Contains(line, "exists from an earlier apply") ||
 			strings.Contains(line, "has a different create token") ||
 			strings.Contains(line, "sent no delete") ||
 			strings.HasPrefix(line, "Apply complete!") {

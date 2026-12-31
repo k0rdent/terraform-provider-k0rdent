@@ -283,7 +283,7 @@ func replacementConflict(id string) string {
 		"and its id was set in configuration, so it is not taken over. An earlier apply may have created it and been stopped before it saved state.\n\n"+
 		"If another configuration or workspace manages it, choose another `id` for this one. If none does, import it, "+
 		"replacing <address> with this resource's address, such as k0rdent_instance_group.example:\n\n"+
-		"    terraform import <address> %[2]s/%[3]s/%[1]s\n\n"+
+		"    terraform import '<address>' %[2]s/%[3]s/%[1]s\n\n"+
 		"The platform answered 409 Conflict.\n\nan instance group named %[1]s already exists\n\n"+
 		"Reason: ALREADY_EXISTS\n\nOperation id: <operation> (attempt 1)\n\nRequest id: fake-request-id", id, formalRegion, formalProject)
 }

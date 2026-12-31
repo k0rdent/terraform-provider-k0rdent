@@ -37,8 +37,8 @@ func planStillFailed(ctx context.Context, kind, ownedBy string, req resource.Mod
 
 func stillFailedSummary(kind string) string { return fmt.Sprintf("The %s is failed", kind) }
 
-const stillFailedAdvice = "The provider can't repair it. If the platform brings it back to `active`, the next apply succeeds. " +
-	"To delete it and create it again, run `terraform apply -replace=<address>`."
+var stillFailedAdvice = "The provider can't repair it. If the platform brings it back to `active`, the next apply succeeds. " +
+	"To delete it and create it again, run " + shellCommands("terraform apply -replace='<address>'") + "."
 
 // refuseStillFailed fails an apply that ends with the object failed. The row
 // keeps what the read confirmed.

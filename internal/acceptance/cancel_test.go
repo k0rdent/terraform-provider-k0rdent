@@ -73,7 +73,7 @@ func TestAccCluster_DestroyCancelsACreateThatNeverSettled(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config:      stuckClusterConfig(name),
-				ExpectError: regexp.MustCompile(`(?s)is still being created.*terraform untaint <address>`),
+				ExpectError: regexp.MustCompile(`(?s)is still being created.*terraform untaint '<address>'`),
 			},
 			{
 				// The tainted cluster's replacement plans, with the warning, and

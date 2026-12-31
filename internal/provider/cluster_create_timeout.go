@@ -24,7 +24,7 @@ func onCreateTimeoutSchemaAttribute() schema.StringAttribute {
 			"If the final readback rejects the identity after a verified create with a durable token, " + rejectedReadbackClears + " " +
 			"Without a durable token, the rejected readback keeps the verified UID and Terraform marks the row tainted. " +
 			"The next apply plans replacement, and a destroy-first plan can delete the cluster with that UID. " +
-			"Verify the UID and run `terraform untaint <address>` before applying again to keep it.\n\n" +
+			"Verify the UID and run " + shellCommands("terraform untaint '<address>'", " before applying again to keep it.") + "\n\n" +
 			"Use a `self.state == \"active\"` postcondition when a pipeline requires readiness. On retry, `state` stays unknown while creation or readiness remains unresolved. " +
 			"A saved plan schedules the wait that apply performs. Apply requires the recorded UID and a confirmed lifecycle state.\n\n" +
 			"With `keep`, the wait ends early to read the Kubernetes version and VPC for the kept row. It keeps " + keptReserveRule + ". " +

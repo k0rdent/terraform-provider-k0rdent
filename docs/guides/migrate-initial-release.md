@@ -13,9 +13,9 @@ a configuration that used an earlier build. Follow the steps for the resources y
 ## Pin cluster and instance group IDs
 
 Add `id = "<the id in state>"` to the instance group. Get the ID from
-`terraform state show k0rdent_instance_group.<name>`.
+`terraform state show 'k0rdent_instance_group.<name>'`.
 For a cluster that left its ID out, add `id = "<the id in state>"` from
-`terraform state show k0rdent_kubernetes_cluster.<name>`.
+`terraform state show 'k0rdent_kubernetes_cluster.<name>'`.
 Check that the cluster plan shows no change.
 
 ## Detach managed service accounts

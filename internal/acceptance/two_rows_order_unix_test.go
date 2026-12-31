@@ -258,7 +258,7 @@ func (r *orderedRows) refuses(args ...string) string {
 	return out
 }
 
-var twoRowsAdvice = regexp.MustCompile(`(?m)^[ \t│]*(terraform state rm <address>)\r?\n[ \t│]*(terraform apply)\r?$`)
+var twoRowsAdvice = regexp.MustCompile(`(?m)^[ \t│]*(terraform state rm '<address>')\r?\n[ \t│]*(terraform apply)\r?$`)
 
 func followTwoRowsAdvice(t *testing.T, c *cliRun, out, address string) {
 	t.Helper()
@@ -266,7 +266,8 @@ func followTwoRowsAdvice(t *testing.T, c *cliRun, out, address string) {
 	if steps == nil {
 		t.Fatalf("the refusal didn't print both recovery commands:\n%s", out)
 	}
-	remove := strings.Fields(strings.Replace(steps[1], "<address>", address, 1))
+	// The shell takes the quotes off, and this test starts Terraform without one.
+	remove := strings.Fields(strings.Replace(steps[1], "'<address>'", address, 1))
 	apply := append(strings.Fields(steps[2]), "-auto-approve")
 	for _, step := range [][]string{remove, apply} {
 		if out, err := c.command(step[1:]...).CombinedOutput(); err != nil {

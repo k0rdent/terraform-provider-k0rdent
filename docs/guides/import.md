@@ -83,7 +83,7 @@ import {
 On any version, use the command:
 
 ```bash
-terraform import k0rdent_kubernetes_cluster.training us-texas-1/cp-production/ml-training
+terraform import 'k0rdent_kubernetes_cluster.training' us-texas-1/cp-production/ml-training
 ```
 
 Prefer the `import` block: the adoption shows up in the plan for review. All
@@ -94,13 +94,13 @@ three give the same state.
 The short form uses the provider's region and project:
 
 ```bash
-terraform import k0rdent_kubernetes_cluster.training ml-training
+terraform import 'k0rdent_kubernetes_cluster.training' ml-training
 ```
 
 The long form names them:
 
 ```bash
-terraform import k0rdent_kubernetes_cluster.training us-texas-1/cp-production/ml-training
+terraform import 'k0rdent_kubernetes_cluster.training' us-texas-1/cp-production/ml-training
 ```
 
 If you use the long form, or an identity with `region` or `project`, set the
@@ -250,8 +250,10 @@ resource "k0rdent_instance_group" "hosts" {
 }
 ```
 
-First check that no other configuration or workspace manages the object. After
-the apply, you can remove the line. That plans an update that sends nothing.
+First check that no other address, configuration, or workspace manages the object.
+If the plan also destroys or replaces it at another address, don't apply that
+plan. See [Two addresses for one object](known-limitations.md#two-addresses-for-one-object).
+After the apply, you can remove the line. That plans an update that sends nothing.
 These cases require additional steps beyond setting `adopt_uid`:
 
 - The error says the create token doesn't match. Set `create_token` back to the
@@ -266,7 +268,8 @@ These cases require additional steps beyond setting `adopt_uid`:
 - A webhook subscription with the same URL and event types exists.
   [Take it over](#take-over-a-webhook-subscription) with its `id` and a secret.
 - A VPC peering in the same direction has another `id`. The message gives both
-  the `id` and the `adopt_uid` line.
+  the `id` and the `adopt_uid` line. Set the `id` first. Add `adopt_uid` only if
+  no other address, configuration, or workspace manages the peering.
 - v0.1.0 made the object without an `id`. See
   [state that v0.1.0 left without a UID](known-limitations.md#state-that-v010-left-without-a-uid).
 
@@ -339,7 +342,7 @@ state already holds the cluster. If two states hold the same cluster, both
 states can delete the cluster. The create token doesn't prevent that, because
 a state that has the cluster goes by its UID. Before another state takes a
 cluster over, remove it from the first one with
-`terraform state rm <address>`.
+`terraform state rm '<address>'`.
 
 The module has an ephemeral variable and a write-only argument, so it requires
 Terraform 1.11 or later or OpenTofu 1.11 or later.
@@ -448,9 +451,11 @@ other resources, the apply can still create, change, or delete those resources.
 Check that the plan lists only the cluster before you apply it, or keep the cluster in a
 configuration of its own.
 
-If you rename the resource or add `for_each`, add a `moved` block. Without one,
-Terraform plans a delete at the old address, and the cluster's own `adopt_only`
-doesn't stop that.
+If you rename the resource or add `for_each`, add a `moved` block from the old
+address to the new one, and plan again. Without one, Terraform plans a delete at
+the old address, and the cluster's own `adopt_only` doesn't stop that. If the
+plan still destroys or replaces the cluster, don't apply it. See
+[Two addresses for one object](known-limitations.md#two-addresses-for-one-object).
 
 When upgrading from v0.1.0, first apply the resource with `adopt_only = false`
 and the new `create_token`. This normal update writes the token to the existing
@@ -539,7 +544,7 @@ failed cluster as it is. To keep it with a normal apply, see
 taint, the provider still plans to replace it. Work in this order:
 
 1. Set `on_failed = "keep"` in the cluster's resource.
-2. If the cluster is tainted, run `terraform untaint <address>`.
+2. If the cluster is tainted, run `terraform untaint '<address>'`.
 3. Run `terraform plan`. Continue only if it doesn't replace the cluster. The
    first plan lists an update in place that records `on_failed`.
 4. Run `terraform apply`. It sends nothing to the platform if nothing else in the

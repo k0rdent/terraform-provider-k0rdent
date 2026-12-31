@@ -11,7 +11,9 @@ output:
   planned_change k0rdent_kubernetes_cluster.test create
   Plan: 1 to add, 0 to change, 0 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The apply only records cluster "lc-adopt-creating"
-    | With `adopt_only`, it sends nothing. The platform reports the cluster as `creating`, with the UID <uid-1>. If this plan also destroys the cluster at another address, add a `moved` block first. Otherwise the apply deletes it there.
+    | With `adopt_only`, it sends nothing. The platform reports the cluster as `creating`, with the UID <uid-1>. If this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section "Two addresses for one object" of the guide "Known limitations" has the steps that keep the cluster if the next plan still destroys or replaces it.
+    |
+    | If another address keeps the cluster, don't apply this plan either. Removing one of them later can delete it without another warning. Remove this resource if it's new, or give it back the `id` that it had. For a cluster of its own, it needs another `id` and no `adopt_only`.
   warning [k0rdent_kubernetes_cluster.test] Adopt-only doesn't send `display_name`
     | The cluster's `display_name` differs from the configuration. This run leaves the cluster as it is. Set `adopt_only = false` to apply the change.
 plan:
@@ -32,7 +34,9 @@ requests:
 output:
   planned_change k0rdent_kubernetes_cluster.test create
   warning [k0rdent_kubernetes_cluster.test] The apply only records cluster "lc-adopt-creating"
-    | With `adopt_only`, it sends nothing. The platform reports the cluster as `creating`, with the UID <uid-1>. If this plan also destroys the cluster at another address, add a `moved` block first. Otherwise the apply deletes it there.
+    | With `adopt_only`, it sends nothing. The platform reports the cluster as `creating`, with the UID <uid-1>. If this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section "Two addresses for one object" of the guide "Known limitations" has the steps that keep the cluster if the next plan still destroys or replaces it.
+    |
+    | If another address keeps the cluster, don't apply this plan either. Removing one of them later can delete it without another warning. Remove this resource if it's new, or give it back the `id` that it had. For a cluster of its own, it needs another `id` and no `adopt_only`.
   warning [k0rdent_kubernetes_cluster.test] Adopt-only doesn't send `display_name`
     | The cluster's `display_name` differs from the configuration. This run leaves the cluster as it is. Set `adopt_only = false` to apply the change.
   warning [k0rdent_kubernetes_cluster.test] Recorded cluster "lc-adopt-creating"

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -15,11 +16,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
 )
-
-const tokenMismatchCauses = " Anyone with tag access can copy a create token. A killed process or lost CI runner may have stopped an apply before it saved state. " +
-	"Another configuration may use the same ID. A recreated project may also list objects from the previous project."
-
-const stoppedCreateCause = " An earlier apply may have created it and been stopped before it saved state."
 
 // at formats the object type and ID for diagnostics, including the scope when
 // an import ID is available.
@@ -148,7 +144,7 @@ func (k createKey) provenance(kind, id string, l createLookup) (proof, cannot st
 	case l.bodyID != nil && *l.bodyID != id:
 		return "", fmt.Sprintf("the read answered with another ID, %q", *l.bodyID)
 	case k.token == "" && k.hasTags:
-		return "", "this configuration sets no `create_token`, so nothing shows that the object is its own"
+		return "", "this configuration sets no `create_token`"
 	case k.token == "":
 		return "", aKindMidSentence(kind) + " has no tags to carry a create token, and its id was set in configuration"
 	case !k.durableToken:
@@ -195,16 +191,11 @@ func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l creat
 		summary, detail = c.stillDeleting(id, why)
 	} else {
 		_, cannot := c.provenance(id, l)
-		causes := ""
-		switch {
-		case c.key.token == "":
-			causes = stoppedCreateCause
-		case l.token != "":
-			causes = tokenMismatchCauses
+		detail = fmt.Sprintf("Nothing shows that this configuration created %s: %s.", c.at(id), cannot)
+		if why != "" {
+			detail = fmt.Sprintf("The create for %s %s. ", c.at(id), why) + detail
 		}
-		detail = fmt.Sprintf("The create for %s %q %s. Reading it back found one this apply cannot "+
-			"show it created, since %s, so it is not taken over.%s\n\n", c.kind, id, why, cannot, causes)
-		detail += fmt.Sprintf("This is about %s. %s", c.at(id), notOursAdvice(c.kind, c.key, l))
+		detail += "\n\n" + ownerAdvice(c.kind, c.key, l)
 	}
 	// Unguided: the platform's next step might bypass the ownership check.
 	var apiErr *k0rdent.APIError
@@ -215,10 +206,12 @@ func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l creat
 }
 
 func (c convergingCreate) stillDeleting(id, why string) (summary, detail string) {
-	return fmt.Sprintf("The %s %q is still being deleted", c.kind, id),
-		fmt.Sprintf("The create for %s %q %s. The platform reports the existing one as `deleting`, and its id "+
-			"stays taken until that finishes. Nothing is recorded in state. Wait until reading it answers 404, then "+
-			"apply again, or choose another `id`.", c.kind, id, why)
+	detail = fmt.Sprintf("The platform reports the existing %s as `deleting`, and its `id` stays taken until that finishes. "+
+		"Nothing is recorded in state. Apply again once it's gone, or choose another `id`.", c.kind)
+	if why != "" {
+		detail = fmt.Sprintf("The create for %s %q %s. ", c.kind, id, why) + detail
+	}
+	return fmt.Sprintf("The %s %q is still being deleted", c.kind, id), detail
 }
 
 // addStillDeleting reports a wait for the name that ended before it was free.
@@ -227,7 +220,7 @@ func (c convergingCreate) addStillDeleting(diags *diag.Diagnostics, id string, e
 		addWaitError(diags, fmt.Sprintf("The %s did not finish deleting before create", c.kind), err)
 		return
 	}
-	summary, advice := c.stillDeleting(id, "was stopped before sending it")
+	summary, advice := c.stillDeleting(id, "")
 	addAdvisedError(diags, summary, advice, err)
 }
 
@@ -318,21 +311,75 @@ func (c convergingCreate) madeEarlier(l createLookup) bool {
 const unnamedReadAdvice = "Nothing can take it over while its read doesn't name this ID. Plan again. If the read stays " +
 	"like that, report it to whoever runs the landscape, or choose another `id`."
 
-// notOursAdvice gives recovery steps when an object has the requested name but
-// the configuration can't establish ownership.
+// movedAdvice covers a plan that also gives the object up at another address,
+// as a rename without a `moved` block or a shifted list does. Each provider alias
+// runs as its own process, so the plan of the create can't see the delete. That
+// plan is also the last one that can warn of a second address under another
+// alias: the later delete sees only its own row.
+//
+// Terraform ignores a `moved` block if the new address already has an entry in
+// the state. occupied says that it has a row for another object, and only then
+// the text gives the command that edits the state. Every other takeover prints
+// this too, also in a pipeline that nobody watches, and must not ask for that. A
+// stopped apply can leave an entry without an object. Terraform doesn't tell the
+// provider about that one, so the guide has those steps.
+func movedAdvice(kind string, occupied bool) string {
+	own := "Give this resource its own `id`, its own `create_token` if it sets one, and no `adopt_uid`"
+	if kind == webhookSubscriptionKind {
+		own = "Remove `adopt_uid` here, so that this resource creates its own"
+	}
+	return movedAdviceOr(kind, occupied, own)
+}
+
+// ownClusterAdvice is for `adopt_only`, which never creates a cluster.
+const ownClusterAdvice = "Remove this resource if it's new, or give it back the `id` that it had. " +
+	"For a cluster of its own, it needs another `id` and no `adopt_only`"
+
+// movedAdviceOr is movedAdvice with own as the way out if another address keeps
+// the object.
+func movedAdviceOr(kind string, occupied bool, own string) string {
+	return elsewhereAdvice(kind, occupied) + fmt.Sprintf("\n\nIf another address keeps the %s, don't apply this plan either. "+
+		"Removing one of them later can delete it without another warning. %s.", kind, own)
+}
+
+// elsewhereAdvice is for a plan that also gives the object up at another address.
+func elsewhereAdvice(kind string, occupied bool) string {
+	what := fmt.Sprintf("If this plan also destroys or replaces the %s at another address, also under another provider alias, don't apply it. "+
+		"The apply can delete the %[1]s. ", kind)
+	if occupied {
+		return what + "Take that address out of the state, and plan again:\n\n" + shellCommands("    terraform state rm '<old address>'")
+	}
+	return what + fmt.Sprintf("Add a `moved` block from that address to this one, and plan again. "+
+		"The section \"Two addresses for one object\" of the guide \"Known limitations\" has the steps that keep the %s "+
+		"if the next plan still destroys or replaces it.", kind)
+}
+
+// notOursAdvice gives a plan's recovery steps when an object has the requested
+// name but the configuration can't establish ownership.
 func notOursAdvice(kind string, key createKey, l createLookup) string {
-	const elsewhere = "If another configuration or workspace manages it, choose another `id` for this one."
+	advice := ownerAdvice(kind, key, l)
+	if advice == unnamedReadAdvice {
+		return advice
+	}
+	if key.adoptOnly {
+		return advice + "\n\n" + movedAdviceOr(kind, key.from.needsStateRM(l.uid), ownClusterAdvice)
+	}
+	return advice + "\n\n" + elsewhereAdvice(kind, key.from.needsStateRM(l.uid))
+}
+
+// ownerAdvice is notOursAdvice for an apply, which is past the approval.
+func ownerAdvice(kind string, key createKey, l createLookup) string {
 	if l.bodyID != nil && *l.bodyID != key.id {
 		return unnamedReadAdvice
 	}
 	if key.contradicts(l.token) {
-		return otherTokenAdvice(key.id, l.uid, l.token) + " " + elsewhere
+		return otherTokenAdvice(key.id, l.uid, l.token) + " If another configuration or workspace manages it, choose another `id` for this one."
 	}
+	advice := adoptAdvice(kind, l.uid, key.durableToken)
 	if key.adoptUID != "" && l.uid != "" {
-		return fmt.Sprintf("`adopt_uid` names another %s, with UID %q. This one has UID %q. ", kind, key.adoptUID, l.uid) +
-			adoptAdvice(kind, l.uid, key.durableToken)
+		return fmt.Sprintf("`adopt_uid` names another %s, with UID %q. This one has UID %q. ", kind, key.adoptUID, l.uid) + advice
 	}
-	return adoptAdvice(kind, l.uid, key.durableToken)
+	return advice
 }
 
 // takeOverAdvice ends a sentence about an object that `adopt_uid` can take over.
@@ -344,26 +391,41 @@ func takeOverAdvice(uid string) string {
 }
 
 // otherTokenAdvice explains a create token mismatch. If the UID is known and
-// the live token looks like one v0.1.0 generated, the diagnostic also explains
-// how to use `adopt_uid`.
+// the live token looks like one the provider made up, the diagnostic also
+// explains how to use `adopt_uid`, since nobody has seen that token.
 func otherTokenAdvice(id, uid, token string) string {
-	if uid == "" || !legacyToken.MatchString(token) {
+	maker := madeUpTokenBy(token)
+	if uid == "" || maker == "" {
 		return "Set `create_token` back to the token this object was made with, if this configuration made it. " +
 			"`adopt_uid` doesn't help while the tokens differ."
 	}
-	return fmt.Sprintf("Version 0.1.0 made up a create token like the one it carries when `create_token` wasn't set. "+
+	return fmt.Sprintf("%s a create token like the one it carries when `create_token` wasn't set. "+
 		"If this configuration made it that way, and no other configuration or workspace manages it, "+
 		"remove `create_token`, put these lines in the resource, and apply again:\n\n    id        = %q\n%s\n\n"+
-		"If this configuration did set that token, set `create_token` back to it.", id, adoptLine(uid))
+		"If this configuration did set that token, set `create_token` back to it.", maker, id, adoptLine(uid))
 }
 
-// adoptAdvice is createRecoveryAdvice for an object whose UID may be unknown.
+// madeUpTokenBy says who made up a token of this form. It returns "" for a
+// token that a configuration set.
+func madeUpTokenBy(token string) string {
+	if legacyToken.MatchString(token) {
+		return "Version 0.1.0 made up"
+	}
+	if generated, found := strings.CutPrefix(token, randomTokenPrefix); found && legacyToken.MatchString(generated) {
+		return "The provider made up"
+	}
+	return ""
+}
+
+// adoptAdvice says how to take over an object whose UID may be unknown. If the
+// UID is known, its token was read too, and no other `create_token` matches it.
 func adoptAdvice(kind, uid string, durableToken bool) string {
-	advice := "If another configuration or workspace manages it, choose another `id` for this one. If none does, "
-	advice += takeOverAdvice(uid)
+	if uid != "" {
+		return "If nothing else manages it, put this line in the resource, and apply again. Otherwise choose another `id`.\n\n" + adoptLine(uid)
+	}
+	advice := "If nothing else manages it, set `adopt_uid` to its UID in the resource, and apply again. Otherwise choose another `id`."
 	if durableToken {
-		return fmt.Sprintf("To recover a run interrupted while creating this %s, pass the same `create_token` "+
-			"it used, with the same `id`, `region`, and `project`. %s", kind, advice)
+		return fmt.Sprintf("If an interrupted run created this %s, pass the `create_token` that it used, with the same `id`, `region`, and `project`. ", kind) + advice
 	}
 	return advice
 }
@@ -375,7 +437,7 @@ func platformOwned(kind string, l createLookup, id, importID string) (summary, d
 			"it, and the tenant API rejects any write to it or delete of it. Apply refuses a create under this ID and sends nothing. "+
 			"A destroy-first replacement is refused before its delete, and a create-before-destroy replacement at its create. "+
 			"Both keep the row.\n\n"+
-			"If this state holds it, as it does for `terraform apply -replace=<address>`, apply without `-replace`. If it "+
-			"doesn't, you can only track it: import it with `terraform import <address> %s`. Otherwise choose another `id`.",
-			aKindMidSentence(kind), id, l.ownedBy, l.owner, importID))
+			"If this state holds it, as it does for "+shellCommands("terraform apply -replace='<address>'")+", apply without `-replace`. If it "+
+			"doesn't, you can only track it: import it with %s. Otherwise choose another `id`.",
+			aKindMidSentence(kind), id, l.ownedBy, l.owner, shellCommands("terraform import '<address>' "+importID)))
 }

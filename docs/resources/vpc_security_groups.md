@@ -185,7 +185,7 @@ import {
 The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
 
 ```shell
-terraform import k0rdent_vpc_security_groups.example vpc-training
+terraform import 'k0rdent_vpc_security_groups.example' vpc-training
 
-terraform import k0rdent_vpc_security_groups.example us-texas-1/cp-production/vpc-training
+terraform import 'k0rdent_vpc_security_groups.example' us-texas-1/cp-production/vpc-training
 ```

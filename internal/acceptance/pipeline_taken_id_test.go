@@ -53,15 +53,14 @@ func (p *pipelineRun) refuseTakenID(uid, display string) {
 	out := other.expect(0, "plan", "-input=false", "-out=taken.tfplan")
 	other.requireActions("second state", other.readSavedPlan("taken"), "create")
 	mustSay(p.t, "second state's plan", out, "1 to add, 0 to change, 0 to destroy",
-		"Replacement can destroy the held object", "If this state doesn't hold it",
-		`the create fails with "already exists" and nothing is deleted`)
+		"nothing shows that this configuration created it", "tainted, the apply can delete it")
 	other.requireNoWrites(start, "second state's plan")
 
 	// The apply reads the name before it creates, so no create goes out for the
 	// platform to refuse.
 	out = other.expect(1, "apply", "-input=false", "taken.tfplan")
-	mustSay(p.t, "second state's apply", out, "already exists", "was stopped before sending it", "it is not taken over",
-		"If another configuration or workspace manages it, choose another `id` for this one", adoptLine(uid))
+	mustSay(p.t, "second state's apply", out, "already exists", "Nothing shows that this configuration created",
+		"If nothing else manages it, put this line in the resource, and apply again. Otherwise choose another `id`.", adoptLine(uid))
 	other.requireNoWrites(start, "second state's plan and apply")
 	other.requireNoManagedState()
 

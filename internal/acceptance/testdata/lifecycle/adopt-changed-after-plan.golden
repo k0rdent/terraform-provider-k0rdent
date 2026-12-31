@@ -11,7 +11,9 @@ output:
   planned_change k0rdent_kubernetes_cluster.test create
   Plan: 1 to add, 0 to change, 0 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The apply only records cluster "lc-adopt-changed"
-    | With `adopt_only`, it sends nothing. The platform reports the cluster as `active`, with the UID <uid-1>. If this plan also destroys the cluster at another address, add a `moved` block first. Otherwise the apply deletes it there.
+    | With `adopt_only`, it sends nothing. The platform reports the cluster as `active`, with the UID <uid-1>. If this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section "Two addresses for one object" of the guide "Known limitations" has the steps that keep the cluster if the next plan still destroys or replaces it.
+    |
+    | If another address keeps the cluster, don't apply this plan either. Removing one of them later can delete it without another warning. Remove this resource if it's new, or give it back the `id` that it had. For a cluster of its own, it needs another `id` and no `adopt_only`.
 plan:
   k0rdent_kubernetes_cluster.test [create]  replace=null
     unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest description kubernetes_version node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels security_groups self_link ssh_access state storage_ceiling_gib tags tags_all uid vpc
@@ -31,10 +33,18 @@ output:
     | The platform reports it as `active`, and its create token does not exactly match the `create_token` this configuration supplied. If this state holds it tainted, the apply keeps that row and clears the taint. Otherwise it records an empty row. It sends nothing.
     |
     | Set `create_token` back to the token this object was made with, if this configuration made it. `adopt_uid` doesn't help while the tokens differ. If another configuration or workspace manages it, choose another `id` for this one.
+    |
+    | If this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section "Two addresses for one object" of the guide "Known limitations" has the steps that keep the cluster if the next plan still destroys or replaces it.
+    |
+    | If another address keeps the cluster, don't apply this plan either. Removing one of them later can delete it without another warning. Remove this resource if it's new, or give it back the `id` that it had. For a cluster of its own, it needs another `id` and no `adopt_only`.
   warning [k0rdent_kubernetes_cluster.test] Nothing shows that cluster "lc-adopt-changed" is this configuration's
     | It exists, and its create token does not exactly match the `create_token` this configuration supplied. Nothing was sent to it, and this state holds an empty row, which the next refresh drops.
     |
     | Set `create_token` back to the token this object was made with, if this configuration made it. `adopt_uid` doesn't help while the tokens differ. If another configuration or workspace manages it, choose another `id` for this one.
+    |
+    | If this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section "Two addresses for one object" of the guide "Known limitations" has the steps that keep the cluster if the next plan still destroys or replaces it.
+    |
+    | If another address keeps the cluster, don't apply this plan either. Removing one of them later can delete it without another warning. Remove this resource if it's new, or give it back the `id` that it had. For a cluster of its own, it needs another `id` and no `adopt_only`.
   Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
 state:
   k0rdent_kubernetes_cluster.test status=""
@@ -90,6 +100,10 @@ output:
     | The platform reports it as `active`, and its create token does not exactly match the `create_token` this configuration supplied. If this state holds it tainted, the apply keeps that row and clears the taint. Otherwise it records an empty row. It sends nothing.
     |
     | Set `create_token` back to the token this object was made with, if this configuration made it. `adopt_uid` doesn't help while the tokens differ. If another configuration or workspace manages it, choose another `id` for this one.
+    |
+    | If this plan also destroys or replaces the cluster at another address, also under another provider alias, don't apply it. The apply can delete the cluster. Add a `moved` block from that address to this one, and plan again. The section "Two addresses for one object" of the guide "Known limitations" has the steps that keep the cluster if the next plan still destroys or replaces it.
+    |
+    | If another address keeps the cluster, don't apply this plan either. Removing one of them later can delete it without another warning. Remove this resource if it's new, or give it back the `id` that it had. For a cluster of its own, it needs another `id` and no `adopt_only`.
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = true

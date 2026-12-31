@@ -145,7 +145,7 @@ func (m *stoppedWebhookMove) refused(t *testing.T, args ...string) {
 		t.Fatalf("the apply after the stopped move exited %d:\n%s", code, out)
 	}
 	mustSay(t, "the refusal", out, "Error: The webhook subscription may still be moving to another address",
-		"Nothing was deleted", "terraform state rm <old address>", "terraform destroy -target=<old address>", "applying again finishes the move")
+		"Nothing was deleted", "terraform state rm '<old address>'", "terraform destroy -target='<old address>'", "applying again finishes the move")
 	m.requireAlive(t, m.id)
 }
 
@@ -205,7 +205,7 @@ func TestAccWebhookSubscription_StoppedMoveKeepsIt(t *testing.T) {
 			// Terraform plans this as it plans a destroy, so the apply wouldn't stop.
 			m.c.write(m.late())
 			mustSay(t, "the plan", m.c.must("plan", "-refresh=false"), "Warning: This plan deletes a webhook subscription whose move stopped",
-				"terraform state rm <old address>")
+				"terraform state rm '<old address>'")
 			m.c.must("state", "rm", webhookOldAddress)
 			m.c.must("apply", "-auto-approve")
 			m.finish(t)
@@ -491,7 +491,7 @@ func deposeWebhook(t *testing.T, hook string) *deposedWebhook {
 	if code != 1 {
 		t.Fatalf("the refused takeover exited %d:\n%s", code, out)
 	}
-	mustSay(t, "the stopped move", out, "Error: The webhook subscription is moving to another address", "terraform import <old address> <current id>")
+	mustSay(t, "the stopped move", out, "Error: The webhook subscription is moving to another address", "terraform import '<old address>' <current id>")
 	for _, row := range webhookRowsAt(t, m.c, webhookOldAddress) {
 		if !row.deposed {
 			m.current = row.id
@@ -510,7 +510,7 @@ func TestAccWebhookSubscription_StoppedMoveOfADeposedCopy(t *testing.T) {
 	for name, run := range map[string]func(*testing.T, *deposedWebhook){
 		"keep-both": func(t *testing.T, m *deposedWebhook) {
 			mustSay(t, "the plan", m.c.must("plan"), "Warning: This plan deletes the old copy of a webhook subscription",
-				"terraform state show <old address>", "terraform state rm <old address>", "terraform import <old address> <current id>")
+				"terraform state show '<old address>'", "terraform state rm '<old address>'", "terraform import '<old address>' <current id>")
 			mustSay(t, "state show", m.c.must("state", "show", webhookOldAddress), m.current)
 			m.c.must("state", "rm", webhookOldAddress)
 			m.c.must("import", webhookOldAddress, m.current)

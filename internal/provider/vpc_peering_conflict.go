@@ -102,7 +102,7 @@ func (r *vpcPeeringResource) planKeptTags(ctx context.Context, held map[string]s
 	resp.Diagnostics.AddAttributeWarning(path.Root(tagsAllAttribute), tagsKeptSummary(vpcPeeringKind),
 		fmt.Sprintf("If this plan lists a create for it, apply takes the peering over with the tags it has, %s. The provider's `%s` "+
 			"would give it %s. The API sets a peering's tags only when it's created. Once state holds the peering, "+
-			"`terraform apply -replace=<address>` recreates it with the new tags.",
+			shellCommands("terraform apply -replace='<address>'")+" recreates it with the new tags.",
 			describeTags(types.MapValueMust(types.StringType, mapElements(held))), defaultTagsAttribute, describeTags(want)))
 }
 
@@ -165,16 +165,20 @@ func (d vpcPeeringDirection) summary(id string) string {
 	return fmt.Sprintf("The VPC peering %q already declares %q to %q", id, d.localVPC, d.remoteVPC)
 }
 
+// onePeeringAdvice is for a direction that already has its only peering.
+const onePeeringAdvice = "Only one address can manage this direction. Remove this resource if it's new, or give it back the settings that it had"
+
 // recoveryAdvice says how to get to the peering that's there. otherToken is the
-// create token it carries, if that isn't the configured one.
-func (d vpcPeeringDirection) recoveryAdvice(id, uid, otherToken string) string {
+// create token it carries, if that isn't the configured one. occupied says that
+// this address has another peering in the state.
+func (d vpcPeeringDirection) recoveryAdvice(id, uid, otherToken string, occupied bool) string {
 	taken := fmt.Sprintf("VPC %q already has peering %q to remote VPC %q. The API refuses another peering in "+
 		"this direction under any `id`. ", d.localVPC, id, d.remoteVPC)
 	if otherToken != "" {
-		return taken + "It carries another create token. " + otherTokenAdvice(id, uid, otherToken)
+		return taken + "It carries another create token. " + movedAdviceOr(vpcPeeringKind, occupied, onePeeringAdvice) + "\n\n" + otherTokenAdvice(id, uid, otherToken)
 	}
-	return taken + fmt.Sprintf("To manage it, take it over with these lines in the resource, and apply again:\n\n"+
-		"    id = %q\n%s", id, adoptLine(uid))
+	return taken + fmt.Sprintf("To manage it here, first put its `id` in the resource:\n\n    id = %q\n\n", id) +
+		movedAdviceOr(vpcPeeringKind, occupied, onePeeringAdvice) + "\n\nIf no other address, configuration, or workspace manages it, take it over with this line too, and apply again:\n\n" + adoptLine(uid)
 }
 
 func (d vpcPeeringDirection) advise(diags *diag.Diagnostics, key createKey, found ownedCreate, asError bool) {
@@ -182,12 +186,12 @@ func (d vpcPeeringDirection) advise(diags *diag.Diagnostics, key createKey, foun
 	if key.contradicts(found.token) {
 		otherToken = found.token
 	}
-	detail := fmt.Sprintf("This is about VPC peering %q. ", found.importID) + d.recoveryAdvice(found.id, found.uid, otherToken)
+	detail := fmt.Sprintf("This is about VPC peering %q. ", found.importID) + d.recoveryAdvice(found.id, found.uid, otherToken, key.from.needsStateRM(found.uid))
 	if asError {
 		diags.AddAttributeError(path.Root("id"), d.summary(found.id), redactDiagnosticText(detail))
 		return
 	}
-	diags.AddAttributeWarning(path.Root("id"), d.summary(found.id), redactDiagnosticText(importRecoveryTaintCaveat+detail))
+	diags.AddAttributeWarning(path.Root("id"), d.summary(found.id), redactDiagnosticText(detail+"\n\n"+taintCaveat))
 }
 
 // checkRemoteVPC only warns, because the VPC can go away under an unchanged
